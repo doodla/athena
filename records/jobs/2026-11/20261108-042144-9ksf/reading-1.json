@@ -1,0 +1,161 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261108-042144-9ksf",
+  "n": 1,
+  "at": "2026-12-13T20:43:37.060945677Z",
+  "invocation_seq": 1,
+  "base_commit": "7632c0a859306ad61d70821a2a92395a4561c64f",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Set aside a queued request refused twice for the same reading reason",
+  "summary": "When a queued request's reader is refused for the same reason on two consecutive reads (e.g. 'relies on repo paths that are not in the snapshot'), stop re-reading it across drains: mark it as needing rewording with the reason recorded, keep it visible in the queue listing, and let the drain go on to the next item. Audience: the person running Athena, whose queue was blocked by a stale item (8 reader runs, ~40 items held).",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests plus cargo test, clippy, fmt criterion"
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the drain path end to end and check the valid request is dispatched"
+    },
+    {
+      "id": "mechanism",
+      "how": "Set-aside enforced in code, with a test that fails without it"
+    },
+    {
+      "id": "root-cause",
+      "how": "Persist across drains rather than only the per-drain counter"
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/reading.rs (read_queued, read_unread, first_reading, failed_reading_body), crates/athena-core/src/reading/checks.rs:467 (the 'relies on repo paths that are not in the snapshot' refusal), crates/athena-core/src/steward.rs (queued_work, QueuedWork, DRAINED_CHANNELS), crates/athena-core/src/run/mod.rs (go_job: Queued -> read_queued, Proposed with no reading -> read_unread), crates/athena-cli/src/drain.rs (attempts: unread counter skips an item after 2 unread reads within one drain only; run_job; RunStep::Unread; queue()/QueueView), and crates/athena-data/src/records.rs (AnyRecord list: no record of a refusal reason exists today; hold records carry no reason). Entry point: drain -> attempts -> run_job -> read_queued/read_unread. Today the 2-read limit is in-memory per drain, so each new drain re-reads the stale item; that is the root cause.",
+    "Existing code: the change extends crates/athena-cli/src/drain.rs (attempts/unread counter) and crates/athena-core/src/steward.rs (queued_work listing) rather than adding a new loop.",
+    "Assumed design: persist the refusal across drains using what a failed read already records (reader failure commit with its error text and invocation) or, only if that is not enough, one new small record kind; the producer chooses the smaller option and records it. 'Same reason' means the same refusal text after normalising the paths/ids.",
+    "Field meaning: QueuedWork.read in crates/athena-core/src/steward.rs documents 'no stored reading... both readings were refused is not marked read: the drain reads it'; the set-aside state is a new field or marker, not a reuse of read.",
+    "Term: 'consecutive reads' means two reads of the same job in a row with no successful reading between them, counted across drains.",
+    "This adds a rule that can hold work, so it is a hard job; it newly refuses no readings (it stops re-reading), so no replay refusal-rate criterion applies: expected 0% of newly refused readings."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test queues a request naming a path absent from the snapshot ahead of a valid request, runs the real drain path with the reader returning the 'relies on repo paths that are not in the snapshot' refusal; after at most 2 refused reads the stale item is set aside, the valid request is read and dispatched. Check: `cargo test` runs it and it passes; the test fails if the set-aside logic is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test shows the set-aside item still appears in the queue listing (status/plan/queue view) with its refusal reason and a 'needs rewording' marker, and a later drain does not read it again (reader call count unchanged). Check: `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The set-aside state and refusal reason are persisted so they survive across drains (derived from stored records or a new record kind). If a record kind is added, it is covered by the AnyRecord round-trip and records validation tests in crates/athena-data/src/records.rs; the change does not edit existing records or docs/decisions.md entries.",
+      "kind": "content"
+    },
+    {
+      "text": "Reads refused for different reasons, or a single refusal, are not set aside; a non-consecutive repeat resets the count. A test covers this. Check: `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Reader failures (no reading because the reader errored) keep their existing behavior: read once more, then skipped for this drain only. Existing tests pass unchanged. Check: `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A person can bring a set-aside item back by rewording or closing it (existing `athena correct`/`athena close` paths still work on it); the diff shows no change that makes it unrecoverable.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the change; no governance files (athena.toml, defaults.toml, workflows) are changed.",
+      "kind": "content"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy and cargo test all pass on the final tree (Athena's recorded checks, or each run as its own command).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Changing the reading checks themselves or which paths are considered in the snapshot",
+    "Auto-rewording requests",
+    "Editing records/ or existing docs/decisions.md entries"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6847290640394089,
+      "p_user_intervenes": 0.06147058823529411,
+      "cost_usd": {
+        "p10": 0.554189,
+        "p50": 1.5396119,
+        "p90": 6.552259600000002
+      },
+      "wall_time_s": {
+        "p10": 609.4441323281271,
+        "p50": 2206.9206192650086,
+        "p90": 4597.178431717556
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the change spans core and cli crates, needs drain-level tests, and may add a record kind.",
+  "urgent_reason": "It cuts wasted time: repeated refused reader runs (8 runs) on one stale item that held up about 40 queued items.",
+  "hard_reason": "It adds a rule in the drain and queue that holds work (sets a request aside) and changes the run pipeline's reading loop, so a mistake could silently strand requests.",
+  "producer_effort": "high"
+}
