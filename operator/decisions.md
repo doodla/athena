@@ -322,3 +322,12 @@ Athena's decision log, not here. Newest last.
   operator recommends keeping hard-job planning and having Athena fix the rule's baseline. Retrying Sri's
   timing request (it failed planning twice on a command the reviewer may not run). Lifting the pause on "turn
   reading leftovers into requests".
+
+## OP-25. Pause lifted; planning kept on (2026-12-13)
+
+- Sri: "Yes, lift the pause and resume. Keep planning on" (BRIEF.md addendum of 2026-12-13; relayed to Athena as
+  request 20261213-061919-r3v8). OP-24's pause no longer holds. The drain runs again within the $100 daily limit.
+- Keep planning on despite the keep rule's breach report; Athena owns fixing the rule's baseline.
+- PRs 675, 677 and 678 still wait: `athena land --pr` stops with HTTP 422 because it creates a new pull request
+  instead of reusing the open one (intervention 20261213-062156-2rp7). A fresh cloud checkout is shallow, which
+  also blocks landing until `git fetch --unshallow` (intervention 20261213-062041-nrqd). Never merge them by hand.
