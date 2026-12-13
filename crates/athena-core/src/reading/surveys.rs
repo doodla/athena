@@ -906,6 +906,47 @@ pub(super) const TIMELINE_EXAMPLE: &str = "Timeline: crates/athena-core/src/run/
      planning 9 min (recorded), then producer 14 min (recorded), then checks 6 min (recorded), then verifier \
      8 min (estimate); the claimed 12 minute delay sits in checks";
 
+/// The five parts a `Timeline:` assumption must hold, in the order [`timeline_parts`] reports them. The error
+/// of [`check_timing_claim`] names the ones a reading lacks, and [`timing_rule_text`] lists all five.
+pub(super) const TIMELINE_PART_NAMES: [&str; 5] = [
+    "a crates/ path of the code that runs the stages",
+    "two or more durations, each with a unit such as `3 min`",
+    "the order of the stages (`then`, `before`, `after`, `followed by` or an arrow)",
+    "where the durations come from (`measured`, `recorded` or `estimate`)",
+    "the claimed figure (the word `claimed`) and the stage where it sits",
+];
+
+/// The whole Timeline rule, written for the reader's brief: when [`check_timing_claim`] applies, what a
+/// `Timeline:` assumption must hold, the stage order, where the measured durations are printed, and an
+/// example. The reader that is refused by this rule gets the same facts in the refusal; having them in the
+/// brief lets the first reading pass. The text holds no job id and no line that starts with `#` or `>`, so a
+/// scripted reader that scans the brief for section markers is not confused by it.
+pub fn timing_rule_text() -> String {
+    let parts: String = TIMELINE_PART_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("  ({}) {name}\n", i + 1))
+        .collect();
+    format!(
+        "Timeline rule (check_timing_claim). It applies to a reading of class code or tests that has a \
+         capability, no question and a behavior criterion. It fires when the request, the summary or a \
+         criterion states, in one sentence, a speed, delay or cut word (speed up, faster, delayed, earlier, \
+         reduce, save) with a duration figure such as 12 minutes or 90s; or a speed word with a stage noun \
+         (speeds up the tests); or a cut verb with a time word and a stage noun (reduce time spent waiting for \
+         CI). A reading that adds or changes a reading check, declared by a criterion that says newly refused \
+         readings and a deliverable under the reading rules or the refusal corpus, is exempt.\n\
+         When it fires, the reading needs one assumption that starts `Timeline:` and holds all five parts:\n\
+         {parts}\
+         The stages of a job run in this order: reading, planning, producer, checks, verifier, landing and \
+         rebuild. `athena status` prints the median minutes of each stage per landed job; a reader with no \
+         records takes the durations from the request, or from the timeouts and poll intervals in the code it \
+         reads. Say whether the request's own figure matches those durations, or label it an `unchecked \
+         estimate`. A stage the request names that the code does not run in that order is the usual error. \
+         Plan around the stage where the time is spent, not around the figure as the request gave it. \
+         Example: \"{TIMELINE_EXAMPLE}\""
+    )
+}
+
 /// Refuses a code or tests reading, for a request that claims a delay or a speed-up, that has no `Timeline:`
 /// assumption holding the real stage order and durations.
 ///
@@ -971,16 +1012,9 @@ pub fn check_timing_claim(reading: &Reading, request: &str) -> Result<()> {
     let lacks = match best {
         None => "has no `Timeline:` assumption".to_string(),
         Some(parts) => {
-            const PART_NAMES: [&str; 5] = [
-                "a crates/ path of the code that runs the stages",
-                "two or more durations, each with a unit such as `3 min`",
-                "the order of the stages (`then`, `before`, `after`, `followed by` or an arrow)",
-                "where the durations come from (`measured`, `recorded` or `estimate`)",
-                "the claimed figure (the word `claimed`) and the stage where it sits",
-            ];
             let missing: Vec<&str> = parts
                 .iter()
-                .zip(PART_NAMES)
+                .zip(TIMELINE_PART_NAMES)
                 .filter(|(held, _)| !**held)
                 .map(|(_, name)| name)
                 .collect();
