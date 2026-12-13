@@ -1,0 +1,514 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261213-161545-cqa3",
+  "round": 4,
+  "at": "2026-12-13T16:54:24.332943423Z",
+  "invocation_seq": 8,
+  "approach": "Four parts, all inside the listed deliverables; no reading rule, prompt file, record shape or config key changes. (1) Hold: core gains `refused_twice(&Invocation)` and `job_refused_twice(&JobRecords)` (reading.rs): the last reader invocation of a read is attempt 2 and carries a refusal. `RealSteps::read` (drain.rs:4623-4674) prefixes the read error with a new const `READING_REFUSED` (\"reading refused twice (<rule>): <text>\") when the proposal has no reading and its last invocation passes that test. `run_job` (drain.rs:1671-1709) sees the prefix, records the job line with outcome \"reading refused twice\" and the full reason, notes it, and returns the existing `RunStep::Held` (→ `ItemEnd::Held` at 1986 → `finish` at 2761, which sets no Stop). Every other read error keeps the unchanged `Unread` → `Skipped` path. (2) Wait for caps in flight: BRIEF.md:1139 records the stop with $0.39 of $100 spent, which two extra reader runs cannot cause and a serial drain cannot reach (held caps are zero at every call start, drain.rs:350-352). The reachable cause is `run_job`'s entry check at drain.rs:1628: with `[parallel] max_concurrency = 2` (athena.toml:205) a sibling holding its 50.00 run cap makes 0.39 + 50 + 52 > 100, and the miss returns `RunStep::Budget` → `ItemEnd::Budget` → `Stop::BudgetSpent` (2741) although spent plus the item's own caps fits. The entry check becomes `Drain::reserve`: a miss that exists only because other calls hold caps (spent + needed ≤ total) waits in a 20 ms poll (`pause`) until they end; a real shortage (spent + needed > total) still returns `RunStep::Budget`. The wait is safe against a thread that dies holding a cap (revision, findings 1-2): every thread that holds a cap (workers in `take_until_done`, and the read-ahead thread in `read_ahead_pump`) creates one panic-only guard `LostOnPanic` that sets `State.worker_lost`, and a waiting `reserve` then returns `RunStep::Ended`. (3) Status: new `JobLine.reading_hold` (status.rs), filled in `scan_jobs` for a `proposed` job from the same core helper over the job's latest reader invocation; `plan_suffix` (display.rs:1060) prints it, so `athena status` and `--json` show the item, the rule and the clipped reason. (4) Brief: `surveys.rs` gains `timing_rule_text()` (full Timeline rule; `check_timing_claim` keeps its error text and doc block). `reading.rs` gains `RULE_TEXTS` with one text per refusing rule name (the 14 `step!` names of `refusing_check`, `check_reading_size`, and `other`) and `reader_brief_with_rules`, which `read_once` (reading.rs:619) calls instead of `reader_brief`, inserting a \"# Full text of the reading rules\" section before \"# Repository top level\". A drift test ties the names to the code. Revision facts read from code this round: all seven `budget.hold` sites are on a worker thread (drain.rs:1633, 1659 in `run_job`; 1849 re-check; 2527 `rate`; 2571 source check) or on the read-ahead thread (2949, 2988), so two guards cover every hold. `RealSteps` does not override `Steps::read_ahead` (the only overrides in crates/ are the trait default 0 at drain.rs:689 and the test `World` at 6449; drain.rs:99-100 says \"The real steps do not turn this on yet\"; `[drain.pipeline] read_ahead` at config.rs:131/169 is validated at 835 and read by nothing in crates/athena-cli), so live single-worker runs go through `run_serial` (3044-3046) and the read-ahead thread exists only in tests and in any future wiring.",
+  "decisions": [
+    {
+      "choice": "Signal a twice-refused read to the drain by a reason prefix constant (`READING_REFUSED`) on `Read.error`, not by a new `Read` field.",
+      "reason": "`Read` is built as a struct literal in at least 8 places (drain.rs:710, 1638, 4654, 4661, 4999; tests/drain.rs:210, 6396, 8424, 9346), so a field would force edits to all. The file already classifies by a reason prefix: `run.reason.starts_with(BUDGET_SHORT)` at drain.rs:1747 and `format!(\"{BUDGET_SHORT}: ...\")` at 4720. Fakes that do not use the prefix keep today's Unread → Skipped path.",
+      "rejected": [
+        {
+          "option": "New `refused: bool` on `Read`",
+          "why": "Churn in every `Read` literal for no behavior gain."
+        },
+        {
+          "option": "Reuse `Read.held`",
+          "why": "Documented (drain.rs:464-467) as 'refused before any money was spent because the job's budget does not cover the whole path'; a refusal after spend does not match, and it would label the line `budget short`."
+        },
+        {
+          "option": "Stop re-reading on the second Unread but keep Skipped handling",
+          "why": "Still spends 4 reader runs and keeps the 'skipped: reader gave no reading' wording for a refusal."
+        }
+      ]
+    },
+    {
+      "choice": "Reuse `RunStep::Held` / `ItemEnd::Held` for the hold; add no new end variant.",
+      "reason": "`ItemEnd::Held` already means 'left queued, not a failure, not tried again this run, batch goes on' (drain.rs:1437-1439, 1986, 2761-2767) and sets no `Stop`. `finish` already writes 'plan <id> passed over: held: <last job-line reason>', which carries the rule and text. Only the job line's outcome label and reason are new.",
+      "rejected": [
+        {
+          "option": "New `ItemEnd::Refused`",
+          "why": "Needs matches in `finish`, `attempts` and the concurrent path, with the same effect as Held."
+        }
+      ]
+    },
+    {
+      "choice": "New `JobLine.reading_hold: Option<String>` for status, computed from invocation records; not the existing `JobLine.hold`.",
+      "reason": "Quoted meaning of `JobLine.hold` (status.rs:94-99): 'environment: low disk: 3.0 GB free, 10.0 GB required for a proposed job whose dispatch was held for lack of disk space, or for an interrupted job held for it after its candidate was built'. It is filled from `crate::disk::read_any_hold` (status.rs:1141) and display.rs:1070-1075 words it '(still queued)' / 'next drain resumes it from its kept candidate'. A refused reading is a different cause with different next steps. `JobLine.on_hold` (status.rs:104-110) is the person's `athena hold`, also different.",
+      "rejected": [
+        {
+          "option": "Put the refusal text in `hold`",
+          "why": "The meaning differs and the display text would be wrong."
+        },
+        {
+          "option": "Store a new hold record",
+          "why": "Out of scope (no record added; records validation untouched) and the invocation record already holds rule and text (records.rs:727-744)."
+        }
+      ]
+    },
+    {
+      "choice": "Brief change as a core-side section appended by `reader_brief_with_rules`; the 14-line `READING_RULES` list in athena-context (reader.rs:287-310) is left as is. `RULE_TEXTS` has 16 entries: the 14 `step!` names, `check_reading_size` and `other`.",
+      "reason": "The deliverables are core files. The list holds one short line per rule, capped at 220 bytes by a test (briefs.rs:4672), and has no Timeline, history-fixture, outcome-state, boundary or reference lines. Core can call `reader_brief` (core depends on context) and `read_once` (reading.rs:619) is its only caller. Rules recorded as `ReadingRefusal.rule`: the 14 names from `refusing_check` (checks.rs:535-551); `check_reading_size` from `build_reading` (reading.rs:822-831, text from 373-401); and `other` for every remaining `build_reading` failure (reading.rs:744-747, 788-806, 820, 861-863, 939-942). The drift test reads `include_str!(\"reading/checks.rs\")` for the `step!(check_...` names and the production part of `include_str!(\"reading.rs\")` (before the single `#[cfg(test)]` at reading.rs:1531) for every `rule: \"...\"` literal, adds `OTHER_READING_RULE`, and requires the names of `RULE_TEXTS` to equal that union. The doc comment of `NamedRefusal` (reading.rs:236-237) gains one sentence saying a new rule name needs a `RULE_TEXTS` entry.",
+      "rejected": [
+        {
+          "option": "Drift test over the `step!` lines only, with a single 'build_reading' entry",
+          "why": "A brief without the reading-size text would still pass criterion 4."
+        },
+        {
+          "option": "Add `rule_texts` to `ReaderInputs` in athena-context",
+          "why": "Not a deliverable and changes ~40 test constructors in briefs.rs."
+        },
+        {
+          "option": "Edit reader prompt files",
+          "why": "Out of scope; no token headroom (reader set 1998 of 2000 in docs/system-facts.md)."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the hold branch of `run_job` (drain.rs:1671-1709) and `RealSteps::read` (4623-4674), one line per exit. [success: runnable reading] unchanged, goes on to `self.steps.run` at 1719; state: job dispatched. [refused twice, NEW] outcome 'reading refused twice', reason = full text, note 'item X is held: ...', `RunStep::Held` → `ItemEnd::Held` (1986) → `finish` pass_over 'held: <reason>' (2761); state: job proposed, no reading, two refused reader invocations; read next by `batches_for` (this run's tried set, so no second attempt), by `scan_jobs` (status), and by the next drain, which lists the proposed unread request as queued work (drain.rs:121-132) and reads it once more. [one refusal, then accepted] `p.reading` is Some, runnable: success. [first refused, second run could not start] reading.rs:570-576 returns only the first invocation, so the last invocation is attempt 1: no prefix → Unread (1701) → second attempt → Skipped (1994-2000), unchanged. [reader failed or returned nothing] the invocation has no `reading_attempt` (reading.rs:695-710): Unread → Skipped, unchanged (tests/drain.rs:4220). [declined or no capability, no error] `(_, error, _)` arm, Failed at 1704, unchanged. [BudgetShort before the reader] `Read.held` → outcome 'budget short', Held (1679-1687), unchanged; it cannot fall between the two runs of one read, because `preflight` runs once before the first (reading.rs:1215) and the second run only calls `check_budget` (reading.rs:598), whose error is the 'could not be run again' case above. [error from `athena.go`: job locked or records unreadable] `Read { job: None }` → Failed, unchanged. [retry source `ReadOf::Retry`] `athena.retry` makes a new proposed job; a refusal twice holds the item; the next drain reads the retry job as unread queued work (drain.rs:133-137). [interrupt] `stop_requested` is asked before every read (1958); a hold is not an interrupt and sets no stop. [real budget shortage] `ItemEnd::Budget` (1982, 2736-2742) still ends the run as 'budget spent' when spent + the next call's cap exceeds the total; it is no longer reached by the held item's second read. [read-ahead] a made-ahead read whose error has the prefix is not stored (drain.rs:3005-3010); the item is read at its turn and then held. [max_concurrency above 1] same `Drain::work`/`finish`; Held sets no stop, and the next item's start no longer ends the run on a sibling's caps (decision 11).",
+      "reason": "The brief requires every exit of a changed stage to be tabulated; the table is this text, each line naming the file:line handling it, the state left and the code that reads it next.",
+      "rejected": []
+    },
+    {
+      "choice": "No refusal rule is added or changed, so no replay share and no new corpus case. The new classification works on stored invocation attempts; its input forms are unit tests in reading.rs: (a) attempt 1 refused, attempt 2 refused → held; (b) attempt 1 refused, attempt 2 accepted → reading exists, not held; (c) attempt 1 refused and the second run could not start (reading.rs:570-576) → last invocation is attempt 1, not held; (d) reader failed or returned nothing → `reading_attempt` None (reading.rs:695-710), not held; (e) invalid reader output refused twice → rule 'other' (reading.rs:744-747), held; (f) accepted first time → no refusal; (g) a later `athena correct` read that is accepted, or whose latest invocation is attempt 1, replaces the earlier twice-refused one (latest by `seq`) → not held.",
+      "reason": "The corpus (crates/athena-core/tests/refusal_corpus.rs) covers only `refusing_check` inputs: timing cases at lines 154-158 and 161 (group ids) and 603-727 ('timing-claim-with-figure', 'timing-claim-speed-up-the-tests-star-bullet', 'timing-claim-reduce-ci-wait-numbered-part', 'timing-claim-delayed-and-speeds-up', 'timing-claim-timeline-without-durations', 'timing-claim-docs-reading', 'timing-claim-refusal-rule-declaration-exempt'). None covers invocation-record classification. The Timeline error text is not edited (only `PART_NAMES` is hoisted to a module const with the same strings), so those cases stay valid. `cargo test -p athena-core --test refusal_corpus` is run by the producer and the verifier as a guard; I cannot run it and cite no result.",
+      "rejected": [
+        {
+          "option": "Make `check_timing_claim`'s error call the new text builder",
+          "why": "Risks changing wording the corpus and reading.rs:8773-8782 assert, and the doc-comment extraction at refusal_corpus.rs:3527-3539 needs the doc block directly above the fn."
+        }
+      ]
+    },
+    {
+      "choice": "Demonstration 2 on the real serial drain uses reader cost 1.00 per run for the first request, budget 55.00, target rating 5, and asserts `Stop::QueueEmpty`.",
+      "reason": "Computed, not assumed. `Fixture::new()` is `Fixture::with_config(&test_config())` (tests/common/mod.rs:127-129), which strips `[job_plan]` (tests/common/mod.rs:19-31, 41-44), so `Config::budget_required` (athena-data config.rs:936-942) is reader 2.00 + run (producer 10.00 + verifier 5.00) = 17.00 and `preflight` (reading.rs:502-515) binds only above 33.00 spent on one job; two reader runs spend 2.00. Drain caps are read 2.00 and run 50.00 (`RealSteps::caps`, drain.rs:4487-4494), so one item needs 52.00 (`Budget::fits`, drain.rs:366). Unchanged drain: item 1's two reads spend 2.00, its second attempt fits (54 ≤ 55), two more runs bring spend to 4.00, then Skipped, and item 2 needs 56 > 55 → `ItemEnd::Budget` → `Stop::BudgetSpent`. Changed drain: held at 2.00, item 2 needs 54 ≤ 55. Every fake agent call costs `Scenario.cost` 0.01 (tests/common/mod.rs:503, applied at 731) except the wrapper's 1.00 reader runs of the first request, so item 2's read, producer, verifier and source calls add under 0.10 (estimate from the count of calls, not measured; the test asserts `spent_usd < 5.0`). After landing, `rate()` needs `caps.rate` 5.00 to fit (drain.rs:2524): about 2.1 + 5.00 ≤ 55. The rated scenario's audience gives 4 (tests/drain.rs:6185-6188); the limits use target 5 (as `work_everything`, tests/drain.rs:4918-4923), so the rating does not meet the target and the run ends `Stop::QueueEmpty`. The sibling test asserts `TargetMet` only because it uses `limits(100.0)` with target 4 (tests/drain.rs:332-337, 4263-4264). The test also asserts no job line has outcome 'budget short'. The producer runs it on the unchanged drain first to see it fail, and corrects the figures if a measured cost differs.",
+      "rejected": [
+        {
+          "option": "Assert `Stop::TargetMet`",
+          "why": "Needs target 4, which the rated scenario meets; target 5 keeps the run ending on an empty queue and makes the stop reason independent of the rating."
+        },
+        {
+          "option": "5.00 per reader run and budget 70.00",
+          "why": "Leaves the job-level reserve unstated; 1.00 per run keeps it far from binding."
+        }
+      ]
+    },
+    {
+      "choice": "The new rule texts are written for the brief, not copied from the check doc blocks, and must be safe for scripted readers: no line starting with '#' or '>' or 'Job ', no 'try again on ', no 'first demo study', 'second demo study', 'make it better', '## Sent back', and no token shaped like a job id (8 digits, '-', 6 digits, '-'). A test checks `RULE_TEXTS` and `timing_rule_text()` for each.",
+      "reason": "Reader-prompt matchers found by Grep over crates/: `spec.user_prompt.split_once(\"try again on \")` (athena-core run/tests.rs:2519, 3504, 11101); the fake reader's `section(&spec.user_prompt, \"# Request\")` and `\"# Previous result and change scope\"` (athena-agent fake.rs:225, 241), where `section` (fake.rs:151-165) stops at any line starting with '#' and `Job <id>:` lines are read at fake.rs:244; `user_prompt.contains(\"make it better\")` (tests/drain.rs:3975), `contains(\"first demo study\")` (tests/drain.rs:4090, 4208; tests/job_plan.rs:155). The new section sits after '# Request (verbatim)' (reader.rs:379), so the fake reader's first match is unchanged. The check doc blocks quote job ids (surveys.rs:915-917), which is why the texts are written fresh.",
+      "rejected": [
+        {
+          "option": "Copy each check's doc block into the brief",
+          "why": "Doc blocks cite job ids and root-cause history the reader does not need, and would trip the matchers above."
+        }
+      ]
+    },
+    {
+      "choice": "A held item is read again once by each later drain; no hold record is written.",
+      "reason": "The existing persistent mechanism is the person's hold: `athena hold` appends a `HoldRecord` (job, n, at, state; no reason field) through `set_hold`/`append_hold` (reading.rs:1043-1100), `JobRecords::on_hold` (store.rs:131-138) reads it, `JobLine.on_hold` shows it (status.rs:104-110) and the drain skips such an item (drain.rs:4396). It needs a person to run `athena release`, makes the drain write a records commit on its own, and carries no refusal text. A reading rule can change between runs and a request can be corrected, so one re-read per drain is cheaper than a stuck item. Status shows the reason meanwhile.",
+      "rejected": [
+        {
+          "option": "Write an `athena hold` record when a reading is refused twice",
+          "why": "Needs a person to release it, writes records, has no field for the reason."
+        }
+      ]
+    },
+    {
+      "choice": "The status text is clipped with the existing `crate::truncate_at_word(&flat, 300)` (athena-core lib.rs:324), where `flat` is the text with whitespace collapsed. No new clipping helper.",
+      "reason": "`truncate_at_word` is `pub` in athena-core and already used by `evidence_labels::one_line` (evidence_labels.rs:132-135). The drain job line keeps the full text; only status clips.",
+      "rejected": [
+        {
+          "option": "Add `clipped_one_line` to status.rs",
+          "why": "Duplicates `truncate_at_word`."
+        }
+      ]
+    },
+    {
+      "choice": "Fix the stop where it starts as well: replace the entry check of `run_job` (drain.rs:1620-1634) with `Drain::reserve(needed, item) -> Option<RunStep>`, which waits when the miss is only other calls' held caps. Add `Budget::covers(cap)` = spent + cap ≤ total + 1e-9 (the same tolerance as `fits`, drain.rs:366-368). New variant `RunStep::Stop` (matched only in `attempts`, drain.rs:1981-2019) → `ItemEnd::Stop`. New `State.worker_lost` (State literal at drain.rs:2612-2650, one site) set by one panic-only guard type `LostOnPanic { state, wake }` whose `Drop` locks the state and sets `worker_lost` only when `std::thread::panicking()`, then wakes all (the same shape as `FlagOnDrop`, drain.rs:1335-1346). The guard is created as the first statement of BOTH threads that hold caps: `take_until_done` (drain.rs:2783) and `read_ahead_pump` (drain.rs:2928). Hold sites (every `budget.hold`, read from `grep`): `run_job` entry 1633 and run cap 1659, the re-check cap 1849, `rate` 2527 and the source check 2571 all run on a worker inside `take_until_done` → `work` → `attempts`/`finish`; 2949 (read cap) and 2988 (plan cap) run on the pump thread, held across `steps.read` and `steps.plan_ahead`; `prepare` (2155, 2292) only adds cost and holds nothing. `reserve` reads `worker_lost` only in its waiting branch, so a start that fits is as before. Exit table of `reserve`, one line per exit: [fits] `started`+1, `begun` insert, cap held (as 1631-1633 today); state: cap held until 1653 releases it; read next by the other workers' `fits` and `covers`. [stop already set by another worker] `RunStep::Ended` (as 1622-1624) → `ItemEnd::Idle` (1984) → `finish` pass_over 'run ended first: another job ended the run' (2751); nothing held, nothing begun. [job limit] `RunStep::JobLimit` (as 1625-1627) → 1983 → `finish` sets `Stop::JobLimit` (2743-2746). [real shortage: spent + needed > total, with or without calls in flight] `RunStep::Budget` (as 1628-1630) → `ItemEnd::Budget` (1982) → `finish` pass_over + `Stop::BudgetSpent` (2736-2742); item stays queued. [shortage only because calls in flight hold caps: fits false, covers true] NEW: nothing held by this worker, nothing counted, `pause` (20 ms, drain.rs:2813-2818) and re-check from the top; every release by another worker is read by this poll; `held` is greater than 0 here because with held 0 `fits` and `covers` are equal. [stop requested while waiting] `steps.stop_requested()` is asked outside the lock on each pass (the file's rule: no lock across a Steps call, drain.rs:2925-2926) → `RunStep::Stop` → `ItemEnd::Stop` → `finish` pass_over 'run ended first: stop requested' + `Stop::Requested` (2747-2750); nothing held. [a worker panicked while holding caps] its `LostOnPanic` sets `worker_lost`; a waiting `reserve` returns `RunStep::Ended` → Idle; the panic reaches the caller when `thread::scope` in `run_batches` ends (2876-2880), as the module text says (drain.rs:82-83: 'the drain ends with the panic once the other workers have finished'); without the guard a leaked hold would make the waiter wait forever. [the read-ahead thread panicked while holding a read or plan cap] (answers finding 1) NEW: `read_ahead_pump`'s own `LostOnPanic` sets `worker_lost` (the existing `FlagOnDrop` sets only `pump_gone`, drain.rs:2930-2934, which never frees a hold); a waiting `reserve` returns `RunStep::Ended`, the batches finish, and the panic reaches the caller when the outer `thread::scope` in `run_parallel` ends (2855-2865). [serial `drain`, and `drain_concurrent` with one worker and `read_ahead() == 0`] held is zero whenever a call is about to start (drain.rs:350-352), so `fits` equals `covers` and the loop never waits: byte-for-byte the old behavior. [one worker with read-ahead on] (answers finding 2) only a `Steps` whose `read_ahead()` is above 0 gets here (`run_parallel` at 3044-3047): the test `World` and any future wiring; `RealSteps` does not override it (trait default 0 at drain.rs:689; drain.rs:99-100 'The real steps do not turn this on yet'; the config key `[drain.pipeline] read_ahead` of config.rs:131/169 is validated at 835 and read by nothing in crates/athena-cli), so live single-worker runs are unchanged. For such a `Steps`, an entry miss that exists only because the pump holds a read or plan cap now waits for that read to end (it ends by itself or panics into the guard) instead of ending the run as 'budget spent'; a real shortage still ends it. The same miss in other places is left as it is: the post-read `room` check (1657) is not reachable from a sibling's holds, because entry reserved read + run for each job and a read costs at most its cap, so it fires only when a read cost more than its cap, which is real shortage; `rate()` (2524) and the source check (2565) need 5.00 and `check_cap`, which fit beside a 50.00 sibling hold in a 100.00 budget; the re-check cap (1840) and the read-ahead pump (2901, 2986) wait or skip already.",
+      "reason": "BRIEF.md:1139: 'it stopped the same way with $0.39 of $100 spent. Every drain run since the resume ended as \"budget spent\" right after one request's reading was refused twice'. Two extra reader runs cannot account for that. Live athena.toml sets `max_concurrency = 2` (line 205) and caps reader 2.00, job 50.00 (lines 44-47); a sibling holding its run cap (50.00) leaves 0.39 + 50 + 52 = 102.39 > 100 for the refused item's second attempt, and, after the hold, for the next item's first attempt. Holding the item removes the second read; waiting removes the stop that is the same under any item; real shortage keeps `Stop::BudgetSpent`. Waiting is safe: a waiting worker holds nothing, calls it waits on (reads, runs, ratings, a pump read) end by themselves or panic into a guard, and a waiting item is not `begun`, so the read-ahead pump yields to it (drain.rs:2895-2901). No cycle: a waiter holds no cap and is not in the landing line (only workers whose run passed join it), and the run cap is released (1722) before landing, so nothing a waiter waits on can wait on it.",
+      "rejected": [
+        {
+          "option": "Return a new deferred end and pass the item over for this run",
+          "why": "Every item of the batch would be passed over in turn while the sibling runs; waiting loses nothing."
+        },
+        {
+          "option": "Ignore held caps in the entry check",
+          "why": "Removes the overspend guard the module text promises (drain.rs:79-81) and the existing test jobs_side_by_side_hold_their_caps."
+        },
+        {
+          "option": "Only hold the refused item",
+          "why": "The next item's start still misses beside a sibling and ends the run as 'budget spent' with almost nothing spent."
+        },
+        {
+          "option": "A guard only in `take_until_done` (the round-3 plan)",
+          "why": "The pump holds the read cap (2949) and plan cap (2988) across `steps.read` and `plan_ahead`; if either panics, only `pump_gone` is set (2930-2934) and the hold stays, so a waiter would wait forever and the scope never closes."
+        },
+        {
+          "option": "A separate `pump_lost` flag that `reserve` also checks",
+          "why": "A second field and a second check for the same effect; one `worker_lost` set by one guard type in both threads is smaller."
+        },
+        {
+          "option": "Release the caps a panicking thread held, in the guard",
+          "why": "The call's real cost is unknown after a panic; freeing its cap would let siblings overspend, which is the guarantee the wait keeps. Ending the waiters is the safe move, and the drain ends with the panic anyway."
+        },
+        {
+          "option": "Bound the wait with a timeout",
+          "why": "An arbitrary limit that would hide a lost thread and end a legitimate wait on a long run (a run lasts minutes)."
+        }
+      ]
+    },
+    {
+      "choice": "One existing test encodes the stop this part removes and is changed: tests/drain.rs:8809 `jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget` (budget 2.0, caps 0.2/1.0/0.3, `Shared` read 0.1, run 0.5, rating 0.2: tests/drain.rs:8338-8339). Its budget becomes 1.5, with the same three assertions (peak 1, `Stop::BudgetSpent`, spent ≤ budget, one landed): worker two waits (0 + 1.2 ≤ 1.5), a ends with spent 0.6, 0.6 + 1.2 > 1.5 is a real shortage, so the stop is `BudgetSpent`. A new sibling test `jobs_side_by_side_that_fit_one_after_the_other_wait_for_room_and_both_land` uses budget 2.2: worker two waits, then fits (0.6 + 1.2 ≤ 2.2), both land, peak 1, spent ≤ 2.2, stop `QueueEmpty` (rating 2 < target 4).",
+      "reason": "At 2.0 the new behavior is a race: after a lands, a's rating needs 0.6 + b's hold 1.2 + 0.3 = 2.1 > 2.0 (drain.rs:2524), so the stop depends on which worker is first. 2.2 is the one value where both entry checks miss beside a sibling (1.2 + 1.2 > 2.2 and 1.1 + 1.2 > 2.2), the serial path fits (0.6 + 1.2) and the rating fits (0.6 + 1.2 + 0.3 = 2.1 ≤ 2.2), so the outcome does not depend on timing.",
+      "rejected": [
+        {
+          "option": "Keep 2.0 and assert either stop",
+          "why": "A test that accepts both outcomes shows neither."
+        }
+      ]
+    },
+    {
+      "choice": "The tests that make a thread die while a worker waits are direct tests of one `Drain` (built with `Drain::new(&world, &Quiet, caps, limits(..))`), not full `drain_concurrent` runs: the panicking call and the waiter are started on scoped threads in an order the test fixes by waiting for a log entry. The waiter runs `run_job` through a helper that reports the step name within 10 s and, on a timeout, calls `d.set_stop(Stop::Requested)` so the scope can close, then returns 'hung'; the dying thread is joined and its `Err` asserted. `RunStep` has no `Debug`, so the helper maps a step to a name.",
+      "reason": "In a full run the order of two workers that pop items one after the other is a race (either may reach `reserve` first), and the read-ahead thread reads only while every running-batch item has begun (`pick_ahead`, drain.rs:2895-2901) so a waiter beside a pump hold needs a particular interleaving the `World` cannot force. The direct form calls the production methods (`read_ahead_pump`, `take_until_done`, `run_job` → `reserve`) and fixes the order: wait for 'read c' (the pump holds its cap before it logs the read: 2949 then 2964) or 'start s' (the worker holds its run cap before `run`: 1659 then 1719). A failure is an assertion, not a hang. The test module is a child of the drain module, so it reaches private methods and `State` (as the stop test already needs).",
+      "rejected": [
+        {
+          "option": "Full `drain_concurrent` runs with a panicking World",
+          "why": "Which worker is first is a race, so the test might not make anyone wait; it could pass without showing the guard."
+        },
+        {
+          "option": "No test for the read-ahead thread",
+          "why": "That is the gap the finding names: the guard there is new code."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Hold: add `pub const READING_REFUSED`; in `RealSteps::read` prefix the error when `refused_twice` holds; in `run_job` turn a read whose error starts with the prefix into outcome 'reading refused twice', a note and `RunStep::Held`; show the reason on the progress line (`push`). Wait: add `Budget::covers`, `Drain::reserve` (replacing the entry block of `run_job`), `RunStep::Stop` (matched in `attempts`), `State.worker_lost`, and the panic-only guard `LostOnPanic` created at the top of both `take_until_done` and `read_ahead_pump`. Docs: module bullet after the 'two attempts that did not land is held' bullet, reworded lines 126-128 paragraph, one sentence in the Concurrency bullet, doc comments of `RunStep::Held`, `ItemEnd::Held`, `JobLine.outcome` and `run_job`. Tests in the `read_ahead_tests` module: `World` gains `caps`, `refused_twice`, `panicking_run`, `panicking_read`; the tests of demonstration 2 (ii)-(iv) with a 10 s helper that runs `run_job` on a scoped thread; a stub test that a prefixed error gives Held with no Stop and the next item runs, and an unprefixed one still gives Unread then Skipped; `Budget::covers` unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `refused_twice`, `job_refused_twice`, `RULE_TEXTS` (16 entries), `reader_brief_with_rules`, use it in `read_once` (line 619), a sentence on `NamedRefusal`'s doc; unit tests for input forms (a)-(g), the brief, the drift test and prompt safety.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/surveys.rs",
+      "action": "modify",
+      "purpose": "Hoist the local `PART_NAMES` of `check_timing_claim` to `pub(super) const TIMELINE_PART_NAMES` (same strings) and add `pub fn timing_rule_text()` (the full Timeline rule); leave the `bail!` text, signature and doc block untouched.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add `JobLine.reading_hold`, set `None` in `job_line`, fill it in `scan_jobs` for proposed jobs; unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Print `reading_hold` in `plan_suffix`; add the field to the two test `JobLine` literals; a test for the rendered text.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add the real-drain tests of demonstrations 1, 2 (i) and 3 with the Timeline-refusing wrapper; update the test at 4449 to the held outcome; in the `parallel` module change `jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget` to budget 1.5 and add `jobs_side_by_side_that_fit_one_after_the_other_wait_for_room_and_both_land` at 2.2.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New entry under Unreleased / Changed for the hold, the wait for in-flight caps (with the guard for a thread that dies), the status display and the brief change.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "1. In crates/athena-core/src/reading.rs add `pub fn refused_twice(inv: &Invocation) -> Option<&ReadingRefusal>` (role Reader, `reading_attempt.attempt == 2`, refusal Some) and `pub fn job_refused_twice(job: &JobRecords) -> Option<&ReadingRefusal>` (the reader invocation with the highest `seq`, passed through `refused_twice`). Unit tests for forms (a)-(g) of decision 6, built with Invocation records as in status.rs `reading_rule_tests` (status.rs:3921-3985).",
+    "2. In crates/athena-core/src/reading/surveys.rs hoist the local `PART_NAMES` (surveys.rs:974-980) to `pub(super) const TIMELINE_PART_NAMES` with the same strings, and add `pub fn timing_rule_text() -> String` right after `TIMELINE_EXAMPLE` (above the doc block of `check_timing_claim`): when the rule applies (the three trigger forms and the reading-check exemption), the five parts from `TIMELINE_PART_NAMES`, the stage order 'reading, planning, producer, checks, verifier, landing and rebuild', that `athena status` prints the medians, 'unchecked estimate', and `TIMELINE_EXAMPLE`. Written fresh, with no job ids. Do not touch the `bail!` text, the signature or the doc block (refusal_corpus.rs:3527-3539 reads that block).",
+    "3. In reading.rs add `RULE_TEXTS` (a function returning `Vec<(&'static str, String)>` or a `LazyLock`; a plain `const` cannot hold `timing_rule_text()`), one entry per name: the 14 `step!` names of checks.rs:535-551 (`check_prior_result_and_scope`, `check_criteria_evidence`, `check_code_survey`, `check_history_fixture`, `check_records_measure`, `check_timing_claim` (from `timing_rule_text`), `check_design_existing_code`, `check_governance_coverage`, `check_outcome_state`, `check_environment_reach`, `check_defined_terms`, `check_scope_limit`, `check_boundary_and_repo_files`, `check_reading_references`), `check_reading_size` (from reading.rs:373-401) and `other` (the `build_reading` failures listed in decision 4). The producer reads each check's doc comment and error text and writes each text from them. Add `reader_brief_with_rules(inputs: &ReaderInputs) -> String`: call `athena_context::reader_brief`, insert '# Full text of the reading rules' before '# Repository top level\\n' (append before the closing line if the marker is missing; a test asserts the marker is found). Change `read_once` (reading.rs:619) to call it. Add the sentence to the `NamedRefusal` doc. Tests (prefix `the_reader_brief_carries_the_full_text_of_every_refusing_rule`): brief content; drift over `step!` lines, `rule: \"...\"` literals before `#[cfg(test)]` and `OTHER_READING_RULE`; prompt safety; the prompt seen through the fake driver; `timing_rule_text()` holds each `TIMELINE_PART_NAMES` entry and `TIMELINE_EXAMPLE`. Keep banned words and email-like text out of every text.",
+    "4. In crates/athena-core/src/status.rs add `#[serde(skip_serializing_if = \"Option::is_none\")] pub reading_hold: Option<String>` to `JobLine` with a doc comment saying it is a reading refused twice, not `hold` (disk) and not `on_hold` (person); set `None` in `job_line` (910-922); in `scan_jobs` (1115-1155), for `state == \"proposed\"`, set `line.reading_hold = job_refused_twice(job).map(...)` to `format!(\"reading refused twice by {rule}: {text}\")` with the text's whitespace collapsed and clipped by `crate::truncate_at_word(&flat, 300)`. Tests named `reading_hold_...`: refused twice → Some with rule and text; accepted second read, latest attempt 1, a later accepted invocation, a job not proposed → None.",
+    "5. In crates/athena-cli/src/display.rs `plan_suffix` (1060-1083) add the part ` · {reading_hold} (held; the next drain reads it again)` between `hold` and `retried`. Add `reading_hold: None` to the two test `JobLine` literals (near 2692 and 2779). Add the test `reading_hold_is_shown_in_the_status_line` for the exact string and for the unchanged None case.",
+    "6. In crates/athena-cli/src/drain.rs (hold) add `pub const READING_REFUSED: &str = \"reading refused twice\"`. In `RealSteps::read` (4653-4660), when `p.reading.is_none()` and `p.invocation.as_ref().and_then(refused_twice)` is `Some(r)`, set `error: Some(format!(\"{READING_REFUSED} ({}): {}\", r.rule, p.reader_error.clone().unwrap_or_else(|| r.text.clone())))`. In `run_job`, after the `read.held` branch (1679-1688) and before the `unread` computation (1692), add: if `read.job.is_some()` and the error starts with `READING_REFUSED`, set `line.outcome = READING_REFUSED.into()`, note `item <id> is held: <one_line(reason)>`, `self.push(line)`, return `RunStep::Held`. In `push` (1516) show the reason for outcome `READING_REFUSED` as for 'not read'.",
+    "7. In drain.rs (wait) add `Budget::covers(&self, cap) -> bool { self.spent + cap <= self.total + 1e-9 }` next to `fits`. Add `State.worker_lost: bool` (literal at 2612-2650, `false`) and a `LostOnPanic<'a> { state: &'a Mutex<State>, wake: &'a Condvar }` guard next to `FlagOnDrop` (1335-1346) whose `Drop` runs only `if std::thread::panicking()`: lock the state (poison-tolerant), set `worker_lost = true`, `notify_all`. Create it as the first statement of `take_until_done` (2783) and of `read_ahead_pump` (2928, before the existing `FlagOnDrop`). Replace the entry block of `run_job` (1620-1634) with a call to the new `Drain::reserve(&self, item, needed) -> Option<RunStep>` that loops: under the lock return `Ended` when `stop` is set, `JobLimit` when `started >= max_jobs`, and when `fits(needed)` do `started += 1`, `begun.insert`, `hold(needed)` and return None; when `!covers(needed)` return `Budget`; otherwise (waiting branch) return `Ended` if `worker_lost`, else drop the lock, return `RunStep::Stop` if `self.steps.stop_requested()`, then `pause` once and loop. Add `RunStep::Stop` with `RunStep::Stop => return ItemEnd::Stop` in `attempts` (1981-1986). Update the docs named in demonstration 6.",
+    "8. In drain.rs's `read_ahead_tests` module extend `World` (6168-6310; one literal at 6199): `caps: Caps` (default 0.5/1.0/0.5 as `caps()` returns today, 6313-6319) with `with_caps`; `refused_twice: BTreeSet<String>` with `refusing_twice(item)` (its `read` returns the prefixed error with `job: Some(item)`, cost 0.1, `runnable: false`); `panics_in_run: BTreeSet<String>` with `panicking_run(job)` (its `run` logs 'start <job>', sleeps 300 ms, panics); `panics_in_read: BTreeSet<String>` with `panicking_read(item)` (its `read` logs 'read <item>', sleeps 300 ms, panics). Add a helper that runs `d.run_job(..)` on a scoped thread, waits up to 10 s on a channel, returns a name for the `RunStep` ('ended', 'stop', 'budget', ...) or 'hung' after calling `d.set_stop(Stop::Requested)` so the scope can close. Add the stub tests (prefix → Held with no Stop and the next item runs; no prefix → Unread then Skipped), the `Budget::covers` unit test, and the tests of demonstration 2 (ii)-(iv): the refused-beside-a-sibling drain, the wait test, the 52.00 shortage test, the stop-while-waiting test (`world.log(\"end z\".into())`), the panicking-worker test and the panicking-read-ahead test. First run the new tests against the unchanged drain.rs production code to see them fail (they need the World additions only), then make them pass.",
+    "9. In crates/athena-cli/tests/drain.rs add the wrapper script (a helper like `reader_fails_for_first_request`, tests/drain.rs:4201), the tests of demonstrations 1, 2 (i) and 3 (`a_reading_refused_twice_by_timeline_is_held_and_the_next_item_runs`, `a_reading_refused_twice_does_not_end_the_run_as_budget_spent`, `reading_hold_shows_in_status_and_the_drain_report`), update the test at 4449 as in demonstration 5, change tests/drain.rs:8809 to budget 1.5 and add the 2.2 test (decision 12). First run the demonstration 1 and 2 tests against the unchanged drain.rs to see them fail, then make them pass.",
+    "10. Grep before finishing: `user_prompt.contains(`, `user_prompt.split_once(`, `user_prompt.starts_with(`, `user_prompt.lines()` and `section(&spec.user_prompt` across crates/*/src and crates/*/tests, and compare each matched string with the new rule texts (the list found while planning is in decision 8); adjust a text's wording if one matches.",
+    "11. Add the CHANGELOG.md entry under `## [Unreleased]` / `### Changed`: root cause (including BRIEF.md:1139), the fix with function names, what the drain, status and brief do, limits (re-read once per later drain, no hold record, 20 ms poll, a thread that dies ends the wait, live read-ahead is off so the pump guard matters only for a `Steps` that turns it on, brief size measured by the producer and labelled an estimate until then, replay share 0% because no rule is added) and the test names.",
+    "12. Run `cargo fmt --all`, `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core --test refusal_corpus` and `cargo test -p athena-cli -- as_budget_spent for_room`; fix what fails. The `docs/system-facts.md` budget lines must not change (no prompt file is edited)."
+  ],
+  "risks": [
+    {
+      "risk": "The reported stop may not come from the cause the plan fixes. I could not read the failed run's log or confirm that `max_concurrency` was 2 at that time. The evidence is BRIEF.md:1136-1139: the $100 run 'stopped the same way with $0.39 of $100 spent', 'right after one request's reading was refused twice'. Two extra reader runs cannot do that, and a serial drain cannot reach it (held caps are zero at call start, drain.rs:350-352). The reachable cause is the entry check at drain.rs:1628 beside a sibling with a held cap: 0.39 + 50 + 52 > 100 (athena.toml:44-47, 205).",
+      "mitigation": "The plan fixes both causes visible in code, and pins each by its own test on the unchanged drain first: the hold (demonstration 1 and 2 (i), serial) and the wait (demonstration 2 (ii)-(iii), two workers, live caps, 100.00 budget, under 1.0 spent). A real shortage still ends the run as 'budget spent' (the 52.00 test). If the live run still stops, its job lines and notes show which check did, because the hold and the wait have different outcomes and notes."
+    },
+    {
+      "risk": "A waiting worker could wait forever if a thread that holds a cap dies. Two kinds of thread hold caps: workers (run_job 1633/1659, re-check 1849, rate 2527, source check 2571) and the read-ahead thread (read cap 2949, plan cap 2988, held across `steps.read` and `plan_ahead`). The round-3 guard covered only workers; a pump panic left its hold and only set `pump_gone` (2930-2934), so a waiter would poll forever and the scope in `run_parallel` (2855-2865) would never close. A person's stop request could also be missed while waiting.",
+      "mitigation": "`LostOnPanic` is created at the top of `take_until_done` and of `read_ahead_pump` and sets `worker_lost` only while unwinding; a waiting `reserve` returns `RunStep::Ended`, so the batches finish and the panic reaches the caller when the scope ends (module text drain.rs:82-83). `reserve` asks `steps.stop_requested()` on every pass outside the lock and returns `RunStep::Stop`. Tests: `a_wait_for_room_ends_when_a_stop_is_asked`, `a_worker_that_panics_does_not_leave_a_waiter_hanging_for_room`, `a_read_ahead_that_panics_does_not_leave_a_waiter_hanging_for_room`, each through the 10 s helper so a failure is an assertion, not a hang."
+    },
+    {
+      "risk": "With one worker and a `Steps` that returns a read-ahead window above 0, an entry miss that used to end the run now waits for the pump's read; the round-3 plan called the single-worker path unchanged without saying so.",
+      "mitigation": "Read from code: `RealSteps` does not override `Steps::read_ahead` (only the trait default 0 at drain.rs:689 and the test `World` at 6449 exist in crates/), the module text says the real steps do not turn it on (drain.rs:99-100), and `[drain.pipeline] read_ahead` (config.rs:131/169) is read by nothing in crates/athena-cli, so live single-worker runs take `run_serial` and are unchanged. For a `Steps` with a window the wait is the correct outcome (the read ends by itself or panics into the guard); the existing read-ahead tests (src/drain.rs:6634-6990) run in the full suite and are listed as dependents. If the key is wired later, the guard and the pump test already cover it."
+    },
+    {
+      "risk": "The wait serializes jobs that the budget cannot hold side by side (with a 100.00 budget and 52.00 per start, two workers run one job at a time). That is slower than an early stop but not wrong: the old behavior ended the whole run.",
+      "mitigation": "This is the guard the module text describes ('jobs side by side cannot overspend', drain.rs:79-81) kept, not weakened; peak concurrency and spend are asserted in the 1.5 and 2.2 tests. A larger `--budget` lets both run at once."
+    },
+    {
+      "risk": "The test at tests/drain.rs:4449 and the one at 8809 encode the old behavior and must change; editing them could mask a wider regression.",
+      "mitigation": "Only those two change, each with a comment saying why, and the changed 8809 keeps its three assertions at a budget where the shortage is real. `a_reader_that_gives_no_reading_is_read_once_more_then_skipped_with_its_error` (4220) and the re-read test (4298) stay untouched, so the 'no reading twice' path is still guarded."
+    },
+    {
+      "risk": "The brief grows by 16 rule texts per reader run (estimate: 8-12 KB; not measured), raising read cost slightly, and a text could trip a scripted prompt matcher.",
+      "mitigation": "Each text is one short paragraph written from the check's error text and trigger conditions; the section is added only in `read_once`; the producer measures the byte count and states it in the changelog; the prompt-safety test and the full suite guard the matchers listed in decision 8. The brief is outside the always-loaded prompt-set budgets."
+    },
+    {
+      "risk": "Status could show a stale hold after the request is corrected and read again.",
+      "mitigation": "`refused_twice` requires attempt 2 with a refusal on the latest reader invocation by `seq`, and `scan_jobs` limits the field to state 'proposed'; tests (b), (c), (g) and the status test cover a later accepted read and a later correction."
+    },
+    {
+      "risk": "A refusal text quotes the request or the reading, so status could show unredacted text, and the Timeline text is about 900 characters.",
+      "mitigation": "Status uses the stored redacted copy (`ReadingRefusal.text`, redacted at reading.rs:761-763) and clips it to 300 characters with `truncate_at_word`; the drain job line carries `Proposal.reader_error` as before and keeps the full text."
+    },
+    {
+      "risk": "The Timeline-refused reading built in the test may be refused by an earlier rule (code survey, criteria evidence, history fixture, records measure), so the test would hold a different rule.",
+      "mitigation": "The test asserts the recorded `refusal.rule == \"check_timing_claim\"` and the text 'claims a delay or a speed-up', so a wrong fixture fails loudly; the fixture avoids the phrases those earlier checks look for (surveys.rs:199-245, checks.rs:535-543)."
+    },
+    {
+      "risk": "The new `RULE_TEXTS` entries could drift from the checks' real behavior over time.",
+      "mitigation": "Only the names are tied by test (decision 4); the texts are prose. The doc sentence on `NamedRefusal` and on `refusing_check`'s step list says a new rule needs a text, and the drift test fails when it has none."
+    },
+    {
+      "risk": "The dying-thread tests sleep 300 ms and poll for log entries, so a slow machine could make them slow or order-dependent.",
+      "mitigation": "The order is fixed by waiting for a log entry written after the hold (decision 13), not by timing; the 300 ms only keeps the dying thread alive long enough for the waiter to start waiting, and a late waiter gives the same Ended result; the helper's 10 s limit turns a hang into a failure."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "run_job read branch: a twice-refused read becomes a hold",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::attempts` (1943-2056) and `finish` (2684-2780): every caller of `run_job` reaches the hold through `RunStep::Held` → `ItemEnd::Held`; `drain` and `drain_concurrent` share `Drain::work`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain a_reading_refused_twice_by_timeline_is_held_and_the_next_item_runs, plus the existing concurrent tests in tests/drain.rs (8554-8806) and src/drain.rs (6485-7088)",
+      "reason": null
+    },
+    {
+      "name": "read error prefix READING_REFUSED",
+      "dependent": "crates/athena-cli/src/drain.rs read-ahead pump (2928-3010) and `vet` (2089-2130)",
+      "kind": "code",
+      "test": null,
+      "reason": "A reading made ahead whose error has the prefix is noted as a problem and not stored (3005-3010), so the item is read again at its turn and then held; that costs one extra read, as a failed read-ahead did before, and the existing read-ahead test at src/drain.rs:6896 uses a fake without the prefix. A stored `Ahead` read has no error, so it is unaffected. The read-ahead path writes no state the hold reads."
+    },
+    {
+      "name": "read error text of a refused reading",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::prepare` (2192-2418): the planning-pass read of an underspecified item calls `steps.read` (2289) and treats any error as 'the request could not be read' (2299-2305)",
+      "kind": "code",
+      "test": "tests/drain.rs:602 `an_unread_vague_request_is_read_by_the_pass_then_refused_with_a_reason_and_the_specified_one_runs` (existing, unchanged)",
+      "reason": null
+    },
+    {
+      "name": "Proposal.reader_error",
+      "dependent": "crates/athena-cli/src/main.rs:790 and display.rs:930 (`follow_up`), commands.rs readers of `Proposal.reader_error` after `ask`/`go`/`correct`",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged: the prefix is added only in `RealSteps::read` on a copy of the error for the drain; `Proposal` and `first_reading` (reading.rs:1254-1261) are untouched, so `athena ask`, `go` and `correct` print what they printed."
+    },
+    {
+      "name": "reading_attempt records on reader invocations (rule names 'check_reading_size' and 'other')",
+      "dependent": "crates/athena-core/src/hestia.rs:3346 `reading_rules_check` and status.rs:207 `ReadingRuleStats::compute` (READING_RULES_CHECK_ID 'reading-rule-refusals')",
+      "kind": "code",
+      "test": "cargo test -p athena-core reading_rule (existing status.rs:3921+ and hestia.rs tests)",
+      "reason": "Read only; the plan writes no record and changes no invocation. A held item is read once per drain instead of twice, so later windows hold fewer second-refusal invocations; the counts stay correct for what was recorded."
+    },
+    {
+      "name": "JobLine struct (new field reading_hold)",
+      "dependent": "crates/athena-core/src/status.rs `JobLine` (82-111): users display.rs `plan_suffix` and its tests (literals near 2692 and 2779), commands.rs, tests/retry.rs and tests/drain.rs readers of `JobLine.retried_as`/`hold`, and `athena status --json` consumers",
+      "kind": "code",
+      "test": "cargo test -p athena-cli plan_suffix (existing display tests updated) and cargo test --locked reading_hold",
+      "reason": "The field is `Option` with `skip_serializing_if = \"Option::is_none\"`, so JSON of jobs without it is byte for byte as before; struct literals exist only at status.rs:911 (`job_line`) and the two display tests, all updated in this plan; other users read fields by name."
+    },
+    {
+      "name": "status open and recent job lines for proposed jobs",
+      "dependent": "crates/athena-core/src/status.rs `scan_jobs` (1115-1155) and `open_job_next_lines` (1158)",
+      "kind": "code",
+      "test": "cargo test -p athena-core reading_hold (new tests in status.rs)",
+      "reason": "Only a `proposed` job whose latest reader invocation is attempt 2 with a refusal gets the field; every other state and job is unchanged. The next-step line 'athena go <id> # or: athena correct <id> ...' still applies. Records are read, none written."
+    },
+    {
+      "name": "reader brief text",
+      "dependent": "crates/athena-core/src/reading.rs:619 `reader_brief` call in `read_once` (the only caller) and the athena-context tests on `reader_brief` (briefs.rs:4558-5603) and `READING_RULES` (briefs.rs:4663-4730, 220-byte line limit)",
+      "kind": "code",
+      "test": "cargo test -p athena-context and cargo test -p athena-core the_reader_brief_carries_the_full_text_of_every_refusing_rule",
+      "reason": "athena-context is not edited and `reader_brief` output is unchanged, so its tests are unaffected; the new section is added only on the core side after the call."
+    },
+    {
+      "name": "words in the reader prompt",
+      "dependent": "Scripted reader tests that read the brief: athena-core run/tests.rs:2519, 3504, 11101 (`split_once(\"try again on \")`), athena-agent fake.rs:225 and 241 (`section(&spec.user_prompt, ...)`), tests/drain.rs:3975, 4090, 4208 and tests/job_plan.rs:155 (`contains(...)`)",
+      "kind": "code",
+      "test": "cargo test --locked, and the prompt-safety test `the_reader_brief_carries_the_full_text_of_every_refusing_rule_...` (decision 8)",
+      "reason": null
+    },
+    {
+      "name": "check_timing_claim wording, doc block and step line",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs (3145 `reading_source`, 3514-3570 timing declaration test, case ids at 154-161 and 603-727) and reading.rs:8740-8783 timing tests",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus and cargo test -p athena-core timing_claim",
+      "reason": "Not edited: the `bail!` text, the `step!(check_timing_claim(...))` line, the signature and the doc block directly above `pub fn check_timing_claim(` stay as they are; only the local `PART_NAMES` is hoisted to a module const `TIMELINE_PART_NAMES` with the same strings, and `timing_rule_text()` is a separate fn placed above the doc block, after `TIMELINE_EXAMPLE`."
+    },
+    {
+      "name": "prompt-set budgets and banned words",
+      "dependent": "docs/system-facts.md prompt-set budgets (`system_facts_budgets_match_computed`, crates/athena-cli/tests/budgets.rs) and the boundary-word and email scan (xtask/tests/policy.rs `boundary_words()`, `[personal_data]` in athena.toml)",
+      "kind": "rule",
+      "test": "cargo test --locked (budgets and xtask policy tests)",
+      "reason": "No prompt file changes and the brief is outside the always-loaded sets (system-facts: 'Their briefs ... sit outside these sets'), so the budget lines are unchanged. The new rule texts are Rust strings in tracked files written without banned words or email-like text; the policy test checks it."
+    },
+    {
+      "name": "line hold awaiting diagnosis",
+      "dependent": "`Steps::held` (drain.rs:769, 4455), `held_reason` (2059) and the 'awaiting diagnosis' hold for lines with two attempts that did not land",
+      "kind": "code",
+      "test": "tests/drain.rs existing awaiting-diagnosis tests (around 7677-7762) stay unchanged",
+      "reason": "Different hold: it counts rejected, failed or unlanded jobs of a line, and a reading refused twice makes no job, so `Steps::held` does not see it. The new hold is derived from reading invocations and read by status only."
+    },
+    {
+      "name": "parallel max_concurrency",
+      "dependent": "`[parallel] max_concurrency` path: `drain_concurrent` (drain.rs:3034) runs the same `Drain::work` and `finish`; live value 2 (athena.toml:205); test config pins 1 (tests/common/mod.rs:45-50); commands.rs:367 is the production caller",
+      "kind": "host_setting",
+      "test": "New src/drain.rs tests of demonstration 2 (ii)-(iv) with 2 workers; existing `drain_concurrent` tests in tests/drain.rs (8554-8806) and src/drain.rs unchanged except tests/drain.rs:8809",
+      "reason": null
+    },
+    {
+      "name": "[drain.pipeline] read_ahead and Steps::read_ahead (answers finding 2)",
+      "dependent": "crates/athena-data/src/config.rs:131 and 169 (default 1; validated at 835, nothing else reads it in crates/athena-cli), `Steps::read_ahead` default 0 (drain.rs:689; `RealSteps` has no override), `drain_concurrent` choosing `run_serial` or `run_parallel` (drain.rs:3043-3048), module text drain.rs:99-100 ('The real steps do not turn this on yet')",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli read_ahead (existing src/drain.rs:6634-6990, run through the `World` fake with a window) and the new pump-panic test `a_read_ahead_that_panics_does_not_leave_a_waiter_hanging_for_room`",
+      "reason": "The config key is not wired into the live drain, so the live single-worker path is `run_serial` with no pump and held zero at every call start: unchanged. For a `Steps` that returns a window above 0 (the test `World`, a future wiring) an entry miss caused only by the pump's read or plan cap now waits for it; the existing read-ahead tests use `limits(20.0)` with caps 0.5/1.0/0.5 where no miss occurs, except `read_ahead_must_fit_the_budget` (6990), a real shortage that still ends as `Stop::BudgetSpent`."
+    },
+    {
+      "name": "read_ahead_pump hold sites (drain.rs:2949 read cap, 2988 plan cap)",
+      "dependent": "`pick_ahead` (2890-2921) reads `begun` and `done`, which `reserve` leaves untouched while it waits; `claim` (2803-2809) reads `reading` and `pump_gone`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli read_ahead",
+      "reason": "A waiting item is not `begun`, so `pick_ahead` sets `unstarted` and starts no new read; a read in flight ends by itself or panics into `LostOnPanic`, and `FlagOnDrop` still sets `pump_gone` for `claim` as before. `LostOnPanic` adds one guard at the top of the pump and changes no other line of it."
+    },
+    {
+      "name": "State struct (new field worker_lost) and State literal",
+      "dependent": "crates/athena-cli/src/drain.rs `State` (1272-1319) and its only literal in `Drain::new` (2612-2650); readers of `st.stop`, `st.pump_gone` unchanged",
+      "kind": "code",
+      "test": "cargo test -p athena-cli (all drain tests)",
+      "reason": "One literal, updated in step 7; `worker_lost` is read only by the waiting branch of `reserve` and set only when a thread unwinds, so no existing path sees it set."
+    },
+    {
+      "name": "budget caps",
+      "dependent": "athena.toml `[budget]` (reader_usd 2.00, producer_usd 10.00, verifier_usd 5.00, job_usd 50.00: lines 44-47) and `[job_plan]` (enabled, 5 rounds, 3.00 + 3.00: lines 219-226), read by `Config::budget_required` (config.rs:936-942), `preflight` (reading.rs:502-515) and `RealSteps::caps` (drain.rs:4487-4494)",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli as_budget_spent",
+      "reason": "Read, not changed. The live config binds the job-level reserve at 47.00 (job planning on), the test config at 17.00; the tests pin their own numbers, so a live config change does not alter them. With the live config a twice-refused read that cost more than 3.00 would be held as 'budget short' by the existing path (drain.rs:1679-1687), unchanged by this plan."
+    },
+    {
+      "name": "drain report and log lines that carry a job line's reason",
+      "dependent": "`display::drain` job lines (display.rs:783-797), `Report.notes` (display.rs:753, 888), `finish`'s 'plan <id> passed over' log line (drain.rs:1542-1549, 2761-2767)",
+      "kind": "code",
+      "test": "cargo test --locked reading_hold (drain report assertion)",
+      "reason": "They print `JobLine.reason` for any outcome, so the full refusal text reaches the report with no display change; `push` (drain.rs:1514-1527) prints a reason only for 'not read', so it gains the new outcome."
+    },
+    {
+      "name": "existing hold record (person-set holds)",
+      "dependent": "`JobRecords::on_hold` (store.rs:131-138), `athena hold` / `athena release` (reading.rs:1043-1100) and `entry.on_hold` in the drain (drain.rs:4396)",
+      "kind": "code",
+      "test": "existing tests/drain.rs hold tests (7677-7762) unchanged",
+      "reason": "Not read or written by this plan; the refusal hold is derived from invocations, so a person's hold and the refusal hold are independent and both can show on one status line."
+    },
+    {
+      "name": "Stop::BudgetSpent for a real shortage",
+      "dependent": "crates/athena-cli/src/drain.rs `Stop::BudgetSpent` (1057, text 'budget spent' at 1107, restart at 3260) and its readers: tests/drain.rs:1587, 1592, 1608, 6682, 6933, 8819, 9570; src/drain.rs:5253, 5273, 6996",
+      "kind": "code",
+      "test": "cargo test --locked",
+      "reason": "Still returned when spent + the next call's cap exceeds the total (`Budget::covers` false). Every serial test holds zero caps at each call start (drain.rs:350-352), so `fits` equals `covers` and they are unchanged. src/drain.rs:6996 (`read_ahead_must_fit_the_budget`) is a real shortage after a ends (0.4 + 1.5 > 1.5) and does not change. tests/drain.rs:8819 is the one test that encoded the in-flight stop; it moves to budget 1.5 (decision 12). tests/drain.rs:9570 stops at the re-check cap site (drain.rs:1840), which is not edited."
+    },
+    {
+      "name": "Budget::fits (not changed)",
+      "dependent": "crates/athena-cli/src/drain.rs other `Budget::fits` sites: `rate()` (2524, 2565), `rerun` (1840), read-ahead (2901, 2986) and the post-read `room` (1657)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli a_call_starts_only_when_spend_plus_its_cap_fits (existing, src/drain.rs:5228)",
+      "reason": "Left as is: `rate()` and the source check need 5.00 and `check_cap`, which fit beside a sibling's 50.00 hold in a 100.00 budget (and the 2.2 test pins the rating arithmetic at small caps); the re-check cap and the pump already wait or skip; the post-read `room` check is reached only when a read cost more than its cap (entry reserved read + run for every job in flight)."
+    },
+    {
+      "name": "documented budget stop",
+      "dependent": "docs/design/async-drain.md:179 (`Steps::rerun_cap` held against the budget; a cap that does not fit ends the run as budget spent) and docs/decisions.md:2217, 2286, 3658",
+      "kind": "rule",
+      "test": null,
+      "reason": "They describe the re-check cap and the stop reasons, not the entry check of `run_job`; the stop reason stays for a real shortage. docs/ is not a deliverable and is not edited."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New test in crates/athena-cli/tests/drain.rs. `Fixture::new()` (test_config, no job planning, `max_concurrency = 1`: tests/common/mod.rs:45-50); `athena.queue(UNREAD_FIRST)` and `athena.queue(UNREAD_SECOND)` (tests/drain.rs:4192-4195; both carry an acceptance bullet, so the plan pass reads nothing). The script wraps `rated_scenario().script()` like `reader_fails_for_first_request` (tests/drain.rs:4201-4217): for a Reader invocation whose `user_prompt` contains 'first demo study' it replaces `turn.structured` with a reading of class 'code', capability change, one behavior criterion saying the demo checks run 12 minutes faster, a `Code survey:` assumption naming a crates/ path and no `Timeline:` assumption, so the real `refusing_check` passes the four earlier checks and refuses it at `check_timing_claim` on both runs. Then `drain::drain(&real_steps_with(&athena, &lander, &lines), work_everything(), &lines)`. Assertions: `readers(&invocations)` is 3 (2 for item 1, 1 for item 2); the first item's two reader invocation records have `reading_attempt` attempts 1 and 2 with `refusal.rule == \"check_timing_claim\"` (read with `Records::load(&fx.git, &fx.head())`); the first item's job line has outcome 'reading refused twice' and a reason containing 'claims a delay or a speed-up'; no note contains 'skipped'; `landed_jobs(&lander)` is the second item and `report.landed == 1`; the item is still `JobState::Proposed` with no reading. Preconditions: item 1 sorts first (older, same priority); the producer prints the job lines if the recorded rule is not the Timeline one.",
+      "command": "cargo test -p athena-cli --test drain a_reading_refused_twice_by_timeline_is_held_and_the_next_item_runs",
+      "observes": "The refused item is held after one read (two reader runs), the next item is read, run and landed, and the recorded refusal is the Timeline rule's.",
+      "fails_without": "On the unchanged drain the first item is read a second time (4 reader runs for it, 5 in all), its line outcome is 'not read' and a 'skipped: the reader gave no reading twice' note exists, so the reader-run count of 3, the outcome 'reading refused twice' and the no-'skipped' assertions fail.",
+      "seam": "Production entry point `drain::drain` over `RealSteps` (exists; used by the test at tests/drain.rs:4449). Fixture: `Fixture::new()`, `rated_scenario()`, `Script` wrapper injected with `fx.athena(script)` (exist, tests/drain.rs:4201-4224), `readers()` (4900), `RecordingLander`, `Lines`, `landed_jobs` (4352). The refusal comes from the real reading rules; the wrapper only supplies the refused reading. No new production seam; the wrapper helper is added by plan step 9."
+    },
+    {
+      "criterion": 2,
+      "method": "Layers, all matched by `cargo test -p athena-cli -- as_budget_spent for_room` (two filters, either may match; the names below contain one of them). (i) Real serial drain, new test `a_reading_refused_twice_does_not_end_the_run_as_budget_spent` in tests/drain.rs: same queue and wrapper as demonstration 1, plus `turn.cost_usd = 1.00` for every reader invocation of 'first demo study' (pattern of `reader_costing`, tests/drain.rs:4077-4097) and `Limits { budget_usd: 55.0, target_rating: 5, max_jobs: 10 }`. Figures computed in decision 7: reserve 17.00 in the test config; caps 2.00 + 50.00; unchanged drain spends 4.00 on item 1 and item 2 needs 56 > 55; changed drain spends 2.00 and item 2 needs 54 ≤ 55; every other fake call costs 0.01 (tests/common/mod.rs:503); the rating's 5.00 cap fits; audience rating 4 < target 5, so the stop is `Stop::QueueEmpty`. Assertions: `report.stop != Stop::BudgetSpent` and `== Stop::QueueEmpty`; 2.0 ≤ `report.spent_usd` < 5.0; no job line has outcome 'budget short'; item 2 landed; `report.jobs` holds item 1's held line and item 2's passed line. (ii) The reported case, new test `a_reading_refused_twice_beside_a_running_sibling_does_not_end_the_run_as_budget_spent` in the `read_ahead_tests` module of src/drain.rs, through `drain_concurrent(&world, limits(100.0), &Quiet, 2)` with the live caps (read 2.00, run 50.00, rate 5.00: athena.toml:44-47, `RealSteps::caps` drain.rs:4487-4494), three independent items s, a, c (disjoint touched paths, one batch); `World` (drain.rs:6168) gains `caps` (default 0.5/1.0/0.5, `with_caps`) and `refusing_twice(item)` whose `read` returns `Read { job: Some(item), cost: 0.1, runnable: false, error: Some(\"reading refused twice (check_timing_claim): the reading claims a delay or a speed-up\"), held: false }`, the shape `RealSteps::read` gives (step 6); `gate(\"s\", &[])` makes s's run last 200 ms (drain.rs:6378-6384), holding 50.00. Whichever of the three starts second misses at entry beside a holder (52 + 52 and 50 + 52 are above 100), so the old code ends the run in either order. Assertions: `report.stop == Stop::QueueEmpty` (World rates 1 < target 4), not `BudgetSpent`; `report.spent_usd < 1.0` (0.1 × 3 reads + 0.3 × 2 runs = 0.9, the 'almost nothing spent' of BRIEF.md:1139); `world.count(\"read a\") == 1`; s and c landed; a's line outcome 'reading refused twice'. (iii) Wait and stop tests in the same module. `a_job_whose_caps_fit_once_the_jobs_in_flight_end_waits_for_room_and_runs`: items s (gated) and b, budget 100, live caps; both land, whichever started first logged `end` before the other's `start`, stop QueueEmpty. `a_shortage_that_remains_after_the_jobs_in_flight_ended_still_ends_the_run_as_budget_spent`: same items, budget 52.00: the second waits (0 + 52 ≤ 52), then 0.4 + 52 > 52 → `Stop::BudgetSpent`; asserted order-independently: `world.started().len() == 1`, `report.landed == 1`. `a_wait_for_room_ends_when_a_stop_is_asked`: direct `Drain::new(&world, &Quiet, caps, limits(100.0))`, `d.st().budget.hold(50.0)` to stand for a sibling, `world.log(\"end z\".into())` (answers finding 3: `World::log` takes a `String`, drain.rs:6287) with `stop_after: Some(\"z\")` so `stop_requested()` is true; `d.run_job(&Item::queued(\"b\",\"t\"), ReadOf::Queued(\"b\"), Source::Read)` returns the Stop step through the 10 s helper of decision 13. `budget_covers_ignores_the_caps_in_flight_for_room`: unit test of `Budget::covers` against `fits`. (iv) Dying threads, direct tests (decision 13). `a_worker_that_panics_does_not_leave_a_waiter_hanging_for_room`: World `panicking_run(\"s\")` (its `run` logs 'start s', sleeps 300 ms, panics); scoped thread A runs `d.take_until_done(&Mutex::new(VecDeque::from([Item::queued(\"s\",\"t\")])))` with the live caps and budget 100; scoped thread B waits for 'start s' (s then holds its 50.00 run cap), then runs `run_job` for b, which misses (50 + 52 > 100), covers (0.1 + 52 ≤ 100) and waits; A's panic runs its `LostOnPanic`; B returns the Ended step; A joins as `Err`; `d.st().stop` is `None` (the end came from `worker_lost`, not a stop). `a_read_ahead_that_panics_does_not_leave_a_waiter_hanging_for_room` (answers finding 1): World `panicking_read(\"c\")` (its `read` logs 'read c', sleeps 300 ms, panics), budget 53.00 and live caps; thread A runs `d.read_ahead_pump(&[(1, Item::queued(\"c\",\"t\"))], 1)` (nothing of batch 0 is unstarted, 52 ≤ 53 fits, so the pump holds 2.00 at drain.rs:2949 and then reads); thread B waits for 'read c', then runs `run_job` for b: fits is false (0 + 2 + 52 > 53), covers is true (52 ≤ 53), so it waits; the panic runs the pump's guards; B returns the Ended step; A joins as `Err`. (v) tests/drain.rs `parallel` module: `jobs_side_by_side_hold_their_caps...` at budget 1.5 and the new 2.2 test (decision 12).",
+      "command": "cargo test -p athena-cli -- as_budget_spent for_room",
+      "observes": "Spend stays far below the budget, the stop reason is not 'budget spent', and the later items ran: on the real serial drain, and on the concurrent drain with a sibling holding its 50.00 cap. A job whose caps fit once the jobs in flight end waits and runs; a real shortage still ends as 'budget spent'; a stop request, a panicking worker and a panicking read-ahead thread each end a wait instead of hanging it.",
+      "fails_without": "(i) On the unchanged drain the second read of item 1 costs another 2.00 (4.00 spent) and item 2's 52.00 cap no longer fits 55.00, so the run ends `Stop::BudgetSpent`; the stop assertion and the item-2-landed assertion fail. The 'budget short' assertion shows the job-level reserve did not hold it instead. (ii) On the unchanged drain, the second starter finds 52 + 50 or 52 + 52 held against 100 at its entry check (drain.rs:1628) and the run ends `BudgetSpent` with under 1.0 spent, which is the reported failure; the stop and landed assertions fail. (iii) Without `reserve`, the wait test ends `BudgetSpent` with one landed. With `reserve` but without `covers` (waiting on any miss), the 52.00 test would wait forever or end for the wrong reason, and the stop test would hang (shown as 'hung' by the helper). (iv) Without the `LostOnPanic` in `take_until_done` the worker test ends only at the 10 s timeout (helper returns 'hung' after setting a stop) and fails its assertion; without the one in `read_ahead_pump` the pump test does the same, because the dead pump's 2.00 hold and `pump_gone` never free the waiter (drain.rs:2930-2934); without `reserve` the helper returns the budget step at once and the assertion on the Ended step fails.",
+      "seam": "Production entry points `drain::drain` over `RealSteps` (exists), `drain::drain_concurrent` over the in-file `World` fake (exists, drain.rs:6168-6479, used by `read_ahead_must_fit_the_budget` at 6990) injected as `&world`, and, for the direct tests, `Drain::new` plus the private methods `run_job`, `take_until_done`, `read_ahead_pump` (exist; the test module is a child of the drain module). The scripted reader with per-call cost exists (`reader_costing`, tests/drain.rs:4077). New seam, plan step 8: `World.caps`/`with_caps`, `World.refusing_twice`, `World.panicking_run`, `World.panicking_read`, and the test helper that runs `run_job` on a scoped thread with a 10 s timeout. The fakes return a refused read, panic or sleep; the hold decision, `reserve`, `LostOnPanic` and the budget arithmetic are production code."
+    },
+    {
+      "criterion": 3,
+      "method": "Three tests whose names contain `reading_hold` (the filter runs all of them across the workspace). (i) tests/drain.rs `reading_hold_shows_in_status_and_the_drain_report`: the setup of demonstration 1, then asserts that `display::drain(&report)` contains the item id, 'reading refused twice', 'check_timing_claim' and 'claims a delay or a speed-up' on the item's `job` line (display.rs:783-797 prints the reason after the landing text), that `display::status(&athena.status().unwrap())` contains the item id on an open `proposed` line with 'reading refused twice by check_timing_claim' and the start of the refusal text, and that the clipped text is at most 300 characters. (ii) status.rs `reading_hold_is_set_for_a_proposed_job_refused_twice`, built from `reading_rule_tests::reading_invocation` / `records_of` (status.rs:3921-3985) plus a request record: attempt 1 and 2 refused → Some with rule and text; attempt 2 accepted → None; latest invocation attempt 1 → None; a later accepted invocation (higher seq) → None; a job that is not proposed → None. (iii) display.rs `reading_hold_is_shown_in_the_status_line`: a `JobLine` with `reading_hold: Some(..)` renders ` · reading refused twice by check_timing_claim: ... (held; the next drain reads it again)` through `plan_suffix`, and a `JobLine` with None renders as before (existing display tests at 2692-2700 and 2782).",
+      "command": "cargo test --locked reading_hold",
+      "observes": "The item id, the rule name and the refusal text appear in the `athena status` output and in the drain report line.",
+      "fails_without": "Without the hold's reason on the job line the drain report lacks the rule and text; without `JobLine.reading_hold` and its rendering `athena status` shows the item as plain 'proposed' with no rule or reason. Dropping the reason from either place fails its assertion.",
+      "seam": "`athena_core::Athena::status`, `display::status`, `display::drain`, `plan_suffix` (exist). `Records` fixtures via the `reading_rule_tests` helpers (exist, status.rs:3921-3985). `JobLine.reading_hold` and `job_refused_twice` are added by plan steps 1, 4 and 5."
+    },
+    {
+      "criterion": 4,
+      "method": "New tests in reading.rs's test module, all named with the prefix `the_reader_brief_carries_the_full_text_of_every_refusing_rule`. (a) Build `ReaderInputs` (as athena-context tests do) and call `reader_brief_with_rules`; assert the brief contains `timing_rule_text()`, which itself contains every `TIMELINE_PART_NAMES` entry, `TIMELINE_EXAMPLE` and 'reading, planning, producer, checks, verifier, landing and rebuild'; contains every `RULE_TEXTS` text; and the heading '# Full text of the reading rules' comes before '# Repository top level'. (b) Drift: the names of `RULE_TEXTS` equal the union of the `step!(check_...` names read from `include_str!(\"reading/checks.rs\")`, the `rule: \"...\"` literals in the production part of `include_str!(\"reading.rs\")` (before `#[cfg(test)]`; at least one found, `check_reading_size`) and `OTHER_READING_RULE`. (c) Prompt safety: no text has a line starting '#', '>' or 'Job ', 'try again on ', 'first demo study', 'second demo study', 'make it better', '## Sent back' or a job-id-shaped token; no email-like text. (d) The prompt the reader really receives: run `athena.ask` with the fake agent driver through `read_once` and assert the recorded `spec.user_prompt` holds the section and the Timeline text (existing core `ask` tests in run/tests.rs show the fake-driver pattern).",
+      "command": "cargo test -p athena-core the_reader_brief_carries_the_full_text_of_every_refusing_rule",
+      "observes": "The full Timeline text, the full text of every other step rule, `check_reading_size` and `other` appear in the brief the reader receives; a new rule without a text fails the build.",
+      "fails_without": "The unchanged brief has no Timeline text and only the one-line `READING_RULES`; the assertions that the brief contains `timing_rule_text()`, each `RULE_TEXTS` entry and one entry for every rule name fail (the names do not compile without `RULE_TEXTS`, so the tests are first run against a stub that returns the old brief).",
+      "seam": "`reader_brief_with_rules` (new, plan step 3) over `athena_context::reader_brief` (exists, reading.rs:619, reader.rs:377); `ReaderInputs` literal as in athena-context tests; the fake agent driver records `spec.user_prompt` (exists, athena-agent fake.rs). `RULE_TEXTS`, `timing_rule_text` and `TIMELINE_PART_NAMES` are added by plan steps 2-3."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the whole suite, then, as separate commands, `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`, and the guard `cargo test -p athena-core --test refusal_corpus` (no rule text edited). Existing tests stay unchanged except: the `JobLine` literals in display.rs tests (2692 area and 2779 area) gain `reading_hold: None`; tests/drain.rs:4449 `a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped_and_not_run` (renamed `..._is_held_and_not_read_again`): the reading names a file absent from the base commit, so the rules refuse it twice in the person's `go`; the drain now reads once (2 reader calls, not 4: lines 4484-4485), the line outcome is 'reading refused twice' with 'base commit' in its reason (4493-4499), the note says 'held' not 'skipped' (4500-4507), and the job stays proposed and undispatched (4508-4510); and tests/drain.rs:8809 (budget 2.0 → 1.5, decision 12). Unchanged and still passing: items that fail twice (`ItemEnd::Failed`), a reader that gives no reading twice (tests/drain.rs:4220, 4298), the budget-stop tests that run serially (tests/drain.rs:1587, 1608, 6682, 6933; src/drain.rs:5253, 5273, 5228-5240), the existing read-ahead tests with the `World` fake (src/drain.rs:6634-6990; all but the last use `limits(20.0)` with caps 0.5/1.0, where no miss is possible, and `read_ahead_must_fit_the_budget` at 6990 is a real shortage: after a, spent 0.4 + b's 1.5 > 1.5 means `fits` and `covers` are both false, so `Stop::BudgetSpent` stays), the re-check test (tests/drain.rs:9556) and the concurrent tests at tests/drain.rs:8554-8806.",
+      "command": "cargo test --locked",
+      "observes": "All tests pass, clippy and fmt are clean; the only edited existing tests are the one at 4449, the one at 8809 and the two display literals.",
+      "fails_without": "If the hold fired for a read that gave no reading, or for a fake without the prefix, tests/drain.rs:4220 (2 reads, 'skipped' note), 4298 (re-read succeeds) and the read-ahead test at src/drain.rs:6896 would fail. If `reserve` waited on a real shortage, `read_ahead_must_fit_the_budget` and tests/drain.rs:8809 at 1.5 would end differently.",
+      "seam": "The whole existing suite and its fixtures; no new seam."
+    },
+    {
+      "criterion": 6,
+      "method": "The module docs of drain.rs gain, directly after the 'A line with two attempts that did not land is held, awaiting diagnosis' bullet (lines 55-63), a bullet 'A reading refused twice is held, not a reason to stop': the read's last reader run is attempt 2 and was refused; the job line outcome is `READING_REFUSED` with the rule and the full refusal text; the drain does not read it a second time; no `Stop` is set and `athena status` shows `reading_hold`; the next drain reads it again. The paragraph at lines 126-128 ('A proposed request with no stored reading (its reader failed, or both its readings were refused) ... skips it after two empty reads') is reworded so it no longer contradicts the new bullet: a reader that gave no reading is read once more and skipped after two empty reads; a read whose two runs were refused is held after that one read. The 'Concurrency' bullet (lines 76-83) gains one sentence: a job whose caps do not fit only because jobs in flight hold theirs waits for them (a thread that dies ends the wait); only a real shortage ends the run as budget spent. The 'Read-ahead' bullet keeps its last sentence ('The real steps do not turn this on yet') and gains nothing. The doc comments of `ItemEnd::Held` (1437-1439), `RunStep::Held` and `JobLine.outcome` name the refusal hold, and the doc of `run_job` (1608-1609) says it waits. The verifier reads the diff and Greps drain.rs for 'reading refused twice'.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs",
+      "observes": "A bullet exists beside the hold bullet, the lines 126-128 paragraph and the Concurrency bullet agree with it, and all match the code.",
+      "fails_without": "Without the bullet and the reworded paragraph the module docs would still say a refused reading is skipped after two empty reads, contradicting the code."
+    },
+    {
+      "criterion": 7,
+      "method": "One new bullet under `## [Unreleased]` / `### Changed` (CHANGELOG.md:8-10), in the file's style: root cause (a reading refused twice was read a second time by the drain, and a start whose caps missed only because a sibling job held its cap ended the run as 'budget spent' with almost nothing spent: BRIEF.md:1139), the fix with names (`refused_twice`, `job_refused_twice`, `READING_REFUSED`, `Drain::reserve`, `Budget::covers`, `LostOnPanic`, `JobLine.reading_hold`, `reader_brief_with_rules`, `RULE_TEXTS`, `timing_rule_text`), what the drain, status and brief now do, limits (a held item is read again by the next drain; no hold record is written; a worker waits in a 20 ms poll; a thread that dies ends the wait; the brief grows by the rule texts, size an estimate until the producer measures the byte count), that no reading rule is added so the replay share is 0%, and the test names. The verifier reads the diff.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "An entry covering the hold-on-twice-refused behavior, the wait for in-flight caps, the status display and the brief change.",
+      "fails_without": "Without the entry the diff of CHANGELOG.md is empty."
+    }
+  ],
+  "open_questions": [
+    "User: Should a reading refused twice stay held until a person acts, by the drain writing the existing `athena hold` record (it has no reason field and needs `athena release`), or be read once again by each later drain as this plan does? The plan keeps one re-read per drain because reading rules and requests change between runs and the drain then writes no record; say if you want the stored hold instead."
+  ],
+  "producer_section_sha256": "3e7643533398441f9914840622214fdd2f4809a09294c972e2ddb61f9dd94888"
+}

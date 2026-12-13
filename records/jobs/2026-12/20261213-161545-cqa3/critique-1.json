@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261213-161545-cqa3",
+  "round": 1,
+  "at": "2026-12-13T16:26:57.776151302Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The named refusal rule `check_reading_size` is not tied into RULE_TEXTS or the drift test, so criterion 4 ('every other rule that can refuse a reading') can pass without it.",
+      "evidence": "`build_reading` refuses with `NamedRefusal { rule: \"check_reading_size\", ... }` (reading.rs:828-829), and `read_once` records that name as `ReadingRefusal.rule` (reading.rs:744-746). Other `build_reading` errors are recorded as `OTHER_READING_RULE`. The plan's drift test only checks that the names in RULE_TEXTS, minus 'build_reading', equal the `step!(check_` lines of checks.rs:535-551. A brief without the reading-size rule's text would still pass. Fix: Add an explicit RULE_TEXTS entry for `check_reading_size`, plus one for the 'other' / invalid-output rule if the 'build_reading' entry is meant to cover it. Extend the drift test to also collect the `rule: \"...\"` literals of `NamedRefusal` in reading.rs (via `reading_source()` / include_str!) and require a text for each.",
+      "location": "Plan step 3 / Demonstration for criterion 4 (RULE_TEXTS drift test); crates/athena-core/src/reading.rs:823-831",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "An existing module-doc paragraph will contradict the new behavior; the plan updates only the bullet near line 63.",
+      "evidence": "drain.rs:126-128: 'A proposed request with no stored reading (its reader failed, or both its readings were refused) is queued unread: the drain reads it ... and skips it after two empty reads.' After the change, a read that is refused twice is held after one read. Fix: In step 6, also reword that paragraph: reader failure leads to a skip after two empty reads, and a reading refused twice is held after one read.",
+      "location": "crates/athena-cli/src/drain.rs:125-128 (module docs)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'fails without' claim assumes the unchanged drain's second read is not refused as BudgetShort by the job's own budget. That check was not done.",
+      "evidence": "`RealSteps::read` maps `BudgetShort` to `Read.held` (drain.rs:4669-4671), and `run_job` then returns `RunStep::Held` (1679-1687), not Budget. Whether `athena.go` raises BudgetShort for a job that has already spent 10.00 depends on `budget_reserve` / `budget_required` (reading.rs:128-150) against job_usd 50.00 (athena.toml:47), plus planner and critic caps of 3.00 each (athena.toml:222-223). If it does, the unchanged drain also does not stop as 'budget spent', and the test would not fail without the change. Fix: Before fixing the numbers, compute `budget_required` from the test config. Pick a per-call cost low enough that the job-level reserve never binds (for example 1.00 per reader run, with the drain budget set so 2 extra runs tip `fits`). State the computed reserve in the demonstration.",
+      "location": "Demonstration for criterion 2 (budget 70.00, 5.00 per reader call)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The grep for test scripts that could match the new brief text is too narrow.",
+      "evidence": "Reader scripts also use `spec.user_prompt.split_once(\"try again on \")` (crates/athena-core/src/run/tests.rs:2519, 3504, 11101). The fake reader uses `section(&spec.user_prompt, ...)`, which matches lines starting with a heading (athena-agent/src/fake.rs:151-165). A `check_prior_result_and_scope` text that quotes 'try again on <id>', or any rule-text line starting with '#', would change scripted readings. Fix: Widen step 8 to grep `user_prompt.split_once(`, `section(&spec.user_prompt` and `user_prompt.contains(`. Require that the rule texts contain no 'try again on ', no line starting with '#', and no literal job ids (the Timeline doc block cites several).",
+      "location": "Plan step 8 (grep of scripted prompt matchers)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The open question offers 'a new hold record' as the persistent alternative and does not mention the existing hold mechanism.",
+      "evidence": "Records already carry a person's hold: `JobRecords::on_hold` / `latest_hold` (store.rs:123-138), `append_hold(.., HoldState::OnHold)` (reading.rs:1067-1100), `JobLine.on_hold` (status.rs:921), and the drain reads it (drain.rs:4396). Fix: Reword the open question to name the existing `athena hold` record as the persistent option, and say why the plan does not write it (it needs a person to release it, and it writes records).",
+      "location": "Plan Open questions / Decision 3",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Step 5 contains draft text, and step 4 names a helper that does not exist.",
+      "evidence": "Step 5 reads '... (held; the next drain reads it again · or: athena correct <id>)` is wrong for display of ids, so write ...'. Step 4 calls `clipped_one_line`, which does not exist in athena-core (only `one_line` variants in review.rs, evidence_labels.rs and hestia.rs). Fix: State only the final display text in step 5, and say that step 4 adds the clipping helper (or reuses `evidence_labels::one_line(text, max)`).",
+      "location": "Plan step 5 and step 4",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly and puts the change where the fault starts. The drain re-read a twice-refused item, which spent two more reader runs (`attempts`, drain.rs:1987-2002), and that spend can push the next item's `budget.fits` check (drain.rs:1628) into `ItemEnd::Budget`, which ends the run as `Stop::BudgetSpent` (drain.rs:2736-2741). The plan holds the item through the existing `RunStep::Held` / `ItemEnd::Held` path instead. I checked the code it relies on. `Proposal.invocation` is the last reader invocation (reading.rs:1445, pin.rs:180), so testing for attempt 2 with a refusal works. Production `RealSteps` has no read-ahead, because `read_ahead` defaults to 0 (drain.rs:689), so the read-ahead dependent is harmless. `JobLine` is built literally only at status.rs:911 and display.rs:2679/2770. The `# Repository top level` marker exists (reader.rs:388) and comes after `# Request`, so the fake reader's `section` parsing is unaffected. The one existing test that encodes the old behavior (tests/drain.rs:4449) is found and planned for update. There is one gap that stops this from being accepted. Criterion 4 asks for the text of every rule that can refuse a reading. `build_reading` raises its own named rule, `check_reading_size` (reading.rs:828-829), and the plan's drift test ties `RULE_TEXTS` only to the `step!` lines. A missing size-rule text would therefore pass. The other findings are minor: a stale module doc, fragile budget numbers in demonstration 2, a grep that is too narrow for test scripts that match on prompt text, and small wording slips."
+}
