@@ -97,6 +97,13 @@ pub struct JobLine {
     /// its kept candidate by the next drain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold: Option<String>,
+    /// "reading refused twice by check_timing_claim: <the refusal, clipped>" for a proposed job whose latest
+    /// read was refused by a reading rule on both runs of the reader ([`crate::reading::job_refused_twice`]);
+    /// absent otherwise. The drain holds such an item and goes on with the next; it reads the item once more
+    /// on its next run, and `athena correct` rewords it. This is neither [`JobLine::hold`] (disk space) nor
+    /// [`JobLine::on_hold`] (the person's `athena hold`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_hold: Option<String>,
     /// The id of the retry that stands for this job, for an interrupted job that was already retried
     /// ([`crate::reading::retries_by_job`]); absent otherwise. `athena retry` refuses such a job.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -917,9 +924,30 @@ fn job_line(job: &JobRecords, state: &str) -> JobLine {
         plan: plan_state(job).map(PlanState::text),
         priority: job.priority(),
         hold: None,
+        reading_hold: None,
         retried_as: None,
         on_hold: job.on_hold(),
     }
+}
+
+/// The most characters of a refusal text that `athena status` shows on one job line.
+const READING_HOLD_TEXT_MAX: usize = 300;
+
+/// What a proposed job's line says when its latest read was refused twice: the rule and the refusal text with
+/// its white space collapsed and clipped to [`READING_HOLD_TEXT_MAX`] characters. The text is the stored copy,
+/// redacted when the invocation was recorded.
+fn reading_hold_text(job: &JobRecords) -> Option<String> {
+    let refusal = crate::reading::job_refused_twice(job)?;
+    let flat = refusal
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!(
+        "reading refused twice by {}: {}",
+        refusal.rule,
+        crate::truncate_at_word(&flat, READING_HOLD_TEXT_MAX)
+    ))
 }
 
 /// A number without float noise: at most six decimals, trailing zeros removed.
@@ -1139,6 +1167,9 @@ impl Athena {
             // An interrupted job that was already retried is not resumed again, so its hold is not shown.
             if state == "proposed" || (state == "interrupted" && line.retried_as.is_none()) {
                 line.hold = crate::disk::read_any_hold(&self.state, job.id()).map(|h| h.text());
+            }
+            if state == "proposed" {
+                line.reading_hold = reading_hold_text(job);
             }
             // Queued requests have not run; they show under open work.
             if scan.recent.len() < 10 && state != "queued" {
@@ -3914,6 +3945,81 @@ pub(crate) mod planning_cost_tests {
         let window = landed_jobs(&records);
         assert_eq!(StageMinutes::median_of(&window), throughput.median_stages);
         assert_eq!(StageMinutes::median_of(&[]), StageMinutes::default());
+    }
+}
+
+#[cfg(test)]
+mod reading_hold_tests {
+    use super::reading_rule_tests::{reading_invocation, records_of};
+    use super::*;
+
+    const TIMING: (&str, &str) = (
+        "check_timing_claim",
+        "the reading claims a delay or a speed-up",
+    );
+
+    fn job(invocations: Vec<Invocation>) -> JobRecords {
+        records_of(invocations).jobs.into_values().next().unwrap()
+    }
+
+    #[test]
+    fn reading_hold_is_set_for_a_job_refused_twice_with_the_rule_and_the_text() {
+        let held = job(vec![
+            reading_invocation(1, 1, 10, 1, Some(TIMING)),
+            reading_invocation(1, 2, 11, 2, Some(TIMING)),
+        ]);
+        let text = reading_hold_text(&held).expect("held");
+        assert_eq!(
+            text,
+            "reading refused twice by check_timing_claim: the reading claims a delay or a speed-up"
+        );
+        // The line the status scan builds carries the same text for a proposed job.
+        let mut line = job_line(&held, "proposed");
+        assert!(line.reading_hold.is_none());
+        line.reading_hold = reading_hold_text(&held);
+        let json = serde_json::to_value(&line).unwrap();
+        assert_eq!(json["reading_hold"], text);
+    }
+
+    #[test]
+    fn reading_hold_is_absent_after_an_accepted_second_read_or_a_later_read() {
+        let accepted_second = job(vec![
+            reading_invocation(1, 1, 10, 1, Some(TIMING)),
+            reading_invocation(1, 2, 11, 2, None),
+        ]);
+        assert_eq!(reading_hold_text(&accepted_second), None);
+        let latest_first = job(vec![
+            reading_invocation(1, 1, 10, 1, Some(TIMING)),
+            reading_invocation(1, 2, 11, 2, Some(TIMING)),
+            reading_invocation(1, 3, 20, 1, Some(TIMING)),
+        ]);
+        assert_eq!(reading_hold_text(&latest_first), None);
+        let later_accepted = job(vec![
+            reading_invocation(1, 1, 10, 1, Some(TIMING)),
+            reading_invocation(1, 2, 11, 2, Some(TIMING)),
+            reading_invocation(1, 3, 20, 1, None),
+        ]);
+        assert_eq!(reading_hold_text(&later_accepted), None);
+        // The JSON of a line without the field is as before.
+        let json = serde_json::to_value(job_line(&later_accepted, "proposed")).unwrap();
+        assert!(json.get("reading_hold").is_none());
+    }
+
+    #[test]
+    fn reading_hold_text_is_one_line_and_clipped() {
+        let long = format!("the reading\nwas   refused {}", "word ".repeat(200));
+        let held = job(vec![
+            reading_invocation(1, 1, 10, 1, Some(("check_code_survey", &long))),
+            reading_invocation(1, 2, 11, 2, Some(("check_code_survey", &long))),
+        ]);
+        let text = reading_hold_text(&held).unwrap();
+        let prefix = "reading refused twice by check_code_survey: ";
+        assert!(
+            text.starts_with(&format!("{prefix}the reading was refused word")),
+            "{text}"
+        );
+        assert!(!text.contains('\n'));
+        assert!(text.chars().count() <= prefix.chars().count() + READING_HOLD_TEXT_MAX);
     }
 }
 

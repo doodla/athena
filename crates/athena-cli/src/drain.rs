@@ -61,6 +61,19 @@
 //!   item's own landing retry is not refused. Not a failed attempt; the batch goes on. Nothing is written
 //!   and no diagnosis job is queued (the diagnosis job is not built yet); the hold is derived from the
 //!   records each time and lifts when a pull request lands or the request words change.
+//! - **A reading refused twice is held, not a reason to stop.** When a reading rule (the Timeline rule, the
+//!   code survey rule and the others of `athena_core::reading::refusing_check`, or the reading size rule)
+//!   refuses the reader's reading and refuses the second reading it makes with that refusal as a correction,
+//!   the read's last reader run is attempt 2 and carries a refusal ([`athena_core::reading::refused_twice`]).
+//!   `RealSteps::read` then gives the read an error that starts [`READING_REFUSED`], and [`Drain::run_job`]
+//!   ends the item as [`ItemEnd::Held`]: the job line's outcome is `reading refused twice` with the rule and
+//!   the rule's full text as its reason, a note says the item is held, and the drain does not read it a
+//!   second time in this run. No [`Stop`] is set (in particular not [`Stop::BudgetSpent`]), no failure is
+//!   counted, and the batch goes on to the next item. Nothing is written: `athena status` shows the item with
+//!   the rule and the clipped refusal (`JobLine::reading_hold`, derived from the job's latest reader run), and
+//!   the next drain reads the item once more, since a rule or the request may have changed. A reader that
+//!   gave no reading at all (it failed or returned nothing) is not this: it is read once more and skipped
+//!   after two empty reads, as before.
 //! - **An item that fails twice is passed over, not a reason to stop.** An item whose line is neither flagged
 //!   nor paused and whose second attempt fails ([`ItemEnd::Failed`]) is passed over for the rest of the batch
 //!   with the reason `failed twice; left for the scope guard and Hestia: <last reason>`, and the batch goes
@@ -79,8 +92,11 @@
 //!   and rating go one at a time (a lock), and every model call's cap is held against the budget while it is
 //!   in flight, so jobs side by side cannot overspend it. The first reason to stop ends the run: no worker
 //!   starts another job, jobs already started are finished (a failure or a refusal stops no sibling that is
-//!   in flight), and the first reason found is the one reported. A worker that panics is not isolated: the
-//!   drain ends with the panic once the other workers have finished.
+//!   in flight), and the first reason found is the one reported. A job whose caps do not fit only because
+//!   jobs in flight hold theirs waits for them to end ([`Drain::reserve`], a poll of 20 ms) and then starts;
+//!   only a real shortage (what is spent plus the job's caps exceeds the budget) ends the run as budget
+//!   spent. A worker that panics is not isolated: the drain ends with the panic once the other workers have
+//!   finished, and a thread that dies holding a cap ends the wait of the jobs that wait for room.
 //! - **Read-ahead.** When [`Steps::read_ahead`] is above 0, with one job at a time as with several,
 //!   [`drain_concurrent`] also reads, and for a hard job plans ([`Steps::plan_ahead`]), the next items up to
 //!   `read_ahead` of them ahead of the batch that is running (`docs/design/async-drain.md` section 4). It
@@ -124,8 +140,10 @@
 //!   paths against the repository is not repeated): [`drain`] runs it without reading it again, in plan
 //!   order, and a second `athena plan` lists it again. This holds for a request queued with `ask --later`
 //!   or by the steward or Hestia, as for any other. A proposed request with no stored reading (its reader
-//!   failed, or both its readings were refused) is queued unread: the drain reads it in plan order, runs it
-//!   when the reading is accepted, and skips it after two empty reads. Two kinds of proposed request wait
+//!   failed, or both its readings were refused) is queued unread: the drain reads it in plan order and runs
+//!   it when the reading is accepted. A reader that gave no reading is read once more and the item is
+//!   skipped after two empty reads; a read whose two reader runs were both refused is held after that one
+//!   read (see "A reading refused twice is held"), and a later drain reads it again. Two kinds of proposed request wait
 //!   for a person to run `athena go` and are left out of the queue: one whose stored reading fails a
 //!   reading check, and one that was read again after a settings change with a changed scope (a reading
 //!   from `athena correct` is not held back). Only a request that was declined, is running, or has ended,
@@ -302,6 +320,7 @@ use athena_core::gh::{Checks, GhCli, PrReport};
 use athena_core::land::Dispatched;
 use athena_core::plan::{JobEnd, Plan, PlanEntry, Refusal, shared_path};
 use athena_core::pr::LinkState;
+use athena_core::reading::refused_twice;
 use athena_core::state::{Stage, StageSink};
 pub use athena_core::status::{BUILD_PATHS, touches_build};
 use athena_core::store::Records;
@@ -365,6 +384,13 @@ impl Budget {
     /// this cap must not exceed the budget.
     pub fn fits(&self, cap: f64) -> bool {
         self.spent + self.held + cap <= self.total + 1e-9
+    }
+
+    /// Whether a call capped at `cap` would fit once the calls in flight have ended: what is spent plus this
+    /// cap, ignoring the caps those calls hold. When this is false the budget is short for real; when
+    /// [`Budget::fits`] is false and this is true, the call only has to wait for the calls in flight.
+    pub fn covers(&self, cap: f64) -> bool {
+        self.spent + cap <= self.total + 1e-9
     }
 
     pub fn add(&mut self, cost: f64) {
@@ -1156,7 +1182,9 @@ pub struct JobLine {
     /// The job itself; a retry of an item is a job with another id.
     pub job: String,
     /// How the job ended: `passed` (landed on the local branch), `rejected`, `failed`, `blocked`, `not read`,
-    /// `not run` or `no outcome`. For `not read`, `reason` is the reader's error.
+    /// `not run` or `no outcome`. For `not read`, `reason` is the reader's error. `reading refused twice`
+    /// ([`READING_REFUSED`]) is an item held because a reading rule refused both readings; `reason` is the
+    /// rule's name and its full text.
     pub outcome: String,
     pub reason: Option<String>,
     pub cost_usd: f64,
@@ -1316,6 +1344,9 @@ struct State {
     /// passes. The landing retry asks `Steps::rebase` again, and a branch already moved answers `Unchanged`,
     /// so without this a candidate whose re-check failed would land unchecked on the second try.
     owing: BTreeSet<String>,
+    /// A thread that holds a cap against the budget (a worker, or the read-ahead) ended by a panic, so its
+    /// cap is never released. A job that waits for room ([`Drain::reserve`]) stops waiting when this is set.
+    worker_lost: bool,
 }
 
 /// What a drain keeps from one plan to the next, merged into each fresh queue view by `Drain::prepare`. A
@@ -1342,6 +1373,27 @@ impl Drop for FlagOnDrop<'_> {
     fn drop(&mut self) {
         (self.set)(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
         self.wake.notify_all();
+    }
+}
+
+/// Marks the drain's state when the thread that holds it unwinds from a panic, and wakes every waiter. A
+/// thread that panics while a call it started is in flight never releases that call's cap, so a job waiting
+/// for room would wait for it forever; [`State::worker_lost`] ends that wait. It does nothing when the thread
+/// ends normally.
+struct LostOnPanic<'a> {
+    state: &'a Mutex<State>,
+    wake: &'a Condvar,
+}
+
+impl Drop for LostOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .worker_lost = true;
+            self.wake.notify_all();
+        }
     }
 }
 
@@ -1434,11 +1486,13 @@ enum ItemEnd {
     Idle,
     /// The item's reading was made again with a different scope; it stays queued, and nothing else stops.
     NeedsAccepting,
-    /// Dispatch was held for lack of free disk space, or the job's budget did not cover the whole path; the
-    /// item stays queued, and nothing else stops.
+    /// Dispatch was held for lack of free disk space, or the job's budget did not cover the whole path, or the
+    /// item's reading was refused twice by a reading rule ([`READING_REFUSED`]); the item stays queued, is not
+    /// tried again in this run, and nothing else stops.
     Held,
     /// The item's reader gave no reading twice. It is skipped with its reason and the next item runs; this
-    /// is not a failed run, so it does not stop the drain.
+    /// is not a failed run, so it does not stop the drain. (A reading refused twice by a reading rule is not
+    /// this: it ends [`ItemEnd::Held`].)
     Skipped,
     /// The job passed and its pull request is open, with checks that had not finished when the land step's
     /// poll ended. (Checks that finish green during the poll merge in that same locked step and are not
@@ -1470,6 +1524,11 @@ enum LandStep {
 /// start of the reason a run held for it gives.
 const BUDGET_SHORT: &str = "budget short";
 
+/// The outcome of an item held because its reading was refused by a reading rule on both runs of the reader,
+/// and the start of the error [`RealSteps`] gives such a read: `reading refused twice (<rule>): <the rule's
+/// text>`. The item stays queued and unread, the next item runs, and no stop is set.
+pub const READING_REFUSED: &str = "reading refused twice";
+
 enum RunStep {
     /// The job passed; its line is at this index.
     Passed(String, usize),
@@ -1484,8 +1543,8 @@ enum RunStep {
     /// The job was read again with a different scope and waits for a person to accept it. It is not a
     /// failure and not tried again.
     NeedsAccepting,
-    /// The job was held for lack of free disk space or of budget. It is not a failure and not tried again in
-    /// this run.
+    /// The job was held for lack of free disk space or of budget, or because its reading was refused twice by
+    /// a reading rule ([`READING_REFUSED`]). It is not a failure and not tried again in this run.
     Held,
     /// A job's reader gave no reading, with this reason. The job is recorded without a reading; its next
     /// attempt reads it again. It is not a failure of a run. `retried` is the new job when the read was a
@@ -1499,6 +1558,8 @@ enum RunStep {
     JobLimit,
     /// Another worker had already ended the run.
     Ended,
+    /// A stop was asked for while the job waited for room in the budget; nothing was started.
+    Stop,
 }
 
 /// `text` on one line, for a line of the drain's log.
@@ -1514,7 +1575,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     fn push(&self, line: JobLine) -> usize {
         // A job that was not read says why on its line: the reader's error is what the person needs.
         let why = match (&line.reason, line.outcome.as_str()) {
-            (Some(reason), "not read") => format!(": {}", one_line(reason)),
+            (Some(reason), "not read" | READING_REFUSED) => format!(": {}", one_line(reason)),
             _ => String::new(),
         };
         self.ui.line(&format!(
@@ -1605,8 +1666,56 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         self.st().stop.is_some()
     }
 
+    /// Takes a job's place: counts it as started, marks the item begun and holds `needed` against the budget.
+    /// Returns `None` when it did, else the step that ends the call:
+    ///
+    /// - a stop is set elsewhere: [`RunStep::Ended`]; the job limit is reached: [`RunStep::JobLimit`];
+    /// - what is spent plus `needed` does not fit the total ([`Budget::covers`] is false): a real shortage,
+    ///   [`RunStep::Budget`];
+    /// - `needed` fits what is spent but not beside the caps that calls in flight hold ([`Budget::fits`] is
+    ///   false, [`Budget::covers`] true): the shortage is only those calls', so this worker holds nothing and
+    ///   waits for them to end (a poll of 20 ms), then asks again. A person's stop request ends the wait
+    ///   ([`RunStep::Stop`]), and so does a thread that died holding a cap ([`State::worker_lost`]; the drain
+    ///   ends with that panic): without that a leaked hold would make this wait forever.
+    ///
+    /// With one job at a time no cap is held when a call starts, so `fits` and `covers` agree and this never
+    /// waits.
+    fn reserve(&self, item: &Item, needed: f64) -> Option<RunStep> {
+        loop {
+            {
+                let mut st = self.st();
+                if st.stop.is_some() {
+                    return Some(RunStep::Ended);
+                }
+                if st.started >= self.limits.max_jobs {
+                    return Some(RunStep::JobLimit);
+                }
+                if st.budget.fits(needed) {
+                    st.started += 1;
+                    st.begun.insert(item.job.clone());
+                    st.budget.hold(needed);
+                    return None;
+                }
+                if !st.budget.covers(needed) {
+                    return Some(RunStep::Budget);
+                }
+                if st.worker_lost {
+                    return Some(RunStep::Ended);
+                }
+            }
+            // No lock is held across a call into the steps.
+            if self.steps.stop_requested() {
+                return Some(RunStep::Stop);
+            }
+            let st = self.st();
+            drop(self.pause(st));
+        }
+    }
+
     /// Reads and runs one job. Starts only when the reading and the run both fit the budget, counting the
-    /// caps that jobs already in flight hold.
+    /// caps that jobs already in flight hold; when they fit only once those jobs end, it waits for them (see
+    /// [`Drain::reserve`]). A read whose two reader runs were both refused by a reading rule holds the item
+    /// ([`READING_REFUSED`]) and leaves it unread.
     fn run_job(&self, item: &Item, from: ReadOf<'_>, source: Source) -> RunStep {
         // An approved job was read when it was approved; its first attempt is only a run. So is a job whose
         // reading was made ahead and still holds.
@@ -1617,20 +1726,8 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         } else {
             self.caps.read + self.caps.run
         };
-        {
-            let mut st = self.st();
-            if st.stop.is_some() {
-                return RunStep::Ended;
-            }
-            if st.started >= self.limits.max_jobs {
-                return RunStep::JobLimit;
-            }
-            if !st.budget.fits(needed) {
-                return RunStep::Budget;
-            }
-            st.started += 1;
-            st.begun.insert(item.job.clone());
-            st.budget.hold(needed);
+        if let Some(step) = self.reserve(item, needed) {
+            return step;
         }
         let read = match source {
             Source::Given(read) => read,
@@ -1682,6 +1779,25 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         "item {} is left queued: {}",
                         item.job,
                         one_line(line.reason.as_deref().unwrap_or("its budget is short"))
+                    ));
+                    self.push(line);
+                    return RunStep::Held;
+                }
+                // The reader ran twice and a reading rule refused both readings: another read would spend the
+                // reader again for the same refusal. The item stays queued with the rule and its full text
+                // on its line, no stop is set, and the next item runs. The job keeps no reading, so status
+                // shows the hold and the next drain reads the item once more.
+                if read.job.is_some()
+                    && read
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(READING_REFUSED))
+                {
+                    line.outcome = READING_REFUSED.into();
+                    self.note(format!(
+                        "item {} is held: {}",
+                        item.job,
+                        one_line(line.reason.as_deref().unwrap_or(READING_REFUSED))
                     ));
                     self.push(line);
                     return RunStep::Held;
@@ -1982,6 +2098,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     RunStep::Budget => return ItemEnd::Budget,
                     RunStep::JobLimit => return ItemEnd::JobLimit,
                     RunStep::Ended => return ItemEnd::Idle,
+                    RunStep::Stop => return ItemEnd::Stop,
                     RunStep::NeedsAccepting => return ItemEnd::NeedsAccepting,
                     RunStep::Held => return ItemEnd::Held,
                     RunStep::Unread { reason, retried } => {
@@ -2644,6 +2761,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 queue: LandingQueue::default(),
                 rebases: RebaseTally::default(),
                 owing: BTreeSet::new(),
+                worker_lost: false,
             }),
             landing: Mutex::new(()),
             wake: Condvar::new(),
@@ -2781,6 +2899,11 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
 
     /// Takes items from `queue`, oldest first, until it is empty or the run has ended.
     fn take_until_done(&self, queue: &Mutex<VecDeque<Item>>) {
+        // A panic here leaves the caps this worker holds in the budget; tell the jobs that wait for room.
+        let _lost = LostOnPanic {
+            state: &self.state,
+            wake: &self.wake,
+        };
         loop {
             if self.stopped() {
                 return;
@@ -2926,6 +3049,11 @@ impl<S: Steps + Sync + ?Sized, U: Ui + Sync + ?Sized> Drain<'_, S, U> {
     /// lock is held across a call into [`Steps`]. It ends when there is nothing left to read ahead, a stop was
     /// asked for, or the batches are over.
     fn read_ahead_pump(&self, upcoming: &[(usize, Item)], window: usize) {
+        // A panic while a read or plan cap is held leaves it in the budget; tell the jobs that wait for room.
+        let _lost = LostOnPanic {
+            state: &self.state,
+            wake: &self.wake,
+        };
         // If this thread ends in any way, a worker must not wait for a reading it will never finish.
         let _gone = FlagOnDrop {
             state: &self.state,
@@ -4653,7 +4781,16 @@ impl Steps for RealSteps<'_> {
         match result {
             Ok(p) => Read {
                 runnable: p.reading.as_ref().is_some_and(|r| r.capability.is_some()),
-                error: p.reader_error.clone(),
+                // A read whose last reader run was its second and was refused by a reading rule says so
+                // in its error, so the drain holds the item instead of reading it again.
+                error: match (&p.reading, p.invocation.as_ref().and_then(refused_twice)) {
+                    (None, Some(refusal)) => Some(format!(
+                        "{READING_REFUSED} ({}): {}",
+                        refusal.rule,
+                        p.reader_error.as_deref().unwrap_or(&refusal.text)
+                    )),
+                    _ => p.reader_error.clone(),
+                },
                 cost: p.spent_usd,
                 job: Some(p.job.as_str().to_string()),
                 held: false,
@@ -6193,11 +6330,68 @@ mod read_ahead_tests {
         ended: AtomicUsize,
         /// The most readings made but not yet through a run, seen when a read started.
         widest: AtomicUsize,
+        /// The most one call of each kind may cost.
+        caps: Caps,
+        /// Items whose reading is refused twice by a reading rule: not runnable, with the error
+        /// `RealSteps::read` gives such a read.
+        refused_twice: BTreeSet<String>,
+        /// Items whose reader gives no reading: a job with an error and no reading.
+        no_reading: BTreeSet<String>,
+        /// Jobs whose `run` logs its start, waits 300 ms and panics.
+        panics_in_run: BTreeSet<String>,
+        /// Items whose `read` logs its start, waits 300 ms and panics.
+        panics_in_read: BTreeSet<String>,
     }
 
+    /// The caps of the live configuration: a reader 2.00, a job 50.00, a rating 5.00.
+    const LIVE_CAPS: Caps = Caps {
+        read: 2.0,
+        run: 50.0,
+        rate: 5.0,
+    };
+
     impl World {
+        /// Each call is capped at `caps`.
+        fn with_caps(mut self, caps: Caps) -> World {
+            self.caps = caps;
+            self
+        }
+
+        /// Every reading of `item` is refused twice by a reading rule.
+        fn refusing_twice(mut self, item: &str) -> World {
+            self.refused_twice.insert(item.into());
+            self
+        }
+
+        /// Every reading of `item` gives no reading, though the job exists.
+        fn giving_no_reading(mut self, item: &str) -> World {
+            self.no_reading.insert(item.into());
+            self
+        }
+
+        /// The run of `job` panics 300 ms after it logs its start.
+        fn panicking_run(mut self, job: &str) -> World {
+            self.panics_in_run.insert(job.into());
+            self
+        }
+
+        /// The read of `item` panics 300 ms after it logs its start.
+        fn panicking_read(mut self, item: &str) -> World {
+            self.panics_in_read.insert(item.into());
+            self
+        }
+
         fn new(window: u32, items: &[(&str, &[&str], &[&str])]) -> World {
             World {
+                caps: Caps {
+                    read: 0.5,
+                    run: 1.0,
+                    rate: 0.5,
+                },
+                refused_twice: BTreeSet::new(),
+                no_reading: BTreeSet::new(),
+                panics_in_run: BTreeSet::new(),
+                panics_in_read: BTreeSet::new(),
                 log: Mutex::new(Vec::new()),
                 items: items
                     .iter()
@@ -6311,11 +6505,7 @@ mod read_ahead_tests {
 
     impl Steps for World {
         fn caps(&self) -> anyhow::Result<Caps> {
-            Ok(Caps {
-                read: 0.5,
-                run: 1.0,
-                rate: 0.5,
-            })
+            Ok(self.caps)
         }
         fn queue(&self) -> anyhow::Result<QueueView> {
             Ok(QueueView {
@@ -6351,6 +6541,30 @@ mod read_ahead_tests {
             let made = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
             let open = made.saturating_sub(self.ended.load(Ordering::SeqCst));
             self.widest.fetch_max(open, Ordering::SeqCst);
+            if self.panics_in_read.contains(item) {
+                std::thread::sleep(Duration::from_millis(300));
+                panic!("the read of {item} panicked");
+            }
+            if self.refused_twice.contains(item) {
+                return Read {
+                    job: Some(item.to_string()),
+                    cost: 0.1,
+                    runnable: false,
+                    error: Some(format!(
+                        "{READING_REFUSED} (check_timing_claim): the reading claims a delay or a speed-up"
+                    )),
+                    held: false,
+                };
+            }
+            if self.no_reading.contains(item) {
+                return Read {
+                    job: Some(item.to_string()),
+                    cost: 0.1,
+                    runnable: false,
+                    error: Some("the reader returned no structured reading".into()),
+                    held: false,
+                };
+            }
             if self.refuses.contains(item) {
                 return Read {
                     job: None,
@@ -6375,6 +6589,10 @@ mod read_ahead_tests {
         }
         fn run(&self, job: &str) -> Run {
             self.log(format!("start {job}"));
+            if self.panics_in_run.contains(job) {
+                std::thread::sleep(Duration::from_millis(300));
+                panic!("the run of {job} panicked");
+            }
             if let Some(until) = self.gate.get(job) {
                 let give_up = Instant::now() + Duration::from_secs(5);
                 while !until.iter().all(|e| self.logged(e)) && Instant::now() < give_up {
@@ -6480,6 +6698,243 @@ mod read_ahead_tests {
 
     fn concurrent(world: &World, bound: u32) -> Report {
         drain_concurrent(world, limits(20.0), &Quiet, bound).unwrap()
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // A reading refused twice is held; a job waits for room that only the jobs in flight take
+
+    /// The name of a step, for an assertion: [`RunStep`] has no `Debug`.
+    fn step_name(step: &RunStep) -> &'static str {
+        match step {
+            RunStep::Passed(..) => "passed",
+            RunStep::Failed { .. } => "failed",
+            RunStep::NeedsAccepting => "needs accepting",
+            RunStep::Held => "held",
+            RunStep::Unread { .. } => "unread",
+            RunStep::Budget => "budget",
+            RunStep::JobLimit => "job limit",
+            RunStep::Ended => "ended",
+            RunStep::Stop => "stop",
+        }
+    }
+
+    /// Runs `d.run_job` for `item` on a second thread and returns the name of its step. A step that has not
+    /// come within 10 s is a hang: the drain is then told to stop so the thread ends, and the name is `hung`,
+    /// so a missing behavior fails an assertion and never blocks the test run.
+    fn step_of(d: &Drain<'_, World, Quiet>, item: &Item) -> &'static str {
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let step = d.run_job(item, ReadOf::Queued(&item.job), Source::Read);
+                let _ = tx.send(step_name(&step));
+            });
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(name) => name,
+                Err(_) => {
+                    d.set_stop(Stop::Requested);
+                    "hung"
+                }
+            }
+        })
+    }
+
+    /// Waits (at most 10 s) until `world` has logged `entry`.
+    fn wait_for_log(world: &World, entry: &str) {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !world.logged(entry) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(world.logged(entry), "{entry:?} was never logged");
+    }
+
+    #[test]
+    fn a_reading_refused_twice_holds_the_item_sets_no_stop_and_the_next_item_runs() {
+        let world = World::new(0, &[("a", &["src/a.rs"], &[]), ("b", &["src/b.rs"], &[])])
+            .refusing_twice("a");
+        let report = concurrent(&world, 1);
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.jobs);
+        assert_eq!(world.count("read a"), 1, "not read a second time");
+        assert!(world.logged("land b"));
+        let line = report
+            .jobs
+            .iter()
+            .find(|j| j.item == "a")
+            .expect("a's line");
+        assert_eq!(line.outcome, READING_REFUSED);
+        assert!(
+            line.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("check_timing_claim") && r.contains("speed-up")),
+            "{line:?}"
+        );
+        assert!(report.notes.iter().any(|n| n.contains("item a is held")));
+        assert!(report.notes.iter().all(|n| !n.contains("skipped")));
+    }
+
+    #[test]
+    fn a_reader_that_gives_no_reading_is_still_read_once_more_and_then_skipped() {
+        let world = World::new(0, &[("a", &["src/a.rs"], &[]), ("b", &["src/b.rs"], &[])])
+            .giving_no_reading("a");
+        let report = concurrent(&world, 1);
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.jobs);
+        assert_eq!(world.count("read a"), 2);
+        assert!(world.logged("land b"));
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item a is skipped: the reader gave no reading twice")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_reading_refused_twice_beside_a_running_sibling_does_not_end_the_run_as_budget_spent() {
+        // The live caps (a read 2.00, a run 50.00) and a budget of 100.00: while s holds its 50.00 run cap a
+        // second start needs 52.00 more, which does not fit beside it (0.1 + 50 + 52 > 100) but fits what is
+        // spent. The old drain ended the run as "budget spent" there, with under a dollar spent.
+        let world = World::new(
+            0,
+            &[
+                ("s", &["src/s.rs"], &[]),
+                ("a", &["src/a.rs"], &[]),
+                ("c", &["src/c.rs"], &[]),
+            ],
+        )
+        .with_caps(LIVE_CAPS)
+        .gate("s", &[])
+        .refusing_twice("a");
+        let report = drain_concurrent(&world, limits(100.0), &Quiet, 2).unwrap();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.jobs);
+        assert!(report.spent_usd < 1.0, "{}", report.spent_usd);
+        assert_eq!(world.count("read a"), 1);
+        assert!(
+            world.logged("land s") && world.logged("land c"),
+            "{:?}",
+            world.entries()
+        );
+        let line = report
+            .jobs
+            .iter()
+            .find(|j| j.item == "a")
+            .expect("a's line");
+        assert_eq!(line.outcome, READING_REFUSED);
+    }
+
+    #[test]
+    fn a_job_whose_caps_fit_once_the_jobs_in_flight_end_waits_for_room_and_runs() {
+        let world = World::new(0, &[("s", &["src/s.rs"], &[]), ("b", &["src/b.rs"], &[])])
+            .with_caps(LIVE_CAPS)
+            .gate("s", &[]);
+        let report = drain_concurrent(&world, limits(100.0), &Quiet, 2).unwrap();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.jobs);
+        assert!(
+            world.logged("land s") && world.logged("land b"),
+            "{:?}",
+            world.entries()
+        );
+        // The two runs never overlapped: whichever started second waited for the other to end.
+        assert!(
+            world.at("end s") < world.at("start b") || world.at("end b") < world.at("start s"),
+            "{:?}",
+            world.entries()
+        );
+    }
+
+    #[test]
+    fn a_shortage_that_remains_after_the_jobs_in_flight_ended_still_ends_the_run_as_budget_spent() {
+        // 52.00 is exactly one job (a read 2.00 and a run 50.00). The second waits for the first (0 + 52
+        // fits what is spent), then 0.4 + 52 does not fit: a real shortage.
+        let world = World::new(0, &[("s", &["src/s.rs"], &[]), ("b", &["src/b.rs"], &[])])
+            .with_caps(LIVE_CAPS)
+            .gate("s", &[]);
+        let report = drain_concurrent(&world, limits(52.0), &Quiet, 2).unwrap();
+        assert_eq!(report.stop, Stop::BudgetSpent, "{:?}", report.jobs);
+        assert_eq!(world.started().len(), 1, "{:?}", world.entries());
+        assert_eq!(report.landed, 1);
+    }
+
+    #[test]
+    fn budget_covers_ignores_the_caps_in_flight_for_room() {
+        let mut budget = Budget::new(100.0);
+        assert!(budget.fits(52.0) && budget.covers(52.0));
+        budget.add(0.4);
+        budget.hold(50.0);
+        // Beside the 50.00 in flight 52.00 does not fit; once it ends it does.
+        assert!(!budget.fits(52.0));
+        assert!(budget.covers(52.0));
+        // A real shortage fails both.
+        assert!(!budget.covers(100.0) && !budget.fits(100.0));
+        budget.release(50.0);
+        assert!(budget.fits(52.0) && budget.covers(52.0));
+        // With nothing held the two agree, as in a serial drain.
+        assert_eq!(budget.fits(99.6), budget.covers(99.6));
+        assert_eq!(budget.fits(99.7), budget.covers(99.7));
+    }
+
+    #[test]
+    fn a_wait_for_room_ends_when_a_stop_is_asked() {
+        // A stand-in for a sibling holding its run cap; the person's stop is asked once `z` has ended.
+        let mut world = World::new(0, &[("b", &["src/b.rs"], &[])]).with_caps(LIVE_CAPS);
+        world.stop_after = Some("z".into());
+        let d = Drain::new(&world, &Quiet, LIVE_CAPS, limits(100.0));
+        d.st().budget.hold(50.0);
+        world.log("end z".into());
+        let step = step_of(&d, &Item::queued("b", "t"));
+        assert_eq!(step, "stop");
+        assert!(d.st().begun.is_empty(), "nothing was started");
+        assert_eq!(d.st().started, 0);
+        assert_eq!(world.count("read b"), 0);
+    }
+
+    #[test]
+    fn a_worker_that_panics_does_not_leave_a_waiter_hanging_for_room() {
+        let world = World::new(0, &[("s", &["src/s.rs"], &[])])
+            .with_caps(LIVE_CAPS)
+            .panicking_run("s");
+        let d = Drain::new(&world, &Quiet, LIVE_CAPS, limits(100.0));
+        let queue = Mutex::new(VecDeque::from([Item::queued("s", "t")]));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| d.take_until_done(&queue));
+            // s holds its 50.00 run cap from before its start is logged until it dies, 300 ms later.
+            wait_for_log(&world, "start s");
+            let step = step_of(&d, &Item::queued("b", "t"));
+            assert_eq!(
+                step, "ended",
+                "the waiter must stop waiting for the dead worker"
+            );
+            assert!(worker.join().is_err(), "the worker panicked");
+        });
+        assert!(d.st().worker_lost);
+        assert!(
+            d.st().stop.is_none(),
+            "the end came from the lost worker, not a stop"
+        );
+    }
+
+    #[test]
+    fn a_read_ahead_that_panics_does_not_leave_a_waiter_hanging_for_room() {
+        // 53.00: the read-ahead's read cap (2.00) fits, and then 52.00 for b does not fit beside it (2 + 52 >
+        // 53) though it fits what is spent.
+        let world = World::new(1, &[("c", &["src/c.rs"], &[])])
+            .with_caps(LIVE_CAPS)
+            .panicking_read("c");
+        let d = Drain::new(&world, &Quiet, LIVE_CAPS, limits(53.0));
+        let upcoming = [(1, Item::queued("c", "t"))];
+        std::thread::scope(|scope| {
+            let pump = scope.spawn(|| d.read_ahead_pump(&upcoming, 1));
+            // The pump holds its read cap before it logs the read.
+            wait_for_log(&world, "read c");
+            let step = step_of(&d, &Item::queued("b", "t"));
+            assert_eq!(
+                step, "ended",
+                "the waiter must stop waiting for the dead read-ahead"
+            );
+            assert!(pump.join().is_err(), "the read-ahead panicked");
+        });
+        assert!(d.st().worker_lost);
+        assert!(d.st().stop.is_none());
     }
 
     #[test]

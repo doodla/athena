@@ -1074,12 +1074,15 @@ fn plan_suffix(j: &athena_core::status::JobLine) -> String {
             format!(" · {hold} (still queued)")
         }
     });
+    let refused = j.reading_hold.as_ref().map_or(String::new(), |why| {
+        format!(" · {why} (held; the next drain reads it again)")
+    });
     let retried = j
         .retried_as
         .as_ref()
         .map_or(String::new(), |new| format!(" · retried as {new}"));
     let on_hold = if j.on_hold { " · on hold" } else { "" };
-    format!("{priority}{plan}{hold}{retried}{on_hold}")
+    format!("{priority}{plan}{hold}{refused}{retried}{on_hold}")
 }
 
 /// The lines of work the scope guard flagged or paused, one block each: level, first id and signals (T1 to
@@ -2685,6 +2688,7 @@ mod tests {
             plan: Some("plan accepted r1".into()),
             priority,
             hold: None,
+            reading_hold: None,
             retried_as: None,
             on_hold: false,
         };
@@ -2699,6 +2703,33 @@ mod tests {
             plan_suffix(&held),
             " · priority low · plan accepted r1 · on hold"
         );
+    }
+
+    #[test]
+    fn reading_hold_is_shown_in_the_status_line() {
+        let mut line = athena_core::status::JobLine {
+            id: "j".into(),
+            state: "proposed".into(),
+            title: "t".into(),
+            class: None,
+            cost_usd: 0.0,
+            plan: None,
+            priority: athena_core::plan::Priority::Normal,
+            hold: None,
+            reading_hold: None,
+            retried_as: None,
+            on_hold: false,
+        };
+        assert_eq!(plan_suffix(&line), "");
+        line.reading_hold =
+            Some("reading refused twice by check_timing_claim: the reading claims a delay".into());
+        assert_eq!(
+            plan_suffix(&line),
+            " · reading refused twice by check_timing_claim: the reading claims a delay (held; the next drain reads it again)"
+        );
+        // A person's hold and a disk hold stay their own words beside it.
+        line.on_hold = true;
+        assert!(plan_suffix(&line).ends_with(" · on hold"));
     }
 
     #[test]
@@ -2776,6 +2807,7 @@ mod tests {
             plan: None,
             priority: athena_core::plan::Priority::Normal,
             hold: None,
+            reading_hold: None,
             retried_as: Some("20260101-000000-abcd".into()),
             on_hold: false,
         };
