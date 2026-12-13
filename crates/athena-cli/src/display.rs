@@ -1079,7 +1079,11 @@ fn plan_suffix(j: &athena_core::status::JobLine) -> String {
         .as_ref()
         .map_or(String::new(), |new| format!(" · retried as {new}"));
     let on_hold = if j.on_hold { " · on hold" } else { "" };
-    format!("{priority}{plan}{hold}{retried}{on_hold}")
+    let set_aside = j
+        .set_aside
+        .as_ref()
+        .map_or(String::new(), |reason| format!(" · {reason}"));
+    format!("{priority}{plan}{hold}{retried}{on_hold}{set_aside}")
 }
 
 /// The lines of work the scope guard flagged or paused, one block each: level, first id and signals (T1 to
@@ -2687,6 +2691,7 @@ mod tests {
             hold: None,
             retried_as: None,
             on_hold: false,
+            set_aside: None,
         };
         assert_eq!(
             plan_suffix(&line(Priority::High)),
@@ -2778,8 +2783,16 @@ mod tests {
             hold: None,
             retried_as: Some("20260101-000000-abcd".into()),
             on_hold: false,
+            set_aside: None,
         };
         assert_eq!(plan_suffix(&line), " · retried as 20260101-000000-abcd");
+        let mut set_aside = line.clone();
+        set_aside.retried_as = None;
+        set_aside.set_aside = Some("needs rewording: refused by reading rule x: y.".into());
+        assert_eq!(
+            plan_suffix(&set_aside),
+            " · needs rewording: refused by reading rule x: y."
+        );
     }
 
     #[test]

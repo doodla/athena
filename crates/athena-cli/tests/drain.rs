@@ -4328,6 +4328,623 @@ fn a_re_read_that_succeeds_runs_the_item() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// A request whose last two reads were refused by the same reading rule is set aside as needing rewording
+
+/// The words of the refusal `check_reading_references` gives for a reading that relies on a missing path.
+const MISSING_PATH_REFUSAL: &str = "relies on repo paths that are not in the snapshot";
+
+/// What the scripted reader does with one reader call for the request that says "first demo study".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    /// The reading relies on a path that is not in the snapshot, so reading rule `check_reading_references`
+    /// refuses it.
+    Refuse,
+    /// The reader returns no structured reading.
+    Fail,
+    /// The reading is the rated scenario's own.
+    Accept,
+}
+
+/// The rated scenario, except that the reader calls for the request that says "first demo study" go as
+/// `decide` says, given the index of the call. Returns the script and the count of those calls.
+fn reader_by_call(
+    decide: impl Fn(usize) -> ReadMode + Send + Sync + 'static,
+) -> (Script, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let inner = rated_scenario().script();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let script: Script = Box::new(move |spec| {
+        let mut turn = inner(spec);
+        if spec.role == Role::Reader && spec.user_prompt.contains("first demo study") {
+            match decide(counted.fetch_add(1, Ordering::SeqCst)) {
+                ReadMode::Accept => {}
+                ReadMode::Fail => turn.structured = None,
+                ReadMode::Refuse => {
+                    if let Some(structured) = turn.structured.as_mut() {
+                        let summary = structured["summary"].as_str().unwrap_or("").to_string();
+                        structured["summary"] =
+                            json!(format!("{summary} It builds on crates/gone/old.rs."));
+                    }
+                }
+            }
+        }
+        turn
+    });
+    (script, calls)
+}
+
+/// A reader that refuses every reading of the request that says "first demo study".
+fn reader_refused_for_first_request() -> (Script, Arc<std::sync::atomic::AtomicUsize>) {
+    reader_by_call(|_| ReadMode::Refuse)
+}
+
+/// The reader invocations of `job` as (attempt, refusing rule), in order of sequence.
+fn reader_runs(records: &Records, job: &str) -> Vec<(u32, Option<String>)> {
+    let mut runs: Vec<_> = records.jobs[job]
+        .invocations
+        .iter()
+        .filter(|i| i.role == Role::Reader)
+        .map(|i| {
+            let attempt = i.reading_attempt.as_ref().expect("a reading attempt");
+            (
+                i.seq,
+                attempt.attempt,
+                attempt.refusal.as_ref().map(|r| r.rule.clone()),
+            )
+        })
+        .collect();
+    runs.sort();
+    runs.into_iter().map(|(_, n, rule)| (n, rule)).collect()
+}
+
+fn refused_by_references() -> Option<String> {
+    Some("check_reading_references".to_string())
+}
+
+#[test]
+fn a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_request_runs() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_for_first_request();
+    let athena = fx.athena(script);
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let (valid, _) = athena.queue(UNREAD_SECOND).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    let text = display::drain(&report);
+
+    // The stale request was read twice (each read is the reading and one read again), then set aside.
+    assert_eq!(reads.load(Ordering::SeqCst), 4, "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(
+        reader_runs(&records, stale.as_str()),
+        [
+            (1, refused_by_references()),
+            (2, refused_by_references()),
+            (1, refused_by_references()),
+            (2, refused_by_references()),
+        ],
+        "{text}"
+    );
+    let refusal = records.jobs[stale.as_str()]
+        .invocations
+        .iter()
+        .filter_map(|i| i.reading_attempt.as_ref()?.refusal.as_ref())
+        .next_back()
+        .unwrap();
+    assert!(refusal.text.contains(MISSING_PATH_REFUSAL), "{refusal:?}");
+    assert!(records.jobs[stale.as_str()].readings.is_empty());
+    // The valid request was read, run and landed in the same drain.
+    assert_eq!(landed_jobs(&lander), [valid.as_str()], "{text}");
+    assert_eq!(report.landed, 1, "{text}");
+    assert_eq!(report.stop, Stop::TargetMet, "{text}");
+    let stale_lines: Vec<_> = report
+        .jobs
+        .iter()
+        .filter(|j| j.item == stale.as_str())
+        .collect();
+    assert_eq!(stale_lines.len(), 2, "{text}");
+    assert!(
+        stale_lines.iter().all(|j| j.outcome == "not read"),
+        "{text}"
+    );
+    // The stale request is passed over with 'needs rewording' and the refusal's words, once.
+    let log = lines.0.lock().unwrap().clone();
+    let passed: Vec<&String> = log
+        .iter()
+        .filter(|l| {
+            l.starts_with("plan") && l.contains(stale.as_str()) && l.contains("passed over")
+        })
+        .collect();
+    assert_eq!(passed.len(), 1, "{log:?}");
+    assert!(
+        passed[0].contains("needs rewording") && passed[0].contains(MISSING_PATH_REFUSAL),
+        "{passed:?}"
+    );
+    assert!(
+        report.notes.iter().any(|n| n.contains(stale.as_str())
+            && n.contains("set aside")
+            && n.contains("needs rewording")
+            && n.contains(MISSING_PATH_REFUSAL)),
+        "{:?}",
+        report.notes
+    );
+
+    // A later drain reads the stale request no more, and passes it over again with the same reason.
+    let again = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &again);
+    let report = drain::drain(&steps, limits(100.0), &again).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(reads.load(Ordering::SeqCst), 4, "{text}");
+    assert_eq!(landed_jobs(&lander), [valid.as_str()], "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 4, "{text}");
+    let log = again.0.lock().unwrap().clone();
+    assert!(
+        log.iter().any(|l| l.contains(stale.as_str())
+            && l.contains("passed over")
+            && l.contains("needs rewording")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_request_refused_twice_for_the_same_reason_by_one_ask_plus_one_drain_read() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_for_first_request();
+    let athena = fx.athena(script);
+    // One refused read by `athena ask`: the job is on the user's queue channel with no stored reading.
+    let _ = athena.ask(UNREAD_FIRST, &Quiet);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let stale = records.jobs.keys().next().unwrap().clone();
+    assert_eq!(athena_core::steward::set_aside_work(&records), []);
+    let (valid, _) = athena.queue(UNREAD_SECOND).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    let text = display::drain(&report);
+
+    // The drain's one read was the second refused one, so the item is set aside: 4 runs, not 6.
+    assert_eq!(reads.load(Ordering::SeqCst), 4, "{text}");
+    assert_eq!(landed_jobs(&lander), [valid.as_str()], "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(reader_runs(&records, &stale).len(), 4, "{text}");
+    let set_aside = athena_core::steward::set_aside_work(&records);
+    assert_eq!(set_aside.len(), 1, "{text}");
+    assert_eq!(set_aside[0].0.as_str(), stale);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains(&stale) && n.contains("needs rewording")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn a_request_refused_twice_for_the_same_reason_when_read_for_its_plan() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_for_first_request();
+    let athena = fx.athena(script);
+    // No acceptance bullet: the planning pass has to read it before it can be planned.
+    let (stale, _) = athena.queue(UNREAD_FIRST_NO_BULLET).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    for expected in [2, 4, 4, 4] {
+        let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+        let text = display::drain(&report);
+        assert_eq!(reads.load(Ordering::SeqCst), expected, "{text}");
+    }
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 4);
+    let set_aside = athena_core::steward::set_aside_work(&records);
+    assert_eq!(set_aside.len(), 1);
+    // `athena plan` says so too, and reads nothing.
+    let plan = drain::plan(&steps, 10.0, &Quiet).unwrap();
+    let refusal = plan
+        .plan
+        .refused
+        .iter()
+        .find(|r| r.id == stale.as_str())
+        .unwrap_or_else(|| panic!("{:?}", plan.plan));
+    assert!(refusal.reason.contains("needs rewording"), "{refusal:?}");
+    assert!(refusal.reason.contains(MISSING_PATH_REFUSAL), "{refusal:?}");
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_request_refused_twice_for_the_same_reason_with_two_workers() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_for_first_request();
+    let athena = fx.athena(script);
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let (valid, _) = athena.queue(UNREAD_SECOND).unwrap();
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+
+    // What holds in every interleaving: the valid request lands once, and the stale one is read at most twice.
+    drain::drain_concurrent(&steps, limits(100.0), &Quiet, 2).unwrap();
+    assert_eq!(landed_jobs(&lander), [valid.as_str()]);
+    assert!(reads.load(Ordering::SeqCst) <= 4);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(reader_runs(&records, stale.as_str()).len() <= 4);
+
+    // Only the stale item is left, so this run is serial and its end state is the same in every interleaving.
+    drain::drain_concurrent(&steps, limits(100.0), &Quiet, 1).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 4);
+    let set_aside = athena_core::steward::set_aside_work(&records);
+    assert_eq!(set_aside.len(), 1);
+    assert_eq!(set_aside[0].0.as_str(), stale.as_str());
+}
+
+/// The scripted reader refuses "first demo study" until `accept` is switched on; a request set aside after two
+/// drains' worth of refusal. Returns the fixture pieces the tests below need.
+fn set_aside_world(
+    accept: Arc<std::sync::atomic::AtomicBool>,
+) -> (Fixture, Athena, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_by_call(move |_| {
+        if accept.load(Ordering::SeqCst) {
+            ReadMode::Accept
+        } else {
+            ReadMode::Refuse
+        }
+    });
+    let athena = fx.athena(script);
+    (fx, athena, reads)
+}
+
+#[test]
+fn a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (fx, athena, reads) = set_aside_world(Arc::new(AtomicBool::new(false)));
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    athena.queue(UNREAD_SECOND).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+    drain::drain(&steps, limits(100.0), &lines).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    // A request that says it depends on the set-aside one.
+    let (dependent, _) = athena
+        .queue(&format!(
+            "Add the fourth demo study to studies/demo/\nDepends on {stale}\n- the demo study has a pin, claims and an intro"
+        ))
+        .unwrap();
+
+    // The queue listing still has it, unread.
+    let queue = steps.queue().unwrap();
+    assert!(
+        queue
+            .items
+            .iter()
+            .any(|i| i.job == stale.as_str() && !i.read),
+        "{:?}",
+        queue.items.iter().map(|i| &i.job).collect::<Vec<_>>()
+    );
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(
+        athena_core::steward::queued_work(&records)
+            .iter()
+            .any(|w| w.job.as_str() == stale.as_str())
+    );
+
+    // `athena plan` holds it with its reason, and holds what depends on it.
+    let report = drain::plan(&steps, 10.0, &Quiet).unwrap();
+    let refusal = report
+        .plan
+        .refused
+        .iter()
+        .find(|r| r.id == stale.as_str())
+        .unwrap_or_else(|| panic!("{:?}", report.plan));
+    assert!(refusal.reason.contains("needs rewording"), "{refusal:?}");
+    assert!(refusal.reason.contains(MISSING_PATH_REFUSAL), "{refusal:?}");
+    let on = report
+        .plan
+        .refused
+        .iter()
+        .find(|r| r.id == dependent.as_str())
+        .unwrap_or_else(|| panic!("{:?}", report.plan));
+    assert_eq!(
+        on.reason,
+        format!("depends on {stale}, which needs rewording")
+    );
+    let shown = display::plan(&report);
+    assert!(
+        shown.lines().any(|l| l.starts_with("held")
+            && l.contains(stale.as_str())
+            && l.contains("needs rewording")),
+        "{shown}"
+    );
+
+    // `athena status` lists it as open work with the reason, and the way back.
+    let view = athena.status().unwrap();
+    let line = view
+        .open
+        .iter()
+        .find(|j| j.id == stale.as_str())
+        .unwrap_or_else(|| panic!("{:?}", view.open));
+    assert!(
+        line.set_aside
+            .as_deref()
+            .is_some_and(|r| r.starts_with("needs rewording") && r.contains(MISSING_PATH_REFUSAL)),
+        "{line:?}"
+    );
+    let status = display::status(&view);
+    assert!(
+        status
+            .lines()
+            .any(|l| l.contains(stale.as_str()) && l.contains("needs rewording")),
+        "{status}"
+    );
+    assert!(
+        view.next
+            .iter()
+            .any(|n| n.starts_with(&format!("athena close {stale}"))),
+        "{:?}",
+        view.next
+    );
+    assert!(
+        !view
+            .next
+            .iter()
+            .any(|n| n.starts_with(&format!("athena correct {stale}"))),
+        "{:?}",
+        view.next
+    );
+
+    // Nothing so far, and no later drain, read it again; the report names it.
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains(stale.as_str()) && n.contains("needs rewording")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn a_set_aside_request_survives_a_new_athena_and_is_derived_from_the_records() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_for_first_request();
+    let athena = fx.athena(script);
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    athena.queue(UNREAD_SECOND).unwrap();
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    drop(athena);
+
+    // A new process: nothing is remembered but the records.
+    let (script, reads) = reader_refused_for_first_request();
+    let athena = fx.athena(script);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let set_aside = athena_core::steward::set_aside_work(&records);
+    assert_eq!(set_aside.len(), 1);
+    assert_eq!(set_aside[0].0.as_str(), stale.as_str());
+    assert_eq!(
+        athena_core::reading::set_aside_reason(&records.jobs[stale.as_str()]).as_ref(),
+        Some(&set_aside[0].1)
+    );
+    assert!(set_aside[0].1.contains(MISSING_PATH_REFUSAL));
+    let stored = records.jobs[stale.as_str()]
+        .invocations
+        .iter()
+        .filter_map(|i| i.reading_attempt.as_ref()?.refusal.as_ref())
+        .any(|r| set_aside[0].1.contains(&r.text));
+    assert!(stored, "the reason carries the stored refusal text");
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "the new process read nothing"
+    );
+
+    // Setting aside wrote no record of its own and edited none: only records were added.
+    let edited = fx
+        .git
+        .run([
+            "log",
+            "--diff-filter=MD",
+            "--name-only",
+            "--format=",
+            "--",
+            "records",
+        ])
+        .unwrap();
+    assert!(edited.trim().is_empty(), "{edited}");
+    let added = fx
+        .git
+        .run([
+            "log",
+            "--diff-filter=A",
+            "--name-only",
+            "--format=",
+            "--",
+            "records",
+        ])
+        .unwrap();
+    let kinds: BTreeSet<String> = added
+        .lines()
+        .filter(|p| p.contains(stale.as_str()))
+        .map(|p| {
+            // The directory of the record, without the month the job's folder sits under.
+            let dir = p.rsplit_once('/').map_or(p, |(dir, _)| dir);
+            let parts: Vec<&str> = dir
+                .split('/')
+                .filter(|part| !(part.len() == 7 && part.as_bytes()[4] == b'-'))
+                .collect();
+            parts.join("/").replace(stale.as_str(), "<job>")
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([
+            "records/jobs/<job>".to_string(),
+            "records/jobs/<job>/invocations".to_string()
+        ]),
+        "the stale request has its request and its reader invocations, and no other record: {added}"
+    );
+}
+
+#[test]
+fn a_single_refusal_is_not_set_aside() {
+    use std::sync::atomic::Ordering;
+    let (fx, athena, reads) = set_aside_world(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 2);
+    assert_eq!(athena_core::steward::set_aside_work(&records), []);
+    assert_eq!(
+        athena_core::reading::set_aside_reason(&records.jobs[stale.as_str()]),
+        None
+    );
+    // The drain still reads it: one refusal is not enough.
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    assert_eq!(steps.set_aside(&[stale.as_str().to_string()]), []);
+}
+
+#[test]
+fn a_non_consecutive_repeat_is_not_set_aside() {
+    use std::sync::atomic::Ordering;
+    // Calls 0 and 1 are one refused read; call 2 is a reader that fails; calls 3 and 4 are a refused read;
+    // calls 5 and 6 are another.
+    let fx = Fixture::new();
+    let (script, reads) = reader_by_call(|n| {
+        if n == 2 {
+            ReadMode::Fail
+        } else {
+            ReadMode::Refuse
+        }
+    });
+    let athena = fx.athena(script);
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let set_aside = || {
+        let records = Records::load(&fx.git, &fx.head()).unwrap();
+        athena_core::steward::set_aside_work(&records)
+    };
+    for (go, expected_reads) in [(1, 2), (2, 3), (3, 5)] {
+        let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
+        assert_eq!(reads.load(Ordering::SeqCst), expected_reads, "go {go}");
+        assert_eq!(set_aside(), [], "go {go}: refused, failed, refused");
+    }
+    // The next read is the second consecutive refusal.
+    let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
+    assert_eq!(reads.load(Ordering::SeqCst), 7);
+    assert_eq!(set_aside().len(), 1);
+}
+
+#[test]
+fn a_reader_failure_is_never_set_aside_and_is_read_again_by_the_next_drain() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_fails_for_first_request(2);
+    let athena = fx.athena(script);
+    let (first, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "{text}");
+    assert!(
+        report.notes.iter().any(|n| n.contains("skipped")),
+        "{:?}",
+        report.notes
+    );
+    assert!(report.notes.iter().all(|n| !n.contains("needs rewording")));
+    assert_eq!(report.landed, 0, "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(athena_core::steward::set_aside_work(&records), []);
+
+    // The next drain reads it again, and runs it now the reader works.
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(reads.load(Ordering::SeqCst), 3, "{text}");
+    assert_eq!(landed_jobs(&lander), [first.as_str()], "{text}");
+}
+
+#[test]
+fn a_set_aside_request_comes_back_when_reworded_through_the_reader() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let accept = Arc::new(AtomicBool::new(false));
+    let (fx, athena, reads) = set_aside_world(accept.clone());
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(athena_core::steward::set_aside_work(&records).len(), 1);
+
+    // `athena correct` still works on it: it makes a read, and the read is refused again.
+    let _ = athena.correct(stale.as_str(), "name no file that is gone", &Quiet);
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
+    // Once the reading is accepted, the request is no longer set aside.
+    accept.store(true, Ordering::SeqCst);
+    let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(!records.jobs[stale.as_str()].readings.is_empty());
+    assert_eq!(athena_core::steward::set_aside_work(&records), []);
+}
+
+#[test]
+fn a_set_aside_request_comes_back_when_closed_and_asked_again_reworded() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let accept = Arc::new(AtomicBool::new(false));
+    let (fx, athena, reads) = set_aside_world(accept);
+    let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+
+    athena
+        .close(stale.as_str(), "needs rewording", &Quiet)
+        .expect("a set-aside request can be closed");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(athena_core::steward::set_aside_work(&records), []);
+    assert!(
+        athena_core::steward::queued_work(&records)
+            .iter()
+            .all(|w| w.job.as_str() != stale.as_str())
+    );
+    // The reworded request is read normally.
+    let reworded = athena.ask(UNREAD_SECOND, &Quiet).expect("asked again");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(!records.jobs[reworded.job.as_str()].readings.is_empty());
+    assert_eq!(athena_core::steward::set_aside_work(&records), []);
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // A deferred request in state proposed: the batch runs it when its latest reading passes the reading checks
 
 /// The request in the words of `UNREAD_FIRST` with no acceptance bullet: its own words give no acceptance, so
@@ -4446,7 +5063,7 @@ fn a_proposed_deferred_request_with_a_passing_stored_reading_runs_without_a_seco
 }
 
 #[test]
-fn a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped_and_not_run() {
+fn a_proposed_request_whose_reading_was_refused_once_is_read_again_then_set_aside_and_not_run() {
     let fx = Fixture::new();
     // The reading modifies a file the repository does not have, so the reading rules refuse it each time.
     let absent = "docs/absent-note.md";
@@ -4481,8 +5098,9 @@ fn a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped
     let report = drain::drain(&steps, work_everything(), &lines).unwrap();
     let text = display::drain(&report);
 
-    // The batch reads it like a queued request: two reads of two reader calls each, then it is skipped.
-    assert_eq!(readers(&invocations) - setup_reads, 4, "{text}");
+    // The batch reads it like a queued request: one read of two reader calls. That read is refused by the
+    // same rule as the person's, so the request is set aside as needing rewording, not read a third time.
+    assert_eq!(readers(&invocations) - setup_reads, 2, "{text}");
     assert_eq!(report.landed, 0, "{text}");
     assert!(landed_jobs(&lander).is_empty(), "{text}");
     let line = report
@@ -4501,7 +5119,7 @@ fn a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped
         report
             .notes
             .iter()
-            .any(|n| n.contains("skipped") && n.contains(&job)),
+            .any(|n| n.contains("set aside") && n.contains("needs rewording") && n.contains(&job)),
         "{:?}",
         report.notes
     );
