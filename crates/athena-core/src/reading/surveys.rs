@@ -971,16 +971,9 @@ pub fn check_timing_claim(reading: &Reading, request: &str) -> Result<()> {
     let lacks = match best {
         None => "has no `Timeline:` assumption".to_string(),
         Some(parts) => {
-            const PART_NAMES: [&str; 5] = [
-                "a crates/ path of the code that runs the stages",
-                "two or more durations, each with a unit such as `3 min`",
-                "the order of the stages (`then`, `before`, `after`, `followed by` or an arrow)",
-                "where the durations come from (`measured`, `recorded` or `estimate`)",
-                "the claimed figure (the word `claimed`) and the stage where it sits",
-            ];
             let missing: Vec<&str> = parts
                 .iter()
-                .zip(PART_NAMES)
+                .zip(TIMELINE_PART_NAMES)
                 .filter(|(held, _)| !**held)
                 .map(|(_, name)| name)
                 .collect();
@@ -992,7 +985,36 @@ pub fn check_timing_claim(reading: &Reading, request: &str) -> Result<()> {
     };
     bail!(
         "the reading was refused because the request or reading claims a delay or a speed-up ({trigger}) but \
-         it {lacks}; the claimed figure was not checked against the real stage order and durations. The \
+         it {lacks}; {}",
+        timing_claim_tail()
+    )
+}
+
+/// The five parts a `Timeline:` assumption must hold, as the refusal names the ones a reading lacks, in the
+/// order [`timeline_parts`] answers them.
+pub(super) const TIMELINE_PART_NAMES: [&str; 5] = [
+    "a crates/ path of the code that runs the stages",
+    "two or more durations, each with a unit such as `3 min`",
+    "the order of the stages (`then`, `before`, `after`, `followed by` or an arrow)",
+    "where the durations come from (`measured`, `recorded` or `estimate`)",
+    "the claimed figure (the word `claimed`) and the stage where it sits",
+];
+
+/// When [`check_timing_claim`] applies, in one sentence: the part of its doc comment a reader needs to know
+/// before it writes a reading. Shown in the reader's brief with the rest of the rule.
+pub(super) const TIMING_CLAIM_APPLIES: &str = "Applies to a code or tests reading with a behavior criterion when the \
+     request, the summary or a criterion claims a delay or a speed-up: a speed, delay or cut phrase (`speed \
+     up`, `faster`, `delayed`, `earlier`, `reduce`, `save`) with a duration figure (`12 minutes`, `90s`), a \
+     speed phrase with a stage noun, or a cut verb with a time word and a stage noun. A reading that adds or \
+     changes a reading check is exempt, and a reading with a `Timeline:` assumption that holds all five parts \
+     passes.";
+
+/// The static end of the refusal of [`check_timing_claim`], from "the claimed figure was not checked" on: the
+/// stages in pipeline order, where `athena status` prints their medians, what the assumption must hold and an
+/// example. The refusal ends with it and the reader's brief carries it, so the two cannot drift.
+pub(super) fn timing_claim_tail() -> String {
+    format!(
+        "the claimed figure was not checked against the real stage order and durations. The \
          stages of a job run in this order (as `StageMinutes::named` lists them): reading, planning, \
          producer, checks, verifier, landing and rebuild. `athena status` prints the median minutes of each \
          per landed job; a reader with no records takes the durations from the request, or from the timeouts \
@@ -1003,6 +1025,17 @@ pub fn check_timing_claim(reading: &Reading, request: &str) -> Result<()> {
          request names that the code does not run in that order is the usual error, for example: \
          \"{TIMELINE_EXAMPLE}\". Plan the change around the stage where the time is spent, not around the \
          figure as the request gave it"
+    )
+}
+
+/// The full text of the timing-claim rule for the reader's brief: when it applies, the five parts of a
+/// passing `Timeline:` assumption, and the end of the refusal itself ([`timing_claim_tail`]).
+pub(super) fn timing_claim_rule_text() -> String {
+    format!(
+        "{TIMING_CLAIM_APPLIES} The `Timeline:` assumption holds five parts: {}. A reading that claims a delay \
+         or a speed-up without them is refused, and the refusal reads: {}",
+        TIMELINE_PART_NAMES.join("; "),
+        timing_claim_tail()
     )
 }
 

@@ -61,6 +61,19 @@
 //!   item's own landing retry is not refused. Not a failed attempt; the batch goes on. Nothing is written
 //!   and no diagnosis job is queued (the diagnosis job is not built yet); the hold is derived from the
 //!   records each time and lifts when a pull request lands or the request words change.
+//! - **A reading that a reading rule refuses twice is held, not read again.** A read already makes its one
+//!   second try with the refusal as a correction, so a reading refused twice (for example by the Timeline
+//!   rule, `check_timing_claim`) comes back from the read as no reading. [`Steps::refused`] answers from the
+//!   records whether that was the cause: the job's two newest reader invocations are attempts 1 and 2, both
+//!   with a refusal, and no reading was stored since. [`Drain::attempts`] asks only right after a read that
+//!   gave no reading ([`RunStep::Unread`]); on an answer it adds the note `item <id> is held: its reading was
+//!   refused twice by <rule>: <text>` and ends the item as [`ItemEnd::ReadingRefused`]: it is not read a third
+//!   and fourth time, it is passed over with the rule and text of the refusal, it sets no stop (so the run is
+//!   never reported as [`Stop::BudgetSpent`] for it) and the batch goes on to the next item. Nothing is
+//!   written; the job stays proposed with its refusals recorded, `athena status` shows the rule and the first
+//!   sentence of the refusal on its line, and the next drain reads it again (the reader's brief now carries
+//!   the full text of every refusing rule, so that read can succeed). A reader that gave nothing records no
+//!   refusal, so it is still read once more and then skipped ([`ItemEnd::Skipped`]).
 //! - **An item that fails twice is passed over, not a reason to stop.** An item whose line is neither flagged
 //!   nor paused and whose second attempt fails ([`ItemEnd::Failed`]) is passed over for the rest of the batch
 //!   with the reason `failed twice; left for the scope guard and Hestia: <last reason>`, and the batch goes
@@ -125,7 +138,8 @@
 //!   order, and a second `athena plan` lists it again. This holds for a request queued with `ask --later`
 //!   or by the steward or Hestia, as for any other. A proposed request with no stored reading (its reader
 //!   failed, or both its readings were refused) is queued unread: the drain reads it in plan order, runs it
-//!   when the reading is accepted, and skips it after two empty reads. Two kinds of proposed request wait
+//!   when the reading is accepted, skips it after two empty reads, and holds it when a reading rule refused
+//!   the read twice (see "A reading that a reading rule refuses twice is held"). Two kinds of proposed request wait
 //!   for a person to run `athena go` and are left out of the queue: one whose stored reading fails a
 //!   reading check, and one that was read again after a settings change with a changed scope (a reading
 //!   from `athena correct` is not held back). Only a request that was declined, is running, or has ended,
@@ -769,6 +783,16 @@ pub trait Steps {
     fn held(&self, _jobs: &[String]) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// Why `job`'s reading was refused twice by a reading rule, if the records say it was: `<rule>: <text>` of
+    /// the second refusal. Asked once, right after a read of the item gave no reading
+    /// ([`RunStep::Unread`]), so a read that was refused twice ends the item as [`ItemEnd::ReadingRefused`]
+    /// instead of being read a third and fourth time. The same refusal can only come again for the same
+    /// request and brief, so another read buys nothing, and its spend could use up the budget that the next
+    /// item needs. A reader that gave nothing records no refusal, so it answers `None` and is read once more as
+    /// before. The default answers `None`, as for steps that record no readings.
+    fn refused(&self, _job: &str) -> Option<String> {
+        None
+    }
 }
 
 /// What rebasing a verified job's branch onto the latest main did, as far as the re-check rule needs it.
@@ -1053,14 +1077,17 @@ pub enum Stop {
     /// passed a model-backed check against the pinned source, which fails on a contradicted or omitted
     /// statement; the model-free self-consistency check of each model stays as a floor under it.
     TargetMet,
-    /// The next call's cap did not fit what was left of the budget.
+    /// The next call's cap did not fit what was left of the budget. Only spend can end the run this way: an
+    /// item whose reading a reading rule refused twice is held ([`ItemEnd::ReadingRefused`]) with its reason and
+    /// is never reported as this, and it is not read a third and fourth time, which would spend the budget
+    /// the next item needs.
     BudgetSpent,
     /// The environment, not the item, is at fault: an item failed twice and the closing reason of its second
     /// failure says the producer's login expired or free disk space is low
     /// ([`athena_core::disk::StopCause`]). Every later item would fail the same way, so nothing more starts.
     /// An item that fails twice for any other reason is not this: it is passed over and
-    /// the batch goes on, as it does for an item whose reader gave no reading twice, or whose line the
-    /// scope guard has paused or flagged.
+    /// the batch goes on, as it does for an item whose reader gave no reading twice, whose reading a reading
+    /// rule refused twice, or whose line the scope guard has paused or flagged.
     Environment,
     /// A job's producer reply said a usage limit was reached (a weekly or session limit, or an API error 429;
     /// [`athena_core::disk::StopCause::UsageLimit`]). Every later item would hit the same limit, so the run
@@ -1437,9 +1464,16 @@ enum ItemEnd {
     /// Dispatch was held for lack of free disk space, or the job's budget did not cover the whole path; the
     /// item stays queued, and nothing else stops.
     Held,
-    /// The item's reader gave no reading twice. It is skipped with its reason and the next item runs; this
-    /// is not a failed run, so it does not stop the drain.
+    /// The item's reader gave no reading twice (it ran and returned nothing, or could not run). It is skipped
+    /// with its reason and the next item runs; this is not a failed run, so it does not stop the drain. A
+    /// reading that a reading rule refused twice is not this: it is [`ItemEnd::ReadingRefused`].
     Skipped,
+    /// The item's reading was refused twice by a reading rule ([`Steps::refused`]), with the rule and the
+    /// text of the refusal. The reader had already read it again once with the refusal as a correction, so
+    /// the item is held now and not read a third and fourth time. It stays queued with its reading unmade, and
+    /// the next drain reads it again. It is passed over with the reason, sets no stop and is never reported as
+    /// [`Stop::BudgetSpent`]; the batch goes on to the next item.
+    ReadingRefused(String),
     /// The job passed and its pull request is open, with checks that had not finished when the land step's
     /// poll ended. (Checks that finish green during the poll merge in that same locked step and are not
     /// this.) It is not retried and is not a failure: the next item runs, and the job merges on a later
@@ -1989,6 +2023,17 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         if let Some(job) = retried {
                             *last_job = job;
                             retry = false;
+                        }
+                        // A reading that a reading rule refused twice (the read already made its one
+                        // second try) is held now. Reading it again would be refused the same way, and
+                        // would spend the budget the next item needs.
+                        if let Some(reason) = self.steps.refused(last_job.as_str()) {
+                            self.note(format!(
+                                "item {} is held: its reading was refused twice by {}",
+                                item.job,
+                                one_line(&reason)
+                            ));
+                            return ItemEnd::ReadingRefused(reason);
                         }
                         unread += 1;
                         if unread >= 2 {
@@ -2769,6 +2814,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             ItemEnd::Paused(reason) | ItemEnd::Flagged(reason) | ItemEnd::Awaiting(reason) => {
                 self.pass_over(&item.job, &reason)
             }
+            ItemEnd::ReadingRefused(reason) => self.pass_over(
+                &item.job,
+                &format!("held: its reading was refused twice by {reason}"),
+            ),
             ItemEnd::Skipped => self.pass_over(
                 &item.job,
                 &format!(
@@ -4446,6 +4495,15 @@ impl Steps for RealSteps<'_> {
                 Some((job.clone(), self.athena.flag_note(&mark)))
             })
             .collect()
+    }
+
+    /// Asks [`athena_core::status::reading_refused_twice`], which derives the refusal from the job's two newest
+    /// reader invocations: the read just made committed both before it returned. Records that cannot be loaded
+    /// report nothing refused, so the item is then read once more and skipped, as before.
+    fn refused(&self, job: &str) -> Option<String> {
+        let records = self.records().ok()?;
+        let refused = athena_core::status::reading_refused_twice(records.jobs.get(job)?)?;
+        Some(format!("{}: {}", refused.rule, refused.text))
     }
 
     /// Asks [`Athena::line_holds`], which derives the hold from the records and the pull-request links each
