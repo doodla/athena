@@ -307,9 +307,13 @@ Athena's decision log, not here. Newest last.
   `--force-with-lease`. cd14cb19 has the same file tree as 129d8be5; only the history differs, without the bad
   commits. Sri turns force pushes back off once the history check is green.
 - Waiting to merge: #675 (failed-test and panic text in introspections), #677 (a measured stage timeline in
-  readings of speed requests), #678 (show the producer how each criterion is verified). Each had everything
-  green except the full-history check; their failed jobs were re-run after the fix. They land through Athena's
-  own path (`athena go` on the blocked job, or the drain once Sri restarts it), never by hand.
+  readings of speed requests), #678 (show the producer how each criterion is verified). After the fix all
+  three pass every check, the full-history check included, and GitHub calls them mergeable. They land through
+  Athena's own path (`athena land --pr <job>` or `athena go <job>`), never by hand. `athena land --pr` on #675
+  (job 20261106-043228-dz1j) refused to push: the PR head 802e7f98 is Athena's verified 9706572e plus a
+  content-neutral merge of main the operator added in November, which Athena's local job branch lacks
+  (intervention 20261213-060935-a9t2). #677 and #678 were not tried, to keep the handover clean. Landing any of
+  them moves main, so the others then need updating.
 - Status reports: the routine "Athena update every 4 hours" (Pacific 3:42, 7:42, 11:42, 15:42, 19:42, 23:42)
   renews the lease, then updates https://claude.ai/artifact/Nru1krzDTLxVGkieeTQPEo; its prompt says what to
   cover. It fires into the operator session; a handover moves it to the new session.
