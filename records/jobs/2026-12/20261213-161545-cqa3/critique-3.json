@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261213-161545-cqa3",
+  "round": 3,
+  "at": "2026-12-13T16:47:48.639170534Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The new wait can hang the drain forever when the read-ahead thread panics while holding a cap. The panic guard is placed only in `take_until_done`.",
+      "evidence": "`read_ahead_pump` holds `caps.read` (drain.rs:2949) and the plan cap (2988) across `self.steps.read` and `plan_ahead` calls. If either call panics, its only guard is `FlagOnDrop` setting `pump_gone` (2930-2934), so the held cap is never released. Today a worker whose entry check then misses returns `RunStep::Budget`: the run stops, the scope in `run_parallel` (2855-2865) closes and the panic propagates. Under the plan, `fits` is false and `covers` is true, so `reserve` waits in its 20 ms poll with no end. `run_batches` never returns, the scope never ends and the drain hangs. Step 7 creates the `LostWorker` guard only at the top of `take_until_done` (2783). Decision 11 states that a pump read ends 'by itself'. Read-ahead is on by default in the live config (`read_ahead: 1`, athena-data config.rs:169), and `drain_concurrent` uses `run_parallel` whenever it is above 0 (drain.rs:3044-3047). Fix: Create the same panic-only guard at the top of `read_ahead_pump`, so `worker_lost` is set when that thread unwinds. Alternatively, add a distinct `pump_lost` flag that `reserve` also checks. Add a test in which the World's read panics for an item read ahead while a worker waits in `reserve`. Run it on a thread with a 10 s `recv_timeout`, as the plan does for a panicking worker. Update Risk 2 and the Decision 11 exit table to cover the read-ahead thread.",
+      "location": "Decision 11 (exit '[a worker panicked while holding caps]'), Step 7, Risk 2; crates/athena-cli/src/drain.rs:2928-2963, 2855-2865",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'unchanged behavior' claim leaves out the live single-worker setup, where read-ahead is on. There the read-ahead can hold caps while the worker starts its next job, so the worker can now wait where it used to stop.",
+      "evidence": "`drain_concurrent` with one worker runs `run_parallel` whenever `read_ahead() > 0` (drain.rs:3044-3047), and the live default is 1 (config.rs:169). The pump holds a read cap and a plan cap (2949, 2988) while the single worker may enter `run_job`. So `held > 0` at a call start is possible there, and an entry miss that used to return Budget now waits. That outcome is correct, but the claim and the dependents list do not cover it. Fix: State that with one worker and read-ahead on, an entry miss caused by a read made ahead now waits for that read. Name the existing single-worker read-ahead tests (src/drain.rs:6813-6896) as dependents covered by the full suite.",
+      "location": "Decision 11 ('[serial `drain`, and `drain_concurrent` with one worker and no read-ahead] ... byte-for-byte the old behavior') and the 'Stop::BudgetSpent for a real shortage' dependent",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The plan calls `world.log(\"end z\")`, but `World::log` takes a `String`.",
+      "evidence": "drain.rs:6287: `fn log(&self, entry: String)`. Fix: Write `world.log(\"end z\".into())`.",
+      "location": "Demonstration 2 (iii) `a_wait_for_room_ends_when_a_stop_is_asked`",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3. The round-2 major finding is resolved. Decision 11 adds `Drain::reserve` and `Budget::covers`. When a job's caps miss only because jobs in flight hold theirs, the worker now waits; a real shortage still ends the run as `Stop::BudgetSpent`. Demonstration 2 (ii)-(iii) runs `drain_concurrent` with 2 workers, the live caps and a $100 budget beside a gated sibling, and the existing test at tests/drain.rs:8809 is re-pinned with correct arithmetic. I checked the code at drain.rs:366-368, 1620-1634, 1651-1662, 2813-2818 and 3042-3048: the snapshot matches what the plan says. The round-2 minor finding (TargetMet) is also answered: target 5 against audience rating 4 gives QueueEmpty (tests/drain.rs:4918-4923, 6185-6188). The hold path reads the right invocation: `Proposal.invocation` is `invocations.last()` (reading.rs:1236, 1445), so it is attempt 2 when both runs were refused. One new defect is in the changed part (decision 11): the wait can hang forever when the read-ahead thread panics while holding a cap, because the plan's guard covers only worker threads. The live config turns read-ahead on (config.rs:169, read_ahead 1). A one-line fix and one test close it, so the verdict is revise."
+}

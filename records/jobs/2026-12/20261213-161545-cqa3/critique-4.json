@@ -1,0 +1,12 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261213-161545-cqa3",
+  "round": 4,
+  "at": "2026-12-13T16:55:50.3290189Z",
+  "invocation_seq": 9,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [],
+  "request_reading_mismatch": null,
+  "summary": "Round 4 resolves the round-3 findings. Major 1: one panic-only `LostOnPanic` guard is now created at the top of both `take_until_done` (drain.rs:2783) and `read_ahead_pump` (drain.rs:2928). I read the code: the pump holds the read cap at 2949 and the plan cap at 2988, and its only existing guard is the `FlagOnDrop` that sets `pump_gone` (2930-2934). The plan adds a direct test in which the read-ahead panics, and I checked that test is feasible. With `read_ahead_pump(&[(1, c)], 1)` on a fresh `Drain` (pump_done and pump_gone start false at 2634-2635, batch 0), `pick_ahead` (2890-2921) finds no unstarted item in batch 0. At budget 53 it fits 52, so the pump holds 2.00 and logs 'read c' inside `World::read` (6350). The waiter's figures also hold: 2 + 52 > 53, so the start does not fit, but 52 ≤ 53, so it is covered and the waiter waits. Minor 2: the plan now says why live single-worker runs are unchanged, and the code confirms it. Only the trait default (drain.rs:689) and the test `World` (6449) define `read_ahead`, nothing else in crates/athena-cli/src reads it, and `drain_concurrent` picks `run_serial` when there is one worker and the window is 0 (3044-3045). Nit 3: the test now calls `world.log(\"end z\".into())`, which matches `fn log(&self, entry: String)` at 6287. Other claims also match the code. `Proposal.invocation` is the last reader invocation (`invocations.last()` at reading.rs:1236 and 1445), so `refused_twice` on attempt 2 is sound. The entry check that the plan replaces is drain.rs:1620-1634 as cited. The `World` costs (read 0.1, run 0.3, rate with default cost) keep demonstration 2 (ii) under 1.0 spent. Its stop-while-waiting test works through `stop_after`/`logged` (6444-6447). Landing is a lock and not an ordered line (1415), so a worker waiting for room cannot deadlock with landing. The demonstrations cover criteria 1 to 7, each through a real production seam, and each fails on the unchanged code. I found no new blocker or major defect."
+}
