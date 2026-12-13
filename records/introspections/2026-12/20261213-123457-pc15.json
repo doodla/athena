@@ -1,0 +1,39 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261213-123457-pc15",
+  "at": "2026-12-13T12:34:57.847288607Z",
+  "trigger": "intervention",
+  "job": null,
+  "intervention": "20261213-123450-wk2q",
+  "class_of_work": "config",
+  "category": "mistake",
+  "what_happened": "The person running Athena ran `athena ask --yes` for the drain fix as a foreground command. The command runs a whole job, which takes 30 to 45 minutes. The call was moved to a background task with a 30-minute limit. The limit killed it partway through job 20261213-115502-2fzg. About 40 minutes of producer work was lost. The job was not rejected for its own fault.",
+  "failure_class": "20261102-005323-42yz",
+  "new_class": false,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "`athena ask --yes` runs the whole job, but nothing in the command shows that. It prints no predicted duration and does not warn when it is started under a time limit shorter than a job. The rule that anything running a job must be a session-tracked background task with the 2-hour limit (OP-14) exists only as a convention the person must remember. So the same mistake can recur, and a run killed by the caller's timeout looks like any other interruption.",
+  "other_causes": [
+    "The command name and flag suggest a quick confirmation step, not a 30 to 45 minute run.",
+    "The work was urgent (the drain fix), which may have pushed the person to run it directly instead of through the tracked path.",
+    "Killing the process mid-job leaves no resume path, so the producer work is lost instead of kept."
+  ],
+  "open_hypotheses": [
+    "Whether Athena can detect the time limit of the calling task. If it cannot, a warning has to rest on the command's own predicted time and a foreground or background check.",
+    "Whether the person moved the command to the background on purpose or by tool default. The fields do not say."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Add a check to every command that runs a job (`ask --yes`, `approve-work`, `retry` and the like). Before it starts, it prints the predicted run time from recent job durations. When it is attached to a terminal or foreground call, or when a time limit in the environment is shorter than the prediction, it refuses and prints the tracked-background form to use (OP-14, 2-hour limit). An explicit override flag lets the person go ahead anyway. The same check would also stop the earlier foreground cases in this class.",
+  "proposed_request": "Make every Athena command that runs a whole job (ask --yes, approve-work, retry and any similar command) check how it was started before it begins. It should print the predicted run time, taken from the median duration of recent completed jobs, and the 2-hour tracked-background rule (OP-14). If the command is run in the foreground, or a caller time limit is found in the environment that is shorter than the predicted time, it should refuse with a message naming the correct way to start it. An explicit --allow-foreground flag should override the refusal. Add tests for three cases: foreground refused, background allowed, and override honoured. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1309044,
+    "input_tokens": 2,
+    "output_tokens": 1547
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
