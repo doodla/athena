@@ -1127,3 +1127,8 @@ It should become demonstrably less likely to make the same kind of mistake again
 * I think I'll pause for another couple of days
 * force pushes are allowed on athena/records now. Fix. Then handover to a new opus session
 * Relay note: the batch has been stopped since about 9:19pm Pacific on 16 Nov. It stays stopped, including after container restarts, until Sri says to restart it. On 13 Dec the operator replaced `athena/records` with the clean copy of its history (OP-24) under the force-push permission Sri gave for that, and handed over to a new session.
+
+### 2026-12-13: Resume
+
+* Yes, lift the pause and resume. Keep planning on
+* Relay note: the operator had asked whether to lift the pause and resume, Athena's own fixes first (the 16 Nov note). "Keep planning on" answers the open question on the planning keep rule, which reports a breach (56% of planned jobs landed against a 64% baseline set before planning was limited to hard jobs).
