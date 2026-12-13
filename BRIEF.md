@@ -1132,3 +1132,8 @@ It should become demonstrably less likely to make the same kind of mistake again
 
 * Yes, lift the pause and resume. Keep planning on
 * Relay note: the operator had asked whether to lift the pause and resume, Athena's own fixes first (the 16 Nov note). "Keep planning on" answers the open question on the planning keep rule, which reports a breach (56% of planned jobs landed against a 64% baseline set before planning was limited to hard jobs).
+
+### 2026-12-13: The drain's budget stop
+
+* (quoting the status message) "The drain counts each request's full possible cost against the run's budget, so refused readings leave too little headroom. I'm retrying with a $100 cap for this run, though actual spend today is only about $3." File it.
+* Relay note: the quoted explanation was the operator's guess, and the $100 run disproved it: it stopped the same way with $0.39 of $100 spent. Every drain run since the resume ended as "budget spent" right after one request's reading was refused twice, with almost nothing spent (introspection 20261213-114854-1x7n proposes the fix; a job running it, 20261213-123530-7zzm, was in progress when this was filed).
