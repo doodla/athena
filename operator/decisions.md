@@ -294,3 +294,40 @@ Athena's decision log, not here. Newest last.
   addendum of 2026-10-25). Work that makes Athena faster or cuts wasted time ranks above everything else.
 - Until Athena can rank it itself (request below), the operator runs the speed and waste requests first, in
   order of the time they save, with athena go, and pauses the records-history build after the fixture job.
+
+## OP-24. Batch paused; records history replaced; handover (2026-11-16 to 2026-12-13)
+
+- Paused: Sri stopped the batch on 16 Nov (BRIEF.md addendum of that date). Do not run `athena drain` or
+  `drain-restart`, even after a container restart, until Sri says so. Athena's own fixes go first when it resumes.
+- The cause: the operator hand-merged PR #673 without Athena's landing-intent record, then "repaired" it by
+  deleting and re-adding files on `athena/records` (a754ac8), which breaks the add-only rule. From then on the
+  full-history check failed on every pull request. Lesson: never hand-merge Athena's pull requests; never delete
+  on `athena/records`; record ids are Crockford base32 (no i, l, o, u).
+- The fix (13 Dec, Sri allowed force pushes for it): `athena/records` was moved from 129d8be5 to cd14cb19 with
+  `--force-with-lease`. cd14cb19 has the same file tree as 129d8be5; only the history differs, without the bad
+  commits. Sri turns force pushes back off once the history check is green.
+- Waiting to merge: #675 (failed-test and panic text in introspections), #677 (a measured stage timeline in
+  readings of speed requests), #678 (show the producer how each criterion is verified). After the fix all
+  three pass every check, the full-history check included, and GitHub calls them mergeable. They land through
+  Athena's own path (`athena land --pr <job>` or `athena go <job>`), never by hand. `athena land --pr` on #675
+  (job 20261106-043228-dz1j) refused to push: the PR head 802e7f98 is Athena's verified 9706572e plus a
+  content-neutral merge of main the operator added in November, which Athena's local job branch lacks
+  (intervention 20261213-060935-a9t2). #677 and #678 were not tried, to keep the handover clean. Landing any of
+  them moves main, so the others then need updating.
+- Status reports: the routine "Athena update every 4 hours" (Pacific 3:42, 7:42, 11:42, 15:42, 19:42, 23:42)
+  renews the lease, then updates https://claude.ai/artifact/Nru1krzDTLxVGkieeTQPEo; its prompt says what to
+  cover. It fires into the operator session; a handover moves it to the new session.
+- Open for Sri: the planning keep rule reports a breach (56% of planned jobs landed against a 64% baseline set
+  before planning was limited to hard jobs; planned jobs still land more often than unplanned, 56% to 52%); the
+  operator recommends keeping hard-job planning and having Athena fix the rule's baseline. Retrying Sri's
+  timing request (it failed planning twice on a command the reviewer may not run). Lifting the pause on "turn
+  reading leftovers into requests".
+
+## OP-25. Pause lifted; planning kept on (2026-12-13)
+
+- Sri: "Yes, lift the pause and resume. Keep planning on" (BRIEF.md addendum of 2026-12-13; relayed to Athena as
+  request 20261213-061919-r3v8). OP-24's pause no longer holds. The drain runs again within the $100 daily limit.
+- Keep planning on despite the keep rule's breach report; Athena owns fixing the rule's baseline.
+- PRs 675, 677 and 678 still wait: `athena land --pr` stops with HTTP 422 because it creates a new pull request
+  instead of reusing the open one (intervention 20261213-062156-2rp7). A fresh cloud checkout is shallow, which
+  also blocks landing until `git fetch --unshallow` (intervention 20261213-062041-nrqd). Never merge them by hand.

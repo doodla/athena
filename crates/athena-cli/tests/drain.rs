@@ -4446,7 +4446,7 @@ fn a_proposed_deferred_request_with_a_passing_stored_reading_runs_without_a_seco
 }
 
 #[test]
-fn a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped_and_not_run() {
+fn a_proposed_request_whose_reading_was_refused_twice_is_read_by_the_batch_then_held_and_not_run() {
     let fx = Fixture::new();
     // The reading modifies a file the repository does not have, so the reading rules refuse it each time.
     let absent = "docs/absent-note.md";
@@ -4481,8 +4481,9 @@ fn a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped
     let report = drain::drain(&steps, work_everything(), &lines).unwrap();
     let text = display::drain(&report);
 
-    // The batch reads it like a queued request: two reads of two reader calls each, then it is skipped.
-    assert_eq!(readers(&invocations) - setup_reads, 4, "{text}");
+    // The batch reads it like a queued request: one read of two reader calls (the second with the refusal as
+    // a correction). That read is refused twice again, so the item is held and not read a third and fourth time.
+    assert_eq!(readers(&invocations) - setup_reads, 2, "{text}");
     assert_eq!(report.landed, 0, "{text}");
     assert!(landed_jobs(&lander).is_empty(), "{text}");
     let line = report
@@ -4501,13 +4502,265 @@ fn a_proposed_request_whose_reading_was_refused_twice_is_read_again_then_skipped
         report
             .notes
             .iter()
-            .any(|n| n.contains("skipped") && n.contains(&job)),
+            .any(|n| n.contains("is held: its reading was refused twice by") && n.contains(&job)),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        report.notes.iter().all(|n| !n.contains("skipped")),
         "{:?}",
         report.notes
     );
     let records = Records::load(&fx.git, &fx.head()).unwrap();
     assert_eq!(records.jobs[&job].state(), JobState::Proposed);
     assert!(records.jobs[&job].job.is_none(), "not dispatched");
+}
+
+/// The rated scenario, except that the first `refusals` reader calls for the request that says "first demo
+/// study" return a reading that claims a speed-up (`Move the call earlier ... save about 12 minutes`) with a
+/// code survey and no `Timeline:` assumption, so the Timeline rule (`check_timing_claim`) refuses it. Every
+/// check before that rule passes it. A reader call after those returns the scenario's own reading. Each
+/// reader call for the first request costs `first_cost`. Returns the script and the count of those calls.
+///
+/// The tests queue `UNREAD_FIRST`: a request line and an acceptance bullet, so the plan is complete before
+/// the request is read (a request with no acceptance is read by the planning pass, which turns a reader error
+/// into a refusal and never reaches the attempt loop). The speed-up claim is in the reading's summary, not in
+/// the request.
+fn reader_refused_by_timeline_for_first_request(
+    refusals: usize,
+    first_cost: f64,
+) -> (Script, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let inner = rated_scenario().script();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let script: Script = Box::new(move |spec| {
+        let mut turn = inner(spec);
+        if spec.role == Role::Reader && spec.user_prompt.contains("first demo study") {
+            let call = counted.fetch_add(1, Ordering::SeqCst);
+            turn.cost_usd = first_cost;
+            if call < refusals {
+                let mut speed_up = reading(
+                    &[("crates/athena-core/src/run/mod.rs", "modify")],
+                    &[(
+                        "behavior",
+                        "Run `cargo test -p athena-core`: the new unit test passes",
+                    )],
+                );
+                speed_up["class_of_work"] = json!("code");
+                speed_up["summary"] =
+                    json!("Move the call earlier in the run to save about 12 minutes");
+                speed_up["assumptions"] = json!([
+                    "Code survey: crates/athena-core/src/reading.rs check_reading_acceptance is the entry point; \
+                     the records validation allow-list was read in crates/athena-data/src/records.rs"
+                ]);
+                turn.structured = Some(speed_up);
+            }
+        }
+        turn
+    });
+    (script, calls)
+}
+
+/// The rule and text of the refusal recorded on each reader invocation of `job`, in order.
+fn recorded_refusals(fx: &Fixture, job: &str) -> Vec<(u32, Option<(String, String)>)> {
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let mut readers: Vec<_> = records.jobs[job]
+        .invocations
+        .iter()
+        .filter(|i| i.role == Role::Reader)
+        .collect();
+    readers.sort_by_key(|i| i.seq);
+    readers
+        .into_iter()
+        .filter_map(|i| i.reading_attempt.as_ref())
+        .map(|a| {
+            (
+                a.attempt,
+                a.refusal.as_ref().map(|r| (r.rule.clone(), r.text.clone())),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_reading_refused_twice_by_the_timeline_rule_holds_the_item_and_the_later_items_run() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_by_timeline_for_first_request(usize::MAX, 0.01);
+    let athena = fx.athena(script);
+    let (first, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let (second, _) = athena.queue(UNREAD_SECOND).unwrap();
+    let first = first.as_str().to_string();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    let text = display::drain(&report);
+
+    // The reader ran twice for the item (the read and its one second try), not four times.
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "{text}");
+    // The item reached the attempt loop: one `not read` line carries the refusal.
+    let first_lines: Vec<_> = report.jobs.iter().filter(|j| j.item == first).collect();
+    assert_eq!(first_lines.len(), 1, "{text}");
+    assert_eq!(first_lines[0].outcome, "not read", "{text}");
+    assert!(
+        first_lines[0]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("has no `Timeline:` assumption")),
+        "{:?}",
+        first_lines[0]
+    );
+    // It is held with the rule and the refusal; it is not skipped.
+    let held = format!("item {first} is held: its reading was refused twice by check_timing_claim");
+    assert!(
+        report.notes.iter().any(|n| n.starts_with(&held)),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        report.notes.iter().all(|n| !n.contains("skipped")),
+        "{:?}",
+        report.notes
+    );
+    // The recorded refusals are two attempts, both by the Timeline rule.
+    let recorded = recorded_refusals(&fx, &first);
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    for (n, (attempt, refusal)) in recorded.iter().enumerate() {
+        assert_eq!(*attempt as usize, n + 1);
+        let (rule, text) = refusal.as_ref().expect("both readings were refused");
+        assert_eq!(rule, "check_timing_claim");
+        assert!(text.contains("has no `Timeline:` assumption"), "{text}");
+    }
+    // The later item was read, run and landed, and the run was not ended for the held one.
+    assert_eq!(
+        landed_jobs(&lander),
+        [second.as_str().to_string()],
+        "{text}"
+    );
+    assert_eq!(report.landed, 1, "{text}");
+    assert_ne!(report.stop, Stop::BudgetSpent, "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&first].state(), JobState::Proposed);
+    assert!(records.jobs[&first].job.is_none(), "not dispatched");
+}
+
+#[test]
+fn a_reading_refused_twice_with_spend_below_the_budget_does_not_end_the_run() {
+    use std::sync::atomic::Ordering;
+    // Every reader call for the first request costs 2.00 (the reader's cap). A read and a run reserve 2.00 and
+    // 50.00, so a second item needs 52.00 free. Read once (two calls), the first item spends 4.00 and the
+    // second item fits a budget of 57.00 (4.00 + 52.00 = 56.00). Read twice (four calls), the first item would
+    // spend 8.00, and 8.00 + 52.00 = 60.00 does not fit: the run would end as budget spent with spend well
+    // below the budget.
+    let fx = Fixture::new();
+    let (script, reads) = reader_refused_by_timeline_for_first_request(usize::MAX, 2.0);
+    let athena = fx.athena(script);
+    let (first, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let (second, _) = athena.queue(UNREAD_SECOND).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    let report = drain::drain(&steps, limits(57.0), &lines).unwrap();
+    let text = display::drain(&report);
+
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "{text}");
+    // The run was not ended early, and not reported as budget spent.
+    assert_ne!(report.stop, Stop::BudgetSpent, "{text}");
+    assert!(!text.contains("budget spent"), "{text}");
+    assert!(report.spent_usd < report.budget_usd, "{text}");
+    assert!(
+        report.notes.iter().any(|n| n.starts_with(&format!(
+            "item {} is held: its reading was refused twice by check_timing_claim",
+            first.as_str()
+        ))),
+        "{:?}",
+        report.notes
+    );
+    // The second item was started and landed.
+    assert!(
+        report.jobs.iter().any(|j| j.item == second.as_str()),
+        "{text}"
+    );
+    assert_eq!(
+        landed_jobs(&lander),
+        [second.as_str().to_string()],
+        "{text}"
+    );
+    assert_eq!(report.landed, 1, "{text}");
+}
+
+#[test]
+fn the_held_reading_and_its_refusal_reason_show_in_status_and_the_drain_report() {
+    let fx = Fixture::new();
+    // The third reader call for the request (the one a later `athena go` makes) is accepted.
+    let (script, _) = reader_refused_by_timeline_for_first_request(2, 0.01);
+    let athena = fx.athena(script);
+    let (first, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let first = first.as_str().to_string();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = real_steps_with(&athena, &lander, &lines);
+
+    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
+    let report_text = display::drain(&report);
+
+    // The drain report carries the hold and the reason: the rule and the refusal's own words.
+    let note = report
+        .notes
+        .iter()
+        .find(|n| n.contains(&format!("item {first} is held")))
+        .unwrap_or_else(|| panic!("no held note: {:?}", report.notes));
+    assert!(note.contains("check_timing_claim"), "{note}");
+    assert!(note.contains("has no `Timeline:` assumption"), "{note}");
+    assert!(
+        report_text.contains("has no `Timeline:` assumption"),
+        "{report_text}"
+    );
+    let passed_over = lines
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|l| l.contains(&format!("{first} passed over")))
+        .cloned()
+        .expect("the item was passed over");
+    assert!(
+        passed_over.contains("held: its reading was refused twice by check_timing_claim")
+            && passed_over.contains("has no `Timeline:` assumption"),
+        "{passed_over}"
+    );
+
+    // `athena status` shows the held item on its line, with the rule and the first sentence of the refusal;
+    // the whole refusal is longer, so the line says it was cut and where the rest is.
+    let status = display::status(&athena.status().unwrap());
+    let line = status
+        .lines()
+        .find(|l| l.contains(&first))
+        .unwrap_or_else(|| panic!("the held item has no status line:\n{status}"));
+    assert!(
+        line.contains(" · reading refused twice by check_timing_claim: "),
+        "{line}"
+    );
+    assert!(line.contains("has no `Timeline:` assumption"), "{line}");
+    assert!(
+        line.contains("… (full text: the job's reader invocation record)"),
+        "{line}"
+    );
+    assert!(
+        line.contains("(still queued; the next drain reads it again)"),
+        "{line}"
+    );
+
+    // A reading stored since lifts the hold: the third reader call is accepted, and the line says nothing.
+    let _ = athena.go(&first, AcceptedBy::User, &Quiet).unwrap();
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&first].readings.len(), 1);
+    let status = display::status(&athena.status().unwrap());
+    assert!(!status.contains("reading refused twice"), "{status}");
 }
 
 /// The stored reading `job` has, copied as reading number 2 with `criteria`, committed as a record.

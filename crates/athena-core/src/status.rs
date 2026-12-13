@@ -108,6 +108,89 @@ pub struct JobLine {
     /// does.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub on_hold: bool,
+    /// For a proposed job whose reading was refused twice by a reading rule ([`reading_refused_twice`]): the
+    /// rule and the first sentence of its refusal ([`ReadingRefused::summary`]). The drain holds such an item
+    /// with this reason and goes on to the next; the line stays queued, and the next drain reads it again.
+    /// Derived from the records each time, so it lifts when a reading is stored. This is not
+    /// [`JobLine::hold`] (disk space) or [`JobLine::on_hold`] (the user's hold). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_refused: Option<String>,
+}
+
+/// A reading that a reading rule refused twice: the rule (the name of its check, or `other`) and the text of
+/// the second refusal, as recorded on the reader's invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingRefused {
+    pub rule: String,
+    pub text: String,
+}
+
+/// The most characters of a refusal that [`ReadingRefused::summary`] shows.
+const REFUSAL_SUMMARY_CHARS: usize = 400;
+
+impl ReadingRefused {
+    /// `<rule>: <first sentence of the refusal>` for a status line. The sentence ends at the first `. `, and a
+    /// longer one is cut at a word at [`REFUSAL_SUMMARY_CHARS`] characters. Whenever any of the text is left out
+    /// the line ends in `…` and says where the whole text is, so a prefix is never taken for the whole reason.
+    pub fn summary(&self) -> String {
+        let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (sentence, mut cut) = match text.split_once(". ") {
+            Some((first, rest)) => (first, !rest.trim().is_empty()),
+            None => (text.trim_end_matches('.'), false),
+        };
+        let mut shown = sentence.to_string();
+        if shown.chars().count() > REFUSAL_SUMMARY_CHARS {
+            shown = shown.chars().take(REFUSAL_SUMMARY_CHARS).collect();
+            if let Some((at, _)) = shown.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
+                shown.truncate(at);
+            }
+            cut = true;
+        }
+        let shown = shown.trim_end_matches([' ', ',', ';', ':']);
+        if cut {
+            format!(
+                "{}: {shown}… (full text: the job's reader invocation record)",
+                self.rule
+            )
+        } else {
+            format!("{}: {shown}", self.rule)
+        }
+    }
+}
+
+/// The refusal that holds a job's reading, when a reading rule refused it twice and no reading has been
+/// stored since: the job's two newest reader invocations are consecutive, recorded as attempt 1 and attempt 2
+/// ([`athena_data::records::ReadingAttempt`]), both carry a refusal, and no stored reading comes from either.
+/// `None` for a reader that gave nothing (no attempt is recorded for it), for a first reading that was refused
+/// and a second that was accepted, and for a job whose reading was stored after the refusals. Nothing is stored
+/// for the hold: the drain and `athena status` derive it from the records each time, so it lifts as soon as a
+/// reading is stored. The text is the second refusal's.
+pub fn reading_refused_twice(job: &JobRecords) -> Option<ReadingRefused> {
+    let mut readers: Vec<&Invocation> = job
+        .invocations
+        .iter()
+        .filter(|i| i.role == Role::Reader)
+        .collect();
+    readers.sort_by_key(|i| i.seq);
+    let [.., first, second] = readers.as_slice() else {
+        return None;
+    };
+    let (one, two) = (
+        first.reading_attempt.as_ref()?,
+        second.reading_attempt.as_ref()?,
+    );
+    if second.seq != first.seq + 1 || one.attempt != 1 || two.attempt != 2 {
+        return None;
+    }
+    one.refusal.as_ref()?;
+    let refusal = two.refusal.as_ref()?;
+    if job.readings.iter().any(|r| r.invocation_seq >= first.seq) {
+        return None;
+    }
+    Some(ReadingRefused {
+        rule: refusal.rule.clone(),
+        text: refusal.text.clone(),
+    })
 }
 
 /// How job planning ended for one job: the round of the last critique and whether it let the job go on.
@@ -919,6 +1002,7 @@ fn job_line(job: &JobRecords, state: &str) -> JobLine {
         hold: None,
         retried_as: None,
         on_hold: job.on_hold(),
+        reading_refused: None,
     }
 }
 
@@ -1139,6 +1223,10 @@ impl Athena {
             // An interrupted job that was already retried is not resumed again, so its hold is not shown.
             if state == "proposed" || (state == "interrupted" && line.retried_as.is_none()) {
                 line.hold = crate::disk::read_any_hold(&self.state, job.id()).map(|h| h.text());
+            }
+            // A proposed job whose reading a reading rule refused twice is held by the drain with that reason.
+            if state == "proposed" {
+                line.reading_refused = reading_refused_twice(job).map(|r| r.summary());
             }
             // Queued requests have not run; they show under open work.
             if scan.recent.len() < 10 && state != "queued" {
@@ -4356,6 +4444,164 @@ pub(crate) mod reading_rule_tests {
         assert_eq!(listed[0]["overdue"], false);
         assert_eq!(listed[3]["id"], "design-review");
         assert_eq!(listed[3]["overdue"], true);
+    }
+}
+
+#[cfg(test)]
+mod reading_refused_tests {
+    use super::reading_rule_tests::{job_id, reading_invocation, records_of};
+    use super::*;
+    use athena_data::records::{Criterion, CriterionKind, Deliverable, DeliverableAction};
+    use athena_data::records::{Forecast, Forecasts, Quantiles};
+
+    const RULE: &str = "check_timing_claim";
+    const TEXT: &str = "the reading was refused because it has no `Timeline:` assumption; the claimed figure was not checked. The stages run in this order.";
+
+    fn job_of(invocations: Vec<Invocation>) -> JobRecords {
+        records_of(invocations).jobs.into_values().next().unwrap()
+    }
+
+    /// A stored reading of job 1 made by the reader invocation `invocation_seq`.
+    fn stored_reading(invocation_seq: u32) -> Reading {
+        let forecast = Forecast {
+            p_reading_accepted: 0.8,
+            p_verification_passes: 0.7,
+            p_user_intervenes: 0.1,
+            cost_usd: Quantiles::new(0.2, 0.5, 1.5).unwrap(),
+            wall_time_s: Quantiles::new(100.0, 300.0, 900.0).unwrap(),
+        };
+        Reading {
+            job: job_id(1),
+            n: 1,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            invocation_seq,
+            base_commit: "a".repeat(40),
+            config_sha256: "b".repeat(64),
+            defaults_sha256: "c".repeat(64),
+            defaults_version: 1,
+            title: "T".into(),
+            summary: "S".into(),
+            class_of_work: "docs".into(),
+            capability: Some("change".into()),
+            decline_reason: None,
+            producer_model: "producer".into(),
+            verifier_model: "verifier".into(),
+            defaults_applied: vec![],
+            assumptions: vec![],
+            question: None,
+            acceptance_criteria: vec![Criterion {
+                text: "c".into(),
+                kind: CriterionKind::Content,
+            }],
+            deliverables: vec![Deliverable {
+                path: "README.md".into(),
+                action: DeliverableAction::Modify,
+                p: 0.9,
+            }],
+            out_of_scope: vec![],
+            forecasts: Forecasts {
+                reader: forecast.clone(),
+                reference: forecast,
+            },
+            departures: None,
+            urgent_reason: None,
+            hard_reason: None,
+            producer_effort: None,
+        }
+    }
+
+    #[test]
+    fn a_reading_refused_by_both_attempts_is_refused_twice_with_the_second_refusals_rule_and_text()
+    {
+        let job = job_of(vec![
+            reading_invocation(1, 1, 10, 1, Some(("check_code_survey", "first text"))),
+            reading_invocation(1, 2, 11, 2, Some((RULE, TEXT))),
+        ]);
+        let refused = reading_refused_twice(&job).expect("refused twice");
+        assert_eq!(refused.rule, RULE);
+        assert_eq!(refused.text, TEXT);
+    }
+
+    #[test]
+    fn a_second_reading_that_was_accepted_is_not_refused_twice() {
+        let job = job_of(vec![
+            reading_invocation(1, 1, 10, 1, Some((RULE, TEXT))),
+            reading_invocation(1, 2, 11, 2, None),
+        ]);
+        assert_eq!(reading_refused_twice(&job), None);
+    }
+
+    #[test]
+    fn a_reader_that_gave_nothing_or_ran_once_is_not_refused_twice() {
+        // The reader returned nothing: no attempt is recorded for its invocation.
+        let mut gave_nothing = reading_invocation(1, 2, 11, 2, None);
+        gave_nothing.reading_attempt = None;
+        let job = job_of(vec![
+            reading_invocation(1, 1, 10, 1, Some((RULE, TEXT))),
+            gave_nothing,
+        ]);
+        assert_eq!(reading_refused_twice(&job), None);
+        // Only the first attempt was recorded (the second could not start).
+        let job = job_of(vec![reading_invocation(1, 1, 10, 1, Some((RULE, TEXT)))]);
+        assert_eq!(reading_refused_twice(&job), None);
+        // Two refusals that are not a first and a second attempt of one read.
+        let job = job_of(vec![
+            reading_invocation(1, 1, 10, 1, Some((RULE, TEXT))),
+            reading_invocation(1, 3, 12, 2, Some((RULE, TEXT))),
+        ]);
+        assert_eq!(reading_refused_twice(&job), None);
+        assert_eq!(reading_refused_twice(&JobRecords::default()), None);
+    }
+
+    #[test]
+    fn the_newest_two_reader_invocations_decide_and_a_stored_reading_since_lifts_it() {
+        let both = |first: u32| {
+            vec![
+                reading_invocation(1, first, 10 + i64::from(first), 1, Some((RULE, TEXT))),
+                reading_invocation(1, first + 1, 11 + i64::from(first), 2, Some((RULE, TEXT))),
+            ]
+        };
+        // An older accepted read, then a newer one refused twice: held.
+        let mut invocations = vec![reading_invocation(1, 1, 5, 1, None)];
+        invocations.extend(both(2));
+        let mut job = job_of(invocations);
+        job.readings.push(stored_reading(1));
+        assert!(reading_refused_twice(&job).is_some());
+        // A reading stored by the newer read's own invocations lifts the hold.
+        job.readings.push(stored_reading(3));
+        assert_eq!(reading_refused_twice(&job), None);
+    }
+
+    #[test]
+    fn the_summary_is_the_rule_and_the_first_sentence_and_marks_what_it_cut() {
+        let refused = ReadingRefused {
+            rule: RULE.into(),
+            text: TEXT.into(),
+        };
+        assert_eq!(
+            refused.summary(),
+            format!(
+                "{RULE}: the reading was refused because it has no `Timeline:` assumption; the claimed figure was not checked… (full text: the job's reader invocation record)"
+            )
+        );
+        // One sentence with a closing full stop is whole: nothing was cut, so no marker.
+        let whole = ReadingRefused {
+            rule: "other".into(),
+            text: "the reader's output was invalid: class \"x\" is not in the closed list.".into(),
+        };
+        assert_eq!(
+            whole.summary(),
+            "other: the reader's output was invalid: class \"x\" is not in the closed list"
+        );
+        // A sentence longer than the limit is cut at a word and marked.
+        let long = ReadingRefused {
+            rule: RULE.into(),
+            text: format!("{} end", "word ".repeat(200)),
+        };
+        let summary = long.summary();
+        assert!(summary.contains("word… (full text: "), "{summary}");
+        assert!(!summary.contains("word end"), "{summary}");
+        assert!(summary.len() < REFUSAL_SUMMARY_CHARS + 100, "{summary}");
     }
 }
 

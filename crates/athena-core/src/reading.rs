@@ -34,8 +34,8 @@ use athena_agent::AgentInvocation;
 use athena_agent::env::{EnvSpec, Side};
 use athena_agent::policy::Policy;
 use athena_context::briefs::{
-    CHANGELOG_PATH, EarlierAttempt, EarlierCase, ReaderInputs, RetryCause, reader_brief,
-    render_catalog,
+    CHANGELOG_PATH, CRITERIA_RULES_HEADING, EarlierAttempt, EarlierCase, ReaderInputs, RetryCause,
+    reader_brief, render_catalog,
 };
 use athena_context::outputs::{
     CriterionKindOutput, DeliverableActionOutput, ReaderChoices, ReadingOutput, reading_schema,
@@ -393,11 +393,234 @@ fn check_reading_size(
     if p50 > limit as f64 {
         bail!(
             "the reading forecasts a median wall time of {p50:.0}s, beyond the configured {name} of {limit}s, \
-             so no single run can finish it: pick one deliverable and name the rest as follow-up requests in \
-             out_of_scope, then forecast the smaller scope"
+             so no single run can finish it: {READING_SIZE_ADVICE}"
         );
     }
     Ok(())
+}
+
+/// What the refusal of [`check_reading_size`] tells the reader to do. The reader's brief carries the same
+/// words ([`refusing_rule_texts`]), so the two cannot drift.
+const READING_SIZE_ADVICE: &str = "pick one deliverable and name the rest as follow-up requests in out_of_scope, then forecast the smaller scope";
+
+/// The heading of the section of the reader's brief that gives each refusing rule in full.
+pub(crate) const REFUSAL_RULES_HEADING: &str = "# Refusal rules in full";
+
+/// Every rule that can refuse a reading, with its text, for the reader's brief: one entry per `step!` check of
+/// [`refusing_check`] in its order, then [`check_reading_size`], then `other` (the validity rules of
+/// `build_reading`, recorded under [`OTHER_READING_RULE`]). Each text says when the rule applies, what the
+/// reading must hold and how the refusal ends, so a reader can meet the rule before it is refused.
+///
+/// Root cause: the one line a reading rule has in `READING_RULES` names the check and not its text, and the
+/// reader has no room for more in its prompt files, so a reading that a rule refused was read again with the
+/// same lack, so it could be refused again for a rule it had never been shown in full. The Timeline text is built from the pieces `check_timing_claim` itself uses, so the brief and the refusal
+/// cannot drift; a test compares every other text with the check's own error.
+pub(crate) fn refusing_rule_texts() -> Vec<(&'static str, String)> {
+    let text = |s: &str| s.to_string();
+    vec![
+        (
+            "check_prior_result_and_scope",
+            text(
+                "Applies to a retry or a follow-up of an earlier job, not to a first attempt, a decline or a question. \
+                 The reading must reflect the previous result: it names each earlier job by id in its summary, \
+                 assumptions or criteria and says how that job's findings and end state are addressed. It must \
+                 state the change scope: at least one deliverable and one out_of_scope item. It must account for \
+                 the earlier job's files: each file its candidate changed is a deliverable (or under a directory \
+                 deliverable) or is named in an out_of_scope item. The refusal names each missing part and says the \
+                 reading must reflect that job's result and state the allowed change scope.",
+            ),
+        ),
+        (
+            "check_criteria_evidence",
+            text(
+                "Applies to every reading with a capability. A criterion that rests on the producer's own report, \
+                 summary, claims or statement as its evidence is refused: the verifier sees the candidate diff, the \
+                 repository snapshot and the recorded check output, never the producer's report, summary, claims or \
+                 statement, so a criterion that rests on them cannot be judged. Restate each as a command or Grep \
+                 the verifier can run, or a file in the snapshot.",
+            ),
+        ),
+        (
+            "check_code_survey",
+            text(
+                "Applies to a reading with a capability, no question, class `code` or `tests` and a behavior \
+                 criterion. It needs an assumption that starts `Code survey:` and names a crates/ path: the entry \
+                 point and the order of resolution and probing, what the records validation allow-list accepts, \
+                 and how the property is measured directly. When the reading adds or changes a record or data \
+                 file, the survey also names `check_record_file`, `AnyRecord` or a round-trip test by its function \
+                 name or path. Otherwise it is refused because it has no `Code survey:` assumption that names a \
+                 crates/ path.",
+            ),
+        ),
+        (
+            "check_history_fixture",
+            text(
+                "Applies under the gate of `check_code_survey` when a criterion states a rule on commit \
+                 classification, the history check or the attribution check (`commit shape`, `pr_commits`, \
+                 `classify_commit`, `history check`, `trailer`, `--history` and the like). Then a behavior criterion \
+                 must run a test on a realistic-branch fixture with an intervention commit, a records-only commit \
+                 and the job landing, and name every other shape the rule touches, such as a retry-after-block \
+                 landing. The refusal says no behavior criterion names a realistic-branch fixture.",
+            ),
+        ),
+        (
+            "check_records_measure",
+            text(
+                "Applies under the gate of `check_code_survey` when the summary or a criterion names a measure \
+                 Athena computes from its records (`keep rule`, `planning cost`, `refusal rate`, `refusal count`, \
+                 `check duration`, `landing time`, `wasted work`, throughput figures, `time_spent`), or a \
+                 deliverable is `status/throughput.rs` or `status/planning.rs`. One behavior criterion must name \
+                 `real records`, an independent source (`git log`, `history.json`, `commit times`, `recorded check \
+                 durations`, `recorded durations` or `landing record timestamps`) and an `expected range`; the \
+                 status output under change is never the source of the range. The refusal says no behavior \
+                 criterion runs it against real records with an expected range from an independent source.",
+            ),
+        ),
+        ("check_timing_claim", timing_claim_rule_text()),
+        (
+            "check_design_existing_code",
+            text(
+                "Applies to a reading with a capability, no question and class `design`. It needs an assumption \
+                 that starts `Existing code:` and names a crates/ or docs/ path the job does not create, and a \
+                 criterion that requires an existing code section that reuses or extends that code (the words \
+                 existing code section, then reuses or extends, with no \"no\" or \"not\" before them). The \
+                 refusal says it is a design reading with no `Existing code:` assumption that names a crates/ or \
+                 docs/ path the job does not create.",
+            ),
+        ),
+        (
+            "check_governance_coverage",
+            text(
+                "Applies to a reading with a capability, no question and a deliverable. A deliverable that is a \
+                 governance file (athena.toml, defaults.toml, rust-toolchain.toml, setup.sh, a workflow) must be \
+                 named in an acceptance criterion, a deliverable that implies one (crates/athena-data/src/config.rs \
+                 implies athena.toml) needs that file listed and named, and a request that names one of those \
+                 files needs the reading to list and name it, or to name it in out_of_scope. The refusal says the \
+                 outcome needs governance files it does not cover, and that admission refuses a governance change \
+                 that is not both listed and named.",
+            ),
+        ),
+        (
+            "check_outcome_state",
+            text(
+                "Applies to a reading with a capability, no question and a deliverable, for a request that asks to \
+                 publish, deploy, share or release something (a page, site, docs, guide, report, version, or a \
+                 destination such as production). A behavior criterion must name a state the audience can \
+                 observe (a reachable URL that answers, a served page that loads, a downloadable release), or the \
+                 delivery must be named in out_of_scope (for example \"Publishing is out of scope\"). A content \
+                 criterion does not count. The refusal says no behavior criterion names a state the audience can \
+                 observe.",
+            ),
+        ),
+        (
+            "check_environment_reach",
+            text(
+                "Applies to a reading with a capability and no question when a behavior criterion has a host \
+                 action (a `git` or `gh` command, a push, a fetch, clone or pull from a remote, a pull request \
+                 opened or merged, a GitHub API call, a CI write), when a criterion or the summary reads the \
+                 records branch, git history or job records, when a deliverable under `.github/workflows/` is \
+                 created or modified, or when a CI cache, stored artifact or reused CI result is described. One \
+                 assumption that starts `Environment:` must name the site (CI, runner, workflow, producer, \
+                 snapshot, local, host, github, reader, planner, verifier), the permission (read or write) and the \
+                 data or refs it reaches; for a working copy it also says the case with no origin or a non-GitHub \
+                 origin; for a cache it says which ref and event saves it, which runs restore it, which runs may \
+                 write shared entries and the ref scope. The refusal says nothing in the reading says who \
+                 performs it, where, with what permissions and what data it reaches.",
+            ),
+        ),
+        (
+            "check_defined_terms",
+            text(
+                "Applies to a reading with a capability, no question and a deliverable, when the plain prose of \
+                 the request (not a quote, backticks, code, a path or a list of examples) uses a structural term \
+                 (`ladder`, `rung`, `tier`, `layer`) or an ambiguous ontology name (today `Hermes`). The reading \
+                 needs an assumption that starts `Term <word>:` (for example `Term ladder:`) saying what the term \
+                 means in this job in at least three words and citing the file that defines it if there is one; \
+                 for an ambiguous name it says which recorded sense applies and cites docs/ontology.toml. The \
+                 refusal says the request uses it as a structural term or an ambiguous name but the reading does \
+                 not define it.",
+            ),
+        ),
+        (
+            "check_scope_limit",
+            text(
+                "Applies to a change reading with no question whose criterion limits which files may change. The \
+                 limit must list CHANGELOG.md or say `the deliverables`, unless it says that no other file \
+                 changes; and when athena.toml or defaults.toml is a deliverable, a `Consumers:` assumption must \
+                 name the deliverable files that load it, or say `Consumers: none found` or `Consumers: ... \
+                 unchanged`. With a limit the deliverable list is the allowed list. The refusal says a criterion \
+                 that limits which files may change leaves out files the job must change.",
+            ),
+        ),
+        (
+            "check_boundary_and_repo_files",
+            text(
+                "Applies to every reading. A deliverable path or a content criterion must not hold a word the \
+                 boundary scan rejects. For a change with no question, a modify or delete deliverable must be a \
+                 file that exists at the base commit (a directory holding files counts), and a create deliverable \
+                 must not already exist; CHANGELOG.md may be modified when it is absent. The refusal says the \
+                 deliverable paths, content acceptance criteria or deliverables fail a check Athena runs on every \
+                 reading, and how to repair each.",
+            ),
+        ),
+        (
+            "check_reading_references",
+            text(
+                "Applies to a change reading with no question. A repo path in the summary, assumptions or criteria \
+                 whose first segment is a top-level directory must be a file or a directory holding files at the \
+                 base commit, or a path a create deliverable adds, or be named in a sentence that says it does not \
+                 exist or is to be created. Names with no `/` are not checked. The refusal says its text relies on \
+                 repo paths that are not in the snapshot at the base commit.",
+            ),
+        ),
+        (
+            "check_reading_size",
+            format!(
+                "Applies to a reading that names a capability. Its forecast median wall time (`wall_time_s` \
+                 p50) must not be beyond the smaller of `producer_timeout_s` and `verifier_timeout_s` in \
+                 athena.toml; a median equal to the limit passes. The refusal ends: {READING_SIZE_ADVICE}."
+            ),
+        ),
+        (
+            OTHER_READING_RULE,
+            text(
+                "Applies when the reader's output is not a valid reading; the refusal begins \"the reader's output \
+                 was invalid\". The output must parse as a reading (parsing the reading), the class of work must be \
+                 in the closed list (not in the closed list), the capability must be in the catalog (not in the \
+                 catalog), a reading with no capability must say why (must say why), the producer model must be \
+                 one of the allowed models (is not allowed), the forecast probabilities must lie in [0, 1] and \
+                 each quantile triple must satisfy 0 < p10 <= p50 <= p90, each deliverable path must be a \
+                 repository path (is not a repository path), and a reading that names a capability needs at least \
+                 one acceptance criterion (needs at least one acceptance criterion).",
+            ),
+        ),
+    ]
+}
+
+/// The reader's prompt: [`reader_brief`] with the section [`REFUSAL_RULES_HEADING`] added before the rules
+/// that judge criteria, which gives the full text of every rule that can refuse a reading
+/// ([`refusing_rule_texts`]). The section is added here and not in `athena-context` because its text comes
+/// from the checks in this crate. When the brief has no such heading the section goes before its closing line.
+fn reader_prompt(inputs: &ReaderInputs) -> String {
+    use std::fmt::Write as _;
+    let mut brief = reader_brief(inputs);
+    let mut section = format!(
+        "{REFUSAL_RULES_HEADING}\n\nA reading that breaks one of these rules is refused and read again once, with the \
+         refusal as a correction; a second refusal holds the request. Each entry gives the rule's name, \
+         when it applies and what the reading must hold. Meet them in the first reading.\n\n"
+    );
+    for (rule, text) in refusing_rule_texts() {
+        let _ = writeln!(section, "- `{rule}`: {text}");
+    }
+    section.push('\n');
+    let anchor = format!("\n{CRITERIA_RULES_HEADING}");
+    let at = brief
+        .find(&anchor)
+        .map(|at| at + 1)
+        .or_else(|| brief.rfind("End with the reading as your structured output."))
+        .unwrap_or(brief.len());
+    brief.insert_str(at, &section);
+    brief
 }
 
 impl Athena {
@@ -616,7 +839,7 @@ impl Athena {
             attempt.map(|a| a.job.as_str()),
             redactor,
         )?;
-        let prompt = reader_brief(&ReaderInputs {
+        let prompt = reader_prompt(&ReaderInputs {
             request: request.text.clone(),
             earlier_attempt: attempt.cloned(),
             referenced_jobs: referenced_jobs.clone(),
@@ -8719,6 +8942,801 @@ mod tests {
             .next()
             .unwrap();
         assert!(acceptance_doc.contains("[`check_records_measure`]"));
+    }
+
+    /// The request of job 20261025-110525-8hzb in the shape the class takes: a named fix and a figure.
+    const MOVE_CALL_EARLIER: &str = "Move the call earlier in the run to save about 12 minutes";
+
+    /// A `Timeline:` assumption with the five parts, for `MOVE_CALL_EARLIER`.
+    const MOVE_CALL_TIMELINE: &str = "Timeline: crates/athena-core/src/run/mod.rs runs reading 3 min \
+         (recorded), then planning 9 min (recorded), then checks 6 min (estimate); the claimed 12 minute \
+         delay sits in checks";
+
+    /// A code reading with the survey whose summary is `summary`.
+    fn timing_reading(summary: &str) -> Reading {
+        let mut reading = code_reading(&[SURVEY], &[MODIFY_READING]);
+        reading.summary = summary.into();
+        reading
+    }
+
+    /// For each rule of `refusing_rule_texts`: the source file that holds its check, and phrases of the
+    /// check's own error text that the rule's entry in the reader's brief must also carry. Written out here,
+    /// apart from the table, so a stub entry or a reworded error fails. `reading.rs` is not a source here,
+    /// so a literal of this test cannot satisfy a phrase. `check_reading_size` and `other` hold their
+    /// errors in `reading.rs` and are tested against the real functions.
+    const RULE_PHRASES: [(&str, &str, &[&str]); 14] = [
+        (
+            "check_prior_result_and_scope",
+            include_str!("reading/checks.rs"),
+            &[
+                "the previous result",
+                "the change scope",
+                "the earlier job's files",
+                "must reflect that job's result and state the allowed change scope",
+            ],
+        ),
+        (
+            "check_criteria_evidence",
+            include_str!("reading/surveys.rs"),
+            &[
+                "the verifier sees the candidate diff, the repository snapshot and the recorded check output, never the producer's report, summary, claims or statement",
+                "each as a command or Grep the verifier can run, or a file in the snapshot",
+            ],
+        ),
+        (
+            "check_code_survey",
+            include_str!("reading/surveys.rs"),
+            &[
+                "has no `Code survey:` assumption that names a crates/ path",
+                "check_record_file",
+                "AnyRecord",
+            ],
+        ),
+        (
+            "check_history_fixture",
+            include_str!("reading/surveys.rs"),
+            &["no behavior criterion names a realistic-branch fixture"],
+        ),
+        (
+            "check_records_measure",
+            include_str!("reading/surveys.rs"),
+            &[
+                "no behavior criterion runs it against real records with an expected range from an independent source",
+            ],
+        ),
+        (
+            "check_timing_claim",
+            include_str!("reading/surveys.rs"),
+            &[
+                "claims a delay or a speed-up",
+                "the claimed figure was not checked against the real stage order and durations",
+                "unchecked estimate",
+            ],
+        ),
+        (
+            "check_design_existing_code",
+            include_str!("reading/surveys.rs"),
+            &[
+                "no `Existing code:` assumption that names a crates/ or docs/ path the job does not create",
+            ],
+        ),
+        (
+            "check_governance_coverage",
+            include_str!("reading/checks.rs"),
+            &[
+                "the outcome needs governance files it does not cover",
+                "admission refuses a governance change that is not both listed and named",
+            ],
+        ),
+        (
+            "check_outcome_state",
+            include_str!("reading/outcome.rs"),
+            &["no behavior criterion names a state the audience can observe"],
+        ),
+        (
+            "check_environment_reach",
+            include_str!("reading/surveys.rs"),
+            &["who performs it, where, with what permissions and what data it reaches"],
+        ),
+        (
+            "check_defined_terms",
+            include_str!("reading/terms.rs"),
+            &[
+                "as a structural term or an ambiguous name",
+                "does not define",
+            ],
+        ),
+        (
+            "check_scope_limit",
+            include_str!("reading/checks.rs"),
+            &[
+                "a criterion that limits which files may change leaves out files the job must change",
+                "the deliverable list is the allowed list",
+            ],
+        ),
+        (
+            "check_boundary_and_repo_files",
+            include_str!("reading/checks.rs"),
+            &["deliverables fail a check Athena runs on every reading"],
+        ),
+        (
+            "check_reading_references",
+            include_str!("reading/checks.rs"),
+            &["its text relies on repo paths that are not in the snapshot at the base commit"],
+        ),
+    ];
+
+    /// `source` with each string continuation (a `\` at the end of a line and the blanks that start the next)
+    /// joined, so a phrase that a long error message breaks across lines can be searched for.
+    fn without_continuations(source: &str) -> String {
+        let mut out = String::new();
+        let mut joining = false;
+        for line in source.lines() {
+            let line = if joining { line.trim_start() } else { line };
+            joining = line.ends_with('\\');
+            out.push_str(line.strip_suffix('\\').unwrap_or(line));
+            if !joining {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// The names of the `step!` checks of `refusing_check`, in order, read from its source in `checks.rs`.
+    fn step_names() -> Vec<String> {
+        include_str!("reading/checks.rs")
+            .split("pub fn refusing_check(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("step!("))
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A git repository with the shipped `athena.toml` and `defaults.toml`, and an `Athena` over it whose
+    /// reader returns no reading and whose reader prompts are kept in the returned list.
+    fn athena_that_keeps_reader_prompts() -> (
+        Athena,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        Vec<tempfile::TempDir>,
+    ) {
+        let repo = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let git = athena_git::Git::at(repo.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "noreply@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git.run(["config", key, value]).unwrap();
+        }
+        for (path, text) in [
+            ("athena.toml", include_str!("../../../athena.toml")),
+            ("defaults.toml", include_str!("../../../defaults.toml")),
+            ("README.md", "# Demo\n"),
+        ] {
+            std::fs::write(repo.path().join(path), text).unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run([
+            "commit",
+            "-q",
+            "-m",
+            "Start a demo repository\n\nAthena-Job: bootstrap",
+        ])
+        .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = seen.clone();
+        let athena = crate::test_support::make_athena(
+            &git,
+            state.path(),
+            vec![],
+            Box::new(move |spec| {
+                if spec.role == Role::Reader {
+                    keep.lock().unwrap().push(spec.user_prompt.clone());
+                }
+                // The reader returns no structured reading: one run, no refusal, no second read.
+                let mut turn = athena_agent::fake::FakeTurn::output(serde_json::Value::Null);
+                turn.structured = None;
+                turn
+            }),
+        );
+        (athena, seen, vec![repo, state])
+    }
+
+    #[test]
+    fn the_reader_brief_carries_the_full_text_of_every_refusing_rule() {
+        let (athena, seen, _dirs) = athena_that_keeps_reader_prompts();
+        let _ = athena.ask("study the demo", &crate::Quiet);
+        let prompts = seen.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "the reader ran once");
+        let brief = &prompts[0];
+        // The section is there once, after the reading rules and before the rules that judge criteria.
+        assert_eq!(brief.matches(REFUSAL_RULES_HEADING).count(), 1);
+        let at = brief.find(REFUSAL_RULES_HEADING).unwrap();
+        assert!(
+            brief
+                .find(athena_context::briefs::READING_RULES_HEADING)
+                .unwrap()
+                < at
+        );
+        assert!(at < brief.find(CRITERIA_RULES_HEADING).unwrap());
+        let section = brief[at..].split("\n# ").next().unwrap();
+        println!("refusal rules section: {} bytes", section.len());
+        assert!(section.len() < 14_000, "{} bytes", section.len());
+        // Every rule is a bullet with its whole text.
+        let texts = refusing_rule_texts();
+        assert_eq!(texts.len(), 16);
+        for (rule, text) in &texts {
+            assert!(
+                section.contains(&format!("- `{rule}`: {text}\n")),
+                "{rule}: {section}"
+            );
+        }
+        // The text of each rule carries phrases of the check's own error, written out apart from the table.
+        for (rule, _, phrases) in RULE_PHRASES {
+            for phrase in phrases {
+                assert!(section.contains(phrase), "{rule}: {phrase}");
+            }
+        }
+        // The Timeline rule says when it applies, names the five parts, the stage order and an example.
+        for part in TIMELINE_PART_NAMES {
+            assert!(section.contains(part), "{part}");
+        }
+        for literal in [
+            "Applies to a code or tests reading with a behavior criterion",
+            "a crates/ path of the code that runs the stages",
+            "two or more durations, each with a unit such as `3 min`",
+            "where the durations come from (`measured`, `recorded` or `estimate`)",
+            "reading, planning, producer, checks, verifier, landing and rebuild",
+            "`unchecked estimate`",
+            "`athena status` prints the median minutes of each per landed job",
+            "Timeline: crates/athena-core/src/run/mod.rs runs reading 3 min",
+        ] {
+            assert!(section.contains(literal), "{literal}");
+        }
+        assert!(section.contains(&timing_claim_tail()));
+        // The other rules: the size rule's advice and the validity rules.
+        assert!(section.contains(READING_SIZE_ADVICE));
+        for phrase in [
+            "pick one deliverable and name the rest as follow-up requests in out_of_scope",
+            "the reader's output was invalid",
+            "not in the closed list",
+        ] {
+            assert!(section.contains(phrase), "{phrase}");
+        }
+        // No line of the section starts a heading, so the brief's own sections are not split by it.
+        assert!(
+            section.lines().skip(1).all(|l| !l.starts_with('#')),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn the_timeline_refusal_keeps_its_bytes_and_ends_with_the_tail_the_brief_carries() {
+        let error = check_timing_claim(&timing_reading(MOVE_CALL_EARLIER), MOVE_CALL_EARLIER)
+            .unwrap_err()
+            .to_string();
+        // The error as written before its static text became `timing_claim_tail`.
+        let before = "the reading was refused because the request or reading claims a delay or a speed-up \
+            (the request says \"Move the call earlier in the run to save about 12 minutes\", which holds the phrase \
+            \"earlier\" and a duration figure) but it has no `Timeline:` assumption; the claimed figure was not \
+            checked against the real stage order and durations. The stages of a job run in this order (as \
+            `StageMinutes::named` lists them): reading, planning, producer, checks, verifier, landing and rebuild. \
+            `athena status` prints the median minutes of each per landed job; a reader with no records takes the \
+            durations from the request, or from the timeouts and poll intervals in the code it reads. Add an \
+            assumption that starts `Timeline:`, names the crates/ path that runs the stages, lists each stage in \
+            order with its duration and whether it is measured, recorded or an estimate, and names the stage where \
+            the claimed delay sits. Say whether the request's own figure matches those durations, or label it an \
+            `unchecked estimate`; a stage the request names that the code does not run in that order is the usual \
+            error, for example: \"Timeline: crates/athena-core/src/run/mod.rs runs reading 3 min (recorded), then \
+            planning 9 min (recorded), then producer 14 min (recorded), then checks 6 min (recorded), then \
+            verifier 8 min (estimate); the claimed 12 minute delay sits in checks\". Plan the change around the \
+            stage where the time is spent, not around the figure as the request gave it";
+        assert_eq!(error, before);
+        assert!(error.ends_with(&timing_claim_tail()));
+        // A timeline that lacks parts gets the same tail, and the parts it lacks are the shared names.
+        let mut partial = timing_reading(MOVE_CALL_EARLIER);
+        partial
+            .assumptions
+            .push("Timeline: crates/athena-core/src/run/mod.rs runs reading 3 min".into());
+        let error = check_timing_claim(&partial, MOVE_CALL_EARLIER)
+            .unwrap_err()
+            .to_string();
+        let lacks = format!(
+            "it has a `Timeline:` assumption that lacks {}; {}",
+            TIMELINE_PART_NAMES[1..].join("; "),
+            timing_claim_tail()
+        );
+        assert!(error.ends_with(&lacks), "{error}");
+        // The rule text of the brief is the applicability sentence, the five parts and the same tail.
+        let rule = timing_claim_rule_text();
+        assert!(rule.starts_with(TIMING_CLAIM_APPLIES));
+        assert!(rule.contains(&TIMELINE_PART_NAMES.join("; ")));
+        assert!(rule.ends_with(&timing_claim_tail()));
+    }
+
+    #[test]
+    fn refusing_rule_texts_match_the_step_lines_and_their_checks() {
+        // (i) The table names are the `step!` names of `refusing_check`, in order, then the size rule and
+        // `other`, so a check added without a table entry fails here.
+        let mut expected = step_names();
+        assert_eq!(expected.len(), 14, "{expected:?}");
+        expected.push("check_reading_size".into());
+        expected.push(OTHER_READING_RULE.into());
+        let texts = refusing_rule_texts();
+        let names: Vec<&str> = texts.iter().map(|(rule, _)| *rule).collect();
+        assert_eq!(names, expected);
+        let text_of = |name: &str| {
+            texts
+                .iter()
+                .find(|(rule, _)| *rule == name)
+                .map(|(_, text)| text.as_str())
+                .unwrap()
+        };
+        // (ii) Each `step!` rule's entry carries phrases of its check's own error, and each phrase is in the
+        // source of the check (string continuations joined). `RULE_PHRASES` has one row for each, in order.
+        let phrased: Vec<&str> = RULE_PHRASES.iter().map(|(rule, ..)| *rule).collect();
+        assert_eq!(phrased, expected[..14]);
+        for (rule, source, phrases) in RULE_PHRASES {
+            let source = without_continuations(source);
+            for phrase in phrases {
+                assert!(text_of(rule).contains(phrase), "{rule} entry: {phrase}");
+                assert!(source.contains(phrase), "{rule} source: {phrase}");
+            }
+        }
+        // `check_reading_size`: the entry ends with the advice the real refusal ends with.
+        let size = build_sized(sized_reading(5000.0, Some("study")), 3000, 10_000)
+            .unwrap_err()
+            .to_string();
+        assert!(size.ends_with(READING_SIZE_ADVICE), "{size}");
+        assert!(text_of("check_reading_size").contains(READING_SIZE_ADVICE));
+        for word in ["producer_timeout_s", "verifier_timeout_s", "wall_time_s"] {
+            assert!(text_of("check_reading_size").contains(word), "{word}");
+        }
+        // (iii) `other`: one real `build_reading` refusal for each branch, and the entry states its phrase.
+        let valid = || sized_reading(30.0, Some("study"));
+        let mut bad_class = valid();
+        bad_class["class_of_work"] = serde_json::json!("not-a-class");
+        let mut bad_capability = valid();
+        bad_capability["capability"] = serde_json::json!("not-in-the-catalog");
+        let mut no_reason = sized_reading(30.0, None);
+        no_reason["decline_reason"] = serde_json::Value::Null;
+        let mut bad_model = valid();
+        bad_model["producer_model"] = serde_json::json!("no-such-model");
+        let mut bad_path = valid();
+        bad_path["deliverables"][0]["path"] = serde_json::json!("../outside.md");
+        let mut no_criterion = valid();
+        no_criterion["acceptance_criteria"] = serde_json::json!([]);
+        let mut bad_forecast = valid();
+        bad_forecast["forecast"]["p_reading_accepted"] = serde_json::json!(1.5);
+        for (reading, phrase) in [
+            (serde_json::json!({}), "parsing the reading"),
+            (bad_class, "not in the closed list"),
+            (bad_capability, "not in the catalog"),
+            (no_reason, "must say why"),
+            (bad_model, "is not allowed"),
+            (bad_path, "is not a repository path"),
+            (no_criterion, "needs at least one acceptance criterion"),
+            (bad_forecast, "p_reading_accepted must lie in [0, 1]"),
+        ] {
+            let error = build_sized(reading, 3000, 2400).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(phrase), "{phrase}: {error}");
+            let entry = text_of(OTHER_READING_RULE);
+            // The entry names the forecast rule in its own words, and the other phrases as the error has them.
+            if phrase == "p_reading_accepted must lie in [0, 1]" {
+                assert!(
+                    entry.contains("probabilities must lie in [0, 1]"),
+                    "{entry}"
+                );
+            } else {
+                assert!(entry.contains(phrase), "{phrase}: {entry}");
+            }
+        }
+        assert!(text_of(OTHER_READING_RULE).contains("0 < p10 <= p50 <= p90"));
+    }
+
+    #[test]
+    fn timing_claim_has_one_step_line() {
+        let source = reading_source();
+        let body = source
+            .split("pub fn refusing_check(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        let steps: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("step!(check_"))
+            .collect();
+        let line = "step!(check_timing_claim(reading, request));";
+        assert_eq!(steps.iter().filter(|l| **l == line).count(), 1, "{steps:?}");
+        let measure = steps
+            .iter()
+            .position(|l| *l == "step!(check_records_measure(reading));")
+            .unwrap();
+        assert_eq!(steps[measure + 1], line);
+        assert!(
+            source.contains(
+                "pub fn check_timing_claim(reading: &Reading, request: &str) -> Result<()>"
+            )
+        );
+        let acceptance_doc = source
+            .split("pub fn check_reading_acceptance(")
+            .next()
+            .unwrap();
+        assert!(acceptance_doc.contains("[`check_timing_claim`]"));
+        // The error names the missing assumption, the stage order, where the medians are and an example.
+        let error = check_timing_claim(&timing_reading(MOVE_CALL_EARLIER), MOVE_CALL_EARLIER)
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "was refused",
+            "`Timeline:`",
+            "for example",
+            "athena status",
+            "reading, planning, producer, checks, verifier, landing and rebuild",
+            "unchecked estimate",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn timing_claim_without_timeline_is_refused_and_with_timeline_accepted() {
+        // The request of job 20261025-110525-8hzb: move a call earlier to save about 12 minutes.
+        let mut reading = timing_reading(MOVE_CALL_EARLIER);
+        assert_eq!(
+            refuser_for(&reading, MOVE_CALL_EARLIER),
+            Some("check_timing_claim")
+        );
+        let error = check_timing_claim(&reading, MOVE_CALL_EARLIER)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has no `Timeline:` assumption"), "{error}");
+        assert!(error.contains("\"earlier\""), "{error}");
+        // The gate gives the same text, and so does the stored-reading seam.
+        let gate = check_reading_acceptance(&reading, MOVE_CALL_EARLIER, None, &[], None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(gate, error);
+        match check_reading_text(&reading, MOVE_CALL_EARLIER) {
+            ReadingCheck::Refuse(reason) => assert!(reason.contains("`Timeline:`"), "{reason}"),
+            ReadingCheck::Accept => panic!("a stored speed-claim reading with no timeline"),
+        }
+        // The same reading with a timeline that holds the five parts is accepted.
+        reading.assumptions.push(MOVE_CALL_TIMELINE.into());
+        assert_eq!(refuser_for(&reading, MOVE_CALL_EARLIER), None);
+        check_reading_acceptance(&reading, MOVE_CALL_EARLIER, None, &[], None).unwrap();
+        assert_eq!(
+            check_reading_text(&reading, MOVE_CALL_EARLIER),
+            ReadingCheck::Accept
+        );
+        // The label is matched after trimming, in any case.
+        let mut spelled = timing_reading(MOVE_CALL_EARLIER);
+        spelled.assumptions.push(format!(
+            "  TIMELINE:{}",
+            &MOVE_CALL_TIMELINE["Timeline:".len()..]
+        ));
+        assert_eq!(refuser_for(&spelled, MOVE_CALL_EARLIER), None);
+        // The claim may sit in the request alone: a summary that drops the figure does not hide it.
+        let quiet = timing_reading("Change the run order");
+        assert_eq!(
+            refuser_for(&quiet, MOVE_CALL_EARLIER),
+            Some("check_timing_claim")
+        );
+    }
+
+    #[test]
+    fn timing_claim_class_shapes_are_refused() {
+        let growth = crate::hestia::StageGrowth {
+            stage: "producer",
+            previous_minutes: 25.0,
+            minutes: 45.0,
+        };
+        let steward = crate::hestia::slowdown_request(25.0, 60.0, &[growth]).unwrap();
+        let shapes = [
+            // The three jobs of the class.
+            MOVE_CALL_EARLIER,
+            "Speed up the test suite",
+            "Speed up the tests by running them in parallel",
+            // Other shapes of the same claim.
+            "The checks are delayed by 12 minutes",
+            "This speeds up the tests",
+            "The producer step slowed the run; it took 40 minutes",
+            "Reduce the CI wait from 10 minutes",
+            "Reduce time spent waiting for CI",
+            "Cut the build time",
+            "The verifier is slower than the checks",
+            "Make the planning stage faster",
+            "The build now takes longer",
+            "Save 90s per run",
+            "Shave 500ms off the check",
+            "Land sooner, within 2 hours",
+            "Shorten the CI wait to 5 mins",
+            // Spellings: hyphen, case, glued unit, decimal.
+            "Make a speed-up of 90s",
+            "Speed Up the CI",
+            "SPEED_UP the tests",
+            "A 1.5 h delay in the pipeline",
+            "A 12-minute delay",
+            &steward,
+        ];
+        // The claim in the request alone, and in the summary alone.
+        let neutral = timing_reading("Change the run order");
+        for text in shapes {
+            assert_eq!(
+                refuser_for(&neutral, text),
+                Some("check_timing_claim"),
+                "request: {text}"
+            );
+            assert!(
+                check_timing_claim(&timing_reading(text), "change the run order").is_err(),
+                "summary: {text}"
+            );
+        }
+        // A claim in a criterion alone triggers too.
+        let mut in_criterion = timing_reading("Change the run order");
+        add_behavior(
+            &mut in_criterion,
+            "Run `cargo test`: the checks finish 3 minutes sooner",
+        );
+        assert_eq!(
+            refuser_for(&in_criterion, "change the run order"),
+            Some("check_timing_claim")
+        );
+    }
+
+    #[test]
+    fn timing_claim_leaves_other_readings_alone() {
+        let mut cases: Vec<(&str, Reading, String)> = Vec::new();
+        let plain = "change the reading rules".to_string();
+        cases.push((
+            "default reading",
+            code_reading(&[SURVEY], &[MODIFY_READING]),
+            plain.clone(),
+        ));
+        for (label, text) in [
+            (
+                "word inside another word",
+                "The delayer runs for 12 minutes",
+            ),
+            (
+                "shorten text with a stage noun",
+                "Shorten the reader prompt so the budget tests pass",
+            ),
+            ("throughput", "Raise the throughput of the drain queue"),
+            (
+                "earlier attempt with a figure",
+                "The earlier attempt ran 40 minutes and the earlier job failed",
+            ),
+            (
+                "earlier before other nouns",
+                "The earlier token case (10 ms) was rejected; the earlier text stays for 2 hours",
+            ),
+            ("figure without a claim", "Allow a timeout of 30 seconds"),
+            ("stage noun without a claim", "Add a test for the check"),
+            ("not a unit", "Add 3 checks to the producer"),
+            ("number inside a word", "Hash with sha256 s"),
+        ] {
+            cases.push((label, timing_reading(text), text.to_string()));
+        }
+        let mut docs = timing_reading(MOVE_CALL_EARLIER);
+        docs.class_of_work = "docs".into();
+        cases.push(("docs class", docs, MOVE_CALL_EARLIER.into()));
+        let mut asking = timing_reading(MOVE_CALL_EARLIER);
+        asking.question = Some("which call?".into());
+        cases.push(("question", asking, MOVE_CALL_EARLIER.into()));
+        let mut declined = timing_reading(MOVE_CALL_EARLIER);
+        declined.capability = None;
+        declined.decline_reason = Some("no capability fits".into());
+        cases.push(("decline", declined, MOVE_CALL_EARLIER.into()));
+        let mut content = timing_reading(MOVE_CALL_EARLIER);
+        content.acceptance_criteria = vec![Criterion {
+            text: "The doc names the delay".into(),
+            kind: CriterionKind::Content,
+        }];
+        cases.push(("content criteria only", content, MOVE_CALL_EARLIER.into()));
+        // A root-cause request whose copied lines quote the words: only the lines Athena copied hold them.
+        let generated = [
+            "Priority: high",
+            "",
+            "Fix the root cause of a repeated failure: a rule is never run on real inputs",
+            "",
+            "The same cause has produced failures in more than one job. Find the cause where it originates.",
+            "",
+            "Failure class: speed-up requests that were 12 minutes faster",
+            "Cause: a speed-up of the tests was planned without the stage durations",
+            "Seen 2 time(s) in 2 jobs. The introspections that record it:",
+            "Introspection 20261025-110857-eqhd (job 20261025-110525-8hzb); prevention it proposed: make the checks faster, saving 12 minutes",
+            "",
+            "Acceptance:",
+            "- The root cause is named in the change description",
+        ]
+        .join("\n");
+        cases.push((
+            "root-cause lines quoting the words",
+            code_reading(&[SURVEY], &[MODIFY_READING]),
+            generated,
+        ));
+        for (label, reading, request) in &cases {
+            check_timing_claim(reading, request).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_ne!(
+                refuser_for(reading, request),
+                Some("check_timing_claim"),
+                "{label}"
+            );
+        }
+        // A hand-written line that only starts like a generated one still counts.
+        let handwritten = "Cause: the checks must be faster by 12 minutes";
+        assert!(check_timing_claim(&timing_reading("x"), handwritten).is_err());
+    }
+
+    #[test]
+    fn timing_claim_refusal_rule_readings_are_exempt_but_pipeline_changes_are_not() {
+        let declaration = "The change refuses more readings: expected 4% of newly refused readings, for requests \
+             such as `Move the call earlier to save about 12 minutes`";
+        let reading_check = [
+            "crates/athena-core/src/reading/surveys.rs",
+            "crates/athena-core/tests/refusal_corpus.rs",
+        ];
+        for path in reading_check {
+            let mut rule = code_reading(&[SURVEY], &[(path, DeliverableAction::Modify)]);
+            rule.summary = "Refuse a speed-up request that has no timeline".into();
+            add_behavior(&mut rule, declaration);
+            check_timing_claim(&rule, MOVE_CALL_EARLIER).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+        // The same declaration beside a pipeline file is not exempt.
+        let mut pipeline = code_reading(
+            &[SURVEY],
+            &[("crates/athena-core/src/gh.rs", DeliverableAction::Modify)],
+        );
+        pipeline.summary = MOVE_CALL_EARLIER.into();
+        add_behavior(&mut pipeline, declaration);
+        assert_eq!(
+            refuser_for(&pipeline, MOVE_CALL_EARLIER),
+            Some("check_timing_claim")
+        );
+        // A deleted reading-check file does not exempt it either.
+        let mut deleted = code_reading(
+            &[SURVEY],
+            &[(
+                "crates/athena-core/src/reading/surveys.rs",
+                DeliverableAction::Delete,
+            )],
+        );
+        deleted.summary = MOVE_CALL_EARLIER.into();
+        add_behavior(&mut deleted, declaration);
+        assert!(check_timing_claim(&deleted, MOVE_CALL_EARLIER).is_err());
+        // A reading-check file with no declaration is not exempt.
+        let mut undeclared = code_reading(&[SURVEY], &[MODIFY_READING]);
+        undeclared.summary = MOVE_CALL_EARLIER.into();
+        assert!(check_timing_claim(&undeclared, MOVE_CALL_EARLIER).is_err());
+    }
+
+    #[test]
+    fn timing_claim_names_each_missing_timeline_part() {
+        // Each part of the timeline removed in turn: the error names it, and the other four are not named.
+        let base = MOVE_CALL_TIMELINE;
+        let cases = [
+            (
+                base.replace("crates/athena-core/src/run/mod.rs", "the run module"),
+                "a crates/ path",
+            ),
+            (
+                base.replace("9 min", "some minutes")
+                    .replace("6 min", "a while")
+                    .replace("12 minute", "long"),
+                "two or more durations",
+            ),
+            (
+                base.replace(", then", ",")
+                    .replace("(estimate); the", "(estimate), the"),
+                "the order of the stages",
+            ),
+            (
+                base.replace("(recorded)", "").replace("(estimate)", ""),
+                "where the durations come from",
+            ),
+            (
+                base.replace("the claimed", "the stated"),
+                "the claimed figure",
+            ),
+        ];
+        let parts = [
+            "a crates/ path",
+            "two or more durations",
+            "the order of the stages",
+            "where the durations come from",
+            "the claimed figure",
+        ];
+        for (timeline, missing) in cases {
+            let mut reading = timing_reading(MOVE_CALL_EARLIER);
+            reading.assumptions.push(timeline.clone());
+            let error = check_timing_claim(&reading, MOVE_CALL_EARLIER)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("has a `Timeline:` assumption that lacks"),
+                "{timeline}: {error}"
+            );
+            let lacks = error
+                .split("that lacks ")
+                .nth(1)
+                .and_then(|rest| rest.split("; the claimed figure was not checked").next())
+                .unwrap();
+            assert!(lacks.contains(missing), "{missing}: {lacks}");
+            for other in parts.iter().filter(|p| **p != missing) {
+                assert!(
+                    !lacks.contains(other),
+                    "{other} named for {missing}: {lacks}"
+                );
+            }
+        }
+        // A timeline with a path and nothing else names the other four.
+        let mut bare = timing_reading(MOVE_CALL_EARLIER);
+        bare.assumptions
+            .push("Timeline: crates/athena-core/src/run/mod.rs".into());
+        let error = check_timing_claim(&bare, MOVE_CALL_EARLIER)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("lacks a crates/ path"), "{error}");
+        assert!(error.contains("two or more durations"), "{error}");
+        // The best of several timelines is judged, and one that is complete is enough.
+        let mut several = timing_reading(MOVE_CALL_EARLIER);
+        several.assumptions.push("Timeline: unknown".into());
+        several.assumptions.push(MOVE_CALL_TIMELINE.into());
+        check_timing_claim(&several, MOVE_CALL_EARLIER).unwrap();
+        // The order markers: an arrow also counts.
+        let arrows = MOVE_CALL_TIMELINE
+            .replace(", then", " ->")
+            .replace("(estimate); the", "(estimate) => the");
+        let mut arrow = timing_reading(MOVE_CALL_EARLIER);
+        arrow.assumptions.push(arrows);
+        check_timing_claim(&arrow, MOVE_CALL_EARLIER).unwrap();
+    }
+
+    #[test]
+    fn timing_claim_example_satisfies_the_check_and_names_real_files() {
+        let refused = timing_reading(MOVE_CALL_EARLIER);
+        let error = check_timing_claim(&refused, MOVE_CALL_EARLIER)
+            .unwrap_err()
+            .to_string();
+        let example = error
+            .split("for example: \"")
+            .nth(1)
+            .and_then(|rest| rest.split("\". ").next())
+            .unwrap();
+        assert_eq!(example, TIMELINE_EXAMPLE);
+        // It passes the whole gate as an assumption.
+        let mut with_example = refused.clone();
+        with_example.assumptions.push(example.into());
+        assert_eq!(
+            refuser_for(&with_example, MOVE_CALL_EARLIER),
+            None,
+            "{example}"
+        );
+        // Every crates/ path in it is a file of the repository.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        for sentence in sentences(example) {
+            for token in path_tokens(sentence) {
+                assert!(root.join(&token).is_file(), "{token} is not a file");
+                files.insert(token);
+            }
+        }
+        assert!(!files.is_empty());
+        let only_example = code_reading(&[example], &[MODIFY_READING]);
+        check_reading_references(&only_example, Some(&files)).unwrap();
     }
 
     /// A change reading as the gate sees it in production: `CHANGELOG.md` is always a deliverable.

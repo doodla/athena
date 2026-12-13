@@ -1079,7 +1079,11 @@ fn plan_suffix(j: &athena_core::status::JobLine) -> String {
         .as_ref()
         .map_or(String::new(), |new| format!(" · retried as {new}"));
     let on_hold = if j.on_hold { " · on hold" } else { "" };
-    format!("{priority}{plan}{hold}{retried}{on_hold}")
+    // A reading that a reading rule refused twice: the drain holds the item with this reason and goes on.
+    let refused = j.reading_refused.as_ref().map_or(String::new(), |why| {
+        format!(" · reading refused twice by {why} (still queued; the next drain reads it again)")
+    });
+    format!("{priority}{plan}{hold}{refused}{retried}{on_hold}")
 }
 
 /// The lines of work the scope guard flagged or paused, one block each: level, first id and signals (T1 to
@@ -2687,6 +2691,7 @@ mod tests {
             hold: None,
             retried_as: None,
             on_hold: false,
+            reading_refused: None,
         };
         assert_eq!(
             plan_suffix(&line(Priority::High)),
@@ -2778,8 +2783,55 @@ mod tests {
             hold: None,
             retried_as: Some("20260101-000000-abcd".into()),
             on_hold: false,
+            reading_refused: None,
         };
         assert_eq!(plan_suffix(&line), " · retried as 20260101-000000-abcd");
+    }
+
+    #[test]
+    fn status_line_shows_a_reading_refused_twice_with_its_rule_and_the_cut_marked() {
+        use athena_core::status::ReadingRefused;
+        let line = |text: &str| athena_core::status::JobLine {
+            id: "j".into(),
+            state: "proposed".into(),
+            title: "t".into(),
+            class: None,
+            cost_usd: 0.0,
+            plan: None,
+            priority: athena_core::plan::Priority::Normal,
+            hold: None,
+            retried_as: None,
+            on_hold: false,
+            reading_refused: Some(
+                ReadingRefused {
+                    rule: "check_timing_claim".into(),
+                    text: text.into(),
+                }
+                .summary(),
+            ),
+        };
+        // One sentence: shown whole, with no ellipsis.
+        let short = plan_suffix(&line("the reading has no `Timeline:` assumption."));
+        assert_eq!(
+            short,
+            " · reading refused twice by check_timing_claim: the reading has no `Timeline:` assumption \
+             (still queued; the next drain reads it again)"
+        );
+        // More than one sentence: the first is shown, and the cut is marked and says where the rest is.
+        let two = plan_suffix(&line(
+            "the reading has no `Timeline:` assumption. The stages run in this order.",
+        ));
+        assert!(
+            two.contains(
+                "check_timing_claim: the reading has no `Timeline:` assumption… (full text: "
+            ),
+            "{two}"
+        );
+        assert!(!two.contains("The stages run"), "{two}");
+        // A sentence over the limit is cut at a word and marked.
+        let long = plan_suffix(&line(&format!("{} end", "word ".repeat(200))));
+        assert!(long.contains("word… (full text: "), "{long}");
+        assert!(!long.contains("word end"), "{long}");
     }
 
     #[test]
