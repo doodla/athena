@@ -1120,3 +1120,10 @@ It should become demonstrably less likely to make the same kind of mistake again
 * I saw the diagnose job die. Dunno what the problem is, don't care. Just that it wasn't figured out. Who knows what the method was like. We need better skills
 * I'm wondering if we get other sessions going and you coordinate with them to split out what is worked on. Everyday, people come up with new skills and there are new papers on how to work with agents. I feel we should do something with those.
 * Relay note: a clean-room review (8 Nov) found the study about 5% done with study work near zero for three weeks, lessons turned into checks (279 of 465 introspections) rather than defaults or skills, no skills at all, and paused or abandoned work with no owner. Sri approved: the study comes back into focus; lessons become knowledge; paused and failed work is followed through. Parallel sessions and an outside-knowledge loop come later.
+
+### 2026-11-16 to 2026-12-13: Pause; the records fix; a new session
+
+* Pause after this run is done. The records thing is annoying
+* I think I'll pause for another couple of days
+* force pushes are allowed on athena/records now. Fix. Then handover to a new opus session
+* Relay note: the batch has been stopped since about 9:19pm Pacific on 16 Nov. It stays stopped, including after container restarts, until Sri says to restart it. On 13 Dec the operator replaced `athena/records` with the clean copy of its history (OP-24) under the force-push permission Sri gave for that, and handed over to a new session.

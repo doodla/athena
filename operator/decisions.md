@@ -294,3 +294,27 @@ Athena's decision log, not here. Newest last.
   addendum of 2026-10-25). Work that makes Athena faster or cuts wasted time ranks above everything else.
 - Until Athena can rank it itself (request below), the operator runs the speed and waste requests first, in
   order of the time they save, with athena go, and pauses the records-history build after the fixture job.
+
+## OP-24. Batch paused; records history replaced; handover (2026-11-16 to 2026-12-13)
+
+- Paused: Sri stopped the batch on 16 Nov (BRIEF.md addendum of that date). Do not run `athena drain` or
+  `drain-restart`, even after a container restart, until Sri says so. Athena's own fixes go first when it resumes.
+- The cause: the operator hand-merged PR #673 without Athena's landing-intent record, then "repaired" it by
+  deleting and re-adding files on `athena/records` (a754ac8), which breaks the add-only rule. From then on the
+  full-history check failed on every pull request. Lesson: never hand-merge Athena's pull requests; never delete
+  on `athena/records`; record ids are Crockford base32 (no i, l, o, u).
+- The fix (13 Dec, Sri allowed force pushes for it): `athena/records` was moved from 129d8be5 to cd14cb19 with
+  `--force-with-lease`. cd14cb19 has the same file tree as 129d8be5; only the history differs, without the bad
+  commits. Sri turns force pushes back off once the history check is green.
+- Waiting to merge: #675 (failed-test and panic text in introspections), #677 (a measured stage timeline in
+  readings of speed requests), #678 (show the producer how each criterion is verified). Each had everything
+  green except the full-history check; their failed jobs were re-run after the fix. They land through Athena's
+  own path (`athena go` on the blocked job, or the drain once Sri restarts it), never by hand.
+- Status reports: the routine "Athena update every 4 hours" (Pacific 3:42, 7:42, 11:42, 15:42, 19:42, 23:42)
+  renews the lease, then updates https://claude.ai/artifact/Nru1krzDTLxVGkieeTQPEo; its prompt says what to
+  cover. It fires into the operator session; a handover moves it to the new session.
+- Open for Sri: the planning keep rule reports a breach (56% of planned jobs landed against a 64% baseline set
+  before planning was limited to hard jobs; planned jobs still land more often than unplanned, 56% to 52%); the
+  operator recommends keeping hard-job planning and having Athena fix the rule's baseline. Retrying Sri's
+  timing request (it failed planning twice on a command the reviewer may not run). Lifting the pause on "turn
+  reading leftovers into requests".
