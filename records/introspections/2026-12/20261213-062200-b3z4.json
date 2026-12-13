@@ -1,0 +1,38 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261213-062200-b3z4",
+  "at": "2026-12-13T06:22:00.761577484Z",
+  "trigger": "intervention",
+  "job": null,
+  "intervention": "20261213-062156-2rp7",
+  "class_of_work": "code",
+  "category": "other",
+  "what_happened": "After unshallowing the checkout, an the person running Athena ran `athena land --pr` on verified job 20261116-020756-zx0r. It stopped with HTTP 422 because pull request 678 was already open for the job's branch. The command always tries to create a new pull request and does not look for an open one. Three verified jobs (pull requests 675, 677 and 678) could not land. The the person running Athena could not merge them by hand because of OP-24.",
+  "failure_class": "20261213-062217-5h49",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "The landing command was written as a create-only step. It assumes no pull request exists for the branch, and nothing in the design makes the step safe to repeat. Pull requests can already exist from an earlier landing attempt, an early pull request, or a drain that was interrupted. The command does not look up the host's state before it acts. Because hand merges are forbidden (OP-24), a create-only landing command leaves the the person running Athena no allowed way forward.",
+  "other_causes": [
+    "The landing flow does not tell the the person running Athena that a pull request already exists, and no status view shows the open pull request for each verified job.",
+    "The earlier attempt that created the pull requests, probably blocked by the shallow checkout, left the open pull requests behind."
+  ],
+  "open_hypotheses": [
+    "The earlier landing attempts that opened pull requests 675, 677 and 678 may have failed because of the shallow clone. The fields do not confirm this.",
+    "Pull requests 675 and 677 may hit the same 422 error. Only 678 is confirmed in the event."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Make `athena land --pr` safe to repeat. Before it creates a pull request, it should look up an open pull request for the job's branch (head `doodla:athena/<job>`) and reuse it. It should then continue with the merge-readiness and landing steps. Add a test that runs `land --pr` twice for one job, once with an open pull request already present and once without, using a faked host. The test should confirm that no second create call is made and that the landing completes.",
+  "proposed_request": "Make `athena land --pr` reuse an existing open pull request. Before creating a pull request for a job's branch, look up open pull requests whose head is that branch. If one exists, use it and continue with the normal readiness checks and landing. Create a new one only when none exists. Do not fail with HTTP 422 when a pull request already exists. Acceptance: (1) running `land --pr` on a job whose branch already has an open pull request lands it through the pull request without creating another; (2) running it on a job with no pull request still creates one; (3) running it twice in a row is safe; (4) tests with a faked host cover all three cases, including the already-open case that hit 422 for job 20261116-020756-zx0r and pull request 678; (5) add the CHANGELOG.md entry required by the changelog default. Afterwards, land the verified jobs behind pull requests 675, 677 and 678 through `athena land`, not by hand.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1458826,
+    "input_tokens": 4,
+    "output_tokens": 2681
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
