@@ -1,0 +1,147 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261213-132113-bdnq",
+  "n": 1,
+  "at": "2026-12-13T20:42:21.52258565Z",
+  "invocation_seq": 2,
+  "base_commit": "d2e091c16486912b06dc12b6c9f7ff3d8ec170f2",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Fix drain stopping 'budget spent' after a reading is refused twice",
+  "summary": "File the root-cause fix for the drain stopping as \"budget spent\" with $0.39 of a $100 budget spent right after one item's reading was refused twice (retrying job 20261213-123530-7zzm, which had no candidate). The drain must stop for budget only when spend plus the next call's cap really exceeds the budget; a refused reading must not leave a held cap or end the run.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "The criteria check that the drain keeps going after two refused readings and still stops when the budget really is short."
+    },
+    {
+      "id": "root-cause",
+      "how": "The producer reproduces the stop and fixes its cause, not the quoted guess."
+    },
+    {
+      "id": "tested",
+      "how": "New drain tests plus cargo test, clippy and fmt checks."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the operator (Sri) who starts drain runs with --budget and reads the stop reason; the drain must stop 'budget spent' only when the budget truly cannot cover the next call. The $100 cap is a command-line choice, not a change.",
+    "Code survey: read crates/athena-cli/src/drain.rs: the entry point is drain / drain_concurrent; run_job (about lines 1610-1720) holds caps.read + caps.run, releases them after the read, adds the read cost, then checks fits(caps.run) and returns RunStep::Budget; ItemEnd::Budget (about line 2736) passes the item over and calls set_stop(Stop::BudgetSpent); read_ahead_pump (about line 2928) holds caps.read around Steps::read, and a refused reading goes through RunStep::Unread/ItemEnd handling. The quoted cause (full possible cost counted against the budget) is a guess the $100 run disproved, so the producer must find the path that ends in BudgetSpent after two refused readings by a test that reproduces it (crates/athena-cli/tests/drain.rs, and the unit tests in drain.rs using Stub/World), not assume it. The change adds no record or data file, so check_record_file and AnyRecord are not touched. Spend is measured directly through the budget's spent() value in the Report, not a stand-in.",
+    "The previous job 20261213-123530-7zzm ended dispatched, with no candidate, no verification and no findings, so there is no prior work to keep or drop: no file it changed is kept, and this job starts again from the repository. Its allowed scope (drain.rs, reading.rs, surveys.rs, status.rs, display.rs, tests/drain.rs, CHANGELOG.md) is narrowed here to the files listed as deliverables; reading.rs, surveys.rs and status.rs are excluded below because the fault is in the drain's budget accounting, not in a measure.",
+    "Field meaning: no field, record key or config key is reused or added; Stop::BudgetSpent keeps its documented meaning at crates/athena-cli/src/drain.rs:1124 ('spend plus the next model call's cap would exceed the budget; the rest stays queued').",
+    "No governance file (athena.toml, defaults.toml, workflows) needs to change: the budget is the --budget argument.",
+    "The refused-twice item should be passed over like other items that fail twice, as the drain already documents, and the batch should go on."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test -p athena-cli --test drain`: a new test builds a drain with a $100 budget in which one item's reading is refused twice and a second item is queued. It asserts the report's stop is not Stop::BudgetSpent, spent stays far below the budget, the refused item is passed over, and the second item is read and run. The test fails on the code before the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-cli`: the existing budget tests still pass, including read_ahead_must_fit_the_budget and the tests at about drain.rs lines 5245-5273 that expect Stop::BudgetSpent when spend plus the next cap really exceeds the budget, so a true budget stop still happens.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-cli` on the concurrent path (drain_concurrent with read-ahead): a test with two refused readings of one item under a large budget leaves no cap held, shown by the budget's held amount returning to zero and a later item still starting.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff to crates/athena-cli/src/drain.rs removes the cause that ended the run as BudgetSpent after a refused reading, and its doc comment on Stop::BudgetSpent and the 'budget spent' line in crates/athena-cli/src/main.rs, if reworded, still match the behavior.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an entry naming the drain's budget stop after a refused reading and citing job 20261213-123530-7zzm as the retried job.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo clippy --all-targets` and `cargo fmt --check`; Athena's recorded passing checks on the final tree are accepted as evidence (D115).",
+      "kind": "behavior"
+    },
+    {
+      "text": "The change adds no reading rule or refusal rule, so it does not refuse more readings: expected 0% of newly refused readings. It changes no file under records/ and no entry of docs/decisions.md.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.12
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.1
+    }
+  ],
+  "out_of_scope": [
+    "Adding or tightening any reading rule",
+    "Changing how items that fail twice for other reasons are handled",
+    "Editing records/ or docs/decisions.md entries",
+    "Changing reader prompt files (no token headroom)",
+    "Changes to athena.toml, defaults.toml or workflows",
+    "crates/athena-core/src/reading.rs, crates/athena-core/src/reading/surveys.rs and crates/athena-core/src/status.rs: job 20261213-123530-7zzm's allowed scope listed them, but it left no candidate and the fault is in the drain",
+    "Changing the cost caps themselves or counting a request's possible cost differently"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2400.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6847290640394089,
+      "p_user_intervenes": 0.06147058823529411,
+      "cost_usd": {
+        "p10": 0.554189,
+        "p50": 1.5396119,
+        "p90": 6.552259600000002
+      },
+      "wall_time_s": {
+        "p10": 609.4441323281271,
+        "p50": 2206.9206192650086,
+        "p90": 4597.178431717556
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the cause is not yet found, so the producer must reproduce it in the large drain.rs and its tests, and a hard job gets a planner and critic.",
+  "urgent_reason": "It cuts wasted time: runs end early as \"budget spent\" with almost all the budget unspent, so queued work is stopped and retried by hand.",
+  "hard_reason": "It changes the drain's budget stop, a rule in the run pipeline that ends runs, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
