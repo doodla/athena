@@ -1,0 +1,154 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261213-115502-2fzg",
+  "n": 1,
+  "at": "2026-12-13T11:55:36.813645426Z",
+  "invocation_seq": 1,
+  "base_commit": "ce2bdc11584a670176d9955c13ad9b5151a7030b",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Hold items whose reading is refused twice; show reason in status",
+  "summary": "When a reading rule (e.g. Timeline) refuses an item's reading twice, the drain marks the item held with the refusal reason and moves to the next item, never ending the run or reporting \"budget spent\". athena status shows the held item and reason, and the reader's brief carries the full text of the Timeline rule and every other refusing rule. Audience: the operator running athena drain/status, and the reader agent.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests for drain, status and brief; cargo test and clippy must pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the drain and status paths in tests and name cargo test."
+    },
+    {
+      "id": "mechanism",
+      "how": "Hold-on-twice-refused is enforced in drain code and tested."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-cli/src/drain.rs (ItemEnd enum ~1436-1458; run_job unread/Failed handling ~1671-1710; item loop with unread>=2 -> ItemEnd::Skipped ~1987-2003; end-of-item mapping incl. ItemEnd::Budget -> Stop::BudgetSpent ~2736-2780; Stop labels ~1107; tests ~5253-6996), crates/athena-core/src/reading.rs (NamedRefusal ~239, reader_system_prompt ~253, brief assembled near line 641) and reading/surveys.rs (Timeline rule, check_timing_claim, TIMELINE_EXAMPLE), and crates/athena-core/src/status.rs. Entry point is the drain item loop calling run_job; a reading refused by a rule currently arrives as read.error and is not treated like the unread/failed-twice paths, so it can surface as Stop::BudgetSpent. No new record or data file under crates/ is expected, so check_record_file/AnyRecord are not touched. The held reason is measured directly from the drain report and status output.",
+    "Existing code: extend ItemEnd/pass_over handling in crates/athena-cli/src/drain.rs (reuse the Awaiting/Skipped pass-over path), the status rendering in crates/athena-core/src/status.rs and crates/athena-cli/src/display.rs, and the rule texts in crates/athena-core/src/reading/surveys.rs and reading.rs.",
+    "The rule text goes in the reader's per-job brief (user message), not the system prompt files, because the reader prompt has only 2 tokens of headroom; no prompt file under crates/athena-context/prompts changes.",
+    "Term held: the item is passed over with a recorded reason and shown as held in athena plan/status, as ItemEnd::Awaiting items already are.",
+    "Refusals are not made stricter: no rule is added or tightened, so the refusal-rate rule does not apply.",
+    "No athena.toml, defaults.toml or workflow change is needed."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new drain test in crates/athena-cli/src/drain.rs (or crates/athena-cli/tests/drain.rs) with a queue whose first item's reading is refused twice by a reading rule (Timeline text) shows the later items are read and run; it fails on the unchanged drain. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows the drain report's stop reason is never 'budget spent' (Stop::BudgetSpent) for the refused-twice case when spend is below the budget, and the run is not ended. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows the held item and its recorded refusal reason appear in the athena status output (and the drain report line for the item); fails if the reason is dropped. Run `cargo test` for the status/display tests.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test in crates/athena-core shows the reader's brief contains the full Timeline rule text, and the text of each other rule that can refuse a reading, before the first reading. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry describing the hold-on-twice-refused behavior, the status display, and the brief change.",
+      "kind": "content"
+    },
+    {
+      "text": "Items that fail twice or whose reader gives no reading twice still behave as before: the existing drain tests pass under `cargo test`, `cargo clippy --all-targets` is clean, and `cargo fmt --check` passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The drain module docs in crates/athena-cli/src/drain.rs describe the new held-on-refusal rule next to the 'fails twice is passed over' bullet.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/reading/surveys.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.98
+    }
+  ],
+  "out_of_scope": [
+    "Adding or tightening any reading rule",
+    "Changing how items that fail twice for other reasons are handled",
+    "Editing records/ or docs/decisions.md entries",
+    "Changing reader prompt files (no token headroom)"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2800.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6858552631578947,
+      "p_user_intervenes": 0.06008836524300441,
+      "cost_usd": {
+        "p10": 0.5541424223878766,
+        "p50": 1.5377047688096697,
+        "p90": 6.4573818054967695
+      },
+      "wall_time_s": {
+        "p10": 609.1889499560001,
+        "p50": 2204.3571003269994,
+        "p90": 4576.801478535999
+      }
+    }
+  },
+  "departures": "Hard drain change touching several crates with large files (drain.rs is over 6000 lines), so cost and time are above the reference forecast and pass probability is lower.",
+  "urgent_reason": "Stops refused-reading items from ending drain runs early with a false \"budget spent\", cutting wasted drain runs and retries.",
+  "hard_reason": "Changes the queue drain's run pipeline (stop reasons, hold rule) and adds refusal-rule text to the reader's brief, so a mistake is costly.",
+  "producer_effort": "high"
+}
