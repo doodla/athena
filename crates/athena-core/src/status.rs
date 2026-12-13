@@ -108,6 +108,12 @@ pub struct JobLine {
     /// does.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub on_hold: bool,
+    /// Why the drain no longer reads this request: "needs rewording: its last two reads were refused by reading
+    /// rule ...", for a proposed request whose last two reads were refused by the same rule
+    /// ([`crate::reading::set_aside_reason`]); absent otherwise. This is not [`JobLine::hold`], the disk-space
+    /// hold: a set-aside request is not run until it is closed and asked again with its words changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
 }
 
 /// How job planning ended for one job: the round of the last critique and whether it let the job go on.
@@ -919,6 +925,7 @@ fn job_line(job: &JobRecords, state: &str) -> JobLine {
         hold: None,
         retried_as: None,
         on_hold: job.on_hold(),
+        set_aside: None,
     }
 }
 
@@ -1140,6 +1147,9 @@ impl Athena {
             if state == "proposed" || (state == "interrupted" && line.retried_as.is_none()) {
                 line.hold = crate::disk::read_any_hold(&self.state, job.id()).map(|h| h.text());
             }
+            if state == "proposed" {
+                line.set_aside = crate::reading::set_aside_reason(job);
+            }
             // Queued requests have not run; they show under open work.
             if scan.recent.len() < 10 && state != "queued" {
                 scan.recent.push(line.clone());
@@ -1161,6 +1171,7 @@ impl Athena {
             let id = &line.id;
             match line.state.as_str() {
                 "queued" => next.push(format!("athena go {id}   # reads it first, then asks to run it · or: athena close {id} --why \"...\"")),
+                "proposed" if line.set_aside.is_some() => next.push(format!("athena close {id} --why \"needs rewording\"   # then ask again with the request reworded · or: athena go {id}   # reads it again")),
                 "proposed" => next.push(format!("athena go {id}   # or: athena correct {id} \"<line>\" · athena close {id} --why \"...\"")),
                 "declined" => next.push(format!("athena correct {id} \"<line>\"   # or: athena close {id} --why \"...\"")),
                 "interrupted" => match &line.retried_as {

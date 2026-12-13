@@ -1,0 +1,413 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261108-042144-9ksf",
+  "round": 2,
+  "at": "2026-12-13T21:05:11.714207592Z",
+  "invocation_seq": 6,
+  "approach": "Revision. Each finding is answered below, with the code read to settle it. (1) The key was too fine: `check_reading_size` puts the reader's own p50 into its text (reading.rs:394-398), so two refusals by that rule never matched. The key is now the rule name alone, and the text-normalizer is dropped. Every named rule is one `step!` check function (checks.rs:535-551) or `check_reading_size` (reading.rs:823-831), so its name is the reason. The catch-all rule `other` (OTHER_READING_RULE, records.rs:725; reading.rs:743-748) is never set aside, because it is the reader's own malformed output and not a fault of the request. It resets the run, as a reader failure does. (2) The premise was wrong, and is corrected. `cli` is a drained channel (steward.rs:338-342). `ask` makes its job on `cli` (reading.rs:967), and `retry` goes through `ask` (reading.rs:1331). So a refused `ask` or retry job with no stored reading is a queued item and is set aside across drains like any queued request; this is intended. The in-drain check asks about `item.job` and `last_job`, so a retry job made inside the drain is covered too. (3) The two-worker test no longer asserts anything that depends on the interleaving. (4) The two in-drain checks are not redundant. The `RunStep::Unread` arm runs `unread += 1; if unread >= 2 { return Skipped }` (drain.rs:1993-2001) before the loop reaches `continue`, so only a check placed in that arm turns a second same-drain refusal into SetAside and not Skipped. The top-of-loop check covers an item that became set aside between the plan and its turn. Each has its own 'fails without' test. (5) `athena status` open work now shows the reason and a close-and-ask-again next step, via a new `JobLine.set_aside` field. Root cause: the 2-read limit is the in-memory `unread` counter of `Drain::attempts` (drain.rs:1954, 1993-1994), so every new drain reads a stale request twice more. The fix derives the set-aside state from records already stored. Each refused read already stores its rule and text on the reader invocation (`reading_attempt.refusal`, reading.rs:760-770). A job in state Proposed (store.rs:151-160) on a drained channel with no stored reading, whose last two reads were refused by the same named rule, is set aside. A read is one reader invocation, or two when the correction read ran (reading.rs:541-577). Add `reading::set_aside_reason(&JobRecords)` and `steward::set_aside_work(&Records)`. The CLI gets a defaulted `Steps::set_aside(&[String])` next to `held` (drain.rs:769), which `RealSteps` fills from `Records::load`. `Drain::prepare` skips the planning read of such an item and holds it, so it shows in `athena plan` as a `held` line with the reason. `Drain::attempts` asks before each read and again after each `RunStep::Unread`, and ends the item with the new `ItemEnd::SetAside`. A request therefore has at most 2 refused reads over its whole life, across drains. No record kind is added and no record is edited, so records.rs is not touched. `ask`, `correct`, `go`, `close` and `retry` are not edited.",
+  "decisions": [
+    {
+      "choice": "Derive the set-aside state from the stored reader invocations (`reading_attempt`); add no record kind and edit no record.",
+      "reason": "Each refused read stores its rule and redacted text on its invocation (reading.rs:754-770), committed with the read (reading.rs:1233, 1250-1253). The state is a pure function of `Records::load`, so it survives drains and processes. The refusal reason is recorded because the invocation holds it. The state lifts itself when a read is accepted (the job then has a stored reading) and when the job is closed or dispatched (store.rs:140-161). It needs no gate or record check and cannot disagree with the invocations. Criterion 3 allows 'derived from stored records'. records.rs is listed as a deliverable but needs no edit.",
+      "rejected": [
+        {
+          "option": "A new `athena.set-aside/1` record kind appended on the second refusal",
+          "why": "It duplicates facts the invocation holds, needs a path, a gate record check and a round-trip test, and needs a second record to lift it. It would also be a second source of truth."
+        },
+        {
+          "option": "Raise the in-memory `unread` counter or keep it in the drain's `State`",
+          "why": "That treats the symptom: the counter lives in one `attempts` call, so each new drain reads a stale item twice again, which is the reported 8 reader runs."
+        },
+        {
+          "option": "Reuse `QueuedWork.read` or a hold record as the marker",
+          "why": "`QueuedWork.read` is documented as 'true when the job has a stored reading ... a request in state proposed that has no stored reading ... is not marked read: the drain reads it' (steward.rs:350-353). A hold record is the person's own hold (store.rs:127-138). Both mean something else."
+        }
+      ]
+    },
+    {
+      "choice": "The 'same reason' key is the rule name. The rule is the last invocation of a read; that invocation has `attempt == 2` and a refusal. `other` is never a reason: a read it refuses counts as not refused and resets the run. No text is compared and there is no normalizer.",
+      "reason": "Answer to finding 1. `check_reading_size` quotes the forecast median ({p50:.0}s, reading.rs:394-398) and the reader forecasts afresh on each read, so a text key would never match and the item would be read every drain, the reported fault, for another rule. Each named rule is a single check function (checks.rs:535-551) and is the reason. `other` covers parse and validation errors of the reader's own output (reading.rs:743-748; build_reading bails at 792, 797, 805, 808 and parse at 789), so two of them say nothing about the request and rewording would not help. They keep the per-drain read-once-more-then-skip path. A read whose second invocation failed has no `reading_attempt` (read_once returns before it is set, reading.rs:695-710), and a read whose second run could not start leaves the last invocation at `attempt == 1` (reading.rs:570-576). Both count as not refused and reset the run. The reason text carries the latest refusal text as stored: 'needs rewording: its last two reads were refused by reading rule <rule>: <text>. Close it (athena close <id> --why \"needs rewording\") and ask again with the request reworded.'",
+      "rejected": [
+        {
+          "option": "Compare normalized refusal text (the round-1 design)",
+          "why": "It fails for `check_reading_size` and for any rule that quotes the reader's reworded summary, criteria or terms. It also needs a normalizer with many cases to maintain."
+        },
+        {
+          "option": "Also set aside two `other` refusals with the same text",
+          "why": "They are the reader's malformed output, not a property of the request. Rewording the request may not repair them, and 'needs rewording' would mislead."
+        }
+      ]
+    },
+    {
+      "choice": "The job set aside is a Proposed job on a drained channel (`steward` or `cli`) with no stored reading. This includes jobs made by `ask` and by `retry`. The in-drain checks ask about `item.job` and `last_job`.",
+      "reason": "Answer to finding 2. `DRAINED_CHANNELS = [steward, cli]` (steward.rs:342); `ask` and `queue` set channel `cli` (reading.rs:967, 992) and `retry` calls `ask` (reading.rs:1331), so a refused retry or `ask` job with no reading is listed by `queued_work` (steward.rs:405-417) and read by the drain via `read_unread` (run/mod.rs:482-484). `set_aside_work` therefore matches it across drains, which is intended: such a job is as stale as any queued request. A job with reader invocations is never state Queued (store.rs:154-155), so only Proposed counts. An interrupted item is Dispatched (steward.rs:461) and is not matched, but its retry job (`last_job`, drain.rs:1989-1991) is, so the check asks about both ids. A job that has a stored reading is not re-read by the drain (steward.rs:397-404), so there is nothing to stop.",
+      "rejected": [
+        {
+          "option": "Exclude jobs whose request starts 'try again on' (retry jobs)",
+          "why": "The retry job is read by the same `read_unread` path and is refused by the same rules, so it blocks the queue in the same way. No code reason separates it."
+        },
+        {
+          "option": "Ask only about `item.job`",
+          "why": "A retry job made in this drain would then escape the in-drain check and be ended by the per-drain counter as Skipped. It would be set aside only at the next drain."
+        }
+      ]
+    },
+    {
+      "choice": "Hold the item through a new defaulted `Steps::set_aside(&self, &[String]) -> Vec<(String, String)>` and the existing plan `held` and `Refusal::held` path. Add no field to `Item` or `QueuedWork`.",
+      "reason": "The check between the first and second read needs the records as they stand now, and an `Item` is a clone taken at the start of `attempts` (drain.rs:1945). The empty default leaves every fake `Steps` compiling unchanged: they are tests/drain.rs:127, 1823, 6384, 7308, 8388, 9316 and src/drain.rs:4977, 5044, 5156, 6312, 7276. `RealSteps` overrides it. The plan prints `held <id> · <title>: <reason>` (display.rs:738-741), `batches_for` drops `plan.refused` items (drain.rs:3069), and `sweep` passes them over (drain.rs:2477-2480). The item stays in the queue and plan listing with its reason.",
+      "rejected": [
+        {
+          "option": "A new `set_aside: Option<String>` on `QueuedWork` and `Item`",
+          "why": "It changes struct literals (tests/drain.rs:136, 154, 1830, 1834; drain.rs:2160) and cannot give a fresh in-drain answer."
+        },
+        {
+          "option": "Fold set-aside into `Steps::held`, so `Awaiting` carries it",
+          "why": "`held` means 'a line with two attempts that did not land' (drain.rs:762-768), and its dependents are reported as 'awaiting diagnosis' (drain.rs:2351-2359). The meaning and the person's next step differ."
+        }
+      ]
+    },
+    {
+      "choice": "Two in-drain checks in `Drain::attempts`, each with its own job: (a) at the top of the loop, right after the held check (drain.rs:1969-1971); (b) in the `RunStep::Unread` arm, after the retried-job update and before `unread += 1` (drain.rs:1993).",
+      "reason": "Answer to finding 4; they are not redundant. For an item with no earlier refusal, the first read leaves the count at 1. The second read ends in the Unread arm with `unread == 2`, which returns `ItemEnd::Skipped` at drain.rs:2000 before the loop reaches `continue` and the top check. Without check (b) that item ends Skipped, with 'skipped: ...' and no 'needs rewording', in the drain that made the second refusal; the derived state would set it aside only in the next drain. Check (b) fixes that. Check (a) stops a read when the item became set aside after the plan was made, for example by an `ask`/`go` made elsewhere or by a read-ahead read. In the manual variant (one `ask` refusal, then a drain) (b) alone suffices, because the drain's one read makes the count 2. Check (a) is shown by a unit test with a fake whose `set_aside` answers empty to the first call (the plan) and yes to later ones: the item ends SetAside with no read call. Each check fails its own test when removed.",
+      "rejected": [
+        {
+          "option": "Keep only the top-of-loop check",
+          "why": "The two-reads-in-one-drain case then ends Skipped (drain.rs:1994-2000) with no 'needs rewording' in that drain, and criterion 1 asserts that text."
+        },
+        {
+          "option": "Keep only the Unread-arm check",
+          "why": "A set-aside that appears between the plan and the item's turn then costs one more refused read, which breaks 'at most 2 refused reads'."
+        }
+      ]
+    },
+    {
+      "choice": "Cover the planning read in `Drain::prepare` too. Ask `steps.set_aside` once per `prepare`. Skip those ids in the planning-read loop (drain.rs:2252-2260). After a planning read that errors (drain.rs:2299-2306), ask again for that id and, when it is now set aside, use the 'needs rewording' reason in the forced refusal. Keep the set-aside ids in `held`, track `rewording_ids`, and give their dependents the reason 'depends on {on}, which needs rewording'.",
+      "reason": "A request with no acceptance bullets is read in `prepare` (drain.rs:2289), before `attempts` runs, and a refused planning read becomes a forced `Refusal::lacking` stored in `carry.forced` (drain.rs:2301-2304, 2462-2468). Without this such a request would be read once per drain for ever and its reason would never say 'needs rewording'. With it, it is read at most twice over its life on this path too. The dependents loop (drain.rs:2336-2362) already holds what depends on a held item; the new case needs its own wording, because 'its line is paused' would be wrong.",
+      "rejected": [
+        {
+          "option": "Cover only the `attempts` path",
+          "why": "A request without bullets would keep being planning-read once per new drain, which leaves part of the fault."
+        }
+      ]
+    },
+    {
+      "choice": "Show the set-aside item in every listing a person reads: `athena plan` (held line, existing path), `athena status` (new `JobLine.set_aside`; the open-work line ends ' · needs rewording: <reason>'; the next step becomes `athena close <id> --why \"needs rewording\"   # then ask again with the request reworded`), and the drain report (a note per set-aside item, in `report.notes`, which `display::drain` prints at display.rs:888).",
+      "reason": "Answer to finding 5. status.rs:1147-1164 lists a Proposed job as open work with `athena go {id}   # or: athena correct {id} \"<line>\"`. `correct` on a job with no stored reading records no correction and drops the line (`job.latest_reading()` is None: reading.rs:1369, 1414-1426), then re-reads the same words, so the old advice does not lead to a reworded request. The documented meaning of the existing `JobLine.hold` is a disk-space hold, 'still queued to run' (status.rs:94-99), which differs, so a new field is added. `status::JobLine` derives Serialize only (status.rs:81); the field is skipped when empty, so the JSON of every other job is unchanged. The drain report excludes the held items of its first plan from `report.refused` and from the 'is not worked' notes (drain.rs:3147-3157, 3298-3301) and prints them as pass-over lines, so the drain adds its own note per set-aside item: from `finish` for the item set aside in this drain, and from `drain_with` after the first `prepare` for items held at plan time. The `queued` lines of the drain report are unchanged.",
+      "rejected": [
+        {
+          "option": "Say only that the `athena plan` view is the queue listing",
+          "why": "Criterion 2 names 'status/plan/queue view', and `athena status` is where open requests are listed with a next step that would mislead."
+        },
+        {
+          "option": "Reuse `JobLine.hold`",
+          "why": "Its documented meaning is a low-disk hold ('still queued to run'), and `plan_suffix` words it as '(still queued)' (display.rs:1070-1076)."
+        }
+      ]
+    },
+    {
+      "choice": "Leave `athena ask`, `correct`, `go`, `close` and `retry` as they are. The way back is `athena close <id>` and asking again with the request reworded; an accepted reading also ends the set-aside.",
+      "reason": "The request record is immutable. `correct` still works on a Proposed job (reading.rs:1345-1346) but on a job with no stored reading it re-reads the same words (reading.rs:1369-1426). `go_job` reads a Proposed job with no reading through `read_unread` (run/mod.rs:482-484), and a read that succeeds stores a reading, which ends the set-aside. `close` works for any open state (manage.rs:74). The reason text and the status next step tell the person to close and ask again. Nothing is made unrecoverable.",
+      "rejected": [
+        {
+          "option": "Make `correct` store the line as a reworded request",
+          "why": "It is a new feature outside this change, which is scoped to the set-aside logic."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stages, one line per exit. `reading::set_aside_reason` (pure, no I/O, so it has no error exit): Some(reason) for a Proposed job on a drained channel with no stored reading whose last two reads were refused by one named rule; read next by `RealSteps::set_aside` and the status scan. None for one refusal, two different rules, `other`, a reader failure between, a stored reading, or another state or channel; no state is left and the callers read it again on their next call. `RealSteps::set_aside`: records that cannot be loaded give an empty answer, as `held` does (drain.rs:4455-4458). `Drain::attempts` (drain.rs:1943-2056): Landed (2024-2027), Budget, JobLimit, Idle, Held (1982-1986), NeedsAccepting, Waiting, Failed, Paused, Flagged and Awaiting are unchanged. Stop requested is checked first (1958) and is unchanged. SetAside (new) is returned by check (a), after the held check at about 1971, or by check (b) in the Unread arm before `unread += 1` at 1993; `finish` handles it, writes no record, and the next reader of the state is `RealSteps::set_aside`, which loads records on every `prepare` and `attempts` call. Skipped (a reader failure twice, two refusals of different rules, or `other`): unchanged, drain.rs:1994-2000 and 2772, for this drain only, and the next drain reads it again. `Drain::finish` (2684-2779): the new SetAside arm calls `note_once` and `pass_over(job, reason)`; the line is printed once per item per run (1542-1550) and the note is read by `display::drain`. `Drain::prepare` (2192-2418): a set-aside id is held, so it goes into `held`, then `plan.refused` (2413) as `Refusal::held`; `batches_for` (3057-3073) and `sweep` (2475-2480) read that next. Its dependents are held with their own reason; the item is never planning-read (2258); a planning read that errors for an id that is now set aside gets the 'needs rewording' reason in the forced refusal (2299-2306). A stop request or no room (2272-2284) is unchanged. A read made ahead that is refused is dropped with a note (drain.rs:3009-3011) and read again at the turn, so it counts as one read; check (a) before the turn stops a third. A refused read of a `pre_read` item is `RunStep::Failed` (1692-1708) and cannot be set aside, and no such item has no stored reading anyway. `status` scan (status.rs:1133-1152): a set-aside Proposed job gets `JobLine.set_aside` and the close-and-ask-again next step; any other job is unchanged.",
+      "reason": "This records, for each new or changed stage, every exit with the file:line that handles it, the state it leaves and the code that reads that state next, as the brief requires. The exit 'ItemEnd::Failed with two refusals' cannot happen: a refused read of an unread item is RunStep::Unread (drain.rs:1692-1703), never Failed.",
+      "rejected": [
+        {
+          "option": "Write a record on SetAside so a later reader of records sees a marker",
+          "why": "The state is derived from the invocations; a marker would duplicate it."
+        }
+      ]
+    },
+    {
+      "choice": "Make the criterion 8 demonstration one plain command, `cargo test --locked`. Its method names `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` as two more plain commands the verifier runs one at a time. No pipe, `&&`, `then` or subshell is used anywhere in a demonstration.",
+      "reason": "A demonstration has one command field, and a grouped command cannot be checked. `cargo test --locked` is the one that runs the new behavior tests and fails if the logic is missing. The exhaustive `match end` in `Drain::finish` (drain.rs:2685) needs the new `ItemEnd::SetAside` arm to compile.",
+      "rejected": [
+        {
+          "option": "Join the three commands in one string",
+          "why": "The verifier's command check refuses grouping."
+        },
+        {
+          "option": "Use fmt or clippy as the command field",
+          "why": "Neither runs the new behavior tests, so neither shows the behavior."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add the pure derivation `pub fn set_aside_reason(job: &JobRecords) -> Option<String>` (state Proposed, no stored reading, drained channel, last two reads refused by one named rule; `other` and reader failures reset the run), its private `reads` grouping, and the `set_aside_reason_*` unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Add `pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)>` next to `queued_work`, ordered oldest first, with `set_aside_work_*` tests; update the doc comments of `QueuedWork.read` and `queued_work`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add `JobLine.set_aside` (skipped from JSON when empty), set it in the scan for a set-aside job, and give such a job the next step `athena close <id> --why \"needs rewording\"` with 'then ask again with the request reworded'.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Steps::set_aside` (default empty), `RealSteps::set_aside`, `ItemEnd::SetAside`, the two checks in `attempts`, the hold and planning-read skip in `prepare`, the `finish` arm and the notes, a `State` map of the held set-aside items, the module doc update, and a unit test with a fake whose `set_aside` answers late.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "`plan_suffix` shows ' · needs rewording: <reason>' for a `JobLine` with `set_aside`; add `set_aside: None` to the two test literals and a unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add `reader_refused_for_first_request()` and the tests of criteria 1 to 6, including the two-worker, planning-read, `ask` and status cases.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under `## [Unreleased]` naming the root cause (the 2-read limit was kept per drain) and the set-aside with its recorded reason.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In reading.rs add a private grouping of a job's Reader invocations into reads: order by `seq`, join an invocation whose `reading_attempt.attempt == 2` to the one before it, and give each read the value `Some(rule, text)` when its last invocation has `attempt == 2` and a refusal whose rule is not `OTHER_READING_RULE`, else `None`. Add `pub fn set_aside_reason(job: &JobRecords) -> Option<String>`: None unless `job.state() == JobState::Proposed`, `job.readings` is empty, the request channel is in `crate::steward::DRAINED_CHANNELS`, and the last two reads are both Some with equal rules. The reason reads 'needs rewording: its last two reads were refused by reading rule <rule>: <latest text>. Close it (athena close <id> --why \"needs rewording\") and ask again with the request reworded.' Add the unit cases (a) to (k) of the criterion 4 demonstration, using `crate::status::reading_rule_tests::reading_invocation`.",
+    "In steward.rs add `pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)>`: every job for which `reading::set_aside_reason` is Some, ordered by (request `received_at`, job id) like `queued_work`. Update the doc comments at steward.rs:350-353 and 396-404 ('both readings were refused is not marked read: the drain reads it' now says 'unless its last two reads were refused by the same rule, see `set_aside_work`'). Add `set_aside_work_*` tests (steward, cli retry-text and `web` channels, closed job), built like steward.rs:2461-2500.",
+    "In status.rs add `pub set_aside: Option<String>` to `JobLine` with `#[serde(skip_serializing_if = \"Option::is_none\")]` and a doc comment that says it is not the disk-space `hold`; set it to None in `job_line` (status.rs:910); in the scan (status.rs:1133-1152) set it from `crate::reading::set_aside_reason(job)` for a proposed job; in `open_job_next_lines` (status.rs:1164) give a job with `set_aside` the next step `athena close {id} --why \"needs rewording\"   # then ask again with the request reworded · or: athena go {id}   # reads it again` in place of the `correct` hint.",
+    "In drain.rs add `Steps::set_aside(&self, _jobs: &[String]) -> Vec<(String, String)>` with an empty default and a doc comment, next to `held` (drain.rs:769). Add `RealSteps::set_aside` after `held` (about 4481): load `self.records()` (empty on error), call `steward::set_aside_work`, keep the asked ids. Add `ItemEnd::SetAside(String)` with a doc comment. Add a `Drain::set_aside_reason(&self, item: &Item, last_job: &str) -> Option<String>` helper next to `held_reason` (2059) that asks for `item.job` and `last_job` (deduplicated). In `attempts` call it right after the held check (about 1971) and in the `RunStep::Unread` arm after the retried-job update and before `unread += 1` (1993); return `ItemEnd::SetAside(reason)` in both.",
+    "In drain.rs `Drain::finish` add the arm `ItemEnd::SetAside(reason)`: `note_once(format!(\"item {} is set aside: {}\", item.job, one_line(&reason)))` then `pass_over(&item.job, &reason)`. In `Drain::prepare` (2192-2418) ask `self.steps.set_aside(&ids)` once next to the `paused` and `awaiting` maps, dropping ids that are paused or forced; skip those ids in the planning-read loop (2258); after a planning read that errors (2299-2306) ask again for that id and, when it is now set aside, make the forced refusal's reason that 'needs rewording' text; add the ids to `held`, track `rewording_ids`, and give their dependents the reason 'depends on {on}, which needs rewording' in the dependents loop (2336-2362). Keep the held set-aside items in a new `State` map, and in `drain_with` after the first `prepare` and `pass_over_paused` (about 3146) add one `note_once` per item. Update the module doc text (126-128). Add the unit test with a fake modelled on `Stub` (drain.rs:4970-5036) whose `set_aside` answers empty to the first call and the reason to later ones: the item ends SetAside with no `read` call, and the reason is on the pass-over line.",
+    "In display.rs make `plan_suffix` (1060) add ' · needs rewording: <reason>' when `j.set_aside` is Some; add `set_aside: None` to the literals at display.rs:2679 and 2770; add a unit test of the suffix.",
+    "Run `cargo build --tests --locked` and fix compile errors, then run the new tests by their commands from the demonstrations: first the reading.rs and steward.rs unit tests (`cargo test --locked set_aside`), then the drain tests.",
+    "In tests/drain.rs add `reader_refused_for_first_request() -> (Script, Arc<AtomicUsize>)`, modelled on `reader_fails_for_first_request` (4201): it wraps `rated_scenario().script()`, and for Role::Reader prompts containing 'first demo study' appends ' It builds on crates/gone/old.rs.' to `structured[\"summary\"]` and counts the call; a variant also reads a shared `AtomicBool` that makes it accept. Add a third valid request constant. Add the tests of criteria 1 to 6 under the names given in the demonstrations (`a_request_refused_twice_for_the_same_reason_*`, `a_set_aside_request_stays_in_the_plan_*`, `a_set_aside_request_survives_*`, `a_single_refusal_is_not_set_aside`, `a_non_consecutive_repeat_is_not_set_aside`, `a_reader_failure_is_never_set_aside_*`, `a_set_aside_request_comes_back_*`), built on `real_steps_with`, `RecordingLander`, `Records::load`, `Quiet` and `Lines`.",
+    "Add the CHANGELOG.md entry under `## [Unreleased]` (line 8): the root cause (the 2-read limit was kept in memory per drain, so each drain read a stale request again) and the change (a request whose last two reads were refused by the same reading rule is set aside, with the refusal reason, in `athena plan`, `athena status` and the drain report). Do not edit records.rs, any governance file, docs/decisions.md or any file under records/. Then run, each as its own plain command, `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and `cargo test -p athena-core --test refusal_corpus`."
+  ],
+  "risks": [
+    {
+      "risk": "The key is the rule name, so two refusals by one named rule for different faults (for example two different criteria under `check_criteria_evidence`) set the item aside.",
+      "mitigation": "A refused read is already two reader runs (the read and a correction read that was given the refusal), and the item needs two such reads in a row by the same rule with no reader failure or other rule between. The reason text carries the latest refusal text so the person sees the fault. Unit cases (d), (g) and (e) cover other rules, a mixed run and `other`."
+    },
+    {
+      "risk": "The change reaches status.rs, which is not on the expected deliverables list.",
+      "mitigation": "It is one optional field and one next-step line, skipped from JSON when empty. The only struct literals are in display.rs tests, which are listed. Criterion 2 names the status view, and the existing next step would send the person to `correct`, which cannot reword."
+    },
+    {
+      "risk": "The two-worker test could be flaky if it asserted the outcome of one interleaving.",
+      "mitigation": "It asserts only invariants (the valid request lands once, at most 4 invocations after the first drain) and then runs a single-item drain whose end state is the same in every interleaving."
+    },
+    {
+      "risk": "A set-aside steward or Hestia request gets no improvement turn until a person acts, so the guaranteed turn could be starved.",
+      "mitigation": "It is held out of the entries before `Plan::build_improving` (drain.rs:2363-2368), as an item awaiting diagnosis is. The pass-over line, the plan `held` line and the status line name it and say to close it and ask again."
+    },
+    {
+      "risk": "After `athena correct` re-reads a set-aside job and is refused again, it stays set aside. A person might expect a reset.",
+      "mitigation": "By design: `correct` on a job with no stored reading re-reads the same words (reading.rs:1369-1426). The reason and the status next step say the way back is to close the job and ask again reworded. An accepted reading ends the set-aside."
+    },
+    {
+      "risk": "Records written before `reading_attempt` existed carry no refusal, so a stale item in an old queue is not set aside at once.",
+      "mitigation": "Accepted: new reader invocations carry it (reading.rs:754-770), so such an item is set aside after at most two more refused reads."
+    },
+    {
+      "risk": "`RealSteps::set_aside` loads all records on each call (as `held` does, drain.rs:4455), and the drain now calls it at the top of each attempt, in the Unread arm and once per `prepare`.",
+      "mitigation": "The calls are made on the same boundaries as `held_reason` (drain.rs:1969), which already pays one load per boundary. The extra cost is bounded by the number of reads, which this change reduces."
+    },
+    {
+      "risk": "The producer's fixture may not trigger the exact refusal, because an earlier check in `refusing_check` could refuse first and name another rule.",
+      "mitigation": "The double only appends a sentence with one missing path to the summary. Assertions name the rule `check_reading_references` and the stable phrase 'relies on repo paths that are not in the snapshot' (checks.rs:467); `crates` is in KNOWN_TOP_DIRS (checks.rs:313), so the path is checked."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "the `Steps` trait (new defaulted method `set_aside`)",
+      "dependent": "Every `impl Steps` fake and `RealSteps`: tests/drain.rs:127, 1823, 6384, 7308, 8388, 9316; crates/athena-cli/src/drain.rs:4977, 5044, 5156, 6312, 7276, 4420; tests/slot_exec.rs, tests/code_health_hooks.rs, tests/introspection.rs",
+      "kind": "code",
+      "test": "cargo test --locked (all existing tests that drive the Steps fakes and RealSteps run unchanged)",
+      "reason": "The method has an empty default body, like `held` (drain.rs:769) and `paused` (749), so no fake needs editing and each behaves as before. Only `RealSteps` overrides it. The tests that drive `RealSteps` never queue two same-rule refusals."
+    },
+    {
+      "name": "`ItemEnd` (new variant `SetAside`)",
+      "dependent": "`Drain::finish` (crates/athena-cli/src/drain.rs:2684-2779), the only exhaustive match on `ItemEnd`; the other uses only return a variant (1964, 1970, 2000, 2043, 2046, 2051)",
+      "kind": "code",
+      "test": "a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_request_runs",
+      "reason": null
+    },
+    {
+      "name": "the `held` map and `plan.refused` built in `Drain::prepare`",
+      "dependent": "`batches_for` (drain.rs:3057-3073), `pass_over_paused` (2451), `sweep` (2475), the `first_paused` filter of the report (3147-3157, 3298-3301), `Plan::build_improving` with `steps.improvement()` (2373-2386), `st.pause_held` (2416), the read-ahead pump (reads only batches from `batches_for`)",
+      "kind": "code",
+      "test": "a_request_refused_twice_for_the_same_reason_with_two_workers (drain::drain_concurrent, 2 workers) and a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again",
+      "reason": null
+    },
+    {
+      "name": "the planning read of an underspecified request",
+      "dependent": "The planning read in `Drain::prepare` (drain.rs:2285-2321), `carry.prepared`, `carry.forced`, `remember_reading` (2462-2468)",
+      "kind": "code",
+      "test": "a_request_refused_twice_for_the_same_reason_when_read_for_its_plan",
+      "reason": null
+    },
+    {
+      "name": "a read made ahead of an item's turn",
+      "dependent": "The read-ahead pump (drain.rs:2928-3017), `vet` (2089-2132) and `Source::Given` in `run_job` (1635-1646)",
+      "kind": "code",
+      "test": null,
+      "reason": "A refused read made ahead is dropped with a note and the item is read again at its turn (drain.rs:3009-3011; test read_ahead_of_a_refused_reading_is_reported_as_when_it_starts, drain.rs:6896, which counts 3 reads for a refusing fake and is unchanged because that fake's refusal has no job id and its `set_aside` is the empty default). With the real steps the ahead read counts as one read of the stale item and check (a) stops a third. An item with a stored reading is never set aside."
+    },
+    {
+      "name": "the open-work line of `athena status` and `JobLine` (new field `set_aside`)",
+      "dependent": "`status::JobLine` (crates/athena-core/src/status.rs:82-111, `job_line` 910-923, the scan 1133-1152, `open_job_next_lines` 1158-1186); `display::plan_suffix` (display.rs:1060) used for the `recent` (1333) and `open` (1391) lines; the struct literals in display.rs tests (2679, 2770); `view.open` readers in run/tests.rs:6709, 7330, 7431, tests/lifecycle.rs:1927-3992, tests/retry.rs:1154, 1260",
+      "kind": "code",
+      "test": "a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again and a unit test of `plan_suffix` in display.rs",
+      "reason": "The field is skipped from the JSON when empty (`skip_serializing_if`), `job_line` sets it to None, and the readers above read other fields by name and never build a `JobLine`. The only literals are the two in display.rs tests, which get `set_aside: None`."
+    },
+    {
+      "name": "the queue listing (`queued_work`)",
+      "dependent": "`steward::queued_work` (steward.rs:405), `RealSteps::queue` (drain.rs:4496-4550), tests/drain.rs:4717, 4736, 4911",
+      "kind": "code",
+      "test": "a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again",
+      "reason": "`queued_work` is not changed, so a set-aside job stays listed in the queue. The existing tests count queued items and never hold two same-rule refusals."
+    },
+    {
+      "name": "the `reading_attempt` field of reader invocation records",
+      "dependent": "`status.rs:207-260` (`ReadingRuleStats::compute`) and the round trip at records.rs:1663-1710",
+      "kind": "code",
+      "test": "a_reading_attempt_on_an_invocation_round_trips_and_is_checked_at_its_path (records.rs:1663), unchanged",
+      "reason": "The new code only reads this field and writes no record, so refusal statistics and the records round trip are unchanged."
+    },
+    {
+      "name": "the ask, retry, correct, go and close paths",
+      "dependent": "`Athena::ask` (reading.rs:947), `queue` (974), `retry` (1274, via `ask` at 1331), `correct` (1336), `go` (run/mod.rs:417) and `go_job` (446-513), `close` (manage.rs:74)",
+      "kind": "code",
+      "test": "a_set_aside_request_comes_back_when_reworded_or_closed and a_request_refused_twice_for_the_same_reason_by_one_ask_plus_one_drain_read",
+      "reason": "None is edited. A job made by `ask` or `retry` sits on channel `cli` (reading.rs:967, 992), which is drained (steward.rs:342), so one refused twice with no stored reading is set aside across drains like any queued request. A set-aside job is Proposed, so `correct` and `go` accept it and `close` closes it. `retry` needs a rejected, failed or interrupted job (reading.rs:1316) and never sees a set-aside one."
+    },
+    {
+      "name": "steward requests that become set aside",
+      "dependent": "`steward::improvement_requests` (steward.rs:376) and the guaranteed improvement turn (`Plan::build_improving`, drain.rs:2380)",
+      "kind": "code",
+      "test": "a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_request_runs",
+      "reason": "A set-aside steward request is still listed as an improvement request, but `build_improving` only schedules ids that have entries and held items have none (drain.rs:2363-2368). It gets no turn until a person closes it, as an item awaiting diagnosis gets none. The pass-over line and the plan `held` line name it and say to close it and ask again."
+    },
+    {
+      "name": "the read-once-more-then-skip path for reader failures",
+      "dependent": "The per-drain `unread` counter in `Drain::attempts` (drain.rs:1954, 1993-2001), `ItemEnd::Skipped` (1440-1442) and its `finish` arm (2772)",
+      "kind": "code",
+      "test": "a_reader_that_gives_no_reading_is_read_once_more_then_skipped_with_its_error (tests/drain.rs:4220) and a_reader_failure_is_never_set_aside_and_is_read_again_by_the_next_drain",
+      "reason": "Kept as it is for every case that is not a same-rule refusal pair: a reader failure, one refusal, two rules, `other`. These end Skipped for this drain and the next drain reads them again."
+    },
+    {
+      "name": "the drain report notes",
+      "dependent": "`display::drain` prints `report.notes` (display.rs:888-890); `Carried` and `Report` carry notes (drain.rs:3341-3352, 1214)",
+      "kind": "code",
+      "test": "a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_request_runs",
+      "reason": "Only notes are appended, and only when an item is set aside, so no struct changes and no existing report changes. Tests that compare exact note lists queue no set-aside item."
+    },
+    {
+      "name": "the reading checks and their refusal text",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs cases `text-relies-on-an-absent-file` (2567) and `text-says-the-file-does-not-exist-yet` (2578); crates/athena-core/src/reading/checks.rs:408-473 and 521-553",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": "The checks are not changed (out of scope). The set-aside rule is a hold on repeated refusals, not a reading check, and it adds no refusal, so it needs no corpus case. The rule name it keys on is the `step!` name, which is the name the corpus asserts."
+    },
+    {
+      "name": "the documented behavior of how the drain reads an unread request",
+      "dependent": "The module docs of drain.rs (lines 126-128, 'skips it after two empty reads') and the docs of `QueuedWork.read` and `queued_work` in steward.rs (350-353, 396-404)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Both are updated to say that a request whose last two reads were refused by the same rule is set aside and shown as needing rewording. No docs/decisions.md entry is edited."
+    },
+    {
+      "name": "governance files and config keys",
+      "dependent": "athena.toml, defaults.toml, .github/workflows, docs/decisions.md",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "None is a deliverable and none is edited. No config key is read or added: the 2-read bound is a constant in code, not a setting."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Add to crates/athena-cli/tests/drain.rs tests whose names begin `a_request_refused_twice_for_the_same_reason`, so one filter runs them all. The shared setup: the new helper `reader_refused_for_first_request()` returns the script and an `Arc<AtomicUsize>` of Reader calls for the request that says 'first demo study'. The stale request is `UNREAD_FIRST` (tests/drain.rs:4192) and the valid ones are `UNREAD_SECOND` (4194) and a new third constant. (1) `..._is_set_aside_and_the_valid_request_runs`: queue the stale request, then the valid one, run `drain::drain` with `limits(100.0)`. Assert the stale job has exactly 4 reader invocations (2 reads of 2) whose last invocations have `reading_attempt.refusal.rule == \"check_reading_references\"` and text containing 'relies on repo paths that are not in the snapshot'; the lander got exactly the valid job; `report.landed == 1`; the `Lines` log has `plan       <stale> passed over:` containing 'needs rewording' and that phrase; `report.notes` holds a note with the reason; the stale job is not in `report.jobs` after the second 'not read' line. Then queue the third request and run a second drain: the third lands, the Reader counter stays 4, the invocation count stays 4, and the log again has the passed-over line. (2) `..._by_one_ask_plus_one_drain_read`: `athena.ask(UNREAD_FIRST, &Quiet)` makes one refused read on channel `cli`; then queue a valid request and drain: the stale job ends with exactly 4 invocations (not 6), the valid one lands and the stale one is set aside. (3) `..._when_read_for_its_plan`: the stale request is `UNREAD_FIRST_NO_BULLET` (4335), so `prepare` planning-reads it. Drain 1 makes one planning read (2 invocations) and drain 2 the second; assert that after drain 2 the plan's refusal reason says 'needs rewording', and that after a third drain the invocation count is still 4. (4) `..._with_two_workers`: queue the stale and the valid request and run `drain::drain_concurrent(&steps, limits(100.0), &Quiet, 2)`. Assert only what holds in every interleaving: the valid request lands exactly once and the stale job has at most 4 reader invocations. Then run at most one more `drain_concurrent` with one worker (only the stale item is left, so the run is serial) and assert the stale job has exactly 4 invocations and is listed by `steward::set_aside_work`. The target-met stop can end drain 1 while the stale item has made 0 to 2 reads (tests/drain.rs:4263-4264; drain.rs:2587-2592), and the single-item drain makes up the rest, so the end state is the same in every interleaving.",
+      "command": "cargo test --locked -p athena-cli --test drain a_request_refused_twice_for_the_same_reason",
+      "observes": "The stale item has exactly 2 refused reads (4 reader invocations) over its whole life, whatever mix of drain, `ask` and planning reads made them. It is set aside in the drain that made the second read, with 'needs rewording' and the refusal reason on its pass-over line and in the report notes. The valid request is read, run and landed in the same drain. A later drain makes no reader call for the stale item. With two workers the end state is the same.",
+      "fails_without": "Without the persisted derivation (`reading::set_aside_reason`, `RealSteps::set_aside`) the second drain reads the stale item again and its reader invocations go from 4 to 8, the reported 8 reader runs, so the `== 4` assertion fails. Without check (b) in the Unread arm drain 1 ends the stale item as Skipped ('skipped: ...', no 'needs rewording'), so the pass-over and notes assertions fail. Without the `prepare` skip, variant (3) planning-reads the stale request in every drain, so its count goes to 6. Without any in-drain check, variant (2) ends with 6 invocations.",
+      "seam": "Production entry points: `drain::drain` (drain.rs:3021), `drain::drain_concurrent` (drain.rs:3034), `Athena::ask` (reading.rs:947), over `RealSteps` from `real_steps_with` (tests/drain.rs:4793), with `RecordingLander` (2565), `Lines` (tests/common/mod.rs:308), `Quiet` and `Fixture::new()`; all exist. Guards: the item is Proposed or Queued on channel `cli`, has no stored reading and is read through `RealSteps::read`, which calls `Athena::go` (drain.rs:4623-4635). Injected double: the new helper `reader_refused_for_first_request()` (added by step 8), modelled on `reader_fails_for_first_request` (tests/drain.rs:4201, exists). It wraps `rated_scenario().script()`, appends ' It builds on crates/gone/old.rs.' to `structured[\"summary\"]` of each Reader reply whose prompt contains 'first demo study', and counts those calls. It decides nothing about the set-aside: the refusal comes from the real check `check_reading_references` (checks.rs:408-473), `crates` is in KNOWN_TOP_DIRS (checks.rs:313), and the corpus case `text-relies-on-an-absent-file` (refusal_corpus.rs:2567) covers that shape. The new `Steps::set_aside` and `ItemEnd::SetAside` are added by steps 4 and 5."
+    },
+    {
+      "criterion": 2,
+      "method": "Add `a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again` to tests/drain.rs. After the criterion 1 setup (stale item set aside by one drain), assert: (a) `steps.queue()` still lists the stale job in `items` and `steward::queued_work` still lists it; (b) `drain::plan(&steps, 10.0, &Quiet)` has the stale id in `report.plan.refused` with a reason containing 'needs rewording' and 'relies on repo paths that are not in the snapshot', and `display::plan(&report)` has a line starting `held` with the id and that reason; (c) a queued request that says it depends on the stale job is held with 'depends on <id>, which needs rewording'; (d) `athena.status()` has a `view.open` line for the stale job with `set_aside` set to that reason, `display::status(&view)` contains 'needs rewording' on its open line, and `view.next` has `athena close <id>` for it and not `athena correct <id>`; (e) the Reader counter is unchanged after `plan`, after `status`, and after a further `drain::drain`, whose report notes name the item with its reason. A unit test in display.rs checks `plan_suffix` for a `JobLine` with `set_aside` set.",
+      "command": "cargo test --locked -p athena-cli --test drain a_set_aside_request_stays_in_the_plan",
+      "observes": "The set-aside item stays listed in the plan, the queue, `athena status` and the drain notes with its refusal reason and a 'needs rewording' marker, and no listing or drain calls the reader for it again.",
+      "fails_without": "Without the hold in `prepare`, `drain::plan` lists the stale item as a normal entry or reads it again, so the 'needs rewording' and counter assertions fail. Without `JobLine.set_aside` the status assertions fail. Without the note in the drain report, assertion (e) on `report.notes` fails.",
+      "seam": "Production entry points: `drain::plan` (drain.rs:3461), `display::plan` (display.rs:628), `display::status` (display.rs:1274), `Athena::status` (status.rs:1189) and `RealSteps::queue` (drain.rs:4496), over `RealSteps` from `real_steps_with`; all exist. Double: the criterion 1 scripted reader. `Steps::set_aside`, `RealSteps::set_aside`, `JobLine.set_aside` and the display change are added by steps 3 to 6."
+    },
+    {
+      "criterion": 3,
+      "method": "Add `a_set_aside_request_survives_a_new_athena_and_is_derived_from_the_records` to tests/drain.rs. After the criterion 1 drain, build a fresh `Athena` over the same repository (`fx.athena(...)`), call `Records::load(&fx.git, &fx.head())`, and assert `steward::set_aside_work` and `reading::set_aside_reason` give the same reason for the stale job, and that the reason text carries the stored refusal text from the invocation record. List the paths changed by the drain's commits with `fx.git` (`git log --name-only` through `fx.git.run`) and assert they are only request, invocation, reading, job and candidate records, with no new record kind and no earlier record path edited. The verifier also runs `git diff --stat -- docs/decisions.md crates/athena-data` as its own plain command; it prints nothing.",
+      "command": "cargo test --locked -p athena-cli --test drain a_set_aside_request_survives",
+      "observes": "The set-aside state and its reason are read from stored records, so a fresh process sees them. No `AnyRecord` variant is added, so the round-trip and validation tests in records.rs (for example `a_reading_attempt_on_an_invocation_round_trips_and_is_checked_at_its_path`, records.rs:1663) already cover the field that is read, and records.rs is unchanged.",
+      "fails_without": "If the state lived only in memory, `set_aside_work` over reloaded records would return nothing and the test would fail. If a record kind were added or a record edited, the file-list assertion and the empty `git diff` would fail.",
+      "seam": "Production entry points: `Records::load` (store.rs), the new `steward::set_aside_work` (step 2) and `reading::set_aside_reason` (step 1), over `fx.git` and `fx.head()`; the fixtures exist. No double beyond the criterion 1 reader."
+    },
+    {
+      "criterion": 4,
+      "method": "Every test of this criterion has `set_aside` in its name, so the filter finds them across the workspace. Unit tests `set_aside_reason_*` in reading.rs `mod tests` on synthetic `JobRecords`, built with `crate::status::reading_rule_tests::reading_invocation(n, seq, at, attempt, refusal)` (status.rs:3937, exists) and a request on channel `cli`. Cases: (a) one refused read: None; (b) two refused reads by `check_reading_references` with different paths and counts of missing items: Some; (c) two `check_reading_size` refusals with different p50 text ('median wall time of 400s' and '650s'): Some (answer to finding 1); (d) a `check_reading_references` read then a `check_code_survey` read: None; (e) two `other` refusals, with the same text and with unrelated text: None; (f) refused, reader failed (an invocation with no `reading_attempt`), refused: None; (g) refused by A, refused by B, refused by B: Some, the reason names B; (h) two refusals plus a stored reading: None; (i) a first run refused and a second run that could not start (the last invocation of a read has attempt 1): not a refusal; (j) a Dispatched job, a closed job and a job on channel `web`: None; (k) a job whose request text is 'try again on <id>' on channel `cli`: Some (answer to finding 2). Steward tests `set_aside_work_*` in steward.rs: a steward-channel job and a cli retry-text job are listed oldest first, a `web` job is not, a closed job is not. Real-path tests in tests/drain.rs: `a_single_refusal_is_not_set_aside`, and `a_non_consecutive_repeat_is_not_set_aside` (the scripted reader alternates refusal, failure, refusal over three `athena.go` calls, and `set_aside_work` stays empty until two refusals are consecutive). The verifier also runs `cargo test -p athena-core --test refusal_corpus` as its own plain command. Input forms of the rule map to corpus cases: each of the 14 `step!` rule names (checks.rs:535-551) has at least one refusing corpus case, because the corpus fails when a `step!` line has none (reading.rs:515-517), for example `check_reading_references` has `text-relies-on-an-absent-file` (refusal_corpus.rs:2567) and its accepting twin `text-says-the-file-does-not-exist-yet` (2578) is not a refusal and sets nothing aside. `check_reading_size` and `other` are raised outside `refusing_check` (reading.rs:743-748, 823-831), so they have the unit cases (c) and (e) and no corpus case. This change adds no reading check, so no corpus case is added.",
+      "command": "cargo test --locked set_aside",
+      "observes": "A single refusal, refusals by different rules, refusals by `other`, and a repeat with a reader failure between do not set the item aside. Two consecutive reads refused by one named rule do, whatever the refusal text says; a non-consecutive repeat resets the count.",
+      "fails_without": "If the key ignored the rule, cases (d) and (g) would give the wrong answer. If `other` counted, case (e) would be Some. If a reader failure did not reset the run, case (f) would be Some. If a single refusal counted, case (a) would be Some. If the key compared text, case (c) would be None. If a retry job on `cli` were excluded, case (k) would be None.",
+      "seam": "Production function `reading::set_aside_reason` (new, step 1) over data records, with the double `reading_invocation` (status.rs:3937, exists), which only builds records. Production `steward::set_aside_work` (step 2) over `Records::default()` as in steward.rs:2461-2500, which exists. Production `Athena::go` (run/mod.rs:417) over `Fixture` for the real-path tests. The alternating reader is a script closure over the real rated scenario that drops `structured` or appends the missing path by call index, as `reader_fails_for_first_request` does (tests/drain.rs:4201, exists)."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the existing `a_reader_that_gives_no_reading_is_read_once_more_then_skipped_with_its_error` (tests/drain.rs:4220) unchanged; it asserts 2 reader calls, a 'skipped' note and the next item landing. Add `a_reader_failure_is_never_set_aside_and_is_read_again_by_the_next_drain`: two reader failures in a drain (`reader_fails_for_first_request(2)`, call index below `bad` fails) leave the item Skipped for that drain; a second drain reads it again (call count 3) and runs it once the reader works; `set_aside_work` is empty throughout. The unit case (f) of criterion 4 covers a failure between refusals. `a_re_read_that_succeeds_runs_the_item` (4298) and the budget-short `ItemEnd::Held` tests in tests/drain.rs and src/drain.rs run unchanged in the criterion 8 run.",
+      "command": "cargo test --locked -p athena-cli --test drain a_reader_",
+      "observes": "A reader failure still gets one more read and then a skip with a 'skipped' note, for this drain only; it is never set aside, and a later drain reads it again.",
+      "fails_without": "If reader failures counted as refusals, the existing test at tests/drain.rs:4220 would see 'needs rewording' where it expects the 'skipped' note and would fail. If a failure set the item aside for good, the new test's second drain would not read it again and would fail.",
+      "seam": "Production entry point `drain::drain` (drain.rs:3021) over `RealSteps` via `real_steps_with`, with the scripted reader `reader_fails_for_first_request` (tests/drain.rs:4201, exists). The new test uses the same helper."
+    },
+    {
+      "criterion": 6,
+      "method": "Add `a_set_aside_request_comes_back_when_reworded_or_closed` to tests/drain.rs. The scripted reader reads a shared `AtomicBool` that makes it accept. After the set-aside: (a) `athena.correct(job, \"line\", &Quiet)` returns Ok and makes a read (the Reader counter rises by 2; it records no correction, as reading.rs:1369 shows); (b) flip the switch and call `athena.go(job, ...)`: the job now has a stored reading, `steward::set_aside_work` is empty and `queued_work` lists it with `read: true`; (c) in a second case close the set-aside job with `athena.close(job, \"needs rewording\", &Quiet)` (manage.rs:74), then `athena.ask` a reworded request: neither `queued_work` nor `set_aside_work` lists the closed job, and the new request is read normally. The diff edits none of `correct` (reading.rs:1336), `go_job` (run/mod.rs:446), `close` (manage.rs:74), `ask` or `retry`.",
+      "command": "cargo test --locked -p athena-cli --test drain a_set_aside_request_comes_back",
+      "observes": "`correct`, `go` and `close` still work on a set-aside job, an accepted reading ends the set-aside, and a closed job is no longer listed.",
+      "fails_without": "If the set-aside latched, the item would stay listed after an accepted reading or after close and the test would fail. If `correct`, `go` or `close` were edited to refuse a set-aside job, their calls would return Err and the test would fail.",
+      "seam": "Production entry points `Athena::correct`, `Athena::go`, `Athena::close` and `Athena::ask`, over the criterion 1 fixture (exists). The shared-flag scripted reader is added in step 8."
+    },
+    {
+      "criterion": 7,
+      "method": "The verifier runs `git diff --stat` on the final tree and reads the list. It must list only crates/athena-core/src/reading.rs, crates/athena-core/src/steward.rs, crates/athena-core/src/status.rs, crates/athena-cli/src/drain.rs, crates/athena-cli/src/display.rs, crates/athena-cli/tests/drain.rs and CHANGELOG.md. It must list none of athena.toml, defaults.toml, any workflow, docs/decisions.md, records.rs or anything under records/. The CHANGELOG.md hunk is under `## [Unreleased]` (line 8) and names the root cause (the 2-read limit was kept per drain, so each drain read a stale request again) and the change.",
+      "command": "git diff --stat",
+      "observes": "The change is recorded in the changelog, and no governance file, decision entry or record file is edited.",
+      "fails_without": "A diff that touched a governance file or an existing record would show in the stat; a missing changelog entry would show no CHANGELOG.md line.",
+      "seam": "Production check: the git diff of the final tree. No seam or double is involved."
+    },
+    {
+      "criterion": 8,
+      "method": "The verifier runs the three Athena checks on the final tree, one plain command at a time, with no pipe, `&&`, `then` or subshell: first `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked` (the command field). `cargo test --locked` runs the whole workspace: the new tests of criteria 1 to 6, the existing drain tests, the status and display tests, the reading-check corpus (`text-relies-on-an-absent-file` at refusal_corpus.rs:2567, `text-says-the-file-does-not-exist-yet` at 2578, which this change does not alter), and the AnyRecord round-trip and validation tests in records.rs, which stay green because no record kind is added.",
+      "command": "cargo test --locked",
+      "observes": "Format, clippy and the whole test suite pass on the final tree, and the new tests are among those that ran and passed.",
+      "fails_without": "With the new tests in the tree and the set-aside logic missing, the criterion 1 and 2 tests fail. Code that calls `Steps::set_aside`, `ItemEnd::SetAside` or `JobLine.set_aside` without its definition does not compile, and the exhaustive `match end` in `Drain::finish` (drain.rs:2685) needs the new arm. Unformatted code fails `cargo fmt --all --check`, and a helper nobody calls or a needless clone fails clippy with `-D warnings`.",
+      "seam": "Production entry point: the three Athena checks (fmt, clippy, test), which are cargo runs over the whole workspace, including the cli crate's integration test binary tests/drain.rs. Fixture: the new tests added by steps 1 to 8. The checks exist today."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "1852559345f3aa4704a917f3c51c0c704a5717e2b4547b9853da1ba36b2ce1ed"
+}

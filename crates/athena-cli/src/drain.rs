@@ -125,7 +125,12 @@
 //!   order, and a second `athena plan` lists it again. This holds for a request queued with `ask --later`
 //!   or by the steward or Hestia, as for any other. A proposed request with no stored reading (its reader
 //!   failed, or both its readings were refused) is queued unread: the drain reads it in plan order, runs it
-//!   when the reading is accepted, and skips it after two empty reads. Two kinds of proposed request wait
+//!   when the reading is accepted, and skips it after two empty reads in one drain. A request whose last two
+//!   reads were refused by the same reading rule (no read that ended otherwise between them) is set aside as
+//!   needing rewording instead ([`Steps::set_aside`], derived from the stored reader invocations): it is
+//!   not read in this drain or a later one, stays in the queue listing and in `athena plan` with the
+//!   refusal reason, and the drain goes on to the next item. A person closes it and asks again with the
+//!   request reworded; a request therefore has at most two refused reads over its whole life. Two kinds of proposed request wait
 //!   for a person to run `athena go` and are left out of the queue: one whose stored reading fails a
 //!   reading check, and one that was read again after a settings change with a changed scope (a reading
 //!   from `athena correct` is not held back). Only a request that was declined, is running, or has ended,
@@ -769,6 +774,15 @@ pub trait Steps {
     fn held(&self, _jobs: &[String]) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// Which of `jobs` are requests set aside as needing rewording, each with the reason to show: no stored
+    /// reading, and the last two reads were refused by the same reading rule. The answer is derived from the
+    /// stored records each time, so it holds across drains. Asked before an item is read, and after each of
+    /// its reads that gave no reading, so a request is read at most twice over its whole life. The item is
+    /// passed over ([`ItemEnd::SetAside`]) and stays in the queue listing with the reason; the batch goes on to
+    /// the next item. The default sets nothing aside, as for steps that read no records.
+    fn set_aside(&self, _jobs: &[String]) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// What rebasing a verified job's branch onto the latest main did, as far as the re-check rule needs it.
@@ -1306,6 +1320,9 @@ struct State {
     /// Items the last plan held back because their line is paused (or they wait on one that is), with the
     /// reason. Replaced by each plan: a lifted pause frees the item.
     pause_held: BTreeMap<String, String>,
+    /// The items in `pause_held` that are held because their request is set aside as needing rewording, or
+    /// wait on one (the dependents' reasons are in `pause_held`), with the set-aside reason. Replaced by each plan.
+    set_aside_held: BTreeMap<String, String>,
     /// What each new plan of this run needs to remember from the ones before.
     carry: Carry,
     /// Workers whose run passed and whose job is not landed yet, in the order the runs passed.
@@ -1455,6 +1472,11 @@ enum ItemEnd {
     /// It is passed over, unread and unrun when the hold was found before an attempt, and when its own second
     /// failed attempt made the hold. Not a failed attempt; the batch goes on to the next item.
     Awaiting(String),
+    /// The item is set aside as needing rewording ([`Steps::set_aside`]), with the reason: its last two reads
+    /// were refused by the same reading rule, so it is not read again. It is passed over, unread when the
+    /// state was found before a read, and when its own second refusal made it. Not a failed attempt; it stays
+    /// in the queue listing, and the batch goes on to the next item.
+    SetAside(String),
 }
 
 /// What one call of [`Drain::land`] came to.
@@ -1969,6 +1991,12 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 if let Some(reason) = self.held_reason(item) {
                     return ItemEnd::Awaiting(reason);
                 }
+                // A request whose last two reads were refused by the same rule is not read a third time,
+                // here or in a later drain: it waits to be reworded. This catches an item that was set aside
+                // before its turn, so a request has at most two refused reads over its whole life.
+                if let Some(reason) = self.set_aside_reason(item, last_job) {
+                    return ItemEnd::SetAside(reason);
+                }
                 let from = if retry {
                     ReadOf::Retry(last_job.as_str())
                 } else {
@@ -1989,6 +2017,11 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         if let Some(job) = retried {
                             *last_job = job;
                             retry = false;
+                        }
+                        // The read that just ended may be the second refusal by one rule. That ends the item
+                        // as set aside, with the reason, not as skipped: the next drain would not read it.
+                        if let Some(reason) = self.set_aside_reason(item, last_job) {
+                            return ItemEnd::SetAside(reason);
                         }
                         unread += 1;
                         if unread >= 2 {
@@ -2059,6 +2092,20 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     fn held_reason(&self, item: &Item) -> Option<String> {
         self.steps
             .held(std::slice::from_ref(&item.job))
+            .into_iter()
+            .next()
+            .map(|(_, reason)| reason)
+    }
+
+    /// The reason `item` is set aside as needing rewording, if it is: asked for its own job and for the job it
+    /// last had (a retry job made in this drain is read in place of an interrupted one).
+    fn set_aside_reason(&self, item: &Item, last_job: &str) -> Option<String> {
+        let mut jobs = vec![item.job.clone()];
+        if last_job != item.job {
+            jobs.push(last_job.to_string());
+        }
+        self.steps
+            .set_aside(&jobs)
             .into_iter()
             .next()
             .map(|(_, reason)| reason)
@@ -2249,13 +2296,26 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 .filter(|(id, _)| !paused.contains_key(id))
                 .collect()
         };
+        // Items set aside as needing rewording (their last two reads were refused by the same rule) are held
+        // back the same way, and never read to fill a plan. A line that is paused or held for two attempts
+        // that did not land keeps its own reason.
+        let rewording: BTreeMap<String, String> = {
+            let ids: Vec<String> = view.items.iter().map(|i| i.job.clone()).collect();
+            self.steps
+                .set_aside(&ids)
+                .into_iter()
+                .filter(|(id, _)| !paused.contains_key(id) && !awaiting.contains_key(id))
+                .filter(|(id, _)| !forced.iter().any(|f| &f.id == id))
+                .collect()
+        };
         for idx in 0..view.items.len() {
             // An interrupted job was read before it ran; its retry reads the request again.
             if view.items[idx].read || view.items[idx].interrupted {
                 continue;
             }
             let id = view.items[idx].job.clone();
-            if paused.contains_key(&id) || awaiting.contains_key(&id) {
+            if paused.contains_key(&id) || awaiting.contains_key(&id) || rewording.contains_key(&id)
+            {
                 continue;
             }
             // Read by an earlier plan of this run: not read or paid for again.
@@ -2300,6 +2360,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 let why = read.error.as_deref().unwrap_or("no job was made");
                 let mut r = Refusal::lacking(&id, &title, vec!["reading".into()]);
                 r.reason = format!("the request could not be read: {why}");
+                // This read may have been the second refusal by one rule: the request then needs rewording.
+                if let Some((_, reason)) = self.steps.set_aside(std::slice::from_ref(&id)).pop() {
+                    r.reason = reason;
+                }
                 self.remember_reading(&id, false, &view.plan[pos], Some(&r));
                 forced.push(r);
                 continue;
@@ -2325,6 +2389,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         let mut held: BTreeMap<String, String> = paused
             .into_iter()
             .chain(awaiting.iter().map(|(id, r)| (id.clone(), r.clone())))
+            .chain(rewording.iter().map(|(id, r)| (id.clone(), r.clone())))
             .filter(|(id, _)| !forced.iter().any(|f| &f.id == id))
             .collect();
         // The held items, and what depends on them, whose line is held for the hold and not paused.
@@ -2333,33 +2398,46 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             .filter(|id| held.contains_key(*id))
             .cloned()
             .collect();
+        // The held items, and what depends on them, that wait for a person to reword a request.
+        let mut rewording_ids: BTreeSet<String> = rewording
+            .keys()
+            .filter(|id| held.contains_key(*id))
+            .cloned()
+            .collect();
         loop {
-            // (item, the item it waits on, whether that one is awaiting diagnosis)
-            let more: Vec<(String, String, bool)> = view
+            // (item, the item it waits on)
+            let more: Vec<(String, String)> = view
                 .plan
                 .iter()
                 .filter(|e| !held.contains_key(&e.id) && !forced.iter().any(|f| f.id == e.id))
                 .filter_map(|e| {
                     let on = e.depends_on.iter().find(|d| held.contains_key(*d))?;
-                    Some((e.id.clone(), on.clone(), awaiting_ids.contains(on)))
+                    Some((e.id.clone(), on.clone()))
                 })
                 .collect();
             if more.is_empty() {
                 break;
             }
-            for (id, on, awaiting) in more {
-                let why = if awaiting {
-                    awaiting_ids.insert(id.clone());
-                    "awaiting diagnosis"
+            for (id, on) in more {
+                let reason = if rewording_ids.contains(&on) {
+                    rewording_ids.insert(id.clone());
+                    format!("depends on {on}, which needs rewording")
                 } else {
-                    "paused"
+                    let why = if awaiting_ids.contains(&on) {
+                        awaiting_ids.insert(id.clone());
+                        "awaiting diagnosis"
+                    } else {
+                        "paused"
+                    };
+                    format!("depends on {on}, which is held back: its line is {why}")
                 };
-                held.insert(
-                    id,
-                    format!("depends on {on}, which is held back: its line is {why}"),
-                );
+                held.insert(id, reason);
             }
         }
+        self.st().set_aside_held = rewording
+            .into_iter()
+            .filter(|(id, _)| rewording_ids.contains(id))
+            .collect();
         let entries: Vec<PlanEntry> = view
             .plan
             .iter()
@@ -2640,6 +2718,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 improvement_turns: Vec::new(),
                 passed_over: BTreeSet::new(),
                 pause_held: BTreeMap::new(),
+                set_aside_held: BTreeMap::new(),
                 carry: Carry::default(),
                 queue: LandingQueue::default(),
                 rebases: RebaseTally::default(),
@@ -2768,6 +2847,14 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             ItemEnd::Waiting => self.pass_over(&item.job, &self.last_landing(&item.job)),
             ItemEnd::Paused(reason) | ItemEnd::Flagged(reason) | ItemEnd::Awaiting(reason) => {
                 self.pass_over(&item.job, &reason)
+            }
+            ItemEnd::SetAside(reason) => {
+                self.note_once(format!(
+                    "item {} is set aside: {}",
+                    item.job,
+                    one_line(&reason)
+                ));
+                self.pass_over(&item.job, &reason);
             }
             ItemEnd::Skipped => self.pass_over(
                 &item.job,
@@ -3144,6 +3231,12 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
     let plan = d.prepare(&mut view, reserve);
     // Items on a paused line get their one "passed over" line now, so nothing else prints their reason.
     d.pass_over_paused();
+    // The requests set aside as needing rewording are named in the report, with the reason, as the ones set
+    // aside during this run are.
+    let set_aside_held = d.st().set_aside_held.clone();
+    for (id, reason) in &set_aside_held {
+        d.note_once(format!("item {id} is set aside: {}", one_line(reason)));
+    }
     let first_paused: BTreeSet<String> = d.st().pause_held.keys().cloned().collect();
     for refusal in plan
         .refused
@@ -4480,6 +4573,19 @@ impl Steps for RealSteps<'_> {
             .collect()
     }
 
+    /// Asks [`steward::set_aside_work`], which derives the state from the stored reader invocations each time.
+    /// Records that cannot be loaded set nothing aside.
+    fn set_aside(&self, jobs: &[String]) -> Vec<(String, String)> {
+        let Ok(records) = self.records() else {
+            return Vec::new();
+        };
+        steward::set_aside_work(&records)
+            .into_iter()
+            .filter(|(job, _)| jobs.iter().any(|j| j == job.as_str()))
+            .map(|(job, reason)| (job.as_str().to_string(), reason))
+            .collect()
+    }
+
     fn review_passes(&self) -> Vec<String> {
         self.athena.review_passes(self.ui)
     }
@@ -5033,6 +5139,131 @@ mod tests {
                 error: None,
             }
         }
+    }
+
+    /// Steps with one unread request whose reader is refused each time. `set_aside` answers with the
+    /// reason once `after_reads` reads have been made and `silent_asks` questions have been asked.
+    struct Refused {
+        reads: std::cell::Cell<u32>,
+        asked: std::cell::Cell<u32>,
+        after_reads: u32,
+        silent_asks: u32,
+    }
+
+    impl Steps for Refused {
+        fn caps(&self) -> anyhow::Result<Caps> {
+            Ok(Caps {
+                read: 0.5,
+                run: 1.0,
+                rate: 0.5,
+            })
+        }
+        fn queue(&self) -> anyhow::Result<QueueView> {
+            Ok(QueueView {
+                items: vec![Item::queued("j1", "t")],
+                ..QueueView::default()
+            })
+        }
+        fn approve(&self, _: &str) -> Approval {
+            Approval::default()
+        }
+        fn previous_rating(&self) -> Option<u8> {
+            None
+        }
+        fn read(&self, _: ReadOf<'_>) -> Read {
+            self.reads.set(self.reads.get() + 1);
+            Read {
+                job: Some("j1".into()),
+                cost: 0.1,
+                runnable: false,
+                error: Some("refused by a rule".into()),
+                held: false,
+            }
+        }
+        fn run(&self, _: &str) -> Run {
+            unreachable!("the request is never read")
+        }
+        fn land(&self, _: &str) -> Landing {
+            unreachable!("the request is never read")
+        }
+        fn check_page(&self) -> Check {
+            Check::pass("stub")
+        }
+        fn check_cap(&self) -> f64 {
+            0.5
+        }
+        fn rate(&self) -> Rate {
+            unreachable!("nothing landed")
+        }
+        fn set_aside(&self, jobs: &[String]) -> Vec<(String, String)> {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() <= self.silent_asks || self.reads.get() < self.after_reads {
+                return Vec::new();
+            }
+            jobs.iter()
+                .map(|j| (j.clone(), "needs rewording: refused twice".to_string()))
+                .collect()
+        }
+    }
+
+    fn refused(after_reads: u32, silent_asks: u32) -> Refused {
+        Refused {
+            reads: std::cell::Cell::new(0),
+            asked: std::cell::Cell::new(0),
+            after_reads,
+            silent_asks,
+        }
+    }
+
+    #[test]
+    fn a_second_refusal_in_one_drain_ends_the_item_set_aside_not_skipped() {
+        // The answer is empty before the second read: the item gets that read, and the second read's
+        // refusal ends it as set aside, with the reason, in this drain.
+        let steps = refused(2, 0);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.reads.get(), 2);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item j1 is set aside: needs rewording: refused twice")),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.contains("skipped")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn an_item_set_aside_before_its_turn_is_not_read() {
+        // The plan was made while the item was not set aside; the answer at its turn says it is.
+        let steps = refused(0, 1);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.reads.get(), 0, "{:?}", report.notes);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item j1 is set aside")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn two_refusals_that_are_not_set_aside_are_skipped_for_this_drain_only() {
+        let steps = refused(u32::MAX, 0);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.reads.get(), 2);
+        assert!(
+            report.notes.iter().any(|n| n.contains("skipped")),
+            "{:?}",
+            report.notes
+        );
+        assert!(report.notes.iter().all(|n| !n.contains("set aside")));
     }
 
     /// Steps that only list a queue of `(id, priority)` entries, oldest first, with urgent capped at 3.

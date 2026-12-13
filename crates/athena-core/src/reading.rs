@@ -1516,6 +1516,75 @@ pub fn job_records(athena: &Athena, job_ref: &str) -> Result<(Records, JobRecord
     Ok((records, job))
 }
 
+/// How a request's reads ended, oldest first, one entry per read. A read is one reader invocation, or two when
+/// the reading made again with the refusal as a correction ran (`reading_attempt.attempt == 2`). An entry is the
+/// refusal that ended the read (the rule and its stored text) when the read ended in a refusal by a named
+/// reading rule, and `None` for any other end: a reader that gave no reading, a second run that could not
+/// start, or a refusal by [`OTHER_READING_RULE`] (the reader's own malformed output, which says nothing about
+/// the request).
+fn read_ends(job: &JobRecords) -> Vec<Option<(String, String)>> {
+    let mut readers: Vec<&Invocation> = job
+        .invocations
+        .iter()
+        .filter(|i| i.role == Role::Reader)
+        .collect();
+    readers.sort_by_key(|i| i.seq);
+    let mut reads: Vec<Vec<&Invocation>> = Vec::new();
+    for inv in readers {
+        let is_second = inv.reading_attempt.as_ref().is_some_and(|a| a.attempt == 2);
+        match reads.last_mut() {
+            Some(read) if is_second => read.push(inv),
+            _ => reads.push(vec![inv]),
+        }
+    }
+    reads
+        .into_iter()
+        .map(|read| {
+            let attempt = read.last()?.reading_attempt.as_ref()?;
+            let refusal = attempt.refusal.as_ref()?;
+            (attempt.attempt == 2 && refusal.rule != OTHER_READING_RULE)
+                .then(|| (refusal.rule.clone(), refusal.text.clone()))
+        })
+        .collect()
+}
+
+/// Why a request is set aside as needing rewording, if it is: it is in state proposed on a drained channel
+/// ([`crate::steward::DRAINED_CHANNELS`]) with no stored reading, and its last two reads were refused by the same
+/// named reading rule, with no read that ended otherwise between them (a reader that failed, or a refusal by
+/// [`OTHER_READING_RULE`], starts the count again). The drain does not read such a request again: another read
+/// of the same words is refused for the same reason, and the request holds up the queue until a person acts.
+///
+/// The state is derived from the stored reader invocations, which hold each refusal's rule and text, so it
+/// survives drains and processes. It ends when a reading is accepted (the job then has a stored reading) and
+/// when the job is closed or dispatched. The key is the rule, not the refusal text: some texts quote figures the
+/// reader forecasts afresh on every read.
+///
+/// The reason names the rule and the latest refusal text, and the person's way back: close it and ask again with
+/// the request reworded.
+pub fn set_aside_reason(job: &JobRecords) -> Option<String> {
+    if job.state() != JobState::Proposed || !job.readings.is_empty() {
+        return None;
+    }
+    let request = job.request.as_ref()?;
+    if !crate::steward::DRAINED_CHANNELS.contains(&request.channel.as_str()) {
+        return None;
+    }
+    let ends = read_ends(job);
+    let [.., Some((earlier, _)), Some((rule, text))] = ends.as_slice() else {
+        return None;
+    };
+    if earlier != rule {
+        return None;
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.trim_end_matches('.');
+    Some(format!(
+        "needs rewording: its last two reads were refused by reading rule {rule}: {text}. \
+         Close it (athena close {} --why \"needs rewording\") and ask again with the request reworded.",
+        job.id().as_str()
+    ))
+}
+
 /// A reading's title: the first line of the reader's text, cut at a word boundary.
 fn reading_title(text: &str) -> String {
     crate::truncate_at_word(text.lines().next().unwrap_or(""), crate::SUBJECT_MAX)
@@ -1584,6 +1653,214 @@ mod tests {
         let subject = git.run(["log", "-1", "--format=%s", &commit]).unwrap();
         assert_eq!(subject.trim(), "Queue a request: Fix the widget");
         assert!(!subject.contains("Priority"), "{subject}");
+    }
+
+    /// One reader run: its attempt number (`None` for a reader that gave no reading) and its refusal.
+    type SetAsideRun<'a> = (Option<u32>, Option<(&'a str, &'a str)>);
+
+    /// A job on `channel` with the given reader runs, each `(attempt, refusal)` in order, one invocation each;
+    /// `None` for the attempt is a reader that gave no reading.
+    fn set_aside_job(channel: &str, text: &str, runs: &[SetAsideRun]) -> JobRecords {
+        use crate::status::reading_rule_tests::{job_id, reading_invocation};
+        let mut job = JobRecords {
+            id: Some(job_id(1)),
+            request: Some(Request {
+                job: job_id(1),
+                text: text.into(),
+                received_at: "2026-11-01T12:00:00Z".parse().unwrap(),
+                channel: channel.into(),
+            }),
+            ..JobRecords::default()
+        };
+        for (i, (attempt, refusal)) in runs.iter().enumerate() {
+            let seq = i as u32 + 1;
+            let mut inv = reading_invocation(
+                1,
+                seq,
+                1000 + i64::from(seq),
+                attempt.unwrap_or(1),
+                *refusal,
+            );
+            if attempt.is_none() {
+                inv.reading_attempt = None;
+            }
+            job.invocations.push(inv);
+        }
+        job
+    }
+
+    const REFS: (&str, &str) = (
+        "check_reading_references",
+        "the reading relies on repo paths that are not in the snapshot: crates/gone/old.rs",
+    );
+
+    #[test]
+    fn set_aside_reason_needs_two_reads_refused_by_the_same_rule() {
+        // One read is two runs: the reading, and the reading made again with the refusal.
+        let one = set_aside_job(
+            "cli",
+            "Do it.",
+            &[(Some(1), Some(REFS)), (Some(2), Some(REFS))],
+        );
+        assert_eq!(set_aside_reason(&one), None, "a single refusal");
+        let two = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), Some(REFS)),
+                (Some(2), Some(REFS)),
+                (
+                    Some(1),
+                    Some(("check_reading_references", "crates/other/new.rs is gone")),
+                ),
+                (
+                    Some(2),
+                    Some(("check_reading_references", "crates/other/new.rs is gone")),
+                ),
+            ],
+        );
+        let reason = set_aside_reason(&two).expect("two reads refused by one rule");
+        assert!(reason.starts_with("needs rewording:"), "{reason}");
+        assert!(reason.contains("check_reading_references"), "{reason}");
+        assert!(reason.contains("crates/other/new.rs is gone"), "{reason}");
+        assert!(
+            reason.contains("athena close 20261001-000001-aaaa"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn set_aside_reason_keys_on_the_rule_not_the_text() {
+        let size = |text: &'static str| Some(("check_reading_size", text));
+        let job = set_aside_job(
+            "steward",
+            "Do it.",
+            &[
+                (Some(1), size("median wall time of 400s")),
+                (Some(2), size("median wall time of 400s")),
+                (Some(1), size("median wall time of 650s")),
+                (Some(2), size("median wall time of 650s")),
+            ],
+        );
+        let reason = set_aside_reason(&job).expect("the same rule with different figures");
+        assert!(
+            reason.contains("650s"),
+            "the latest text is shown: {reason}"
+        );
+    }
+
+    #[test]
+    fn set_aside_reason_ignores_different_rules() {
+        let other_rule = Some(("check_code_survey", "no survey"));
+        let job = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), Some(REFS)),
+                (Some(2), Some(REFS)),
+                (Some(1), other_rule),
+                (Some(2), other_rule),
+            ],
+        );
+        assert_eq!(set_aside_reason(&job), None, "two rules, one read each");
+        let mixed = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), Some(REFS)),
+                (Some(2), Some(REFS)),
+                (Some(1), other_rule),
+                (Some(2), other_rule),
+                (Some(1), other_rule),
+                (Some(2), other_rule),
+            ],
+        );
+        let reason = set_aside_reason(&mixed).expect("the last two reads agree");
+        assert!(reason.contains("check_code_survey"), "{reason}");
+        assert!(!reason.contains("check_reading_references"), "{reason}");
+    }
+
+    #[test]
+    fn set_aside_reason_never_counts_the_other_rule() {
+        let junk = |text: &'static str| Some((OTHER_READING_RULE, text));
+        let same = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), junk("invalid")),
+                (Some(2), junk("invalid")),
+                (Some(1), junk("invalid")),
+                (Some(2), junk("invalid")),
+            ],
+        );
+        assert_eq!(set_aside_reason(&same), None);
+        let unrelated = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), junk("one")),
+                (Some(2), junk("one")),
+                (Some(1), junk("two")),
+                (Some(2), junk("two")),
+            ],
+        );
+        assert_eq!(set_aside_reason(&unrelated), None);
+    }
+
+    #[test]
+    fn set_aside_reason_starts_again_after_a_reader_failure() {
+        let job = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), Some(REFS)),
+                (Some(2), Some(REFS)),
+                (None, None),
+                (Some(1), Some(REFS)),
+                (Some(2), Some(REFS)),
+            ],
+        );
+        assert_eq!(set_aside_reason(&job), None, "refused, failed, refused");
+        // A second run that could not start leaves the read's last run at attempt 1.
+        let unfinished = set_aside_job(
+            "cli",
+            "Do it.",
+            &[
+                (Some(1), Some(REFS)),
+                (Some(2), Some(REFS)),
+                (Some(1), Some(REFS)),
+            ],
+        );
+        assert_eq!(set_aside_reason(&unfinished), None);
+    }
+
+    #[test]
+    fn set_aside_reason_is_for_open_unread_requests_on_drained_channels() {
+        let runs = [
+            (Some(1), Some(REFS)),
+            (Some(2), Some(REFS)),
+            (Some(1), Some(REFS)),
+            (Some(2), Some(REFS)),
+        ];
+        // A cli job whose words are a retry request is as stale as any other.
+        let retry = set_aside_job("cli", "try again on 20261001-000009-bbbb", &runs);
+        assert!(set_aside_reason(&retry).is_some());
+        let web = set_aside_job("web", "Do it.", &runs);
+        assert_eq!(set_aside_reason(&web), None, "not a drained channel");
+        let mut closed = set_aside_job("cli", "Do it.", &runs);
+        closed.outcome = Some(athena_data::records::Outcome {
+            job: closed.id().clone(),
+            state: OutcomeState::Abandoned,
+            reason: "closed".into(),
+            at: "2026-11-01T12:00:00Z".parse().unwrap(),
+            totals: None,
+            branch: None,
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        });
+        assert_eq!(set_aside_reason(&closed), None, "closed");
     }
 
     /// The text of this file and of its child modules, which tests that read the source search.
