@@ -1,0 +1,164 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261107-231406-s3sm",
+  "n": 1,
+  "at": "2026-12-13T06:25:34.796753344Z",
+  "invocation_seq": 2,
+  "base_commit": "f85d6cf19fa72a9ac1783e2510a762ae82d08e8d",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Keep priority on cut-off retries and allow raising it when dispatched",
+  "summary": "A job cut off by a container restart is retried with its original priority and is placed ahead of not-yet-started items of equal or lower priority. `athena priority` accepts any non-running item, including dispatched ones. The plan output shows each item's priority and whether it is resumed work. The audience is the operator reading `athena plan` and the drain that dispatches in plan order.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the order the drain and plan pick, not just that fields exist."
+    },
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test criteria plus new tests."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Each behavior criterion names a test run with cargo test."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/reading.rs (`set_priority` accepts only JobState::Queued), crates/athena-core/src/steward.rs (`queued_work` and `interrupted_work`, each sorted by received_at and job id with no priority), crates/athena-core/src/plan.rs (Priority, PlanEntry, `priority_violations`, ordering by priority then ladder then age), crates/athena-core/src/store.rs (`priority()` on a job), crates/athena-cli/src/drain.rs (an interrupted job is retried through `athena retry`, which makes a new job whose request text carries no priority), crates/athena-cli/src/display.rs (plan item and status priority lines). Entry point: the drain lists queued_work and interrupted_work, then orders by plan. The record validation allow-list already accepts Priority records, and no new record file is added, so `check_record_file` and `AnyRecord` need no change.",
+    "Cause as read: the retry is a new job with a new request text, so the original priority (a Priority record or a line in the words of the interrupted job) is not inherited. `set_priority` rejects a Dispatched job. Fix: the retry takes the retried job's effective priority, and `set_priority` accepts any job that is not running (and not closed).",
+    "Term resumed work: a job that is a retry of a cut-off dispatched job, or a cut-off dispatched job awaiting retry. Term priority: the Priority level high/normal/low from plan.rs. Ordering rule: a retry goes ahead of not-yet-started items of equal or lower priority, and stays behind strictly higher-priority items.",
+    "Environment: the status check reads the local records of this repository's working copy and the commit times from `git log` (read only, no network, no push). They are the real records and an independent source for the landing-time range.",
+    "Field meaning: no existing field is reused for a new meaning. The priority record is the existing PriorityRecord (job, n, at, priority), and plan output gains a displayed resumed marker only.",
+    "Consumers: none found for a config change; no config file is changed. athena.toml, defaults.toml and workflows are not changed.",
+    "The plan figures module crates/athena-core/src/status/planning.rs is not expected to change; the criterion on real records guards that status figures do not move."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test, run with `cargo test`, records an urgent (high) job as dispatched, cuts it off (no closing record, no running process), queues older normal items, and asserts that both the drain's work list (`athena_core::steward` / crates/athena-cli/src/drain.rs) and the plan pick the retry first. The test fails if the retry does not inherit the original priority.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test, run with `cargo test`, raises the priority of a dispatched but cut-off item with `set_priority` and asserts it succeeds and the item moves in the plan. The same test asserts that a running item is still refused, and that a closed item is refused.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test, run with `cargo test`, renders the plan output (crates/athena-cli/src/display.rs) and asserts each item line shows its priority and a resumed marker for resumed work only. Items that are not resumed show no such marker.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test, run with `cargo test`, builds a queue with no cut-off items and asserts the order is identical to the order before the change (priority, then age). The existing plan.rs and drain tests also pass unchanged.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo run -p athena-cli -- status --snapshot <evidence directory>` on the real records. The landing time it prints is within the expected range taken from the commit times in `git log` (landing commit gaps in history), and is the same as before the change, since landing figures are not touched.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The doc comments in crates/athena-core/src/reading.rs (`set_priority`) and the drain module docs in crates/athena-cli/src/drain.rs say that a cut-off retry keeps the original priority and that any non-running open item can be given a priority. The change records itself in CHANGELOG.md.",
+      "kind": "content"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy and cargo test pass, shown by the recorded check output on the final tree (D115).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/plan.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Changing any priority levels, the ladder, or tier caps",
+    "Changing records/ or the named introspection record file (read only as the source of the report)",
+    "Changing athena.toml, defaults.toml or workflows",
+    "Changing how landing time and other status figures are computed"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.06,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2300.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6858552631578947,
+      "p_user_intervenes": 0.06008836524300441,
+      "cost_usd": {
+        "p10": 0.5541424223878766,
+        "p50": 1.5377047688096697,
+        "p90": 6.4573818054967695
+      },
+      "wall_time_s": {
+        "p10": 609.1889499560001,
+        "p50": 2204.3571003269994,
+        "p90": 4576.801478535999
+      }
+    }
+  },
+  "departures": "Slightly higher cost and time than the reference: the change spans core ordering, the drain and plan rendering, and needs several new tests.",
+  "hard_reason": "It changes how the drain orders and dispatches work, and loosens the rule that limits who can be given a priority, so a mistake would be costly and hard to see.",
+  "producer_effort": "high"
+}
