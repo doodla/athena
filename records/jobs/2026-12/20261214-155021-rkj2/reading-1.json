@@ -1,0 +1,161 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261214-155021-rkj2",
+  "n": 1,
+  "at": "2026-12-14T15:51:35.535971216Z",
+  "invocation_seq": 2,
+  "base_commit": "73c1f912f28dcbd6b8c4e6b188b977a45fcf4547",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Detect and unshallow a shallow checkout before landing pushes and in",
+  "summary": "Proposal 20261214-154429-fvzy: add a shallow-repository check (`git rev-parse --is-shallow-repository`) that runs `git fetch --unshallow` and prints one line before the landing push (GitRemote::push and replace in athena-core gh/remote.rs, backed by a new Git helper in athena-git), and in `cargo xtask setup` (reached through setup.sh). Audience: the person running Athena, who today must unshallow by hand. Job 20261214-154803-t22c is the same request with no outcome recorded yet, so this is a fresh change; job 20261116-020756-zx0r and its sibling jobs are cited only as source context.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests for the shallow and complete-clone cases; fmt, clippy and test are named as criteria."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criteria run a real shallow clone through the real push and check the outcome."
+    },
+    {
+      "id": "mechanism",
+      "how": "The repair is code in the push path and in setup, not prose."
+    },
+    {
+      "id": "small",
+      "how": "One focused change; no audit of other commands."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/gh/landing.rs (land_pr calls publish, which pushes through the Remote trait), crates/athena-core/src/gh/remote.rs (GitRemote::push, replace and delete_branch run `git push` after guard_origin_write; commits_after calls ensure_commit), crates/athena-git/src/lib.rs (Git::run, ensure_commit, own_origin_url, push_branch, push_if_remote_at, inline tests with a remote fixture) and xtask/src/main.rs (setup(), step 1 'Prerequisites' checks git). No record or data file is added, so no records allow-list, check_record_file or AnyRecord change applies. The property is measured directly: the test builds a real shallow clone and runs the real push.",
+    "Existing code: crates/athena-git/src/lib.rs (Git::run, Git::rev_parse, ensure_commit) and crates/athena-core/src/gh/remote.rs (GitRemote) are extended, not replaced; the new helper sits next to ensure_commit in athena-git and GitRemote calls it.",
+    "Environment: git only. The check reads the local checkout and, when shallow, fetches history from the repository's own origin (read access; the same origin the landing push already writes to). No CI workflow, new credential or records-branch read is involved.",
+    "The fix goes in the landing push of GitRemote, not only at `athena land` start, so that drain landing and any other caller of Remote::push also get it. Setup gets the same repair in the xtask setup prerequisites step, using plain `git` there. setup.sh needs no edit because it hands off to xtask setup. athena.toml, defaults.toml and .github/workflows are not changed.",
+    "Repair rather than refuse: when `git rev-parse --is-shallow-repository` prints true, run `git fetch --unshallow origin` and print one line saying so. A failed fetch is an error that names the shallow clone and the command to run by hand. This adds no refusal rule beyond that failure message, so no refusal-rate figure applies.",
+    "Job 20261214-154803-t22c (same request, outcome none recorded) is superseded by this reading. Jobs 20261116-020756-zx0r, 20261014-170031-2r9b and 20261014-172342-rqgb are cited only as context. Their changed files (briefs.rs, producer.rs, send_back.rs, prompts, verify.rs, the design docs) are excluded in out_of_scope and not kept or redone here."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-git/src/lib.rs has a new public method on Git that tests `rev-parse --is-shallow-repository` and, only when it prints true, runs `fetch --unshallow` on origin and reports that it did. Visible in the diff.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-core/src/gh/remote.rs: GitRemote::push and GitRemote::replace call that method after guard_origin_write and before the `git push`, and print exactly one line when a fetch ran and none otherwise. Visible in the diff.",
+      "kind": "content"
+    },
+    {
+      "text": "xtask/src/main.rs setup() runs the same shallow check in the Prerequisites step and prints one line when it unshallows. Visible in the diff.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-git/src/lib.rs builds a shallow clone (`--depth 1`) whose origin job branch commit is outside the shallow history, runs the real push through GitRemote or Git, and shows the push is accepted and `rev-parse --is-shallow-repository` is then false. Run `cargo test -p athena-git` and `cargo test -p athena-core`; the test is named in the output and passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second new test shows that a complete clone is left untouched: no `fetch` runs (the helper returns false and prints nothing), and the push still works. Run `cargo test -p athena-git`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The shallow-repair test fails without the change. Reverting the call leaves the push refused, which `cargo test` reports as a failure in the new test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry describing shallow-checkout detection and repair in setup and before the landing push.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/decisions.md gets a new appended decision, with a Provenance bullet citing proposal 20261214-154429-fvzy, recording the repair-instead-of-refuse choice and the alternative of refusing with a message. No existing entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "No unrelated behavior changes. The existing tests pass, and the recorded fmt, clippy and test checks pass on the final tree (`cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-git/src/lib.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/gh/remote.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "xtask/src/main.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.7
+    }
+  ],
+  "out_of_scope": [
+    "Auditing other commands, such as history checks, for shallow-clone misbehavior (open hypothesis in the proposal).",
+    "Changing the session platform's default clone depth.",
+    "Editing setup.sh, athena.toml, defaults.toml or any workflow.",
+    "Reader, planner, producer or verifier prompts, token budgets, and any refusal or hold rule.",
+    "Records files and the files changed by earlier jobs 20261116-020756-zx0r, 20261014-170031-2r9b and 20261014-172342-rqgb (briefs.rs, run/producer.rs, run/send_back.rs, verify.rs, prompts, design docs): that work is neither kept nor redone here."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.75,
+      "p_verification_passes": 0.65,
+      "p_user_intervenes": 0.06,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.4,
+        "p90": 5.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2000.0,
+        "p90": 4400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6862745098039216,
+      "p_user_intervenes": 0.06111111111111111,
+      "cost_usd": {
+        "p10": 0.5555591782293884,
+        "p50": 1.5502357,
+        "p90": 6.684882587741673
+      },
+      "wall_time_s": {
+        "p10": 607.5678303220644,
+        "p50": 2214.10315541086,
+        "p90": 4613.016475107472
+      }
+    }
+  },
+  "departures": null,
+  "hard_reason": "It changes the landing path (the push that publishes a job's commit), which is costly to get wrong.",
+  "producer_effort": "high"
+}
