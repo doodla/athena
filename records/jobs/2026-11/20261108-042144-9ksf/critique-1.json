@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261108-042144-9ksf",
+  "round": 1,
+  "at": "2026-12-13T20:56:57.514118398Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The 'same reason' key compares refusal text, so rules whose text changes on every read are never set aside",
+      "evidence": "Rules come from `refusing_check`, one name per check function (checks.rs:521-552), plus `check_reading_size` and `other` (reading.rs:743-748, 829). The key is the rule plus text with only whitespace, job ids and `/`-tokens normalized. `check_reading_size` puts the forecast median into its text: \"the reading forecasts a median wall time of {p50:.0}s, beyond the configured {name} of {limit}s\" (reading.rs:394-398). The reader produces a new forecast on each read, so two size refusals give different keys and the item is read again in every drain. That is the reported fault, for a different rule. Other named checks that quote the reader's reworded criteria, terms or summary have the same problem. The plan rejected 'rule name only' just because `other` is a catch-all (Decision 2, first rejected alternative). Fix: Use the rule name as the key for every named rule; each one is a single check function and already is 'the reason'. Compare normalized text only for the catch-all `other` rule, or never set aside on `other`. Add unit cases: two `check_reading_size` refusals with different p50 values give Some; two different named rules give None; two `other` refusals with unrelated text give None.",
+      "location": "Decision 2 (refusal_key) / plan step 1",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan says channel `cli` is not drained; it is",
+      "evidence": "steward.rs:338-342: `USER_QUEUE_CHANNEL = \"cli\"` and `DRAINED_CHANNELS = [REQUEST_CHANNEL, USER_QUEUE_CHANNEL]`. reading.rs:967 and 992 are `ask` and `ask --later`, both on channel `cli`. So jobs made by `ask` or `retry` that were refused, and still have no reading, are queued items that `set_aside_work` will match across drains. The claim that 'ReadOf::Retry reads keep their old per-drain limit' only holds inside one drain, where the check asks about `item.job` and not `last_job`. Fix: Correct the premise. Say that retry and `ask` jobs on `cli` with no reading are set aside across drains like any queued request. Add a unit or drain case for a refused retry job, or state plainly that this is intended.",
+      "location": "Decision 3, Risks (retry), Dependents ('the read, correct, go and close paths')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The two-worker variant can race with the target-met stop",
+      "evidence": "In the rated scenario the first landing meets the target and ends the run (tests/drain.rs:4263-4264: `Stop::TargetMet`; drain.rs:2587-2592). With two workers, the valid request can land while the stale item is between its first and second read. The stale item then ends as Idle (`RunStep::Ended`), with one refused read and not set aside. An assertion of 4 invocations or 'needs rewording' after the first drain would then be flaky. Fix: Make the outcome deterministic. Either queue enough valid items that the target is not met before the stale item's second read, or assert only what holds in every interleaving: at most 4 invocations over two drains, and set aside by the end of the second drain.",
+      "location": "Demonstrations, criterion 1: `..._with_two_workers`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The check in the Unread arm duplicates the top-of-loop check, and the 'fails without' claim treats them as separate",
+      "evidence": "After `RunStep::Unread` the loop runs `continue` (drain.rs:2002) and goes back to the top, where the new check runs before any read. With only the top check, the manual variant still ends with 4 invocations, not 6. The claim 'without the in-drain check the manual-read case ends with 6' is only true if both checks are removed. Fix: Either drop the check in the Unread arm, or keep it for clearer notes and say the two checks are redundant. Restate the 'fails without' claim as 'without either in-drain check'.",
+      "location": "Demonstrations, criterion 1: 'Fails without the behavior' (manual variant); plan step 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`athena status` open work still shows a set-aside item as an ordinary proposed job and points the person to `correct`",
+      "evidence": "status.rs:1147-1164 lists proposed jobs under open work. Its next step is `athena go {id}   # or: athena correct {id} \"<line>\"`. On a job with no reading, `correct` drops the line and reads the same words again (reading.rs:1369-1426), which works against the plan's own advice to close the job and ask again. The plan shows the reason only in `athena plan` output. Fix: Either list `status` as a dependent and show the 'needs rewording' reason and a close-and-ask-again next step there, or say explicitly that the plan view is the queue listing the request means.",
+      "location": "Criterion 2 / Dependents (queue listings)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. It finds the right root cause: the 2-read limit is an in-memory counter per drain (drain.rs:1953-2000), so each new drain reads the stale item again. Its design works with code that exists. A refused read already stores the rule and text in `reading_attempt` (reading.rs:750-771). A job with invocations and no reading is Proposed (store.rs:151-160). `RealSteps::read` reaches `go` (drain.rs:4623-4658), and `batches_for` drops items in `plan.refused` (drain.rs:3063-3069). Deriving the state from the records, adding no record kind, and adding a defaulted `Steps::set_aside` next to `held` are all sound choices. The main criterion 1 test would fail on the base tree: after the second drain the stale job would have 8 invocations instead of 4. One part of the approach is not sound. The key for \"the same reason\" is the rule name plus refusal text that has only had paths and ids normalized. The plan tuned that normalizer to the text of one check. Other rules put text that changes on every read into the refusal. For example, `check_reading_size` puts the forecast median wall time into its text (reading.rs:394-398). A request refused twice for the same rule would then never be set aside, and the reported fault would stay for every rule except `check_reading_references`. There are smaller problems too. The plan wrongly says channel `cli` is not drained. The two-worker test may be racy. `athena status` still shows the item as an ordinary proposed job."
+}

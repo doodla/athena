@@ -349,7 +349,8 @@ pub struct QueuedWork {
     pub title: String,
     /// True when the job has a stored reading that passed the text-only reading checks (it waits in state
     /// proposed), so it is run without a second reading. A request in state proposed that has no stored
-    /// reading (its reader failed, or both readings were refused) is not marked read: the drain reads it.
+    /// reading (its reader failed, or both readings were refused) is not marked read: the drain reads it,
+    /// unless its last two reads were refused by the same reading rule (see [`set_aside_work`]).
     pub read: bool,
 }
 
@@ -398,7 +399,9 @@ pub fn improvement_requests(records: &Records) -> Vec<String> {
 /// - a stored reading that passes the text-only reading checks ([`crate::reading::check_reading_text`]; the
 ///   check of the deliverable paths against the repository is not repeated here) is marked
 ///   [`QueuedWork::read`], so it runs without a second reading;
-/// - no stored reading (the reader gave none) is listed unread, so the drain reads it like a queued request;
+/// - no stored reading (the reader gave none) is listed unread, so the drain reads it like a queued request
+///   (one whose last two reads were refused by the same rule is still listed, and [`set_aside_work`] says the
+///   drain does not read it again);
 /// - a stored reading that fails a check is left out until a person runs `athena go`;
 /// - a re-read after a settings change that changed the scope is left out until a person runs `athena go`
 ///   (a reading made by `athena correct` is not held back).
@@ -441,6 +444,27 @@ pub fn queued_work(records: &Records) -> Vec<QueuedWork> {
         .collect();
     found.sort_by(|a, b| (a.0, a.1.job.as_str()).cmp(&(b.0, b.1.job.as_str())));
     found.into_iter().map(|(_, work)| work).collect()
+}
+
+/// The requests of the drained channels that are set aside as needing rewording, oldest first, ties by job id,
+/// each with its reason ([`crate::reading::set_aside_reason`]): no stored reading, and the last two reads
+/// refused by the same reading rule. [`queued_work`] still lists them; the drain does not read them again
+/// until a person closes one and asks again with the request reworded.
+pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)> {
+    let mut found: Vec<(Timestamp, JobId, String)> = records
+        .jobs
+        .values()
+        .filter_map(|j| {
+            let reason = crate::reading::set_aside_reason(j)?;
+            let at = j.request.as_ref()?.received_at;
+            Some((at, j.id().clone(), reason))
+        })
+        .collect();
+    found.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+    found
+        .into_iter()
+        .map(|(_, job, reason)| (job, reason))
+        .collect()
 }
 
 /// The jobs of the drained channels that were interrupted (for example by a restart): dispatched, with no
@@ -2578,6 +2602,109 @@ mod tests {
             ]
         );
         assert_eq!(queued[2].title, "Do 20261015-120000-aaaa.");
+    }
+
+    #[test]
+    fn set_aside_work_lists_refused_twice_requests_oldest_first_and_queued_work_keeps_them() {
+        use crate::status::reading_rule_tests::{job_id, reading_invocation};
+        const RULE: (&str, &str) = ("check_reading_references", "relies on repo paths");
+        let mut records = Records::default();
+        let mut add = |n: u32, channel: &str, text: &str, at: &str, closed: bool, reads: u32| {
+            let job = job_id(n);
+            let at: Timestamp = at.parse().unwrap();
+            let mut invocations = Vec::new();
+            for read in 0..reads {
+                for attempt in 1..=2 {
+                    invocations.push(reading_invocation(
+                        n,
+                        read * 2 + attempt,
+                        1000 + i64::from(read * 2 + attempt),
+                        attempt,
+                        Some(RULE),
+                    ));
+                }
+            }
+            let outcome = closed.then(|| athena_data::records::Outcome {
+                job: job.clone(),
+                state: athena_data::records::OutcomeState::Abandoned,
+                reason: "closed".into(),
+                at,
+                totals: None,
+                branch: None,
+                base_commit: None,
+                candidate_commit: None,
+                after_blocked: false,
+                through_commit: None,
+            });
+            records.jobs.insert(
+                job.as_str().to_string(),
+                crate::store::JobRecords {
+                    id: Some(job.clone()),
+                    request: Some(Request {
+                        job,
+                        text: text.into(),
+                        received_at: at,
+                        channel: channel.into(),
+                    }),
+                    invocations,
+                    outcome,
+                    ..Default::default()
+                },
+            );
+        };
+        add(
+            3,
+            REQUEST_CHANNEL,
+            "Do three.",
+            "2026-10-16T12:00:00Z",
+            false,
+            2,
+        );
+        add(
+            2,
+            USER_QUEUE_CHANNEL,
+            "try again on 20261001-000009-bbbb",
+            "2026-10-15T12:00:00Z",
+            false,
+            2,
+        );
+        add(4, "web", "Do four.", "2026-10-14T12:00:00Z", false, 2);
+        add(
+            5,
+            USER_QUEUE_CHANNEL,
+            "Do five.",
+            "2026-10-13T12:00:00Z",
+            true,
+            2,
+        );
+        add(
+            6,
+            USER_QUEUE_CHANNEL,
+            "Do six.",
+            "2026-10-12T12:00:00Z",
+            false,
+            1,
+        );
+        let set_aside = set_aside_work(&records);
+        let ids: Vec<&str> = set_aside.iter().map(|(j, _)| j.as_str()).collect();
+        assert_eq!(ids, ["20261001-000002-aaaa", "20261001-000003-aaaa"]);
+        assert!(
+            set_aside[0].1.starts_with("needs rewording:"),
+            "{}",
+            set_aside[0].1
+        );
+        // The queue listing still holds them, and the one refused once.
+        let queued = queued_work(&records);
+        let queued_ids: Vec<&str> = queued.iter().map(|q| q.job.as_str()).collect();
+        assert_eq!(
+            queued_ids,
+            [
+                "20261001-000006-aaaa",
+                "20261001-000002-aaaa",
+                "20261001-000003-aaaa"
+            ]
+        );
+        assert!(queued.iter().all(|q| !q.read));
     }
 
     const REREAD_JOB: &str = "20261016-120000-bbbb";
