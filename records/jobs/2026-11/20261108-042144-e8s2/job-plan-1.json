@@ -1,0 +1,116 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261108-042144-e8s2",
+  "round": 1,
+  "at": "2026-12-14T12:49:24.227677073Z",
+  "invocation_seq": 2,
+  "approach": "No change: the format step the request asks for is already in the base commit, tested, and recorded in CHANGELOG.md. `crates/athena-core/src/run/format.rs:73-107` (`format_work_tree`) runs `cargo fmt --all` and then `cargo fmt --all --check` through `run_check`. `producer.rs:461` calls `format_stage` in `producer_loop` right after the report is parsed and before `snapshot.change_list()` at `producer.rs:469`. `format_stage` (`producer.rs:180-234`) calls `format::format_work_tree` at line 214. The candidate, the checks and the verifier come after the loop, so they see the formatted tree. The three acceptance tests are at `tests.rs:490`, `tests.rs:517` and `tests.rs:623`. CHANGELOG.md:639-651 has the entry, under `[Unreleased]` / Added (the only `##` heading is line 8). HISTORY.txt:798 shows the landing commit \"Run cargo fmt on the producer's work tree before checks and verifier\". The brief's \"Files:\" path under records/ is context only. No file is changed, so the existing records/ and docs/decisions.md entries stay unmodified.",
+  "decisions": [
+    {
+      "choice": "Plan no change and list no file.",
+      "reason": "Each criterion already holds in the base. The format step exists (format.rs:73-107). Its call at producer.rs:214 and 461 precedes the change list at producer.rs:469. The tests at tests.rs:490, 517 and 623 cover criteria 1 to 3. The CHANGELOG entry is at CHANGELOG.md:639. A producer edit would only add duplicate code or a duplicate entry. Exits of the already-landed stage: success (`Done`) and `Skipped` leave the tree as is, and `producer.rs:220` continues to `unmet_criteria` at line 465. `Unfixed` prints a `format` line at `producer.rs:216` and leaves the unparsable file in the tree. The configured fmt check then fails with rustfmt's text, as tests.rs:534-540 asserts. `Stopped` (kill switch or deadline) returns `Some(note)` at `producer.rs:215`, and `producer.rs:461-463` closes the job through `self.failure` with no check or verifier; tests.rs:681 covers it. An error from `run_check` propagates through `?` at `producer.rs:214`. An interrupt is the kill switch and is the same as `Stopped`. A hold cannot happen in this stage.",
+      "rejected": [
+        {
+          "option": "Re-implement or move the format call",
+          "why": "It already runs after every producer pass and before the change list, so there is nothing to fix."
+        },
+        {
+          "option": "Add a second CHANGELOG entry",
+          "why": "CHANGELOG.md:639-651 already records this change, and a duplicate would add noise."
+        },
+        {
+          "option": "Treat the records/ path in the request's Files line as a deliverable",
+          "why": "Records are never edited, and the brief says it is context only."
+        }
+      ]
+    }
+  ],
+  "files": [],
+  "steps": [
+    "Make no edit. Run the verifier demonstrations: the three named athena-core tests, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.",
+    "If a producer run is still needed, report `no_change` with outcome `already_done` and cite format.rs:73-107, producer.rs:214 and 461-469, tests.rs:490, 517 and 623, and CHANGELOG.md:639-651."
+  ],
+  "risks": [
+    {
+      "risk": "The base may fail one of the checks or tests (I only read the code and ran nothing), which would make this not a no-op.",
+      "mitigation": "The verifier runs the three named tests and the three configured checks, so a regression shows up. Nothing has been edited, so the base state stands as built. I did not run the tests; the evidence is code reading and HISTORY.txt:798."
+    },
+    {
+      "risk": "The brief lists four deliverables and a no-change plan edits none of them.",
+      "mitigation": "The expected deliverables are all existing files the brief says to modify. The critic should confirm that the evidence cited above (format.rs:73-107, producer.rs:214 and 461-469, tests.rs:490, 517 and 623, CHANGELOG.md:639-651) makes a change unnecessary."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Format step in the producer stage (unchanged)",
+      "dependent": "crates/athena-core/src/run/producer.rs:461 (producer_loop) and producer.rs:180 (format_stage)",
+      "kind": "code",
+      "test": "cargo test -p athena-core a_work_tree_without_cargo_toml_or_a_changed_rust_file_is_not_formatted",
+      "reason": "The plan edits no code, so every caller and mode that reaches `format_stage` behaves as it does today. The only caller is the producer loop (`producer_loop`, called at mod.rs:1907). Pinned-study jobs and trees with no Cargo.toml return early at producer.rs:187, and a change list with no live Rust file is skipped at format.rs:81."
+    },
+    {
+      "name": "fmt check and agent policy on cargo fmt",
+      "dependent": "The configured fmt check in athena.toml (`cargo fmt --all --check`) and the agent policy that denies `cargo fmt` without --check to agent roles",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-core an_unfixable_fmt_error_is_reported",
+      "reason": "Neither is touched, and both are out of scope. The format step is Athena code run through run_check (format.rs:91, 95), so the policy is unchanged and the check is not relaxed."
+    },
+    {
+      "name": "CHANGELOG entry for the format step",
+      "dependent": "CHANGELOG.md:639-651 and the admission rule `crate::admission::changelog_required` (producer.rs:474)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The entry exists and no file is changed, so the changelog rule has nothing to require. With no change list, `changelog_missing` is false (`!changes.is_empty()` at producer.rs:474)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Run the existing test. It writes a mis-formatted src/lib.rs into a temp crate, calls `format::format_work_tree`, and then runs the configured fmt check on the directory.",
+      "command": "cargo test -p athena-core a_misformatted_rust_file_is_rewritten",
+      "observes": "The test passes. The file is rewritten, and `cargo fmt --all --check` passes afterwards.",
+      "fails_without": "Without the `cargo fmt --all` run in format_work_tree (format.rs:91), src/lib.rs keeps its bad layout. The `assert_ne!(after, text)` at tests.rs:506 and the `check.passed` assertion at tests.rs:513 would fail.",
+      "seam": "Production entry point: `format::format_work_tree` (format.rs:73). Guards: Cargo.toml present, and a non-deleted .rs path in the change list. Fixture: `temp_crate` and `FmtUnit` (tests.rs:418, 438), with a real CheckContext passed in and a real cargo and rustfmt. Exists."
+    },
+    {
+      "criterion": 2,
+      "method": "Run the existing test. It writes `pub fn broken( {` to src/lib.rs, calls the format step, and then runs the configured fmt check.",
+      "command": "cargo test -p athena-core an_unfixable_fmt_error_is_reported",
+      "observes": "The test passes. The result is `Unfixed` with an `error` line, and the file is untouched. The configured fmt check fails with that same line in its output_tail.",
+      "fails_without": "Without the `--check` run in format_work_tree (format.rs:95) the result would not be `Unfixed`, so the `let ... else panic!` at tests.rs:523 fails. If the formatter hid parse errors, the configured check at tests.rs:535 would pass and fail the test.",
+      "seam": "Production entry point: `format::format_work_tree`, then `run_check` for the configured check (tests.rs:478-486). Fixture: the same temp_crate and FmtUnit. Exists."
+    },
+    {
+      "criterion": 3,
+      "method": "Run the existing end-to-end test. It runs `Athena::ask` and `go` on a fixture repo with a fake producer script that writes a badly laid-out src/lib.rs. The configured fmt check is the real `cargo fmt --all --check`.",
+      "command": "cargo test -p athena-core a_job_whose_only_defect_is_rustfmt_layout",
+      "observes": "The test passes. The job lands, the recorded candidate's change list is README.md and src/lib.rs, and `show_file` of the candidate commit equals the formatted text.",
+      "fails_without": "Without `format_stage` being called in producer_loop (producer.rs:461), the candidate commit would hold TWO_FNS_BADLY_LAID_OUT. The fmt check would fail and reject the job, and the `assert_eq!(held, TWO_FNS_FORMATTED)` at tests.rs:671 would fail.",
+      "seam": "Production entry point: `Athena::go` (reaches `producer_loop` and then `format_stage`). Fixture: `athena_with` with `also_writing(base_script(), ...)`, a fake agent script injected into the Athena under test, with real git and a real cargo fmt. Exists (tests.rs:622-678)."
+    },
+    {
+      "criterion": 4,
+      "method": "Content check by reading producer.rs. `format::format_work_tree` is called at line 214 inside `format_stage`. `format_stage` is called at line 461, before `snapshot.change_list()` at line 469. The replay, the candidate, the checks and the verifier come after the loop. The git log shows the commit that added it.",
+      "command": "git log --oneline -3 -- crates/athena-core/src/run/producer.rs",
+      "observes": "The latest producer.rs commit is the one titled \"Run cargo fmt on the producer's work tree before checks and verifier\" (HISTORY.txt:798), and the lines above are present in the file.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Run the three configured checks directly on the unchanged tree.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three exit 0.",
+      "fails_without": "A formatting, lint or test regression anywhere in the tree. With no file changed, the base already passes these checks.",
+      "seam": "Athena's configured fmt, clippy and test checks (the same three commands). Exists."
+    },
+    {
+      "criterion": 6,
+      "method": "Content check. CHANGELOG.md:639-651 holds the entry for the format step under `[Unreleased]` / Added, since the only `##` heading in the file is line 8. `git status` on the final tree shows no modified file, so records/ and docs/decisions.md are untouched.",
+      "command": "git status",
+      "observes": "A clean working tree. CHANGELOG.md still has the format step entry. No file under records/ or docs/ is modified.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "a717c644ed38c5596643f072adc1c0a7471183f194eccadbf9aaf6400492e7cf"
+}

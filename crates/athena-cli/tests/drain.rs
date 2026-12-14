@@ -9425,7 +9425,26 @@ mod parallel {
 
     #[test]
     fn jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget() {
-        // One job holds 0.2 + 1.0 while it works; a second would need 1.2 more, over 2.0 in all.
+        // One job holds 0.2 + 1.0 while it works; a second would need 1.2 more, over 1.7 in all. The second
+        // waits for the first, which leaves 0.8 spent (read 0.1, run 0.5, rating 0.2): another 1.2 is over
+        // 1.7 whatever else ends, so the run stops for the budget with one job landed.
+        let shared = Shared {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            run_ms: 300,
+            ..Shared::default()
+        };
+        let report = run_with(&shared, 2, 1.7);
+        assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "{:?}", shared.log());
+        assert_eq!(report.stop, Stop::BudgetSpent);
+        assert!(report.spent_usd <= 1.7, "{}", report.spent_usd);
+        assert_eq!(landed_jobs(&report).len(), 1);
+    }
+
+    #[test]
+    fn jobs_side_by_side_wait_for_each_others_caps_and_both_run_within_the_budget() {
+        // The same two jobs with 2.0: side by side they would hold 2.4, but one at a time each fits (1.2 each
+        // beside what the first spent, 0.8). The second waits for the first instead of ending the run.
         let shared = Shared {
             items: vec!["a", "b"],
             plan: independent(&["a", "b"]),
@@ -9434,9 +9453,222 @@ mod parallel {
         };
         let report = run_with(&shared, 2, 2.0);
         assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "{:?}", shared.log());
-        assert_eq!(report.stop, Stop::BudgetSpent);
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.notes);
+        assert_eq!(landed_jobs(&report), ["a", "b"]);
         assert!(report.spent_usd <= 2.0, "{}", report.spent_usd);
-        assert_eq!(landed_jobs(&report).len(), 1);
+    }
+
+    /// A stub world whose caps and costs are data, as the live ones are: the budget logic is the drain's.
+    /// Items listed in `refused` have every reading refused the way `RealSteps::read` gives it (a job is made,
+    /// with an error, and it is not runnable). Every call is logged.
+    #[derive(Default)]
+    struct Priced {
+        items: Vec<&'static str>,
+        plan: Vec<PlanEntry>,
+        caps: (f64, f64, f64),
+        read_cost: f64,
+        run_cost: f64,
+        rate_cost: f64,
+        read_ms: u64,
+        /// Runs of these jobs take this many milliseconds.
+        slow: Vec<(&'static str, u64)>,
+        refused: Vec<&'static str>,
+        /// Every run panics.
+        panicking: bool,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl Priced {
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+        fn count(&self, entry: &str) -> usize {
+            self.log().iter().filter(|e| *e == entry).count()
+        }
+        fn at(&self, entry: &str) -> usize {
+            self.log()
+                .iter()
+                .position(|e| e == entry)
+                .unwrap_or_else(|| panic!("{entry} is not in {:?}", self.log()))
+        }
+    }
+
+    impl Steps for Priced {
+        fn caps(&self) -> anyhow::Result<Caps> {
+            Ok(Caps {
+                read: self.caps.0,
+                run: self.caps.1,
+                rate: self.caps.2,
+            })
+        }
+        fn queue(&self) -> anyhow::Result<QueueView> {
+            Ok(QueueView {
+                items: self
+                    .items
+                    .iter()
+                    .map(|j| Item::queued(j, &format!("title of {j}")))
+                    .collect(),
+                plan: self.plan.clone(),
+                ..QueueView::default()
+            })
+        }
+        fn previous_rating(&self) -> Option<u8> {
+            None
+        }
+        fn approve(&self, _: &str) -> Approval {
+            Approval::default()
+        }
+        fn read(&self, what: ReadOf<'_>) -> Read {
+            let item = match what {
+                ReadOf::Queued(j) | ReadOf::Retry(j) => j.to_string(),
+            };
+            self.log.lock().unwrap().push(format!("read {item}"));
+            std::thread::sleep(Duration::from_millis(self.read_ms));
+            let refused = self.refused.contains(&item.as_str());
+            Read {
+                job: Some(item),
+                cost: self.read_cost,
+                runnable: !refused,
+                error: refused.then(|| "the reading broke a rule".to_string()),
+                held: false,
+            }
+        }
+        fn run(&self, job: &str) -> Run {
+            self.log.lock().unwrap().push(format!("start {job}"));
+            if self.panicking {
+                panic!("a run panics while it holds its cap");
+            }
+            if let Some((_, ms)) = self.slow.iter().find(|(j, _)| *j == job) {
+                std::thread::sleep(Duration::from_millis(*ms));
+            }
+            self.log.lock().unwrap().push(format!("end {job}"));
+            Run {
+                outcome: Some(OutcomeState::Landed),
+                cost: self.run_cost,
+                ..Run::default()
+            }
+        }
+        fn land(&self, job: &str) -> Landing {
+            self.log.lock().unwrap().push(format!("land {job}"));
+            Landing::Landed {
+                changed: vec!["README.md".into()],
+            }
+        }
+        fn check_page(&self) -> Check {
+            Check::pass("stub")
+        }
+        fn check_cap(&self) -> f64 {
+            0.0
+        }
+        fn rate(&self) -> Rate {
+            self.log.lock().unwrap().push("rate".into());
+            Rate {
+                rating: Some(2),
+                cost: self.rate_cost,
+                error: None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_reading_beside_a_running_job_does_not_end_the_run_as_budget_spent() {
+        // The live caps (athena.toml: read 2.00, run 50.00; rating 5.00) against a $100 budget with two
+        // workers. `stale`'s reading is refused each time; `ok` is a good item. While one worker reads
+        // `stale` it holds 52, so the other cannot start `ok` beside it (104 > 100) yet, though $1 is spent.
+        // It must wait, not end the run; `stale` is passed over and `ok` is read and run.
+        let steps = Priced {
+            items: vec!["stale", "ok"],
+            plan: independent(&["stale", "ok"]),
+            caps: (2.0, 50.0, 5.0),
+            read_cost: 0.1,
+            run_cost: 0.5,
+            rate_cost: 0.2,
+            read_ms: 100,
+            refused: vec!["stale"],
+            ..Priced::default()
+        };
+        let lines = Lines::default();
+        let report = drain::drain_concurrent(&steps, limits(100.0), &lines, 2).unwrap();
+        let log = steps.log();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?} {log:?}", report.notes);
+        assert!(report.spent_usd < 5.0, "{}", report.spent_usd);
+        assert_eq!(steps.count("read stale"), 2, "{log:?}");
+        assert_eq!(steps.count("read ok"), 1, "{log:?}");
+        assert_eq!(steps.count("start ok"), 1, "{log:?}");
+        assert_eq!(steps.count("start stale"), 0, "{log:?}");
+        assert_eq!(landed_jobs(&report), ["ok"]);
+        let unread = report
+            .jobs
+            .iter()
+            .filter(|j| j.item == "stale" && j.outcome == "not read")
+            .count();
+        assert_eq!(unread, 2, "{:?}", report.jobs);
+        let said = lines_of(&lines);
+        assert!(
+            said.iter()
+                .any(|l| l.starts_with("plan       stale passed over:") && l.contains("skipped")),
+            "{said:#?}"
+        );
+    }
+
+    #[test]
+    fn a_rating_waits_for_the_run_beside_it_when_only_that_cap_stands_in_the_way() {
+        // Two jobs side by side hold 11 each (22). b's run is slow. When a lands, 8.0 is spent and b still
+        // holds 10, so the rating's 5 does not fit beside it (23 > 22) but fits alone (13). It waits for b.
+        let steps = Priced {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            caps: (1.0, 10.0, 5.0),
+            read_cost: 0.5,
+            run_cost: 7.0,
+            rate_cost: 0.1,
+            read_ms: 50,
+            slow: vec![("b", 300)],
+            ..Priced::default()
+        };
+        let report = run_priced(&steps, 22.0);
+        let log = steps.log();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?} {log:?}", report.notes);
+        assert_eq!(landed_jobs(&report), ["a", "b"]);
+        assert!(steps.at("end b") < steps.at("rate"), "{log:?}");
+        assert_eq!(steps.count("rate"), 2, "{log:?}");
+        assert!(
+            (report.spent_usd - 15.2).abs() < 1e-9,
+            "{}",
+            report.spent_usd
+        );
+    }
+
+    #[test]
+    fn a_worker_that_panics_does_not_leave_a_waiting_sibling_hanging() {
+        // With 12 for two jobs of 11, the second waits for the first. The first's run panics while it holds
+        // its cap, which is never released: the waiting worker must be told, not wait for ever.
+        let steps = std::sync::Arc::new(Priced {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            caps: (1.0, 10.0, 5.0),
+            read_cost: 0.5,
+            run_cost: 7.0,
+            read_ms: 50,
+            panicking: true,
+            ..Priced::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let world = steps.clone();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drain::drain_concurrent(&*world, limits(12.0), &Quiet, 2).map(|r| r.stop)
+            }));
+            tx.send(outcome.is_err()).ok();
+        });
+        let panicked = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("the drain hung: {:?}", steps.log()));
+        assert!(panicked, "the panic ends the drain");
+    }
+
+    fn run_priced(steps: &Priced, budget: f64) -> drain::Report {
+        drain::drain_concurrent(steps, limits(budget), &Quiet, 2).unwrap()
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -9868,6 +10100,8 @@ mod rebase_recheck {
         cap: f64,
         /// Runs of these jobs take longer, so they pass after the others.
         slow: Vec<&'static str>,
+        /// How long a read takes, in milliseconds, so that jobs started together hold their caps together.
+        read_ms: u64,
         log: Mutex<Vec<String>>,
     }
 
@@ -9961,6 +10195,7 @@ mod rebase_recheck {
                 ReadOf::Queued(j) => j.to_string(),
                 ReadOf::Retry(j) => format!("{j}-retry"),
             };
+            std::thread::sleep(Duration::from_millis(self.read_ms));
             Read {
                 job: Some(job),
                 cost: 0.1,
@@ -10195,6 +10430,28 @@ mod rebase_recheck {
             "{said:#?}"
         );
         assert!(report.spent_usd <= 2.0, "{}", report.spent_usd);
+    }
+
+    #[test]
+    fn a_re_check_waits_for_the_run_beside_it_and_then_runs() {
+        // a and b run side by side; b's run is slow and holds 1.0. When a is landing, 0.7 is spent, so the
+        // re-check's 1.5 does not fit beside b's hold (3.2 > 3.0) but fits alone (2.2). It waits for b.
+        let steps = Rebasing {
+            cap: 1.5,
+            slow: vec!["b"],
+            read_ms: 50,
+            ..Rebasing::with(&["a", "b"])
+        }
+        .moves("a", &["src/a.rs"], &["src/a.rs"]);
+        let report = drain::drain_concurrent(&steps, limits(3.0), &Quiet, 2).unwrap();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", steps.log());
+        assert_eq!(report.landed, 2, "{:?}", steps.log());
+        assert_eq!(steps.reruns(), ["rerun a"], "{:?}", steps.log());
+        assert!(
+            steps.position("run b") < steps.position("rerun a"),
+            "{:?}",
+            steps.log()
+        );
     }
 
     #[test]
