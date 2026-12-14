@@ -1,0 +1,134 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261214-154913-p4c1",
+  "n": 1,
+  "at": "2026-12-14T15:50:08.739091101Z",
+  "invocation_seq": 2,
+  "base_commit": "ebd3396ce4f6bd93428c1592145b4a6740298015",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Exclude owner pauses from throughput medians and report them separately",
+  "summary": "Make Throughput::compute in throughput.rs exclude owner-pause time from per-stage minutes (or leave pause-spanning jobs out of the window median and the 'worsened' trigger), report excluded minutes separately in status and the review, and add a records test. Prior jobs 20261213-204035-y55k, 20261116-194859-vnxj and 20261213-161545-cqa3 are not continued; their work is out of scope.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Records test plus fmt, clippy, test criteria."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criterion runs status on real records against an independent range."
+    },
+    {
+      "id": "small",
+      "how": "Single file change plus changelog."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal: the throughput median and 'worsened' trigger should reflect pipeline time, not owner pauses; audience is the owner reading `athena status` and the throughput review.",
+    "Code survey: read crates/athena-core/src/status/throughput.rs (Throughput::compute, StageMinutes::median_of, THROUGHPUT_WINDOW, LandedJob) and its parent crates/athena-core/src/status.rs (via `use super::*`); the throughput review trigger reads the same median. No new record or data file is added, so no check_record_file/AnyRecord change is needed. Part of the file was clipped in the request, so the producer must read the rest.",
+    "Environment: the real-records check reads the evidence directory snapshot passed to `athena status --snapshot`, and history.json commit times; read-only, no push or network.",
+    "Pause data source: the owner's pause is derived from existing records (kill-switch/pause records and the BRIEF.md 2026-11-16 to 2026-12-13 pause); the producer finds the actual record source in the repository and uses it, and if no record exists, treats gaps over a threshold with no activity as the pause.",
+    "Prior jobs: 20261213-204035-y55k and 20261116-194859-vnxj are queued, unverified throughput design requests with no candidate or findings; this change does not implement their designs (landing-branch merge, parked CI waits) and leaves them untouched. Job 20261213-161545-cqa3 was rejected only because the unrelated xtask spec test failed on BRIEF.md headings (2026-11-16 to 2026-12-13 pause, Resume, drain budget stop) lacking requirement rows; its findings (reading-refusal hold, drain wait for caps, display, RULE_TEXTS) are not addressed here, and its seven candidate files (drain.rs, reading.rs, reading/surveys.rs, status.rs, display.rs, tests/drain.rs, CHANGELOG.md) are dropped except CHANGELOG.md, which this change also appends to. If xtask spec still fails on the base, that is pre-existing and separate.",
+    "No governance file (athena.toml, defaults.toml, workflows) needs changing."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-core/src/status/throughput.rs: Throughput::compute subtracts owner-pause minutes (kill switch on or a recorded pause) from each landed job's per-stage and total minutes, or marks jobs whose span covers a pause and leaves them out of the window median used by StageMinutes::median_of and the 'worsened' trigger; a diff line shows the exclusion.",
+      "kind": "content"
+    },
+    {
+      "text": "The excluded pause minutes are a separate field on Throughput, printed on its own line by the status text; the throughput review reads the same field. Check via diff in throughput.rs (and status.rs only if the review input lives there).",
+      "kind": "content"
+    },
+    {
+      "text": "A records test in crates/athena-core/src/status/throughput.rs (or its tests module) builds a job verified before a multi-week pause and landed after it, and asserts its landing and rebuild minutes (or its window membership) exclude the pause and that the excluded minutes are reported.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`: the new pause test passes and fails if the exclusion is removed; existing throughput tests still pass. Athena's recorded fmt, clippy and test checks on the final tree pass (D115).",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo run -p athena-cli -- status --snapshot <evidence directory>` on the real records: the printed landing-and-rebuild median for the newest 20 landings is within the expected range taken from the commit times in history.json (landing record timestamps against the job outcome times), a few to tens of minutes, not ~41000; and the printed median per landed job is far below 41058 minutes, with the Nov 16–Dec 13 pause (about 40,000 minutes) shown as separately excluded minutes. Real records, independent source: history.json commit times.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md records the change. No unrelated behavior changes; files outside the deliverables are untouched.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/status/throughput.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "Implementing the landing-branch redesign from job 20261213-204035-y55k or the parked CI waits from 20261116-194859-vnxj",
+    "Drain, reading-rule, reader brief and display changes from rejected job 20261213-161545-cqa3, and BRIEF.md/xtask spec requirement rows",
+    "Editing records/ or docs/decisions.md entries",
+    "Changes to athena.toml, defaults.toml or workflows"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.07,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2200.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6862745098039216,
+      "p_user_intervenes": 0.06111111111111111,
+      "cost_usd": {
+        "p10": 0.5555591782293884,
+        "p50": 1.5502357,
+        "p90": 6.684882587741673
+      },
+      "wall_time_s": {
+        "p10": 607.5678303220644,
+        "p50": 2214.10315541086,
+        "p90": 4613.016475107472
+      }
+    }
+  },
+  "departures": "Pause detection from records and the review trigger may span several files; slightly raised cost.",
+  "hard_reason": "It changes the throughput measure that triggers throughput reviews (a trigger rule that holds or queues work), so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
