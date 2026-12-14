@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261214-125330-zwk2",
+  "round": 1,
+  "at": "2026-12-14T13:03:31.181070754Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The same root cause is left at three other BudgetSpent sites, and the reason for leaving them is wrong.",
+      "evidence": "`rate` checks `st.budget.fits(self.caps.rate)` under the landing lock and returns Some(Stop::BudgetSpent) on failure (2602-2603). The source check does the same with check_cap (2643-2647). The re-check returns LandStep::Budget (1862-1869). `fits` counts `held` (371-373), so the caps that siblings hold while reading or running still end the run. With the live caps (a sibling holds up to 52 and the rate cap is verifier_usd 5.00, drain.rs:4598), a rating after about $43 spent stops the run while spend + 5 fits easily. The plan rejects a shared wait because it 'changes the tests at 5484, 5504, 7541 and 10174'. But 7541 uses `drain::drain` (tests/drain.rs:7550), 10174 uses drain_concurrent with 1 worker (10181), and the plan itself says 5484 and 5504 use one worker, so in_flight is 0 and a wait cannot change them. Waiting under the landing lock also cannot deadlock: the caps in flight belong to reads and runs, and to the pump, and none of them needs the landing lock to finish. Fix: Apply the same rule at the rate, source-check and re-check sites. Where `fits_alone(cap)` holds and `in_flight() > 0`, wait on `pause` (the landing lock may stay held; the waited-on calls do not need it). Return BudgetSpent / LandStep::Budget only on a real shortfall. Add a two-worker test in which a rating or re-check meets a sibling's held run cap with spend + cap under the budget. Alternatively, if you keep decision 2, word Stop::BudgetSpent, Stop::meaning and main.rs:278 so they say exactly which sites still count in-flight caps, and name this in the CHANGELOG as a known remaining instance. Otherwise criterion 4's rule that the docs match the behavior fails.",
+      "location": "Decision 2; drain.rs:2602-2603 (rate), 2643-2647 (source check), 1862-1869 (re-check)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 3 test never reaches the new wait code and passes on base.",
+      "evidence": "The test uses World caps of read 0.5 and run 1.0 (drain.rs:6544-6549) with limits(20.0). In the second batch, b and c each need 1.5, and 3.0 is far below 20, so no start check ever fails and the wait loop is never entered. The plan itself finds that every pump hold is released on base (3036-3085), so `held < 1e-9` and 'start c' both hold on base. The demonstration's 'fails without' case is hypothetical. Fix: Pick a budget where, after a's spend, read+run for both b and c does not fit side by side but one fits alone (for example spent_after_a + 1.5 <= budget < spent_after_a + 3.0). Then c (or b) must wait on the other's hold, and the test fails on base with BudgetSpent. Keep the `held` and 'start c' assertions.",
+      "location": "Demonstrations, criterion 3; drain.rs read_ahead_tests",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A panic in the read-ahead pump while it holds a cap can hang a waiting worker.",
+      "evidence": "The `crashed` flag is set only by a guard in `take_until_done`. The pump runs on its own scoped thread (2943), and its FlagOnDrop sets only `pump_gone` (3017-3020). If the pump panics between its hold (3036/3075) and its release, `held` stays above 0 and `fits_alone` stays true. The waiter then loops on `pause` and never sees `crashed`, so the scope never closes. Fix: Set `crashed` from the pump's drop guard as well when `std::thread::panicking()`, or put the panicking check into the existing `_gone` guard. Then exit the wait loop on it.",
+      "location": "Decision 3 / step 2; drain.rs:3015-3021, 3036-3085",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Editing the 2.0 budget away loses the case that shows the new behavior safely.",
+      "evidence": "At budget 2.0, a's whole job costs 0.8 and b needs 1.2, so under the fix b waits and then runs, with 1.6 spent. That is the direct proof that side-by-side jobs now both run without overspending. The plan only moves the budget to 1.7, which keeps the old stop. Fix: Keep the 1.7 variant as planned. Also add (or keep) the 2.0 case, asserting peak 1, both landed, stop QueueEmpty and spent <= 2.0.",
+      "location": "Step 7; tests/drain.rs:9427-9440",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A waiting worker does not poll the stop file.",
+      "evidence": "`stop_requested` is read only at job boundaries (drain.rs:1980). A worker waiting behind a long run (stage timeouts are 24 h, athena.toml:50) learns of drain-stop only after the running job ends. The plan accepts this as bounded. Fix: Optionally check `self.steps.stop_requested()` outside the state lock between pauses, so a waiter can end as Idle at once.",
+      "location": "Decision 4, exit (8)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot to check the plan. Its diagnosis holds. `Budget::fits` (drain.rs:371-373) counts `held`. `run_job`'s start check (1650) and post-read room check (1679) count caps that sibling workers hold. Failing the start check gives RunStep::Budget, then ItemEnd::Budget (2010), then set_stop(BudgetSpent) (2815-2820). The live config has max_concurrency 2 and caps of 2 + 50 (athena.toml:44,47,205). `RealSteps` keeps read_ahead 0 (694). The proposed wait loop, the new test in `mod parallel` and the edit to the test at 9427 all match the code: Shared's costs (0.1 read, 0.5 run, 0.2 rate, at tests/drain.rs:9044-9132) give the arithmetic the plan states. The weakness is decision 2. It leaves the rate (2602), source-check (2643) and re-check (1862) sites ending the run as BudgetSpent whenever a sibling's in-flight cap blocks them, even when spend plus that cap fits. That goes against the reading (\"only when spend plus the next call's cap really exceeds the budget\") and the root-cause default. It would also make the planned doc text false at those sites. The reason given for leaving them is wrong: the tests it names (5484, 5504, 7541, 10174) all run one worker, so a wait would not change them. Three smaller gaps: the criterion 3 test never reaches the new code and passes on base; a panic in the read-ahead pump is not covered by the `crashed` guard; and the edited 9427 test no longer pins the 2.0 case that the fix changes."
+}
