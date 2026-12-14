@@ -29,4 +29,6 @@ Non-Rust code is allowed only where it must exist. The same list is a named cons
 
 There is no `.gitleaks.toml`: secret-scan allow-list entries live in `athena.toml` and reach gitleaks
 through a configuration Athena generates. There are no committed JSON Schemas: they are generated from the
-Rust types at run time. The git hooks are symlinks to the `athena` binary, not scripts.
+Rust types at run time. The `pre-commit` and `commit-msg` hooks are symlinks to the `athena` binary, not
+scripts. The `pre-push` spec gate is a short script that setup generates from Rust (D192), so no shell file is
+committed.

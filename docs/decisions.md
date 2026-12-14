@@ -5731,3 +5731,42 @@ should replace those estimates with its figures.
   `producer_brief_says_how_the_verifier_checks_each_criterion` and `verifier_check_hint_matches_whole_phrases_only`)
   and `cargo test -p athena-core a_passing_attempt_stores_the_per_criterion_check_in_its_invocation_detail`. Not
   measured: how many past failures a hint would have prevented, and the size of the stored copy.
+
+## D192 · A pre-push gate runs the spec coverage tests when a push changes BRIEF.md or docs/spec.toml
+
+- **Case:** A hand edit to BRIEF.md with no matching docs/spec.toml entry broke the spec coverage tests
+  (`the_real_spec_covers_every_heading_and_addendum_of_the_brief` in `xtask/tests/spec.rs`) and got three jobs
+  rejected. The edit was a commit made outside a job, so neither the job checks nor the pre-commit and commit-msg hooks
+  of D18 looked at it, and the failure showed only when a later job ran the full test suite.
+- **Decision:** Amends D18. `cargo run -p xtask -- spec-gate` decides from git whether a push changes BRIEF.md or
+  docs/spec.toml. If not, it skips with one line. If so, it writes both files as they are at the pushed commit to a
+  temporary directory and runs the two coverage tests of `xtask/tests/spec.rs` on them (`ATHENA_SPEC_ROOT`), then names
+  each BRIEF.md heading or addendum with no docs/spec.toml requirement (`uncovered: ...` lines). `xtask setup` installs
+  `pre-push` as a small generated script that runs it with git's arguments and input, and CI on main runs the same
+  command with the base and head of the push. `pre-commit` and `commit-msg` stay symlinks to the adopted binary. The
+  `pre-push` script is the one hook that is not a link, and it is a convenience gate, not a backstop: it builds and runs
+  the working tree's xtask, which a commit can change, and `git push --no-verify` skips it; CI on main is the second
+  check and runs the commit's own code too. A foreign `pre-push` is still never overwritten without `--force`; a script
+  that carries the marker line is replaced, so a moved workspace is fixed by running setup again.
+- **Alternatives:**
+  - (a) Link `pre-push` to the `athena` binary with a new arm in `crates/athena-cli`: consistent with D18, but the arm
+    would only start cargo, it makes the adopted binary (rebuilt only by setup) spawn a build, and it widens the change
+    into the cli crate and the inputs of the adopted binary.
+  - (b) `core.hooksPath` to a committed hooks directory: replaces the person's own hooks directory and adds a tracked
+    shell file.
+  - (c) Copy the coverage rule into xtask: two copies of the rule that drift.
+  - (d) Run the whole `xtask/tests/spec.rs` on the working tree: judges unpushed edits and fails on tests that pin the
+    real content.
+- **Tradeoff:** There is shell in one hook, which D18 avoided. The gate judges the pushed commit's two files with the
+  working tree's rules. A working tree whose xtask does not build, a stale Cargo.lock or a moved workspace path makes the
+  hook fail and refuses every push, even one that touches neither file; `git push --no-verify` is the way around it.
+  The first push after a change builds xtask. CI on main fails its job but cannot block a merge by itself; that is a host
+  setting and out of scope.
+- **Reversal cost:** Low; remove `install_pre_push`, `hook_script` and `xtask/src/spec_gate.rs`, the CI step, and delete
+  `.git/hooks/pre-push`.
+- **Provenance:** Read: `xtask/src/main.rs` (`install_hooks`), `xtask/tests/spec.rs` (`coverage_gaps`, `check`),
+  `crates/athena-cli/src/hooks.rs`, `docs/decisions.md` D18, `.github/workflows/ci.yml` (the `history` job).
+  Ran: `cargo test -p xtask --test spec_gate` (refusal naming a heading and a dated addendum, the pass with a
+  mechanism-none entry, the skip, the zero and unknown base cases, the pre-push form) and `cargo test -p xtask --bin
+  xtask` (the install tests and one push through a local bare repository). Not measured: how often the gate refuses a
+  push, and how long the first push takes.

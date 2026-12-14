@@ -1,0 +1,409 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261108-042144-xyt5",
+  "round": 2,
+  "at": "2026-12-14T08:24:08.409419499Z",
+  "invocation_seq": 11,
+  "approach": "Same core design as round 1, revised for the seven findings. Add `xtask spec-gate`. For each pushed ref it decides from git whether BRIEF.md or docs/spec.toml changed. If neither did, it prints a skip line and exits 0. If one did, it extracts both files as they are at the pushed commit into a temp dir. It then runs the existing coverage tests `the_real_spec_passes` and `the_real_spec_covers_every_heading_and_addendum_of_the_brief` from xtask/tests/spec.rs with `ATHENA_SPEC_ROOT` pointing at that dir. The test's failure message lists one `uncovered: <heading|addendum> <name>` line per gap, and spec-gate prints those names, then the full output, and fails. `install_hooks` also writes a generated `pre-push` shim that runs `cargo run --quiet --locked --manifest-path <workspace>/Cargo.toml -p xtask -- spec-gate --pre-push \"$@\"`. A foreign pre-push is never overwritten without `--force`. CI gets one step as the LAST step of the existing `history` job, so a refusal hides no other step. setup.sh is unchanged: it already reaches `install_hooks` through `xtask setup`, and setup_one_command.rs:104-117 pins its single exec line.\n\nAnswers to the findings:\n- F1 (xtask/shard-timings.txt): kept, because it cannot be avoided. xtask/tests/spec_gate.rs is a deliverable and a new cargo test target, and `checked_in_timings_cover_every_workspace_test_unit` (xtask/tests/ci_shards.rs:411-421) asserts the file's units EQUAL the cargo-metadata oracle. Without the new line `cargo test` fails, so criterion 7 and 8 would fail. Putting the tests in an existing target would break the `cargo test -p xtask --test spec_gate` command of criteria 1-3.\n- F2 (docs/design/athena-v0.md), and F3: the shim reverses decision D18 (docs/decisions.md:467-479), so the plan records it. A new entry D192 amends D18 for this one xtask-owned pre-push shim and states the reason and reversal cost. docs/decision-links.toml gets the `[[link]]` that the D187 check requires. docs/non-rust-files.md:32 and docs/design/athena-v0.md (1408-1410, 1454-1455, 1470-1471) are corrected, since all of them would otherwise say the hooks are only symlinks. These docs are outside the listed deliverables but are the stated cost of the accepted script design; the other route (a symlink to the athena binary) edits crates/athena-cli, which is also outside the deliverables.\n- F4 (step order): the step is last in `history`, after the cache saves, with `!cancelled()`, so it also runs when `athena check --history` failed and nothing is skipped by it.\n- F5: in the `<old> <new>` (CI) form a zero or unresolvable old sha means run the check. `--not --remotes` is used only in the `--pre-push` form.\n- F6: the working-tree xtask limits go in the exit table and in the CHANGELOG.\n- F7: the end-to-end push test sets a hermetic git environment, asserts the hook ran, and the `xtask --bin xtask` timing is raised.",
+  "decisions": [
+    {
+      "choice": "Judge the pushed commit, not the working tree. Extract BRIEF.md and docs/spec.toml with `git show <sha>:<path>` into a temp dir and run only the two coverage tests of xtask/tests/spec.rs, with `ATHENA_SPEC_ROOT` set to that dir. Add the override to `root()` in spec.rs.",
+      "reason": "A pre-push hook sees a working tree that can differ from what is pushed. `root()` (xtask/tests/spec.rs:87-92) is compiled in from CARGO_MANIFEST_DIR. It is called only at spec.rs:95 (`real_spec`) and :100 (`real_brief`), which I confirmed by grep. So an override with the default unchanged cannot alter any other test. Only the two named tests run, because the others pin real content such as the exempt-heading list (spec.rs:326-345), and a user-edited brief would fail them for reasons unrelated to coverage. The coverage rule stays in one place.",
+      "rejected": [
+        {
+          "option": "Copy `coverage_gaps` and `check` into xtask/src",
+          "why": "Duplicates the rule so the two copies drift. xtask has no library target, so the test file cannot be imported."
+        },
+        {
+          "option": "Run `cargo test -p xtask --test spec` on the working tree",
+          "why": "It judges unpushed edits and fails on the content-pinning tests."
+        },
+        {
+          "option": "Inject a fake test runner in the integration tests",
+          "why": "The refusal would then be produced by the double, not by the real coverage test."
+        }
+      ]
+    },
+    {
+      "choice": "The pre-push hook is a short generated shell script written by `install_hooks`, with a marker comment line. It is recorded as a new decision D192 that Amends D18 for this one xtask-owned shim. pre-commit and commit-msg stay symlinks to the athena binary. docs/decisions.md gets D192 appended, docs/decision-links.toml gets `[[link]] older = \"D18\" newer = \"D192\" status = \"amended\"`, and docs/non-rust-files.md:32 and docs/design/athena-v0.md (1408-1410, 1454-1455, 1470-1471) are corrected.",
+      "reason": "D18 lists '(c) Hook scripts generated at setup' as a rejected alternative, with the tradeoff 'no shell in the hooks' (decisions.md:471-476), so writing the script without a new entry would reverse it silently. The accepted reading chose the script. D192 states that this is a convenience gate, not a backstop. athena-v0.md:1452-1455 says the hooks run the adopted binary that a commit cannot change. The shim instead runs the working tree's xtask, which a commit can change, and `git push --no-verify` bypasses it; CI on main is the second check but also runs the commit's own code. D192 is next after D191 (decisions.md:5690), has a `- **Provenance:**` bullet, and is appended at the end, as `decision_log_problems` (crates/athena-core/src/mirrors.rs:354-394) requires. No `[[governs]]` entry covers any file the plan touches (docs/decision-links.toml:196-201 governs only D08's two files), so the D156 gate does not fire, but the D187 check holds a job whose new `Amends D18` phrase has no link. The reason round 1 gave for rejecting the symlink route was wrong. A cli arm could run `cargo run -p xtask -- spec-gate` without parsing anything. The real reasons are these. It needs a new `pre-push` arm beside crates/athena-cli/src/main.rs:631 and in hooks.rs. It makes the adopted binary, which is rebuilt only by setup, spawn cargo. It edits a crate that is outside the deliverables and part of the athena-bin cache key (ci.yml:583). And the spec check must run the working tree's xtask either way.",
+      "rejected": [
+        {
+          "option": "Symlink pre-push to the athena binary with a new arm in crates/athena-cli",
+          "why": "It is consistent with D18 but widens the change into the cli crate and the adopted-binary build inputs. The arm would only shell out to cargo, so it gains nothing over the shim, and it contradicts the accepted reading."
+        },
+        {
+          "option": "Generate the script without a decision entry",
+          "why": "It reverses D18 and leaves three prose statements false (decisions.md:467, non-rust-files.md:32, athena-v0.md:1470)."
+        },
+        {
+          "option": "core.hooksPath to a committed hooks directory",
+          "why": "It would replace the user's own hooks directory and add a tracked shell file that the non-Rust allow-list (policy.rs:430) refuses."
+        }
+      ]
+    },
+    {
+      "choice": "Range decision per pushed ref, with different rules per input form. `--pre-push <remote> <url>` reads git's stdin lines `<local ref> <local sha> <remote ref> <remote sha>`. Non-zero remote sha: `git diff --no-renames -z --name-only <old> <new>`. Zero remote sha (a new branch): `git log --no-renames -z --name-only --format= <new> --not --remotes`. Zero local sha (a delete): skip. A new sha that does not peel to a commit: skip with a line. `<old> <new>` (the CI form): a zero old sha, or an old sha git cannot resolve (shallow clone, force push), runs the check. Distinct new shas are checked once.",
+      "reason": "Finding 5: in CI the history job fetches `main` into refs/remotes/origin/main at full depth (ci.yml:537-548), so on a push to main `git log <new> --not --remotes` would list nothing and silently skip a first push or a recreated branch. `--not --remotes` is therefore used only in the pre-push form, where it keeps a new branch from reporting BRIEF.md on every push because it diffed against the empty tree. A missing base fails safe by running the check. `-z --no-renames` makes paths exact, with no quoting and with the old path of a rename listed. `touches_spec` compares exact paths, so `docs/spec.toml.bak`, `x/BRIEF.md` and `brief.md` do not match. Athena's own git calls run with `core.hooksPath=/dev/null` (crates/athena-git/src/lib.rs:221), so its pushes never reach the hook. The input forms and their tests: the two stdin shapes, a delete line, a wrong field count, empty stdin and the zero sha are unit tests of `parse_pushed_refs`; the path forms are unit tests of `touches_spec`; an unknown old sha, a zero old sha in the CI form, and the pre-push form with real stdin are cases in xtask/tests/spec_gate.rs. This is not a reading check, so crates/athena-core/tests/refusal_corpus.rs gets no case.",
+      "rejected": [
+        {
+          "option": "Diff a new branch against the empty tree",
+          "why": "Every new-branch push would run the check."
+        },
+        {
+          "option": "Skip when the old commit is unknown",
+          "why": "An uncovered edit would pass after a force push."
+        },
+        {
+          "option": "Use `--not --remotes` in the CI form too",
+          "why": "It always skips in CI (finding 5)."
+        }
+      ]
+    },
+    {
+      "choice": "CI: one `run` step as the last step of the `history` job, after 'Save the target cache', named `spec-gate (BRIEF.md and docs/spec.toml coverage, main only)`, with `if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled()` and `env: BEFORE: ${{ github.event.before }}, AFTER: ${{ github.sha }}`. It runs `cargo run -p xtask -- spec-gate \"$BEFORE\" \"$AFTER\"`. No `uses:`, no cache step, no permissions change.",
+      "reason": "Finding 4: the step order in ci.yml is setup (604-605), `athena check --history` (606-607), then three cache saves (608-627) that have no `if: always()`. A gate step placed before them would skip the history check and the cache saves whenever it fails. Placing it last, with `!cancelled()` (a status function, so the implicit `success()` is not added), also runs it when the history check failed, so each result is reported. The step order is checked by policy.rs:805-829 (`tool_cache_problems` only needs the restores before 'Set up (pinned toolchain, gitleaks, athena)'), which a trailing step does not touch. The `history` job already has `timeout-minutes: 30` (ci.yml:535), full-depth checkout, the toolchain, registry and target restores (549-583) and setup, so no new job is needed. A new job would need its own restore block (policy.rs:849) and a timeout (ci_shards.rs:473). The command is written without `--locked` to match criterion 6's literal text; the same job just ran `./setup.sh --ci`, whose `cargo run --locked` (setup.sh:29) verified Cargo.lock. The `ci` job (ci.yml:494-496) needs only gate, fmt, clippy and test, and the required check name is `fmt, clippy, tests` (ci_shards.rs:499), so this step fails the `history` run on main but cannot block a merge. That is a host setting and out of scope.",
+      "rejected": [
+        {
+          "option": "Put the step right after setup, before `athena check --history`",
+          "why": "A refusal would skip the history check and the cache saves (finding 4)."
+        },
+        {
+          "option": "A new job",
+          "why": "It needs a restore block, a setup step and a timeout, and adds a required-check surface."
+        },
+        {
+          "option": "A step in the `ci` job",
+          "why": "`ci` has no checkout and only reads `needs` results."
+        }
+      ]
+    },
+    {
+      "choice": "Change the coverage test's failure message (spec.rs:323) to a header line plus one `uncovered: heading <h>` or `uncovered: addendum <h>` line per gap. spec-gate prints those lines, then the full test output.",
+      "reason": "The current Debug list `no requirement for: [..]` escapes quotes and joins names with commas, so parsing it back is fragile. The `gaps` strings already start with `heading ` or `addendum ` (spec.rs:302-305). Only the message text changes. The test name is cited by docs/enforcement.md and the message is read nowhere else. The rule and `coverage_gaps` are unchanged. A spec.rs test builds the message from a fake gap list and pins the line shape, and a spec_gate.rs test asserts the shape against the real coverage test.",
+      "rejected": [
+        {
+          "option": "Print the Debug list as it is",
+          "why": "Meets criterion 1 for plain headings, but a name with a quote is shown escaped and the long single line is hard to read."
+        },
+        {
+          "option": "Parse the Debug list",
+          "why": "A heading with a comma or a quote breaks it."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of `spec-gate` and its hook, one line per exit (see the reason).",
+      "reason": "(a) Skip: no pushed ref touches either file, or every ref is a delete or a non-commit; `spec_gate::command` prints `spec-gate: skipped ...` and returns Ok, so main.rs:61-62 exits 0 and the push or CI step goes on; it leaves nothing, and git or the runner reads the exit code next. (b) Pass: the nested tests succeed; it prints `spec-gate: ok <short sha>`, returns Ok, exit 0. (c) Refuse, uncovered sections: the nested tests fail with `uncovered:` lines; it prints `spec-gate: refused, <short sha>:`, each name and the note that each needs a docs/spec.toml requirement whose first source is that heading (mechanism none is allowed), then the full output, and returns Err, so main.rs:63-66 prints `error:` and exits 1; git aborts the push and the CI step fails. (d) Refuse, other spec failure (bad quote, missing field, the spec test does not build): the same path with no `uncovered:` lines, full output shown, exit 1. (e) Error before judging (git cannot run, BRIEF.md or docs/spec.toml missing at the commit including a commit that deletes one, temp dir cannot be made, cargo cannot start): Err naming the cause, exit 1, push refused. (f) Old sha unknown or zero in the CI form: not an error; it runs the check (fail-safe). (g) Bad arguments: `bail!` with the usage text, exit 1, as `site_command` does (main.rs:82). (h) Hold: cannot happen, because nothing is queued, retried or recorded. (i) Interrupt: SIGINT or kill ends the process, the hook exits non-zero and the push is aborted; a leftover temp dir under $TMPDIR is harmless because nothing reads it. (j) The shim itself (finding 6): `cargo run` builds the WORKING TREE's xtask and the nested test builds the working tree's spec.rs. So a push whose commits change spec.rs is judged by the local rules, and a working tree with xtask that does not compile, or a stale Cargo.lock (`--locked`), or a moved workspace path, makes cargo or sh exit non-zero and refuses EVERY push, even one that touches neither file. The message is cargo's or sh's own; `git push --no-verify` is the documented bypass, and the first run builds xtask (a slow first push). All of these go in the CHANGELOG limits. spec-gate reads only git objects, writes only a temp dir and no records, and never contacts a remote.",
+      "rejected": [
+        {
+          "option": "Make the shim fail open when xtask does not build",
+          "why": "It would let an uncovered edit through silently, which is the failure the request names. The repo's hooks fail closed (crates/athena-cli/src/hooks.rs:21-26)."
+        }
+      ]
+    },
+    {
+      "choice": "Install tests are unit tests in the `tests` module of xtask/src/main.rs. The end-to-end `git push` test is one of them and has a hermetic environment. The push command gets `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `-c core.hooksPath=<tmp>/.git/hooks`, no `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and no `GIT_CONFIG_*` variables, and git identity from GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL and the GIT_COMMITTER pair set to the word `tester` with no at-sign (the same trick as xtask/tests/fingerprint.rs:29). The test seeds the bare remote with `git push --no-verify`. It asserts the output holds a `spec-gate:` line (the hook ran), that a refused push leaves the remote ref at the base sha, and that the passing pushes move it. The `xtask --bin xtask` timing in shard-timings.txt is raised, and a line for `xtask --test spec_gate` is added; both figures are estimates until the producer measures them.",
+      "reason": "Finding 7: an inherited `core.hooksPath` would stop the hook from ever firing and the test would then fail for an environment reason, so the test pins it and checks that the hook ran. The end-to-end test needs `install_pre_push`, and xtask has no library target, so an integration test in xtask/tests cannot call it. The test stays in main.rs. Its nested cargo runs make the unit slower than the recorded 5.00 s (shard-timings.txt:78). The producer measures `cargo test -p xtask --bin xtask` and writes the rounded-up wall seconds. The scan crates/athena-testkit/tests/no_in_process_exec_writes.rs reads xtask/{src,tests} and flags test code that calls `set_permissions(`, `from_mode(`, `set_executable(` or a wrapper of those. `set_executable` (main.rs:833-837) is such a wrapper. So the new tests call only `install_hooks` and `install_pre_push`, read the mode with `.mode()` (no argument, which is allowed), and write the foreign hook with `athena_testkit::write_executable` (used at main.rs:861). `install_pre_push` has no octal literal and no `+x` text in its body, so it is not a wrapper. The hook file is written in-process and then executed by git, the shape that can fail with ETXTBSY if another test thread forks during the write. The push test therefore re-runs a push once, only when its stderr contains `Text file busy`; the repo already tolerates this class (`retry_busy`, main.rs:139-166).",
+      "rejected": [
+        {
+          "option": "Move the push test into xtask/tests/spec_gate.rs with a copy of the script",
+          "why": "The script would then be a double, not the production script the install writes."
+        },
+        {
+          "option": "Add an `xtask install-hook` subcommand so an integration test can install the hook",
+          "why": "New command surface that nobody asked for."
+        },
+        {
+          "option": "Run the hook script directly as `sh <hook>` instead of through git",
+          "why": "It would not show that git calls the hook with those arguments and stdin."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "xtask/src/spec_gate.rs",
+      "action": "create",
+      "purpose": "The `spec-gate` command: pure `touches_spec`, `parse_pushed_refs`, `parse_name_list` (NUL-separated), `uncovered` and `hook_script(workspace)` (with the marker line), and `command`, which decides per pushed ref from git, extracts the two files at the pushed commit and runs the two spec tests with ATHENA_SPEC_ROOT. Unit tests for the pure functions.",
+      "governance": false,
+      "exists": false
+    },
+    {
+      "path": "xtask/src/main.rs",
+      "action": "modify",
+      "purpose": "`mod spec_gate;`, the `Some(\"spec-gate\")` match arm, usage text and header-doc bullet, `install_pre_push(hooks, workspace, force)` called from `install_hooks` after the symlink loop, and the unit tests of criterion 4 including the end-to-end push test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "xtask/tests/spec.rs",
+      "action": "modify",
+      "purpose": "`root()` honours `ATHENA_SPEC_ROOT`; the coverage failure lists `uncovered: heading|addendum <name>` lines; one test pins the message shape. Rules and the real-spec tests unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "xtask/tests/spec_gate.rs",
+      "action": "create",
+      "purpose": "Integration tests on temporary git repositories for criteria 1 to 3: refusal naming a heading and a dated addendum, the pass with a mechanism-none entry, the skip, the zero and unknown old sha cases, and the `--pre-push` stdin form.",
+      "governance": false,
+      "exists": false
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "action": "modify",
+      "purpose": "One last step in the `history` job: spec-gate on a push to main. A governance file, allowed because the brief lists it.",
+      "governance": true,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "An Added entry in [Unreleased] for the pre-push and CI spec gate, with its limits.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "xtask/shard-timings.txt",
+      "action": "modify",
+      "purpose": "Add the line `xtask --test spec_gate <seconds>` and raise `xtask --bin xtask`; required by ci_shards.rs:411-421 for the new test target (finding 1). Not a listed deliverable.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D192, which amends D18 for the generated pre-push shim, with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet. Append only; no existing entry changes. Not a listed deliverable (finding 3).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add `[[link]] older = \"D18\" newer = \"D192\" status = \"amended\"` with a comment, which the D187 check and the backtest require. Not a listed deliverable (finding 3).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/non-rust-files.md",
+      "action": "modify",
+      "purpose": "Line 32: pre-commit and commit-msg are symlinks to the athena binary; the pre-push spec gate is a script generated at setup (D192). Not a listed deliverable (finding 3).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/athena-v0.md",
+      "action": "modify",
+      "purpose": "Lines 1408-1410 (setup also writes the pre-push spec gate; a foreign pre-push is left alone without --force), 1454-1455 (the pre-push gate is the exception to 'run the adopted binary') and 1470-1471 (hooks are symlinks except the generated pre-push). Not a listed deliverable (findings 2 and 3).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Create xtask/src/spec_gate.rs. Constants: `SPEC_FILES = [\"BRIEF.md\", \"docs/spec.toml\"]` and a zero-sha test (all characters `0`). Pure functions: `touches_spec(&[String]) -> bool` (exact path equality); `parse_name_list(&str) -> Vec<String>` (split on NUL); `parse_pushed_refs(&str) -> Vec<PushedRef { local_sha, remote_sha }>` (four fields per line; skip a blank line, a wrong field count and a zero local sha); `uncovered(&str) -> Vec<String>` (lines that start with `uncovered: ` after trimming leading space); `hook_script(workspace: &Path) -> Result<String>`: `#!/bin/sh`, a marker comment line naming `xtask setup` and D192, the PATH line `if ! command -v cargo ... PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\"` as setup.sh:9-11 does, then `exec cargo run --quiet --locked --manifest-path '<workspace>/Cargo.toml' -p xtask -- spec-gate --pre-push \"$@\"`; it is an error if the path holds a single quote or a newline. `command(args: &[String], workspace: &Path) -> Result<()>` handles `<old> <new>` (CI form) and `--pre-push <remote> <url>` (stdin) and bails with the usage text on any other form. It finds the repo with `git rev-parse --show-toplevel` and runs git there, so an inherited GIT_DIR does not matter. Per decision 3: a non-zero old sha uses `git diff --no-renames -z --name-only <old> <new>`; a zero old sha uses `git log --no-renames -z --name-only --format= <new> --not --remotes` in the pre-push form and means run-the-check in the CI form; an old sha git cannot resolve means run the check. Per distinct new sha that needs the check, `git show <sha>:<path>` for both files into `tempfile::tempdir()` (an error that names a file missing at the commit), then `cargo test --locked -p xtask --test spec -- --exact the_real_spec_passes the_real_spec_covers_every_heading_and_addendum_of_the_brief` with `current_dir(workspace)` and `ATHENA_SPEC_ROOT=<dir>`, output captured. On failure print `spec-gate: refused, <short sha>:`, each uncovered name, the note that each needs a docs/spec.toml requirement whose first source is that heading (mechanism none is allowed), then the full output, and return Err. On pass print `spec-gate: ok <short sha>`; on skip print `spec-gate: skipped, no pushed commit touches BRIEF.md or docs/spec.toml`. Add unit tests for every pure function and each input form named in decision 3. Keep the `uncovered` and `hook_script` tests free of mode calls, because the no_in_process_exec_writes scan reads test code after the first `#[cfg(test)]` line.",
+    "Edit xtask/tests/spec.rs: `root()` returns `ATHENA_SPEC_ROOT` as a path when it is set and non-empty, else the compiled-in parent. Replace the assertion at line 323 with a message built by a small helper: a header line `no requirement for these BRIEF.md sections (each needs a docs/spec.toml requirement whose first source names it):` followed by one `uncovered: <gap>` line per gap, each `<gap>` being the existing `heading ...` or `addendum ...` string. Add a test that builds the message for a fake gap list and checks the `uncovered: addendum 2026-12-14: x` shape. Do not touch `coverage_gaps`, `check`, the exempt-heading test or any real-spec test.",
+    "Edit xtask/src/main.rs: add `mod spec_gate;`, the arm `Some(\"spec-gate\") => spec_gate::command(&args[1..], &repo_root())`, a usage line (in the usage text at main.rs:53 and as a `SPEC_GATE_USAGE` const exposed by spec_gate) and a header-doc bullet. Add `install_pre_push(hooks: &Path, workspace: &Path, force: bool) -> Result<()>` above `mod tests`. It builds the script with `spec_gate::hook_script`. It prints `pre-push: already installed` when the file's bytes equal it. For a different existing file that does not carry the marker line it bails with the existing wording (`<path> exists and is not Athena's; leaving it alone. Re-run with --force to replace it`) unless `force`. It replaces a file that carries the marker line (a moved workspace) or any file when `force`. It writes with `std::fs::write` and `set_executable` and prints `pre-push -> spec-gate`. Call it from `install_hooks` after the symlink loop with `root` as the workspace. Keep octal literals and `+x` text out of both install functions.",
+    "Add the criterion 4 unit tests to the `tests` module of main.rs (decision 7): install and mode, re-run no-op, foreign hook kept and `--force` replaces it, a marker script with another workspace path is rewritten, and the end-to-end push test through a local bare repository with the hermetic environment. The foreign hook is written with `athena_testkit::write_executable`; modes are read with `.mode()`. A push that fails with `Text file busy` is re-run once.",
+    "Create xtask/tests/spec_gate.rs with a helper that builds a temp repo from copies of the real BRIEF.md and docs/spec.toml (read from the parent of CARGO_MANIFEST_DIR), commits with the hermetic git environment of decision 7, and runs `env!(\"CARGO_BIN_EXE_xtask\")` with the temp repo as cwd. Tests: `refuses_a_new_brief_heading_with_no_spec_entry`, `refuses_a_new_dated_addendum_with_no_spec_entry`, `the_refusal_names_only_the_uncovered_sections`, `passes_when_the_new_section_has_a_spec_entry_with_mechanism_none` (with its control), `skips_a_range_that_touches_neither_file` (with its control), `a_zero_old_sha_in_the_ci_form_runs_the_check`, `an_unknown_old_sha_runs_the_check`, `the_pre_push_form_reads_ref_lines_from_stdin` (including a delete line that skips). Run `cargo test -p xtask --test spec_gate` early; if the nested cargo run waits on the target-directory lock, give the nested run its own CARGO_TARGET_DIR under the temp directory.",
+    "Edit .github/workflows/ci.yml: after the last step of the `history` job ('Save the target cache (default branch only)', ci.yml:622-627) add the step `spec-gate (BRIEF.md and docs/spec.toml coverage, main only)` with `if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled()`, `env` of `BEFORE: ${{ github.event.before }}` and `AFTER: ${{ github.sha }}`, and `run: cargo run -p xtask -- spec-gate \"$BEFORE\" \"$AFTER\"`. Add a comment saying why it is last and that it makes no write. Do not add an action, a cache step or a permissions line.",
+    "Edit xtask/shard-timings.txt: add `xtask --test spec_gate <seconds>` after the `xtask --test spec` line (line 85) and raise `xtask --bin xtask` (line 78). Measure each with a run of `cargo test -p xtask --test spec_gate` and `cargo test -p xtask --bin xtask`, round up the wall seconds, and keep the `<unit> <seconds>` two-decimal format.",
+    "Write the docs. Append `## D192 · ...` to docs/decisions.md after D191. The Decision bullet starts `Amends D18.` and says: pre-commit and commit-msg stay symlinks; pre-push is a generated script that runs the working tree's xtask; this is a convenience gate and not a backstop; and a foreign hook is still never overwritten. The entry has Case (the hand edit that got three jobs rejected), Alternatives (the cli symlink route and why it was not taken, core.hooksPath, a committed shim), Tradeoff (shell in a hook, working-tree code, `--no-verify`, a failing build refuses every push), Reversal cost (low: remove `install_pre_push` and `hook_script` and delete `.git/hooks/pre-push`) and a `- **Provenance:**` bullet that lists what was read and run. Add the D18 to D192 `[[link]]` to docs/decision-links.toml. Edit docs/non-rust-files.md:32 and docs/design/athena-v0.md at the lines named in files, wrapped as the file wraps. Avoid the words listed at xtask/tests/policy.rs:88-117.",
+    "Add the CHANGELOG.md entry under the first `### Added` of `[Unreleased]`, as criterion 9 describes, with the failure, root cause, fix, every limit of decision 6 (j), the host fact that CI on main cannot block a merge by itself, the tests by name, and 'D192 amends D18'.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked`. Also run these by name and read them: `cargo test -p xtask --test policy`, `cargo test -p xtask --test ci_shards`, `cargo test -p xtask --test spec`, `cargo test -p xtask --test setup_one_command`, `cargo test -p xtask --test setup_repeatable`, `cargo test -p athena-testkit --test no_in_process_exec_writes`, `cargo test -p athena-cli --test backtest` and `cargo test -p athena-core --test refusal_corpus`."
+  ],
+  "risks": [
+    {
+      "risk": "The integration and push tests run `cargo run` and `cargo test` inside a `cargo test` process, which could wait on the target-directory lock or be slow.",
+      "mitigation": "Cargo releases its build lock before it runs a test binary, and xtask already runs cargo as a child (main.rs:808-830). The nested call uses the same target dir and compiles only spec.rs. The producer runs `cargo test -p xtask --test spec_gate` early; if it waits, the nested run gets its own CARGO_TARGET_DIR. The timings in shard-timings.txt are raised to measured values."
+    },
+    {
+      "risk": "The shim builds and runs the working tree's xtask, so a tree that does not compile, a stale Cargo.lock (`--locked`) or a moved workspace path refuses every push, even one that touches neither file. The first push also pays a build.",
+      "mitigation": "This is deliberate (fail closed, as the repo's hooks do, crates/athena-cli/src/hooks.rs:21-26). It is recorded in D192, the exit table and the CHANGELOG, and `git push --no-verify` is the documented bypass. Re-running setup rewrites a moved workspace path, because a script with Athena's marker line is replaced when its bytes differ."
+    },
+    {
+      "risk": "The hook environment may not have cargo on PATH.",
+      "mitigation": "The script adds `${CARGO_HOME:-$HOME/.cargo}/bin` first, as setup.sh:9-11 does. If cargo is still missing, sh prints its own error and the push is refused."
+    },
+    {
+      "risk": "The end-to-end push test could fail for an environment reason (an inherited hooksPath, global git config or GIT_* variables), or with ETXTBSY because the hook file is written in-process and run by git.",
+      "mitigation": "The hermetic environment of decision 7, an assertion that a `spec-gate:` line appears, and one re-run only on `Text file busy`. The foreign hook is written with the testkit helper so the exec-write scan stays green."
+    },
+    {
+      "risk": "A parallel job could also append D192 to docs/decisions.md.",
+      "mitigation": "The `DecisionEntries` rule (crates/athena-core/src/mirrors.rs:354-394) names the id the entry must have at the base. The producer reads the last entry of the snapshot; if it is not D191, the producer uses the next id and updates the link and every mention."
+    },
+    {
+      "risk": "The `uncovered:` lines depend on the spec test's message format.",
+      "mitigation": "Only the message header and the gap lines change in spec.rs. One spec.rs test pins the shape, and spec_gate.rs asserts it against the real coverage test, so a later change to the message fails both."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`root()` in xtask/tests/spec.rs honours ATHENA_SPEC_ROOT, and the coverage failure message at spec.rs:323",
+      "dependent": "xtask/tests/spec.rs: `real_spec` (line 95) and `real_brief` (line 100), the only callers of `root()` (grep of the file), and so every real-spec test; docs/enforcement.md, which cites the coverage test by name",
+      "kind": "code",
+      "test": "cargo test -p xtask --test spec",
+      "reason": "With the variable unset (every existing run) `root()` returns the same parent directory as before. The message text is read by no other file; docs/enforcement.md names the test, not the message."
+    },
+    {
+      "name": "`install_hooks` also installs `pre-push` (new `install_pre_push`)",
+      "dependent": "xtask/src/main.rs `setup` (main.rs:236-237, the only caller); xtask/tests/setup_one_command.rs:162 and xtask/tests/setup_repeatable.rs:203 (both read main.rs for the text `already installed`, which stays); `--ci` setup returns before the hooks (main.rs:231-234)",
+      "kind": "code",
+      "test": "cargo test -p xtask --bin xtask; cargo test -p xtask --test setup_one_command; cargo test -p xtask --test setup_repeatable",
+      "reason": "The loop for pre-commit and commit-msg (main.rs:627-647) keeps its behavior. CI runners never get the hook because `--ci` skips step 6."
+    },
+    {
+      "name": "The name `install_hooks`",
+      "dependent": "crates/athena-cli/tests/binary.rs:16 `install_hooks(fx)`",
+      "kind": "code",
+      "test": null,
+      "reason": "A separate helper in another crate that symlinks pre-commit and commit-msg into a fixture. xtask has no library target, so that helper cannot call the xtask function, and it is unaffected."
+    },
+    {
+      "name": "Athena's own git calls and the athena binary's hook dispatch",
+      "dependent": "crates/athena-git/src/lib.rs:221 (`core.hooksPath=/dev/null`) and the other hooksPath sites (crates/athena-core/src/nested.rs:81, crates/athena-core/src/store.rs:837); crates/athena-cli/src/main.rs:631 (dispatch of pre-commit and commit-msg by binary name) and crates/athena-cli/src/hooks.rs:33-42",
+      "kind": "code",
+      "test": null,
+      "reason": "Athena's pushes and commits run with hooks disabled, so a job's push never reaches the shim. The shim is a script and not a link to the athena binary, so the dispatch never sees it and crates/ is not edited."
+    },
+    {
+      "name": "The no-shell claim of D18 and the three prose statements that repeat it",
+      "dependent": "docs/decisions.md D18 (467-480); docs/non-rust-files.md:32; docs/design/athena-v0.md:1408-1410, 1454-1455 and 1470-1471 (row 1014 names only pre-commit and commit-msg, which stay symlinks, so it is not edited)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test backtest",
+      "reason": "All of them are updated by this plan: D192 amends D18 (the original D18 text is not edited, since the log is append-only), non-rust-files.md:32 and athena-v0.md say the pre-commit and commit-msg hooks are symlinks and the pre-push spec gate is a generated script. docs/spec.toml:2305 only quotes that setup's hooks step is not covered by a test, and it is unchanged."
+    },
+    {
+      "name": "The new decision entry D192 and its link",
+      "dependent": "crates/athena-core/src/mirrors.rs:354-394 `decision_log_problems` (the id one greater than the highest, here D192 after D191 at decisions.md:5690, and a `- **Provenance:**` bullet); the D187 `link_problems` check in crates/athena-core/src/run/checks.rs (a phrase the change adds must have a link); crates/athena-cli/tests/backtest.rs:114 and 183 (condition (a) against docs/decision-links.toml); crates/athena-core/tests/refusal_corpus.rs:1534, 2071 and 3588-3603 and crates/athena-core/src/reading.rs:7916 and 9738, which read the log by splitting at the headings of D164, D166 and D190",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test backtest; cargo test -p athena-core --test refusal_corpus; cargo test -p athena-core mirrors",
+      "reason": "D192 is appended after D191, so the text after those earlier headings changes only by an added tail, and no needle the readers look for moves. The `[[link]]` older D18, newer D192, status amended makes the phrase `Amends D18` resolve."
+    },
+    {
+      "name": "A new cargo test target, xtask/tests/spec_gate.rs, and a slower `xtask --bin xtask` unit",
+      "dependent": "xtask/tests/ci_shards.rs `checked_in_timings_cover_every_workspace_test_unit` (lines 410-421: the file's units must EQUAL the oracle built from `cargo metadata`, ci_shards.rs:118-166) and the shard splitter that reads xtask/shard-timings.txt",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test ci_shards",
+      "reason": "The plan adds `xtask --test spec_gate <seconds>` and raises `xtask --bin xtask` (shard-timings.txt:78 is 5.00); both figures are estimates until measured. Seconds only balance the six shards; the equality test checks the unit names."
+    },
+    {
+      "name": "The `history` job's step list in .github/workflows/ci.yml",
+      "dependent": "xtask/tests/policy.rs `every_action_is_pinned_by_a_full_commit_sha` (line 1168), `every_job_restores_the_tool_caches_before_it_runs_the_setup_step` (849; `tool_cache_problems` 805-829) and `athena_bin_keys_cover_every_compiled_in_file` (1095); xtask/tests/ci_shards.rs `check_jobs` (462), `check_required_name` (502) and the `ci` job's `needs`",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test policy; cargo test -p xtask --test ci_shards",
+      "reason": "One `run` step is added at the end of the job, with no `uses:`, no cache step and no change to the job list. The restore-before-setup rule looks only at positions up to the setup step. The athena-bin key already hashes `xtask/**` (ci.yml:583), which covers the new xtask files. The job keeps its timeout (ci.yml:535), the `ci` job's needs are unchanged, and the `ci` job does not need `history`."
+    },
+    {
+      "name": "The required status check on main",
+      "dependent": "Branch protection of the host: the required name `fmt, clippy, tests` (xtask/tests/ci_shards.rs:499) is carried by the `ci` job, which does not need the `history` job",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The new step fails the `history` run on a push to main but does not change which checks block a merge; server-side enforcement is out of scope. Whether `history` is also required is a host fact (see open_questions)."
+    },
+    {
+      "name": "In-process executable writes in test code",
+      "dependent": "crates/athena-testkit/tests/no_in_process_exec_writes.rs, which scans xtask/{src,tests} for test code that calls `set_permissions(`, `from_mode(`, `set_executable(` or a wrapper of those (`set_executable` at xtask/src/main.rs:833-837 is one); the same scan counts the new code after the first `#[cfg(test)]` line of main.rs and spec_gate.rs as test code",
+      "kind": "rule",
+      "test": "cargo test -p athena-testkit --test no_in_process_exec_writes",
+      "reason": "The new tests call `install_hooks` and `install_pre_push` only, read modes with `.mode()` and write the foreign hook with `athena_testkit::write_executable`. The production install functions have no octal literal or `+x` text, so they are not wrappers."
+    },
+    {
+      "name": "Wording in new and edited tracked files",
+      "dependent": "xtask/tests/policy.rs boundary scan (`boundary_words` at lines 88-117, whole-word and case-insensitive, over every tracked file including CHANGELOG.md and the docs), the `[personal_data]` allow-list in athena.toml, and `every_tracked_file_is_rust_or_data_or_an_allowed_exception` (line 465)",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test policy",
+      "reason": "The producer keeps the listed words out of code, comments, tests, docs and the changelog, writes no email-like text (the test identity is the word `tester`), and keeps the hook script as generated text inside Rust, so no tracked file has a shell extension or a `#!` first line. The producer runs the policy test before finishing."
+    },
+    {
+      "name": "The `[Unreleased]` section of CHANGELOG.md",
+      "dependent": "crates/athena-core/src/reading.rs:7927-7950 (finds the Unreleased item for the defined-terms check by its text) and crates/athena-cli/tests/lifecycle.rs:2885-2899 (checks the changelog names `mistake`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core reading",
+      "reason": "The new item is appended inside the existing Added list and does not hold the searched text, and no existing item is edited."
+    },
+    {
+      "name": "BRIEF.md, docs/spec.toml and setup.sh stay as they are",
+      "dependent": "xtask/tests/spec.rs (coverage of the real files); xtask/tests/setup_one_command.rs:104-117 and setup_repeatable.rs:158-169 (setup.sh has one locked exec line); crates/athena-core/src/hestia.rs `spec_review`, which queues a request for a `mechanism = \"none\"` requirement",
+      "kind": "code",
+      "test": "cargo test -p xtask --test spec; cargo test -p xtask --test setup_one_command",
+      "reason": "The change adds no BRIEF.md heading, so the real spec stays covered. A mechanism-none requirement exists only in temp repositories made by the tests, never in docs/spec.toml, so `spec_review` sees nothing new."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Integration tests `refuses_a_new_brief_heading_with_no_spec_entry`, `refuses_a_new_dated_addendum_with_no_spec_entry` and `the_refusal_names_only_the_uncovered_sections`. Each builds a temporary git repository (tempfile) that holds copies of the real BRIEF.md and docs/spec.toml and commits them as the base. The head commit appends `## Zeta pre-push probe` with body text (or the dated addendum `## 2026-12-14: Zeta probe addendum` with body text) to BRIEF.md. The test runs the xtask binary (`env!(\"CARGO_BIN_EXE_xtask\")`) as `spec-gate <base> <head>` with the temp repo as cwd, and a variant of the same case through `spec-gate --pre-push origin url` with git's stdin line.",
+      "command": "cargo test -p xtask --test spec_gate",
+      "observes": "Exit status 1 and output containing `uncovered: heading Zeta pre-push probe` (and `uncovered: addendum 2026-12-14: Zeta probe addendum`), and no real BRIEF.md heading in the `uncovered:` lines. The same output comes from the nested real coverage test, not from a double.",
+      "fails_without": "Without the gate, `spec-gate` does not exist or exits 0 on a range that adds an uncovered heading. If `ATHENA_SPEC_ROOT` were ignored, the nested test would read the real, unchanged files and pass, so the exit would be 0. If the `uncovered:` lines were missing, the output would not name the heading.",
+      "seam": "Production entry point: `xtask spec-gate <old> <new>` and `spec-gate --pre-push <remote> <url>` (`spec_gate::command`, registered in the main.rs match), run as a child process of the test. Preconditions: git and cargo on PATH; the nested `cargo test --locked -p xtask --test spec` runs in the real workspace (`repo_root()`, main.rs:105-110) and finds its registry and target cache. Fixture: a temp git repo with identity from GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL and the GIT_COMMITTER pair set to `tester`, and GIT_CONFIG_GLOBAL=/dev/null. It reaches the spec tests only through the `ATHENA_SPEC_ROOT` override that spec-gate sets, added by plan steps 1 and 2. There is no double: the logic under test is the real spec test. The xtask binary, the fixture and the override do not exist today."
+    },
+    {
+      "criterion": 2,
+      "method": "Integration test `passes_when_the_new_section_has_a_spec_entry_with_mechanism_none`. It uses the same fixture and BRIEF.md edit as criterion 1. A negative control comes first: `spec-gate <base> <head-without-entry>` is refused. The head commit then also appends to docs/spec.toml a `[[requirement]]` with a new id, kind `requirement`, status `active`, `mechanism = \"none\"`, an owner of `Athena` and a measure ending `status: not shown`, plus a `[[requirement.source]]` whose heading is the new heading and whose quote is verbatim from its body text. The test runs `spec-gate <base> <head>`. The producer copies the field names and the kind and status values from an existing requirement in docs/spec.toml.",
+      "command": "cargo test -p xtask --test spec_gate",
+      "observes": "The control is refused with the heading named. The same BRIEF.md edit plus the entry exits 0 with a line starting `spec-gate: ok`.",
+      "fails_without": "If spec-gate read the base commit's or the working tree's docs/spec.toml instead of the pushed commit's blob, the second run would still be refused. If the nested spec test rejected `mechanism = \"none\"`, the run would exit 1.",
+      "seam": "Same entry point, fixture and `ATHENA_SPEC_ROOT` override as criterion 1. The spec.toml text is appended by the test code from a literal. No double; the entry is checked by the real `check` of spec.rs."
+    },
+    {
+      "criterion": 3,
+      "method": "Integration test `skips_a_range_that_touches_neither_file`. The temp repo holds a BRIEF.md and a deliberately invalid docs/spec.toml (it does not parse), committed as the base. The head commit changes only README.md. The test runs `spec-gate <base> <head>`. A control in the same test makes a head that changes one byte of BRIEF.md instead, and shows it is refused. The path decision is also unit-tested in xtask/src/spec_gate.rs (`touches_spec`) for `BRIEF.md`, `docs/spec.toml`, `docs/spec.toml.bak`, `x/BRIEF.md`, `brief.md` and an empty list. The test also runs the CI-form case `spec-gate <zero sha> <README-only head>`, which must run the check and be refused (finding 5), and an old sha that does not exist, which must run the check.",
+      "command": "cargo test -p xtask --test spec_gate",
+      "observes": "Exit 0 and a `spec-gate: skipped` line naming the two files for the README-only range. The invalid spec was never parsed, so the nested spec test did not run: its failure would have given exit 1. The control, the zero-sha CI form and the unknown-sha case exit 1.",
+      "fails_without": "Without the skip decision, spec-gate would run the nested test on the invalid docs/spec.toml, fail, and exit 1 with no skip line.",
+      "seam": "Same production entry point and fixture. `touches_spec` and `parse_pushed_refs` are pure functions added by plan step 1 with unit tests. No double: the skip is proved by an input only the real spec test would reject."
+    },
+    {
+      "criterion": 4,
+      "method": "Unit tests in the `tests` module of xtask/src/main.rs, on a `git init` repo in a tempdir. (1) `install_hooks(root, stand_in_binary, false)`: `hooks/pre-push` exists, is a regular file, `.mode() & 0o111 != 0`, its text names `spec-gate --pre-push`, and pre-commit and commit-msg are still symlinks to the stand-in binary. (2) A second call prints `pre-push: already installed` and leaves the bytes unchanged. (3) A foreign pre-push (written with `athena_testkit::write_executable`): `install_hooks(.., false)` returns an Err naming the file and the bytes are unchanged; with `force = true` it is replaced. (4) A pre-push that carries the marker line but another workspace path is rewritten without `--force`. (5) End to end: `install_pre_push(&hooks, &repo_root(), false)` in a temp repo whose remote is a local bare repository (a path, no network). The base commit, with the real BRIEF.md and docs/spec.toml, is pushed with `--no-verify`. A commit that appends an uncovered section is then pushed with the hermetic environment of decision 7. After that a commit adds a mechanism-none spec entry, and then a commit changes only README.md.",
+      "command": "cargo test -p xtask --bin xtask",
+      "observes": "The file, its executable mode and its content. Re-running is a no-op. A foreign hook is kept. The refused push exits non-zero, its output holds `uncovered: heading ...` and a `spec-gate:` line, and the bare remote's ref is still the base sha. The next push succeeds and moves the ref, and the README-only push succeeds with the skip line.",
+      "fails_without": "If `install_hooks` did not write pre-push, the file would not exist. If it ignored `force`, the foreign hook would be overwritten, or the re-run would error. If the script did not call spec-gate, the push test would not be refused, and its `spec-gate:` assertion fails when the hook never fired (for example under an inherited core.hooksPath).",
+      "seam": "Production entry points: `install_hooks(root, binary, force)` (main.rs:619, exists, one caller at main.rs:237) and the new `install_pre_push` and `spec_gate::hook_script` (plan steps 1 and 3). Fixture: a tempdir git repository and a bare repository path passed to `git push`; git config comes from env vars on the test's `Command`s (decision 7). The real script runs the real `cargo run`, so the nested build is real. There is no double. The `tests` module and `athena_testkit::write_executable` exist today (main.rs:855-863); the hook-writing code is added by plan step 3."
+    },
+    {
+      "criterion": 5,
+      "method": "Inspect the diff of xtask/src/main.rs for `mod spec_gate;`, the `Some(\"spec-gate\") => spec_gate::command(&args[1..], &repo_root())` arm in the match at main.rs:40-60, the usage line, and the `install_pre_push` call after the symlink loop in `install_hooks`. Inspect the new xtask/src/spec_gate.rs for the pure `touches_spec(&[String]) -> bool` and `parse_pushed_refs`, each with unit tests. Run `cargo test -p xtask --bin xtask` to see the unit tests pass. The criteria 1 and 4 tests prove the wiring by behavior.",
+      "command": "git diff xtask/src/main.rs",
+      "observes": "The match arm, the `pre-push` install next to `pre-commit` and `commit-msg`, and the pure function with its tests.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Inspect the diff: one added step, the last step of the `history` job, after 'Save the target cache (default branch only)', with `if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled()`, `env` BEFORE and AFTER, and `run: cargo run -p xtask -- spec-gate \"$BEFORE\" \"$AFTER\"`. It is after the `./setup.sh --ci` step (ci.yml:604-605). There is no `uses:`, no `permissions` change (ci.yml:74-75 stays `contents: read`) and no write command. Then run `cargo test -p xtask --test policy` and `cargo test -p xtask --test ci_shards`. The CI run itself is not triggered here, and no GitHub API is called.",
+      "command": "git diff .github/workflows/ci.yml",
+      "observes": "The diff, and both test targets passing: every action is still pinned by SHA (policy.rs:1168), the restores precede setup (policy.rs:849), the athena-bin key still covers `xtask/**` (ci.yml:583), and the job layout and required name are unchanged (ci_shards.rs:462-533).",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run the whole suite. The non-additive edits are the `root()` override (default unchanged when ATHENA_SPEC_ROOT is unset), the coverage failure message, the new D192 entry, the link and the doc sentences, and shard-timings.txt. Also run `cargo test -p athena-testkit --test no_in_process_exec_writes`, `cargo test -p athena-cli --test backtest` and `cargo test -p athena-core --test refusal_corpus` (these three are inside `cargo test --locked`; the names are listed so the verifier can run them alone).",
+      "command": "cargo test --locked",
+      "observes": "Everything passes, including xtask/tests/spec.rs on the unchanged BRIEF.md and docs/spec.toml, ci_shards.rs `checked_in_timings_cover_every_workspace_test_unit`, policy.rs, setup_one_command.rs and setup_repeatable.rs, the backtest's condition (a) on the new D18 to D192 link, and the exec-write scan.",
+      "fails_without": "If the spec.rs edits changed the coverage rule or the real-spec tests, `the_real_spec_passes`, `the_real_spec_covers_every_heading_and_addendum_of_the_brief` or `the_exempt_headings_are_only_structural` would fail on the unchanged files. A missing shard-timings line fails ci_shards.rs:411. A missing link fails `the_real_log_has_no_condition_a_finding_against_the_confirmed_list` (crates/athena-cli/tests/backtest.rs:114). A test that calls `set_executable` fails the exec-write scan.",
+      "seam": "The existing tests; no new seam. They exist today (read in xtask/tests/ci_shards.rs, policy.rs, crates/athena-cli/tests/backtest.rs and crates/athena-testkit/tests/no_in_process_exec_writes.rs)."
+    },
+    {
+      "criterion": 8,
+      "method": "Run the three Athena checks in order, each its own command: `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked`. Or rely on a recorded Athena check on the same tree (D115).",
+      "command": "cargo fmt --all --check",
+      "observes": "All three exit 0.",
+      "fails_without": "Lint or format errors in the new code, or a failing test, fail one of the three commands.",
+      "seam": "The checks named in the brief (fmt, clippy, test); no new seam, they exist today."
+    },
+    {
+      "criterion": 9,
+      "method": "Inspect the diff: a new entry under the first `### Added` heading of `[Unreleased]`. It states the failure (a hand edit of BRIEF.md with no spec entry broke the spec coverage tests and got three jobs rejected), the root cause (nothing ran the spec coverage tests on a commit made outside a job), and the fix (`xtask spec-gate`, the pre-push hook written by `xtask setup`, the CI step on main). It states the limits: the check judges the pushed commit, not every commit in the range; `--no-verify` skips it; the first run builds xtask; the gate builds and runs the working tree's xtask and spec.rs, not the pushed commit's, so a push that changes spec.rs is judged by the local rules and a working tree that does not build, a stale Cargo.lock or a moved workspace refuses every push; the other tests of spec.rs are not run; CI on main cannot block a merge by itself (a host setting); no reading or refusal rule changes. It also says that D192 amends D18, and names the tests. It avoids the phrase `expected N% of newly refused readings`, which crates/athena-core/src/reading.rs:7946-7950 matches in the Unreleased section. The outcome shown by criteria 1 and 4 is that a hand edit to BRIEF.md with no spec entry now fails before push with the section named, instead of failing three jobs later.",
+      "command": "git diff CHANGELOG.md",
+      "observes": "The entry in the diff. The outcome is shown by the criterion 1 and 4 tests: the refusal names the section at push.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "Host: Is the `the full history` job (ci.yml `history`, which will carry the spec-gate step) a required check in the branch protection of main? Code cannot show branch rules. ci_shards.rs:499 shows only that the required name `fmt, clippy, tests` belongs to the `ci` job, which does not need `history`. If `history` is not required, the CI step fails the run on main but cannot block a merge; server-side settings are out of scope for this change."
+  ],
+  "producer_section_sha256": "96b4adabead900be83252c826d0a860a69a979e2b91bef2082092958e3828a67"
+}

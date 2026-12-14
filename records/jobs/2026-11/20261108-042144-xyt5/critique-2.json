@@ -1,0 +1,76 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261108-042144-xyt5",
+  "round": 2,
+  "at": "2026-12-14T08:25:35.673233798Z",
+  "invocation_seq": 12,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "xtask/shard-timings.txt is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, xtask/shard-timings.txt",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "docs/decisions.md is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/decisions.md",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "docs/decision-links.toml is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/decision-links.toml",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "docs/non-rust-files.md is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/non-rust-files.md",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "docs/design/athena-v0.md is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/design/athena-v0.md",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The nested cargo test inherits GIT_DIR and related variables from the hook environment while running in a different directory",
+      "evidence": "git runs a pre-push hook with GIT_DIR and related variables set for the pushing repository. In the end-to-end test that repository is the temp repo, while `cargo test -p xtask --test spec` runs in the workspace (`repo_root()`, xtask/src/main.rs:105-110). Nothing in that build calls git today, so this is harmless now, but any later build script or test that shells out to git would act on the wrong repository. Fix: Remove GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_CONFIG_* from the nested `cargo test` Command in spec_gate::command (`env_remove`).",
+      "location": "Step 1 (`command` runs the nested `cargo test` with current_dir(workspace)); Decision 7 end-to-end push test",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A single retry is weaker than the repo's own retry bound for this kind of failure",
+      "evidence": "xtask/src/main.rs:139-166: `retry_busy` retries ETXTBSY 20 times, 50 ms apart, because the window lasts until the forked holder execs or exits. The plan re-runs the push only once, so the unit tests, which spawn many children, can still fail intermittently. Fix: Re-run the push up to the same bound (20 times, 50 ms apart) while stderr contains `Text file busy`, and only then assert.",
+      "location": "Decision 7 / Step 4 (re-run the push once on `Text file busy`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Only the tip of each pushed ref is judged, so an uncovered intermediate commit passes if a later commit covers it",
+      "evidence": "The request says 'on any commit that changes BRIEF.md or docs/spec.toml'. The plan extracts the two files only at the pushed commit and lists 'judges the pushed commit, not every commit in the range' as a limit in criterion 9. Fix: Give the reason in D192 and the CHANGELOG: jobs start from the head of main, so the tip is the state that matters. Or check each commit in the range that touches either file; that is cheap, because the nested build is reused.",
+      "location": "Decision 1 / Decision 3 (one check per distinct new commit)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The fallback to a separate CARGO_TARGET_DIR is left to the producer at run time and changes how long the tests take",
+      "evidence": "The integration tests and the push test start `cargo run` and `cargo test` against the same target directory as the outer `cargo test`. Several spec_gate.rs tests running in parallel will wait on each other's build lock. A per-test CARGO_TARGET_DIR would instead compile xtask from scratch in each test, which shard-timings.txt must then reflect. Fix: Decide this in the plan: keep the shared target directory and run the spec_gate.rs tests one at a time (a shared mutex), and measure the shard timings after that choice.",
+      "location": "Risks (nested cargo sharing the target directory); Step 5",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. The one earlier major finding (F3, an unrecorded reversal of D18) is resolved. The plan appends D192, which amends D18, adds the D18 to D192 `[[link]]` in docs/decision-links.toml (same format as the existing entries), and corrects docs/non-rust-files.md:32 and docs/design/athena-v0.md at 1408-1410, 1454-1455 and 1470-1471. It also gives a corrected reason for not using the symlink route. I confirmed D191 is the last entry (decisions.md:5690) and that checks.rs reads the `Amends <id>` wording. The earlier minors are also handled. The CI step is now last in `history`, after the cache saves at ci.yml:622-627, and runs unless cancelled. A zero or unknown old commit in the CI form runs the check. The working-tree build limits are in the exit table and the CHANGELOG. The end-to-end push test runs in an isolated git setup and asserts that the hook ran. I checked these claims by reading the code: `root()` (spec.rs:87-92) is called only by real_spec and real_brief, so the ATHENA_SPEC_ROOT override cannot change other tests. The failure message at spec.rs:323 is the only text the plan changes. `install_pre_push` only calls `set_executable` and never sets a mode itself, so the no_in_process_exec_writes scan does not count it as a wrapper (is_wrapper_body, lines 314-329). No other file reads `pre-push` except athena-v0.md, which the plan edits. The criteria 1-3 demonstrations run the real coverage test through the production entry point. The skip case uses an invalid spec.toml that only the real test would reject, so it would fail without the skip. The remaining findings are minor: git variables inherited by the nested cargo, a single retry on \"Text file busy\" where the repo's own helper allows 20, judging only the tip commit, and a possible cargo lock wait. Athena's scope findings are justified by the plan and not repeated."
+}
