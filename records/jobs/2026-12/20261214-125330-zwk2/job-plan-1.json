@@ -1,0 +1,271 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261214-125330-zwk2",
+  "round": 1,
+  "at": "2026-12-14T13:00:58.420646251Z",
+  "invocation_seq": 2,
+  "approach": "Root cause found by reading the code. It is not a leaked read-ahead hold, which the brief assumed. `RealSteps` keeps the default `read_ahead` of 0 (drain.rs:690-696), so the pump never runs live, and every `hold` in drain.rs has a matching `release` (run_job 1655/1675, 1681/1744, pump 3036/3046/3058 and 3075/3082, rate 2605/2610). The cause is in `run_job`. A job's start check, `st.budget.fits(needed)` (drain.rs:1650), counts the caps that other workers hold while their calls are in flight. `needed` is read plus run, which is $2 plus $50 in athena.toml:44,47. When `fits` fails, the item ends as `RunStep::Budget` (1651), then `ItemEnd::Budget` (2010), then `finish` calls `set_stop(Stop::BudgetSpent)` (2815-2820). That one stop ends the run for every worker. `drain_concurrent` is live with `max_concurrency = 2` (athena.toml:205, commands.rs:354-376), and the two items of one plan group start together. While one holds $52, the other sees 52+52 > 100 and stops the whole run with about $0.4 spent. The same stop can follow a refused first reading: the item reads again and its second start finds a sibling holding $52. The post-read room check (1679, 1733-1737) has the same flaw. A single worker (`drain`, or `max_concurrency` 1 with read-ahead 0) holds nothing when a call starts (Budget doc, 355-356), so the serial test at tests/drain.rs:4406 already passes on base.\\n\\nFix, at the start check only. Add `Budget::fits_alone(cap)` (spent + cap <= total) and `Budget::in_flight()` (the held sum). In `run_job`, turn the start check and the post-read run-cap check into a loop under the state lock. A cap that fits is held at once. A cap that does not fit only because other calls hold money (`fits_alone` true and `in_flight() > 0`) waits on `Drain::pause` (the 20 ms condvar wait, drain.rs:2900) and checks again. It returns `RunStep::Budget` only when spent + cap exceeds the budget with nothing in flight, which is the documented meaning of budget spent. The loop also exits on a stop (`Ended`), the job limit (`JobLimit`), or a new `crashed` flag set when a worker panics, so a leaked hold cannot hang the drain. The caps and what counts as a cap are unchanged. Doc comments on `Stop::BudgetSpent`, the Concurrency bullet and `Stop::meaning`, and the main.rs help line, are reworded to match.\\n\\nOne existing test changes. `jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget` (tests/drain.rs:9427) uses budget 2.0. After a's run, spent is 0.6 and b needs 1.2, so 1.8 fits in 2.0 and b now runs. I change that budget to 1.7, where 0.6 + 1.2 really exceeds it. Its assertions (peak 1, BudgetSpent, one landed, spent <= budget) stay.",
+  "decisions": [
+    {
+      "choice": "Wait for budget that other in-flight calls hold; end the run as BudgetSpent only when spent + cap exceeds the budget with nothing in flight (or cannot ever fit).",
+      "reason": "This matches the brief: stop only when spend plus the next call's cap really exceeds the budget. Jobs side by side still cannot overspend, because the cap is held atomically with the check under the state lock. A single worker is byte-for-byte unchanged, since it has in_flight = 0 at every start.",
+      "rejected": [
+        {
+          "option": "Pass the item over as held for budget and carry on, without stopping the run",
+          "why": "The item would be in `tried` and never run in this drain. The criterion needs the second item read and run, and the test at 9427 would report QueueEmpty."
+        },
+        {
+          "option": "Hold only the read cap while reading and the run cap after the reading proves runnable",
+          "why": "It would not stop two runnable jobs from ending the run (A holds 50, B's room check fails and gives RunStep::Budget). It also wastes a paid read, and it counts a request's possible cost differently, which is out of scope."
+        },
+        {
+          "option": "Fix a leaked read-ahead hold (the brief's assumed cause)",
+          "why": "None exists. RealSteps has read_ahead 0 (drain.rs:694), and every hold has a release on every exit I read."
+        },
+        {
+          "option": "Change only the refused-reading path (Unread / Skipped / SetAside)",
+          "why": "The fault is the start check counting siblings' caps, which also hits two valid items. Fixing one instance would leave the cause."
+        }
+      ]
+    },
+    {
+      "choice": "Apply the wait to the two run_job checks only (start of item, and run cap after the read). Leave rate (2602), source check (2643), rerun (1862), approve_all (2191), prepare (2337) and the pump (2988) as they are.",
+      "reason": "Those checks run under the landing lock (rate, rerun, check) or are advisory pre-checks that skip an optional action. Waiting under the landing lock would delay every other landing. The item-start check is the one that ends the run for an item that was never given a chance.",
+      "rejected": [
+        {
+          "option": "One shared wait for every budget check",
+          "why": "It would hold the landing lock while waiting on a running job, and it changes the tests at 5484, 5504, 7541 and 10174 that pin the stop at those sites."
+        }
+      ]
+    },
+    {
+      "choice": "Add a `crashed` flag, set from a drop guard in `take_until_done` when `std::thread::panicking()`, that the wait loop reads.",
+      "reason": "A worker that panics inside a call leaves its hold in `held` forever. Without the flag, a waiting sibling would loop until the scope never closes. A panic already ends the drain with that panic (drain.rs doc, 82-83), so the flag changes no report.",
+      "rejected": [
+        {
+          "option": "No guard",
+          "why": "It risks a hang on a leaked hold after a panic."
+        },
+        {
+          "option": "A timeout on the wait",
+          "why": "An arbitrary limit would stop real runs that have a long call in flight."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed stage (run_job start and room checks), each with the code that reads its state next. (1) A stop is set, at the start or while waiting: drain.rs:1644, RunStep::Ended, ItemEnd::Idle, `finish` 2830 passes the item over. (2) The job limit is reached: 1647, RunStep::JobLimit, ItemEnd::JobLimit, `finish` 2822 sets Stop::JobLimit. (3) The cap fits: `started += 1`, `begun.insert`, `hold(needed)`, then the read; the next state reader is 1673-1684, as today. (4) The cap does not fit only because of in-flight holds: new wait on `pause` with nothing written, then the checks run again. (5) spent + cap > total, or nothing in flight yet no fit: RunStep::Budget, ItemEnd::Budget, `finish` 2815-2820 pass_over and set_stop(BudgetSpent); this is the base behavior for a real shortfall. (6) The run cap after the read does not fit and nothing is in flight: the 'not run' line at 1733-1737, RunStep::Budget, same reader as (5). (7) A sibling worker panics: `crashed`, RunStep::Ended; the drain ends with the panic. (8) Interrupt (the stop file): `stop_requested` is read only at job boundaries (1980); a waiting worker sees it at its next boundary, as a running one does. (9) Held-for-disk and held-for-budget (Read.held, Run.held): not reached by the new code; they return RunStep::Held as at 1701 and 1767.",
+      "reason": "The brief requires a table of every exit of a changed stage.",
+      "rejected": []
+    },
+    {
+      "choice": "Update the wording of Stop::BudgetSpent (drain.rs:1070), Stop::meaning (1138-1140), the Concurrency bullet (79-83) and main.rs:278. Leave display.rs unchanged.",
+      "reason": "display.rs:771 prints `Stop::meaning()`, so it follows the reworded text with no edit, and display.rs has no 'budget spent' string of its own. The help test (tests/drain.rs:2510) checks labels only, so rewording is safe.",
+      "rejected": [
+        {
+          "option": "Edit display.rs anyway",
+          "why": "There is nothing in it to reword."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Budget::fits_alone` and `Budget::in_flight`. Turn the start check (1642-1656) and the post-read run-cap check (1679-1683) of `run_job` into wait loops. Add the `crashed` State flag and its panic guard in `take_until_done`. Reword the docs on Stop::BudgetSpent, the Concurrency bullet and Stop::meaning. Add the unit test in read_ahead_tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add the new stub and the test for a refused reading beside a running job in `mod parallel`. Change the budget in the test at 9427 from 2.0 to 1.7, with its comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet under Unreleased / Fixed naming the drain's budget stop after a refused reading, the root cause, the jobs 20261213-123530-7zzm and 20261213-132113-bdnq (retried) and 20261214-125119-0hjy (previous attempt), the edited test and the test commands.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Reword the 'budget spent' line of the drain help (278) to match the new behavior.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In drain.rs, add `Budget::fits_alone(cap)` (spent + cap <= total + 1e-9) and `Budget::in_flight()` (held), with doc comments. Add `crashed: bool` to `State` and set it to false in the initializer (about 2690-2730).",
+    "In `take_until_done` (2870), create a small drop guard before `work` that sets `crashed` and notifies `wake` when `std::thread::panicking()`. Model it on FlagOnDrop (1352-1363).",
+    "In `run_job` (1642-1656), replace the start check with one loop under a single lock. In order: stop returns Ended, `started >= max_jobs` returns JobLimit, `fits(needed)` breaks and does `started += 1`, `begun.insert` and `hold`. If `!fits_alone(needed)` or `in_flight() <= 0.0`, return RunStep::Budget. If `crashed`, return Ended. Otherwise `st = self.pause(st)`.",
+    "In `run_job` after the read (1673-1684), do the same for the run cap, but without the stop and job-limit tests, since the job has begun. Wait while the cap does not fit only because of in-flight holds; hold on a fit; when `!fits_alone(run)`, or nothing is in flight, or `crashed`, set room false so the 'not run' line at 1733-1737 and RunStep::Budget are reached as today.",
+    "Reword the docs in drain.rs: Stop::BudgetSpent (1070), the Concurrency bullet (79-83), `Stop::meaning` for BudgetSpent (1138-1140), and the Steps::rerun_cap doc if it says the cap must fit beside others. Say that a call waits for the caps of calls still running and the run ends as budget spent only when spend plus the next cap exceeds the budget with nothing in flight. Reword main.rs:278 to match. Leave display.rs unchanged, since it prints `Stop::meaning()`.",
+    "In tests/drain.rs `mod parallel`, add the `Refusing` stub (caps 2.0, 50.0, 5.0; reads sleep 100 ms; 'stale' refused every time with job Some and error Some; 'ok' runnable; run costs 0.5; rate returns rating 2 at cost 0.2) and the test `a_refused_reading_beside_a_running_job_does_not_end_the_run_as_budget_spent` with the assertions listed under criterion 1.",
+    "In tests/drain.rs change `run_with(&shared, 2, 2.0)` at line 9435 to 1.7 and update the comment above it to say that a's run leaves 0.6 spent and b needs 1.2 more, over 1.7.",
+    "In drain.rs `read_ahead_tests`, add `a_refused_reading_made_ahead_gives_back_its_cap_and_a_later_item_still_starts` as described under criterion 3.",
+    "Add the CHANGELOG bullet under Unreleased / Fixed (line 29).",
+    "Run `cargo test -p athena-cli`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo fmt --all --check`, separately. Confirm that the new test fails when step 3's wait is replaced by the base check, if time allows; the reasoning above says it will."
+  ],
+  "risks": [
+    {
+      "risk": "The live stop may have had a second cause that I did not find.",
+      "mitigation": "Reasoned from the code only; I could not run it, and I have no record of the live run. The mechanism fits the facts in the brief: athena.toml:205 gives 2 workers, caps 2 + 50 give 52 each, and the stop came at $0.39 of $100. The new test reproduces it on base with the same caps, so a wrong guess would show as a pass on base, which the verifier can see. The CHANGELOG states the evidence and that the read-ahead hold leak the brief assumed was not found."
+    },
+    {
+      "risk": "A waiting worker could deadlock or hang.",
+      "mitigation": "Waiting holds only while another call holds money. The loop exits on a stop, the job limit, the `crashed` flag, or nothing in flight. In-flight calls never wait on a worker that holds no budget: the pump takes no lock for a worker, and landing tickets are taken only after a run passes. The new read-ahead test and the whole of `mod parallel` run with two workers."
+    },
+    {
+      "risk": "Editing the budget in an existing test (9427, 2.0 to 1.7) may be read as weakening a test that criterion 2 says must still pass.",
+      "mitigation": "The new tests are the only way to see this, so the 9427 change is shown in the diff with its arithmetic: a spent 0.6, b's 1.2, over 1.7. Its assertions are kept. The plan states plainly that one existing test is edited because its premise ('over 2.0 in all') counted another job's hold as spend."
+    },
+    {
+      "risk": "The new test is timing-based and could be flaky.",
+      "mitigation": "Both sleeps are short (100 ms reads, 20 ms poll) and bounded by in-flight calls. No timing assertion is made. The base failure is independent of scheduling, because the second start check happens within microseconds while the first hold lasts 100 ms."
+    },
+    {
+      "risk": "A waiting worker sees `drain-stop` only at its next job boundary.",
+      "mitigation": "This is a bounded delay (the in-flight call, as for the stop file today), and it applies only where base would have ended the run."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "run_job start check and post-read room check (RunStep::Budget / Ended / JobLimit)",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::attempts` (2009) is the only caller of `run_job`; it maps RunStep::Budget to ItemEnd::Budget (2010) and Ended to ItemEnd::Idle (2012)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain a_refused_reading_beside_a_running_job_does_not_end_the_run_as_budget_spent; the existing a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued (tests/drain.rs:1578)",
+      "reason": null
+    },
+    {
+      "name": "ItemEnd::Budget producing Stop::BudgetSpent",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::finish` ItemEnd::Budget arm (2815-2820), which calls set_stop(Stop::BudgetSpent)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget (edited to budget 1.7: it still ends as BudgetSpent when spent + cap really exceeds the budget)",
+      "reason": null
+    },
+    {
+      "name": "Budget::fits, hold, release (existing methods; only fits_alone and in_flight are added)",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::rate` (2598-2612) and the source check (2640-2650), both under the landing lock, call Budget::fits/hold/release",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged: those sites keep calling `fits` and ending as BudgetSpent, because they run under the landing lock and are covered by tests at tests/drain.rs:1596 and 7541. The two added methods are read-only."
+    },
+    {
+      "name": "Budget holds taken by the re-check, approval and read-ahead",
+      "dependent": "crates/athena-cli/src/drain.rs `recheck_after_rebase` (1859-1871) and `approve_all` (2188-2192), and the read-ahead `pick_ahead` (2988) and pump (3036-3085)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib drain::read_ahead_tests (read_ahead_must_fit_the_budget at 7221 and the new test)",
+      "reason": "Unchanged. They still hold and release as before. The new wait only reads `held` and never changes how or when others release; the pump never waits on a worker and a worker holds nothing while it waits, so there is no cycle."
+    },
+    {
+      "name": "State fields and the worker loop",
+      "dependent": "crates/athena-cli/src/drain.rs `take_until_done` (2870) and the State initializer (2690-2730) gain the `crashed` flag and guard",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain mod parallel (the whole module, including the panic tests of a worker that panics)",
+      "reason": null
+    },
+    {
+      "name": "Stop::meaning text for BudgetSpent",
+      "dependent": "crates/athena-cli/src/display.rs:771 prints `report.stop.meaning()`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued asserts the display contains 'budget spent' (the label, unchanged)",
+      "reason": null
+    },
+    {
+      "name": "drain --help 'budget spent' line",
+      "dependent": "crates/athena-cli/src/main.rs:278 help text, checked by tests/drain.rs:2510 `drain_help_documents_the_flags_and_lists_every_stop_reason`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain drain_help_documents_the_flags_and_lists_every_stop_reason (checks labels only; the label is unchanged)",
+      "reason": null
+    },
+    {
+      "name": "drain_concurrent entry, and the budget_left check on a rebuilt restart",
+      "dependent": "crates/athena-cli/src/commands.rs:354-376 (the only non-test caller of drain_concurrent); drain restart in `run_pass` / follow_restart, and the `Stop::Rebuilt` to BudgetSpent branch at drain.rs:3347-3353",
+      "kind": "code",
+      "test": null,
+      "reason": "The entry's signature and the Report are unchanged. The restart branch compares limits.budget_usd - spent to 0 after the run and does not read `held`."
+    },
+    {
+      "name": "Live concurrency and caps",
+      "dependent": "athena.toml:205 `[parallel] max_concurrency = 2` and athena.toml:44,47 `reader_usd = 2.00`, `job_usd = 50.00`",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Read, not changed. With them, two jobs in a group need 104 against a $100 budget, which is why base stopped. After the fix the second job waits for the first and runs. The caps and the setting are not edited (out of scope)."
+    },
+    {
+      "name": "Documented re-check budget stop; the requirement that the budget stop counts money actually spent",
+      "dependent": "docs/design/async-drain.md:179 and docs/spec.toml OLY-A-63 (spec.toml:3932)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The re-check text is about `rerun_cap`, which is unchanged. OLY-A-63's statement is what the change satisfies, so neither file is edited."
+    },
+    {
+      "name": "Per-job BudgetShort hold and the environment stop causes",
+      "dependent": "crates/athena-core readers of `Read.held` / BudgetShort (reading.rs:155) and `StopCause` (athena-core disk.rs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Not touched. A job's own budget hold (RunStep::Held, drain.rs:1701 and 1767) is a different path from the drain's budget and returns before the new wait loop; the StopCause arms in `finish` (2808-2813) do not read the budget."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New test in `mod parallel` of tests/drain.rs. A new small `Steps` stub (`Refusing`) has caps read 2.0, run 50.0, rate 5.0, as in athena.toml:44,46,47. Its `read` sleeps 100 ms and logs `read <item>`. For item 'stale' it returns Read{job: Some, error: Some, runnable: false, cost: 0.1} every time, the shape RealSteps::read gives a refused reading (drain.rs:4760-4766). For item 'ok' it returns a runnable reading. `run` logs `start ok` and returns Landed at cost 0.5. `rate` returns rating 2 at cost 0.2. The plan is `independent(&['stale','ok'])`, so both are in one group. It calls `drain::drain_concurrent(&stub, limits(100.0), &lines, 2)`, with `lines` a `Lines`. Assertions: stop == QueueEmpty (not BudgetSpent); `report.spent_usd < 5.0`; the log has `read stale` twice, `read ok` once and `start ok` once; `landed_jobs(&report) == ['ok']`; `report.queued` holds 'stale'; a UI line starts `plan       stale passed over:` and contains `skipped`; no JobLine for 'ok' has outcome 'not read'.",
+      "command": "cargo test -p athena-cli --test drain a_refused_reading_beside_a_running_job_does_not_end_the_run_as_budget_spent",
+      "observes": "The run ends as queue empty, not budget spent, with about $1 of $100 spent. The refused item is passed over as 'skipped' (the reader gave no reading twice). The second item is read, run and landed.",
+      "fails_without": "On base, the second worker's start check (drain.rs:1650) sees 52 held + 52 > 100 and gives RunStep::Budget, then ItemEnd::Budget, then set_stop(BudgetSpent). The test's `assert_eq!(report.stop, Stop::QueueEmpty)` fails, 'ok' is never read, and the landed list is empty. The stub reads sleep 100 ms, so the overlap holds on every scheduling.",
+      "seam": "Production entry `drain::drain_concurrent` (drain.rs:3121) with the real Budget, `run_job`, `attempts` and `finish`. The `Steps` stub is injected as the first argument. Both its caps and its reads are data. The budget logic under test is not in the stub. The seam exists today: Shared at tests/drain.rs:8959 is built the same way. The new stub is added in step 6."
+    },
+    {
+      "criterion": 2,
+      "method": "Run the whole crate: the lib unit tests (drain.rs mod tests and read_ahead_tests) and every integration test file. I read each BudgetSpent assertion: 1587, 1608, 7551, 10188 and drain.rs 5484, 5504 use one worker, so `in_flight()` is 0 and `fits_alone` equals `fits`, with identical behavior. drain.rs:7227 is a chain, one item per batch, with spent 0.4 + 1.5 > 1.5 and nothing in flight. 9437 is the only one whose premise changes, and step 7 edits its budget to 1.7.",
+      "command": "cargo test -p athena-cli",
+      "observes": "All pass. At 9427 with budget 1.7, b waits while a holds, then after a's run spent 0.6 + 1.2 > 1.7 with nothing in flight gives BudgetSpent. Peak is 1, one job lands, spent is 0.8.",
+      "fails_without": "If the new wait returned BudgetSpent too late or never, the tests that pin a real shortfall would fail. These are a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued (tests/drain.rs:1578), a_rating_that_does_not_fit_the_budget_is_not_taken (1596), the_source_check_runs_only_when_its_whole_cap_fits (7541), a_re_check_that_does_not_fit_the_budget_is_not_run (10174), read_ahead_must_fit_the_budget (drain.rs:7221), the unit tests at 5484 and 5504, and the edited test at 9427.",
+      "seam": "Existing production entry points `drain::drain` and `drain::drain_concurrent` with the existing stubs (Stub, Shared, World, Rebasing). Nothing is added for this criterion."
+    },
+    {
+      "criterion": 3,
+      "method": "New unit test in `read_ahead_tests`, shaped like read_ahead_of_a_refused_reading_is_reported_as_when_it_starts (7127): a, then b and c depending only on a; `.refusing('b')`; window 1; `.gate('a', &['read b'])`, so b is read ahead while a runs and is refused. It builds `Drain::new(&world, &Quiet, caps, limits(20.0))`, which is `drain_concurrent`'s own construction at 3127-3129. It calls `drain_with(&d, &world, false, |d, wave, later| d.run_parallel(wave, later, 2))` and then reads `d.st().budget`. This is legal because the test module is a descendant of the module that owns the private field `Budget.held`. Assertions: `held < 1e-9`; `world.started()` contains 'c' and 'a'; `read b` is logged 3 times (once ahead, twice at its turn); the notes contain 'the reading made ahead of b was dropped'; stop == QueueEmpty.",
+      "command": "cargo test -p athena-cli --lib drain::read_ahead_tests::a_refused_reading_made_ahead_gives_back_its_cap_and_a_later_item_still_starts",
+      "observes": "After the drain the held amount is back to zero, the refused item is passed over, and the later item c still starts and lands.",
+      "fails_without": "If a refused reading made ahead kept its read cap held (a missing `release` at drain.rs:3058 or 3046), `budget.held` would stay above 0 and the assertion `held < 1e-9` would fail. If the new wait loop blocked on that hold, `start c` would never be logged.",
+      "seam": "Production entry `drain_with` (drain.rs:3176) with `run_parallel` (2924), the real pump (3015) and the real Budget. The `World` stub (6399) is injected as `&S`. `refusing()` (6475) and `gate()` (6498) exist today. No new seam; only the held-field read through `d.st()` is used."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff. In drain.rs it shows the `Budget::fits_alone` and `in_flight` additions, the wait loops in `run_job` (start check and post-read room check), the `crashed` flag and guard, and the reworded doc comments (Stop::BudgetSpent, the Concurrency bullet, Stop::meaning). In main.rs it shows the line at 278 reworded to say the cap counts against spend once calls still running have ended. `git diff --stat` shows display.rs untouched, because display.rs:771 prints `Stop::meaning()`.",
+      "command": "git diff crates/athena-cli/src/drain.rs crates/athena-cli/src/main.rs",
+      "observes": "The check that ended the run for a sibling's held cap is gone. The remaining BudgetSpent sites (rate 2603, check 2647, rerun 1869, finish 2820 for a real shortfall, 3353) are named in the text as spend plus the next cap. The three wordings agree.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Read the new bullet under `## [Unreleased]` / `### Fixed`. It names the drain's budget stop after a refused reading. It cites 20261213-123530-7zzm and 20261213-132113-bdnq as the retried jobs and 20261214-125119-0hjy as the previous attempt. It states the root cause (the start check counted siblings' in-flight caps, and its failure ended the whole run, with about $0.4 of $100 spent). It says the read-ahead hold leak the brief assumed was not found, and why. It names the one edited test (9427, budget 2.0 to 1.7) and the tests run.",
+      "command": "git diff CHANGELOG.md",
+      "observes": "The entry is present with all three job ids.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run `cargo clippy --all-targets --locked -- -D warnings`, then separately `cargo fmt --all --check`, both on the final tree, as Athena's checks do (system facts: fmt, clippy, test).",
+      "command": "cargo clippy --all-targets --locked -- -D warnings",
+      "observes": "Both exit 0 with no output.",
+      "fails_without": "An unused import or variant, a needless borrow in the new wait loop, or a test warning would fail clippy with -D warnings. Unformatted code would fail the separate `cargo fmt --all --check`.",
+      "seam": "Existing: the repository's cargo toolchain and Cargo.lock."
+    },
+    {
+      "criterion": 7,
+      "method": "The stat lists only crates/athena-cli/src/drain.rs, crates/athena-cli/src/main.rs, crates/athena-cli/tests/drain.rs and CHANGELOG.md. Nothing under records/, docs/decisions.md, athena.toml, defaults.toml or workflows, and not athena-core's reading.rs, surveys.rs or status.rs. The diff holds no change to reading checks or refusal rules: `check_reading_*`, `set_aside_work` and `Read.error` handling are not edited. So 0 newly refused readings. `cargo test -p athena-core --test refusal_corpus` is not a demonstration, because no refusal or matching rule is added or changed and no input form needs a corpus case.",
+      "command": "git diff --stat",
+      "observes": "Four files changed, none of them governance or records.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "d783d1d8571eb78424c4e3d159110a90a08a65aadaab6444f7e94379b8f05367"
+}

@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261214-125330-zwk2",
+  "round": 2,
+  "at": "2026-12-14T13:15:31.694349567Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The test's check that `run b` comes before `rerun a` depends on thread timing.",
+      "evidence": "In Rebasing, reads and a's run do not sleep; only b's run sleeps 100 ms when b is slow. If worker 2's thread starts after worker 1 has read and run a and reached the re-check, then held is 0. a's re-check fits (0.6 + 1.5 <= 3.0) and runs first, and b waits for it. The run still ends QueueEmpty with 2 landed, but the assertion `run b before rerun a` fails. Base still fails this test either way (0.6 + 1.5 + 1.2 > 3.0 at b's start). The plan's risk note says first holds last 100 ms or more, but that is not true for a in this setup. Fix: Make a's run wait until b has begun. For example, add a gate or 'meet' option to Rebasing so a's run waits for `run b` to start, or give a a short sleep too. Alternatively drop the order assertion and keep QueueEmpty, landed 2 and reruns == ['rerun a'].",
+      "location": "Step 10, a_re_check_waits_for_the_run_beside_it_and_then_runs; tests/drain.rs:9972-9983 (Rebasing::run)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The run_job doc comment will no longer match the new behaviour and is not in the list of docs to reword.",
+      "evidence": "run_job's doc says it 'Starts only when the reading and the run both fit the budget, counting the caps that jobs already in flight hold.' After the change, run_job waits for those caps and ends as Budget only on a real shortfall. Step 8 lists Stop::BudgetSpent, Stop::meaning, the Concurrency bullet, the re-check bullet, rerun_cap and the Budget doc, but not this comment. Fix: Add drain.rs:1630-1631 to step 8: it should say that run_job waits while only in-flight caps stand in the way, and returns Budget only when spend plus the cap exceeds the budget.",
+      "location": "Step 8 / Decision 7; drain.rs:1630-1631 (run_job doc)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 3 test builds the drain the way drain_concurrent does, rather than calling drain_concurrent itself.",
+      "evidence": "Criterion 3 asks for 'a drain_concurrent test'. The plan builds Drain::new and calls drain_with(&d, &world, false, |d, wave, later| d.run_parallel(wave, later, 2)). That matches drain_concurrent's own body (drain.rs:3127-3135) and is needed because Report does not expose `held`. The result is equivalent, but a verifier reading the criterion literally may object. Fix: State in the test comment and in the CHANGELOG that the test copies drain_concurrent's construction (3127-3135) so it can read Budget.held. Optionally also run the same World through drain::drain_concurrent and assert the same stop and landed count.",
+      "location": "Demonstration for criterion 3",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The plan lists `plan` (3562) as a Budget::fits caller, but that line has none.",
+      "evidence": "A grep for `.fits(` in drain.rs finds 1650, 1679, 1862, 2191, 2337, 2602, 2643, 2988 and 3073 only. Line 3565 calls prepare, which reaches 2337. Fix: Drop the 3562 entry, or say it reaches fits through prepare (2337).",
+      "location": "Dependents, 'Budget::fits (unchanged; only room is added)'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Accept. All five round-1 findings are resolved, and there is no new blocker or major finding. I checked the plan against drain.rs and tests/drain.rs and worked through each test's numbers by hand; I ran nothing. The root cause holds: RealSteps keeps read-ahead at 0 (drain.rs:694), and every hold has a matching release. The real fault is that the start check (1650) and the run-cap check (1679) count caps that sibling workers still hold, and one failure ends the whole run (attempts 2010, finish 2815-2820). Finding 1 is resolved: the same fix now covers rate (2602), the source check (2643) and the re-check (1862). Waiting under the landing lock cannot deadlock: only land, rate and rebuild_if_due take that lock (1895, 2599, 2738), and a waiter can only be waiting on runs, reads and the read-ahead's read and plan calls (pump), none of which needs it. Finding 2 is resolved: at a budget of 2.8, b needs 1.5 and c needs 1.0 after 0.6 spent, so 3.1 > 2.8 while each fits alone, and base ends the run instead of waiting. Finding 3 is resolved by a CrashOnDrop guard in both the worker loop and the pump thread. Finding 4 is resolved: 1.7 is a real shortfall (0.6 + 1.2 > 1.7), and I traced the 2.0 variant ending QueueEmpty with 1.6 spent. Finding 5 is resolved by polling the stop file during the start wait. Each new test fails on base: criterion 1 at 52 + 52 > 100, the rating test at 8 + 10 + 5 > 22, the re-check test at 0.7 + 1.0 + 1.5 > 3.0. BudgetSpent appears only in drain.rs and tests/drain.rs, the other Budget::fits callers are covered, and the help-text test's checks still hold. Three minor issues remain: a timing-dependent order check in the new re-check test, a run_job doc comment that will no longer match, and a criterion 3 test that builds the drain by hand rather than calling drain_concurrent. One line reference is wrong (nit)."
+}

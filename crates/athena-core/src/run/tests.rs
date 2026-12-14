@@ -2806,6 +2806,252 @@ mod produce_and_verify_order_tests {
         })
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // A structural pass is measured again when it is read and when it is dispatched
+
+    const BIG: &str = "crates/x/src/big.rs";
+
+    /// An Athena over a planning repository whose `big.rs` has 2001 production lines, with the structural
+    /// pass that code health queued for it. The fake agents plan and read `big.rs`, and `calls` records
+    /// every prompt.
+    ///
+    /// `criteria` is how many criteria the job's accepted reading has when it is dispatched; the plan holds
+    /// one demonstration for each, as Athena's plan rules ask.
+    fn structural_setup(
+        calls: Calls,
+        criteria: usize,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Athena, JobId) {
+        use crate::code_health::tests as health;
+        let repo = repo_with_planning(1);
+        let state = tempfile::tempdir().unwrap();
+        let inner = planning_script(vec![good_plan()], vec![accepting_critique()], calls);
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            match (spec.role, turn.structured.as_mut()) {
+                (Role::Reader, Some(reading)) => reading["deliverables"][0]["path"] = json!(BIG),
+                (Role::Planner, Some(plan)) => {
+                    plan["files"][0]["path"] = json!(BIG);
+                    plan["demonstrations"] = (1..=criteria)
+                        .map(|n| {
+                            json!({
+                                "criterion": n,
+                                "method": "read the file",
+                                "command": "cat crates/x/src/big.rs",
+                                "observes": "the file is under its limits",
+                                "fails_without": null
+                            })
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+            turn
+        });
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let now = crate::now();
+        health::land(&athena, &[(BIG, health::big_file())], "j1", now, 0);
+        let report = athena.code_health_check(now).unwrap();
+        assert_eq!(report.structural.len(), 1);
+        let job = report.structural[0].1.clone();
+        (repo, state, athena, job)
+    }
+
+    /// `big.rs` grown past a second limit: 2352 production lines and a 252-line function.
+    fn grow_big(athena: &Athena) {
+        use crate::code_health::tests as health;
+        let grown = format!(
+            "{}{}",
+            health::filler(2100),
+            health::function("sprawl", 250)
+        );
+        health::land(athena, &[(BIG, grown)], "j2", crate::now(), 0);
+    }
+
+    /// `big.rs` cut to a few lines, under every limit.
+    fn shrink_big(athena: &Athena) {
+        use crate::code_health::tests as health;
+        health::land(
+            athena,
+            &[(BIG, health::function("big", 3))],
+            "j3",
+            crate::now(),
+            0,
+        );
+    }
+
+    fn records_of(athena: &Athena) -> crate::store::Records {
+        crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn structural_pass_remeasure_reading_carries_fresh_numbers() {
+        let calls = Calls::default();
+        let (_repo, _state, athena, job) = structural_setup(calls.clone(), 3);
+        grow_big(&athena);
+        let GoResult::Reread(proposal) = athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap()
+        else {
+            panic!("expected a reading to accept");
+        };
+        let reading = proposal.reading.expect("a reading");
+        let texts: Vec<&str> = reading
+            .acceptance_criteria
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        let all = texts.join("\n");
+        assert!(
+            all.contains("2352 production lines, over the limit of 2000"),
+            "{all}"
+        );
+        assert!(
+            all.contains("function sprawl is 252 lines, over the limit of 200"),
+            "{all}"
+        );
+        assert!(!all.contains("2001"), "{all}");
+        let calls = calls.lock().unwrap().clone();
+        let prompts = prompts_of(&calls, Role::Reader);
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("2352 production lines"),
+            "{}",
+            prompts[0]
+        );
+        assert!(!prompts[0].contains("2001 production lines"));
+        // The stored request keeps the numbers it was queued with.
+        let records = records_of(&athena);
+        let stored = records
+            .jobs
+            .get(job.as_str())
+            .unwrap()
+            .request
+            .clone()
+            .unwrap();
+        assert!(
+            stored.text.contains("2001 production lines"),
+            "{}",
+            stored.text
+        );
+    }
+
+    #[test]
+    fn structural_pass_remeasure_dispatch_rereads_a_stale_reading_and_briefs_every_role_with_fresh_text()
+     {
+        let calls = Calls::default();
+        let (_repo, _state, athena, job) = structural_setup(calls.clone(), 3);
+        let GoResult::Reread(first) = athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap()
+        else {
+            panic!("expected a reading to accept");
+        };
+        assert!(first.reading.is_some());
+        assert_eq!(called(&calls, Role::Reader), 1);
+        grow_big(&athena);
+        let result = athena.go(job.as_str(), AcceptedBy::Flag, &Quiet);
+        assert!(
+            result.is_ok(),
+            "the job is dispatched after the reading: {:#}",
+            result.err().unwrap()
+        );
+        let records = records_of(&athena);
+        let stored = records.jobs.get(job.as_str()).unwrap();
+        assert_eq!(stored.readings.len(), 2, "the stale reading was read again");
+        assert!(
+            stored
+                .latest_reading()
+                .unwrap()
+                .acceptance_criteria
+                .iter()
+                .any(|c| c.text.contains("2352 production lines"))
+        );
+        assert!(
+            stored
+                .request
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("2001 production lines")
+        );
+        let calls = calls.lock().unwrap().clone();
+        // The second reader call is the new reading; any later one is the introspection of a failed job.
+        let readers = prompts_of(&calls, Role::Reader);
+        assert!(
+            readers[1].contains("2352 production lines"),
+            "{}",
+            readers[1]
+        );
+        for role in [Role::Planner, Role::Critic, Role::Producer, Role::Verifier] {
+            let prompts = prompts_of(&calls, role);
+            assert!(!prompts.is_empty(), "{role:?} never ran");
+            for prompt in prompts {
+                assert!(
+                    prompt.contains("2352 production lines"),
+                    "{role:?}: {prompt}"
+                );
+                assert!(
+                    !prompt.contains("2001 production lines"),
+                    "{role:?}: {prompt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn structural_pass_remeasure_retires_a_proposed_pass_after_shrinking() {
+        let calls = Calls::default();
+        let (_repo, _state, athena, job) = structural_setup(calls.clone(), 2);
+        let GoResult::Reread(_) = athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() else {
+            panic!("expected a reading to accept");
+        };
+        shrink_big(&athena);
+        let error = athena
+            .go(job.as_str(), AcceptedBy::Flag, &Quiet)
+            .expect_err("the pass is retired");
+        let retired = error
+            .downcast_ref::<crate::code_health::StructuralRetired>()
+            .unwrap_or_else(|| panic!("not a retirement: {error:#}"));
+        assert!(retired.reason.contains(BIG), "{}", retired.reason);
+        assert!(retired.reason.contains("no longer over any limit"));
+        let records = records_of(&athena);
+        let closed = records.jobs.get(job.as_str()).unwrap();
+        assert_eq!(closed.state(), JobState::Closed(OutcomeState::Dropped));
+        assert_eq!(closed.readings.len(), 1);
+        assert!(crate::code_health::retired_reason(closed).is_some());
+        assert_eq!(called(&calls, Role::Reader), 1);
+        for role in [Role::Planner, Role::Critic, Role::Producer, Role::Verifier] {
+            assert_eq!(called(&calls, role), 0, "{role:?} ran");
+        }
+    }
+
+    #[test]
+    fn structural_pass_remeasure_changes_nothing_when_the_numbers_are_the_same() {
+        let calls = Calls::default();
+        let (_repo, _state, athena, job) = structural_setup(calls.clone(), 2);
+        let GoResult::Reread(_) = athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() else {
+            panic!("expected a reading to accept");
+        };
+        let lines = Lines::default();
+        let result = athena.go(job.as_str(), AcceptedBy::Flag, &lines);
+        assert!(result.is_ok(), "{:#}", result.err().unwrap());
+        let said = lines.0.lock().unwrap().join("\n");
+        assert!(!said.contains("reading again"), "{said}");
+        assert!(said.contains("dispatched "), "{said}");
+        assert_eq!(
+            records_of(&athena)
+                .jobs
+                .get(job.as_str())
+                .unwrap()
+                .readings
+                .len(),
+            1
+        );
+        assert!(called(&calls, Role::Producer) >= 1);
+    }
+
     fn finished_job(athena: &Athena) -> (JobId, Box<Finished>) {
         let proposal = athena.ask("describe the demo", &Quiet).unwrap();
         let GoResult::Finished(finished) = athena

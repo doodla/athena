@@ -25,8 +25,11 @@ use crate::steward::StewardRequest;
 use crate::store::{JobRecords, JobState, Records};
 use crate::{Athena, Ui};
 use anyhow::{Context, Result};
-use athena_data::records::{AnyRecord, CodeHealthBaseline, OutcomeState};
+use athena_data::records::{
+    AnyRecord, CodeHealthBaseline, Criterion, CriterionKind, OutcomeState, Reading, Request,
+};
 use athena_data::{JobId, RecordId};
+use athena_gate::redact::Redactor;
 use athena_git::Git;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -489,26 +492,7 @@ pub fn compute(git: &Git, head: &str, records: &Records, now: Timestamp) -> Resu
         let Ok(measure) = measure_source(&text) else {
             continue;
         };
-        let weekly_landings = landed
-            .iter()
-            .filter(|l| l.at >= since && l.files.contains(&path))
-            .count() as u32;
-        let breaches = breaches(&measure, weekly_landings);
-        files.push(FileHealth {
-            citations: citations(records, &path),
-            limit_lines: if weekly_landings >= BUSY_WEEKLY_LANDINGS {
-                BUSY_FILE_LINES
-            } else {
-                MAX_FILE_LINES
-            },
-            limit_fn: MAX_FN_LINES,
-            lines: measure.lines,
-            longest_fn: measure.longest_fn,
-            longest_fn_name: measure.longest_fn_name,
-            weekly_landings,
-            breaches,
-            path,
-        });
+        files.push(file_health(path, measure, &landed, since, records));
     }
     files.sort_by(|a, b| b.lines.cmp(&a.lines).then_with(|| a.path.cmp(&b.path)));
     Ok(CodeHealth {
@@ -517,18 +501,61 @@ pub fn compute(git: &Git, head: &str, records: &Records, now: Timestamp) -> Resu
     })
 }
 
+/// One file's row: its measure, its landings since `since` (seconds since the epoch) and its citations. The
+/// one place a row is built, shared by [`compute`] and [`remeasure_structural`].
+fn file_health(
+    path: String,
+    measure: Measure,
+    landed: &[Landing],
+    since: i64,
+    records: &Records,
+) -> FileHealth {
+    let weekly_landings = landed
+        .iter()
+        .filter(|l| l.at >= since && l.files.contains(&path))
+        .count() as u32;
+    let breaches = breaches(&measure, weekly_landings);
+    FileHealth {
+        citations: citations(records, &path),
+        limit_lines: if weekly_landings >= BUSY_WEEKLY_LANDINGS {
+            BUSY_FILE_LINES
+        } else {
+            MAX_FILE_LINES
+        },
+        limit_fn: MAX_FN_LINES,
+        lines: measure.lines,
+        longest_fn: measure.longest_fn,
+        longest_fn_name: measure.longest_fn_name,
+        weekly_landings,
+        breaches,
+        path,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The requests
+
+/// The start of each criterion that names a limit a file breached. A criterion that starts like this is one
+/// code health wrote, so a fresh measure may replace it.
+pub const LIMIT_CRITERION_PREFIX: &str = "The file is under the limit it breached";
+
+/// One criterion for each breach of `f`, as the request lists them.
+pub fn limit_criteria(f: &FileHealth) -> Vec<String> {
+    f.breaches
+        .iter()
+        .map(|b| {
+            format!(
+                "{LIMIT_CRITERION_PREFIX}, as measured by code health: {}",
+                b.text()
+            )
+        })
+        .collect()
+}
 
 /// The request that asks for a structural pass on one file, with the measured numbers.
 pub fn structural_text(f: &FileHealth) -> String {
     let reasons: Vec<String> = f.breaches.iter().map(Breach::text).collect();
-    let mut acceptance: Vec<String> = reasons
-        .iter()
-        .map(|r| {
-            format!("The file is under the limit it breached, as measured by code health: {r}")
-        })
-        .collect();
+    let mut acceptance = limit_criteria(f);
     acceptance.push("No behavior change; the existing tests pass".to_string());
     acceptance.push("fmt, clippy and test pass".to_string());
     let body = format!(
@@ -593,6 +620,230 @@ pub fn open_structural_passes(records: &Records) -> Vec<(String, String)> {
         })
         .map(|job| (job.id().as_str().to_string(), first_line(job).to_string()))
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Measuring a queued pass again
+
+/// What a fresh measure of the file a structural-pass request names found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Remeasured {
+    /// Not a structural-pass request, or its file cannot be measured at this snapshot (not a measured path,
+    /// absent, or not Rust that parses). The request stays as it was queued.
+    NotApplicable,
+    /// The file is still over a limit: the request and criteria carry the fresh numbers.
+    Over(Box<Fresh>),
+    /// The file is under every limit. The text says so, naming the file.
+    Clean(String),
+}
+
+/// The request text and criteria of a structural pass, built from a fresh measure and not from the text it
+/// was queued with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fresh {
+    /// The request as [`structural_text`] writes it for the fresh measure.
+    pub text: String,
+    /// One criterion for each limit the file is over now ([`limit_criteria`]).
+    pub criteria: Vec<String>,
+    /// The fresh row of the file.
+    pub health: FileHealth,
+    /// The stored request with `text` in place of its text, when the fresh measure was made for one.
+    pub request: Option<Request>,
+}
+
+impl Fresh {
+    /// The same, with the secrets the redactor finds removed from the text and each criterion.
+    pub fn redacted(mut self, redactor: &Redactor) -> Result<Fresh> {
+        let mut all = vec![std::mem::take(&mut self.text)];
+        all.append(&mut self.criteria);
+        redactor.redact_all(&mut all)?;
+        self.text = all.remove(0);
+        self.criteria = all;
+        if let Some(request) = &mut self.request {
+            request.text = self.text.clone();
+        }
+        Ok(self)
+    }
+
+    /// Whether `reading` lacks one of the fresh criteria, so it was made on other numbers.
+    pub fn stale_for(&self, reading: &Reading) -> bool {
+        self.criteria
+            .iter()
+            .any(|c| !reading.acceptance_criteria.iter().any(|r| &r.text == c))
+    }
+
+    /// The job's records with the fresh text as the request text. The stored request is not changed.
+    pub fn refreshed_job(&self, job: &JobRecords) -> JobRecords {
+        let mut job = job.clone();
+        if let Some(request) = &mut job.request {
+            request.text = self.text.clone();
+        }
+        job
+    }
+
+    /// The request the reader and the checks of a reading work from: the fresh one, or `stored`.
+    pub fn request_or<'a>(fresh: Option<&'a Fresh>, stored: &'a Request) -> &'a Request {
+        fresh.and_then(|f| f.request.as_ref()).unwrap_or(stored)
+    }
+}
+
+/// Replaces the limit criteria in `criteria` with the fresh ones: every criterion code health wrote for a
+/// limit ([`LIMIT_CRITERION_PREFIX`]) is removed and the fresh criteria are put first. Nothing changes when
+/// there is no fresh measure.
+pub fn apply_fresh_criteria(criteria: &mut Vec<Criterion>, fresh: Option<&Fresh>) {
+    let Some(fresh) = fresh else { return };
+    criteria.retain(|c| !c.text.starts_with(LIMIT_CRITERION_PREFIX));
+    let fresh_first = fresh.criteria.iter().map(|text| Criterion {
+        text: text.clone(),
+        kind: CriterionKind::Content,
+    });
+    criteria.splice(0..0, fresh_first);
+}
+
+/// Measures the file a structural-pass request names, on the snapshot `head`, as of `now`. The path is the
+/// only thing taken from `request_text`; every number is measured now.
+pub fn remeasure_structural(
+    git: &Git,
+    head: &str,
+    records: &Records,
+    request_text: &str,
+    now: Timestamp,
+) -> Result<Remeasured> {
+    let Some(path) = request_text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix(STRUCTURAL_MARKER))
+        .map(str::trim)
+    else {
+        return Ok(Remeasured::NotApplicable);
+    };
+    if !is_measured(path) {
+        return Ok(Remeasured::NotApplicable);
+    }
+    let Some(bytes) = git.show_file(head, path)? else {
+        return Ok(Remeasured::NotApplicable);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(Remeasured::NotApplicable);
+    };
+    let Ok(measure) = measure_source(&text) else {
+        return Ok(Remeasured::NotApplicable);
+    };
+    let landed = landings(git, head)?;
+    let since = now.as_second() - WINDOW_DAYS * 24 * 3600;
+    let health = file_health(path.to_string(), measure, &landed, since, records);
+    if !health.is_over() {
+        return Ok(Remeasured::Clean(format!(
+            "{path} is no longer over any limit: {} production lines (limit {}), longest function {} at {} \
+             lines (limit {}); {}",
+            health.lines,
+            health.limit_lines,
+            if health.longest_fn_name.is_empty() {
+                "(none)"
+            } else {
+                &health.longest_fn_name
+            },
+            health.longest_fn,
+            health.limit_fn,
+            thresholds_line(),
+        )));
+    }
+    Ok(Remeasured::Over(Box::new(Fresh {
+        text: structural_text(&health),
+        criteria: limit_criteria(&health),
+        health,
+        request: None,
+    })))
+}
+
+/// The start of the reason a pass retired by code health is closed with.
+pub const RETIRED_WHY: &str = "retired by code health: ";
+
+/// The error `go` returns for a structural pass it retired: the file is under every limit, so the request was
+/// closed and not dispatched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuralRetired {
+    pub job: JobId,
+    pub reason: String,
+}
+
+impl std::fmt::Display for StructuralRetired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "job {} retired: {}", self.job, self.reason)
+    }
+}
+
+impl std::error::Error for StructuralRetired {}
+
+/// The reason a structural pass was retired by code health, when this job is one.
+pub fn retired_reason(job: &JobRecords) -> Option<String> {
+    if !matches!(job.state(), JobState::Closed(OutcomeState::Dropped))
+        || !first_line(job).starts_with(STRUCTURAL_MARKER)
+    {
+        return None;
+    }
+    job.outcome
+        .as_ref()?
+        .reason
+        .strip_prefix("closed: ")?
+        .strip_prefix(RETIRED_WHY)
+        .map(str::to_string)
+}
+
+impl Athena {
+    /// The fresh measure of a structural-pass request, redacted, with the request carrying its text. `None`
+    /// when the request is no structural pass, its file cannot be measured, or the file is under every
+    /// limit (the retirement is decided at `go`).
+    pub(crate) fn fresh_structural(
+        &self,
+        head: &str,
+        records: &Records,
+        request: Option<&Request>,
+        redactor: &Redactor,
+    ) -> Result<Option<Fresh>> {
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        match remeasure_structural(&self.git, head, records, &request.text, crate::now())? {
+            Remeasured::Over(mut fresh) => {
+                fresh.request = Some(request.clone());
+                Ok(Some((*fresh).redacted(redactor)?))
+            }
+            Remeasured::Clean(_) | Remeasured::NotApplicable => Ok(None),
+        }
+    }
+
+    /// Closes a queued or proposed structural pass whose file is under every limit, as `dropped` with the
+    /// reason, and returns [`StructuralRetired`] so it is not read or dispatched. Returns at once for any
+    /// other job.
+    pub(crate) fn retire_clean_structural_pass(
+        &self,
+        head: &str,
+        records: &Records,
+        id: &JobId,
+        ui: &dyn Ui,
+    ) -> Result<()> {
+        let Some(job) = records.jobs.get(id.as_str()) else {
+            return Ok(());
+        };
+        if !matches!(job.state(), JobState::Queued | JobState::Proposed) {
+            return Ok(());
+        }
+        let Some(request) = &job.request else {
+            return Ok(());
+        };
+        let Remeasured::Clean(reason) =
+            remeasure_structural(&self.git, head, records, &request.text, crate::now())?
+        else {
+            return Ok(());
+        };
+        self.close_with(id.as_str(), &format!("{RETIRED_WHY}{reason}"), false, ui)?;
+        Err(StructuralRetired {
+            job: id.clone(),
+            reason,
+        }
+        .into())
+    }
 }
 
 /// The self-contained design-review request. `since_review` holds the landings after the previous baseline.
@@ -825,7 +1076,7 @@ pub(crate) mod tests {
     use athena_data::records::Build;
 
     /// A function of `body` statement lines, `body + 2` lines in all.
-    fn function(name: &str, body: usize) -> String {
+    pub(crate) fn function(name: &str, body: usize) -> String {
         let mut text = format!("fn {name}() {{\n");
         for i in 0..body {
             text.push_str(&format!("    let _v{i} = {i};\n"));
@@ -834,7 +1085,7 @@ pub(crate) mod tests {
         text
     }
 
-    fn filler(lines: usize) -> String {
+    pub(crate) fn filler(lines: usize) -> String {
         (0..lines)
             .map(|i| format!("const C{i}: u32 = {i};\n"))
             .collect()
@@ -1368,6 +1619,294 @@ pub(crate) mod tests {
         assert_eq!(
             crate::reading::request_text_touches(&text),
             ["crates/x/src/huge.rs"]
+        );
+    }
+
+    /// Queues the structural pass for a 2001-line `big.rs` and returns the job and its queued text.
+    fn queue_big_pass(athena: &Athena, now: Timestamp) -> (JobId, String) {
+        land(athena, &[("crates/x/src/big.rs", big_file())], "j1", now, 0);
+        let report = athena.code_health_check(now).unwrap();
+        assert_eq!(report.structural.len(), 1);
+        let text = structural_requests(athena).remove(0);
+        assert!(text.contains("2001 production lines"), "{text}");
+        (report.structural[0].1.clone(), text)
+    }
+
+    fn remeasure(athena: &Athena, text: &str, now: Timestamp) -> Remeasured {
+        let head = athena.head().unwrap();
+        let records = Records::load(&athena.git, &head).unwrap();
+        remeasure_structural(&athena.git, &head, &records, text, now).unwrap()
+    }
+
+    #[test]
+    fn remeasure_grown_file_names_the_new_count_and_both_limits_not_the_old_count() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        let (_job, old) = queue_big_pass(&athena, now);
+        // The file grows past a second limit: 2100 + 252 lines, and a 252-line function.
+        let grown = format!("{}{}", filler(2100), function("sprawl", 250));
+        land(&athena, &[("crates/x/src/big.rs", grown)], "j2", now, 0);
+
+        let Remeasured::Over(fresh) = remeasure(&athena, &old, now) else {
+            panic!("the file is still over a limit");
+        };
+        for phrase in [
+            "2352 production lines, over the limit of 2000",
+            "function sprawl is 252 lines, over the limit of 200",
+        ] {
+            assert!(fresh.text.contains(phrase), "{phrase}: {}", fresh.text);
+            assert!(
+                fresh.criteria.iter().any(|c| c.contains(phrase)),
+                "{phrase}: {:?}",
+                fresh.criteria
+            );
+        }
+        assert_eq!(fresh.criteria.len(), 2, "{:?}", fresh.criteria);
+        assert!(!fresh.text.contains("2001"), "{}", fresh.text);
+        assert!(fresh.criteria.iter().all(|c| !c.contains("2001")));
+        assert_eq!(fresh.health.lines, 2352);
+        assert_eq!(fresh.health.longest_fn_name, "sprawl");
+        // The fresh text is what `structural_text` writes: its acceptance lists the same criteria.
+        let acceptance = crate::reading::request_text_acceptance(&fresh.text).join("\n");
+        for criterion in &fresh.criteria {
+            assert!(acceptance.contains(criterion.as_str()), "{acceptance}");
+        }
+    }
+
+    #[test]
+    fn apply_fresh_criteria_replaces_only_the_limit_criteria() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        let (_job, old) = queue_big_pass(&athena, now);
+        let grown = format!("{}{}", filler(2100), function("sprawl", 250));
+        land(&athena, &[("crates/x/src/big.rs", grown)], "j2", now, 0);
+        let Remeasured::Over(fresh) = remeasure(&athena, &old, now) else {
+            panic!("the file is still over a limit");
+        };
+        let criterion = |text: &str, kind| Criterion {
+            text: text.to_string(),
+            kind,
+        };
+        let mut criteria = vec![
+            criterion(
+                &format!("{LIMIT_CRITERION_PREFIX}: 2001 production lines"),
+                CriterionKind::Content,
+            ),
+            criterion("The split files compile", CriterionKind::Behavior),
+        ];
+        apply_fresh_criteria(&mut criteria, None);
+        assert_eq!(criteria.len(), 2, "no fresh measure changes nothing");
+        apply_fresh_criteria(&mut criteria, Some(&fresh));
+        let texts: Vec<&str> = criteria.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts[0], fresh.criteria[0]);
+        assert_eq!(texts[1], fresh.criteria[1]);
+        assert_eq!(texts[2], "The split files compile");
+        assert_eq!(criteria[2].kind, CriterionKind::Behavior);
+        assert!(criteria.iter().all(|c| !c.text.contains("2001")));
+    }
+
+    #[test]
+    fn remeasure_clean_file_gives_a_reason_naming_the_file() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        let (_job, old) = queue_big_pass(&athena, now);
+        land(
+            &athena,
+            &[("crates/x/src/big.rs", function("big", 3))],
+            "j2",
+            now,
+            0,
+        );
+        let Remeasured::Clean(reason) = remeasure(&athena, &old, now) else {
+            panic!("the file is under every limit");
+        };
+        assert!(reason.contains("crates/x/src/big.rs"), "{reason}");
+        assert!(reason.contains("no longer over any limit"), "{reason}");
+        assert!(reason.contains("5 production lines"), "{reason}");
+    }
+
+    #[test]
+    fn remeasure_leaves_other_requests_alone() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        land(
+            &athena,
+            &[("crates/x/src/big.rs", big_file())],
+            "j1",
+            now,
+            0,
+        );
+        for text in [
+            "Fix the build",
+            "Design review after 10 landings",
+            "Structural pass: crates/x/src/gone.rs\n\nThe file is gone.",
+            "Structural pass: README.md\n\nNot a source file.",
+            "Structural pass: crates/x/src/tests.rs\n\nA test file.",
+        ] {
+            assert_eq!(
+                remeasure(&athena, text, now),
+                Remeasured::NotApplicable,
+                "{text}"
+            );
+        }
+        // A file that does not parse is not measured either.
+        land(
+            &athena,
+            &[("crates/x/src/broken.rs", "fn broken( {".to_string())],
+            "j2",
+            now,
+            0,
+        );
+        assert_eq!(
+            remeasure(&athena, "Structural pass: crates/x/src/broken.rs\n\nx", now),
+            Remeasured::NotApplicable
+        );
+    }
+
+    #[test]
+    fn go_retires_a_clean_structural_pass_and_never_reads_it() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        // A hand commit with no trailers sits in the history.
+        std::fs::write(athena.git.dir().join("NOTES.txt"), "a note\n").unwrap();
+        athena.git.run(["add", "-A"]).unwrap();
+        athena
+            .git
+            .run(["commit", "-q", "-m", "A hand edit"])
+            .unwrap();
+        let (job, _old) = queue_big_pass(&athena, now);
+        land(
+            &athena,
+            &[("crates/x/src/big.rs", function("big", 3))],
+            "j2",
+            now,
+            0,
+        );
+
+        let error = athena
+            .go(
+                job.as_str(),
+                athena_data::records::AcceptedBy::Flag,
+                &crate::Quiet,
+            )
+            .unwrap_err();
+        let retired = error
+            .downcast_ref::<StructuralRetired>()
+            .unwrap_or_else(|| panic!("not a retirement: {error:#}"));
+        assert_eq!(retired.job, job);
+        assert!(retired.reason.contains("crates/x/src/big.rs"));
+        assert!(retired.reason.contains("no longer over any limit"));
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("job {job} retired:"))
+        );
+
+        let head = athena.head().unwrap();
+        let records = Records::load(&athena.git, &head).unwrap();
+        let closed = records.jobs.get(job.as_str()).unwrap();
+        assert_eq!(closed.state(), JobState::Closed(OutcomeState::Dropped));
+        let outcome = closed.outcome.as_ref().unwrap();
+        assert!(
+            outcome
+                .reason
+                .starts_with("closed: retired by code health: "),
+            "{}",
+            outcome.reason
+        );
+        assert!(closed.invocations.is_empty(), "the reader never ran");
+        assert!(closed.readings.is_empty());
+        assert_eq!(
+            retired_reason(closed).as_deref(),
+            Some(retired.reason.as_str())
+        );
+        assert!(open_structural_passes(&records).is_empty());
+        assert_eq!(
+            landings(&athena.git, &head).unwrap().len(),
+            2,
+            "the retirement is no landing"
+        );
+        // A later check queues nothing: the file is under its limits.
+        assert!(athena.code_health_check(now).unwrap().structural.is_empty());
+
+        let second = athena
+            .go(
+                job.as_str(),
+                athena_data::records::AcceptedBy::Flag,
+                &crate::Quiet,
+            )
+            .unwrap_err();
+        assert!(
+            second.to_string().contains("already closed (dropped)"),
+            "{second:#}"
+        );
+    }
+
+    #[test]
+    fn go_does_not_retire_a_pass_whose_file_is_still_over() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        let (job, _old) = queue_big_pass(&athena, now);
+        // The athena of this module has no capability: the read that follows is declined or fails, but it
+        // is not a retirement and the job stays open.
+        let result = athena.go(
+            job.as_str(),
+            athena_data::records::AcceptedBy::Flag,
+            &crate::Quiet,
+        );
+        if let Err(error) = &result {
+            assert!(
+                error.downcast_ref::<StructuralRetired>().is_none(),
+                "{error:#}"
+            );
+        }
+        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        assert!(!matches!(
+            records.jobs.get(job.as_str()).unwrap().state(),
+            JobState::Closed(OutcomeState::Dropped)
+        ));
+    }
+
+    #[test]
+    fn retired_reason_matches_only_a_pass_retired_by_code_health() {
+        let (_dir, _state, athena) = set_up();
+        let now = crate::now();
+        let (job, _old) = queue_big_pass(&athena, now);
+        let load = || Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        assert_eq!(retired_reason(load().jobs.get(job.as_str()).unwrap()), None);
+        // A person who closes the pass says why in their own words: not a retirement by code health.
+        athena
+            .close(job.as_str(), "not wanted", &crate::Quiet)
+            .unwrap();
+        let records = load();
+        let closed = records.jobs.get(job.as_str()).unwrap();
+        assert_eq!(closed.state(), JobState::Closed(OutcomeState::Dropped));
+        assert_eq!(retired_reason(closed), None);
+        // A request that is no structural pass, closed with the same words, is not one either.
+        let (other, _) = athena.queue("Fix the build").unwrap();
+        athena
+            .close(
+                other.as_str(),
+                &format!("{RETIRED_WHY}the file is fine"),
+                &crate::Quiet,
+            )
+            .unwrap();
+        let records = load();
+        assert_eq!(
+            retired_reason(records.jobs.get(other.as_str()).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn reading_rs_functions_stay_under_the_function_limit() {
+        let measure = measure_source(include_str!("reading.rs")).unwrap();
+        assert!(
+            measure.longest_fn <= MAX_FN_LINES,
+            "{} is {} lines, over the limit of {MAX_FN_LINES}",
+            measure.longest_fn_name,
+            measure.longest_fn
         );
     }
 

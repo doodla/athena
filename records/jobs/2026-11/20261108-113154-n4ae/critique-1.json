@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261108-113154-n4ae",
+  "round": 1,
+  "at": "2026-12-14T17:40:28.37923992Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/pin.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/pin.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The drain reports a retired structural pass as \"failed twice\". The plan's dependents entry for the drain gets this wrong and no test covers it.",
+      "evidence": "`read` turns the Err into `RunStep::Failed{retry:false, read:false}` (drain.rs:1799). The item loop then counts `failures += 1`, and while that count is below `ATTEMPTS = 2` (drain.rs:331) it runs the same item again. The second `go` bails with \"job … is already closed (dropped)\" (run/mod.rs:511). The loop then returns `ItemEnd::Failed`, and `pass_over` writes \"failed twice; left for the scope guard and Hestia: …\" (drain.rs:2874-2877). The plan says \"the drain does not pick it again\", which is false within the same item. The drain is the normal path for steward-queued passes, so every retirement there would show up as a double failure. Fix: Treat a retirement as its own outcome, not a failure. One option: in drain.rs `read`, detect `StructuralRetired` with `downcast_ref` and map it to an item end that passes the item over with the reason \"retired: <reason>\", with no attempt counted and no failure recorded. Add drain.rs to the files and add a cli drain test showing the retired item is reported once as retired. If you keep the drain unchanged, list it correctly in the dependents and justify the \"failed twice\" report. That conflicts with retiring the request \"instead of dispatching it\".",
+      "location": "Dependents: \"`go` can return `Err(StructuralRetired)`\"; crates/athena-cli/src/drain.rs:1799, 2142-2159, 2865-2877",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The planner, the critic and the verifier still get the queue-time request text. Only the producer brief is refreshed, and the dependents list leaves out these readers.",
+      "evidence": "`VerifierInputs.request` is built from `ctx.job.request…r.text.clone()` (verification.rs:74-79). The planning rounds build `request` the same way (planning.rs:375-377, 599-601). The plan changes only mod.rs:1201. So the verifier is shown a request whose body and acceptance bullets say \"2001 production lines, over the limit of 2000\", next to a reading whose criteria say 2352 lines plus a function breach. The reading names the verifier as part of the audience that should see accurate numbers. Fix: Work out the fresh request text once in `dispatch`, carry it on the run context (or wherever `ctx.job.request` is read), and use it in the planner, critic and verifier briefs as well as the producer brief. Add these readers to the dependents. Extend the run/tests.rs Flag test to record the verifier prompt and assert that it contains the fresh count and not '2001'.",
+      "location": "Plan step 7 and Dependents \"dispatch pre-check and brief request text\"; crates/athena-core/src/run/verification.rs:74-79; crates/athena-core/src/run/planning.rs:373-378, 599-601",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The planned edits push `read_once` past the 200-line function limit that code health enforces, so the change creates a new structural breach.",
+      "evidence": "`read_once` runs from reading.rs:583 to 774, about 192 lines, and `MAX_FN_LINES` is 200. After rustfmt, the `remeasure_structural(...)` call, the `Over(fresh)` shadowing and the `apply_fresh_criteria` call in the `Ok` arm add roughly 10-16 lines. The plan's own risk note says reading.rs is measured. Fix: Move the re-measure and shadowing into a helper on Athena or in code_health.rs that returns the effective request and an optional `Fresh`. Call it in one statement and apply the criteria in one line, keeping `read_once` under 200 lines. Alternatively, move an existing block out of `read_once`.",
+      "location": "Plan step 6 and Dependents \"code-health limits on the files edited\"; crates/athena-core/src/reading.rs:583-774",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The fresh request text and criteria never go through the redactor, unlike queued request text and agent free text.",
+      "evidence": "Request text is redacted when it is queued (reading.rs:965, 990), and reader free text is redacted inside `build_reading` (reading.rs:836-850). The plan inserts the fresh criteria after `build_reading`, and puts `fresh.text` into the reader prompt and the stored producer brief, without calling `redactor.redact`. Fix: Pass the fresh text and each fresh criterion through the job's `Redactor` before using them, as other recorded text is.",
+      "location": "Plan steps 3, 4 and 6; crates/athena-core/src/reading.rs:836-850, 962-990",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A successful retirement is reported as an error: `athena go` exits non-zero, and lock contention gives a different message.",
+      "evidence": "`go` returns `Err(StructuralRetired)` when the retirement worked, so the CLI prints it through the error path and exits non-zero. Because the retire runs before `go_job`'s own lock, another process holding the lock produces `close_with`'s message (\"running in another athena process; `athena stop` terminates it\") instead of the usual \"already running\" one. Fix: Have `go_and_report` (main.rs) detect `StructuralRetired` and print it as a retirement with a zero exit, or state in the plan that the non-zero exit is intended. Note the changed lock-contention message, or check the lock before calling `close_with`.",
+      "location": "Decision 1; crates/athena-cli/src/main.rs:946; crates/athena-core/src/manage.rs:96-98",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The reading matches the request, and the plan is mostly well grounded. I checked these claims in the snapshot: `close_with` is at manage.rs:82 and takes the job lock at line 96; `go_job` takes the lock at run/mod.rs:458; the config-change reread block is at mod.rs:1046-1086; `reread_after_configuration_change` is at pin.rs:149 and its only caller is mod.rs:1053; `read_once` is at reading.rs:583 and passes `request.text` to the reader, to `referenced_jobs` and to `refusing_check`; `Git::show_file` exists; the code_health test fixtures and the run/tests.rs fixtures exist; and `athena_with` accepts a script. The demonstrations for criteria 3 and 4 would fail without the change. Two parts of the design do not hold, and the dependents list misses them. First, the plan says the drain is unaffected. In fact the drain tries a retired pass a second time, that attempt fails with \"already closed\", and the drain reports the item as \"failed twice\" (drain.rs:2142-2159, 2865-2877). Second, only the producer brief gets the fresh request text. The planner, the critic and the verifier still read the queue-time text (planning.rs:373-378 and 599-601, verification.rs:74-79), so the verifier, part of the reading's stated audience, sees the old numbers. There are also minor points: `read_once` will grow past the 200-line function limit, the fresh text skips the redactor, and `athena go` exits with an error after a successful retire."
+}

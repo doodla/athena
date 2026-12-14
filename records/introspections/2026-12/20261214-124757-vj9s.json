@@ -1,0 +1,43 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261214-124757-vj9s",
+  "at": "2026-12-14T12:47:57.306181255Z",
+  "trigger": "intervention",
+  "job": null,
+  "intervention": "20261214-124751-rt06",
+  "class_of_work": "other",
+  "category": "fixed-environment",
+  "what_happened": "The cloud container restarted at about 12:40Z and killed the running drain in the middle of a job. That job was the budget-stop fix, and it had finished its producer but not yet run its checks. The person running Athena restarted the drain by hand and gave it the $84 left for the day. No job verdict was reached before the kill.",
+  "failure_class": "20261016-161510-5rpp",
+  "new_class": false,
+  "earlier_cases": [
+    "20261016-161454-t2t0"
+  ],
+  "decisions_matched": [],
+  "cause": "Athena treats the container as durable and has no custody model for running work. The drain and its in-flight job are not tracked, resumable or checkpointed. When a reclaim or restart kills the process, nothing detects it, nothing resumes the interrupted stage (checks after the producer), and nothing carries the remaining daily budget forward. A person has to notice the death, work out the remaining spend and relaunch.",
+  "other_causes": [
+    "The remaining day budget must be worked out by hand from spend records, because no command restarts a drain with its remaining budget.",
+    "Nothing marks a job as interrupted by the environment, so it may be treated as a failure or counted against the job's scope."
+  ],
+  "open_hypotheses": [
+    "The input does not say whether the interrupted job's producer spend was kept or whether the job resumed from its post-producer state or restarted from scratch.",
+    "The input does not say whether the drain was started as a tracked background task or as an untracked process."
+  ],
+  "contradictions": [
+    "The earlier case 20261016-161454-t2t0 recorded a decision that long runs will be session-tracked background tasks. Yet a container restart still killed the drain, so tracked launching alone does not make the drain survive a restart."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Give the drain a tracked, resumable lifecycle. It should record the running drain, the job and the stage it was in. On startup it should detect a drain that died with its container, mark the interrupted job as environment-interrupted, and resume it at the stage after the last completed one (checks after the producer). It should carry the remaining daily budget forward on its own. One command should do this, so no hand restart or hand budget sum is needed.",
+  "proposed_request": "Make the queue drain survive a container restart. Outcome: when the container restarts and kills a running drain, the next start of Athena (or one `athena drain --resume` command) detects the dead drain from recorded state. It marks the interrupted job as interrupted by the environment (not failed, and not counted against the job's scope or spend guard). It resumes that job at the first stage that has not completed, for example running checks after a finished producer, without redoing the producer. It continues the drain with the day's remaining budget, computed from the spend records, and prints the mode (resume or rebuild), the job, the stage and the budget before it starts. Acceptance: a test kills a drain after the producer and before checks, then runs the resume path. The job reaches checks without a second producer run, the budget passed on equals the daily cap minus recorded spend, and the printed line shows these. Add the CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.132064,
+    "input_tokens": 2,
+    "output_tokens": 1244
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

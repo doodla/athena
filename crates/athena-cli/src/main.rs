@@ -275,7 +275,8 @@ study model's self-consistency check runs first, as a floor.
 Stop reasons:
   target met        a rating taken after a landing reached --rating-threshold, a landing changed the outcome, \
 and the page text passed the source check
-  budget spent      spend plus the next call's cap would exceed --budget; the rest stays queued
+  budget spent      spend plus the next call's cap would exceed --budget once the calls still running have \
+ended (a call waits for them first); the rest stays queued
   environment       an item failed twice because the producer's login expired or free \
 disk space is low, so every later item would fail the same way; fix that and run the drain again. An item that \
 fails twice for any other reason is passed over (\"failed twice; left for the scope guard and Hestia\") and the \
