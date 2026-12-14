@@ -24,6 +24,7 @@
 use crate::admission::{governance_change_is_listed, is_governance};
 use crate::capability::{JobConfig, ToolGrant};
 use crate::checks::tail;
+use crate::code_health::{Fresh, apply_fresh_criteria};
 use crate::commits::{NewFile, message};
 use crate::invocation::InvocationFacts;
 use crate::plan::{Ending, JobEnd, Priority};
@@ -596,6 +597,8 @@ impl Athena {
         ui: &dyn Ui,
     ) -> Result<(Option<Reading>, Invocation, Option<ReadError>)> {
         self.check_budget(jc, spent, jc.config.budget.reader_usd, "reader")?;
+        let fresh = self.fresh_structural(&jc.commit, records, Some(request), redactor)?;
+        let request = Fresh::request_or(fresh.as_ref(), request);
         let snapshot_dir = self.state.job_dir(job).join(format!("read-{n}"));
         if snapshot_dir.exists() {
             std::fs::remove_dir_all(&snapshot_dir)?;
@@ -718,7 +721,8 @@ impl Athena {
             &capability_ids,
             redactor,
         ) {
-            Ok(reading) => {
+            Ok(mut reading) => {
+                apply_fresh_criteria(&mut reading.acceptance_criteria, fresh.as_ref());
                 // A retry or follow-up must reflect the previous result and state the change scope. Only the
                 // retried job and the jobs the request says it follows up count; jobs it cites as evidence
                 // (such as the introspections in a root-cause request) are shown to the reader, not checked.

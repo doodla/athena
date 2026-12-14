@@ -455,6 +455,8 @@ impl Athena {
         let head = self.head()?;
         let records = Records::load(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
+        // A structural pass whose file is back under every limit is retired, not read or dispatched.
+        self.retire_clean_structural_pass(&head, &records, &id, ui)?;
         let Some(_job_lock) = self.state.try_lock_job(&id)? else {
             bail!("job {id} is already running in another athena process");
         };
@@ -1043,13 +1045,21 @@ impl Athena {
             bail!("{}", self.pause_refusal(&pause));
         }
         let jc = JobConfig::at(&self.git, head)?;
-        if reading.config_sha256 != jc.config_sha256
-            || reading.defaults_sha256 != jc.defaults_sha256
-        {
+        let redactor = self.redactor(&jc.config, Some(&id))?;
+        // A structural pass is measured again here: a reading made on other numbers is read again.
+        let fresh = self.fresh_structural(head, records, job.request.as_ref(), &redactor)?;
+        let numbers_changed = fresh.as_ref().is_some_and(|f| f.stale_for(&reading));
+        let config_changed = reading.config_sha256 != jc.config_sha256
+            || reading.defaults_sha256 != jc.defaults_sha256;
+        if config_changed || numbers_changed {
             // The re-read spends the reader only, bounded by its cap (`check_budget`), and starts no planning:
             // the next `go` is judged by the `Dispatch` preflight below before any other spend. An admission
             // check here would count every planning round and refuse corrections that are affordable.
-            ui.line("reading    the configuration that bears on a reading changed since this reading; reading again under the new configuration");
+            ui.line(if config_changed {
+                "reading    the configuration that bears on a reading changed since this reading; reading again under the new configuration"
+            } else {
+                "reading    the file was measured again and its numbers changed since this reading; reading again"
+            });
             let proposal = self.reread_after_configuration_change(&jc, records, job, ui)?;
             // A non-interactive caller (`--yes`, drain) accepts a reading that promises the same work; any
             // other reread waits for the user.
@@ -1115,7 +1125,6 @@ impl Athena {
         // affordable before anything is committed. This judges every job that reaches a planner or a
         // producer, including one whose reading was corrected or read again (those spend the reader only).
         self.preflight(&jc, job.spent_usd(), ReserveStage::Dispatch { planned })?;
-        let redactor = self.redactor(&jc.config, Some(&id))?;
 
         // A study's repository is pinned by the core, here, before anything is committed or any agent runs.
         let request_text = job.request.as_ref().map(|r| r.text.as_str()).unwrap_or("");
@@ -1166,6 +1175,11 @@ impl Athena {
             } else {
                 None
             };
+
+        // Every role reads the request from `job`: a structural pass carries the fresh numbers, not the ones it
+        // was queued with. The stored request is unchanged.
+        let fresh_job = fresh.as_ref().map(|f| f.refreshed_job(job));
+        let job = fresh_job.as_ref().unwrap_or(job);
 
         // The evidence snapshot: a read-only copy of records/, landings/ and main's first-parent history,
         // outside the producer's working copy, so the producer and the verifier can check real records. It is
