@@ -472,7 +472,332 @@ pub fn check_reading_references(
     )
 }
 
-/// Every check a built reading must pass before it is accepted: the previous result and change scope of a
+/// Refuses a reading of a request that bundles two changes which could each land on their own, unless the
+/// reading declines the request and says in its reason that the `small` default is why. The `small` default
+/// (`defaults.toml`) sends separable changes, and repairs of checks already failing on main, to separate jobs.
+///
+/// Root cause this check removes: nothing at reading compared a request with the `small` default, so a request
+/// that bundled separable changes ran as one job and the person running Athena split it by hand or the job
+/// failed. Job 20261108-031148-h23t retried the study of job 20261108-023653-70wy and also needed a repair of
+/// spec coverage checks that were failing on main; two shapes from earlier interventions are a study plus a
+/// fix to checks already failing on main, and a ceiling change plus new recording.
+///
+/// A request is bundled when one sentence pairs a change (the left clause) with a second change (the right
+/// clause) through a joiner (`plus`, `and also`, `as well as`, `in addition to`, `along with`, `while you're at
+/// it`), or a sentence opens with `Also` or `Additionally` and the sentence before it holds a change. The right
+/// clause must start with a change verb (`fix`, `add`, `raise`, `record` and the like, or an `-ing` form, or
+/// `new`/`more` and an `-ing` form such as `new recording`), or hold a phrase for an inherited check failure
+/// (`already failing`, `failing on main`) with a change word. A stem used as a noun (`the change since last
+/// week`, `a record of each run`) is not a second change, and neither is a companion of the first: a test,
+/// changelog entry, docs, readme, note, comment, example or fixture, with or without a lead verb such as
+/// `add`. Quoted spans, example lists in parentheses, paths, generated lines, fenced code and bullet lines are
+/// not read. For a retry (`attempt`), the earlier request is added to the left clause only when the right
+/// clause holds an inherited-failure phrase, and the earlier request is also read alone, so a retry of a
+/// bundled request is declined. A retry complaint such as "also fix the missing changelog entry" is the
+/// retry's own finding and passes.
+///
+/// A flagged request passes only as a decline (capability null) whose reason names `small` and lists the
+/// separate single-change requests in order, a repair of checks already failing on main first. A reading with
+/// a capability cannot be checked to cover one change only, so it is refused; a correction cannot narrow it,
+/// because a correction re-reads the original request. A question passes.
+///
+/// This check refuses more readings; the higher refusal rate is intended. A replay of accepted readings
+/// (`replay`) holds a job that newly refuses more than 10% unless the job's criteria declare a share: the
+/// expected 5% of newly refused readings is an estimate, not a measurement, since no records are at hand here
+/// and the replay passes no earlier attempt (see `check_reading_text`), so it cannot observe the retry part.
+///
+/// Limits: only joiner forms are read, so a bundle with a bare `and` ("raise the ceiling and add recording"),
+/// a right clause that is only a noun phrase ("plus changes to X") and a second change that sits only in a
+/// retry's seeded text are not seen, nor is a retry of a retry. The shape of job 20261108-031148-h23t is an
+/// assumed shape (its request text is not in the repository): a retry whose request itself asks for the
+/// repair of checks failing on main is declined, and a plain retry such as "Try again on <job>" is read
+/// normally, because its repair did not come from the request text.
+pub fn check_separable_changes(
+    reading: &Reading,
+    request: &str,
+    attempt: Option<&EarlierAttempt>,
+) -> Result<()> {
+    if reading.question.is_some() {
+        return Ok(());
+    }
+    let reason = reading.decline_reason.as_deref().unwrap_or_default();
+    if reading.capability.is_none() && has_phrase(&reason.to_lowercase(), "small") {
+        return Ok(());
+    }
+    let found = separable_bundle(request, attempt.map(|a| a.request.as_str()))
+        .or_else(|| attempt.and_then(|a| separable_bundle(&a.request, None)));
+    let Some((left, right)) = found else {
+        return Ok(());
+    };
+    bail!(
+        "the reading was refused because the request bundles separable changes: \"{left}\" and \"{right}\" \
+         could each land as their own job. The `small` default sends separable changes, and repairs of \
+         checks already failing on main, to separate jobs, so set capability to null and give a \
+         decline_reason that names `small` and lists the separate single-change requests in order, a \
+         repair of checks already failing on main first. A reading that keeps a capability is refused \
+         again, and a correction cannot narrow it"
+    )
+}
+
+/// The phrases that join a second change to a first within one sentence, as lowercase word lists.
+const SEPARABLE_JOINERS: [&[&str]; 7] = [
+    &["plus"],
+    &["and", "also"],
+    &["as", "well", "as"],
+    &["in", "addition", "to"],
+    &["along", "with"],
+    &["while", "you're", "at", "it"],
+    &["while", "you", "are", "at", "it"],
+];
+
+/// Words that stand for a change; any inflection counts on the left, only the bare form and `-ing` on the right.
+const CHANGE_STEMS: [&str; 23] = [
+    "add",
+    "fix",
+    "repair",
+    "change",
+    "raise",
+    "lower",
+    "remove",
+    "delete",
+    "record",
+    "study",
+    "write",
+    "build",
+    "refactor",
+    "rename",
+    "replace",
+    "implement",
+    "update",
+    "design",
+    "enforce",
+    "split",
+    "move",
+    "extend",
+    "restore",
+];
+
+/// Phrases for a check failure the job inherits from the base, as lowercase word lists.
+const INHERITED_PHRASES: [&[&str]; 9] = [
+    &["already", "failing"],
+    &["failing", "on", "main"],
+    &["failing", "on", "the", "base"],
+    &["broken", "on", "main"],
+    &["red", "on", "main"],
+    &["inherited", "failure"],
+    &["inherited", "failures"],
+    &["inherited", "check"],
+    &["inherited", "checks"],
+];
+
+/// What goes with a change and is part of it: a test, a changelog entry, docs, a note.
+const COMPANION_NOUNS: [&str; 16] = [
+    "test",
+    "tests",
+    "changelog",
+    "docs",
+    "doc",
+    "documentation",
+    "readme",
+    "entry",
+    "note",
+    "notes",
+    "comment",
+    "comments",
+    "example",
+    "examples",
+    "fixture",
+    "fixtures",
+];
+
+/// Verbs that introduce a companion ("add a test"), by stem.
+const COMPANION_LEAD_VERBS: [&str; 5] = ["add", "write", "include", "update", "extend"];
+
+/// Words skipped before the head of a right clause.
+const SEPARABLE_LEAD_INS: [&str; 5] = ["to", "also", "then", "please", "just"];
+
+/// Determiners skipped before a companion noun.
+const SEPARABLE_DETERMINERS: [&str; 10] = [
+    "a", "an", "the", "its", "their", "new", "more", "some", "own", "one",
+];
+
+/// The words of `text` in lowercase: runs of letters, digits and apostrophes, with curly apostrophes made
+/// straight.
+fn separable_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|w| w.trim_matches('\'').to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether `words` hold `phrase` as consecutive words.
+fn words_hold(words: &[String], phrase: &[&str]) -> bool {
+    (0..words.len()).any(|i| words_start(&words[i..], phrase))
+}
+
+/// Whether `words` start with `phrase`.
+fn words_start(words: &[String], phrase: &[&str]) -> bool {
+    words.len() >= phrase.len() && words.iter().zip(phrase).all(|(a, b)| a.as_str() == *b)
+}
+
+/// Whether `word` is `stem` itself or its `-ing` form (`record`, `recording`; `raise`, `raising`; `split`,
+/// `splitting`).
+fn is_bare_or_ing(word: &str, stem: &str) -> bool {
+    let base = stem.strip_suffix('e').unwrap_or(stem);
+    let last = stem.chars().last().unwrap_or(' ');
+    word == stem
+        || word == format!("{stem}ing")
+        || word == format!("{base}ing")
+        || word == format!("{stem}{last}ing")
+}
+
+/// Whether `word` is `stem` in any form: bare, `-ing`, `-s`, `-es`, `-d`, `-ed`, `-ies`, `-ied`, a doubled
+/// final consonant.
+fn is_any_form(word: &str, stem: &str) -> bool {
+    let base = stem.strip_suffix('y').unwrap_or(stem);
+    let last = stem.chars().last().unwrap_or(' ');
+    is_bare_or_ing(word, stem)
+        || ["s", "es", "d", "ed"]
+            .iter()
+            .any(|end| word == format!("{stem}{end}"))
+        || word == format!("{base}ies")
+        || word == format!("{base}ied")
+        || word == format!("{stem}{last}ed")
+}
+
+/// Whether a clause holds a change word in any form, or an inherited-failure phrase.
+fn holds_change(words: &[String]) -> bool {
+    has_inherited(words)
+        || words
+            .iter()
+            .any(|w| CHANGE_STEMS.iter().any(|s| is_any_form(w, s)))
+}
+
+fn has_inherited(words: &[String]) -> bool {
+    INHERITED_PHRASES.iter().any(|p| words_hold(words, p))
+}
+
+/// The index of the first word of `words` that is not a lead-in.
+fn skip_lead_ins(words: &[String]) -> usize {
+    words
+        .iter()
+        .take_while(|w| SEPARABLE_LEAD_INS.contains(&w.as_str()))
+        .count()
+}
+
+/// Whether a right clause is a second change: its head, after lead-ins, is a change verb (bare or `-ing`), or
+/// `new`/`more` and an `-ing` change verb; or it holds an inherited-failure phrase and a change word.
+fn right_is_change(words: &[String]) -> bool {
+    let at = skip_lead_ins(words);
+    let verb = |i: usize| {
+        words
+            .get(i)
+            .is_some_and(|w| CHANGE_STEMS.iter().any(|s| is_bare_or_ing(w, s)))
+    };
+    let ing = |i: usize| {
+        words.get(i).is_some_and(|w| {
+            w.ends_with("ing") && CHANGE_STEMS.iter().any(|s| is_bare_or_ing(w, s))
+        })
+    };
+    let new_thing = words.get(at).is_some_and(|w| w == "new" || w == "more") && ing(at + 1);
+    verb(at)
+        || new_thing
+        || (has_inherited(words)
+            && words
+                .iter()
+                .any(|w| CHANGE_STEMS.iter().any(|s| is_any_form(w, s))))
+}
+
+/// Whether a right clause is a companion of the first change: after lead-ins and determiners, at most one lead
+/// verb and determiners again, the next word is a companion noun ("a test", "add a changelog entry").
+fn companion(words: &[String]) -> bool {
+    let mut at = skip_lead_ins(words);
+    let skip_determiners = |mut i: usize| {
+        while words
+            .get(i)
+            .is_some_and(|w| SEPARABLE_DETERMINERS.contains(&w.as_str()))
+        {
+            i += 1;
+        }
+        i
+    };
+    at = skip_determiners(at);
+    if words
+        .get(at)
+        .is_some_and(|w| COMPANION_LEAD_VERBS.iter().any(|s| is_any_form(w, s)))
+    {
+        at = skip_determiners(at + 1);
+    }
+    words
+        .get(at)
+        .is_some_and(|w| COMPANION_NOUNS.contains(&w.as_str()))
+}
+
+/// The left and right clauses of every pair in `prose`, one sentence at a time: one pair for each joiner (right
+/// clause up to the next joiner), and one for a sentence that opens with `also` or `additionally`, whose left is
+/// the previous sentence that has words.
+fn separable_pairs(prose: &str) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut previous: Vec<String> = Vec::new();
+    for sentence in sentences(prose) {
+        let words = separable_words(sentence);
+        if words.is_empty() {
+            continue;
+        }
+        if matches!(words[0].as_str(), "also" | "additionally") {
+            out.push((previous.clone(), words[1..].to_vec()));
+        }
+        let joints: Vec<(usize, usize)> = (0..words.len())
+            .filter_map(|i| {
+                SEPARABLE_JOINERS
+                    .iter()
+                    .find(|j| words_start(&words[i..], j))
+                    .map(|j| (i, i + j.len()))
+            })
+            .collect();
+        for (n, (start, end)) in joints.iter().enumerate() {
+            let stop = joints.get(n + 1).map_or(words.len(), |next| next.0);
+            out.push((
+                words[..*start].to_vec(),
+                words[*end..stop.max(*end)].to_vec(),
+            ));
+        }
+        previous = words;
+    }
+    out
+}
+
+/// The first bundle in `request` as two shortened clauses. `context`, a retried job's request, joins the left
+/// clause only when the right clause holds an inherited-failure phrase.
+fn separable_bundle(request: &str, context: Option<&str>) -> Option<(String, String)> {
+    let prose = plain_request_prose(request)
+        .lines()
+        .filter(|l| !is_bullet(l.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let context_words = context.map(|c| separable_words(&plain_request_prose(c)));
+    separable_pairs(&prose)
+        .into_iter()
+        .find_map(|(left, right)| {
+            let mut left_all = left.clone();
+            if let Some(words) = context_words.as_ref().filter(|_| has_inherited(&right)) {
+                left_all.extend(words.iter().cloned());
+            }
+            let bundled = holds_change(&left_all) && right_is_change(&right) && !companion(&right);
+            bundled.then(|| {
+                let tail = left.len().saturating_sub(8);
+                (
+                    left[tail..].join(" "),
+                    right.iter().take(8).cloned().collect::<Vec<_>>().join(" "),
+                )
+            })
+        })
+}
+
+/// Every check a built reading must pass before it is accepted: first that the request does not bundle
+/// separable changes ([`check_separable_changes`]), then the previous result and change scope of a
 /// retried or followed-up job ([`check_prior_result_and_scope`]), then the evidence each criterion rests on
 /// ([`check_criteria_evidence`]), then the code survey a code or tests reading with a behavior criterion
 /// rests on ([`check_code_survey`]), then the realistic-branch fixture a commit classification, history or
@@ -532,6 +857,7 @@ pub fn refusing_check(
             }
         };
     }
+    step!(check_separable_changes(reading, request, attempt));
     step!(check_prior_result_and_scope(
         reading,
         &continued_jobs(request, attempt, referenced)

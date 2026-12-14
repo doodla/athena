@@ -9679,6 +9679,456 @@ mod tests {
         );
     }
 
+    // ---------------------------------------------------------------------------------------------------
+    // `check_separable_changes`: the `small` default at reading.
+
+    /// A reader that makes the study reading the real `read_for` is driven with. Only the model's JSON is
+    /// scripted; the reading rules, the refusal and the second read are the production ones.
+    mod separable_reader {
+        use super::*;
+        use crate::capability::{Capability, CapabilityCard, ChangeList, CheckSpec, ToolGrant};
+        use athena_agent::fake::FakeTurn;
+        use athena_context::{PRODUCER_FRAME, PromptAsset, VERIFIER_FRAME};
+        use athena_data::records::{PolicyViolation, Role};
+        use std::sync::{Arc, Mutex};
+
+        /// A capability with the study capability's id that runs no checks.
+        struct StudyStub;
+
+        impl Capability for StudyStub {
+            fn id(&self) -> &'static str {
+                "study"
+            }
+            fn card(&self) -> CapabilityCard {
+                CapabilityCard {
+                    id: "study",
+                    purpose: "study a system.",
+                    when: "for a request to study a system.",
+                    produces: "files describing the system.",
+                }
+            }
+            fn producer_section(&self) -> PromptAsset {
+                PRODUCER_FRAME
+            }
+            fn verifier_section(&self) -> PromptAsset {
+                VERIFIER_FRAME
+            }
+            fn producer_grant(&self, _: &JobConfig) -> ToolGrant {
+                read_only_grant()
+            }
+            fn verifier_grant(&self, _: &JobConfig) -> ToolGrant {
+                read_only_grant()
+            }
+            fn checks(&self, _: &JobConfig) -> Vec<CheckSpec> {
+                Vec::new()
+            }
+            fn env(&self, _: &JobConfig) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+            fn admit(&self, _: &ChangeList, _: &JobConfig) -> Vec<PolicyViolation> {
+                Vec::new()
+            }
+        }
+
+        fn read_only_grant() -> ToolGrant {
+            ToolGrant {
+                tools: vec!["Read".into()],
+                commands: BTreeMap::new(),
+                writes: false,
+                permission_mode: "dontAsk".into(),
+            }
+        }
+
+        /// What the scripted reader answers.
+        #[derive(Clone, Copy)]
+        pub(super) enum Reader {
+            /// The same study reading every time.
+            Study,
+            /// The study reading, then a decline that names `small` when the brief holds a refusal.
+            DeclinesWhenCorrected,
+        }
+
+        fn study_json() -> serde_json::Value {
+            serde_json::json!({
+                "title": "Study the demo",
+                "summary": "Describe the demo in README.md.",
+                "class_of_work": "docs",
+                "capability": "study",
+                "decline_reason": null,
+                "producer_model": "claude-haiku-5-5",
+                "defaults_applied": [{ "id": "strangers", "how": "plain words" }],
+                "assumptions": [],
+                "question": null,
+                "acceptance_criteria": [
+                    { "text": "README.md describes the demo", "kind": "content" },
+                    { "text": "the tests still pass", "kind": "behavior" }
+                ],
+                "deliverables": [{ "path": "README.md", "action": "modify", "p": 0.9 }],
+                "out_of_scope": ["Other files"],
+                "forecast": {
+                    "p_reading_accepted": 0.8,
+                    "p_verification_passes": 0.7,
+                    "p_user_intervenes": 0.1,
+                    "cost_usd": { "p10": 0.05, "p50": 0.2, "p90": 0.8 },
+                    "wall_time_s": { "p10": 5.0, "p50": 30.0, "p90": 300.0 },
+                    "departures": null
+                }
+            })
+        }
+
+        fn decline_json() -> serde_json::Value {
+            let mut json = study_json();
+            json["title"] = "Declined: two changes".into();
+            json["summary"] = "The request bundles two changes.".into();
+            json["capability"] = serde_json::Value::Null;
+            json["decline_reason"] = "The request bundles two changes that could land on their own, which \
+                the `small` default sends to separate jobs. Ask for them in order: 1. fix the checks already \
+                failing on main; 2. study the demo."
+                .into();
+            json["acceptance_criteria"] = serde_json::json!([]);
+            json["deliverables"] = serde_json::json!([]);
+            json["out_of_scope"] = serde_json::json!([]);
+            json
+        }
+
+        /// What one `read_for` gave, and the roles of every agent run it made.
+        pub(super) struct Run {
+            pub reading: Option<Reading>,
+            pub error: Option<String>,
+            pub invocations: Vec<Invocation>,
+            pub roles: Vec<Role>,
+        }
+
+        impl Run {
+            /// The rule that refused the `n`th read, if one did.
+            pub fn rule(&self, n: usize) -> Option<&str> {
+                self.invocations[n]
+                    .reading_attempt
+                    .as_ref()
+                    .and_then(|a| a.refusal.as_ref())
+                    .map(|r| r.rule.as_str())
+            }
+        }
+
+        /// Reads `request` (a retry of `attempt` when given) through the real `read_for` on a throwaway
+        /// repository, with the shipped configuration and defaults.
+        pub(super) fn read(request: &str, attempt: Option<&EarlierAttempt>, reader: Reader) -> Run {
+            let repo = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let git = athena_git::Git::at(repo.path());
+            git.run(["init", "-q", "-b", "main"]).unwrap();
+            for (key, value) in [
+                ("user.name", "Test User"),
+                ("user.email", "noreply@example.com"),
+                ("commit.gpgsign", "false"),
+                ("core.hooksPath", "/dev/null"),
+            ] {
+                git.run(["config", key, value]).unwrap();
+            }
+            for (path, text) in [
+                ("athena.toml", include_str!("../../../athena.toml")),
+                ("defaults.toml", include_str!("../../../defaults.toml")),
+                ("README.md", "# Demo\n"),
+            ] {
+                std::fs::write(repo.path().join(path), text).unwrap();
+            }
+            git.run(["add", "-A"]).unwrap();
+            git.run([
+                "commit",
+                "-q",
+                "-m",
+                "Start a demo repository\n\nAthena-Job: bootstrap",
+            ])
+            .unwrap();
+            let roles: Arc<Mutex<Vec<Role>>> = Arc::default();
+            let seen = roles.clone();
+            let script = Box::new(move |spec: &athena_agent::AgentInvocation| {
+                seen.lock().unwrap().push(spec.role);
+                let corrected = spec
+                    .user_prompt
+                    .contains(athena_context::briefs::REFUSAL_HEADING);
+                match (spec.role, reader, corrected) {
+                    (Role::Reader, Reader::DeclinesWhenCorrected, true) => {
+                        FakeTurn::output(decline_json())
+                    }
+                    (Role::Reader, _, _) => FakeTurn::output(study_json()),
+                    (role, _, _) => unreachable!("a read runs only the reader, not {role:?}"),
+                }
+            });
+            let athena = crate::test_support::make_athena(
+                &git,
+                state.path(),
+                vec![Box::new(StudyStub)],
+                script,
+            );
+            let head = athena.head().unwrap();
+            let jc = JobConfig::at(&git, &head).unwrap();
+            let job = JobId::parse("20261108-090000-sepa").unwrap();
+            let request = Request {
+                job: job.clone(),
+                text: request.into(),
+                received_at: crate::now(),
+                channel: "cli".into(),
+            };
+            let redactor = athena.redactor(&jc.config, Some(&job)).unwrap();
+            let (reading, invocations, error) = athena
+                .read_for(
+                    &jc,
+                    &Records::default(),
+                    &job,
+                    &request,
+                    attempt,
+                    &[],
+                    1,
+                    1,
+                    0.0,
+                    &redactor,
+                    &crate::Quiet,
+                )
+                .unwrap();
+            let roles = roles.lock().unwrap().clone();
+            Run {
+                reading,
+                error,
+                invocations,
+                roles,
+            }
+        }
+    }
+
+    fn study_attempt(request: &str) -> EarlierAttempt {
+        EarlierAttempt {
+            job: "20261108-023653-70wy".into(),
+            request: request.into(),
+            end_state: "rejected".into(),
+            ..EarlierAttempt::default()
+        }
+    }
+
+    #[test]
+    fn separable_changes_single_change_request_is_read_in_one_run() {
+        // The control: one change with its own test and changelog entry is read once and accepted.
+        let request = "Study the demo, plus add a test and a changelog entry for it.";
+        let run = separable_reader::read(request, None, separable_reader::Reader::Study);
+        assert_eq!(run.error, None);
+        let reading = run
+            .reading
+            .as_ref()
+            .expect("the single change is read normally");
+        assert_eq!(reading.capability.as_deref(), Some("study"));
+        assert_eq!(run.invocations.len(), 1, "one reader run, no re-read");
+        assert_eq!(run.rule(0), None);
+        check_separable_changes(reading, request, None).unwrap();
+    }
+
+    #[test]
+    fn separable_changes_bundled_request_is_refused_on_both_reads_and_only_the_reader_runs() {
+        let request = "Study the demo, plus fix the checks already failing on main.";
+        let run = separable_reader::read(request, None, separable_reader::Reader::Study);
+        assert!(run.reading.is_none());
+        let error = run.error.as_ref().expect("the bundle is refused");
+        assert!(
+            error.contains("bundles separable changes") && error.contains("`small`"),
+            "{error}"
+        );
+        assert_eq!(run.invocations.len(), 2, "the reader reads once more");
+        assert!(
+            run.roles
+                .iter()
+                .all(|r| *r == athena_data::records::Role::Reader),
+            "no planner, producer or verifier runs: {:?}",
+            run.roles
+        );
+        assert_eq!(run.rule(0), Some("check_separable_changes"));
+        assert_eq!(run.rule(1), Some("check_separable_changes"));
+    }
+
+    #[test]
+    fn separable_changes_declined_bundle_naming_small_is_read_as_a_decline() {
+        let request = "Study the demo, plus fix the checks already failing on main.";
+        let run = separable_reader::read(
+            request,
+            None,
+            separable_reader::Reader::DeclinesWhenCorrected,
+        );
+        assert_eq!(run.error, None);
+        let reading = run.reading.as_ref().expect("the decline is accepted");
+        assert_eq!(reading.capability, None);
+        assert!(
+            reading
+                .decline_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("`small`") && r.contains("1.") && r.contains("2.")),
+            "{:?}",
+            reading.decline_reason
+        );
+        assert_eq!(run.invocations.len(), 2);
+        assert_eq!(run.rule(0), Some("check_separable_changes"));
+        assert_eq!(run.rule(1), None, "the decline is not refused");
+        assert!(
+            run.roles
+                .iter()
+                .all(|r| *r == athena_data::records::Role::Reader),
+            "{:?}",
+            run.roles
+        );
+    }
+
+    #[test]
+    fn separable_changes_retry_that_adds_a_check_repair_is_refused() {
+        // Assumed shape of job 20261108-031148-h23t: the request text of that job is not in the repository, so
+        // the repair is written into the retry's request here.
+        let attempt = study_attempt("Write the study of long-running sessions.");
+        let request = "Try again on 20261108-023653-70wy, and also fix the spec coverage checks that are already failing on main.";
+        let run = separable_reader::read(request, Some(&attempt), separable_reader::Reader::Study);
+        assert!(run.reading.is_none());
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|e| e.contains("bundles separable changes")),
+            "{:?}",
+            run.error
+        );
+        assert_eq!(run.rule(1), Some("check_separable_changes"));
+        // The documented limit: a plain retry is read normally (its repair is not in the request text).
+        let plain = separable_reader::read(
+            "Try again on 20261108-023653-70wy.",
+            Some(&attempt),
+            separable_reader::Reader::Study,
+        );
+        assert_ne!(plain.rule(0), Some("check_separable_changes"));
+    }
+
+    /// A reading that passes every other check, for a docs change.
+    fn separable_reading() -> Reading {
+        terms_reading(&[])
+    }
+
+    fn separable_error(request: &str, attempt: Option<&EarlierAttempt>) -> Option<String> {
+        check_separable_changes(&separable_reading(), request, attempt)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    #[test]
+    fn separable_changes_flags_each_joiner_and_the_also_opener() {
+        for request in [
+            "Fix the parser, plus raise the ceiling.",
+            "Add the flag and also fix the docs typo.",
+            "Raise the ceiling as well as recording each refusal.",
+            "Update the guide in addition to removing the old page.",
+            "Rename the field along with fixing its docs.",
+            "Raise the ceiling, while you're at it fix the typo.",
+            "Raise the ceiling. Also add new recording.",
+            "Raise the ceiling. Additionally add recording.",
+            "A study of the demo, plus a fix to the checks already failing on main.",
+            "Raise the reader ceiling to 3 USD, plus new recording of each refusal.",
+        ] {
+            let error = separable_error(request, None).unwrap_or_else(|| panic!("{request}"));
+            assert!(error.contains("bundles separable changes"), "{error}");
+        }
+    }
+
+    #[test]
+    fn separable_changes_leaves_a_single_change_alone() {
+        for request in [
+            "Add a flag, plus a test and docs for it.",
+            "Add a flag, plus add a test.",
+            "Add a flag, plus update the readme.",
+            "Add a flag, plus write a changelog entry.",
+            "Add a flag. Also add a changelog entry.",
+            "Add the cost column along with the change since last week.",
+            "Add the cost column, plus a record of each run.",
+            "Add the cost column, plus the build warning.",
+            "Fix the parser as well as improving its errors.",
+            "Show \"fix it, plus raise it\" on the page.",
+            "Add a flag (for example a study plus a fix to checks already failing on main).",
+            "Do it.\n- Raise it, plus fix it",
+            "Study the demo.",
+        ] {
+            assert_eq!(separable_error(request, None), None, "{request}");
+        }
+    }
+
+    #[test]
+    fn separable_changes_reads_a_retry_with_its_earlier_request() {
+        let attempt = study_attempt("Write the study of long-running sessions.");
+        // The earlier request joins the left only when the right clause repairs an inherited failure.
+        assert!(
+            separable_error(
+                "Try again, plus fix the checks already failing on main.",
+                Some(&attempt)
+            )
+            .is_some()
+        );
+        // A retry complaint is the retry's own finding, and a plain retry is read normally.
+        for request in [
+            "Try again on 20261108-023653-70wy. Also fix the missing changelog entry.",
+            "Try again on 20261108-023653-70wy, plus the build warning.",
+            "Try again on 20261108-023653-70wy.",
+        ] {
+            assert_eq!(separable_error(request, Some(&attempt)), None, "{request}");
+        }
+        // A retry of a request that was itself bundled is declined.
+        let bundled = study_attempt("Write a study, plus fix the checks already failing on main.");
+        assert!(separable_error("Try again.", Some(&bundled)).is_some());
+    }
+
+    #[test]
+    fn separable_changes_passes_only_a_decline_that_names_small_or_a_question() {
+        let request = "Write a study, plus fix the checks already failing on main.";
+        let mut reading = separable_reading();
+        assert!(check_separable_changes(&reading, request, None).is_err());
+        reading.capability = None;
+        reading.decline_reason = Some("not a request".into());
+        assert!(check_separable_changes(&reading, request, None).is_err());
+        reading.decline_reason =
+            Some("The `small` default: 1. fix the checks; 2. write a study.".into());
+        check_separable_changes(&reading, request, None).unwrap();
+        reading.decline_reason = Some("a smaller change would do".into());
+        assert!(
+            check_separable_changes(&reading, request, None).is_err(),
+            "`small` is a whole word"
+        );
+        let mut question = separable_reading();
+        question.question = Some("Which of the two do you want first?".into());
+        check_separable_changes(&question, request, None).unwrap();
+    }
+
+    #[test]
+    fn separable_changes_refusal_text_names_the_small_default() {
+        let error = separable_error(
+            "Write a study, plus fix the checks already failing on main.",
+            None,
+        )
+        .unwrap();
+        for needle in [
+            "bundles separable changes",
+            "`small` default",
+            "in order",
+            "a repair of checks already failing on main first",
+            "write a study",
+            "fix the checks already failing on main",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn separable_changes_has_one_step_line() {
+        let body = reading_source()
+            .split("pub fn refusing_check(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        let step = "step!(check_separable_changes(reading, request, attempt));";
+        assert_eq!(body.lines().filter(|l| l.trim() == step).count(), 1);
+        assert!(
+            body.find(step).unwrap() < body.find("step!(check_prior_result_and_scope(").unwrap(),
+            "the bundle verdict comes first"
+        );
+    }
+
     #[test]
     fn scope_limit_doc_and_changelog_name_the_cause() {
         fn collapse(text: &str) -> String {

@@ -87,7 +87,7 @@ struct Case {
 
 /// The input forms the corpus must hold. A form no case carries fails `corpus_covers_the_listed_input_forms`;
 /// a case tag outside this list fails it too, so a typo cannot hide a gap.
-const INPUT_FORMS: [&str; 77] = [
+const INPUT_FORMS: [&str; 91] = [
     "dash-bullet",
     "star-bullet",
     "number-dot-parts",
@@ -165,6 +165,20 @@ const INPUT_FORMS: [&str; 77] = [
     "shorten-text-not-time",
     "steward-slowdown-request",
     "earlier-as-adjective",
+    "bundle-plus-joiner",
+    "bundle-inherited-check-repair",
+    "bundle-also-sentence",
+    "bundle-retry-adds-repair",
+    "bundle-retried-request-bundled",
+    "bundle-declined-names-small",
+    "bundle-declined-without-small",
+    "bundle-companion-test-changelog-docs",
+    "bundle-example-or-quoted",
+    "bundle-joiner-in-acceptance-bullet",
+    "bundle-joiner-before-noun-use",
+    "bundle-retry-joiner-before-noun-use",
+    "bundle-plain-retry-no-repair-in-text",
+    "bundle-retry-also-fixes-own-finding",
 ];
 
 const RETRIED_JOB: &str = "20261030-060751-5389";
@@ -323,6 +337,7 @@ fn cases() -> Vec<Case> {
     out.extend(scope_limit_cases());
     out.extend(records_measure_cases());
     out.extend(timing_claim_cases());
+    out.extend(separable_change_cases());
     out
 }
 
@@ -3043,6 +3058,232 @@ fn boundary_word_cases() -> Vec<Case> {
     out
 }
 
+const STUDY_JOB: &str = "20261108-023653-70wy";
+const STUDY_REQUEST: &str = "Write the study of long-running sessions.";
+const BUNDLED_STUDY_REQUEST: &str = "Write a study of how a long-running session behaves, plus fix the spec coverage checks already failing on main.";
+
+/// This job's own request, with the quoted shapes in a `for example` parenthesis and three acceptance bullets.
+const SMALL_DEFAULT_REQUEST_HEAD: [&str; 3] = [
+    "Enforce the existing `small` default (defaults.toml) when a request is read. If a request, including a retry, asks for two or more changes that could each land on their own (for example a study plus a fix to checks already failing on main, or a ceiling change plus new recording), the reading should decline it with a reason, or propose separate ordered requests, before any planning or producer spend. Acceptance: (1) the `small` default says that separable changes, and inherited check repairs, go to separate jobs; (2) a test replays the request shapes from the cited interventions and job 20261108-031148-h23t and shows each is split or declined; (3) a test shows a single-change request is still read normally; (4) a CHANGELOG entry is added.",
+    "",
+    "Acceptance:",
+];
+
+/// A retry case: the retried job is `STUDY_JOB`, and the reading names it, lists a deliverable and an
+/// out-of-scope item, so the checks after `check_separable_changes` pass.
+fn retry_case(
+    id: &'static str,
+    source: &'static str,
+    forms: &'static [&'static str],
+    request: &str,
+    earlier_request: &str,
+    expected: Expected,
+) -> Case {
+    let mut c = case(id, source, forms, request, 0, expected);
+    c.attempt = Some(earlier(STUDY_JOB, earlier_request));
+    c.reading.summary = format!("Retry of job {STUDY_JOB}: the study is written again.");
+    c.reading.deliverables = vec![deliverable(
+        "crates/athena-core/src/reading.rs",
+        DeliverableAction::Modify,
+    )];
+    c.reading.out_of_scope = vec!["The reader and verifier prompts are not changed".into()];
+    c
+}
+
+/// Requests that bundle two changes which could each land on their own (`check_separable_changes`), and the
+/// single changes that look like them. The `small` default (`defaults.toml`) sends separable changes, and
+/// repairs of checks already failing on main, to separate jobs. The shapes are rebuilt from the job brief: the
+/// records of the cited interventions are not part of the repository snapshot. The case of job
+/// 20261108-031148-h23t is an assumed shape: its request text is not in the snapshot, so the repair is written
+/// into the retry's request here; a plain retry, whose repair did not come from the request text, is read
+/// normally (the documented limit).
+fn separable_change_cases() -> Vec<Case> {
+    const SOURCE: &str = "the request shapes of the interventions behind the `small` default; rebuilt from the job brief";
+    const SOURCE_RETRY: &str = "assumed shape of job 20261108-031148-h23t, a retry of study job 20261108-023653-70wy that also repairs spec coverage checks failing on main; rebuilt from the job brief, the real request text is not in the snapshot";
+    let refuse = Expected::Refuse("check_separable_changes");
+    let mut out = vec![
+        case(
+            "separable-study-plus-failing-checks",
+            SOURCE,
+            &["bundle-plus-joiner", "bundle-inherited-check-repair"],
+            BUNDLED_STUDY_REQUEST,
+            0,
+            refuse.clone(),
+        ),
+        case(
+            "separable-study-plus-a-fix-to-failing-checks",
+            SOURCE,
+            &["bundle-inherited-check-repair"],
+            "A study of the demo, plus a fix to the checks already failing on main.",
+            0,
+            refuse.clone(),
+        ),
+        case(
+            "separable-ceiling-change-plus-recording",
+            SOURCE,
+            &["bundle-plus-joiner"],
+            "Raise the reader ceiling to 3 USD, plus new recording of each refusal.",
+            0,
+            refuse.clone(),
+        ),
+        case(
+            "separable-also-sentence",
+            SOURCE,
+            &["bundle-also-sentence"],
+            "Raise the ceiling. Also add new recording.",
+            0,
+            refuse.clone(),
+        ),
+        retry_case(
+            "separable-retry-adds-check-repair",
+            SOURCE_RETRY,
+            &["retry-complaint", "bundle-retry-adds-repair"],
+            "Try again on 20261108-023653-70wy, and also fix the spec coverage checks that are already failing on main.",
+            STUDY_REQUEST,
+            refuse.clone(),
+        ),
+        retry_case(
+            "separable-retried-request-was-bundled",
+            SOURCE,
+            &["retry-complaint", "bundle-retried-request-bundled"],
+            "Try again on 20261108-023653-70wy.",
+            BUNDLED_STUDY_REQUEST,
+            refuse,
+        ),
+    ];
+    let mut c = case(
+        "separable-declined-without-small",
+        SOURCE,
+        &["bundle-declined-without-small"],
+        BUNDLED_STUDY_REQUEST,
+        0,
+        Expected::Refuse("check_separable_changes"),
+    );
+    c.reading.capability = None;
+    c.reading.decline_reason = Some("not a request".into());
+    c.reading.deliverables = vec![];
+    c.reading.acceptance_criteria = vec![];
+    out.push(c);
+    let mut c = case(
+        "separable-declined-naming-small",
+        SOURCE,
+        &["bundle-declined-names-small"],
+        BUNDLED_STUDY_REQUEST,
+        0,
+        Expected::Accept,
+    );
+    c.reading.capability = None;
+    c.reading.decline_reason = Some(
+        "The request bundles two changes that could land on their own, which the `small` default sends to \
+         separate jobs. Ask for them in order: 1. fix the spec coverage checks already failing on main; \
+         2. write the study of long-running sessions."
+            .into(),
+    );
+    c.reading.deliverables = vec![];
+    c.reading.acceptance_criteria = vec![];
+    out.push(c);
+    out.extend(separable_single_change_cases(SOURCE, SOURCE_RETRY));
+    out
+}
+
+/// The accepted side of `separable_change_cases`: one change that holds a joiner, a quoted or example shape,
+/// an acceptance bullet, a noun use, or a retry that is not a bundle.
+fn separable_single_change_cases(source: &'static str, source_retry: &'static str) -> Vec<Case> {
+    let mut out = vec![
+        case(
+            "separable-single-change-with-test-changelog-docs",
+            source,
+            &["bundle-companion-test-changelog-docs"],
+            "Add a --json flag to athena status, plus a test and docs for it. Also add a changelog entry.",
+            0,
+            Expected::Accept,
+        ),
+        case(
+            "separable-quoted-joiner",
+            source,
+            &["bundle-example-or-quoted"],
+            "Show the heading \"Raise the limit, plus fix the layout\" on the guide page.",
+            0,
+            Expected::Accept,
+        ),
+        case(
+            "separable-joiner-only-in-acceptance-bullet",
+            source,
+            &["dash-bullet", "bundle-joiner-in-acceptance-bullet"],
+            "Update the guide.\n- The guide says to raise the ceiling, plus fix the typo",
+            1,
+            Expected::Accept,
+        ),
+        case(
+            "separable-joiner-before-a-noun-use",
+            source,
+            &["bundle-joiner-before-noun-use"],
+            "Add the cost column along with the change since last week. Add the cost column, plus a record of each run.",
+            0,
+            Expected::Accept,
+        ),
+        retry_case(
+            "separable-retry-joiner-before-a-noun-use",
+            source,
+            &["retry-complaint", "bundle-retry-joiner-before-noun-use"],
+            "Try again on 20261108-023653-70wy, plus the build warning.",
+            STUDY_REQUEST,
+            Expected::Accept,
+        ),
+        // The documented limit: a plain retry whose repair did not come from the request text is read normally.
+        retry_case(
+            "separable-plain-retry-of-study-passes",
+            source_retry,
+            &["retry-complaint", "bundle-plain-retry-no-repair-in-text"],
+            "Try again on 20261108-023653-70wy.",
+            STUDY_REQUEST,
+            Expected::Accept,
+        ),
+        retry_case(
+            "separable-retry-also-fixes-own-finding",
+            source,
+            &["retry-complaint", "bundle-retry-also-fixes-own-finding"],
+            "Try again on 20261108-023653-70wy. Also fix the missing changelog entry.",
+            STUDY_REQUEST,
+            Expected::Accept,
+        ),
+    ];
+    // This job's own request: both shapes sit in a `for example` parenthesis, so it is read normally.
+    let mut text: Vec<String> = SMALL_DEFAULT_REQUEST_HEAD
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    text.extend([
+        "- The change is made as described: Requests that bundle two separate changes run as one job; the the person running Athena splits them by hand or the job fails".into(),
+        "- No unrelated behavior changes; the existing tests pass".into(),
+        "- fmt, clippy and test pass".into(),
+        "".into(),
+        "Files: defaults.toml".into(),
+    ]);
+    let request = text.join("\n");
+    let mut c = case(
+        "separable-example-list-in-parentheses",
+        "job 20261108-083542-0bkk's own request, verbatim",
+        &["dash-bullet", "bundle-example-or-quoted", "governance-path"],
+        &request,
+        3,
+        Expected::Accept,
+    );
+    c.reading.deliverables = ["defaults.toml", "CHANGELOG.md"]
+        .iter()
+        .map(|p| deliverable(p, DeliverableAction::Modify))
+        .collect();
+    c.reading.acceptance_criteria.push(Criterion {
+        text: "defaults.toml: the `small` statement says separable changes go to separate jobs; CHANGELOG.md has an entry".into(),
+        kind: CriterionKind::Content,
+    });
+    let mut files = repo_files();
+    files.extend(["defaults.toml".to_string(), "CHANGELOG.md".to_string()]);
+    c.repo_files = Some(files);
+    out.push(c);
+    out
+}
+
 /// The cases that fail their expectation, each as a line naming the case and its source.
 fn mismatches(cases: &[Case]) -> Vec<String> {
     let mut found = Vec::new();
@@ -3599,6 +3840,127 @@ fn timing_claim_refusal_is_declared_intended() {
     .chain(jobs)
     {
         assert!(entry.contains(needle), "D190 lacks {needle:?}");
+    }
+}
+
+#[test]
+fn the_small_default_sends_separable_changes_to_separate_jobs() {
+    let model = athena_data::DefaultsModel::parse(include_str!("../../../defaults.toml")).unwrap();
+    let small = model.get("small").expect("defaults.toml holds `small`");
+    assert!(
+        small
+            .statement
+            .starts_with("Prefer one focused change; size is a design choice, not a wish list. "),
+        "the first sentence is unchanged: {}",
+        small.statement
+    );
+    let statement = collapsed(&small.statement);
+    for needle in [
+        "Separable changes, and repairs of checks already failing on main, go to separate jobs",
+        "a request that bundles them is declined",
+        "naming the separate requests in order",
+        "before any planning or producer spend",
+    ] {
+        assert!(statement.contains(needle), "`small` lacks {needle:?}");
+    }
+    assert_eq!(small.applies_to, vec!["*".to_string()]);
+    assert_eq!(small.source, "BRIEF.md O1");
+    // No other default changes: the same ids, and the reader still loads the first sentence only.
+    let ids: Vec<&str> = model.defaults.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "rust",
+            "strangers",
+            "evidence",
+            "buy-first",
+            "tested",
+            "public",
+            "small",
+            "verified",
+            "designed",
+            "lazy-requests",
+            "mechanism",
+            "root-cause",
+            "behavior-evidence",
+            "outcome-check",
+            "no-empty-success",
+            "thrash-stop",
+        ]
+    );
+    assert!(model.render().contains(
+        "- small [*]: Prefer one focused change; size is a design choice, not a wish list.\n"
+    ));
+}
+
+#[test]
+fn separable_changes_refusal_is_declared_intended() {
+    // The declared share is read from the criterion text by the replay.
+    let declared = athena_core::reading::replay_declaration(
+        &[Criterion {
+            text: "The check refuses more readings: expected 5% of newly refused readings".into(),
+            kind: CriterionKind::Behavior,
+        }],
+        &[],
+    );
+    assert_eq!(declared.share, Some(5));
+    // The step line is in refusing_check, and the doc comment names the cause, the limits and the estimate.
+    assert!(
+        acceptance_check_names(reading_source()).contains(&"check_separable_changes".to_string())
+    );
+    let doc = reading_source()
+        .split("pub fn check_separable_changes(")
+        .next()
+        .unwrap()
+        .lines()
+        .rev()
+        .take_while(|l| l.starts_with("///"))
+        .map(|l| l.trim_start_matches('/').trim())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "This check refuses more readings; the higher refusal rate is intended.",
+        "expected 5% of newly refused readings",
+        "estimate",
+        "Limits:",
+        "assumed shape",
+        "a plain retry",
+        "20261108-031148-h23t",
+        "20261108-023653-70wy",
+        "`small` default",
+    ] {
+        assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
+    }
+    // The doc's own declaration parses to the same share.
+    let declared = athena_core::reading::replay_declaration(
+        &[Criterion {
+            text: doc.clone(),
+            kind: CriterionKind::Content,
+        }],
+        &[],
+    );
+    assert_eq!(declared.share, Some(5));
+    // The change log names the cause, the declined shapes, the assumed shape and the share.
+    let changelog = collapsed(include_str!("../../../CHANGELOG.md"));
+    for needle in [
+        "reading::check_separable_changes",
+        "`small` default",
+        "a study plus a fix to checks already failing on main",
+        "a ceiling change plus new recording",
+        "job 20261108-031148-h23t",
+        "job 20261108-023653-70wy",
+        "assumed",
+        "a plain retry",
+        "higher refusal rate is intended",
+        "expected 5% of newly refused readings",
+        "estimate",
+        "Limits:",
+        "nothing at reading compared a request with the `small` default",
+    ] {
+        assert!(changelog.contains(needle), "the changelog lacks {needle:?}");
     }
 }
 
