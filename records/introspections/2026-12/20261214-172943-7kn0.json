@@ -1,0 +1,41 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261214-172943-7kn0",
+  "at": "2026-12-14T17:29:43.506554373Z",
+  "trigger": "intervention",
+  "job": null,
+  "intervention": "20261214-172930-fca8",
+  "class_of_work": "other",
+  "category": "fixed-environment",
+  "what_happened": "The cloud container restarted around 17:20Z and killed the running drain in the middle of a job, during its second producer pass. The job was the one that unshallows a shallow checkout before landing pushes. The person running Athena restarted the drain by hand and gave it the $66 left for the day. No job verdict was reached before the kill. This is the second container restart in two days to kill a drain mid-job (the earlier one was at about 12:40Z).",
+  "failure_class": "20261016-161510-5rpp",
+  "new_class": false,
+  "earlier_cases": [
+    "20261214-124757-vj9s",
+    "20261016-161454-t2t0"
+  ],
+  "decisions_matched": [],
+  "cause": "Athena treats the container as durable and has no custody model for running work. The drain and its in-flight job are not tracked, checkpointed or resumable. Nothing detects that the process died with the container. Nothing resumes the interrupted stage, and nothing carries the remaining daily budget forward. A person has to notice the death, work out the remaining spend and relaunch. The earlier case from the same day already showed this, and no protection was added in between.",
+  "other_causes": [
+    "The remaining daily budget is worked out and passed in by hand, so a mistake there could over- or under-spend.",
+    "The producer's work in its second pass was lost, because partial progress is not kept across a kill."
+  ],
+  "open_hypotheses": [
+    "Whether the restart was triggered by Athena's own load, such as disk or memory, or by the host alone cannot be told from the fields.",
+    "Whether the restarted drain resumed the interrupted job's producer work or rebuilt it from scratch is not stated."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Give the drain a tracked, resumable run model. It should record the drain and its in-flight job and stage, with the day's spend, in the state directory. On startup, a drain or a session hook should detect a previous run that died without finishing. It should then resume the interrupted stage and reuse the remaining daily budget automatically. It should also mark the interrupted job as interrupted, not failed, and keep its priority. No person should have to relaunch the drain or work out the remaining budget. The gate counts show no disagreements, so no gate needs relaxing.",
+  "proposed_request": "Make the queue drain survive container restarts. Record the running drain, its current job and stage, and the day's spend in the state directory. When the drain starts, or when a session starts, detect a previous drain that died without a clean stop. Mark its in-flight job as interrupted, not failed. Resume that job from the last finished stage, or retry it with its original priority, and continue with the remaining daily budget computed from the spend records, without anyone passing in a dollar figure. Show in athena status that a drain was interrupted and resumed. Acceptance: a test kills a drain mid-job, restarts it with no arguments, and shows the job resumes, the budget carries over, and the job's priority is kept. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.133166,
+    "input_tokens": 2,
+    "output_tokens": 1213
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
