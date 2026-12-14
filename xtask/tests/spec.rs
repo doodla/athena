@@ -84,11 +84,17 @@ enum Status {
     Superseded,
 }
 
+/// The directory that holds `BRIEF.md` and `docs/spec.toml`: the repository this test was built in, unless
+/// `ATHENA_SPEC_ROOT` names another directory. `xtask spec-gate` sets it to a directory that holds the two
+/// files as they are at a pushed commit, so the push is judged by the commit and not by the working tree.
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
+    match std::env::var_os("ATHENA_SPEC_ROOT").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf(),
+    }
 }
 
 fn real_spec() -> Spec {
@@ -320,7 +326,33 @@ fn the_real_spec_passes() {
 fn the_real_spec_covers_every_heading_and_addendum_of_the_brief() {
     // The name is cited by docs/enforcement.md.
     let gaps = coverage_gaps(&real_spec(), &real_brief());
-    assert!(gaps.is_empty(), "no requirement for: {gaps:?}");
+    assert!(gaps.is_empty(), "{}", gap_message(&gaps));
+}
+
+/// The failure message of the coverage test: a header, then one `uncovered: <gap>` line per gap, each gap being
+/// `heading <name>` or `addendum <name>`. `xtask spec-gate` reads these lines to name each section.
+fn gap_message(gaps: &[String]) -> String {
+    let mut message = String::from(
+        "no requirement for these BRIEF.md sections (each needs a docs/spec.toml requirement whose first source names it):",
+    );
+    for gap in gaps {
+        message.push_str("\nuncovered: ");
+        message.push_str(gap);
+    }
+    message
+}
+
+#[test]
+fn the_coverage_failure_lists_one_uncovered_line_per_gap() {
+    let gaps = vec![
+        "heading 7. A new part".to_string(),
+        "addendum 2026-12-14: x".to_string(),
+    ];
+    let lines: Vec<String> = gap_message(&gaps).lines().map(str::to_string).collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("no requirement for"));
+    assert_eq!(lines[1], "uncovered: heading 7. A new part");
+    assert_eq!(lines[2], "uncovered: addendum 2026-12-14: x");
 }
 
 #[test]
