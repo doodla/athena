@@ -1,0 +1,169 @@
+{
+  "schema": "athena.invocation/1",
+  "job": "20261108-113154-n4ae",
+  "seq": 6,
+  "role": "producer",
+  "driver": {
+    "name": "claude-code",
+    "version": "2.1.302"
+  },
+  "athena": {
+    "version": "0.1.0",
+    "source_commit": "2f9e90a7233ade3778987bb9aa55712936646c57",
+    "dirty": false
+  },
+  "model": "claude-sonnet-5-5",
+  "effort": "high",
+  "context": {
+    "components": [
+      {
+        "id": "contract",
+        "version": 1,
+        "sha256": "ed0c8650b7c02faf87a3a8405df594ccb0ffa0f37c61899e9c5af34e4bd3b2b7",
+        "tokens": {
+          "value": 310.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "frame.producer",
+        "version": 1,
+        "sha256": "832c260ef20bf3ba745b44e9f3b4e3e00179c81bac63794e3a0b7c66e2feeb72",
+        "tokens": {
+          "value": 368.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "capability.change.producer",
+        "version": 1,
+        "sha256": "4a12bfe886af9dd934e360f76ba67a205fc05957a6ba7b427f297a82bc981486",
+        "tokens": {
+          "value": 366.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      }
+    ],
+    "prompt_sha256": "0d3756c5e87a982c841cb493432d77a726840588252b879a64580db7c81c3860",
+    "prompt_tokens": {
+      "value": 1043.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "ceil(bytes/3.0), prose tripwire"
+    },
+    "host_baseline": {
+      "value": 1070.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "measured once with the pinned host and a role's structured-output tool (athena.toml [agents]); not measured per invocation"
+    },
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Edit",
+      "Write",
+      "Bash"
+    ]
+  },
+  "caps": {
+    "max_budget_usd": 10.0,
+    "timeout_s": 86400
+  },
+  "started_at": "2026-12-14T17:55:16.108656472Z",
+  "ended_at": "2026-12-14T18:28:34.96686002Z",
+  "wall_time": {
+    "value": 1998.858203977,
+    "unit": "seconds",
+    "provenance": "measured",
+    "basis": "athena monotonic clock"
+  },
+  "tokens": {
+    "input": {
+      "value": 98.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "output": {
+      "value": 48974.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_read": {
+      "value": 6222359.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_write": {
+      "value": 177271.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    }
+  },
+  "models_used": {
+    "claude-sonnet-5-5": {
+      "input": 98,
+      "output": 48974,
+      "cache_read": 6222359,
+      "cache_write": 177271,
+      "cost_usd": 1.8212559000000008
+    }
+  },
+  "cost": {
+    "value": 1.8212559000000008,
+    "unit": "usd",
+    "provenance": "reported",
+    "basis": "Claude Code total_cost_usd, at list price"
+  },
+  "outcome": "success",
+  "detail": "self-check passed; redacted report: {\"summary\":\"A \\\"Structural pass: <path>\\\" request is now measured again on the current head when it is read and when it is dispatched. A file that is back under every limit is retired, not dispatched. I followed the accepted plan, including the drain change. `athena-cli/src/drain.rs` is not in the brief's deliverable list, and I added it so the drain reports a retirement once as retired and not as \\\"failed twice\\\". `cargo fmt --check` and `cargo clippy --all-targets --locked -D warnings` pass, and `cargo test --locked` exited 0. `cargo test -p xtask --test policy` passes (22 tests).\\n\\n**What changed**\\n- **`code_health.rs`**\\n  - `remeasure_structural` takes only the path from the first line, reads the blob at `head`, and builds a fresh `FileHealth` with a row builder (`file_health`) extracted from `compute`. It returns `Over` (text from `structural_text`, criteria from the new `limit_criteria`), `Clean` (a reason naming the file as no longer over any limit), or `NotApplicable`.\\n  - Supporting items: `Fresh` (with `redacted`, `stale_for`, `refreshed_job`), `apply_fresh_criteria`, `StructuralRetired`, `retired_reason`, and two `Athena` methods, `fresh_structural` and `retire_clean_structural_pass`.\\n  - `structural_text` output is unchanged.\\n- **`reading.rs`**: `read_once` calls `fresh_structural`. The reader prompt, `referenced_jobs` and `refusing_check` see the fresh text. The reading's limit criteria are replaced with the fresh ones. It stays about 195 lines, under the 200 limit, and a test pins that.\\n- **`run/mod.rs`**\\n  - `go_job` retires a Queued or Proposed pass that measures `Clean`. It closes it as `dropped` through `close_with` and returns `job <id> retired: <reason>`. The CLI exits non-zero on this error, as it does for other `go` refusals.\\n  - `dispatch` rereads an accepted reading that lacks a fresh limit criterion. It then gives the fresh text to the planner, critic, producer brief and verifier.\\n  - The stored request record is not edited.\\n- **`drain.rs`**: `Steps::retired` (default empty, real implementation over `retired_reason`), `ItemEnd::Retired`, one check in `attempts`, and one arm in `finish`.\\n- **`CHANGELOG.md`**: one bullet under Unreleased → Changed.\\n\\nReadings made before this change hold the old criteria, so they trigger one extra reread at dispatch.\",\"files\":[\"crates/athena-core/src/code_health.rs\",\"crates/athena-core/src/reading.rs\",\"crates/athena-core/src/run/mod.rs\",\"crates/athena-core/src/run/tests.rs\",\"crates/athena-cli/src/drain.rs\",\"CHANGELOG.md\"],\"checks_run\":[{\"command\":\"cargo fmt --all --check\",\"result\":\"pass\",\"note\":\"clean after `cargo fmt --all`\"},{\"command\":\"cargo clippy --all-targets --locked -- -D warnings\",\"result\":\"pass\",\"note\":null},{\"command\":\"cargo test -p athena-core code_health\",\"result\":\"pass\",\"note\":\"28 passed, including the new remeasure, apply_fresh_criteria, retirement, retired_reason and reading.rs function-length tests\"},{\"command\":\"cargo test -p athena-core --lib structural_pass_remeasure\",\"result\":\"pass\",\"note\":\"4 tests passed\"},{\"command\":\"cargo test -p athena-cli --lib a_retired_structural_pass\",\"result\":\"pass\",\"note\":\"the drain unit test passed\"},{\"command\":\"cargo test --locked --quiet\",\"result\":\"pass\",\"note\":\"exit code 0. Covers the refusal_corpus and mirrors tests, the drain tests, and the steward and cli code_health tests.\"},{\"command\":\"cargo test -p xtask --test policy\",\"result\":\"pass\",\"note\":\"22 passed\"}],\"criteria_check\":[{\"criterion\":\"crates/athena-core/src/code_health.rs adds a public function that takes a structural-pass request (first line starting with STRUCTURAL_MARKER) and the current git snapshot. It re-measures the named path with measure_source and breaches, and returns either a refreshed request text built by structural_text or a retirement carrying a reason. Check by reading the diff.\",\"status\":\"met\",\"evidence\":\"The diff of crates/athena-core/src/code_health.rs adds `pub fn remeasure_structural(git, head, records, request_text, now) -> Result<Remeasured>`. It takes the path from the first line after STRUCTURAL_MARKER, reads `git.show_file(head, path)`, runs `measure_source`, then `file_health`, which calls `breaches`. It returns `Remeasured::Over(Fresh{text: structural_text(&health), ..})`, `Remeasured::Clean(reason)`, or `NotApplicable`. `go_job` turns Clean into a retirement via `retire_clean_structural_pass`. Ran: `cargo test -p athena-core code_health`; the 28 matching tests passed, including `remeasure_grown_file_names_the_new_count_and_both_limits_not_the_old_count` and `remeasure_clean_file_gives_a_reason_naming_the_file`.\"},{\"criterion\":\"The refreshed text carries the fresh line count, longest function name and length, and the limit actually breached now. It does not reuse the queue-time numbers. Check in the diff that it is built from a fresh FileHealth, not parsed from the old request.\",\"status\":\"met\",\"evidence\":\"In `remeasure_structural`, `health = file_health(path, measure, &landed, since, records)` is built from the blob at head. `Fresh.text = structural_text(&health)` and `Fresh.criteria = limit_criteria(&health)`. Only the path is taken from the old text. The test `remeasure_grown_file_names_the_new_count_and_both_limits_not_the_old_count` (in `cargo test -p athena-core code_health`) asserts the fresh text and criteria hold '2352 production lines, over the limit of 2000' and 'function sprawl is 252 lines, over the limit of 200' and do not contain '2001'.\"},{\"criterion\":\"A new unit test in code_health.rs queues a structural pass for a file over one limit, then grows the file past a second limit (for example a long line count and a long function) and commits it. It asserts the refreshed criteria name the new line count and the newly applicable limit and do not contain the old count. Run: cargo test -p athena-core code_health.\",\"status\":\"met\",\"evidence\":\"`remeasure_grown_file_names_the_new_count_and_both_limits_not_the_old_count` and `apply_fresh_criteria_replaces_only_the_limit_criteria` in code_health.rs. They queue a 2001-line big.rs, land filler(2100) plus a 250-body function, and assert the new count, the function limit and no '2001'. Ran `cargo test -p athena-core code_health`: 28 passed, 0 failed. `cargo test -p athena-core --lib structural_pass_remeasure_reading_carries_fresh_numbers` also asserts the reading's acceptance_criteria and the Reader prompt carry the fresh numbers. All four structural_pass_remeasure_* tests passed.\"},{\"criterion\":\"A new unit test shows a queued structural pass whose file has been reduced under all limits is retired and not dispatched. The retirement reason names the file as no longer over any limit, and a closed outcome or retire result is produced. Run: cargo test -p athena-core code_health.\",\"status\":\"met\",\"evidence\":\"`go_retires_a_clean_structural_pass_and_never_reads_it` in code_health.rs queues the pass, lands a small file, and calls `go`. It asserts a downcast to `StructuralRetired` whose reason contains the path and 'no longer over any limit'. It asserts state `Closed(Dropped)`, an outcome reason starting 'closed: retired by code health: ', no invocations or readings, `open_structural_passes` empty, `landings` still 2, and a second `go` bailing 'already closed (dropped)'. `remeasure_clean_file_gives_a_reason_naming_the_file` covers the pure function. Ran `cargo test -p athena-core code_health`: all passed. `structural_pass_remeasure_retires_a_proposed_pass_after_shrinking` covers the Proposed case and asserts no Planner, Producer or Verifier call. The drain test `cargo test -p athena-cli --lib a_retired_structural_pass` passed.\"},{\"criterion\":\"The read/dispatch path in crates/athena-core/src/run/mod.rs, and the reading path if needed, calls the new function for requests with the Structural pass marker. Other requests are untouched. Check by reading the diff and Grep for the call site.\",\"status\":\"met\",\"evidence\":\"Call sites: `go_job` calls `self.retire_clean_structural_pass(&head, &records, &id, ui)?` right after `records.resolve`. `dispatch` calls `self.fresh_structural(head, records, job.request.as_ref(), &redactor)?`, then `f.stale_for(&reading)` and `f.refreshed_job(job)`. `read_once` in reading.rs calls `self.fresh_structural(...)` and `apply_fresh_criteria(...)`. Every path ends in `remeasure_structural`, which returns `NotApplicable` unless the first line starts with the marker. `remeasure_leaves_other_requests_alone` shows an ordinary request, a missing file, README.md, a tests.rs path and a file that does not parse all give NotApplicable. The diff does not touch run/pin.rs or run/producer.rs.\"},{\"criterion\":\"No unrelated behavior changes. Existing structural-pass tests such as structural_text_lists_acceptance_naming_the_breached_limits and the steward and cli code_health_hooks tests still pass. Run: cargo test.\",\"status\":\"met\",\"evidence\":\"left to Athena's checks. I ran `cargo test --locked --quiet` once for the whole workspace; it exited 0. `structural_text_lists_acceptance_naming_the_breached_limits` and `code_health_counts_lines_functions_weekly_landings_and_citations` are in the 28 tests of `cargo test -p athena-core code_health`, which passed.\"},{\"criterion\":\"fmt, clippy and test pass. Run: cargo fmt --check, cargo clippy, cargo test.\",\"status\":\"met\",\"evidence\":\"left to Athena's checks. I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (finished with no warnings), and `cargo test --locked --quiet` (exit 0). `cargo test -p xtask --test policy` passed (22 tests), and no banned word appears in the changed files.\"},{\"criterion\":\"CHANGELOG.md records the change, as the changelog default requires.\",\"status\":\"met\",\"evidence\":\"CHANGELOG.md has a new first bullet under `## [Unreleased]` → `### Changed`. It begins 'A \\\"Structural pass: <path>\\\" request is now measured again when it is read and when it is dispatched'. It covers the root cause, the fix at read, go and dispatch, the drain report, the limits and the tests.\"}],\"open_issues\":[\"`crates/athena-cli/src/drain.rs` is outside the brief's deliverable list. I added it per the accepted plan so a drain reports a retirement once as retired, not as 'failed twice'. The change is a trait method with a default, one check, one enum arm and one test.\",\"A stale structural reread at dispatch commits with the existing subject 'Read again: the configuration changed before dispatch' because run/pin.rs was not edited. The ui line states the real cause, and the CHANGELOG notes it.\",\"`athena go` on a retired pass exits non-zero, with the message starting `job <id> retired:`. This is deliberate: every other refusal of `go` is an error, and a new `GoResult` variant would have needed edits outside the deliverables.\",\"The real `Steps::retired` implementation in the drain is a thin adapter over `retired_reason`. It is covered at the trait boundary by a fake and by `retired_reason` on real records, not by an end-to-end CLI test.\",\"`dispatch` in run/mod.rs was already over the 200-line function limit and grows by about 10 lines.\",\"I did not run the replay of accepted readings, and no reading-refusal rule changed (`refusing_check` and the parsers are untouched).\"],\"mistakes\":[\"My first dispatch tests failed: the plan carried one demonstration, but the reading had three criteria, and the Reader count included the introspection call. I fixed the test scaffolding (demonstrations built from a `criteria` argument; count readings from records) before reporting. No production code changed.\"],\"learnings\":[\"`Role::Reader` is also the role of the introspection call after a failed job, so a test that counts Reader invocations must use stored readings (`readings.len()`) once a job can fail.\",\"A plan needs exactly one demonstration for every criterion, content criteria included. The fake planner in run/tests.rs must therefore match the reading's criterion count.\",\"`dispatch` already had a local named `stale`; the new flag is `numbers_changed` to avoid the clash.\",\"The producer shell hook rejects `tail`, `grep`, `sed`, `head`, redirection and `$?`. Only plain cargo, git, ls, mv, rm and chmod commands run.\"],\"desires\":[\"Allow reading the output file of a backgrounded command, or `tail` and `grep`, so a long test run can be checked without finishing in the foreground.\",\"A way to wait on a background job without making tool calls.\"]}",
+  "turns": 84,
+  "commands_run": [
+    "cargo build -p athena-core 2>&1",
+    "cargo fmt --all && cargo test -p athena-core code_health 2>&1",
+    "cargo fmt --all && cargo test -p athena-core --lib structural_pass_remeasure 2>&1",
+    "cargo test -p athena-core --lib structural_pass_remeasure_changes 2>&1",
+    "cargo fmt --all; git diff --stat",
+    "cargo fmt --all; cargo test -p athena-core --lib structural_pass_remeasure 2>&1",
+    "cargo fmt --all; cargo test -p athena-cli --lib a_retired_structural_pass 2>&1",
+    "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings 2>&1",
+    "cargo test --locked --quiet",
+    "cargo test -p xtask --test policy 2>&1"
+  ],
+  "policy_denials": [
+    {
+      "tool": "Bash",
+      "detail": "git status --short | head && wc -l crates/athena-core/src/code_health.rs crates/athena-core/src/reading.rs crates/athena-core/src/run/mod.rs crates/athena-cli/src/drain.rs && ls docs | head -30"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo build -p athena-core 2>&1 | tail -40"
+    },
+    {
+      "tool": "Bash",
+      "detail": "sed -i 's|let result = athena.go(job.as_str(), AcceptedBy::Flag, \\&Quiet);\\n        assert!(result.is_ok(), \"{:#}\"|&|' crates/athena-core/src/run/tests.rs && grep -n \"no reading was spent\" crates/athena-core/src/run/tests.rs"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo test --locked 2>&1 | grep -E \"^test result|FAILED|failed|panicked|error\" | sort | uniq -c"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo test --locked > <job>/test-out.txt 2>&1; echo exit=$?"
+    },
+    {
+      "tool": "Read",
+      "detail": "{\"file_path\":\"/tmp/claude-0/-root--local-state-athena-athena-77cba81fd890-jobs-20261108-113154-n4ae-work/b1ce0cdb-2724-48ed-bce0-f67231912400/tasks/bcxlwkvwd.output\"}"
+    }
+  ]
+}

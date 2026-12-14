@@ -811,6 +811,14 @@ pub trait Steps {
     fn set_aside(&self, _jobs: &[String]) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// Which of `jobs` are structural passes that code health retired because their file is back under every
+    /// limit, each with the reason. `go` closes such a request as dropped instead of reading or dispatching it,
+    /// and returns an error saying so; this tells that apart from a failure, so the item is passed over once
+    /// ([`ItemEnd::Retired`]) and not read again. Derived from the stored records each time. The default
+    /// retires nothing, as for steps that read no records.
+    fn retired(&self, _jobs: &[String]) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// What rebasing a verified job's branch onto the latest main did, as far as the re-check rule needs it.
@@ -1529,6 +1537,10 @@ enum ItemEnd {
     /// state was found before a read, and when its own second refusal made it. Not a failed attempt; it stays
     /// in the queue listing, and the batch goes on to the next item.
     SetAside(String),
+    /// The item is a structural pass that code health retired ([`Steps::retired`]), with the reason: its file
+    /// is under every limit, so `go` closed it and did not dispatch it. Not a failed attempt and not read
+    /// again; the batch goes on to the next item.
+    Retired(String),
 }
 
 /// What one call of [`Drain::land`] came to.
@@ -2114,6 +2126,11 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         retry: again,
                         read,
                     } => {
+                        // A structural pass whose file is under every limit was closed by `go`, not run:
+                        // that is a retirement, not a failed attempt, and it is not read again.
+                        if let Some(reason) = self.retired_reason(item, last_job) {
+                            return ItemEnd::Retired(reason);
+                        }
                         // Only a rejected or failed job is read again (`athena retry`); a job that ended
                         // any other way is still proposed or blocked, so its next attempt runs it.
                         // An interrupted job whose retry could not be read is still interrupted.
@@ -2180,6 +2197,20 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
         self.steps
             .set_aside(&jobs)
+            .into_iter()
+            .next()
+            .map(|(_, reason)| reason)
+    }
+
+    /// The reason `item` is a structural pass that code health retired, if it is: asked for its own job and
+    /// for the job it last had.
+    fn retired_reason(&self, item: &Item, last_job: &str) -> Option<String> {
+        let mut jobs = vec![item.job.clone()];
+        if last_job != item.job {
+            jobs.push(last_job.to_string());
+        }
+        self.steps
+            .retired(&jobs)
             .into_iter()
             .next()
             .map(|(_, reason)| reason)
@@ -2926,6 +2957,14 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     one_line(&reason)
                 ));
                 self.pass_over(&item.job, &reason);
+            }
+            ItemEnd::Retired(reason) => {
+                self.note_once(format!(
+                    "item {} is retired: {}",
+                    item.job,
+                    one_line(&reason)
+                ));
+                self.pass_over(&item.job, &format!("retired: {reason}"));
             }
             ItemEnd::Skipped => self.pass_over(
                 &item.job,
@@ -4687,6 +4726,21 @@ impl Steps for RealSteps<'_> {
             .collect()
     }
 
+    /// Asks [`athena_core::code_health::retired_reason`] of each job's stored records. Records that cannot be
+    /// loaded retire nothing.
+    fn retired(&self, jobs: &[String]) -> Vec<(String, String)> {
+        let Ok(records) = self.records() else {
+            return Vec::new();
+        };
+        jobs.iter()
+            .filter_map(|id| {
+                let job = records.jobs.get(id.as_str())?;
+                let reason = athena_core::code_health::retired_reason(job)?;
+                Some((id.clone(), reason))
+            })
+            .collect()
+    }
+
     fn review_passes(&self) -> Vec<String> {
         self.athena.review_passes(self.ui)
     }
@@ -5384,6 +5438,93 @@ mod tests {
             report.notes
         );
         assert!(report.notes.iter().all(|n| !n.contains("set aside")));
+    }
+
+    /// Steps with one queued structural pass whose `go` retires it: the read fails with the retirement text,
+    /// and `retired` names the job once that read was made.
+    struct Retiring {
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl Steps for Retiring {
+        fn caps(&self) -> anyhow::Result<Caps> {
+            Ok(Caps {
+                read: 0.5,
+                run: 1.0,
+                rate: 0.5,
+            })
+        }
+        fn queue(&self) -> anyhow::Result<QueueView> {
+            Ok(QueueView {
+                items: vec![Item::queued("j1", "Structural pass: crates/x/src/big.rs")],
+                ..QueueView::default()
+            })
+        }
+        fn approve(&self, _: &str) -> Approval {
+            Approval::default()
+        }
+        fn previous_rating(&self) -> Option<u8> {
+            None
+        }
+        fn read(&self, _: ReadOf<'_>) -> Read {
+            self.reads.set(self.reads.get() + 1);
+            Read {
+                job: None,
+                cost: 0.0,
+                runnable: false,
+                error: Some("job j1 retired: the file is no longer over any limit".into()),
+                held: false,
+            }
+        }
+        fn run(&self, _: &str) -> Run {
+            unreachable!("a retired pass is never run")
+        }
+        fn land(&self, _: &str) -> Landing {
+            unreachable!("a retired pass is never run")
+        }
+        fn check_page(&self) -> Check {
+            Check::pass("stub")
+        }
+        fn check_cap(&self) -> f64 {
+            0.5
+        }
+        fn rate(&self) -> Rate {
+            unreachable!("nothing landed")
+        }
+        fn retired(&self, jobs: &[String]) -> Vec<(String, String)> {
+            if self.reads.get() == 0 {
+                return Vec::new();
+            }
+            jobs.iter()
+                .map(|j| {
+                    (
+                        j.clone(),
+                        "the file is no longer over any limit".to_string(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_retired_structural_pass_is_passed_over_once_not_failed_twice() {
+        let steps = Retiring {
+            reads: std::cell::Cell::new(0),
+        };
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.reads.get(), 1, "{:?}", report.notes);
+        assert!(
+            report.notes.iter().any(|n| {
+                n.contains("item j1 is retired: the file is no longer over any limit")
+            }),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.contains("failed twice")),
+            "{:?}",
+            report.notes
+        );
     }
 
     /// Steps that only list a queue of `(id, priority)` entries, oldest first, with urgent capped at 3.

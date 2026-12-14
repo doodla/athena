@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261108-113154-n4ae",
+  "round": 2,
+  "at": "2026-12-14T17:55:13.145640018Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "In the drain, a stale structural reread whose new reading changes scope is reported as a configuration change.",
+      "evidence": "`run` maps every `GoResult::Reread` to the reason \"the request was read again after a configuration change and the new reading's scope differs from the earlier one\" (drain.rs:4911). The plan makes the stale-structural reread return the same `GoResult::Reread` (Stale, Flag, scope changed). It fixes the misleading text only on the `ui` line in `dispatch`, so the drain's report and its \"left queued\" note still name the wrong cause. The plan's own risk lists only the pin.rs commit subject. Fix: Either state in the risks and the CHANGELOG bullet that the drain's needs-accepting reason also names the configuration for this case, or make the reason neutral (\"the request was read again before dispatch...\") in the drain.rs edit the plan already makes.",
+      "location": "Decision 4 / Dependents \"go can return Err(StructuralRetired)\"; crates/athena-cli/src/drain.rs:4908-4919",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The all-roles dispatch test assumes the fake flow reaches the verifier after the reader's deliverable is changed to crates/x/src/big.rs.",
+      "evidence": "The test asserts that the Verifier prompt holds '2352 production lines'. A Verifier prompt exists only if the fake producer's diff passes the checks that run before verification. The script wrapper changes the reading's first deliverable to big.rs (the pattern at run/tests.rs:1612-1625), but the plan does not say what the base fake producer writes. If the producer writes outside big.rs, a scope or check step could end the run before the verifier, and the assertion would fail for a reason unrelated to the behavior. Fix: In step 11, say what the producer fake writes (for example a small edit to big.rs), or base the script on an existing test that reaches `Role::Verifier` with a changed deliverable, such as run/tests.rs:919. Assert a Verifier call was made before checking its text.",
+      "location": "Step 11 / Demonstration for criterion 3 (c)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A stale structural reread is committed with the subject \"Read again: the configuration changed before dispatch\".",
+      "evidence": "The plan reuses `reread_after_configuration_change` unchanged to avoid editing pin.rs. The commit history therefore names the wrong cause for these rereads. The plan says so and notes that nothing reads the subject. Fix: Acceptable as planned. Make sure the CHANGELOG bullet states this, and consider a follow-up request to give the helper a subject argument.",
+      "location": "Decision 4; crates/athena-core/src/run/pin.rs:188",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. The plan resolves both round-1 majors. Finding 2 (the drain reported a retirement as \"failed twice\") is fixed by `Steps::retired` with a default body, a check at the top of the `RunStep::Failed` arm (drain.rs:2112) and a new `ItemEnd::Retired` arm in `finish`, the only exhaustive match on `ItemEnd` (drain.rs:2834). I traced both drain paths to that arm. The Queued path goes `read` → `Read{job: None}` → `Failed{read:false}` (drain.rs:4868-4879, 1799). The Proposed path goes `run` → `Err` → the `other` arm → `Failed{read:true}` (drain.rs:4920-4939, 1867-1886). Finding 3 (stale request text for the planner, critic and verifier) is fixed by shadowing `job` after the seed lookups (mod.rs:1121-1168) and before the producer brief (mod.rs:1201). The clone at 1319 then becomes `ctx.job`, which planning.rs:375/599 and verification.rs:76 read. Grep finds no other `.request` read in run/. I also checked the other claims I could. `read_once` is lines 583-774. `first_reading` writes its own unshadowed `request` (reading.rs:1231), so the stored Request is untouched. `same_scope` ignores criteria (reading.rs:78-92), so the Flag reread recurses into dispatch as the plan says. `close_with` takes the job lock itself (manage.rs:96), which is why the retire must run before go_job's lock. `show_file` exists (athena-git lib.rs:539). The fresh limit criteria do not trigger `check_criteria_evidence`, `check_records_measure` or the scope-limit detection. The demonstrations name real seams (`Athena::go`, `remeasure_structural`, the `Calls` recorder, `drain()` with a fake only at the `Steps` boundary), and each would fail without the behavior. The remaining findings are minor: one misleading drain message, one unchecked assumption in a test, and the stale reading's commit subject. I raise no new major finding, so the verdict is accept."
+}

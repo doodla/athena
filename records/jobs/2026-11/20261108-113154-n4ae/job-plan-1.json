@@ -1,0 +1,298 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261108-113154-n4ae",
+  "round": 1,
+  "at": "2026-12-14T17:37:29.089886427Z",
+  "invocation_seq": 2,
+  "approach": "Add one re-measure function to code_health.rs, `remeasure_structural(git, head, records, request_text, now)`. It reads the named file at `head` with `Git::show_file` and measures it with the existing `measure_source`, `breaches` and a `file_health` helper pulled out of `compute`. It returns `NotApplicable`, `Over(Fresh)` (fresh request text from `structural_text`, plus the fresh limit criteria) or `Clean(reason)`. Three hooks call it. (1) `go_job` in run/mod.rs, before the job lock: a Queued or Proposed structural pass that measures clean is closed through the existing `Athena::close_with` (outcome `dropped`). `go` then returns a typed `StructuralRetired` error, so the reader and producer never run. (2) `read_once` in reading.rs, which every reading goes through (first read, read-again, correct and the config-change reread): the reader prompt, `referenced_jobs` and `refusing_check` get the fresh request text, and the built reading's criteria that start with the steward's fixed limit-criterion prefix are replaced by the fresh ones. The stored Request record is untouched. (3) `dispatch` in run/mod.rs: if the accepted reading lacks any fresh limit criterion, it takes the existing reread path (the one used for a config change, with a distinct message and commit subject). Otherwise it uses the fresh request text in the producer brief. No new record type, config key or GoResult variant. The thresholds and `compute` results are unchanged.",
+  "decisions": [
+    {
+      "choice": "Retire by calling `Athena::close_with` (manage.rs:82) from go_job before `try_lock_job`, and return a typed `StructuralRetired` error from `go`.",
+      "reason": "Exits of the new retire stage. Success (clean file, Queued or Proposed): `close_with` commits Outcome `dropped` plus Score (manage.rs:103-109, 160-216); go_job returns Err(StructuralRetired); drain.rs:4868-4879 turns that into Read{job None, error} and drain.rs:1799 into RunStep::Failed{retry false, read false}; the job is Closed, so `structural_pass_open` (code_health.rs:577) is false and the next check can queue a new pass if the file grows again. Over (file still over): no retire, go_job continues as before. Not applicable (not a structural request, path not measured, file absent or unparsable at head, state not Queued/Proposed): no change, the old flow runs. Fail (`close_with` errors, or the job is locked by another process: manage.rs:96-98): the Err goes up, nothing is closed, the job stays queued or proposed and the next go retries. Git error while measuring: Err propagates, nothing is closed. Hold, interrupt: cannot happen, because no long-running step is added (one `git show`, one parse and one `git log`).",
+      "rejected": [
+        {
+          "option": "A new `GoResult::Retired` variant",
+          "why": "Exhaustive two-arm matches on GoResult sit in many files outside the deliverables (main.rs:947, drain.rs:4833/4901, test_support.rs:922, scope_guard.rs:1574 and cli tests such as lifecycle.rs:18, retry.rs and job_plan.rs:23), so the build would break there."
+        },
+        {
+          "option": "Return `GoResult::Reread(Proposal)` with no reading",
+          "why": "`athena go` would print a follow-up as if a reading were pending (main.rs:948-958), and a Proposed job's reading would look runnable to drain.rs:4862."
+        },
+        {
+          "option": "Call `close_with` after `try_lock_job`",
+          "why": "go_job already holds the job lock (run/mod.rs:458) and `close_with` takes it again (manage.rs:96); the second try_lock fails with 'already running'."
+        }
+      ]
+    },
+    {
+      "choice": "Apply the fresh numbers in `read_once`, the one place every reading is made, not only in `first_reading`.",
+      "reason": "`read_for`→`read_once` is reached from first_reading (reading.rs:1216), `reread_after_configuration_change` (run/pin.rs:167) and `correct`. One hook covers the first read, a re-read and a correction. The reader prompt (reading.rs:619), `referenced_jobs` (613) and `refusing_check` (732) all take `request.text`, so a shadowed `request` with the fresh text feeds them all. The Request record committed at queue time is not rewritten, and `first_reading` still only commits `with_request` for `ask`.",
+      "rejected": [
+        {
+          "option": "Parse the old request and patch its numbers",
+          "why": "The criterion says the numbers come from a fresh FileHealth, not the old text."
+        },
+        {
+          "option": "Rely on the reader to copy the numbers from the fresh prompt",
+          "why": "Not deterministic. The fake reader in tests returns one fixed criterion (athena-agent/src/fake.rs:312), so the numbers would never reach the reading."
+        }
+      ]
+    },
+    {
+      "choice": "Replace reader criteria with `contains(LIMIT_CRITERION_PREFIX)` (\"The file is under the limit it breached\", the constant `structural_text` uses) by the fresh limit criteria, placed first, kind Content. `structural_text` and the rewrite share the constant and a `limit_criteria(&FileHealth)` helper.",
+      "reason": "The prefix is the one string the steward writes (code_health.rs:529), so the match cannot drift from the generator. A reader paraphrase of those criteria already carries fresh numbers, because the reader prompt now holds the fresh text. Because the fresh criteria are added whether or not a prefixed criterion existed, the fake reader's reading also gets them. This is not a refusal or parser rule: `refusing_check`, `is_bullet` and `request_text_acceptance` are untouched, so no refusal_corpus case is added. The criteria are checked after the rewrite by the existing `refusing_check`.",
+      "rejected": [
+        {
+          "option": "Drop every criterion that contains the word 'limit'",
+          "why": "A broad word match could remove unrelated criteria."
+        }
+      ]
+    },
+    {
+      "choice": "At dispatch, treat the accepted reading as stale when any fresh limit criterion text is missing from its acceptance_criteria, and reread through the existing config-change reread block (run/mod.rs:1046-1086). Add a `subject: &str` parameter to `reread_after_configuration_change` (run/pin.rs:149, only caller run/mod.rs:1053) so the commit and the ui line do not say 'configuration changed'.",
+      "reason": "The reading record (reading-n.json) is what the verifier and the score check. Editing its criteria in memory would make the run differ from the record. The existing block already makes a new reading, lets a Flag caller accept it when `same_scope` holds (mod.rs:1056-1063) and returns the Reread otherwise. Exits of this stage: fresh criteria all present means dispatch goes on as before; stale and AcceptedBy::User means Err-free `GoResult::Reread` and the job stays Proposed with reading n+1; stale and Flag with the same scope means recursion into `dispatch` with the new reading; the reread fails (budget, `max_readings`) means the Err goes up unchanged, as at pin.rs:158; hold and interrupt come after this block, unchanged. A file that is clean here is the retire race: go_job already retired it, so dispatch only proceeds as `NotApplicable`.",
+      "rejected": [
+        {
+          "option": "Rewrite the in-memory reading's criteria at dispatch",
+          "why": "The dispatched run would differ from the recorded accepted reading (`accepted_reading: Some(reading.n)`, mod.rs:1257)."
+        }
+      ]
+    },
+    {
+      "choice": "Measure the blob at `head` (`Git::show_file(head, path)`, athena-git/src/lib.rs:539) with the weekly-landing count from `landings(git, head)`; `compute` is refactored to call the same `file_health` helper.",
+      "reason": "The snapshot the reading and dispatch use is `head`/`jc.commit`. `compute` reads the working tree (code_health.rs:486), which can differ from head. One helper keeps both paths equal for the same text, and `compute`'s results stay equal (the test code_health_counts_lines_functions_weekly_landings_and_citations covers this).",
+      "rejected": [
+        {
+          "option": "Call `compute` for the whole repository and pick the file",
+          "why": "It parses every source file on each read and dispatch, and reads the working tree."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/code_health.rs",
+      "action": "modify",
+      "purpose": "Add `LIMIT_CRITERION_PREFIX`, `limit_criteria`, `file_health` (extracted from `compute`), `Remeasured`, `Fresh`, `remeasure_structural`, `apply_fresh_criteria`, the `StructuralRetired` error and `Athena::retire_clean_structural_pass` (calls `close_with`). Add the unit tests for criteria 3 and 4.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "`go_job`: call the retire check for Queued and Proposed jobs before `try_lock_job`. `dispatch`: stale-reading check that joins the reread block, and the fresh request text in the producer brief.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "purpose": "Give `reread_after_configuration_change` a `subject` argument so the structural reread's commit subject and ui line do not say the configuration changed.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "`read_once`: re-measure a structural request, give the reader, `referenced_jobs` and `refusing_check` the fresh text, and apply the fresh limit criteria to the built reading before `refusing_check`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add tests in `produce_and_verify_order_tests`: reading after growth carries fresh numbers (reader prompt and criteria), the Proposed reading is reread after growth, retire at Proposed after shrinking, no reread when nothing changed.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add the entry under `## [Unreleased]` → `### Changed`, as the changelog default requires.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "code_health.rs: extract the per-file body of `compute` (lines 485-512) into `file_health(path, text, landed, since, records) -> Option<FileHealth>` and make `compute` call it. Behavior is identical.",
+    "code_health.rs: add `pub const LIMIT_CRITERION_PREFIX = \"The file is under the limit it breached\"` and `limit_criteria(&FileHealth) -> Vec<String>`, and make `structural_text` build its acceptance from it (same strings as now).",
+    "code_health.rs: add `pub enum Remeasured { NotApplicable, Over(Fresh), Clean(String) }` and `pub struct Fresh { text, criteria, health }`. Add `pub fn remeasure_structural(git, head, records, request_text, now) -> Result<Remeasured>`: take the first line, require the marker, and require `is_measured(path)`. Read the blob with `git.show_file(head, path)`, measure with `measure_source`, compute weekly landings from `landings(git, head)` and call `file_health`. No blob or a parse error gives `NotApplicable`; breaches empty gives `Clean(reason)` where the reason names the path, 'no longer over any limit', the fresh lines and the longest function and the limits; otherwise `Over` with `structural_text(&health)` and `limit_criteria`.",
+    "code_health.rs: add `pub fn apply_fresh_criteria(criteria: &mut Vec<Criterion>, fresh: &Fresh)`: remove criteria containing `LIMIT_CRITERION_PREFIX`, then insert the fresh ones first as `CriterionKind::Content`. Add `pub struct StructuralRetired { pub job, pub reason }` with Display `job <id> retired: <reason>` and `std::error::Error`.",
+    "code_health.rs: add `impl Athena { pub(crate) fn retire_clean_structural_pass(&self, head, records, id) -> Result<()> }`. It returns Ok at once unless the job is Queued or Proposed and its request is structural and remeasures `Clean`; then it calls `self.close_with(id, &reason, false, &Quiet-or-ui)` and returns `Err(StructuralRetired)`. In run/mod.rs `go_job`, call it right after `records.resolve` and before `try_lock_job`; the call is `self.retire_clean_structural_pass(&head, &records, &id, ui)?`.",
+    "reading.rs `read_once`: after `records` and `jc` are in hand, call `remeasure_structural(&self.git, &jc.commit, records, &request.text, crate::now())?`. If it is `Over(fresh)`, build `Request { text: fresh.text.clone(), ..request.clone() }` and shadow `request` with it for `referenced_jobs`, `reader_brief` and `refusing_check`. In the `Ok(reading)` arm of `build_reading`, call `apply_fresh_criteria(&mut reading.acceptance_criteria, &fresh)` before the repo-files and `refusing_check` step.",
+    "run/pin.rs and run/mod.rs `dispatch`: add the `subject: &str` parameter to `reread_after_configuration_change` and pass the old subject from the config-change case. In `dispatch`, after the line-pause check, call `remeasure_structural` for the job's request at `head`. When it is `Over(fresh)` and some `fresh.criteria` entry is not equal to a criterion text in `reading.acceptance_criteria`, add `|| stale` to the reread condition (mod.rs:1046) with a ui line `reading    the file was measured again and its numbers changed since this reading; reading again` and a structural subject for the reread commit. Use `fresh.text` for `request` in the producer brief (mod.rs:1201) when `Over`, otherwise the stored text.",
+    "CHANGELOG.md: add a bullet under `## [Unreleased]` → `### Changed` describing the re-measure at read and dispatch, the retire as `dropped` when the file is clean, the stale reading reread and the unchanged stored request.",
+    "code_health.rs tests (module `tests`, using `set_up`, `land`, `big_file`, `function`, `filler`, `close_job`, `crate::Quiet`): (a) grown file gives `Over` with the fresh text and criteria, no '2001', both limits; (b) `apply_fresh_criteria` keeps other criteria and orders the fresh ones first; (c) shrunk file gives `Clean` and `go` retires: Err downcasts to `StructuralRetired`, state `Closed(Dropped)`, reason names the file and 'no longer over any limit', no invocations, no open pass, second `go` bails 'already closed'; (d) `NotApplicable` for an ordinary request, a missing file and `README.md`.",
+    "run/tests.rs: add to `produce_and_verify_order_tests` a script wrapper over `base_script()` that records Reader and Producer prompts into an `Arc<Mutex<Vec<String>>>`, and a variant that panics on `Role::Producer`. Tests named `structural_pass_remeasure_*`: grow then `go(User)` gives Reread whose criteria and reader prompt hold the new count and not '2001' while the stored Request still holds '2001'; read, grow, then `go(Flag)` rereads (readings.len() == 2) and the producer prompt holds the fresh numbers; read, shrink, `go` retires with no producer call and readings.len() == 1; read with nothing changed, `go(User)` dispatches with readings.len() == 1.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, with `cargo test -p athena-core --test refusal_corpus` as the no-regression run of the reading gate."
+  ],
+  "risks": [
+    {
+      "risk": "The criterion rewrite matches only the steward's prefix.",
+      "mitigation": "A reader that paraphrases a limit criterion so it lacks the prefix keeps its own criterion beside the fresh ones. The reader prompt carries the fresh text, so a paraphrase uses fresh numbers; dispatch staleness only checks that the fresh criteria are present, so it will not loop. The fresh criteria also hold a case where the reader's own wording is never found, and the user sees both."
+    },
+    {
+      "risk": "Stale detection can reread on an unrelated change in the weekly landing count.",
+      "mitigation": "A busy-file breach depends on the 7-day landing count, so between read and dispatch a landing can age out of the window or a new one arrive. Then the fresh criteria differ from the reading and one reread occurs, which is the intended refresh. The reread is bounded by `max_readings` (pin.rs:158) and `check_budget`; both end in an Err as before."
+    },
+    {
+      "risk": "The drain reports a retired item as a failed read row.",
+      "mitigation": "`StructuralRetired` is a failed row with the reason text and the job is closed, so nothing re-runs. A later change to drain.rs could show it as 'retired', but that file is outside the deliverables. The error text begins with the job id and 'retired' so the report line is clear."
+    },
+    {
+      "risk": "A race with another athena process on the same job.",
+      "mitigation": "`close_with` takes the job lock itself and bails if another process runs the job; the retire is only tried before go_job's own lock and only for Queued or Proposed jobs, so a dispatched job is never closed."
+    },
+    {
+      "risk": "A queued request names a file that has since been moved or renamed.",
+      "mitigation": "`remeasure_structural` returns `NotApplicable` when the path is not measured, the file is absent at head or the text does not parse, as the brief says; only git infrastructure errors propagate."
+    },
+    {
+      "risk": "run/mod.rs and reading.rs are already large files measured by code health.",
+      "mitigation": "Keep the edits in these files to a call and a shadowed variable each, with the logic in code_health.rs. A later structural pass on them is what the check queues anyway."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "compute (loop body extracted to `file_health`)",
+      "dependent": "crates/athena-core/src/code_health.rs `compute` (line 481); callers hestia.rs:2548 and 3349, snapshot.rs:276, cli strategy.rs:200 and others",
+      "kind": "code",
+      "test": "code_health::tests::code_health_counts_lines_functions_weekly_landings_and_citations (code_health.rs:1081) and the cli code_health_hooks tests; `cargo test -p athena-core code_health`",
+      "reason": null
+    },
+    {
+      "name": "structural_text output (unchanged text)",
+      "dependent": "crates/athena-core/src/code_health.rs `code_health_check` (771) and steward.rs:1648 (test) call `structural_text`; `limit_criteria` and `LIMIT_CRITERION_PREFIX` are extracted from it",
+      "kind": "code",
+      "test": "structural_text_lists_acceptance_naming_the_breached_limits (code_health.rs:1325) and structural_pass_queues_one_request_citing_the_numbers_and_none_on_a_rerun (1236), both unchanged, assert the exact bullets",
+      "reason": null
+    },
+    {
+      "name": "a retired structural pass is Closed(Dropped)",
+      "dependent": "code_health.rs:577 `structural_pass_open` and 586 `open_structural_passes`; the steward at steward.rs:1506; the design-review item 4 at code_health.rs:651",
+      "kind": "rule",
+      "test": "New retire test asserts `open_structural_passes` is empty after the retire; existing structural_pass_is_queued_again_after_the_old_one_is_closed covers the re-queue",
+      "reason": "Both rules treat any `Closed(_)` state as not open (code_health.rs:582, 592), so a retired pass is neither re-counted nor listed, and a later check queues a new one if the file is over again. Dropped is not a failure for `citations` (code_health.rs:437-442 counts only Rejected, Failed and stopped plans)."
+    },
+    {
+      "name": "the closing commit made by `close_with`",
+      "dependent": "crates/athena-core/src/code_health.rs `landings` (403-415): requires both `Athena-Job` and `Athena-Verified-Content` trailers",
+      "kind": "rule",
+      "test": null,
+      "reason": "`close_with` writes a records-only commit with an `Athena-Job` trailer and no `Athena-Verified-Content` (manage.rs:172, 210), the same as any `athena close`, so it is not a landing and does not change weekly counts or the review cadence. No landing, history-check or attribution rule is changed. It is not a job commit, an owner-path commit, an intervention or a retry-after-block landing."
+    },
+    {
+      "name": "`go` can return `Err(StructuralRetired)` for a clean structural pass",
+      "dependent": "crates/athena-cli/src/drain.rs `read` (4830-4881), `run_job` (1766-1803) and `run` (4888-4939); crates/athena-cli/src/main.rs:946 `go_and_report`",
+      "kind": "code",
+      "test": null,
+      "reason": "drain: Err from `go` on a queued item becomes Read{job: None, error} (4868-4879); `unread` needs read.job Some (1789), so it is not re-read, and it is reported as RunStep::Failed{retry false, read false} (1799). The job is closed, so the drain does not pick it again. A pre-read item reaches `go` through `run` and its Err arm (4920-4938), which sets held false. The CLI prints the error text through the normal error path. No code change in drain or main."
+    },
+    {
+      "name": "go_job's early check",
+      "dependent": "crates/athena-core/src/run/mod.rs `go_job` (446-513), reached by `go`/`go_with_stages` (417-444) from drain.rs:4833/4898, main.rs:947, test_support.rs and the scope_guard.rs:1572 test",
+      "kind": "code",
+      "test": "run/tests.rs go-based tests (for example 643, 935, 1122) and cli lifecycle tests, unchanged",
+      "reason": "The new call returns `NotApplicable` at once for any request whose first line does not start with `Structural pass: `, and only Queued and Proposed jobs are examined, so Blocked, Dispatched, Declined and Closed handling is unchanged. The existing flow tests exercise the non-structural branch."
+    },
+    {
+      "name": "request text used by the reader, `referenced_jobs`, `refusing_check`",
+      "dependent": "crates/athena-core/src/reading.rs `read_once` (583); callers `read_for` ← first_reading (1216), run/pin.rs:167 and `correct`",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus and the reading.rs tests, unchanged",
+      "reason": "The shadowed request is built only for structural requests that measure Over; every other request passes the original `&Request` through, so prompts, referenced jobs and the refusal gate see identical input. The refusal gate (`refusing_check`, reading/checks.rs:521) and `request_text_acceptance` are not edited."
+    },
+    {
+      "name": "reread helper signature gains a `subject` argument",
+      "dependent": "crates/athena-core/src/run/pin.rs:149 `reread_after_configuration_change`; sole caller run/mod.rs:1053",
+      "kind": "code",
+      "test": "Existing test of the config-change reread (run_pin_tests.rs:2308-2327 area, which asserts GoResult::Reread after a config change) still passes",
+      "reason": "One caller; the config-change call passes the old subject string, so its commit message is unchanged."
+    },
+    {
+      "name": "dispatch pre-check and brief request text",
+      "dependent": "crates/athena-core/src/run/mod.rs `dispatch` (1031) and the producer brief request (1201); `AcceptedReading::new`, `same_scope` (reading.rs:78)",
+      "kind": "code",
+      "test": "New run/tests.rs dispatch tests: reread after growth with User, producer prompt carries fresh numbers with Flag, no reread when nothing changed",
+      "reason": "The staleness test is true only for a structural reading missing a fresh limit criterion. For other jobs `remeasure_structural` is `NotApplicable` and the brief request is `job.request.text` as before. The reread uses the config-change block, which re-checks `same_scope` for Flag callers."
+    },
+    {
+      "name": "records and config",
+      "dependent": "records allow-list (`AnyRecord`), crates/athena-data records schema, athena.toml, defaults.toml and docs/system-facts.md budgets",
+      "kind": "rule",
+      "test": null,
+      "reason": "No new record type, field, config key or prompt asset: the retire writes an existing `Outcome` (state `dropped`) through `close_with`, and the reread writes an existing `Reading`. The planner, reader and verifier prompt sets are untouched, so `system_facts_budgets_match_computed` is unaffected."
+    },
+    {
+      "name": "code-health limits on the files edited",
+      "dependent": "run/mod.rs and reading.rs size rules measured by code health itself (MAX_FILE_LINES 2000, MAX_FN_LINES 200)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The edits to run/mod.rs, reading.rs and pin.rs are a few lines each (a call and a shadowed variable). The logic is in code_health.rs, whose production part is about 820 lines. `dispatch` is already a long function, so the producer adds no inline blocks beyond about 12 lines."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff for the new public `remeasure_structural` and its `Remeasured` result.",
+      "command": "git diff -- crates/athena-core/src/code_health.rs",
+      "observes": "A pub function takes the request text and `&Git`, `head`, `&Records` and `now`. It returns `NotApplicable`, `Over(Fresh)` with text from `structural_text`, or `Clean` with a reason string. It is not a parse of the old text.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff: `Fresh` is built from a `FileHealth` made by `file_health(path, text, landed, since, records)` after `git.show_file(head, path)` and `measure_source`. The old request text is used only to read the path on its first line.",
+      "command": "git diff -- crates/athena-core/src/code_health.rs",
+      "observes": "No number from the old request is read; the fresh count, longest function name and length and the breached limits all come from the new FileHealth.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Two layers. (a) A code_health.rs unit test does the following: `set_up()` makes a real git repo; `land` commits a 2001-line `crates/x/src/big.rs` (limit: file length); `athena.code_health_check(now)` queues the pass; `land` commits a grown file (filler(2100) plus `function(\"sprawl\", 250)`, so 2352 lines and a 252-line function, which adds the function-length limit). It calls `remeasure_structural` and asserts the fresh text and criteria name '2352 production lines, over the limit of 2000' and 'function sprawl is 252 lines, over the limit of 200' and do not contain '2001'. It also checks that `apply_fresh_criteria` on a Vec<Criterion> holding a stale prefixed criterion and one other leaves the other and puts the fresh ones first. (b) A run/tests.rs test with the same repo steps calls `athena.go(job, AcceptedBy::User, &Quiet)` and gets `GoResult::Reread`: the reading's acceptance_criteria contain the fresh texts and no '2001', the reader prompt captured by the scripted driver holds '2352' and not '2001', and the stored Request record still holds the queue-time text.",
+      "command": "cargo test -p athena-core code_health && cargo test -p athena-core structural_pass_remeasure",
+      "observes": "The reading's criteria and the reader's prompt carry the new line count and both limits that now apply (file length and function length); the Request record is unchanged.",
+      "fails_without": "Without the re-measure, the grown file's reading keeps the queue-time criteria and the reader prompt carries '2001 production lines'. The assertions for the new count '2352 production lines', 'function sprawl is 252 lines' and the absence of '2001' then fail.",
+      "seam": "Entry points `code_health::remeasure_structural` and `Athena::go` (via `read_queued`→`first_reading`→`read_for`→`read_once`). Fixtures: the real temp git repo of `code_health::tests::{set_up, land, big_file}`, which exist (code_health.rs:973-1078; the `tests` module is `pub(crate)`), and in run/tests.rs `repo()`, `athena_with(...)` and the `Docs` capability, which exist (run/tests.rs:92, 192, 289). The scripted driver wraps `base_script()` and records Reader prompts (`FakeAgentDriver::new(Script)`, athena-agent/src/fake.rs:60), injected as the `script` argument of `athena_with`. The wrapper is added by plan step 8. `apply_fresh_criteria` and `remeasure_structural` are added by steps 1-2."
+    },
+    {
+      "criterion": 4,
+      "method": "A code_health.rs test does this: `set_up()`; `land` a 2001-line big.rs; `code_health_check` queues the pass; `land` a small file (`function(\"big\", 3)`) over it; call `athena.go(job, AcceptedBy::Flag, &Quiet)`. It asserts `Err` that downcasts to `StructuralRetired` whose reason contains 'crates/x/src/big.rs' and 'no longer over any limit'. It reloads Records: the job is `Closed(OutcomeState::Dropped)` with `outcome.reason` holding that text, `job.invocations` is empty and `open_structural_passes` is empty. A second `go` bails 'already closed'. `remeasure_structural` returns `Clean`. A run/tests.rs test reads the pass first (Reread, state Proposed), shrinks the file, calls `go` and asserts the same retire with no producer invocation (the script panics on Role::Producer) and `readings.len() == 1`. Counter-cases: a request about a missing file, an unmeasured path (`README.md`) and an ordinary request return `NotApplicable`.",
+      "command": "cargo test -p athena-core code_health && cargo test -p athena-core structural_pass_remeasure",
+      "observes": "A file back under every limit is closed with a reason naming it and never dispatched, whether it was still Queued or already Proposed.",
+      "fails_without": "Without the retire hook, `go` on the queued pass reads and dispatches it (a reader invocation is made and no `dropped` outcome exists), so the assertions that the error downcasts to `StructuralRetired`, that the job is `Closed(Dropped)` and that it has no invocations all fail.",
+      "seam": "Entry point `Athena::go` (run/mod.rs:417) → `go_job` → new retire call. Fixtures `set_up`, `land`, `big_file`, `Quiet` (crate::Quiet, used at run/tests.rs:77), which exist. A guard script that panics on `Role::Producer` is added in step 8. The retire call is added in step 5 and `close_with` exists (manage.rs:82)."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff and use Grep for the call sites of `remeasure_structural` and `retire_clean_structural_pass`.",
+      "command": "git diff -- crates/athena-core/src/run/mod.rs crates/athena-core/src/reading.rs crates/athena-core/src/run/pin.rs",
+      "observes": "Calls appear in `go_job` (mod.rs:453-461 region), `dispatch` (mod.rs:1040-1060 and the brief request at 1201) and `read_once` (reading.rs:597-640). Each is guarded by the Structural-pass marker through `Remeasured::NotApplicable`, so other requests take the old code path.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the existing suites unchanged: the code-health tests (structural_text_lists_acceptance_naming_the_breached_limits, structural_pass_is_queued_again_after_the_old_one_is_closed), the run/tests.rs flow tests (go with AcceptedBy::User at 643, 935 and others), the corpus, the cli code_health_hooks and steward tests. Only pre-existing assertions are used; the refusal_corpus run shows `refusing_check` is unchanged.",
+      "command": "cargo test -p athena-core && cargo test -p athena-core --test refusal_corpus && cargo test -p athena-cli --test code_health_hooks && cargo test -p athena-cli --test steward",
+      "observes": "All pass. Non-structural requests produce identical readings and dispatch; `compute` output is unchanged by the helper extraction.",
+      "fails_without": "A regression in `compute`, `structural_text` or the non-structural read and dispatch flow would fail `code_health_counts_lines_functions_weekly_landings_and_citations`, `structural_text_lists_acceptance_naming_the_breached_limits`, the run/tests.rs job-flow tests, or the cli hook tests.",
+      "seam": "Existing production entry points `Athena::go`, `compute` and `refusing_check`, with the existing fixtures. Nothing is added for this criterion."
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three Athena checks.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All exit 0.",
+      "fails_without": "A formatting, lint or test failure anywhere in the workspace.",
+      "seam": "The cargo commands themselves."
+    },
+    {
+      "criterion": 8,
+      "method": "Read the diff.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "A new bullet under `## [Unreleased]` → `### Changed` (CHANGELOG.md:8-10) names the re-measure at read and dispatch, the retire of a clean file as `dropped`, and the stale-reading reread.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "f0a7c9cfd2388153329fa4ebf8af9354ae3a8978e3572ba648889a339689e638"
+}
