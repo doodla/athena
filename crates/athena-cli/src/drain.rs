@@ -77,7 +77,10 @@
 //!   the group before it is done, so an item that depends on another starts after it has finished. The groups
 //!   flatten to the plan order, so with one worker the items start exactly in plan order. Landing
 //!   and rating go one at a time (a lock), and every model call's cap is held against the budget while it is
-//!   in flight, so jobs side by side cannot overspend it. The first reason to stop ends the run: no worker
+//!   in flight, so jobs side by side cannot overspend it. A call that does not fit beside those held caps but
+//!   would fit once they settle waits for them (a worker waiting holds nothing); the run ends as
+//!   [`Stop::BudgetSpent`] only when spend plus the call's cap exceeds the budget with no call in flight. A
+//!   wait ends at once when another worker panicked or a stop was asked for. The first reason to stop ends the run: no worker
 //!   starts another job, jobs already started are finished (a failure or a refusal stops no sibling that is
 //!   in flight), and the first reason found is the one reported. A worker that panics is not isolated: the
 //!   drain ends with the panic once the other workers have finished.
@@ -352,8 +355,9 @@ pub struct Caps {
 pub struct Budget {
     total: f64,
     spent: f64,
-    /// Caps reserved by calls that are in flight and have not yet reported their cost. With one job at a time
-    /// this is zero whenever a call is about to start.
+    /// Caps reserved by calls that are in flight and have not yet reported their cost. A call that does not
+    /// fit beside them waits for them to settle; it ends the run only when it would not fit with none in
+    /// flight. With one job at a time this is zero whenever a call is about to start.
     held: f64,
 }
 
@@ -370,6 +374,13 @@ impl Budget {
     /// this cap must not exceed the budget.
     pub fn fits(&self, cap: f64) -> bool {
         self.spent + self.held + cap <= self.total + 1e-9
+    }
+
+    /// Whether a call capped at `cap` would fit if no call were in flight: what is spent plus this cap must
+    /// not exceed the budget. A call that fails [`Budget::fits`] but passes this waits for the calls in
+    /// flight to settle; one that fails this too cannot be paid for however long it waits.
+    pub fn fits_idle(&self, cap: f64) -> bool {
+        self.spent + cap <= self.total + 1e-9
     }
 
     pub fn add(&mut self, cost: f64) {
@@ -1067,7 +1078,8 @@ pub enum Stop {
     /// passed a model-backed check against the pinned source, which fails on a contradicted or omitted
     /// statement; the model-free self-consistency check of each model stays as a floor under it.
     TargetMet,
-    /// The next call's cap did not fit what was left of the budget.
+    /// Spend plus the next call's cap would exceed the budget with no call in flight. A call that fits only
+    /// once the calls still running have settled waits for them; it does not end the run.
     BudgetSpent,
     /// The environment, not the item, is at fault: an item failed twice and the closing reason of its second
     /// failure says the producer's login expired or free disk space is low
@@ -1136,7 +1148,7 @@ impl Stop {
                 "a rating taken after a landing in this run reached the target rating, a landing in this run changed what the explainer is built from, and all of the page's text passed its check against the pinned source"
             }
             Stop::BudgetSpent => {
-                "spend plus the next model call's cap would exceed the budget; the rest stays queued"
+                "spend plus the next model call's cap would exceed the budget, with no call still running (calls still running are waited for first); the rest stays queued"
             }
             Stop::Environment => {
                 "an item failed twice because the producer's login expired or free disk space is low, so every later item would fail the same way; fix that and run the drain again (an item that fails twice for any other reason is passed over and does not stop the batch)"
@@ -1304,6 +1316,9 @@ struct State {
     pump_done: bool,
     /// The read-ahead has ended, so no worker waits on a reading that will not finish.
     pump_gone: bool,
+    /// A worker or the read-ahead thread panicked. Its caps may never be released, so a call waiting for room
+    /// stops waiting; the drain ends with the panic.
+    crashed: bool,
     /// Items this run has handed to a worker; a new plan never offers them again.
     tried: BTreeSet<String>,
     /// How many items this run has handed to a worker.
@@ -1345,6 +1360,19 @@ struct Carry {
     prepared: BTreeMap<String, (bool, PlanEntry)>,
     /// Items the planning pass refused after trying to read them.
     forced: Vec<Refusal>,
+}
+
+/// How a wait for room to make a model call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// The cap fits what is spent plus what calls in flight hold.
+    Fits,
+    /// The cap would not fit even with no call in flight: the budget really is short.
+    Short,
+    /// The run ended while waiting (a stop, or a panic in another thread), so nothing new starts.
+    Ended,
+    /// The job limit was reached while waiting.
+    JobLimit,
 }
 
 /// Sets a flag of the shared state and wakes every waiter when it is dropped, so it happens on every way out
@@ -1639,20 +1667,13 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         } else {
             self.caps.read + self.caps.run
         };
-        {
-            let mut st = self.st();
-            if st.stop.is_some() {
-                return RunStep::Ended;
-            }
-            if st.started >= self.limits.max_jobs {
-                return RunStep::JobLimit;
-            }
-            if !st.budget.fits(needed) {
-                return RunStep::Budget;
-            }
-            st.started += 1;
-            st.begun.insert(item.job.clone());
-            st.budget.hold(needed);
+        // Caps held by jobs in flight are waited for: the run is out of budget only when this job would not
+        // fit with none of them in flight.
+        match self.room_to_start(&item.job, needed) {
+            Room::Fits => {}
+            Room::Short => return RunStep::Budget,
+            Room::Ended => return RunStep::Ended,
+            Room::JobLimit => return RunStep::JobLimit,
         }
         let read = match source {
             Source::Given(read) => read,
@@ -1675,11 +1696,19 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             st.budget.release(needed);
             st.budget.add(read.cost);
             let planned = st.read_cost.remove(&item.job).unwrap_or(0.0);
-            // The reading's real cost may have used up the room the run needs.
-            let room = runnable && st.budget.fits(self.caps.run);
-            if room {
-                st.budget.hold(self.caps.run);
-            }
+            // The cap held for the reading is free for any call waiting for room.
+            self.wake.notify_all();
+            // The reading's real cost may have used up the room the run needs. The run waits for the caps
+            // of jobs in flight; it has no room only when it would not fit with none of them.
+            let room = if runnable {
+                let (mut st, room) = self.wait_for_room(st, self.caps.run);
+                if room == Room::Fits {
+                    st.budget.hold(self.caps.run);
+                }
+                room == Room::Fits
+            } else {
+                false
+            };
             (planned, room)
         };
         let mut line = JobLine {
@@ -1744,6 +1773,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             st.budget.release(self.caps.run);
             st.budget.add(run.cost);
         }
+        self.wake.notify_all();
         line.cost_usd += run.cost;
         line.reason = (!run.reason.is_empty()).then(|| run.reason.clone());
         match run.outcome {
@@ -1858,8 +1888,9 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
         let cap = self.steps.rerun_cap();
         {
-            let mut st = self.st();
-            if !st.budget.fits(cap) {
+            // Calls in flight settle without the landing lock, so waiting for them here cannot deadlock.
+            let (mut st, room) = self.wait_for_room(self.st(), cap);
+            if room != Room::Fits {
                 let why =
                     "not landed: the re-check after the rebase does not fit the budget".to_string();
                 st.jobs[at].landing = why.clone();
@@ -1882,6 +1913,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 st.owing.remove(job);
             }
         }
+        self.wake.notify_all();
         if check.passed {
             return None;
         }
@@ -2598,8 +2630,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     fn rate(&self) -> Option<Stop> {
         let _one_at_a_time = self.landing.lock().unwrap_or_else(PoisonError::into_inner);
         {
-            let mut st = self.st();
-            if !st.budget.fits(self.caps.rate) {
+            // A cap that fits once the calls in flight settle waits for them; it ends the run only when it
+            // would not fit with none in flight.
+            let (mut st, room) = self.wait_for_room(self.st(), self.caps.rate);
+            if room != Room::Fits {
                 return Some(Stop::BudgetSpent);
             }
             st.budget.hold(self.caps.rate);
@@ -2610,6 +2644,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             st.budget.release(self.caps.rate);
             st.budget.add(rate.cost);
         }
+        self.wake.notify_all();
         match rate.rating {
             Some(value) => {
                 // The only place a rating of this run is made, and it is made after a landing.
@@ -2639,8 +2674,8 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 // check is a model call per study, so its whole cap must fit before it starts.
                 let cap = self.steps.check_cap();
                 {
-                    let mut st = self.st();
-                    if !st.budget.fits(cap) {
+                    let (mut st, room) = self.wait_for_room(self.st(), cap);
+                    if room != Room::Fits {
                         st.notes.push(format!(
                             "the source check was not made: its cap of ${cap:.2} does not fit what is left of the budget"
                         ));
@@ -2654,6 +2689,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     st.budget.release(cap);
                     st.budget.add(check.cost);
                 }
+                self.wake.notify_all();
                 if !check.passed {
                     self.ui.line(&format!(
                         "drain      rating {value} reached the target but the source check failed: {}",
@@ -2711,6 +2747,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 batch: 0,
                 pump_done: false,
                 pump_gone: false,
+                crashed: false,
                 tried: BTreeSet::new(),
                 dispatched: 0,
                 since_turn: 0,
@@ -2904,6 +2941,64 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             .0
     }
 
+    /// Waits until the job may start, then starts it: bumps `started`, marks `begun` and holds `needed`, all
+    /// under one lock. A call that does not fit beside the caps of calls in flight, but would fit with none
+    /// in flight, waits for them to settle; only a call that would not fit even then is [`Room::Short`].
+    /// While it waits, a stop another worker found or a stop request ends the wait, so no new job starts
+    /// after one.
+    fn room_to_start(&self, job: &str, needed: f64) -> Room {
+        let mut st = self.st();
+        loop {
+            if st.stop.is_some() || st.crashed {
+                return Room::Ended;
+            }
+            if st.started >= self.limits.max_jobs {
+                return Room::JobLimit;
+            }
+            if st.budget.fits(needed) {
+                st.started += 1;
+                st.begun.insert(job.to_string());
+                st.budget.hold(needed);
+                return Room::Fits;
+            }
+            if !st.budget.fits_idle(needed) {
+                return Room::Short;
+            }
+            st = self.pause(st);
+            // No lock is held across a call into the steps.
+            drop(st);
+            if self.steps.stop_requested() {
+                self.set_stop(Stop::Requested);
+                return Room::Ended;
+            }
+            st = self.st();
+        }
+    }
+
+    /// Waits for room for a call that is part of a job already started (the run after its reading, a rating,
+    /// a source check, a re-check). The caller holds the cap itself once this returns [`Room::Fits`]. Calls in
+    /// flight settle on their own, even after a stop or the job limit, so neither is looked at here: only a
+    /// cap that would not fit with nothing in flight is [`Room::Short`]. [`Room::Ended`] means a thread
+    /// panicked; the drain ends with that panic, so the caller treats it as no room.
+    fn wait_for_room<'g>(
+        &self,
+        mut st: MutexGuard<'g, State>,
+        cap: f64,
+    ) -> (MutexGuard<'g, State>, Room) {
+        loop {
+            if st.budget.fits(cap) {
+                return (st, Room::Fits);
+            }
+            if st.crashed {
+                return (st, Room::Ended);
+            }
+            if !st.budget.fits_idle(cap) {
+                return (st, Room::Short);
+            }
+            st = self.pause(st);
+        }
+    }
+
     /// One job at a time, in order, on the calling thread.
     fn run_serial(&self, batches: Vec<Vec<Item>>) {
         for batch in batches {
@@ -2962,7 +3057,19 @@ impl<S: Steps + Sync + ?Sized, U: Ui + Sync + ?Sized> Drain<'_, S, U> {
             let queue = Mutex::new(VecDeque::from(batch));
             std::thread::scope(|scope| {
                 for _ in 0..count {
-                    scope.spawn(|| self.take_until_done(&queue));
+                    scope.spawn(|| {
+                        // A panic may leave a cap held for good, so a worker waiting for room must end.
+                        let _crash = FlagOnDrop {
+                            state: &self.state,
+                            wake: &self.wake,
+                            set: |st| {
+                                if std::thread::panicking() {
+                                    st.crashed = true;
+                                }
+                            },
+                        };
+                        self.take_until_done(&queue)
+                    });
                 }
             });
         }
@@ -3017,7 +3124,13 @@ impl<S: Steps + Sync + ?Sized, U: Ui + Sync + ?Sized> Drain<'_, S, U> {
         let _gone = FlagOnDrop {
             state: &self.state,
             wake: &self.wake,
-            set: |st| st.pump_gone = true,
+            set: |st| {
+                st.pump_gone = true;
+                // A panic here may leave a cap held for good, so a worker waiting for room must end.
+                if std::thread::panicking() {
+                    st.crashed = true;
+                }
+            },
         };
         loop {
             let (at, seen) = {
@@ -6412,6 +6525,11 @@ mod read_ahead_tests {
         recheck_holds: bool,
         /// Items whose reading comes back not runnable, with an error, however often it is made.
         refuses: BTreeSet<String>,
+        /// Items whose reading is made and paid for but refused as a real reader does: it names the job and
+        /// gives an error, and is not runnable.
+        refused: BTreeSet<String>,
+        /// How long a reading takes, in milliseconds.
+        read_ms: u64,
         stop_after: Option<String>,
         /// The priority an item's plan entry carries; normal for items not listed.
         priorities: BTreeMap<String, athena_core::plan::Priority>,
@@ -6441,6 +6559,8 @@ mod read_ahead_tests {
                 gate: BTreeMap::new(),
                 recheck_holds: true,
                 refuses: BTreeSet::new(),
+                refused: BTreeSet::new(),
+                read_ms: 0,
                 stop_after: None,
                 priorities: BTreeMap::new(),
                 waiting: BTreeSet::new(),
@@ -6474,6 +6594,19 @@ mod read_ahead_tests {
         /// Every reading of `item` is refused: not runnable, with an error.
         fn refusing(mut self, item: &str) -> World {
             self.refuses.insert(item.into());
+            self
+        }
+
+        /// Every reading of `item` is refused the way a real reader's is: the job is named, there is an error,
+        /// and the reading is not runnable.
+        fn reading_refused(mut self, item: &str) -> World {
+            self.refused.insert(item.into());
+            self
+        }
+
+        /// Every reading takes `ms` milliseconds.
+        fn slow_reading(mut self, ms: u64) -> World {
+            self.read_ms = ms;
             self
         }
 
@@ -6582,6 +6715,16 @@ mod read_ahead_tests {
             let made = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
             let open = made.saturating_sub(self.ended.load(Ordering::SeqCst));
             self.widest.fetch_max(open, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.read_ms));
+            if self.refused.contains(item) {
+                return Read {
+                    job: Some(item.to_string()),
+                    cost: 0.1,
+                    runnable: false,
+                    error: Some(format!("{item} has no acceptance a reader can check")),
+                    held: false,
+                };
+            }
             if self.refuses.contains(item) {
                 return Read {
                     job: None,
@@ -7227,6 +7370,39 @@ mod read_ahead_tests {
         assert_eq!(report.stop, Stop::BudgetSpent, "{:?}", report.notes);
         assert_eq!(report.landed, 1);
         assert_eq!(world.count("read b"), 0, "{:?}", world.entries());
+    }
+
+    #[test]
+    fn a_refused_reading_leaves_no_cap_held_and_a_later_item_still_starts() {
+        // x is refused twice and y is a second item beside it, run by two workers through the read-ahead
+        // path. At 2.0 a job needs 1.5 (a reading and a run), so x and y do not fit side by side; the second
+        // waits for the first and then starts, where it used to end the run as budget spent. At 20.0 nothing
+        // waits.
+        for budget in [2.0, 20.0] {
+            let world = World::new(1, &[("x", &["src/x.rs"], &[]), ("y", &["src/y.rs"], &[])])
+                .reading_refused("x")
+                .slow_reading(50);
+            let d = Drain::new(&world, &Quiet, world.caps().unwrap(), limits(budget));
+            let report = drain_with(&d, &world, false, |d, wave, later| {
+                d.run_parallel(wave, later, 2)
+            })
+            .unwrap();
+            let seen = format!("{budget}: {:?} {:?}", report.notes, world.entries());
+            assert_ne!(report.stop, Stop::BudgetSpent, "{seen}");
+            assert_eq!(report.stop, Stop::QueueEmpty, "{seen}");
+            assert_eq!(world.count("read x"), 2, "{seen}");
+            assert_eq!(world.count("start x"), 0, "{seen}");
+            assert_eq!(world.count("start y"), 1, "{seen}");
+            assert!(
+                report.notes.iter().any(|n| n.contains("item x is skipped")),
+                "{seen}"
+            );
+            // Only a sanity check: no reservation leaked and nothing was counted twice. x was read twice at
+            // 0.1; y was read at 0.1 and run at 0.3.
+            let st = d.st();
+            assert!(st.budget.held.abs() < 1e-9, "{budget}: {}", st.budget.held);
+            assert!((st.budget.spent() - 0.6).abs() < 1e-9, "{seen}");
+        }
     }
 
     /// a, then b which depends on it. The plan says a touches only src/a.rs, and b only src/b.rs.
