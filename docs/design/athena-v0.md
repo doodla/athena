@@ -1407,7 +1407,9 @@ installs rustup if `cargo` is absent, from a pinned `rustup-init` whose SHA-256 
    `~/.local/bin/athena` is created, with a warning if that directory is not on `PATH`.
 5. **Git hooks.** `pre-commit` and `commit-msg` in the repository's common git directory become symlinks to
    the adopted binary. A foreign hook is never overwritten: setup reports it and stops unless `--force` is
-   given. Other hooks, such as an existing `pre-push`, are left alone.
+   given. Setup also writes `pre-push`, a small generated script that runs `xtask spec-gate` (D192); an
+   existing `pre-push` that is not that script is left alone unless `--force` is given. Other hooks are left
+   alone.
 6. **Claude Code.** If `claude --version` matches the pin in `athena.toml` (2.1.299), setup uses it.
    Otherwise it installs that exact version privately (`npm install --prefix $ATHENA_HOME/claude-code/<version>`)
    and records the path in the machine-local `$ATHENA_HOME/config.toml`. If `npm` is missing, setup stops
@@ -1451,8 +1453,10 @@ nothing. CI holds no model credentials, so tests that call real models are opt-i
 
 **Residual:** CI runs the workflow file of the commit it tests. Without branch protection on the hosting
 service, a commit can weaken CI itself, and a violating push is detected after the fact rather than
-prevented. The hooks and the in-process gate run the adopted binary, which a commit cannot change, and they
-are the backstop.
+prevented. The `pre-commit` and `commit-msg` hooks and the in-process gate run the adopted binary, which a
+commit cannot change, and they are the backstop. The `pre-push` spec gate is the exception (D192): it runs the
+working tree's xtask, which a commit can change, and `git push --no-verify` skips it, so it is a convenience
+check and CI on main is the second check.
 
 ### 11.3 Non-Rust files
 
@@ -1467,8 +1471,9 @@ covers the non-Rust code that must exist:
 | `.github/workflows/ci.yml` | GitHub Actions reads only YAML workflows; it is a thin call into Rust |
 
 There is no `.gitleaks.toml`. Secret-scan allow-list entries live in `athena.toml` and are handed to
-gitleaks through a generated `--config`. There are no committed schemas, and the git hooks are symlinks, not
-scripts.
+gitleaks through a generated `--config`. There are no committed schemas. The `pre-commit` and `commit-msg`
+hooks are symlinks, not scripts; the `pre-push` spec gate is a script that setup generates inside Rust (D192),
+so no shell file is committed.
 
 ---
 

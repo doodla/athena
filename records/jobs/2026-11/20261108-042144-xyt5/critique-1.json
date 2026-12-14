@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261108-042144-xyt5",
+  "round": 1,
+  "at": "2026-12-14T08:14:39.801803099Z",
+  "invocation_seq": 10,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "xtask/shard-timings.txt is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, xtask/shard-timings.txt",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "docs/design/athena-v0.md is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/design/athena-v0.md",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The generated pre-push shell script reverses decision D18 without recording a new decision, and the dependents list omits three documents it makes false",
+      "evidence": "D18 (docs/decisions.md:467-479) says git hooks are symlinks to the athena binary. It lists '(c) Hook scripts generated at setup' as a rejected alternative, with the tradeoff 'there is no shell in the hooks' and the provenance 'all code is Rust'. docs/non-rust-files.md:32 says 'The git hooks are symlinks to the `athena` binary, not scripts.' docs/design/athena-v0.md:1470-1471 says 'the git hooks are symlinks, not scripts.' The plan writes exactly such a generated script (Decision 2, step 4). It updates only athena-v0.md:1408-1410 and does not name D18 or these two other statements. The reason it gives for rejecting the symlink route ('The cli would need the spec parsing') is also wrong. A binary entry point for pre-push could run `cargo run -p xtask -- spec-gate`, just as the script does, without parsing anything itself. Fix: Choose one of two routes. (a) Keep the script, but add a decision entry that amends D18 for this one xtask-owned pre-push shim, with its reason and reversal cost. Then add docs/decisions.md, docs/non-rust-files.md:32 and docs/design/athena-v0.md:1470 to Files and Dependents and update them. (b) Use a no-shell route consistent with D18 and say why it works. Either way, correct the reason given for rejecting the symlink alternative.",
+      "location": "Decision 2; Dependents; docs/decisions.md:467-479, docs/non-rust-files.md:32, docs/design/athena-v0.md:1470",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "On a refusal, the CI step placed before `athena check --history` skips the history check and the cache saves",
+      "evidence": "The step goes right after 'Set up' (ci.yml:604-605) and before 'athena check --history' (606-607) and the default-branch cache saves (608-627). Those steps have no `if: always()`, so a spec-gate failure on main hides the history check result for that commit and leaves the target-history cache unsaved. Unrelated behaviour changes when the gate fails. Fix: Put the spec-gate step after 'athena check --history', or give the history step `if: success() || failure()`. State the chosen order in the plan.",
+      "location": "Decision 4 / step 6; .github/workflows/ci.yml:604-627",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A zero `before` in CI always skips, because origin/main already holds the pushed commit",
+      "evidence": "The history job checks out with fetch-depth 0 and fetches origin/main (ci.yml:537-548), so on a push to main refs/remotes/origin/main equals github.sha. With a zero `github.event.before` (a first push or a recreated branch), `git log <new> --not --remotes` lists nothing and the gate skips silently. That contradicts the fail-safe aim of Decision 3. Fix: In the `<old> <new>` (CI) form, treat a zero old sha as 'run the check', the same as an unresolvable old sha. Keep `--not --remotes` only for the pre-push form.",
+      "location": "Decision 3 (zero old sha uses `--not --remotes`) applied to the CI form `spec-gate \"$BEFORE\" \"$AFTER\"`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The changelog's stated limits do not mention that the nested test compiles the working tree's xtask, not the pushed commit's",
+      "evidence": "spec-gate extracts BRIEF.md and docs/spec.toml at the pushed sha, but `cargo test -p xtask --test spec` builds xtask/tests/spec.rs from the working tree under repo_root() (main.rs:105-110). The hook's `cargo run --locked` also builds the working tree's xtask. A push whose commits change spec.rs is judged by the local rules. A working tree with uncompiled or broken xtask edits refuses every push, even one that touches neither file. Fix: Add both limits to the CHANGELOG entry and the exit table. `--no-verify` remains the documented bypass.",
+      "location": "Decision 1; Risks; Criterion 9",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The end-to-end push test in main.rs relies on hooks running, and it will make the `xtask --bin xtask` unit slow",
+      "evidence": "The test runs a real `git push` whose pre-push hook runs `cargo run` and then a nested `cargo test`. If an inherited git config sets core.hooksPath, the hook never fires and the test fails for an environment reason. The plan only says 'env vars'. The unit's checked-in timing is 5.00 s (shard-timings.txt:78), and only the spec_gate line is updated. Fix: Set GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 on the push command, and unset any GIT_CONFIG_* variables. Assert that the hook ran, for example by checking for the skip or pass line. Raise the `xtask --bin xtask` timing, or move the push test into xtask/tests/spec_gate.rs.",
+      "location": "Criterion 4 demonstration (4); xtask/shard-timings.txt:78",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan meets the request. It adds a pre-push hook installed by setup and a CI step on main that run the existing spec coverage test, only when BRIEF.md or docs/spec.toml changes, and it names each uncovered heading or addendum. I checked the code it relies on in the snapshot: install_hooks (main.rs:619-649), root() (spec.rs:87-92), the coverage assertion (spec.rs:323), repo_root (main.rs:105), the history job (ci.yml:532-627) with fetch-depth 0, the policy checks for restore-before-setup and step names (policy.rs:734-850) and the shard-timings oracle (ci_shards.rs:410-421). All are as the plan describes. The demonstrations drive the real `spec-gate` entry point against temporary git repositories, with negative controls and no test doubles. One major finding blocks acceptance. The generated shell script contradicts D18 in docs/decisions.md, which rejected hook scripts generated at setup. It also makes docs/non-rust-files.md:32 and docs/design/athena-v0.md:1470 false ('hooks are symlinks, not scripts'), and neither file is in the dependents list. The plan should record an amending decision and update those documents, or choose a route without a shell script. The minor findings: the CI step's position can skip the history check on a refusal; a zero `before` in CI skips silently; the nested build uses the working tree's xtask; and the end-to-end push test needs hermetic hook settings and an updated timing. Verdict: revise."
+}

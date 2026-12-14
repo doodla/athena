@@ -1,0 +1,195 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261108-042144-xyt5",
+  "n": 1,
+  "at": "2026-12-14T08:07:50.208327055Z",
+  "invocation_seq": 8,
+  "base_commit": "a05e83b206d6c56b2bf34b5195b9bb92663e93e6",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Gate pushes and main CI on spec coverage when BRIEF.md or spec.toml",
+  "summary": "Add an `xtask spec-gate` command that runs the xtask spec coverage test only when a pushed commit range touches BRIEF.md or docs/spec.toml, and name each uncovered BRIEF.md heading or addendum on refusal. `setup.sh` (via `xtask setup`) installs it as a git pre-push hook, and CI on main runs the same command. The audience is the person running Athena, who commits outside jobs and wants a hand edit to BRIEF.md caught before it breaks a job.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New spec-gate code has unit and integration tests, and cargo test and clippy are acceptance criteria."
+    },
+    {
+      "id": "verified",
+      "how": "The hook, the skip and the refusal are each exercised by a test on a temporary git repository."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check the refusal naming the section, the passing case and the skip case by running them, not by file existence."
+    },
+    {
+      "id": "mechanism",
+      "how": "The rule is enforced by a git hook and a CI step, not by prose."
+    },
+    {
+      "id": "small",
+      "how": "One focused change that reuses the existing spec test."
+    },
+    {
+      "id": "outcome-check",
+      "how": "The last criterion states the outcome: an uncovered BRIEF.md edit is caught before push."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: I read xtask/src/main.rs (the subcommand match at line 38, `setup`, and `install_hooks` at line 619, which symlinks only pre-commit and commit-msg to the athena binary), xtask/tests/spec.rs (`check`, `coverage_gaps`, and the test `the_real_spec_covers_every_heading_and_addendum_of_the_brief`, whose failure message is `no requirement for: [\"heading ...\", \"addendum ...\"]`), setup.sh (it execs `cargo run -p xtask -- setup`), .github/workflows/ci.yml, and crates/athena-cli/src/hooks.rs and crates/athena-gate/src/lib.rs (the existing hooks). The change adds no record or data file under crates/, so check_record_file and AnyRecord are not touched. The property is measured directly: the real spec test is run against a temporary copy of the repository with BRIEF.md and docs/spec.toml edited.",
+    "Environment: The pre-push hook runs on the developer's machine, inside their local working copy, as the person running Athena. It reads the local git object database and the refs git passes on stdin, and it writes nothing. With no origin the hook never fires, because nothing is pushed. With a non-GitHub origin the hook still fires, since it depends only on git. The CI job runs on GitHub-hosted runners for pushes to main, in the workflow's existing read-only token (`contents: read`). It checks out the repository, reads BRIEF.md and docs/spec.toml, and makes no GitHub API call, no CI write and no push. Verification here runs only local cargo and git commands against temporary repositories and never contacts a remote.",
+    "Design: the hook is a small script, not a symlink to the athena binary. It is written by `install_hooks` as `pre-push`, and it calls `cargo run --quiet --locked -p xtask -- spec-gate`. `spec-gate` takes the old and new commit of each pushed ref (the hook passes git's stdin through, and CI passes the base and head of the push), lists the changed paths with `git diff --name-only`, and exits 0 with a one-line skip message unless BRIEF.md or docs/spec.toml is among them. When one is, it runs `cargo test -p xtask --test spec`, which is the existing coverage test. On failure it prints the test's `no requirement for: [...]` list of each uncovered heading or addendum. The hook stays inside the existing rule about not overwriting a foreign hook without `--force`. A new ref (zero old commit) is diffed against the empty tree, and a deleted ref is skipped.",
+    "Existing code: the coverage logic stays in xtask/tests/spec.rs (`coverage_gaps`, `check`) and is reused, not copied. The existing hook installer in xtask/src/main.rs is extended, and the changed-path decision is a pure function in a new xtask/src/spec_gate.rs so it can be unit tested.",
+    "Defaults applied: the xtask crate has no library, so the tests are unit tests in xtask/src/spec_gate.rs plus an integration test in xtask/tests/spec_gate.rs that builds a temporary git repository.",
+    "Consumers: xtask/tests/policy.rs and xtask/tests/ci_shards.rs read .github/workflows/ci.yml, and the producer must keep both passing when the CI job or its shard matrix changes. The spec-gate step is added to an existing job, or to a new job that `ci` needs, and the producer must keep the policy rules about cache restores and setup order. xtask/tests/setup_one_command.rs and setup_repeatable.rs cover setup and must still pass.",
+    "BRIEF.md and docs/spec.toml are named under Files in the request as the subject of the check, not as files to edit. The mechanism needs no new BRIEF.md section, so neither file changes unless the producer decides a new spec requirement must be recorded.",
+    "Not a refusal-rule change for readings: it refuses pushes, not Athena readings, so the readings replay does not apply."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Refusal names the section: a new integration test in xtask/tests/spec_gate.rs appends a BRIEF.md heading with body text, and no spec entry for it, to a temporary copy of the repository. It asserts that `spec-gate` exits non-zero and that its output contains the new heading's name. Run `cargo test -p xtask --test spec_gate`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The same BRIEF.md edit plus a docs/spec.toml requirement that sources that heading, with `mechanism = \"none\"`, an owner and a measure, makes `spec-gate` exit 0 in the same test file. Run `cargo test -p xtask --test spec_gate`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A range that touches neither BRIEF.md nor docs/spec.toml skips the check: the test asserts exit 0, a skip message, and that the spec test was not run (the temporary repository is deliberately broken in a way only the spec test would catch). Run `cargo test -p xtask --test spec_gate`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Setup installs the hook: a test in xtask/tests/ or xtask/src/main.rs unit tests runs `install_hooks` on a temporary repository, asserts that `pre-push` exists, is executable and invokes `spec-gate`, and that a foreign pre-push hook is left alone without `--force`. Run `cargo test -p xtask`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "xtask/src/main.rs `install_hooks` installs `pre-push` alongside `pre-commit` and `commit-msg`. xtask/src/spec_gate.rs holds the changed-path decision as a pure function, and `spec-gate` is registered in the subcommand match.",
+      "kind": "content"
+    },
+    {
+      "text": ".github/workflows/ci.yml runs `cargo run -p xtask -- spec-gate` as a step, on pushes to main only, after `./setup.sh --ci`. It keeps the read-only token and the SHA-pinned actions, and it makes no write. xtask/tests/policy.rs and xtask/tests/ci_shards.rs still pass.",
+      "kind": "content"
+    },
+    {
+      "text": "No unrelated behavior changes. Run `cargo test` and check that every pre-existing test passes, including xtask/tests/spec.rs, whose real-spec tests still pass on the unchanged BRIEF.md and docs/spec.toml.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo fmt --check`, then `cargo clippy --all-targets -- -D warnings`, then `cargo test`: all three pass, per the tested default or a recorded Athena check on the same tree (D115).",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry for the pre-push and CI spec gate. The outcome-check is that a hand edit to BRIEF.md with no spec entry now fails before push with the section named, instead of failing three jobs later.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "xtask/src/main.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "xtask/src/spec_gate.rs",
+      "action": "create",
+      "p": 0.85
+    },
+    {
+      "path": "xtask/tests/spec_gate.rs",
+      "action": "create",
+      "p": 0.85
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "setup.sh",
+      "action": "modify",
+      "p": 0.1
+    },
+    {
+      "path": "xtask/tests/spec.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "xtask/tests/policy.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "xtask/tests/setup_one_command.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/spec.toml",
+      "action": "modify",
+      "p": 0.1
+    },
+    {
+      "path": "BRIEF.md",
+      "action": "modify",
+      "p": 0.05
+    }
+  ],
+  "out_of_scope": [
+    "Editing BRIEF.md content or adding spec entries for it, apart from test fixtures in temporary copies.",
+    "Changing the coverage rules in xtask/tests/spec.rs, or the exempt-heading list.",
+    "Server-side enforcement such as GitHub branch protection or required-check settings.",
+    "Hooks for commits made inside Athena jobs, which the existing pre-commit and commit-msg gates already cover."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.7,
+        "p50": 1.8,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2400.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6852459016393443,
+      "p_user_intervenes": 0.06138032305433186,
+      "cost_usd": {
+        "p10": 0.5545312274241118,
+        "p50": 1.5449146680398986,
+        "p90": 6.587587264898531
+      },
+      "wall_time_s": {
+        "p10": 609.6994215932683,
+        "p50": 2209.487119403,
+        "p90": 4603.103599802934
+      }
+    }
+  },
+  "departures": "Slightly higher cost and lower pass probability than the reference: the change spans a hook installer, a new subcommand and a CI workflow guarded by policy tests.",
+  "hard_reason": "It adds a refusal rule (a pre-push hook and a CI gate that can block pushes) and changes the CI workflow and setup, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}

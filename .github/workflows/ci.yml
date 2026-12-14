@@ -625,6 +625,17 @@ jobs:
         with:
           path: target
           key: target-history-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+      # The spec coverage gate (D192): a push to main that changes BRIEF.md or docs/spec.toml must leave every
+      # BRIEF.md heading and addendum with a docs/spec.toml entry, and a refusal names each. It is the last step
+      # so a refusal skips neither the history check nor a cache save, and `!cancelled()` runs it even when the
+      # history check failed. It reads the checkout, makes no write and calls no API (the token stays
+      # contents: read). The same command is the pre-push hook that setup installs.
+      - name: spec-gate (BRIEF.md and docs/spec.toml coverage, main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled()
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: cargo run -p xtask -- spec-gate "$BEFORE" "$AFTER"
 
   # The attribution check on main (docs/design/records-history.md §5.2, §6 and §10, D111). It reads only the
   # records branch, so the branch is fetched explicitly: checkout does not bring it.

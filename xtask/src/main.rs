@@ -15,6 +15,10 @@
 //!   the `athena-bin` cache key in `.github/workflows/ci.yml` hashes the same globs.
 //! - `cargo run -p xtask -- repin [--claude <path>]`: sets `claude_version` in `athena.toml` to the installed
 //!   Claude Code's reported version. Athena still accepts only that exact version.
+//! - `cargo run -p xtask -- spec-gate <old> <new>` (or `--pre-push <remote> <url>`, the form the pre-push hook
+//!   uses): when a pushed commit changes `BRIEF.md` or `docs/spec.toml`, runs the spec coverage tests on the
+//!   two files as pushed and names each BRIEF.md heading or addendum with no `docs/spec.toml` entry. `setup`
+//!   installs it as the pre-push hook, and CI runs it on main (see `spec_gate`).
 //!
 //! Setup reads every pin from `athena.toml`, reads credentials only to report whether they work, and never
 //! stores them.
@@ -29,6 +33,7 @@ mod ci_cache;
 mod decisions;
 mod shard;
 mod site;
+mod spec_gate;
 mod walltime;
 
 const SITE_USAGE: &str = "cargo run -p xtask -- site [--out <dir>]\n       \
@@ -48,12 +53,14 @@ fn main() -> ExitCode {
         Some("ci-cache") => ci_cache::command(&args[1..]),
         Some("build-inputs") => build_inputs_command(),
         Some("repin") => repin_command(&args[1..]),
+        Some("spec-gate") => spec_gate::command(&args[1..], &repo_root()),
         _ => {
             eprintln!(
-                "usage: cargo run -p xtask -- setup [--ci] [--force] [--allow-dirty]\n       cargo run -p xtask -- ci\n       cargo run -p xtask -- build-inputs\n       {REPIN_USAGE}\n       {}\n       {SITE_USAGE}\n       {}\n       {}",
+                "usage: cargo run -p xtask -- setup [--ci] [--force] [--allow-dirty]\n       cargo run -p xtask -- ci\n       cargo run -p xtask -- build-inputs\n       {REPIN_USAGE}\n       {}\n       {SITE_USAGE}\n       {}\n       {}\n       {}",
                 shard::USAGE,
                 walltime::USAGE,
-                ci_cache::USAGE
+                ci_cache::USAGE,
+                spec_gate::USAGE
             );
             return ExitCode::from(2);
         }
@@ -645,6 +652,37 @@ fn install_hooks(root: &Path, binary: &Path, force: bool) -> Result<()> {
         symlink(binary, &hook)?;
         println!("{name} -> {}", binary.display());
     }
+    install_pre_push(&hooks, root, force)
+}
+
+/// Writes the `pre-push` hook that runs `spec-gate` (decision D192). Unlike the other two hooks it is a small
+/// script and not a link to the adopted binary. An existing hook that is not this script is left alone unless
+/// `force`; a script that carries the marker line (written by an earlier setup, perhaps from another
+/// workspace path) is replaced.
+fn install_pre_push(hooks: &Path, workspace: &Path, force: bool) -> Result<()> {
+    let script = spec_gate::hook_script(workspace)?;
+    let hook = hooks.join("pre-push");
+    if hook.symlink_metadata().is_ok() {
+        let existing = std::fs::read_to_string(&hook).ok();
+        let ours = existing
+            .as_deref()
+            .is_some_and(|text| text.lines().any(|l| l == spec_gate::HOOK_MARKER));
+        if !force && !ours {
+            bail!(
+                "{} exists and is not Athena's; leaving it alone. Re-run with --force to replace it",
+                hook.display()
+            );
+        }
+        if existing.as_deref() == Some(script.as_str()) && !hook.is_symlink() {
+            set_executable(&hook)?;
+            println!("pre-push: already installed");
+            return Ok(());
+        }
+        std::fs::remove_file(&hook)?;
+    }
+    std::fs::write(&hook, script)?;
+    set_executable(&hook)?;
+    println!("pre-push -> spec-gate");
     Ok(())
 }
 
@@ -1139,5 +1177,208 @@ mod tests {
             Some(PathBuf::from("/elsewhere/release/athena"))
         );
         assert_eq!(built_binary(r#"{"reason":"build-finished"}"#), None);
+    }
+
+    /// A git command in `dir` that reads no global or system configuration, no inherited repository
+    /// variables, and signs nothing, with a fixed identity (the word `tester`, with no at-sign).
+    fn hermetic_git(dir: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "tester")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "tester");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    fn git_run(dir: &Path, args: &[&str]) -> String {
+        let out = hermetic_git(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn fresh_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git_run(dir.path(), &["init", "-q", "-b", "main"]);
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_installs_a_pre_push_hook_that_runs_spec_gate() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = fresh_repo();
+        let binary = repo.path().join("athena-stand-in");
+        install_hooks(repo.path(), &binary, false).unwrap();
+        let hooks = repo.path().join(".git/hooks");
+        let hook = hooks.join("pre-push");
+        let meta = hook.symlink_metadata().unwrap();
+        assert!(meta.is_file(), "pre-push is a script, not a link");
+        assert_ne!(meta.permissions().mode() & 0o111, 0, "executable");
+        let text = std::fs::read_to_string(&hook).unwrap();
+        assert!(text.starts_with("#!/bin/sh\n"));
+        assert!(text.contains("-p xtask -- spec-gate --pre-push \"$@\""));
+        // The workspace the hook builds is the one setup ran in.
+        assert_eq!(text, spec_gate::hook_script(repo.path()).unwrap());
+        for name in ["pre-commit", "commit-msg"] {
+            assert_eq!(std::fs::read_link(hooks.join(name)).unwrap(), binary);
+        }
+        // Running setup again changes nothing.
+        install_hooks(repo.path(), &binary, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_pre_push_hook_is_left_alone_without_force() {
+        let repo = fresh_repo();
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        let foreign = "#!/bin/sh\necho mine\n";
+        athena_testkit::write_executable(&hook, foreign);
+        let err = install_pre_push(&hooks, &repo_root(), false).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("pre-push"), "{message}");
+        assert!(message.contains("--force"), "{message}");
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), foreign);
+        // Setup as a whole refuses too, and leaves the hook as it was.
+        let binary = repo.path().join("athena-stand-in");
+        assert!(install_hooks(repo.path(), &binary, false).is_err());
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), foreign);
+        // With --force it is replaced.
+        install_pre_push(&hooks, &repo_root(), true).unwrap();
+        let text = std::fs::read_to_string(&hook).unwrap();
+        assert_eq!(text, spec_gate::hook_script(&repo_root()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_push_hook_of_ours_from_another_workspace_is_rewritten() {
+        let repo = fresh_repo();
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        let old = spec_gate::hook_script(Path::new("/moved/away")).unwrap();
+        athena_testkit::write_executable(&hook, &old);
+        install_pre_push(&hooks, &repo_root(), false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hook).unwrap(),
+            spec_gate::hook_script(&repo_root()).unwrap()
+        );
+    }
+
+    /// `git push` of `main` to `origin` in `work`, with the hook directory pinned so no inherited setting
+    /// can stop the hook. Returns whether it succeeded and git's output. A push that fails because the hook
+    /// file was busy (written in this process, run by git) is run once more.
+    fn push_main(work: &Path) -> (bool, String) {
+        let hooks = work.join(".git/hooks");
+        let hooks_arg = format!("core.hooksPath={}", hooks.display());
+        for attempt in 0..2 {
+            let out = hermetic_git(work)
+                .args(["-c", &hooks_arg, "push", "origin", "main"])
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if attempt == 0 && !out.status.success() && text.contains("Text file busy") {
+                continue;
+            }
+            return (out.status.success(), text);
+        }
+        unreachable!("the loop returns on its last pass")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_installed_hook_refuses_an_uncovered_brief_section_at_push_and_lets_the_rest_through() {
+        let root = repo_root();
+        let remote = tempfile::tempdir().unwrap();
+        git_run(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let work = fresh_repo();
+        let w = work.path();
+        git_run(
+            w,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &remote.path().display().to_string(),
+            ],
+        );
+        std::fs::create_dir_all(w.join("docs")).unwrap();
+        let brief = std::fs::read_to_string(root.join("BRIEF.md")).unwrap();
+        let spec = std::fs::read_to_string(root.join("docs/spec.toml")).unwrap();
+        std::fs::write(w.join("BRIEF.md"), &brief).unwrap();
+        std::fs::write(w.join("docs/spec.toml"), &spec).unwrap();
+        git_run(w, &["add", "-A"]);
+        git_run(w, &["commit", "-q", "-m", "base"]);
+        // The base goes up without the hook, which is not installed yet.
+        git_run(w, &["push", "-q", "origin", "main"]);
+        let base = git_run(w, &["rev-parse", "HEAD"]);
+        install_pre_push(&w.join(".git/hooks"), &root, false).unwrap();
+        let remote_main = || git_run(remote.path(), &["rev-parse", "refs/heads/main"]);
+        assert_eq!(remote_main(), base);
+
+        // A section with no spec entry is refused, and the remote keeps the base.
+        let heading = "Zeta pre-push probe";
+        let body = "The probe section states one plain thing for the push test.";
+        std::fs::write(
+            w.join("BRIEF.md"),
+            format!("{brief}\n## {heading}\n\n{body}\n"),
+        )
+        .unwrap();
+        git_run(w, &["commit", "-q", "-am", "add a section"]);
+        let (ok, text) = push_main(w);
+        assert!(!ok, "{text}");
+        assert!(text.contains("spec-gate:"), "the hook did not run: {text}");
+        assert!(
+            text.contains(&format!("uncovered: heading {heading}")),
+            "{text}"
+        );
+        assert_eq!(
+            remote_main(),
+            base,
+            "a refused push must not move the remote"
+        );
+
+        // The same section with a spec entry (mechanism none) goes through.
+        let entry = format!(
+            "\n[[requirement]]\nid = \"PUSH-PROBE-01\"\nmechanism = \"none\"\nowner = \"Athena\"\nmeasure = \"Shown by the push test; status: not shown\"\nstatement = \"The probe section states one plain thing.\"\nkind = \"requirement\"\nstatus = \"active\"\n[[requirement.source]]\nheading = \"{heading}\"\nquote = '''{body}'''\n"
+        );
+        std::fs::write(w.join("docs/spec.toml"), format!("{spec}{entry}")).unwrap();
+        git_run(w, &["commit", "-q", "-am", "cover the section"]);
+        let (ok, text) = push_main(w);
+        assert!(ok, "{text}");
+        assert!(text.contains("spec-gate: ok"), "{text}");
+        let covered = git_run(w, &["rev-parse", "HEAD"]);
+        assert_eq!(remote_main(), covered);
+
+        // A push that touches neither file skips the check.
+        std::fs::write(w.join("README.md"), "a note\n").unwrap();
+        git_run(w, &["add", "README.md"]);
+        git_run(w, &["commit", "-q", "-m", "a readme"]);
+        let (ok, text) = push_main(w);
+        assert!(ok, "{text}");
+        assert!(text.contains("spec-gate: skipped"), "{text}");
+        assert_eq!(remote_main(), git_run(w, &["rev-parse", "HEAD"]));
     }
 }
