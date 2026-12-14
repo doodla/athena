@@ -8989,6 +8989,14 @@ mod parallel {
         log: Mutex<Vec<String>>,
         /// Which queued items are Athena's own improvement requests; none when not set.
         improvement: Improvement,
+        /// Caps to use instead of 0.2 / 1.0 / 0.3 when set.
+        caps: Option<Caps>,
+        /// Items whose reading is always refused (a reading is made and paid for, but is not runnable).
+        refused: Vec<&'static str>,
+        /// How long a reading takes, in milliseconds.
+        read_ms: u64,
+        /// Jobs whose run panics once it has logged its start.
+        panics: Vec<&'static str>,
     }
 
     impl Shared {
@@ -9005,11 +9013,11 @@ mod parallel {
 
     impl Steps for Shared {
         fn caps(&self) -> anyhow::Result<Caps> {
-            Ok(Caps {
+            Ok(self.caps.unwrap_or(Caps {
                 read: 0.2,
                 run: 1.0,
                 rate: 0.3,
-            })
+            }))
         }
         fn queue(&self) -> anyhow::Result<QueueView> {
             Ok(QueueView {
@@ -9035,10 +9043,22 @@ mod parallel {
             self.stop.load(Ordering::SeqCst)
         }
         fn read(&self, what: ReadOf<'_>) -> Read {
+            std::thread::sleep(Duration::from_millis(self.read_ms));
             let job = match what {
                 ReadOf::Queued(j) => j.to_string(),
                 ReadOf::Retry(j) => format!("{j}-retry"),
             };
+            if self.refused.iter().any(|r| job.starts_with(r)) {
+                // The shape of a real refusal: the reading was made and paid for, but it is not runnable.
+                self.log.lock().unwrap().push(format!("refused {job}"));
+                return Read {
+                    job: Some(job),
+                    cost: 0.195,
+                    runnable: false,
+                    error: Some("the request has no acceptance a reader can check".into()),
+                    held: false,
+                };
+            }
             Read {
                 job: Some(job),
                 cost: 0.1,
@@ -9051,6 +9071,9 @@ mod parallel {
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             self.log.lock().unwrap().push(format!("start {job}"));
+            if self.panics.contains(&job) {
+                panic!("the stub run of {job} panics");
+            }
             if self.meet.contains(&job) {
                 // A barrier that gives up: a serial drain never gets a second run in flight, so it falls
                 // through after the deadline with a peak of one instead of hanging.
@@ -9425,7 +9448,26 @@ mod parallel {
 
     #[test]
     fn jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget() {
-        // One job holds 0.2 + 1.0 while it works; a second would need 1.2 more, over 2.0 in all.
+        // One job holds 0.2 + 1.0 while it works; a second would need 1.2 more, over 1.3 in all. The second
+        // may wait while the first is in flight (0.1 spent + 1.2 fits 1.3), but once the first run is paid for
+        // (0.6 spent) 0.6 + 1.2 does not fit, so the run ends: the budget really is short.
+        let shared = Shared {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            run_ms: 300,
+            ..Shared::default()
+        };
+        let report = run_with(&shared, 2, 1.3);
+        assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "{:?}", shared.log());
+        assert_eq!(report.stop, Stop::BudgetSpent);
+        assert!(report.spent_usd <= 1.3, "{}", report.spent_usd);
+        assert_eq!(landed_jobs(&report).len(), 1);
+    }
+
+    #[test]
+    fn a_second_job_waits_for_the_first_jobs_cap_and_then_runs() {
+        // Same shape at 2.0: the second job does not fit beside the first (1.2 + 1.2 > 2.0), but it fits once
+        // the first is paid for (0.6 + 1.2 <= 2.0). It waits for that instead of ending the run.
         let shared = Shared {
             items: vec!["a", "b"],
             plan: independent(&["a", "b"]),
@@ -9434,9 +9476,96 @@ mod parallel {
         };
         let report = run_with(&shared, 2, 2.0);
         assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "{:?}", shared.log());
-        assert_eq!(report.stop, Stop::BudgetSpent);
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.notes);
+        assert_eq!(landed_jobs(&report), ["a", "b"]);
         assert!(report.spent_usd <= 2.0, "{}", report.spent_usd);
-        assert_eq!(landed_jobs(&report).len(), 1);
+    }
+
+    #[test]
+    fn a_request_refused_twice_does_not_leave_the_next_wave_to_stop_as_budget_spent() {
+        // Live caps: a read holds 2.00 and a run 50.00, so one job needs 52.00 of a $100 budget. Item r has no
+        // plan entry, so it runs alone in its own wave and its reading is refused twice (2 x 0.195 spent). Items
+        // b and c then share a wave of two workers: the second worker's check sees the first one's 52.00 held
+        // (52 + 52 > 100) and used to end the run as budget spent with about $0.4 of $100 spent.
+        let shared = Shared {
+            items: vec!["r", "b", "c"],
+            plan: independent(&["b", "c"]),
+            caps: Some(Caps {
+                read: 2.0,
+                run: 50.0,
+                rate: 5.0,
+            }),
+            refused: vec!["r"],
+            read_ms: 100,
+            ..Shared::default()
+        };
+        let report = run_with(&shared, 2, 100.0);
+        assert_eq!(
+            report.stop,
+            Stop::QueueEmpty,
+            "{:?} {:?}",
+            report.notes,
+            shared.log()
+        );
+        assert_eq!(landed_jobs(&report), ["b", "c"], "{:?}", shared.log());
+        // r twice 0.195; b and c each a read 0.1 and a run 0.5; one rating 0.2 per landing. Far below 100.
+        assert!(
+            (report.spent_usd - 1.99).abs() < 1e-9,
+            "{}",
+            report.spent_usd
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("item r is skipped")),
+            "{:?}",
+            report.notes
+        );
+        let unread = report
+            .jobs
+            .iter()
+            .filter(|j| j.item == "r" && j.outcome == "not read")
+            .count();
+        assert_eq!(unread, 2, "{:?}", report.jobs);
+        let log = shared.log();
+        assert_eq!(
+            log.iter().filter(|e| e.starts_with("refused r")).count(),
+            2,
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|e| e == "start r"), "{log:?}");
+    }
+
+    #[test]
+    fn a_panicking_worker_does_not_leave_a_waiting_worker_hanging() {
+        // With a $100 budget the second worker waits for the first one's 52.00 cap. The first worker's run
+        // panics while holding its cap; the waiter must see that and end, so the drain ends with the panic
+        // instead of hanging.
+        let shared = std::sync::Arc::new(Shared {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            caps: Some(Caps {
+                read: 2.0,
+                run: 50.0,
+                rate: 5.0,
+            }),
+            panics: vec!["a", "b"],
+            read_ms: 50,
+            ..Shared::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::sync::Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let ended_in_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_with(&worker, 2, 100.0);
+            }))
+            .is_err();
+            let _ = tx.send(ended_in_panic);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "{:?}",
+            shared.log()
+        );
     }
 
     // -----------------------------------------------------------------------------------------------------
