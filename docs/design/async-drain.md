@@ -5,6 +5,10 @@ Status: accepted (D145, decided by the brain under Sri's delegation, 2026-10-29)
 Later note: `docs/design/continuous-landing.md` (proposed, D155) builds on sections 6 and 7 to make landing a
 continuous drain step. It changes none of the sections below.
 
+Later note: `docs/design/restart-tolerance.md` (proposed, D194) is the plan for build job 9's crash recovery: it
+lists what a restart does at each drain step and what the in-flight rows of section 7 must trigger. It changes none
+of the sections below.
+
 The drain runs one job at a time today (`[parallel] max_concurrency = 1` in `athena.toml`). Over 2026-10-27 to 29, 35 of
 61 jobs landed and the median job took 42 minutes. This design overlaps the stages of different jobs so that the
 slow shared resources, the check slot and the landing queue, are the only serial parts.
