@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-054532-zryy",
+  "round": 1,
+  "at": "2026-12-15T14:16:20.590296307Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The reason given for exempting job-running commands is wrong, and the exemption leaves writing commands unguarded.",
+      "evidence": "The guard is one probe at the top of `run` (main.rs:1050), made before the command's own process takes any marker. A hand-run `athena go`/`land`/`drain`/`ask` therefore cannot be refused by its own marker. Only another process's landing can refuse it, and that is exactly what the request asks for. Even so, the plan exempts Ask, Retry, Propose, Correct, AcceptProposal and ApproveWork. `athena ask --later` runs no job: it calls `athena.queue` (commands.rs:8-9), which commits a request record through `commit_records` (reading.rs:999). It writes to the shared copy the same way `focus` does, but the plan lets it through. Since the request says 'any Athena command that would write to it must refuse', those writes go unrefused. Fix: Guard every hand-run command that can write to the repository at process start, whether or not it later runs jobs. That covers Ask (including --later), Retry, Propose, Correct, AcceptProposal, ApproveWork, Go, Land and Drain. Keep the library paths unguarded, so a drain's own landings are never refused once they have started. If any exemption stays, give a reason that holds for a start-of-process check. Extend the main.rs classification test to cover `ask --later` and `go`.",
+      "location": "Plan decision 3 (EXEMPT lists) and the rejected alternative 'Refuse every command that calls open(true)'; crates/athena-cli/src/commands.rs:6-23; crates/athena-core/src/reading.rs:978-1003",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`athena start` is classed as not writing, but it commits introspection records.",
+      "evidence": "`start_with` calls `run_pending_introspections`, which calls `self.introspect(event, ui)` for each pending event. Each one records an introspection, which is a records commit on the branch. The error text says 'introspection could not be recorded'. Fix: Classify `Start` as guarded, or give a reason why it may run during a landing. Pin it in the classification test.",
+      "location": "Plan decision 3, 'EXEMPT because they do not write to the branch: ... Start ...'; crates/athena-core/src/manage.rs:511-515; crates/athena-core/src/introspect.rs:1540-1563",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The drain's setup.sh rebuild, and the gaps between landing sections, are left without the marker. The guard only covers sections that `repository.lock` already serializes.",
+      "evidence": "The doc comment on `rebuild_if_due` says 'Landings wait while it builds, because a landing moves the checkout the build reads'. A hand `focus` during setup.sh still moves that checkout. All three guarded sections already hold `repository.lock`, and every guarded write waits on that lock (commits.rs:261). Within those sections, then, the change turns a silent wait into a named refusal. It adds no protection outside them. The reading defines the rebuild as `resync_onto_merge`, and the plan states this limit in CHANGELOG.md, so this is a gap in reach, not a misreading. Fix: Keep the limit in CHANGELOG.md, and record a follow-up job that wraps `RealSteps::rebuild` with `hold_working_copy`. Alternatively, if drain.rs can be accepted as a rebuild call site under criterion 7, wrap it in this job.",
+      "location": "Plan decision 4 and Risks; crates/athena-cli/src/drain.rs:2856-2869",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The clean-tree assertions would pass with or without the guard.",
+      "evidence": "The guarded commands write only through `commit_records`, which builds the commit in a temporary index and fast-forwards (commits.rs:187-201, 226). They never leave uncommitted edits. Without the guard, the child blocks on `repository.lock` until the 30 s deadline, and the tree stays clean anyway. The test fails without the guard only because of the timeout and the missing job id in stderr, not because of the clean-tree part. Fix: State in the demonstration that the refusal (exit code, stderr naming the job, no focus-1.json) is what discriminates, and that the clean-tree check is a regression guard. Alternatively, check that the deadline expired without the guard, so a missing guard fails for a stated reason.",
+      "location": "Demonstration for criterion 1, 'the porcelain output ... is empty; the result is Landed'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The rebuild refusal is shown only by an in-process call to `refuse_if_working_copy_held`, not by the binary guard during `resync_onto_merge`.",
+      "evidence": "The land.rs test's `Ui` calls `refuse_if_working_copy_held(\"focus\")` directly from inside the rebuild, which skips `refuse_during_landing` in main.rs. The binary path is exercised only during `land_or_block` and `retry_landing`. The only `ui.line` inside `resync_onto_merge` (land.rs:355) fires only on the rebuilt path, so the fixture must also produce a real replay. Fix: Optionally spawn `CARGO_BIN_EXE_athena focus` from the land.rs test's `Ui` (core cannot reach the binary, so this would need to move to a cli test using trailer_stop.rs's `resync_onto_merge` setup). Otherwise, say that the binary guard is shared and is covered by the lifecycle tests.",
+      "location": "Demonstration for criterion 1, rebuild part; plan step 3 (land.rs test)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan matches the accepted reading, and its code citations check out in the snapshot. `lock_repository` is called at the cited sites: close.rs:257 and 557, land.rs:341, commits.rs:261, manage.rs:410, steward.rs:62 and run/mod.rs:424. `job_lock_held` (state.rs:159) is a good pattern to copy. `rebase_job_branch` has no caller in production code. `commit_records` only fast-forwards the checked-out branch. The `landed` line prints while `land_or_block` still holds the lock. The test fixtures the plan names also exist: binary.rs:283-290, lifecycle.rs:1733 and `code_health::tests::{set_up, land}`. One design fault needs a revision. The plan exempts Ask, Retry, Propose, Correct, AcceptProposal, ApproveWork, Go, Land and Drain because they \"must never be refused by their own marker\". But the guard runs once, at the top of `run`, before that process holds any marker, so that cannot happen. As a result, commands that plainly write records to the shared copy are never refused. One is `ask --later`, which only calls `queue` -> `commit_records` (reading.rs:999). This goes against the request's \"any Athena command that would write to it\". `start` is also classed as not writing, yet it runs pending introspections, which commit records (manage.rs:513). The smaller findings are about how far the guard reaches and how strong the tests are. None of them blocks the plan."
+}

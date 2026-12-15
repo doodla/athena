@@ -1,0 +1,185 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261109-054532-zryy",
+  "base_commit": "5205a73c5aab26ef4cc654607ac6e022a85c1f64",
+  "base_fingerprint": "sha256:7215c156b4ad58a40f2834e3cf9439b1b41ec9fb31a3cb55d348b77050485c90",
+  "previous_job": "20261215-072127-qat6",
+  "candidate_commit": "49df660ec0a903b3af7388c083516c037db2cbc1",
+  "candidate_tree": "25eaa740cc3eeb1c72afb4c25b1e135f316d91e0",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 539213
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 91139
+    },
+    {
+      "path": "crates/athena-cli/tests/lifecycle.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 172622
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 57237
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 32296
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 533346
+    },
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 46161
+    }
+  ],
+  "fingerprint": "sha256:76b5c1428d5a2b3679d20ca9a6e1b0087893ca1188c6b4e3d69e2615b405a80e",
+  "violations": [],
+  "producer_report": {
+    "summary": "Hand-run commands that can write to the working copy are now refused while a landing or a rebuild after a merge holds it, with a message naming the landing. With no landing they behave as before.\n\n**Marker.** `state.rs` gains `hold_working_copy`, `working_copy_holder` and `refuse_if_working_copy_held`, built on a separate `working-copy.lock` file.\n- The holder takes an exclusive lock and writes `<what> (pid N)` into the file.\n- The probe never creates the file or waits. It reads the text only while another handle holds the lock, so text left by a finished or killed landing is ignored.\n\n**Landing sections.** `land_or_block` and `retry_landing` (`close.rs`) take the marker as `landing of job <id>`. `resync_onto_merge` (`land.rs`) takes it as `landing rebuild (landed commit <12>, merged commit <12>)`. Each takes the marker before `lock_repository`, which is unchanged. No code that holds the repository lock takes the marker, so the two cannot wait on each other.\n\n**Guard.** `run` in `main.rs` calls `guard_hand_command` first.\n- `writes_working_copy` has no `_` arm, so a new command does not compile until it is classified.\n- Read-only commands and ones that write only to the state directory or the records branch are exempt: `status`, `check`, `focus` with no text, `hestia last` and the drain-stop, drain-status and drain-restart commands.\n- A drain whose process is the one named in the pid file (carrying on after its own rebuild) is not refused.\n- The guard is skipped under the nested-run marker and outside a repository.\n\n**Tests.**\n- The new lifecycle tests spawn the real binary (`focus`, `ask --later`, `start`, `go <unknown>`) from inside a real `go`, a retried landing and a real rebuild. Every child exits 1 within the deadline, naming the landing and saying nothing was written.\n- Head unchanged and a clean tree are only regression checks. They pass with or without the guard. What fails without the guard is the exit code and the stderr check. I confirmed this by commenting out the guard call: `focus` waited 20 s and the test failed. I restored the call afterwards.\n- A companion test covers no marker, a stale marker, and a held marker with `status` still running.\n- Unit tests cover the marker, the classification, the drain exemption, and the marker's presence inside `land_or_block` and `resync_onto_merge`.\n\n**Limits.** The drain's `setup.sh` rebuild is not covered, because `drain.rs` is not a deliverable. The follow-up is one call wrapping `RealSteps::rebuild`, and the CHANGELOG says so. `run/mod.rs` needed no edit, because `tip_after_rebuild` must keep waiting on the repository lock.\n\nThe CHANGELOG has a new entry under Unreleased / Added.",
+    "files": [
+      "CHANGELOG.md",
+      "crates/athena-core/src/state.rs",
+      "crates/athena-core/src/run/close.rs",
+      "crates/athena-core/src/land.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "crates/athena-cli/src/main.rs",
+      "crates/athena-cli/tests/lifecycle.rs"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output after the last edit"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "finished with no warnings"
+      },
+      {
+        "command": "cargo test -q -p athena-core working_copy",
+        "result": "pass",
+        "note": "5 passed (4 new state.rs tests plus one existing)"
+      },
+      {
+        "command": "cargo test -q -p athena-core --lib -- resync_holds landing_holds_the_working_copy",
+        "result": "pass",
+        "note": "2 passed"
+      },
+      {
+        "command": "cargo test -q -p athena-cli --bin athena -- working_copy hand_command carrying",
+        "result": "pass",
+        "note": "3 passed"
+      },
+      {
+        "command": "cargo test -q -p athena-cli --test lifecycle -- a_hand_command",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -q -p athena-cli --test lifecycle -- a_hand_command_is_refused_while_a_landing  (with the guard_hand_command call in run commented out)",
+        "result": "fail",
+        "note": "FAILED as intended: 'athena focus mid landing was still waiting after 20 s: nothing refused it'. The call was restored afterwards."
+      },
+      {
+        "command": "cargo test -q -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test -q -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -q --locked --no-fail-fast -p athena-core",
+        "result": "pass",
+        "note": "1598 passed, 1 ignored, 0 failed"
+      },
+      {
+        "command": "cargo test -q --locked --no-fail-fast -p athena-cli",
+        "result": "pass",
+        "note": "all passed, including tests/drain.rs and lifecycle (84)"
+      },
+      {
+        "command": "cargo test -q --locked --no-fail-fast --workspace --exclude athena-core --exclude athena-cli",
+        "result": "pass",
+        "note": "all passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A new test starts a landing or rebuild (marker held), attempts the hand-run write command (claim renewal or the nearest equivalent), and asserts it returns an error whose message names the running landing's job. It also asserts git status of the working copy is clean afterwards and that the rebuild still finds a clean tree. Run: cargo test, naming the new test.",
+        "status": "met",
+        "evidence": "left to Athena's checks. Tests in crates/athena-cli/tests/lifecycle.rs: a_hand_command_is_refused_while_a_landing_holds_the_working_copy, ..._a_retried_landing_..., ..._the_landing_rebuild_.... Each spawns the real athena binary (focus, ask --later, start, go <unknown>) from a Ui hook while a real land_or_block, retry_landing or resync_onto_merge holds the marker. Each asserts exit code 1, no timeout, and stderr naming 'landing of job <id>' (or 'landing rebuild' with both 12-char commits) and 'nothing was written'. Each also asserts the head is unchanged and `git status --porcelain` is empty, inside the hook and after. I ran `cargo test -p athena-cli --test lifecycle -- a_hand_command`: 4 passed."
+      },
+      {
+        "criterion": "A new test runs the same command with no landing in progress and asserts the same result as before the change (it writes and succeeds). Run: cargo test.",
+        "status": "met",
+        "evidence": "left to Athena's checks. lifecycle.rs a_hand_command_writes_as_before_when_no_landing_holds_the_working_copy: with no marker file, focus and ask --later exit 0 and commit; after a released marker (stale text) focus writes focus-2; with the marker held, status exits 0 and focus is refused and wrote nothing, and focus-3 is written after release. It passed in `cargo test -p athena-cli --test lifecycle -- a_hand_command`."
+      },
+      {
+        "criterion": "The new refusal test fails if the guard is removed: the guard check is the only thing separating the refused case from the allowed case, and the two tests differ only in the marker. Check by reading the tests in the diff.",
+        "status": "met",
+        "evidence": "Ran it: with `guard_hand_command(&cli.command)?;` commented out in run (main.rs), `cargo test -q -p athena-cli --test lifecycle -- a_hand_command_is_refused_while_a_landing` failed with 'athena focus mid landing was still waiting after 20 s: nothing refused it'; the call was then restored. Reading the diff: both tests use the same Fixture, shared_state, run_athena and `focus`; they differ only in whether a landing section or the test's own hold_working_copy holds the marker. The only code that turns a held marker into a refusal is StateDir::refuse_if_working_copy_held, called from main.rs refuse_during_landing. Section tests land.rs resync_holds_the_working_copy_while_it_rebuilds and run/tests.rs landing_holds_the_working_copy_while_it_lands fail if a section does not take the marker (the probe reads None inside)."
+      },
+      {
+        "criterion": "The existing tests, including crates/athena-cli/tests/drain.rs and the landing tests in crates/athena-core/src/land.rs, still pass. Run: cargo test.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo test -q --locked --no-fail-fast` per group: -p athena-core (1598 passed, 0 failed), -p athena-cli (all test binaries incl. drain and lifecycle passed), and the rest of the workspace (all passed). A single first workspace-wide run exited 101 while its output was unreadable to me and while I ran another test concurrently. Every crate passed when rerun separately, so I could not reproduce a failure."
+      },
+      {
+        "criterion": "cargo clippy and cargo fmt --check pass on the final tree.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` after the last code edit (only CHANGELOG.md changed after): both clean."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry that describes the guard: hand-run commands that write to the shared working copy refuse while a landing or rebuild holds it.",
+        "status": "met",
+        "evidence": "CHANGELOG.md: the first bullet under `## [Unreleased]` / `### Added`, 'Hand-run commands that write to the shared working copy now refuse while a landing, or the rebuild of the branch after a pull request merged, holds that copy, and the message names the landing.' It gives the cause, fix, refused and exempt commands, limits (the drain's setup.sh rebuild is not covered; the follow-up is one wrap of RealSteps::rebuild), and test names. `cargo test -p xtask --test policy` passes."
+      },
+      {
+        "criterion": "The diff changes only the lock/marker code in crates/athena-core/src/state.rs, the landing and rebuild call sites, the guarded command(s), their tests, and CHANGELOG.md. It changes no governance files (athena.toml, defaults.toml, workflows).",
+        "status": "met",
+        "evidence": "`git diff --stat` lists seven files: CHANGELOG.md, crates/athena-cli/src/main.rs, crates/athena-cli/tests/lifecycle.rs, crates/athena-core/src/land.rs, crates/athena-core/src/run/close.rs, crates/athena-core/src/run/tests.rs, crates/athena-core/src/state.rs. No governance file, drain.rs, gh/landing.rs or run/mod.rs appears."
+      }
+    ],
+    "open_issues": [
+      "The drain's own setup.sh rebuild (RealSteps::rebuild in crates/athena-cli/src/drain.rs) and drain-restart's rebuild hold no marker, so hand commands are not refused during them. drain.rs is not a listed deliverable. The CHANGELOG states this and names the one-call follow-up: wrap RealSteps::rebuild in hold_working_copy(\"drain rebuild\").",
+      "The refusal during a rebuild after a pull request merge names the landed and merged commits, not the job, because the job id is not in scope in resync_onto_merge and gh/landing.rs is not a deliverable.",
+      "A script that runs a refused command (focus with text, hold, ask --later, drain and others) during a landing now exits 1; this is the requested behavior and the CHANGELOG lists the commands.",
+      "The first `cargo test --locked` over the whole workspace exited 101 and I could not read the output. Per-crate runs were all green, so Athena's own full run is the final check."
+    ],
+    "mistakes": [
+      "The first workspace-wide `cargo test --locked` run exited 101 and I could not read why (its output file is outside the working directory). I ran another test run concurrently with it. Per-crate reruns all passed, so the cause is unconfirmed."
+    ],
+    "learnings": [
+      "No command is named claim renewal; `athena focus <text>` is the nearest hand-run writer (it commits a record via commit_records).",
+      "The lifecycle fixture's in-process state dir (`<state>/repo`) is not the one the spawned binary uses (`$ATHENA_STATE_DIR/<name>-<key>`), so a test sharing a marker with the binary must build its StateDir from repo_state_dir's last component (the binary.rs pattern).",
+      "The Bash tool here refuses pipes and head, tail, cat, grep and wc; cargo's -q output is the only way to keep results short.",
+      "Ui::line is called while land_or_block, retry_landing and resync_onto_merge hold the marker and the repository lock, so a test Ui can spawn the real binary at that point."
+    ],
+    "desires": [
+      "A way to read the output of a backgrounded command: its output file lies outside the working directory, so Read and Grep refused it, and a failing workspace-wide run could not be diagnosed.",
+      "The Bash allowlist has no head, tail or wc, so every long cargo output had to be read whole."
+    ]
+  }
+}
