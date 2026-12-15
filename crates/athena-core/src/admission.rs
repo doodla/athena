@@ -18,6 +18,7 @@
 //!   an acceptance criterion. For a `Cargo.toml`, only its `[lints]` and `[workspace.lints]` tables are
 //!   governance content.
 
+use crate::reading::replay_declaration_of;
 use anyhow::Result;
 use athena_agent::policy::{Decision, Policy, evaluate};
 use athena_data::config::PersonalData;
@@ -25,7 +26,7 @@ use athena_data::records::{
     ChangeStatus, CriterionKind, DeliverableAction, Demonstration, Finding, FindingSource, JobPlan,
     PlanDependent, PlanRisk, PolicyViolation, Reading, Severity,
 };
-use athena_data::{Config, DefaultsModel};
+use athena_data::{Config, DefaultsModel, JobId};
 use athena_gate::content::disallowed_emails;
 use athena_gate::{CONFIG_PATH, DEFAULTS_PATH, defers_to_schema_test};
 use athena_git::Git;
@@ -172,6 +173,11 @@ fn athena_finding(
 /// - no risk and no dependent's test or reason defers the search for callers and tests to the producer
 ///   ("producer to check existing tests"); a major finding at `risks` or `dependents, dependent N` otherwise
 ///   (see `risks_findings`).
+/// - a reading or plan that adds a rule matching text or refusing an input (the reading declares a share above
+///   0% of newly refused readings, or the plan names `refusal_corpus`) needs a demonstration that names a real
+///   input (a job id or a shipped file path with a directory) with the rule firing on it, and a concrete
+///   enforcement point that is not left unwired; a major finding at `real input` or `enforcement point`
+///   otherwise (see `rule_findings`).
 ///
 /// A major finding sends the plan back to the planner without a critic call.
 pub fn plan_findings(
@@ -316,6 +322,198 @@ pub fn plan_findings(
     findings.extend(open_questions_findings(&plan.open_questions));
     findings.extend(risks_findings(&plan.risks));
     findings.extend(dependents_deferral_findings(&plan.dependents));
+    findings.extend(rule_findings(plan, reading));
+    findings
+}
+
+/// Words that say a rule's condition held on an input.
+const FIRING_WORDS: [&str; 13] = [
+    "fires", "fired", "firing", "refused", "refuses", "rejected", "rejects", "matches", "matched",
+    "caught", "catches", "denied", "denies",
+];
+
+/// Phrases that say where a rule is called from.
+const WIRING_PHRASES: [&[&str]; 10] = [
+    &["enforce"],
+    &["enforced"],
+    &["enforces"],
+    &["called", "from"],
+    &["called", "by"],
+    &["called", "in"],
+    &["wired", "into"],
+    &["wired", "in"],
+    &["wires"],
+    &["runs", "in"],
+];
+
+/// Phrases that say a rule is left without a caller.
+const UNWIRED_PHRASES: [&[&str]; 9] = [
+    &["left", "unwired"],
+    &["leave", "it", "unwired"],
+    &["leave", "the", "rule", "unwired"],
+    &["leaves", "it", "unwired"],
+    &["leaves", "the", "rule", "unwired"],
+    &["remains", "unwired"],
+    &["wired", "later"],
+    &["wired", "in", "a", "later"],
+    &["wired", "in", "a", "follow", "up"],
+];
+
+/// Lowercase words of `text`, split on anything that is not a letter, a digit or `_`.
+fn word_list(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn has_word_phrase(words: &[String], phrase: &[&str]) -> bool {
+    words
+        .windows(phrase.len())
+        .any(|w| w.iter().zip(phrase).all(|(a, b)| a == b))
+}
+
+/// A whitespace-split token of `text` with quotes, brackets and sentence punctuation trimmed from its edges
+/// and a `:line` suffix removed.
+fn trimmed_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace().map(|token| {
+        let token = token
+            .trim_matches(|c: char| "`'\"()[]{},;:*<>".contains(c))
+            .trim_end_matches('.');
+        match token.rsplit_once(':') {
+            Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
+                head
+            }
+            _ => token,
+        }
+    })
+}
+
+/// Whether `text` names a real input: a job id (a past request or incident) or a shipped data file given by a
+/// path with a directory (`.md`, `.txt`, `.json` or `.toml`). Bare file names and `.rs` paths do not count.
+fn names_real_input(text: &str) -> bool {
+    trimmed_tokens(text).any(|token| {
+        if JobId::parse(token).is_ok_and(|id| id.is_request()) {
+            return true;
+        }
+        let path = token.strip_prefix("./").unwrap_or(token);
+        !path.contains("://")
+            && path.contains('/')
+            && [".md", ".txt", ".json", ".toml"]
+                .iter()
+                .any(|ext| path.ends_with(ext))
+    })
+}
+
+fn has_firing_word(text: &str) -> bool {
+    word_list(text)
+        .iter()
+        .any(|w| FIRING_WORDS.contains(&w.as_str()))
+}
+
+/// Whether one unit of plan text names a code token and says what wires or enforces the rule.
+fn names_enforcement_point(unit: &str) -> bool {
+    let has_code_token =
+        trimmed_tokens(unit).any(|t| t.ends_with(".rs") || t.contains("::") || t.contains("()"));
+    let words = word_list(unit);
+    has_code_token
+        && WIRING_PHRASES
+            .iter()
+            .any(|phrase| has_word_phrase(&words, phrase))
+}
+
+/// Whether one unit of plan text says the rule is left without a caller. A phrase with `not`, `never`, `no`
+/// or `cannot` among the three words before it ("must not be left unwired") promises the opposite.
+fn leaves_unwired(unit: &str) -> bool {
+    let words = word_list(unit);
+    UNWIRED_PHRASES.iter().any(|phrase| {
+        words.windows(phrase.len()).enumerate().any(|(at, window)| {
+            window.iter().zip(*phrase).all(|(a, b)| a == b)
+                && !words[at.saturating_sub(3)..at]
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "not" | "never" | "no" | "cannot"))
+        })
+    })
+}
+
+/// The matching and refusal rule check. Root cause it addresses: a plan for a new rule that matches text or
+/// refuses an input was never required to run the draft rule on the real inputs it must catch, nor to say
+/// where the rule is enforced, so such plans reached the critic with the rule shown only on invented fixtures
+/// or never wired, and planning failed round after round on the same gap.
+///
+/// The rule applies when the reading declares a share above 0% of newly refused readings
+/// (`replay_declaration_of`, which the reader brief requires of every reading that adds or tightens a refusal
+/// rule) or when the plan's approach, a decision, a step or a file names `refusal_corpus` (which the planner
+/// brief requires of a plan that adds a refusal or matching rule). A demonstration's `command` is not read
+/// for the second signal. When it applies, two major findings can follow, at most one each:
+///
+/// - location `real input`: no demonstration holds, in its `method`, `observes`, `seam` or `fails_without`
+///   (never its `command`), both a real input (`names_real_input`: a job id, or a shipped `.md`, `.txt`,
+///   `.json` or `.toml` file given by a path with a directory) and a firing word (`FIRING_WORDS`);
+/// - location `enforcement point`: no unit of the approach, a step or a decision names a code token and a
+///   wiring phrase, or a unit says the rule is left unwired.
+///
+/// What the rule cannot see: whether the named input really fires the rule, and whether the named code
+/// really calls it; it checks that the plan says so, and the critic still judges what passes. A rule added
+/// by a reading that declares no share and a plan that never names `refusal_corpus` is not seen.
+///
+/// The rule refuses more plans: expected 5% of newly refused plans (the reading's estimate, not a
+/// measurement). The higher refusal rate is intended, because those plans cost critic rounds on a rule that
+/// was never run on a real input.
+fn rule_findings(plan: &JobPlan, reading: &Reading) -> Vec<Finding> {
+    let declared = replay_declaration_of(reading)
+        .share
+        .is_some_and(|share| share > 0);
+    let mut units = vec![plan.approach.as_str()];
+    units.extend(plan.steps.iter().map(String::as_str));
+    for d in &plan.decisions {
+        units.push(&d.choice);
+        units.push(&d.reason);
+    }
+    let names_corpus = units
+        .iter()
+        .copied()
+        .chain(
+            plan.files
+                .iter()
+                .flat_map(|f| [f.path.as_str(), f.purpose.as_str()]),
+        )
+        .any(|text| text.to_lowercase().contains("refusal_corpus"));
+    if !declared && !names_corpus {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let shown = plan.demonstrations.iter().any(|d| {
+        let text = [
+            Some(d.method.as_str()),
+            Some(d.observes.as_str()),
+            d.seam.as_deref(),
+            d.fails_without.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        names_real_input(&text) && has_firing_word(&text)
+    });
+    if !shown {
+        findings.push(athena_finding(
+            Severity::Major,
+            "real input".into(),
+            "The reading or plan adds a rule that matches text or refuses an input, but no demonstration names a real input from the incident (a job id or a shipped file path with a directory) and shows the rule firing on it".into(),
+            "Name at least one real input in a demonstration's method, observes, seam or fails_without: a job id (a past request or incident, or the request an audience proposal was rebuilt from) or a shipped file by its path, such as `crates/athena-context/prompts/verifier.md`. Say that the rule fires, refuses or matches it. A command, a bare file name and a made-up fixture do not count.".into(),
+        ));
+    }
+    if units.iter().any(|u| leaves_unwired(u)) || !units.iter().any(|u| names_enforcement_point(u))
+    {
+        findings.push(athena_finding(
+            Severity::Major,
+            "enforcement point".into(),
+            "The reading or plan adds a rule that matches text or refuses an input, but the plan names no concrete enforcement point (or leaves the rule unwired)".into(),
+            "In the approach, a step or a decision, name the function or file that enforces the rule and what calls it, in one sentence, such as `enforced in admission.rs plan_findings, called from run/planning.rs`. Do not leave the rule unwired.".into(),
+        ));
+    }
     findings
 }
 
@@ -1295,6 +1493,300 @@ mod tests {
             evidence: None,
         };
         plan_findings(&plan, &r, &verifier, &|_| false)
+    }
+
+    const DECLARED: &str = "the check refuses a plan; expected 5% of newly refused readings";
+    const GOOD_STEP: &str = "enforced in admission.rs plan_findings, called from planning.rs";
+    const GOOD_OBSERVES: &str = "crates/athena-context/prompts/verifier.md:3 and job 20261025-055626-er96 are refused by the check";
+
+    /// Athena's findings at `real input` and `enforcement point` on a plan with one content criterion
+    /// (`criterion`), one demonstration (`observes`, `command`) and the given `approach` and `steps`. Its
+    /// dependents are complete, so only the rule check can fire there.
+    fn rule_plan_findings(
+        criterion: &str,
+        approach: &str,
+        observes: &str,
+        command: &str,
+        steps: &[&str],
+    ) -> Vec<Finding> {
+        use athena_data::records::Role;
+        let mut r = reading();
+        r.acceptance_criteria = vec![Criterion {
+            text: criterion.into(),
+            kind: CriterionKind::Content,
+        }];
+        let plan = JobPlan {
+            job: JobId::parse("20261012-084936-n1p0").unwrap(),
+            round: 1,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            invocation_seq: 2,
+            approach: approach.into(),
+            decisions: vec![],
+            files: vec![],
+            steps: steps.iter().map(|s| s.to_string()).collect(),
+            risks: vec![],
+            dependents: vec![complete_dependent()],
+            demonstrations: vec![Demonstration {
+                criterion: 1,
+                method: "read".into(),
+                command: command.into(),
+                observes: observes.into(),
+                fails_without: None,
+                seam: None,
+            }],
+            open_questions: vec![],
+            producer_section_sha256: "0".repeat(64),
+            resumed_from: None,
+        };
+        let verifier = Policy {
+            role: Role::Verifier,
+            root: std::path::PathBuf::from("."),
+            commands: Default::default(),
+            writes: false,
+            evidence: None,
+        };
+        plan_findings(&plan, &r, &verifier, &|_| false)
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.location.as_deref(),
+                    Some("real input" | "enforcement point")
+                )
+            })
+            .collect()
+    }
+
+    fn assert_one_major_at(found: &[Finding], location: &str, why: &str) {
+        assert_eq!(found.len(), 1, "{why}: {found:?}");
+        assert_eq!(found[0].severity, Severity::Major, "{why}");
+        assert_eq!(found[0].source, FindingSource::Athena, "{why}");
+        assert_eq!(found[0].location.as_deref(), Some(location), "{why}");
+    }
+
+    #[test]
+    fn a_rule_plan_with_no_real_input_demonstration_is_a_major_finding() {
+        let found = rule_plan_findings(
+            DECLARED,
+            "Approach.",
+            "the check is read",
+            "cargo test",
+            &[GOOD_STEP],
+        );
+        assert_one_major_at(&found, "real input", "no real input");
+        assert!(found[0].summary.contains("real input"), "{found:?}");
+    }
+
+    #[test]
+    fn a_rule_plan_with_a_real_input_firing_and_an_enforcement_point_has_no_finding() {
+        let found = rule_plan_findings(
+            DECLARED,
+            "Approach.",
+            GOOD_OBSERVES,
+            "cargo test",
+            &[GOOD_STEP],
+        );
+        assert!(found.is_empty(), "{found:?}");
+        // A shipped path alone, with `:line` and `./` forms, and a job id alone, each with a firing word.
+        for observes in [
+            "./crates/athena-context/prompts/verifier.md is rejected",
+            "the rule fired on job 20261025-055626-er96.",
+            "(docs/design/job-planning.md:12) matches the rule",
+        ] {
+            let found =
+                rule_plan_findings(DECLARED, "Approach.", observes, "cargo test", &[GOOD_STEP]);
+            assert!(found.is_empty(), "{observes}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_synthetic_or_generic_input_is_not_a_real_input() {
+        for observes in [
+            "a seeded athena.toml with an ssh remote is refused",
+            "the output matches CHANGELOG.md",
+            "the incident proposal is refused",
+            "a seeded src/lib.rs is refused",
+            "https://example.com/x.md is refused",
+        ] {
+            let found =
+                rule_plan_findings(DECLARED, "Approach.", observes, "cargo test", &[GOOD_STEP]);
+            assert_one_major_at(&found, "real input", observes);
+        }
+    }
+
+    #[test]
+    fn a_real_input_needs_a_firing_word_in_the_same_demonstration_and_not_only_in_the_command() {
+        for (observes, command) in [
+            (
+                "crates/athena-context/prompts/verifier.md is read",
+                "cargo test",
+            ),
+            ("the rule fires", "cargo test"),
+            (
+                "it is refused",
+                "cargo test -p athena-core crates/athena-context/prompts/verifier.md",
+            ),
+            (
+                "the check is read",
+                "cargo test 20261025-055626-er96 refused",
+            ),
+        ] {
+            let found = rule_plan_findings(DECLARED, "Approach.", observes, command, &[GOOD_STEP]);
+            assert_one_major_at(&found, "real input", observes);
+        }
+    }
+
+    #[test]
+    fn a_rule_plan_without_a_concrete_enforcement_point_or_with_the_rule_unwired_is_a_major_finding()
+     {
+        for steps in [
+            vec!["Add the rule."],
+            vec!["Edit admission.rs to add the rule."],
+            vec!["It is enforced somewhere."],
+            vec![
+                GOOD_STEP,
+                "The rule is left unwired in admission.rs, called from nowhere.",
+            ],
+            vec![
+                GOOD_STEP,
+                "Wired in a later job: admission.rs gets the call.",
+            ],
+        ] {
+            let found =
+                rule_plan_findings(DECLARED, "Approach.", GOOD_OBSERVES, "cargo test", &steps);
+            assert_one_major_at(&found, "enforcement point", &format!("{steps:?}"));
+            assert!(found[0].summary.contains("enforcement point"), "{found:?}");
+        }
+        for steps in [
+            vec![GOOD_STEP, "The rule must not be left unwired."],
+            vec![GOOD_STEP, "The rule must never be left unwired."],
+            vec![GOOD_STEP, "The helper has no caller outside admission.rs"],
+        ] {
+            let found =
+                rule_plan_findings(DECLARED, "Approach.", GOOD_OBSERVES, "cargo test", &steps);
+            assert!(found.is_empty(), "{steps:?}: {found:?}");
+        }
+        // The approach is a unit too.
+        let found = rule_plan_findings(
+            DECLARED,
+            "The rule is enforced in plan_findings() and called from planning.rs.",
+            GOOD_OBSERVES,
+            "cargo test",
+            &[],
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn the_rule_applies_only_to_a_declared_share_above_zero_or_a_plan_that_names_the_corpus() {
+        // No finding: no rule is added.
+        for criterion in [
+            "status lists each rule with its refusal count",
+            "planning refuses a plan with no seam",
+            "the check refuses a plan; expected 0% of newly refused readings",
+            "the check refuses a plan; expected 2.5% of newly refused readings",
+        ] {
+            let found = rule_plan_findings(
+                criterion,
+                "Approach.",
+                "the check is read",
+                "cargo test",
+                &[],
+            );
+            assert!(found.is_empty(), "{criterion}: {found:?}");
+        }
+        // A declaration, wrapped over two lines, applies the rule.
+        let found = rule_plan_findings(
+            "planning refuses a plan with no seam; expected 5%\n of newly refused readings",
+            "Approach.",
+            "the check is read",
+            "cargo test",
+            &[],
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        // The plan naming the corpus applies it, in the approach, a step, or a file.
+        let found = rule_plan_findings(
+            "planning refuses a plan with no seam",
+            "Add cases to refusal_corpus.",
+            "the check is read",
+            "cargo test",
+            &[],
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        let found = rule_plan_findings(
+            "planning refuses a plan with no seam",
+            "Approach.",
+            "the check is read",
+            "cargo test --test refusal_corpus",
+            &[],
+        );
+        assert!(found.is_empty(), "the command alone: {found:?}");
+    }
+
+    #[test]
+    fn a_decision_or_file_that_names_the_corpus_applies_the_rule() {
+        use athena_data::records::PlanFile;
+        let mut r = reading();
+        r.acceptance_criteria = vec![Criterion {
+            text: "the check works".into(),
+            kind: CriterionKind::Content,
+        }];
+        let mut plan = JobPlan {
+            job: JobId::parse("20261012-084936-n1p0").unwrap(),
+            round: 1,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            invocation_seq: 2,
+            approach: "Approach.".into(),
+            decisions: vec![],
+            files: vec![],
+            steps: vec![],
+            risks: vec![],
+            dependents: vec![complete_dependent()],
+            demonstrations: vec![Demonstration {
+                criterion: 1,
+                method: "read".into(),
+                command: "cargo test".into(),
+                observes: "it works".into(),
+                fails_without: None,
+                seam: None,
+            }],
+            open_questions: vec![],
+            producer_section_sha256: "0".repeat(64),
+            resumed_from: None,
+        };
+        let verifier = Policy {
+            role: athena_data::records::Role::Verifier,
+            root: std::path::PathBuf::from("."),
+            commands: Default::default(),
+            writes: false,
+            evidence: None,
+        };
+        let rule_count = |plan: &JobPlan| {
+            plan_findings(plan, &r, &verifier, &|_| false)
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        f.location.as_deref(),
+                        Some("real input" | "enforcement point")
+                    )
+                })
+                .count()
+        };
+        assert_eq!(rule_count(&plan), 0);
+        plan.decisions.push(athena_data::records::PlanDecision {
+            choice: "Map each form to a refusal_corpus case.".into(),
+            reason: "Required.".into(),
+            rejected: vec![],
+        });
+        assert_eq!(rule_count(&plan), 2);
+        plan.decisions.clear();
+        plan.files.push(PlanFile {
+            path: "crates/athena-core/tests/refusal_corpus.rs".into(),
+            action: DeliverableAction::Modify,
+            purpose: "Add cases.".into(),
+            governance: false,
+            exists: true,
+        });
+        assert_eq!(rule_count(&plan), 2);
     }
 
     #[test]

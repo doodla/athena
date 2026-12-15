@@ -1403,6 +1403,122 @@ mod produce_and_verify_order_tests {
         (finished, calls)
     }
 
+    /// `run_planned` for a reading with a second criterion, `expected 5% of newly refused readings`, which
+    /// declares that it adds a refusal rule, so Athena's rule check on real inputs applies to the plan.
+    fn run_planned_refusal(
+        repo: &tempfile::TempDir,
+        planner: Vec<serde_json::Value>,
+        critic: Vec<serde_json::Value>,
+    ) -> (Box<Finished>, Vec<(Role, String)>) {
+        let state = tempfile::tempdir().unwrap();
+        let calls = Calls::default();
+        let inner = planning_script(planner, critic, calls.clone());
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Reader
+                && let Some(reading) = turn.structured.as_mut()
+            {
+                reading["acceptance_criteria"].as_array_mut().unwrap().push(
+                    json!({ "text": "expected 5% of newly refused readings", "kind": "content" }),
+                );
+            }
+            turn
+        });
+        let athena = athena_with(
+            repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+        let go = athena
+            .go(proposal.job.as_str(), AcceptedBy::User, &Quiet)
+            .unwrap();
+        let GoResult::Finished(finished) = go else {
+            panic!("expected the job to finish: {go:?}");
+        };
+        let calls = calls.lock().unwrap().clone();
+        (finished, calls)
+    }
+
+    /// A plan for the two criteria of `run_planned_refusal`. The second demonstration says `observes`; the
+    /// plan's one step is `step`.
+    fn refusal_plan(observes: &str, step: &str) -> serde_json::Value {
+        let mut plan = good_plan();
+        plan["steps"] = json!([step]);
+        plan["demonstrations"] = json!([
+            {
+                "criterion": 1,
+                "method": "read the file",
+                "command": "cat README.md",
+                "observes": "README.md describes the demo",
+                "fails_without": null
+            },
+            {
+                "criterion": 2,
+                "method": "run the rule",
+                "command": "cargo test",
+                "observes": observes,
+                "fails_without": null
+            }
+        ]);
+        plan
+    }
+
+    const REFUSAL_STEP: &str = "Add the check in admission.rs, called from planning.rs.";
+    const REAL_INPUT_OBSERVES: &str =
+        "job 20261025-055626-er96 is refused by the rule when it is run on the request";
+
+    #[test]
+    fn a_refusal_rule_plan_with_no_real_input_is_sent_back_before_the_critic() {
+        let repo = repo_with_planning(3);
+        let (_, calls) = run_planned_refusal(
+            &repo,
+            vec![
+                refusal_plan("the rule is read", REFUSAL_STEP),
+                refusal_plan(REAL_INPUT_OBSERVES, REFUSAL_STEP),
+            ],
+            vec![accepting_critique()],
+        );
+        let roles: Vec<Role> = calls.iter().map(|(r, _)| *r).take(4).collect();
+        assert_eq!(
+            roles,
+            [Role::Reader, Role::Planner, Role::Planner, Role::Critic],
+            "the plan with no real input is revised with no critic call in between"
+        );
+        let planner = prompts_of(&calls, Role::Planner);
+        assert!(!planner[0].contains("real input"));
+        assert!(
+            planner[1].contains("no demonstration names a real input"),
+            "the planner is shown the real-input finding: {}",
+            planner[1]
+        );
+    }
+
+    #[test]
+    fn a_refusal_rule_plan_that_never_names_a_real_input_stops_planning_without_the_critic() {
+        let repo = repo_with_planning(4);
+        // The critic queue is empty, so any critic call fails the test.
+        let (finished, calls) = run_planned_refusal(
+            &repo,
+            vec![refusal_plan("the rule is read", REFUSAL_STEP)],
+            vec![],
+        );
+        assert_eq!(finished.state, OutcomeState::Failed);
+        let reason = &finished.reason;
+        assert!(
+            reason.starts_with(athena_data::records::PLANNING_STOPPED_PREFIX),
+            "{reason}"
+        );
+        assert!(reason.contains("real input"), "{reason}");
+        assert!(reason.contains("after 2 mechanical revisions"), "{reason}");
+        assert_eq!(prompts_of(&calls, Role::Planner).len(), 3);
+        for role in [Role::Critic, Role::Producer, Role::Verifier] {
+            assert!(prompts_of(&calls, role).is_empty(), "{role:?} was called");
+        }
+    }
+
     /// A plan for a behavior criterion: a `cargo test` demonstration with a fails_without and this seam.
     fn behavior_plan(seam: serde_json::Value) -> serde_json::Value {
         let mut plan = good_plan();

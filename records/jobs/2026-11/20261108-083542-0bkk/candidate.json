@@ -1,0 +1,145 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261108-083542-0bkk",
+  "base_commit": "e71e4f9897a1e6e6e980ab97a46cc0423a167f76",
+  "base_fingerprint": "sha256:bb99901055f23b7f6ea2004107398ea506c065361a3618e9bc7133215b21f07b",
+  "previous_job": "20261108-113154-n4ae",
+  "candidate_commit": "4ca1dd1dfac43f7c593b723e4b1bd0c603a6015a",
+  "candidate_tree": "66cf5887cf7666a270dcb84b380fbea4fdde8e80",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 531467
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 444363
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 54571
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 185199
+    },
+    {
+      "path": "defaults.toml",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 4826
+    }
+  ],
+  "fingerprint": "sha256:397229692dc183300613856bc431eb30f8cea5db96bc89315ef44583496d3d73",
+  "violations": [],
+  "producer_report": {
+    "summary": "The `small` default is now enforced when a request is read. I added `check_separable_changes` as the first `step!` line of `refusing_check`, so it runs inside `read_once` right after the reading is built and before any planner or producer run.\n\nA request is flagged when one sentence pairs a change with a second change through `plus`, `and also`, `as well as`, `in addition to`, `along with` or `while you're at it`, or when a sentence opens with `Also` or `Additionally` after a sentence that holds a change.\n- **Second change:** the right clause must start with a change verb, including a new `-ing` verb such as 'new recording', or hold a phrase like 'already failing on main' with a change word.\n- **Not counted:** a stem used as a noun, a test, changelog entry, docs or note for the first change, quoted spans, example lists, paths, generated lines and acceptance bullets.\n- **Retry:** a retry's earlier request joins the left clause only when the right clause is an inherited-failure repair. The earlier request is also read alone.\n- **Outcome:** a flagged request passes only as a decline (capability null) whose reason names `small` and lists the separate requests in order. Otherwise the reading is refused and the reader re-reads once.\n\nThe `small` statement in defaults.toml gets a second sentence, so the reader's one-sentence render and its token budget are unchanged.\n\nTests:\n- **Corpus:** `refusal_corpus.rs` has `separable_change_cases()` with 7 refused and 9 accepted cases, and 14 new input-form tags. It also has `the_small_default_sends_separable_changes_to_separate_jobs` and `separable_changes_refusal_is_declared_intended`.\n- **Reader level:** `reading.rs` has 10 `separable_changes_*` tests. Four drive the real `read_for` with only the model's JSON scripted, and they show every agent run is the reader.\n- **Results:** the full `cargo test --locked`, clippy, fmt, the policy scan and the mirrors test all pass.\n\nThe CHANGELOG item names the shapes and the 5% estimate. I left crates/athena-context/prompts/reader.md and docs/spec.toml unchanged, each with a reason below.",
+    "files": [
+      "defaults.toml",
+      "crates/athena-core/src/reading/checks.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-core/tests/refusal_corpus.rs",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "clean after cargo fmt --all"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "fixed one needless_borrow in a new test, then clean"
+      },
+      {
+        "command": "cargo test --locked --quiet",
+        "result": "pass",
+        "note": "whole workspace, exit 0 (run once, as a background task)"
+      },
+      {
+        "command": "cargo test -p athena-core --test refusal_corpus",
+        "result": "pass",
+        "note": "27 passed, including the new corpus cases and the two new tests"
+      },
+      {
+        "command": "cargo test -p athena-core --lib separable_changes",
+        "result": "pass",
+        "note": "10 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed (boundary-word scan)"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "defaults.toml: the `small` default's statement says that separable changes, and repairs of checks already failing on main (inherited check repairs), go to separate jobs; id, applies_to and source are unchanged, and no other default changes (git diff defaults.toml).",
+        "status": "met",
+        "evidence": "git diff defaults.toml shows one changed line, the `small` statement. The first sentence is kept byte for byte and a second is added: 'Separable changes, and repairs of checks already failing on main, go to separate jobs: a request that bundles them is declined, naming the separate requests in order, before any planning or producer spend.' The new test `the_small_default_sends_separable_changes_to_separate_jobs` (cargo test -p athena-core --test refusal_corpus the_small_default_sends_separable_changes_to_separate_jobs) passes. It asserts the statement text, applies_to [*], source 'BRIEF.md O1', the 16 default ids and the rendered reader line, which is unchanged."
+      },
+      {
+        "criterion": "A new test in crates/athena-core/src/reading.rs or crates/athena-core/tests/refusal_corpus.rs replays the request shapes of the cited interventions and of job 20261108-031148-h23t and asserts each is declined with a reason or split into ordered separate requests before planning. Run `cargo test -p athena-core` and name the new test in the output. The test fails if the new check is removed.",
+        "status": "met",
+        "evidence": "Corpus: `corpus_cases_get_the_expected_outcome` runs `separable_change_cases()` (cargo test -p athena-core --test refusal_corpus). Refuse cases by check_separable_changes: separable-study-plus-failing-checks, separable-study-plus-a-fix-to-failing-checks, separable-ceiling-change-plus-recording, separable-also-sentence, separable-retry-adds-check-repair (the ASSUMED shape of job 20261108-031148-h23t, a retry of study job 20261108-023653-70wy whose request also repairs failing spec coverage checks; its real request text is not in the repository, and the case source and a test comment say so), separable-retried-request-was-bundled and separable-declined-without-small. Accept: separable-declined-naming-small. Reader level, in reading.rs (cargo test -p athena-core --lib separable_changes, 10 passed): `separable_changes_bundled_request_is_refused_on_both_reads_and_only_the_reader_runs` shows two reader runs, every role Reader and the rule check_separable_changes on both reads. `separable_changes_declined_bundle_naming_small_is_read_as_a_decline` shows a decline naming `small` is accepted. `separable_changes_retry_that_adds_a_check_repair_is_refused` shows the retry shape is refused. Without the step line the corpus Refuse cases are accepted, `every_acceptance_check_has_a_refusing_corpus_case` reports the check, and the read_for test finds a reading and no error. A plain retry passes, which is the documented limit."
+      },
+      {
+        "criterion": "A new test shows a single-change request, including one with its own test and CHANGELOG entry, is still read normally and passes the new check. Run `cargo test -p athena-core`.",
+        "status": "met",
+        "evidence": "`separable_changes_single_change_request_is_read_in_one_run` reads 'Study the demo, plus add a test and a changelog entry for it.' through the real read_for: one reader run, reading with capability study, no error, and check_separable_changes Ok. `separable_changes_leaves_a_single_change_alone` covers 13 more shapes. Corpus Accept cases: separable-single-change-with-test-changelog-docs, separable-example-list-in-parentheses (this job's own request), separable-quoted-joiner, separable-joiner-only-in-acceptance-bullet, separable-joiner-before-a-noun-use, separable-retry-joiner-before-a-noun-use, separable-plain-retry-of-study-passes and separable-retry-also-fixes-own-finding. All pass."
+      },
+      {
+        "criterion": "The new check is a named function in crates/athena-core/src/reading/checks.rs wired into build_reading in crates/athena-core/src/reading.rs before any planning or producer spend, and a decline records a reason naming the `small` default (Grep for the step! line and the reason text).",
+        "status": "met",
+        "evidence": "`pub fn check_separable_changes` in checks.rs. Its step line, `step!(check_separable_changes(reading, request, attempt));`, is the first line of `refusing_check`; `separable_changes_has_one_step_line` asserts one line and that it comes before check_prior_result_and_scope. Departure from the wording 'wired into build_reading', as the plan decided: build_reading holds no request text or earlier attempt, and `step!` exists only inside refusing_check. The step line runs inside read_once (reading.rs, the refusing_check call directly after build_reading returns) and before any planner or producer run. In the read_for test `separable_changes_bundled_request_is_refused_on_both_reads_and_only_the_reader_runs` every invocation is Role::Reader. The refusal text names the `small` default, 'in order' and 'a repair of checks already failing on main first' (`separable_changes_refusal_text_names_the_small_default`). A decline passes only if its reason holds `small` as a whole word (`separable_changes_passes_only_a_decline_that_names_small_or_a_question`, case separable-declined-without-small)."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry describing the small-default enforcement at reading, naming the declined or split request shapes.",
+        "status": "met",
+        "evidence": "CHANGELOG.md has a new first item under Unreleased / Changed. It names `reading::check_separable_changes` and the shapes: a study plus a fix to checks already failing on main, a ceiling change plus new recording, an Also sentence, a retried bundled request and the assumed retry shape of job 20261108-031148-h23t. It says the shape is assumed, that a plain retry is read normally, 'higher refusal rate is intended', 'expected 5% of newly refused readings' as an estimate, Limits and the test commands. `separable_changes_refusal_is_declared_intended` asserts these needles."
+      },
+      {
+        "criterion": "Expected 5% of newly refused readings on a replay of past readings; the higher refusal rate is intended. Existing refusal-corpus cases that were accepted still pass, or any changed expectation is justified in the test comment.",
+        "status": "met",
+        "evidence": "The doc comment of check_separable_changes and the CHANGELOG item both say 'This check refuses more readings; the higher refusal rate is intended' and 'expected 5% of newly refused readings' (an estimate). `separable_changes_refusal_is_declared_intended` asserts that replay_declaration reads share Some(5) from the criterion text and from the doc comment. I did not run the real replay: records are absent from this working copy and the replay passes no earlier attempt. No existing corpus expectation changed: `corpus_cases_get_the_expected_outcome` passes, and the structural-term case with an 'Also' opener still stays refused by check_defined_terms."
+      },
+      {
+        "criterion": "No unrelated behavior changes: existing tests pass. Recorded Athena checks fmt, clippy and test pass on the final tree (cargo fmt --check, cargo clippy, cargo test).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran cargo fmt --all --check (clean), cargo clippy --all-targets --locked -- -D warnings (clean) and cargo test --locked once (exit 0). Also cargo test -p xtask --test policy (22 passed) and cargo test -p athena-cli --test mirrors (4 passed)."
+      }
+    ],
+    "open_issues": [
+      "The real request text of job 20261108-031148-h23t and of study job 20261108-023653-70wy is not in the repository, so criterion 2 shows an assumed shape declined: a retry whose request itself asks for the failing-check repair. A plain retry ('Try again on <job>') is read normally, and a test pins that limit. The doc comment and CHANGELOG say so.",
+      "I could not run the real replay of accepted readings (records are absent from the working copy), so the 5% share is an estimate.",
+      "Criterion 4 says 'wired into build_reading'. The check is a step! line in refusing_check, which read_once calls right after build_reading. build_reading has no request or earlier attempt, and a direct call would break `no_check_bypasses_refusing_check`.",
+      "`athena correct` cannot narrow a declined bundle, because it re-reads the original request. The person closes the job and asks the separate requests the decline reason lists. This is stated in the refusal text, the Limits paragraph and the CHANGELOG."
+    ],
+    "mistakes": [
+      "The first draft of a reading.rs test moved `run.reading` with `.expect` and then borrowed `run`, and had a needless borrow clippy rejected; both were fixed before the final runs."
+    ],
+    "learnings": [
+      "`run_pin_tests.rs` is under crates/athena-core/src, not tests/. Its helpers are private to it, so reading.rs tests carry their own StudyStub capability and demo repository for read_for.",
+      "DefaultsModel::render keeps only the first sentence of a statement, so the reader prompt budget (1998 of 2000) is unaffected by a second sentence in `small`.",
+      "refusing_check is the only place a reading check can be wired (a step! macro). The corpus tests require one step line per check with a refusing case, and a case with a governance path needs a criterion that names it.",
+      "The Bash tool here allows only cargo, git, ls, chmod, mv and rm, with no pipes or redirects."
+    ],
+    "desires": [
+      "A way to read a background command's output file, or to run cargo test with output filtered, would have saved a long wait."
+    ]
+  }
+}
