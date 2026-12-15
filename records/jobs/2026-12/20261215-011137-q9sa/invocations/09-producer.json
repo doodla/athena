@@ -1,0 +1,178 @@
+{
+  "schema": "athena.invocation/1",
+  "job": "20261215-011137-q9sa",
+  "seq": 9,
+  "role": "producer",
+  "driver": {
+    "name": "claude-code",
+    "version": "2.1.302"
+  },
+  "athena": {
+    "version": "0.1.0",
+    "source_commit": "c6c7c41617acac5dc9a1f07ac21d6e50e343bd51",
+    "dirty": false
+  },
+  "model": "claude-sonnet-5-5",
+  "effort": "high",
+  "context": {
+    "components": [
+      {
+        "id": "contract",
+        "version": 1,
+        "sha256": "ed0c8650b7c02faf87a3a8405df594ccb0ffa0f37c61899e9c5af34e4bd3b2b7",
+        "tokens": {
+          "value": 310.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "frame.producer",
+        "version": 1,
+        "sha256": "832c260ef20bf3ba745b44e9f3b4e3e00179c81bac63794e3a0b7c66e2feeb72",
+        "tokens": {
+          "value": 368.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "capability.change.producer",
+        "version": 1,
+        "sha256": "4a12bfe886af9dd934e360f76ba67a205fc05957a6ba7b427f297a82bc981486",
+        "tokens": {
+          "value": 366.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      }
+    ],
+    "prompt_sha256": "0d3756c5e87a982c841cb493432d77a726840588252b879a64580db7c81c3860",
+    "prompt_tokens": {
+      "value": 1043.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "ceil(bytes/3.0), prose tripwire"
+    },
+    "host_baseline": {
+      "value": 1070.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "measured once with the pinned host and a role's structured-output tool (athena.toml [agents]); not measured per invocation"
+    },
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Edit",
+      "Write",
+      "Bash"
+    ]
+  },
+  "caps": {
+    "max_budget_usd": 10.0,
+    "timeout_s": 86400
+  },
+  "started_at": "2026-12-15T10:14:43.810015283Z",
+  "ended_at": "2026-12-15T10:57:43.607610842Z",
+  "wall_time": {
+    "value": 2579.797596301,
+    "unit": "seconds",
+    "provenance": "measured",
+    "basis": "athena monotonic clock"
+  },
+  "tokens": {
+    "input": {
+      "value": 150.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "output": {
+      "value": 89187.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_read": {
+      "value": 13243354.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_write": {
+      "value": 280475.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    }
+  },
+  "models_used": {
+    "claude-sonnet-5-5": {
+      "input": 150,
+      "output": 89187,
+      "cache_read": 13243354,
+      "cache_write": 280475,
+      "cost_usd": 3.3384054000000014
+    }
+  },
+  "cost": {
+    "value": 3.3384054000000014,
+    "unit": "usd",
+    "provenance": "reported",
+    "basis": "Claude Code total_cost_usd, at list price"
+  },
+  "outcome": "success",
+  "detail": "self-check passed; redacted report: {\"summary\":\"Root cause: `athena ask --yes`, `retry --yes`, `accept-proposal --yes`, `approve-work --yes` and `go` all ended in `go_and_report` (crates/athena-cli/src/main.rs), which ran the job inside the launching process. A command time limit or a reclaimed container ended the job, and between agent calls no registry entry named it. I fixed it in that shared start path. `go_and_report` now takes `Start::{Wait, Detach}`. The one spawn site is `wiring::start_worker`, over the existing `spawn_detached`. It starts `go <job> --worker user|flag` in its own process group. The parent checks the kill switch, a running job and the job lock, waits up to 60 s for the worker's started line (Athena's own `dispatched` progress line), prints the job id, worker pid and log, and exits 0. If the worker ends before it begins, the parent exits 1 with the last 20 log lines. The worker registers its own process group as the job's worker for the whole run through `WorkerGuard`, so it is its own owner and survives the caller. A killed worker leaves a dispatched job with a kept candidate. `steward::interrupted_work` lists it and a drain resumes it, with no one running `athena retry`. `--wait` keeps the old in-process behavior, and Enter at the prompt stays in-process. Supporting changes: (1) `process_alive` and `group_alive` in procs.rs treat a zombie as dead, so a killed, unwaited worker's entry is dropped on any host. (2) The drain queue reaps first and skips jobs with a live worker. (3) `athena hold` reaps first and is refused while a worker lives. (4) A test hold (`ATHENA_FAKE_HOLD_DIR`) in the nested driver keeps a job open on demand. New tests: tests/detached_worker.rs (10 real-binary and in-process tests), 4 in retry.rs, unit tests in wiring.rs, procs.rs and display.rs. D194 and a CHANGELOG bullet were added, and the drain module docs and steward doc comments were updated. No refusal rule is added, so 0% of past accepted readings are refused.\\\"\",\"files\":[\"crates/athena-agent/src/procs.rs\",\"crates/athena-cli/src/main.rs\",\"crates/athena-cli/src/commands.rs\",\"crates/athena-cli/src/wiring.rs\",\"crates/athena-cli/src/display.rs\",\"crates/athena-cli/src/drain.rs\",\"crates/athena-core/src/steward.rs\",\"crates/athena-cli/tests/detached_worker.rs\",\"crates/athena-cli/tests/retry.rs\",\"crates/athena-cli/tests/binary.rs\",\"docs/decisions.md\",\"CHANGELOG.md\",\"xtask/shard-timings.txt\"],\"checks_run\":[{\"command\":\"cargo test --locked -p athena-agent procs\",\"result\":\"pass\",\"note\":\"16 passed, includes the new zombie-aware liveness tests\"},{\"command\":\"cargo test --locked -p athena-cli --lib\",\"result\":\"pass\",\"note\":\"166 passed, includes the new wiring and display unit tests\"},{\"command\":\"cargo test --locked -p athena-cli --test retry worker\",\"result\":\"pass\",\"note\":\"4 new tests passed\"},{\"command\":\"cargo test --locked -p athena-cli --test detached_worker\",\"result\":\"pass\",\"note\":\"10 passed in about 16 s\"},{\"command\":\"cargo test --locked -p athena-cli --test mirrors\",\"result\":\"pass\",\"note\":\"4 passed, including the shard-timings mirror\"},{\"command\":\"cargo clippy --all-targets --locked -- -D warnings\",\"result\":\"pass\",\"note\":\"clean\"},{\"command\":\"cargo fmt --all --check\",\"result\":\"pass\",\"note\":\"clean\"},{\"command\":\"cargo test --locked -p xtask --test policy\",\"result\":\"pass\",\"note\":\"22 passed; the new untracked test file was also checked by hand against the banned words\"},{\"command\":\"cargo test --locked -p xtask\",\"result\":\"pass\",\"note\":\"all xtask tests passed\"},{\"command\":\"cargo test --locked --quiet\",\"result\":\"pass\",\"note\":\"whole workspace, exit 0 (ran in the background; output not readable here)\"}],\"criteria_check\":[{\"criterion\":\"The change description names the root cause: jobs started by `athena ask --yes` and `athena retry --yes` run in the launching process, with no supervised worker. The fix is in the shared start path `show_proposal` and `go_and_report` in crates/athena-cli/src/main.rs, which now starts a worker through `wiring::spawn_detached`. `git diff` shows that path changed, not one command only.\",\"status\":\"met\",\"evidence\":\"Diff of crates/athena-cli/src/main.rs: `go_and_report(athena, job, accepted_by, json, start: Start)` and `show_proposal(..., wait)` changed; `detach_and_report` calls `wiring::start_worker`, which is the one spawn site over `wiring::spawn_detached`. D194 in docs/decisions.md and the first CHANGELOG.md bullet under Unreleased name the root cause: the job ran inside the launching process via `go_and_report`, with no registered worker. `only_the_shared_start_path_spawns_a_worker` in tests/detached_worker.rs pins the shape.\"},{\"criterion\":\"`ask --yes`, `retry --yes` and `go` share one start function in crates/athena-cli/src, so the whole class is covered. `git diff` shows no copy of the spawn code in individual commands.\",\"status\":\"met\",\"evidence\":\"commands.rs `ask`, `retry` and `go` only pass `wait` to `show_proposal` or `go_and_report`; accept-proposal and approve-work in main.rs do the same. Run `cargo test -p athena-cli --test detached_worker only_the_shared_start_path_spawns_a_worker`: passed. It asserts `spawn_detached(` appears only in drain.rs and wiring.rs (comments excluded), main.rs holds one `wiring::start_worker(` and commands.rs none, and the five commands reach the one function.\"},{\"criterion\":\"A new test in crates/athena-cli/tests (for example detached_worker.rs) runs the real binary through `retry --yes` with the fake agent driver. The command returns at once with the job id and a live worker pid that is not the caller's pid and is in a different process group. The test then waits until the job closes. It fails on the old code, where the job ran in the caller. Run `cargo test -p athena-cli --test detached_worker`.\",\"status\":\"met\",\"evidence\":\"Ran `cargo test --locked -p athena-cli --test detached_worker`: 10 passed, including `retry_yes_returns_at_once_with_a_live_worker_in_another_process_group`. It runs the real binary under the nested marker with the fake driver, held at its verifier. It asserts exit 0 while `<hold>/release` is absent, JSON `state:\\\"started\\\"`, `confirmed:true`, `worker_pid` not the caller's pid, the worker alive (not Z) and leading its own process group, which is neither the caller's nor the test's. The registry entry for the job has what=\\\"worker\\\". After release it waits until the job is Closed(Landed). On the old tree it fails: no `worker_pid` in the output, and the setup wait for `at-verifier` times out because `go` ran in the caller and landed. I did not run the test against the pre-change source.\"},{\"criterion\":\"A test kills the worker mid-run. It then checks that `steward::interrupted_work` lists the job and that a drain pass resumes it from the kept candidate with no one running `athena retry`. It fails without the change, because the old in-process run left no worker record to find. Run `cargo test -p athena-cli` and `cargo test -p athena-core`.\",\"status\":\"met\",\"evidence\":\"`a_killed_worker_leaves_an_interrupted_job_that_a_drain_pass_resumes_from_the_kept_candidate` in tests/detached_worker.rs passed. It SIGKILLs the worker's group while the job is held at the verifier, reaps the registry, and asserts `!running`, that `steward::interrupted_work` lists the job, and that `read_resume` gives a resume mark with a candidate commit. Then `drain::drain` over `RealSteps` runs one job, outcome \\\"passed\\\", request \\\"try again on <job>\\\", Closed(Landed), with no Producer or Planner role among its invocations. The job is not listed again afterwards. The full `cargo test --locked --quiet` (which includes all of athena-cli and athena-core) exited 0. The athena-core change is doc comments only. Not run against the pre-change source.\"},{\"criterion\":\"A test for the cause: ending the caller process (SIGKILL to the caller's group) does not stop the detached job. Run `cargo test -p athena-cli --test detached_worker`.\",\"status\":\"met\",\"evidence\":\"`ending_the_caller_does_not_stop_the_detached_job` passed in the same run. An `sh` wrapper runs `athena ask ... --yes --json > out; sleep 60` in its own process group. After `out` holds `worker_pid` and the worker is at its verifier, the test sends SIGKILL to the wrapper's group. It then asserts the caller is gone, the worker is alive in another group and the job is not closed. After release it waits for Closed(Landed).\"},{\"criterion\":\"`--wait` keeps the old attended in-process behavior, and the existing tests in crates/athena-cli/tests/retry.rs and drain.rs still pass. Run `cargo test`.\",\"status\":\"met\",\"evidence\":\"left to Athena's checks for the full-suite part. I ran `cargo test --locked --quiet` over the workspace and it exited 0, so the existing retry.rs and drain.rs tests pass. `wait_keeps_the_job_in_the_calling_process` (nested `ask --yes --wait --json`) asserts exit 0, state \\\"landed\\\", no `worker_pid`, no `state/workers` directory and the job already closed. binary.rs `nested_ask_and_go` now passes `--wait` to its `go`.\"},{\"criterion\":\"The module docs in crates/athena-cli/src/drain.rs, a new appended entry in docs/decisions.md with a Provenance bullet, and CHANGELOG.md record the new start behavior. No existing decisions entry is edited.\",\"status\":\"met\",\"evidence\":\"Diff: drain.rs module doc has a new bullet 'A detached worker that dies leaves an interrupted job'. docs/decisions.md gains D194 after D193, with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet citing job 20261215-011137-q9sa and introspections 20261026-104733-r58t and 20261215-011111-n8cw. The diff to that file is added lines only. CHANGELOG.md has a new first bullet under Unreleased/Changed. `cargo test -p athena-cli --lib decisions` and `cargo test -p xtask` (including the policy scan) passed.\"},{\"criterion\":\"`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass. Each is run as its own command, or is a recorded Athena check on the final tree.\",\"status\":\"met\",\"evidence\":\"left to Athena's checks. I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean) and `cargo test --locked --quiet` (exit 0), each as its own command on the final tree.\"}],\"open_issues\":[\"Departure from the plan: the `--wait` flags on ask, retry, accept-proposal and approve-work use `requires = \\\"yes\\\"`, so `--wait` without `--yes` is refused. The plan did not say either way.\",\"Departure from the plan: `go_worker` calls `report_go(&athena, result, false)` and prints the result in text form into the worker log. The JSON mode applies only to the parent's started output.\",\"Departure from the plan: the blocked-job case of the started signal (`enter(Landing)`) is covered only by the wiring.rs unit test `the_view_signals_at_the_first_stage_entered_when_no_dispatch_line_comes`. The real `go_with_stages` test covers a proposed job, the kill switch and low disk, because I found no cheap fixture for a Blocked job.\",\"I did not run the new tests against the pre-change source. The 'fails without the change' evidence rests on the old code having no `--worker`/`--wait` flags, no HeldDriver and no `worker_pid` in the output.\",\"A pid reused after a container restart can read as the dead worker, because `Entry` has no start time. D194's Tradeoff names it and the later fix.\",\"The drain process itself is not supervised. A killed worker is resumed only by a running drain or by `athena retry`.\",\"README.md rows still describe synchronous `ask`, `retry` and `go`. The request limits files to crates/, so a follow-up is needed.\",\"Files outside the listed deliverables were changed: crates/athena-agent/src/procs.rs (zombie-aware liveness, needed so a killed unwaited worker reads as dead), crates/athena-cli/tests/binary.rs (one `--wait` argument at the nested `go`) and xtask/shard-timings.txt (the new test file's line, required by the mirrors test).\"],\"mistakes\":[\"My first `kill_group` helper used dash `kill` with a negative pid and failed in the first run of detached_worker.rs. I switched to `athena_agent::procs::signal_group`.\",\"I wrote an abandoned draft of the caller setup in the criterion 5 test (a nested athena command that was never run). I removed it before the final run.\"],\"learnings\":[\"The test host's sh is dash: `kill -KILL -- -PGID` and `kill -s KILL -PGID` both fail. Tests kill a group through `athena_agent::procs::signal_group` instead.\",\"`Registry::reap` and `kill_group` judge liveness with kill(2) signal 0, which succeeds for a zombie. A detached worker's parent is gone, so a killed worker would stay a zombie on a host whose init does not wait. `process_alive` and `group_alive` now read /proc/<pid>/stat.\",\"The core logs the line `dispatched <id> · prediction commit ...` before any producer work and after every pre-dispatch refusal, so it is a usable started signal for the worker.\",\"A new test file needs a line in xtask/shard-timings.txt, in sorted order. The mirrors test checks it.\",\"`StateDir::with_free_space` takes a function returning `Result<u64>`, not a plain number.\"],\"desires\":[\"Bash allowed `tail` or `head`, or a way to read background task output. A full `cargo test` prints thousands of lines and its output file is outside the working directory.\",\"A recorded way to run the new tests against the pre-change source, to show that they fail without the change.\"]}",
+  "turns": 135,
+  "commands_run": [
+    "git status && ls crates/athena-cli/src crates/athena-cli/tests",
+    "cargo test --locked -p athena-agent procs",
+    "cargo fmt --all",
+    "cargo fmt --all",
+    "cargo build --locked -p athena-cli",
+    "cargo test --locked -p athena-cli --lib",
+    "cargo test --locked -p athena-cli --test retry worker",
+    "cargo fmt --all",
+    "cargo test --locked -p athena-cli --test detached_worker --no-run",
+    "cargo test --locked -p athena-cli --test detached_worker --no-run",
+    "cargo test --locked -p athena-cli --test detached_worker",
+    "cargo test --locked -p athena-cli --test detached_worker",
+    "cargo test --locked -p athena-cli --test detached_worker",
+    "cargo fmt --all",
+    "cargo test --locked -p athena-cli --test mirrors",
+    "cargo clippy --all-targets --locked -- -D warnings",
+    "cargo test --locked -p xtask --test policy",
+    "cargo test --locked -p xtask",
+    "cargo test --locked --quiet",
+    "git status --short",
+    "cargo build --locked -p athena-core",
+    "cargo build --locked -p athena-core",
+    "cargo fmt --all --check"
+  ],
+  "policy_denials": [
+    {
+      "tool": "Bash",
+      "detail": "git status | head && ls && wc -l crates/athena-cli/src/*.rs crates/athena-agent/src/procs.rs crates/athena-cli/tests/*.rs | tail -40"
+    },
+    {
+      "tool": "Bash",
+      "detail": "grep -rn \"process_alive\\|group_alive\" crates --include=*.rs | grep -v \"^crates/athena-agent/src/procs.rs\""
+    },
+    {
+      "tool": "Bash",
+      "detail": "echo $CARGO_TARGET_DIR && cargo test --locked -p athena-agent procs 2>&1 | tail -40"
+    },
+    {
+      "tool": "Bash",
+      "detail": "ls -l /bin/kill /usr/bin/kill /bin/sh /bin/dash /bin/bash"
+    },
+    {
+      "tool": "Read",
+      "detail": "{\"file_path\":\"/tmp/claude-0/-root--local-state-athena-athena-77cba81fd890-jobs-20261215-011137-q9sa-work/24fe03d5-0a33-473f-8fc4-bc46ef798300/tasks/br4wpcgbl.output\"}"
+    }
+  ]
+}

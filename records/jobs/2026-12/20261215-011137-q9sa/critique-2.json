@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-011137-q9sa",
+  "round": 2,
+  "at": "2026-12-15T10:07:49.673434029Z",
+  "invocation_seq": 6,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-agent/src/procs.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-agent/src/procs.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/binary.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/binary.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "`athena hold` reads `running(job)` and now refuses a job for its whole detached run, but this reader is not in the dependents list and has no test.",
+      "evidence": "crates/athena-core/src/reading.rs:1066-1068: `if self.running(job_id.as_str()) { bail!(\"job {job_id} is running now; it can be held once it stops\") }`. It applies to Queued, Proposed and Dispatched jobs (:1057-1060). Today an in-process job has a registry entry only during agent or check calls, so a `hold` between calls is accepted. With the self-registered worker (Decision 2) the job counts as running from before dispatch until the worker exits, so `hold` is always refused. The dependents entry lists status.rs:1096, run/mod.rs:509, reading.rs:953 and :1289, and reading/retry.rs, but not reading.rs:1066. The `hold` CLI tests (tests/drain.rs:8555-8615) never register a worker, so they do not cover the change. status.rs:1186 (a `running(new)` hint) is also omitted. Fix: Add `hold` (reading.rs:1066) and the status.rs:1186 hint to the dependents list. Add a retry.rs library test: with a live sleeper group registered through `WorkerGuard`, `athena.hold(job)` errors with 'is running now'; once the sleeper is killed and reaped, `hold` succeeds. State in D194 that a job with a live worker cannot be held, and that `athena stop` or the worker's end releases it.",
+      "location": "Dependents: 'process registry entries' (and the new worker registration in Decision 2)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "After a container reclaim, a stale worker entry can match an unrelated process that reuses the pid, which would block the resume and let `athena stop` signal that process.",
+      "evidence": "procs.rs:340-346: `Entry` holds only pgid, owner_pid, job and what, with no start time or boot id. `reap()` (procs.rs:401-413) drops an entry only when `group_alive(pgid)` is false. In a restarted container pids start low again, so a new process group with the old worker's pgid makes `running(job)` true indefinitely. `interrupted_work` then never lists the job, and `stop_all` (procs.rs:424-437) would signal the unrelated group. Agent entries already had this weakness, but the worker entry spans the whole job and the target failure class is container reclaim. Fix: Record the worker's /proc start time (stat field 22), and the boot id if available, in the worker log or a sidecar file, and treat a mismatch as dead in the zombie-aware check. If that is too much for this run, add it as a named risk in the plan and in D194's tradeoff.",
+      "location": "Decision 2 / Decision 5; exit table row (13)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The stated reason the criterion 3 test fails on the old code is inaccurate.",
+      "evidence": "On the old tree there is no `HeldDriver`, so the setup helper `interrupted_in_scratch` waits for `<H1>/at-verifier`, which nothing creates, and times out before `retry A --yes` runs. The test still fails without the change, but at setup and not because 'the command would hold at the verifier until released'. Fix: Restate the reason: on the old tree the setup step (detached `go A` returning, then `at-verifier` appearing) times out. If a sharper check is wanted, assert in the main step that the `retry` command exits while `<H2>/release` is absent.",
+      "location": "Demonstration for criterion 3, 'Fails without the behavior'",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Using the text of a progress line as the start signal is weaker than an explicit hook, even with the pin test.",
+      "evidence": "run/mod.rs:1338-1341 is the only emitter of `dispatched `. The plan pins it with a new test and falls back to `confirmed:false` at the 60 s cap, so the risk is bounded. A `StageSink` method would carry the meaning in the type system. Fix: Keep the design as planned, and name the line match and its pin test in D194 so a later change to that line looks there.",
+      "location": "Decision 3 (started signal)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves all of round 1's blocker and major findings. (1) The hold now works in a nested run. `HeldDriver` holds before the Verifier call, and the nested run reaches that call after `write_resume_mark` (run/mod.rs:1981, :864). Checks in a nested run are recorded as not run (:2143, :2242), so the old check-gate design could not work and this one can. (2) The started line now follows dispatch. It fires on the `dispatched ` line at run/mod.rs:1338-1341, the only place that text is emitted. Every refusal `go_job` makes comes before that line. A resumed retry also passes through `dispatch` (:1106, :1390). The worker's own registry entry cannot trip the \"is running\" refusal, because that check applies only to Dispatched jobs (:509-511) and the worker detaches only Proposed or Blocked jobs. (3) The dependents list now includes `close` and `reclaim_interrupted_targets`. The other parts also check out against the code: `spawn_detached` has only the two callers named (wiring.rs:70, drain.rs:4506), `job_lock_held` exists (state.rs:159), `DriverError::Stopped` exists, and `ATHENA_SCRATCH_DIR` reuse works for the worker (nested.rs:26-44). One reader of the registry is still missing. The worker's entry now lasts the whole job, so `athena hold` (reading.rs:1066 refuses while `running(job)` is true) changes behavior, and the dependents list neither names it nor tests it. Smaller points: entries from a reclaimed container can match a reused pid; the status hint at status.rs:1186 is not listed; and the stated reason why the criterion 3 test fails on the old code is wrong. Verdict: revise, for the one major finding."
+}
