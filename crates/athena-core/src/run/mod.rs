@@ -410,6 +410,21 @@ pub fn introducing_commit(athena: &Athena, rev: &str, path: &str) -> Result<Opti
 }
 
 impl Athena {
+    /// The branch tip, read once any landing rebuild in progress is finished.
+    ///
+    /// A landing rebuild (`resync_onto_merge`) holds the repository lock from before it reads the tip until
+    /// the branch has moved. A dispatch that starts during it waits for the lock, then reads the new tip,
+    /// so its evidence snapshot and the job's recorded base come from the rebuilt branch.
+    ///
+    /// The lock is taken for this read only and dropped at once: the records commit, the landing and the
+    /// retry of a blocked landing take it again later in the same run, and a second hold by one process
+    /// would never end. So the lock orders the read and nothing more; a rebuild that starts after it is
+    /// covered by `land::equivalent_base`, which is safe because the rebuilt commits have equal trees.
+    fn tip_after_rebuild(&self) -> Result<String> {
+        let _lock = self.state.lock_repository()?;
+        self.head()
+    }
+
     /// `athena go`: runs a proposed job to its terminal state, or retries the landing of a blocked one.
     ///
     /// A job that ends `rejected` or `failed` is introspected at once, with no request from the user. The
@@ -452,7 +467,7 @@ impl Athena {
     ) -> Result<GoResult> {
         self.refuse_if_stopped()?;
         self.state.registry().reap();
-        let head = self.head()?;
+        let head = self.tip_after_rebuild()?;
         let records = Records::load(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         // A structural pass whose file is back under every limit is retired, not read or dispatched.
@@ -581,8 +596,9 @@ impl Athena {
 
     /// What a retry of a stale job does with its kept candidate. The request must be "try again on <job>" for
     /// a job closed `stale`, with a candidate that has a commit and no violations; the candidate commit and
-    /// its base must still be in the repository, and the base must be an ancestor of `head`. The candidate is
-    /// then merged onto `head` (a three-way merge from the candidate's base): a clean merge is
+    /// its base must still be in the repository, and the base must be an ancestor of `head` or have an
+    /// equal-tree commit on `head`'s branch (`land::equivalent_base`, the lookup `land::plan` makes). The
+    /// candidate is then merged onto `head` (a three-way merge from that base): a clean merge is
     /// [`StaleSeed::Merge`], a conflict is [`StaleSeed::Conflict`] with git's conflicted tree as the seed.
     /// Otherwise `None`: the retry starts from the base, as any retry does. The job's resume mark is not
     /// used: a job that goes stale has none, so the candidate is read from the job's `candidate` record.
@@ -609,12 +625,14 @@ impl Athena {
             return Ok(None);
         };
         let base = candidate.base_commit.clone();
-        if self.git.rev_parse(&commit)?.is_none()
-            || self.git.rev_parse(&base)?.is_none()
-            || !self.git.is_ancestor(&base, head)?
-        {
+        if self.git.rev_parse(&commit)?.is_none() || self.git.rev_parse(&base)?.is_none() {
             return Ok(None);
         }
+        // The base itself, or, after a landing rebuild, the commit of the branch that has its tree: the
+        // same lookup `land::plan` makes. It is the merge base and the mark's base from here on.
+        let Some(base) = crate::land::equivalent_base(&self.git, &base, head)? else {
+            return Ok(None);
+        };
         match self.git.merge_tree_report(&base, head, &commit)? {
             MergeReport::Clean(_) => Ok(Some(StaleSeed::Merge(Box::new(ResumeSeed {
                 job: id,
@@ -1074,7 +1092,7 @@ impl Athena {
             ui.line(
                 "reading    the new reading has the same scope as the one it replaces; accepted",
             );
-            let new_head = self.head()?;
+            let new_head = self.tip_after_rebuild()?;
             let new_records = Records::load(&self.git, &new_head)?;
             let new_job = new_records
                 .jobs
@@ -1144,8 +1162,8 @@ impl Athena {
         };
         // A retry of a stale job merges the candidate that job kept onto the branch tip. A clean merge is
         // checked and verified again with no planner or producer run; a conflict starts a producer run from
-        // git's conflicted merge. A pinned request, a missing candidate or a base that is no longer an ancestor
-        // of the tip leave the retry to start from the base.
+        // git's conflicted merge. A pinned request, a missing candidate or a base with neither an ancestor nor
+        // an equal-tree commit on the tip's branch leave the retry to start from the base.
         let stale = if pinned.is_none()
             && retry_seed.is_none()
             && resume.is_none()

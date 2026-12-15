@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-011144-342q",
+  "round": 1,
+  "at": "2026-12-15T01:26:56.95091274Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The stated old-rule result is wrong: at budget 1.0 the old rule refuses item a before it starts, so the log is empty and spend is 0, not 'ends after rate, spend 0.8'.",
+      "evidence": "Stub caps are read 0.2 and run 1.0 (tests/drain.rs:38-39), so run_job's needed is 1.2. The old Budget::room (drain.rs:392-399) returns Short when 0 + 1.2 > 1.0. RunStep::Budget at 1721 ends the run before 'read a'. The test still fails on the old code, but the stated observation is wrong. Fix: Restate the old-rule outcome: the log is empty, spend is 0, queued is [a, b, c] and the stop is BudgetSpent. Or pick a budget (for example 1.3) where the old rule runs a and then refuses b, if the demonstration should show the old stop after one job.",
+      "location": "Demonstrations, criterion 2, 'Fails without the behavior' (integration half)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Three user-facing reasons that no test pins still describe the old rule after the change.",
+      "evidence": "2747: 'the source check was not made: its cap of ${cap:.2} does not fit what is left of the budget'. 2920: 'the budget did not cover its read and run'. 1820: 'the budget did not leave room for the run'. Under the new rule each of these is reached only when spend has reached the budget. A grep of crates/ finds none of these strings in any test; only tests/drain.rs:668 and 10424 pin wording. Fix: Reword these three to say the budget is spent (for example 'the budget is spent, so the source check was not made'). Keep the two strings that tests pin. Add them to the criterion 1 wording list.",
+      "location": "Decision 1 ('message strings stay'); drain.rs:1820, 2747, 2920",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`athena drain --help` will state the old rule, and the person running drain reads it.",
+      "evidence": "main.rs:258-259 says 'the money spent so far ... plus the call's cap ... must fit --budget; otherwise nothing more starts'. main.rs:278 says 'budget spent      spend plus the next call's cap would exceed --budget'. After the change both are false. main.rs is not out of scope (the out-of-scope list names only the job_usd hold, decision entries, records, prompts and config files), and no test pins this wording. Fix: Prefer a two-line edit of the help text in this change if the user agrees, since it is the same rule's user-facing statement. Otherwise keep the open question and the follow-up note as planned.",
+      "location": "Decision 3 / Open questions (main.rs:258-259, 278-279)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Under the new `fits`, the planning-pass reads, approvals and read-ahead go on until spend reaches the budget, which can leave nothing for any run. The plan records 'read and not run' only for run_job.",
+      "evidence": "prepare's plan-fill read checks `st.budget.fits(reserve)` and then adds the read's cost without holding it (2442-2457). With nothing in flight, the new fits is true whenever spent < total, so vague items are read until the budget is spent. The pick_ahead doc at 3110 says 'as a job is started only when both fit, so nothing is read for want of money to run it'; that becomes false. Fix: Fix the 3110 comment and the module docs' read-ahead bullet. In D193 and the changelog limits, state that planning-pass reads, approvals and readings made ahead can use the budget up to the total, so drain may read and then run nothing.",
+      "location": "Dependents 'Budget::fits admission rule' (drain.rs:2442, 3110-3124); D193 Tradeoff",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A waiting call can be overtaken repeatedly by smaller calls; the wait is bounded by the budget but not by the in-flight calls ending.",
+      "evidence": "With the new rule, a cap above total - spent needs nothing to be in flight to start. Meanwhile other workers or the read-ahead pump can start calls that fit by sum (fits at 386, pick_ahead 3124). With several workers, the waiter is woken by pause (3014) but may find a new hold each time. Each such call adds spend, so the waiter ends as Short once spend reaches the total; this is the only bound. Fix: State this bound in the Risks list and in D193's Tradeoff. No code change is needed.",
+      "location": "Risks (wait for ever)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan changes the one admission rule, Budget::fits and Budget::room (drain.rs:386-400), where the fault starts. By reading the code (nothing was run), I checked that every start check goes through them: room at 1718 and in reserve at 3031; fits at 2296, 2442, 3124 and 3213. No other file reads Budget or Room (grep). No caller holds a cap while it waits: run_job gives up its hold before reserving the run's cap, under the same lock (1755-1762). So a Wait always ends and nothing deadlocks. The rating and re-check wait under the landing lock, but the calls they wait for never need it. I traced the concurrent test at budget 1.7 in both orders: both end with both jobs landed, spend 1.6 and the queue empty. The old rule stops there for the budget with one job landed. The rewritten serial tests at budgets 0.8, 1.1/1.2 and 1.0 give the logs and spend the plan states. The plan handles the unit test that would hang (7997), and the panic test (8021) is unaffected. D193 is the next free number and avoids the phrases the decision-link parser reads; OLY-A-63 agrees with the new rule. admission.rs and budgets.rs are rightly left alone. The remaining findings are minor. The 'fails without' story for criterion 2 is wrong: the old rule refuses item a at budget 1.0. Three user-facing messages keep the old wording. The main.rs --help text stays stale. The planning pass and read-ahead can now spend the whole budget on readings. A waiting call can be overtaken by smaller calls, but only until the budget is spent."
+}
