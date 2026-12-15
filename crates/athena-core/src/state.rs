@@ -56,6 +56,9 @@ pub struct StateDir {
     free_space: FreeSpace,
 }
 
+/// The file of the working-copy marker, in the state root (see [`StateDir::hold_working_copy`]).
+const WORKING_COPY_MARKER: &str = "working-copy.lock";
+
 /// A held lock; released on drop.
 #[derive(Debug)]
 pub struct Lock {
@@ -167,6 +170,61 @@ impl StateDir {
             file.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         )
+    }
+
+    /// The marker a landing, or the rebuild of the branch after a pull request merged, holds for as long as it
+    /// uses the user's checked-out working copy. It is a lock on `working-copy.lock` that also carries `what`
+    /// (and the process id) as text, so a hand-run command can name the landing it was refused for. A section
+    /// takes it before [`lock_repository`](StateDir::lock_repository), and no code that holds the repository
+    /// lock takes it, so the two cannot wait on each other. It waits while another section holds it. The
+    /// file is left in place on release; the text of a released marker is never read.
+    pub fn hold_working_copy(&self, what: &str) -> Result<Lock> {
+        use std::io::Write;
+        let file = self.lock_file(self.root.join(WORKING_COPY_MARKER))?;
+        file.lock()?;
+        file.set_len(0)?;
+        let text = format!("{what} (pid {})", std::process::id());
+        (&file).write_all(text.as_bytes())?;
+        Ok(Lock { _file: file })
+    }
+
+    /// The text of the landing that holds the working copy right now, or `None` when none does. It is a
+    /// probe, not a lock: it opens an existing marker file (never creating one), takes a shared lock and
+    /// lets it go at once, so it never waits. The text is read only while the lock is held by another
+    /// handle, so the text a released or dead holder left behind reads as not held. A holder whose text is
+    /// not yet written or cannot be read is named `a landing`.
+    pub fn working_copy_holder(&self) -> Option<String> {
+        use std::io::Read;
+        let mut file = File::options()
+            .read(true)
+            .open(self.root.join(WORKING_COPY_MARKER))
+            .ok()?;
+        if !matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ) {
+            return None;
+        }
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        let text = text.trim();
+        Some(if text.is_empty() {
+            "a landing".to_string()
+        } else {
+            text.to_string()
+        })
+    }
+
+    /// Refuses `command`, a hand-run command that would write to the working copy, while a landing holds it.
+    /// The error names the landing and says nothing was written; with no landing it is `Ok` and does nothing.
+    pub fn refuse_if_working_copy_held(&self, command: &str) -> Result<()> {
+        match self.working_copy_holder() {
+            None => Ok(()),
+            Some(holder) => anyhow::bail!(
+                "`athena {command}` was refused: {holder} is using the working copy, and nothing was written. \
+                 Run it again when the landing has ended"
+            ),
+        }
     }
 
     /// The jobs other than `except` that are in flight: a process holds the job lock and the job has a
@@ -966,6 +1024,77 @@ mod tests {
             state.try_lock_job(&job()).unwrap().is_some(),
             "a probe leaves the lock free"
         );
+    }
+
+    #[test]
+    fn working_copy_marker_is_free_when_nothing_holds_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        assert_eq!(state.working_copy_holder(), None);
+        assert!(
+            !temp.path().join("working-copy.lock").exists(),
+            "the probe creates nothing"
+        );
+        state.refuse_if_working_copy_held("focus").unwrap();
+    }
+
+    #[test]
+    fn working_copy_marker_names_the_holder_while_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let held = state
+            .hold_working_copy("landing of job 20261023-181804-j42y")
+            .unwrap();
+        let holder = state.working_copy_holder().expect("held");
+        assert!(holder.starts_with("landing of job 20261023-181804-j42y"));
+        assert!(holder.contains(&std::process::id().to_string()));
+        // The probe let go: the holder still holds and the answer does not change.
+        assert_eq!(state.working_copy_holder(), Some(holder));
+        drop(held);
+    }
+
+    #[test]
+    fn working_copy_marker_is_free_after_release_and_a_stale_file_is_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let held = state.hold_working_copy("landing of job old").unwrap();
+        drop(held);
+        let file = temp.path().join("working-copy.lock");
+        assert!(
+            std::fs::read_to_string(&file).unwrap().contains("old"),
+            "the text of a released marker stays in the file"
+        );
+        assert_eq!(state.working_copy_holder(), None);
+        state.refuse_if_working_copy_held("focus").unwrap();
+        // A new holder replaces the old text.
+        let held = state.hold_working_copy("landing of job new").unwrap();
+        let holder = state.working_copy_holder().unwrap();
+        assert!(
+            holder.contains("new") && !holder.contains("old"),
+            "{holder}"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn working_copy_refusal_names_the_holder_and_says_nothing_was_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let held = state
+            .hold_working_copy("landing of job 20261023-181804-j42y")
+            .unwrap();
+        let error = state
+            .refuse_if_working_copy_held("focus")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`athena focus`"), "{error}");
+        assert!(
+            error.contains("landing of job 20261023-181804-j42y"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        drop(held);
+        state.refuse_if_working_copy_held("focus").unwrap();
     }
 
     #[test]

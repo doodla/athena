@@ -338,6 +338,13 @@ impl Athena {
     /// Local edits in the checkout are kept; if one is in the way of the move, the branch stays as it was and
     /// the error says so.
     pub fn resync_onto_merge(&self, landed: &str, merged: &str, ui: &dyn Ui) -> Result<()> {
+        // The marker first, then the repository lock: hand-run commands are refused while the rebuild moves
+        // the checkout. The job is not known here, so the text names the two commits.
+        let _hold = self.state.hold_working_copy(&format!(
+            "landing rebuild (landed commit {}, merged commit {})",
+            &landed[..landed.len().min(12)],
+            &merged[..merged.len().min(12)]
+        ))?;
         let _lock = self.state.lock_repository()?;
         let head = self.head()?;
         let sign = self.git.signs_commits()?;
@@ -796,6 +803,86 @@ mod tests {
         let (_dir, git, p, ..) = base_and_candidate();
         let id = JobId::parse("20261010-120000-abcd").unwrap();
         assert_eq!(dispatched_from(&git, &p, &id).unwrap(), Dispatched::Unknown);
+    }
+
+    /// Records what a hand-run command would meet while the rebuild moves the branch.
+    struct DuringRebuild {
+        state: crate::state::StateDir,
+        seen: std::cell::RefCell<Vec<(Option<String>, String)>>,
+    }
+
+    impl Ui for DuringRebuild {
+        fn line(&self, text: &str) {
+            let refusal = self
+                .state
+                .refuse_if_working_copy_held("focus")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            self.seen
+                .borrow_mut()
+                .push((self.state.working_copy_holder(), refusal));
+            assert!(text.contains("rebuilt on the merged commit"), "{text}");
+        }
+    }
+
+    #[test]
+    fn resync_holds_the_working_copy_while_it_rebuilds() {
+        use crate::code_health::tests::{big_file, land, set_up};
+        let (_dir, _state, athena) = set_up();
+        let base = athena.head().unwrap();
+        land(
+            &athena,
+            &[("crates/x/src/big.rs", big_file())],
+            "j1",
+            crate::now(),
+            0,
+        );
+        let landed = athena.head().unwrap();
+        // The host's squash: another commit with the landed content, on the base.
+        let tree = athena.git.tree_of(&landed).unwrap();
+        let merged = athena
+            .git
+            .run([
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &base,
+                "-m",
+                "Land j1 (#7)\n",
+            ])
+            .unwrap()
+            .trim()
+            .to_string();
+        let ui = DuringRebuild {
+            state: athena.state.clone(),
+            seen: Default::default(),
+        };
+        assert_eq!(athena.state.working_copy_holder(), None);
+
+        athena.resync_onto_merge(&landed, &merged, &ui).unwrap();
+
+        // The rebuild ran, and while it did the marker named it and a hand command was refused.
+        let seen = ui.seen.borrow().clone();
+        assert_eq!(seen.len(), 1, "the rebuild said one line: {seen:?}");
+        let (holder, refusal) = &seen[0];
+        let holder = holder.as_deref().expect("the rebuild holds the marker");
+        for text in [holder, refusal.as_str()] {
+            assert!(text.contains("landing rebuild"), "{text}");
+            assert!(text.contains(&landed[..12]), "{text}");
+            assert!(text.contains(&merged[..12]), "{text}");
+        }
+        assert!(refusal.contains("nothing was written"), "{refusal}");
+        // After it, the marker is free, the branch holds the merged commit and the tree is clean.
+        assert_eq!(athena.state.working_copy_holder(), None);
+        athena.state.refuse_if_working_copy_held("focus").unwrap();
+        assert!(
+            athena
+                .git
+                .is_ancestor(&merged, &athena.head().unwrap())
+                .unwrap()
+        );
+        assert_eq!(athena.git.run(["status", "--porcelain"]).unwrap(), "");
     }
 
     #[test]

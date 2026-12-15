@@ -1047,7 +1047,100 @@ fn show_proposal(athena: &Athena, proposal: Proposal, yes: bool, json: bool) -> 
     Ok(0)
 }
 
+/// The name of `command` (as typed after `athena`) when it can write to the checked-out working copy, and
+/// `None` when it cannot. A landing, or the rebuild after a pull request merged, holds the working copy; while
+/// it does, a command named here is refused at its start (see [`refuse_during_landing`]). The match has no
+/// catch-all arm, so a new command does not compile until it is classified here.
+fn writes_working_copy(command: &Command) -> Option<&'static str> {
+    match command {
+        // Each of these can commit records onto the checked-out branch, or runs a job that lands there.
+        Command::Ask { later: true, .. } => Some("ask --later"), // commits the request
+        Command::Ask { .. } => Some("ask"),                      // reads, may run and land the job
+        Command::Retry { .. } => Some("retry"),                  // runs a job again
+        Command::Propose { .. } => Some("propose"),              // commits proposal records
+        Command::ScoreJev { derive: true, .. } => Some("score-jev --derive"), // commits labels
+        Command::Review { .. } => Some("review"),                // commits a class label
+        Command::AcceptProposal { .. } => Some("accept-proposal"), // submits a job
+        Command::RejectProposal { .. } => Some("reject-proposal"), // commits a decision
+        Command::ApproveWork { .. } => Some("approve-work"),     // submits a job
+        Command::RejectWork { .. } => Some("reject-work"),       // commits a decision
+        Command::Audience { .. } => Some("audience"),            // commits a rating
+        Command::Audit { .. } => Some("audit"),                  // commits findings
+        Command::Hestia {
+            action: HestiaAction::Sweep { .. },
+        } => Some("hestia sweep"), // commits the sweep report
+        Command::Hestia {
+            action: HestiaAction::Review { .. },
+        } => Some("hestia review"), // queues requests
+        Command::MeasureBuild { .. } => Some("measure-build"),   // commits a measurement
+        Command::Correct { .. } => Some("correct"),              // reads again, commits
+        Command::Priority { .. } => Some("priority"),            // commits a priority record
+        Command::Hold { .. } => Some("hold"),                    // commits a hold record
+        Command::Release { .. } => Some("release"),              // commits a hold record
+        Command::Focus { text: Some(_), .. } => Some("focus"),   // commits a focus record
+        Command::Go { .. } => Some("go"),                        // runs and lands a job
+        Command::Land { .. } => Some("land"),                    // lands a job
+        Command::Drain { .. } => Some("drain"),                  // runs and lands jobs
+        Command::Plan { .. } => Some("plan"),                    // reads requests, commits readings
+        Command::Close { .. } => Some("close"),                  // commits the closing records
+        Command::Intervene { .. } => Some("intervene"), // commits a record, may commit staged files
+        Command::Restart { .. } => Some("restart"),     // commits a record
+        Command::Start => Some("start"),                // runs pending introspections
+        // Each of these reads, or writes only the state directory or the records branch, never the checkout.
+        Command::ScoreJev { derive: false, .. } => None, // read only
+        Command::Hestia {
+            action: HestiaAction::Last { .. },
+        } => None, // read only
+        Command::Focus { text: None, .. } => None,       // read only
+        Command::CheckProposal { .. } => None,           // reads
+        Command::DrainStop { .. } => None,               // stop file in the state directory
+        Command::DrainStatus { .. } => None,             // reads the pid file
+        Command::DrainRestart { .. } => None, // pid files; the new drain meets this check at its start
+        Command::Status { .. } => None,       // landing records go to the records branch
+        Command::Check { .. } => None,        // checkpoints go to the records branch
+        Command::Backtest { .. } => None,     // writes nothing
+        Command::Strategy { .. } => None,     // writes nothing
+        Command::CheckReading { .. } => None, // reads two files
+        Command::Stop => None,                // the kill switch, in the state directory
+        Command::Hook { .. } => None,         // a policy decision; commits nothing
+    }
+}
+
+/// Refuses `command` when it can write to the working copy (see [`writes_working_copy`]) and a landing
+/// holds it, naming the landing. A drain that is carrying on after its own rebuild is not refused: the
+/// installed binary replaced this process, the pid file still names this process, and stopping it for a
+/// landing in another process would end the batch right after the rebuild.
+fn refuse_during_landing(command: &Command, state: &athena_core::state::StateDir) -> Result<()> {
+    let Some(name) = writes_working_copy(command) else {
+        return Ok(());
+    };
+    if matches!(command, Command::Drain { .. })
+        && let drain::DrainState::Running(record) =
+            drain::drain_state(state.root(), &drain::RealProcs)
+        && record.pid == std::process::id()
+    {
+        return Ok(());
+    }
+    state.refuse_if_working_copy_held(name)
+}
+
+/// The check `run` makes before it starts a command: a hand-run command that can write to the working copy
+/// is refused while a landing holds it. It runs once, at the start of the process, before the command takes
+/// any marker itself, so a landing is never refused by its own marker. Under the nested-run marker, and
+/// outside a repository (where `open` reports its usual error), it does nothing.
+fn guard_hand_command(command: &Command) -> Result<()> {
+    if athena_agent::nested_marker().is_some() {
+        return Ok(());
+    }
+    let Ok(git) = athena_git::Git::discover(&std::env::current_dir()?) else {
+        return Ok(());
+    };
+    let state = athena_core::state::StateDir::for_repository(&git.common_dir()?);
+    refuse_during_landing(command, &state)
+}
+
 fn run(cli: Cli) -> Result<u8> {
+    guard_hand_command(&cli.command)?;
     match cli.command {
         Command::Ask {
             request,
@@ -1808,5 +1901,119 @@ host rules: all required rules are in force
         assert!(!run.report.passed() && run.checkpoint_written.is_none());
         assert!(checkpoint_note(&run).starts_with("checkpoint not written"));
         assert_eq!(git.rev_parse(RECORDS_REF).unwrap().unwrap(), tip);
+    }
+
+    fn classified(args: &[&str]) -> Option<&'static str> {
+        let mut line = vec!["athena"];
+        line.extend_from_slice(args);
+        writes_working_copy(&Cli::try_parse_from(line).unwrap().command)
+    }
+
+    #[test]
+    fn the_working_copy_guard_covers_every_command_that_can_write() {
+        // Commands that commit to the checked-out branch, or run a job that lands there.
+        for (args, name) in [
+            (vec!["ask", "--later", "x"], "ask --later"),
+            (vec!["ask", "x"], "ask"),
+            (vec!["retry", "j"], "retry"),
+            (vec!["propose"], "propose"),
+            (vec!["score-jev", "--derive"], "score-jev --derive"),
+            (vec!["review", "i", "--right"], "review"),
+            (vec!["accept-proposal", "p"], "accept-proposal"),
+            (vec!["approve-work", "w"], "approve-work"),
+            (vec!["correct", "j", "x"], "correct"),
+            (vec!["hold", "j"], "hold"),
+            (vec!["release", "j"], "release"),
+            (vec!["priority", "j", "high"], "priority"),
+            (vec!["focus", "t"], "focus"),
+            (vec!["go", "j"], "go"),
+            (vec!["land", "--pr", "j"], "land"),
+            (vec!["drain", "--budget", "1"], "drain"),
+            (vec!["plan"], "plan"),
+            (vec!["close", "j", "--why", "x"], "close"),
+            (vec!["start"], "start"),
+            (vec!["hestia", "sweep"], "hestia sweep"),
+            (vec!["hestia", "review", "--backfill"], "hestia review"),
+        ] {
+            assert_eq!(classified(&args), Some(name), "athena {}", args.join(" "));
+        }
+        // Commands that read, or write only the state directory or the records branch.
+        for args in [
+            vec!["focus"],
+            vec!["score-jev"],
+            vec!["hestia", "last"],
+            vec!["status"],
+            vec!["check"],
+            vec!["check-proposal", "p", "--candidate", "c"],
+            vec!["drain-status"],
+            vec!["drain-stop"],
+            vec!["backtest"],
+            vec!["strategy"],
+            vec!["stop"],
+        ] {
+            assert_eq!(classified(&args), None, "athena {}", args.join(" "));
+        }
+    }
+
+    #[test]
+    fn a_hand_command_is_refused_only_while_the_marker_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = athena_core::state::StateDir::new(dir.path().to_path_buf());
+        let focus = Cli::try_parse_from(["athena", "focus", "t"])
+            .unwrap()
+            .command;
+        let status = Cli::try_parse_from(["athena", "status"]).unwrap().command;
+        refuse_during_landing(&focus, &state).unwrap();
+        let held = state
+            .hold_working_copy("landing of job 20261109-000000-test")
+            .unwrap();
+        let error = refuse_during_landing(&focus, &state)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("landing of job 20261109-000000-test"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        refuse_during_landing(&status, &state).unwrap();
+        drop(held);
+        refuse_during_landing(&focus, &state).unwrap();
+    }
+
+    #[test]
+    fn a_drain_carrying_on_after_its_rebuild_is_not_refused() {
+        use drain::Procs as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state = athena_core::state::StateDir::new(dir.path().to_path_buf());
+        let drain_command = Cli::try_parse_from(["athena", "drain", "--budget", "1"])
+            .unwrap()
+            .command;
+        let _held = state
+            .hold_working_copy("landing of job 20261109-000000-test")
+            .unwrap();
+        // No pid file: this is a new drain, and a landing in another process refuses it.
+        let error = refuse_during_landing(&drain_command, &state)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("landing of job"), "{error}");
+        // A pid file that names another process does not exempt it.
+        let me = std::process::id();
+        let marker = drain::RealProcs.start_marker(me).expect("this process");
+        let record = |pid: u32| drain::PidRecord {
+            pid,
+            started: marker.clone(),
+            build: "test".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+        };
+        drain::write_record(dir.path(), &record(1)).unwrap();
+        assert!(refuse_during_landing(&drain_command, &state).is_err());
+        // The pid file names this process: it is the drain carrying on after its rebuild.
+        drain::write_record(dir.path(), &record(me)).unwrap();
+        refuse_during_landing(&drain_command, &state).unwrap();
+        // Only a drain is exempt; a hand command in this process is still refused.
+        let focus = Cli::try_parse_from(["athena", "focus", "t"])
+            .unwrap()
+            .command;
+        assert!(refuse_during_landing(&focus, &state).is_err());
     }
 }
