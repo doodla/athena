@@ -3,7 +3,8 @@
 //! ```text
 //! H := tip of the user's current branch
 //! require the current branch is the branch the job was dispatched from   else stale
-//! require P is an ancestor of H                          else stale
+//! require P is an ancestor of H, or a commit of H's first-parent chain has P's tree   else stale
+//! (below, P is that commit when the branch was rebuilt: see `equivalent_base`)
 //! require the athena-* classification of every path in P ∪ H ∪ C is the same under P's and H's rules
 //! if H == P:                                     tree := tree(C)
 //! elif fingerprint(H; P) == fingerprint(P; P):   tree := merge-tree --merge-base P H C
@@ -19,6 +20,11 @@
 //!
 //! Before any of this, landing needs the working copy on a branch: [`refuse_detached`] stops a detached
 //! HEAD with an error naming the commit and the branch the job needs, so nothing is recorded or committed.
+//!
+//! A landing rebuild (`resync_tip`) replaces the branch tip with commits that hold the same trees, so a
+//! job that passed before it has a base that is no longer an ancestor of the tip though no governed content
+//! moved. The equal-tree commit stands in for the base, and every later check runs from it, so a real
+//! governed change after the rebuild still makes the job stale.
 //!
 //! The caller adds the closing records to the tree, gates the commit, and fast-forwards; a refused
 //! fast-forward makes the job `blocked`.
@@ -127,6 +133,27 @@ pub fn dispatched_from(git: &Git, head: &str, id: &JobId) -> Result<Dispatched> 
     Ok(Dispatched::Unknown)
 }
 
+/// The commit of the branch at `head` that stands in for a job's base commit `base`, or `None` when the
+/// branch holds none.
+///
+/// `base` itself when it is an ancestor of `head`. Otherwise the branch was rebuilt after the job was
+/// dispatched (a landing rebuild replays the later commits onto the commit the host made, see
+/// [`resync_tip`]), and the commit that replaced the base has the base's tree: the newest commit on `head`'s
+/// first-parent chain, outside the history of `base`, whose tree equals the base's. An equal tree is the
+/// whole claim: every check after this one compares trees, so it gives the result it would give for the
+/// base. A rebuild that changed the base's content (the host merged other work in, or the job was
+/// squashed together with another one) leaves no such commit, and the job stays stale.
+///
+/// The walk follows first parents only and stops at `base`'s own history, so a rebuilt branch costs the
+/// length of the rebuilt section; only a head that shares no history with `base` is walked whole.
+pub fn equivalent_base(git: &Git, base: &str, head: &str) -> Result<Option<String>> {
+    if git.is_ancestor(base, head)? {
+        return Ok(Some(base.to_string()));
+    }
+    git.commit_with_tree(head, base, &git.tree_of(base)?)
+        .map_err(Into::into)
+}
+
 /// Decides how `verified` lands on `head`, the tip of the checked-out branch. A job dispatched from a
 /// branch lands only while that branch is checked out.
 pub fn plan(git: &Git, verified: &Verified, head: &str, dispatched: &Dispatched) -> Result<Plan> {
@@ -156,11 +183,13 @@ pub fn plan(git: &Git, verified: &Verified, head: &str, dispatched: &Dispatched)
             }
         },
     }
-    if !git.is_ancestor(p, head)? {
+    // From here on `p` is the base itself, or the commit of a rebuilt branch that stands in for it.
+    let Some(equivalent) = equivalent_base(git, p, head)? else {
         return Ok(Plan::Stale(
             "the job's base commit is no longer an ancestor of the branch".into(),
         ));
-    }
+    };
+    let p = equivalent.as_str();
     let mut paths: BTreeSet<String> = BTreeSet::new();
     for treeish in [p, head, c] {
         paths.extend(git.ls_tree(treeish)?.into_iter().map(|e| e.path));
@@ -828,6 +857,205 @@ mod tests {
             plan(&git, &pass(&p, &c, &f), &rewritten, &Dispatched::Unknown).unwrap(),
             Plan::Stale(_)
         ));
+    }
+
+    /// A job's base P sits on a landed commit L, with a later commit Q on top. The host squashes L into a
+    /// commit M that has L's tree and lies beside the branch, and the branch is rebuilt on M with the real
+    /// [`resync_tip`] and `reset --hard`. Returns the repository, P, the candidate C (from P), C's
+    /// fingerprint and the rebuilt tip.
+    fn rebuilt_after_a_squash() -> (tempfile::TempDir, Git, String, String, String, String) {
+        let (dir, git) = repo();
+        let root = dir.path();
+        let start = git.head().unwrap().unwrap();
+        let landed = commit(&git, root, "l.txt", "landed\n");
+        let p = commit(&git, root, "PRIVATE.md", "p1\n");
+        let q = commit(&git, root, "PRIVATE.md", "p2\n");
+        git.run(["checkout", "-q", "-b", "candidate", &p]).unwrap();
+        let c = commit(&git, root, "a.txt", "changed\n");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let f = fingerprint(&git, &c, &p).unwrap();
+        let merged = git
+            .commit_tree(&git.tree_of(&landed).unwrap(), &[&start], "Squash", false)
+            .unwrap();
+        let tip = resync_tip(&git, &q, &landed, &merged, false)
+            .unwrap()
+            .expect("the branch must move");
+        git.run(["reset", "-q", "--hard", &tip]).unwrap();
+        assert!(!git.is_ancestor(&p, &tip).unwrap());
+        (dir, git, p, c, f, tip)
+    }
+
+    #[test]
+    fn a_job_lands_after_a_squash_rebuild_leaves_its_base_with_an_equal_tree() {
+        let (_dir, git, p, c, f, tip) = rebuilt_after_a_squash();
+        // The rebuilt branch holds a commit with the base's tree, and the lookup finds it.
+        let stand_in = equivalent_base(&git, &p, &tip).unwrap().unwrap();
+        assert_ne!(stand_in, p);
+        assert_eq!(git.tree_of(&stand_in).unwrap(), git.tree_of(&p).unwrap());
+        // A base that is an ancestor stands for itself.
+        assert_eq!(
+            equivalent_base(&git, &stand_in, &tip).unwrap(),
+            Some(stand_in.clone())
+        );
+        let main = Dispatched::Branch("main".into());
+        let Plan::Tree(tree) = plan(&git, &pass(&p, &c, &f), &tip, &main).unwrap() else {
+            panic!("the job must land on the rebuilt branch")
+        };
+        assert_eq!(fingerprint(&git, &tree, &p).unwrap(), f);
+        let at = |path: &str| {
+            git.run(["cat-file", "-p", &format!("{tree}:{path}")])
+                .unwrap()
+        };
+        // The later commit's excluded change is kept next to the candidate's change.
+        assert_eq!(at("PRIVATE.md"), "p2\n");
+        assert_eq!(at("a.txt"), "changed\n");
+        assert_eq!(at("l.txt"), "landed\n");
+    }
+
+    #[test]
+    fn a_governed_change_after_the_rebuilt_base_still_makes_the_job_stale() {
+        let (dir, git, p, c, f, _tip) = rebuilt_after_a_squash();
+        let root = dir.path();
+        let main = Dispatched::Branch("main".into());
+        // A governed edit on the rebuilt branch.
+        commit_message(&git, root, "l.txt", "edited\n", "governed edit");
+        let head = git.head().unwrap().unwrap();
+        let Plan::Stale(reason) = plan(&git, &pass(&p, &c, &f), &head, &main).unwrap() else {
+            panic!("a governed change after the base must make the job stale")
+        };
+        assert!(reason.contains("governed content changed"), "{reason}");
+        assert!(reason.contains("governed edit"), "{reason}");
+        // Undone, the change leaves the governed content as it was, and the job lands.
+        commit_message(&git, root, "l.txt", "landed\n", "revert the governed edit");
+        let head = git.head().unwrap().unwrap();
+        assert!(matches!(
+            plan(&git, &pass(&p, &c, &f), &head, &main).unwrap(),
+            Plan::Tree(_)
+        ));
+        // The base's own tree at the head (the excluded file back as it was at the base): the head stands in
+        // for the base and the candidate's tree lands as it is.
+        commit_message(&git, root, "PRIVATE.md", "p1\n", "back to the base");
+        let head = git.head().unwrap().unwrap();
+        assert_eq!(
+            git.tree_of(&head).unwrap(),
+            git.tree_of(&p).unwrap(),
+            "the head has the base's tree again"
+        );
+        assert_eq!(
+            equivalent_base(&git, &p, &head).unwrap(),
+            Some(head.clone())
+        );
+        assert_eq!(
+            plan(&git, &pass(&p, &c, &f), &head, &main).unwrap(),
+            Plan::Tree(git.tree_of(&c).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_squash_with_a_different_tree_or_one_that_holds_the_base_leaves_the_job_stale() {
+        let stale = |git: &Git, p: &str, c: &str, f: &str, head: &str| {
+            let Plan::Stale(reason) = plan(
+                git,
+                &pass(p, c, f),
+                head,
+                &Dispatched::Branch("main".into()),
+            )
+            .unwrap() else {
+                panic!("the job must be stale")
+            };
+            assert!(reason.contains("no longer an ancestor"), "{reason}");
+        };
+        // (a) The host's commit holds other work too: the replayed base has another tree.
+        let (dir, git) = repo();
+        let root = dir.path();
+        let start = git.head().unwrap().unwrap();
+        let landed = commit(&git, root, "l.txt", "landed\n");
+        let p = commit(&git, root, "PRIVATE.md", "p1\n");
+        let q = commit(&git, root, "PRIVATE.md", "p2\n");
+        git.run(["checkout", "-q", "-b", "candidate", &p]).unwrap();
+        let c = commit(&git, root, "a.txt", "changed\n");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let f = fingerprint(&git, &c, &p).unwrap();
+        git.run(["checkout", "-q", "-b", "host", &start]).unwrap();
+        commit(&git, root, "l.txt", "landed\n");
+        let merged = commit(&git, root, "other.txt", "other\n");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let tip = resync_tip(&git, &q, &landed, &merged, false)
+            .unwrap()
+            .unwrap();
+        git.run(["reset", "-q", "--hard", &tip]).unwrap();
+        assert!(!git.is_ancestor(&p, &tip).unwrap());
+        assert_eq!(equivalent_base(&git, &p, &tip).unwrap(), None);
+        stale(&git, &p, &c, &f, &tip);
+
+        // (b) The squash holds the base itself (the job was dispatched before the landed one finished):
+        // no commit of the rebuilt branch has the base's tree.
+        let (dir, git) = repo();
+        let root = dir.path();
+        let start = git.head().unwrap().unwrap();
+        let p = commit(&git, root, "PRIVATE.md", "p1\n");
+        let landed = commit(&git, root, "l.txt", "landed\n");
+        let q = commit(&git, root, "PRIVATE.md", "p2\n");
+        git.run(["checkout", "-q", "-b", "candidate", &p]).unwrap();
+        let c = commit(&git, root, "a.txt", "changed\n");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let f = fingerprint(&git, &c, &p).unwrap();
+        let merged = git
+            .commit_tree(&git.tree_of(&landed).unwrap(), &[&start], "Squash", false)
+            .unwrap();
+        let tip = resync_tip(&git, &q, &landed, &merged, false)
+            .unwrap()
+            .unwrap();
+        git.run(["reset", "-q", "--hard", &tip]).unwrap();
+        assert!(!git.is_ancestor(&p, &tip).unwrap());
+        assert_eq!(equivalent_base(&git, &p, &tip).unwrap(), None);
+        stale(&git, &p, &c, &f, &tip);
+    }
+
+    #[test]
+    fn a_job_lands_after_plan_rebase_moves_its_base_onto_an_equal_tree() {
+        let build = |onto_file: Option<(&str, &str)>| {
+            let (dir, git) = repo();
+            let root = dir.path();
+            let start = git.head().unwrap().unwrap();
+            let landed = commit(&git, root, "l.txt", "landed\n");
+            let p = commit(&git, root, "PRIVATE.md", "p1\n");
+            let q = commit(&git, root, "PRIVATE.md", "p2\n");
+            git.run(["checkout", "-q", "-b", "candidate", &p]).unwrap();
+            let c = commit(&git, root, "a.txt", "changed\n");
+            git.run(["checkout", "-q", "main"]).unwrap();
+            let f = fingerprint(&git, &c, &p).unwrap();
+            git.run(["checkout", "-q", "-b", "host", &start]).unwrap();
+            let onto = match onto_file {
+                Some((path, text)) => commit(&git, root, path, text),
+                None => git
+                    .commit_tree(&git.tree_of(&start).unwrap(), &[&start], "Same tree", false)
+                    .unwrap(),
+            };
+            git.run(["checkout", "-q", "main"]).unwrap();
+            let crate::gh::Rebase::Moved { tip, .. } =
+                crate::gh::plan_rebase(&git, &onto, &q, &landed, false).unwrap()
+            else {
+                panic!("the stack must move")
+            };
+            git.reset_keep(&tip).unwrap().unwrap();
+            assert!(!git.is_ancestor(&p, &tip).unwrap());
+            let main = Dispatched::Branch("main".into());
+            let planned = plan(&git, &pass(&p, &c, &f), &tip, &main).unwrap();
+            (planned, git, f, p, dir)
+        };
+        // Onto a commit with the fork's tree, the replayed commits keep their trees.
+        let (planned, git, f, p, _dir) = build(None);
+        let Plan::Tree(tree) = planned else {
+            panic!("the job must land: {planned:?}")
+        };
+        assert_eq!(fingerprint(&git, &tree, &p).unwrap(), f);
+        // Onto a commit with new content, the base's tree is gone from the branch.
+        let (planned, ..) = build(Some(("other.txt", "other\n")));
+        let Plan::Stale(reason) = planned else {
+            panic!("the job must be stale: {planned:?}")
+        };
+        assert!(reason.contains("no longer an ancestor"), "{reason}");
     }
 
     #[test]
