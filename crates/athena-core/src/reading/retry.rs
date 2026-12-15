@@ -386,6 +386,160 @@ pub struct TreeRetrySeed {
     pub must_address: Vec<String>,
 }
 
+/// How a retry of a job will start, shown before any paid stage runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryMode {
+    /// A stale job's verified candidate is merged onto the branch tip and checked again.
+    MergeStale,
+    /// A rejected candidate seeds the producer, which fixes only the findings.
+    BuildOnRejected,
+    /// A stopped job's kept candidate is resumed with no new planner or producer run.
+    ResumeKept,
+    /// The work starts again from the base.
+    StartOver,
+}
+
+impl RetryMode {
+    /// The mode in words, as the retry preview prints it.
+    pub fn text(self) -> &'static str {
+        match self {
+            RetryMode::MergeStale => {
+                "merge the stale candidate onto the branch tip and verify it again"
+            }
+            RetryMode::BuildOnRejected => {
+                "build on the rejected candidate and fix only the findings"
+            }
+            RetryMode::ResumeKept => {
+                "resume the kept candidate with no new planner or producer run"
+            }
+            RetryMode::StartOver => "start over from the base",
+        }
+    }
+}
+
+/// The mode a retry of `job` will use, from the job's records alone (no repository is read): a stale job
+/// with a candidate that has a commit and no violations merges; a job that [`qualifies_for_tree_retry`]
+/// builds on the rejected candidate; a job that stopped for the environment (or was interrupted) after a
+/// candidate was built resumes it; any other job starts over from the base. The run then checks the
+/// repository (the candidate must still exist and the base be unchanged), which can only turn the first
+/// three into a start from the base; see `Athena::retry_preview`.
+pub fn retry_mode_from_records(job: &JobRecords) -> RetryMode {
+    let state = job.state();
+    let kept = job
+        .candidate
+        .as_ref()
+        .filter(|c| c.violations.is_empty() && c.candidate_commit.is_some());
+    if state == JobState::Closed(OutcomeState::Stale) {
+        return if kept.is_some() {
+            RetryMode::MergeStale
+        } else {
+            RetryMode::StartOver
+        };
+    }
+    if qualifies_for_tree_retry(state, job.candidate.as_ref(), job.verification.as_ref()) {
+        return RetryMode::BuildOnRejected;
+    }
+    let reason = job.outcome.as_ref().map(|o| o.reason.as_str());
+    if crate::disk::resumable_stop(state, reason) && kept.is_some() {
+        return RetryMode::ResumeKept;
+    }
+    RetryMode::StartOver
+}
+
+/// What `athena retry` states before a paid stage runs.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RetryPreview {
+    /// The job the retry retries.
+    pub job: String,
+    /// How the earlier attempt stopped: its state and the recorded reason.
+    pub stop_reason: String,
+    /// How the retry will start.
+    pub mode: RetryMode,
+    /// The cost range of earlier retries of the same mode; `None` when none is recorded.
+    pub cost: Option<CostRange>,
+}
+
+/// The lowest and highest recorded spend, in US dollars, of earlier retries of one mode.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct CostRange {
+    pub low: f64,
+    pub high: f64,
+    /// How many earlier retries the range comes from.
+    pub samples: usize,
+}
+
+impl RetryPreview {
+    /// The preview as printed lines: the stop reason, the mode and the cost range.
+    pub fn lines(&self) -> Vec<String> {
+        let cost = match &self.cost {
+            Some(c) if c.samples == 1 => format!(
+                "estimated cost about ${:.2}, from 1 earlier retry in this mode",
+                c.low
+            ),
+            Some(c) => format!(
+                "estimated cost ${:.2} to ${:.2}, from {} earlier retries in this mode",
+                c.low, c.high, c.samples
+            ),
+            None => "no cost estimate: no earlier retry in this mode is recorded".to_string(),
+        };
+        vec![
+            format!(
+                "stopped    job {} earlier stopped: {}",
+                self.job, self.stop_reason
+            ),
+            format!("mode       this retry will {}", self.mode.text()),
+            format!("cost       {cost}"),
+        ]
+    }
+}
+
+/// The cost range of earlier retries of `mode`: the recorded spend of every retry job ("try again on
+/// <job>") that ran, grouped by the mode its retried job gave ([`retry_mode_from_records`]). Retries of
+/// another mode, retries closed without running (see [`retries_by_job`]), jobs still open, and the job
+/// `except` are left out. `None` when no retry of that mode is recorded.
+pub fn retry_cost_range(records: &Records, mode: RetryMode, except: &JobId) -> Option<CostRange> {
+    let spends: Vec<f64> = records
+        .request_jobs()
+        .into_iter()
+        .filter(|j| j.id() != except)
+        .filter(|j| {
+            matches!(j.state(), JobState::Closed(s) if !matches!(
+                s,
+                OutcomeState::Dropped
+                    | OutcomeState::Declined
+                    | OutcomeState::Abandoned
+                    | OutcomeState::Stale
+                    | OutcomeState::Closed
+            ))
+        })
+        .filter_map(|j| {
+            let retried = retried_job(records, &j.request.as_ref()?.text)?;
+            let target = records.jobs.get(retried.as_str())?;
+            (retried != *j.id() && retry_mode_from_records(target) == mode).then(|| j.spent_usd())
+        })
+        .collect();
+    let low = spends.iter().copied().reduce(f64::min)?;
+    let high = spends.iter().copied().reduce(f64::max)?;
+    Some(CostRange {
+        low,
+        high,
+        samples: spends.len(),
+    })
+}
+
+/// How `job` stopped, in words: its state and the recorded reason.
+pub fn stop_reason_text(job: &JobRecords) -> String {
+    let state = job.state();
+    match job.outcome.as_ref().map(|o| o.reason.trim()) {
+        Some(reason) if !reason.is_empty() => format!("{}: {reason}", state.name()),
+        _ if state == JobState::Dispatched => {
+            "interrupted: its process died before it closed".to_string()
+        }
+        _ => state.name().to_string(),
+    }
+}
+
 /// The seed for a request of the form "try again on <job>" when [`qualifies_for_tree_retry`] holds for that
 /// job; `None` for any other request or job. The caller must still check that the visible base has not
 /// changed since `base_commit` before it seeds from the candidate.

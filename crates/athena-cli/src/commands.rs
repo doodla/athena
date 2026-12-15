@@ -22,8 +22,17 @@ pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> R
     show_proposal(&athena, proposal, yes, json)
 }
 
-pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
+pub(crate) fn retry(job: String, dry_run: bool, yes: bool, json: bool) -> Result<u8> {
     let athena = open(true)?;
+    if dry_run {
+        let preview = athena.retry_preview(&job, &Terminal)?;
+        if json {
+            print_json(&preview)?;
+        } else {
+            print!("{}", display::retry_preview(&preview));
+        }
+        return Ok(0);
+    }
     let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;
     if !from_introspection {
         eprintln!(

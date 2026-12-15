@@ -1276,6 +1276,96 @@ impl Athena {
     /// has a retry standing for it (see [`retries_by_job`]) is refused, naming that retry; a retry closed
     /// without running does not count.
     pub fn retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(Proposal, bool)> {
+        let (head, records, id, target) = self.retry_target_of(job_ref, ui)?;
+        let job = records.jobs.get(id.as_str()).expect("resolved");
+        let target_job = records.jobs.get(target.as_str()).unwrap_or(job);
+        let seeded = has_retry_introspection(&records, target_job);
+        // A retry is a new job, judged on its own spend, which starts at 0. The check is made here too so a
+        // retry that cannot be afforded prints no resume note; `ask` makes it again before the reader runs.
+        let jc = JobConfig::at(&self.git, &head)?;
+        self.preflight(&jc, 0.0, ReserveStage::Admission)?;
+        // The stop reason, the mode and the cost range are stated before the reader, the first paid stage.
+        for line in self.preview_retry(&records, &target, &head, &jc)?.lines() {
+            ui.line(&line);
+        }
+        // `ask` refuses a job that is not rejected, failed, timed out, stale or interrupted before any model is called.
+        // A job that stopped for the environment, or was interrupted, after its candidate was built resumes
+        // from that candidate: `go` runs no planner or producer. The reader still runs below.
+        let request = format!("{RETRY_PREFIX}{target}");
+        if resumable_job(&records, &request, &|j| self.running(j)).is_some()
+            && let Some(mark) = self.state.read_resume(&target)
+        {
+            ui.line(&format!(
+                "resume     job {target} kept its candidate (stage: {}); `athena go` resumes from it with no new planner or producer run",
+                match mark.stage {
+                    crate::state::ResumeStage::Checks => "checks",
+                    crate::state::ResumeStage::Verifier => "verifier",
+                }
+            ));
+        }
+        let proposal = self.ask(&request, ui)?;
+        Ok((proposal, seeded))
+    }
+
+    /// `athena retry <job> --dry-run`: what the retry would state before it runs (how the earlier attempt
+    /// stopped, the mode and the cost range), with the same refusals as the retry. No model is called and
+    /// nothing is recorded.
+    pub fn retry_preview(&self, job_ref: &str, ui: &dyn Ui) -> Result<RetryPreview> {
+        let (head, records, _, target) = self.retry_target_of(job_ref, ui)?;
+        let jc = JobConfig::at(&self.git, &head)?;
+        self.preview_retry(&records, &target, &head, &jc)
+    }
+
+    /// The preview of a retry of `target`: its stop reason, the mode (from its records, then checked
+    /// against the repository as the run checks it) and the cost range of earlier retries of that mode.
+    /// Refuses a job the retry would refuse. Calls no model.
+    fn preview_retry(
+        &self,
+        records: &Records,
+        target: &JobId,
+        head: &str,
+        jc: &JobConfig,
+    ) -> Result<RetryPreview> {
+        let request = format!("{RETRY_PREFIX}{target}");
+        let redactor = self.redactor(&jc.config, None)?;
+        earlier_attempt_with(records, &request, &redactor, &|j| self.running(j))?;
+        let job = records.jobs.get(target.as_str()).expect("resolved");
+        let mode = match retry_mode_from_records(job) {
+            RetryMode::MergeStale
+                if self
+                    .stale_seed(records, &request, &redactor, head)?
+                    .is_none() =>
+            {
+                RetryMode::StartOver
+            }
+            RetryMode::BuildOnRejected
+                if self
+                    .tree_seed(records, &request, &redactor, head)?
+                    .is_none() =>
+            {
+                RetryMode::StartOver
+            }
+            RetryMode::ResumeKept if self.resume_seed(records, &request, head)?.is_none() => {
+                RetryMode::StartOver
+            }
+            mode => mode,
+        };
+        Ok(RetryPreview {
+            job: target.to_string(),
+            stop_reason: stop_reason_text(job),
+            mode,
+            cost: retry_cost_range(records, mode, target),
+        })
+    }
+
+    /// The checks `athena retry` makes before it states anything: the job resolves, its line is not paused,
+    /// an interrupted job was not already retried, and a retry that stopped at the capability preflight
+    /// names the job it retried. Returns the head, the records, the job named and the job to retry.
+    fn retry_target_of(
+        &self,
+        job_ref: &str,
+        ui: &dyn Ui,
+    ) -> Result<(String, Records, JobId, JobId)> {
         let head = self.head()?;
         let records = crate::store::Records::load(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
@@ -1311,29 +1401,7 @@ impl Athena {
                 "retry      job {id} stopped at the capability preflight without doing work; this retries job {target}, the job it retried"
             ));
         }
-        let target_job = records.jobs.get(target.as_str()).unwrap_or(job);
-        let seeded = has_retry_introspection(&records, target_job);
-        // A retry is a new job, judged on its own spend, which starts at 0. The check is made here too so a
-        // retry that cannot be afforded prints no resume note; `ask` makes it again before the reader runs.
-        let jc = JobConfig::at(&self.git, &head)?;
-        self.preflight(&jc, 0.0, ReserveStage::Admission)?;
-        // `ask` refuses a job that is not rejected, failed, timed out, stale or interrupted before any model is called.
-        // A job that stopped for the environment, or was interrupted, after its candidate was built resumes
-        // from that candidate: `go` runs no planner or producer. The reader still runs below.
-        let request = format!("{RETRY_PREFIX}{target}");
-        if resumable_job(&records, &request, &|j| self.running(j)).is_some()
-            && let Some(mark) = self.state.read_resume(&target)
-        {
-            ui.line(&format!(
-                "resume     job {target} kept its candidate (stage: {}); `athena go` resumes from it with no new planner or producer run",
-                match mark.stage {
-                    crate::state::ResumeStage::Checks => "checks",
-                    crate::state::ResumeStage::Verifier => "verifier",
-                }
-            ));
-        }
-        let proposal = self.ask(&request, ui)?;
-        Ok((proposal, seeded))
+        Ok((head, records, id, target))
     }
 
     /// `athena correct`: records a one-line correction (or an answer), and reads again.
@@ -4020,6 +4088,101 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A closed retry job: asks to try again on `of`, ends as `state` and spent `usd`.
+    fn retry_job(id: &str, of: &JobId, state: OutcomeState, usd: f64) -> JobRecords {
+        let id = JobId::parse(id).unwrap();
+        let mut job = JobRecords {
+            id: Some(id.clone()),
+            request: Some(athena_data::records::Request {
+                job: id.clone(),
+                text: format!("try again on {of}"),
+                received_at: jiff::Timestamp::UNIX_EPOCH,
+                channel: "cli".into(),
+            }),
+            ..JobRecords::default()
+        };
+        job.outcome = Some(outcome(&job, state, "done"));
+        job.invocations = vec![crate::status::planning_cost_tests::invocation(
+            &id,
+            1,
+            athena_data::records::Role::Reader,
+            usd,
+        )];
+        job
+    }
+
+    #[test]
+    fn the_retry_cost_range_uses_the_spend_of_earlier_retries_of_the_same_mode_only() {
+        // Job 20261028-065911-m6m5 failed for low disk with no verification and no candidate: the retry
+        // of such a job starts over from the base; nothing it holds is reused.
+        let mut failed = JobRecords {
+            id: Some(JobId::parse("20261028-065911-m6m5").unwrap()),
+            request: Some(athena_data::records::Request {
+                job: JobId::parse("20261028-065911-m6m5").unwrap(),
+                text: "add a replay".into(),
+                received_at: jiff::Timestamp::UNIX_EPOCH,
+                channel: "cli".into(),
+            }),
+            ..JobRecords::default()
+        };
+        failed.outcome = Some(outcome(
+            &failed,
+            OutcomeState::Failed,
+            "environment: low disk: 3.0 GB free, 10.0 GB required",
+        ));
+        assert_eq!(retry_mode_from_records(&failed), RetryMode::StartOver);
+        let preview = RetryPreview {
+            job: failed.id().to_string(),
+            stop_reason: stop_reason_text(&failed),
+            mode: retry_mode_from_records(&failed),
+            cost: None,
+        };
+        let text = preview.lines().join("\n");
+        assert!(text.contains("failed: environment: low disk"), "{text}");
+        assert!(text.contains("start over from the base"), "{text}");
+        assert!(text.contains("no cost estimate"), "{text}");
+
+        let rejected = content_only_rejection();
+        assert_eq!(
+            retry_mode_from_records(&rejected),
+            RetryMode::BuildOnRejected
+        );
+        let (rid, fid) = (rejected.id().clone(), failed.id().clone());
+        let mut records = records_with(rejected);
+        records.jobs.insert(fid.as_str().into(), failed);
+        for job in [
+            retry_job("20261013-100000-a1b2", &rid, OutcomeState::Landed, 1.0),
+            retry_job("20261013-110000-a1b3", &rid, OutcomeState::Rejected, 3.0),
+            // Closed without running: it does not count.
+            retry_job("20261013-120000-a1b4", &rid, OutcomeState::Dropped, 50.0),
+            retry_job("20261013-130000-a1b5", &fid, OutcomeState::Landed, 7.0),
+        ] {
+            records.jobs.insert(job.id().as_str().into(), job);
+        }
+        let none = JobId::parse("20261101-000000-abcd").unwrap();
+        let build = retry_cost_range(&records, RetryMode::BuildOnRejected, &none).unwrap();
+        assert_eq!((build.low, build.high, build.samples), (1.0, 3.0, 2));
+        let start = retry_cost_range(&records, RetryMode::StartOver, &none).unwrap();
+        assert_eq!((start.low, start.high, start.samples), (7.0, 7.0, 1));
+        // The job being retried is not its own sample, and a mode with no retry has no estimate.
+        let own = JobId::parse("20261013-100000-a1b2").unwrap();
+        let build = retry_cost_range(&records, RetryMode::BuildOnRejected, &own).unwrap();
+        assert_eq!((build.low, build.high, build.samples), (3.0, 3.0, 1));
+        assert_eq!(
+            retry_cost_range(&records, RetryMode::MergeStale, &none),
+            None
+        );
+        let text = RetryPreview {
+            job: rid.to_string(),
+            stop_reason: "rejected: x".into(),
+            mode: RetryMode::BuildOnRejected,
+            cost: Some(build),
+        }
+        .lines()
+        .join("\n");
+        assert!(text.contains("about $3.00, from 1 earlier retry"), "{text}");
     }
 
     fn dispatched_job_stub() -> athena_data::records::Job {
