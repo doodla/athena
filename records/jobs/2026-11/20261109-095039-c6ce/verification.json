@@ -1,0 +1,219 @@
+{
+  "schema": "athena.verification/1",
+  "job": "20261109-095039-c6ce",
+  "candidate_commit": "ece77b45e8440d1e8f72d5c4134598c7aab1ea25",
+  "verified_fingerprint": "sha256:eee188c1e32322832f2ad1aa250990a90a4040dfb701091104359b525fc58976",
+  "tool_config_from_base": [],
+  "checks": [
+    {
+      "name": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/49613707192 for ece77b45e8440d1e8f72d5c4134598c7aab1ea25",
+      "reused": true
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/49613707192 for ece77b45e8440d1e8f72d5c4134598c7aab1ea25",
+      "reused": true
+    },
+    {
+      "name": "test",
+      "command": [
+        "cargo",
+        "test",
+        "--locked"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/49613707192 for ece77b45e8440d1e8f72d5c4134598c7aab1ea25",
+      "reused": true
+    }
+  ],
+  "check_cleanup": [],
+  "verifier_invocation": 5,
+  "criteria": [
+    {
+      "criterion": "Three tests in crates/athena-cli/tests/retry.rs, one per mode (merge a stale candidate, build on the rejected candidate, start over from the base), each run `athena retry <job> --dry-run`; each asserts the printed mode and the earlier stop reason, and that the scripted model received zero calls. Check by `cargo test -p athena-cli --test retry`.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "All three tests pass (a_dry_run_of_a_stale_job_..., a_dry_run_of_a_content_only_rejection_..., a_dry_run_of_an_unmet_behavior_criterion_...). Each counts model calls around the dry run and asserts no change, and each asserts the mode. They call `Athena::retry_preview` plus `display::retry_preview`, which is what `commands::retry` does with --dry-run, rather than running the clap command itself. The start-over test checks the stop reason only through the `rejected:` prefix, not the recorded reason text.",
+      "commands": [
+        "cargo test -p athena-cli --test retry"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A test shows a non-dry-run `athena retry` prints the stop reason, mode and a cost range line before the first model call (the order is asserted against the scripted model's call log). Check by `cargo test -p athena-cli --test retry`.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "a_retry_prints_the_stop_reason_mode_and_cost_before_its_first_model_call passes. It puts UI lines and model calls in one log and asserts that the stopped/mode/cost lines come before the first `model:` entry.",
+      "commands": [
+        "cargo test -p athena-cli --test retry"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A test builds the cost range from the recorded spend of earlier retries of the same mode only, and says no estimate is available when none exist. Check by `cargo test -p athena-core`.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "reading::tests::the_retry_cost_range_uses_the_spend_of_earlier_retries_of_the_same_mode_only passes. It checks per-mode grouping (build 1.0..3.0 from 2 samples, start-over 7.0), that a dropped retry is excluded, that the retried job is excluded, that MergeStale gives None, and that the text says 'no cost estimate'.",
+      "commands": [
+        "cargo test -p athena-core the_retry_cost_range"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A test replays the records of job 20261028-065911-m6m5 (failed for low disk, no verification, no kept candidate) and asserts the printed mode is start over from the base, not reuse of kept work. Check by `cargo test -p athena-cli --test retry`.",
+      "kind": "behavior",
+      "met": false,
+      "evidence": "No test replays this job's records. In the evidence snapshot, records/jobs/2026-10/20261028-065911-m6m5/candidate.json has candidate_commit afb5db0 and violations [], and outcome.json is failed with 'environment: low disk: 9.5 GB free, 10.0 GB required before the verifier'. On those records the new `retry_mode_from_records` returns ResumeKept (disk.rs resumable_stop is true for a failed job with an environment reason, and `kept` is Some), which is 'reuse of kept work'. The core test builds a synthetic job with that ID and leaves the candidate out. The CLI test a_job_that_failed_with_no_candidate_... uses an idle producer, which is a different failure with no candidate and no low disk. Both get StartOver only because the fact that matters, the kept candidate, is missing. On the real repository the preview may still fall back to StartOver through resume_seed (base changed or no resume mark), but that is an estimate and no test shows it.",
+      "commands": [
+        "cargo test -p athena-cli --test retry"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A unit test in crates/athena-cli/src/main.rs asserts the rendered long help of `retry` names all three modes, including building on the rejected candidate and fixing only the findings, and `--dry-run`. Check by `cargo test -p athena-cli`.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "tests::retry_help_names_all_three_modes_and_the_dry_run_flag passes. It renders the long help and checks all three mode phrases, '--dry-run' and 'without calling any model', and it parses `retry j --dry-run`.",
+      "commands": [
+        "cargo test -p athena-cli --bin athena retry_help_names_all_three_modes"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "The Retry doc comment in crates/athena-cli/src/main.rs names merging a stale candidate, building on the rejected candidate and fixing only the findings, and starting over from the base; Retry has a `dry_run: bool` `--dry-run` argument; commands.rs passes it through.",
+      "kind": "content",
+      "met": true,
+      "evidence": "Diff of main.rs: the doc comment names all three modes, `#[arg(long)] dry_run: bool` was added, and the match passes dry_run to commands::retry, which branches on it before athena.retry.",
+      "commands": [],
+      "commands_verified": true
+    },
+    {
+      "criterion": "CHANGELOG.md has a new entry for the retry preview and `--dry-run`, noting the corrected help text.",
+      "kind": "content",
+      "met": true,
+      "evidence": "There is a new Added entry that covers the preview, --dry-run and the corrected help text. However, it says job 20261028-065911-m6m5 had 'no candidate', which the snapshot's candidate.json contradicts (see findings).",
+      "commands": [],
+      "commands_verified": true
+    },
+    {
+      "criterion": "No unrelated behavior changes: `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass, and the existing tests in crates/athena-cli/tests/retry.rs pass unchanged.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "Recorded CI checks passed for ece77b45. The retry.rs diff only appends lines after line 1408, and all 34 tests in that file pass in my run.",
+      "commands": [
+        "cargo fmt --all --check",
+        "cargo clippy --all-targets --locked -- -D warnings",
+        "cargo test --locked",
+        "cargo test -p athena-cli --test retry"
+      ],
+      "commands_verified": true
+    }
+  ],
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The m6m5 'replay' uses fabricated records with the job's candidate removed; on the real records the new classifier returns ResumeKept (reuse of kept work)",
+      "evidence": "In the evidence snapshot, 20261028-065911-m6m5/candidate.json has candidate_commit afb5db0 and no violations, and its outcome is failed with 'environment: low disk ...'. retry_mode_from_records then gives ResumeKept through disk::resumable_stop plus `kept`. The test builds a job with that ID but no candidate, and asserts StartOver. The request's acceptance (3) asks for a replay of this job's records, so a faithful test would use its candidate and low-disk outcome, with the base moved since then, and assert StartOver after the repository check.",
+      "location": "crates/athena-core/src/reading.rs (the_retry_cost_range_uses_... test); crates/athena-cli/tests/retry.rs (a_job_that_failed_with_no_candidate_and_no_verification_starts_over_from_the_base)",
+      "source": "verifier"
+    },
+    {
+      "severity": "major",
+      "summary": "Soundness: cost samples are grouped by the mode the retried job's records predict, not the mode the retry actually ran",
+      "evidence": "retry_cost_range uses retry_mode_from_records(target), the records-only mode. Whenever the repository check fell back to a start from the base (base changed, candidate gone), the full start-over spend is counted under BuildOnRejected, MergeStale or ResumeKept. That is the misquote behind introspection 20261028-081140-dxx2: a resume was predicted, the retry re-planned, and it cost $4.92. Better: record the mode each retry used, or infer it from that retry job's own records (seeded tree or resume, versus planner and producer invocations).",
+      "location": "crates/athena-core/src/reading/retry.rs retry_cost_range",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "CHANGELOG says job 20261028-065911-m6m5 had no candidate",
+      "evidence": "The entry says 'failed for low disk, no verification, no candidate'. The snapshot's candidate.json for that job records candidate commit afb5db0.",
+      "location": "CHANGELOG.md new Added entry",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "Changed file outside the expected deliverables",
+      "evidence": "Visibility changes only (ResumeSeed, StaleSeed, StaleConflict, tree_seed, resume_seed and stale_seed become pub(crate)), so preview_retry can reuse the run's seed checks. This file is not on the deliverables list.",
+      "location": "crates/athena-core/src/run/mod.rs",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "Help says 'There are three modes' but the code has a fourth (ResumeKept)",
+      "evidence": "The doc comment lists three modes and then adds the resume case in a separate sentence. RetryMode has four variants, and the preview can print 'resume the kept candidate'.",
+      "location": "crates/athena-cli/src/main.rs Retry doc comment; retry.rs RetryMode",
+      "source": "verifier"
+    },
+    {
+      "severity": "nit",
+      "summary": "Dry-run tests call the core preview, not the CLI command",
+      "evidence": "The helper repeats what commands::retry does (retry_preview, then display::retry_preview) instead of running `athena retry <job> --dry-run`. The start-over test does not assert the recorded reason text.",
+      "location": "crates/athena-cli/tests/retry.rs dry_run helper",
+      "source": "verifier"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "agent_verdict": "fail",
+  "final_verdict": "fail",
+  "reasons": [
+    "the verifier's verdict is fail",
+    "1 of 8 criteria unmet",
+    "2 blocker or major finding(s)"
+  ],
+  "inputs": [
+    "request",
+    "accepted reading",
+    "acceptance criteria",
+    "deliverables and out of scope",
+    "applicable defaults",
+    "candidate diff and stat",
+    "check results"
+  ],
+  "summary": "The change adds `retry --dry-run`, a preview printed before the reader runs (stop reason, mode, cost range), and corrected retry help. Its new tests pass: 34 retry integration tests, the core cost-range test and the help test, and CI recorded fmt, clippy and the full test suite as passing. It fails on acceptance item 3 of the request: the 'replay of the records of job 20261028-065911-m6m5' is not a replay. The real records in the evidence snapshot show the job kept a candidate (commit afb5db0, no violations) and failed with an environment low-disk reason, and on those records the new classifier returns ResumeKept, which is reuse of kept work. The tests get 'start over' only by building a version of the job with no candidate. The CHANGELOG repeats the wrong 'no candidate' claim. The cost range also buckets earlier retries by the mode their target's records predict, not the mode the retry actually ran, so start-over costs can be quoted as resume or build-on-rejected costs. That is the same kind of misquote this request was meant to prevent. Minor points: run/mod.rs is changed outside the deliverables list, and the help says 'three modes' while the code has four."
+}

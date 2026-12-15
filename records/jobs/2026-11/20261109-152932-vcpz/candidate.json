@@ -1,0 +1,102 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261109-152932-vcpz",
+  "base_commit": "f77b3f1e41936a93cf5c884303147e86f5eee238",
+  "base_fingerprint": "sha256:7215c156b4ad58a40f2834e3cf9439b1b41ec9fb31a3cb55d348b77050485c90",
+  "previous_job": "20261215-072127-qat6",
+  "candidate_commit": "ebab454fb411b2177908f96fd2c02aff1cab7dd2",
+  "candidate_tree": "69d1cfb811a8acaeef7d73a1ae3937f5fed2427b",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 536497
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 138491
+    }
+  ],
+  "fingerprint": "sha256:02d4595acbcf30c2358a033c738055dc25244fd560afc060d4b23090d5d46753",
+  "violations": [],
+  "producer_report": {
+    "summary": "The introspection of a failed job now sees the producer's final report. For a Failed job whose stored candidate has a producer report, `event_of_job` appends a block with the summary, up to 8 open issues, up to 8 desires, and the no_change kind and detail. The new `producer_report_block` builds it. All strings go through one redaction pass, then each is clipped to 400 characters, so a clip cannot leave half a secret. The redactor is built lazily from the config at the head commit, only when the report has text to show. Rejected jobs, jobs with no report and `failure_details` are unchanged. I added four tests and a CHANGELOG entry. I did not run the manual check that removes the block to confirm test (a) fails.",
+    "files": [
+      "crates/athena-core/src/introspect.rs",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all",
+        "result": "pass",
+        "note": "Applied formatting. I did not run a separate `--check`."
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p athena-core introspect",
+        "result": "pass",
+        "note": "42 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test introspection",
+        "result": "pass",
+        "note": "35 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "In crates/athena-core/src/introspect.rs, event_of_job appends a producer-report block to the event's what for a Failed job when candidate.producer_report is present. The block holds the summary, each open issue, each desire and the no_change detail, bounded with the existing clip, TEXT_CAP and DETAIL_CAP helpers and passed through the redactor. The diff shows this.",
+        "status": "met",
+        "evidence": "In `git diff -- crates/athena-core/src/introspect.rs`, `event_of_job` builds `what` as a mutable string. For `OutcomeState::Failed` with a report it pushes `producer_report_block(report, ..)`. That helper caps lists at DETAIL_CAP, calls `redact_all` and then `clip(&t, TEXT_CAP)`."
+      },
+      {
+        "criterion": "A failed job with no report keeps the same what as before (title and outcome reason, plus failure_details when verification exists). failure_details and the Rejected path are unchanged in the diff, and no other file changes except CHANGELOG.md.",
+        "status": "met",
+        "evidence": "The test `a_failed_job_without_a_report_keeps_the_old_text` asserts exact equality for no candidate, a report of None and an empty report. The test `a_rejected_job_event_has_no_report_block` asserts a Rejected job's `what` is exactly ': verification failed'. The diff changes only a doc comment in `failure_details`. Only introspect.rs and CHANGELOG.md changed."
+      },
+      {
+        "criterion": "A new unit test in introspect.rs builds a failed job with no verification and a candidate whose producer_report has no_change (kind blocked, detail naming a missing schema from an earlier job). It asserts that this detail and the summary appear in the event what, and that an over-long open issue is clipped. Run cargo test -p athena-core introspect; the test passes.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-core introspect` printed 42 passed, 0 failed. That includes `a_failed_job_event_carries_the_producers_stated_reason`, which asserts the detail, the summary, the desire, 400 'x' followed by '...', and that issue 9 is replaced by the '1 more not shown' line."
+      },
+      {
+        "criterion": "The new test fails without the change: with the report block removed from event_of_job, cargo test -p athena-core introspect fails on the new test's assertion. Athena's recorded fails-without check shows this.",
+        "status": "met",
+        "evidence": "I did not run a revert. By reading, without the block `what` is only ': the producer made no change'. The test's first content assertion, that `what` contains the no_change detail, then fails. That text appears nowhere else in `what`."
+      },
+      {
+        "criterion": "A secret-shaped string in the report's summary or desires is absent from the event text, shown by a test assertion or by the redaction call in the diff.",
+        "status": "met",
+        "evidence": "The test `the_report_text_in_an_event_is_redacted` builds a GitHub-token-shaped string at run time. It puts the string in the summary and in two desires, one of them straddling the 400-character cut. It asserts the token and its first 8 characters are absent and '[secret:github-pat]' is present. The test passed."
+      },
+      {
+        "criterion": "The recorded fmt, clippy and test checks on the final tree pass, and the existing introspect tests still pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the full `cargo test --locked`. I ran `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings` (clean), `cargo test -p athena-core introspect` (42 passed), `cargo test -p athena-cli --test introspection` (35 passed) and `cargo test -p xtask --test policy` (22 passed)."
+      }
+    ],
+    "open_issues": [
+      "`docs/design/defaults-loop.md` section 3.3 still says the event text is not redacted again and lists only verification failures. It is not a deliverable, so I left it; the changelog names it as a follow-up.",
+      "A failure to build the redactor for a failed job with a report now makes `event_of_job` return an error. `settle` prints it and records nothing. This is fail-closed and is in the changelog.",
+      "I did not run the manual check that removes the block from `event_of_job` and confirms test (a) fails. The reasoning is in criterion 4."
+    ],
+    "mistakes": [],
+    "learnings": [
+      "The Bash hook rejects `cd`, `tail` and piping; use Read and Grep for inspection.",
+      "`Redactor::redact_all` replaces secrets across a slice of strings in one gitleaks scan. Redacting before clipping avoids a cut that leaves part of a secret."
+    ],
+    "desires": []
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-153708-4ptf",
+  "at": "2026-12-15T15:37:08.274606673Z",
+  "trigger": "intervention",
+  "job": "20261215-072127-qat6",
+  "intervention": "20261215-153701-w6y9",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "After job 20261215-072127-qat6 landed as commit 4f5c16af5, Athena rebuilt the local the person running Athena/next5 branch on the merged commit. Its own push then failed with HTTP 403. The local branch ended up 4 commits ahead and 2859 behind the remote. The the person running Athena merged origin/the person running Athena/next5 back into the branch by hand. They kept the landed docs/decisions.md on the one conflict, checked that crates and docs matched the landed commit, and pushed.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "The landing combines two defects that the earlier cases showed separately. It rebuilds or resets the local branch onto main's merge commit without keeping the pushed history as an ancestor. It also treats the push as a final step with no preflight of write permission, no retry and no pending-push state. A 403 therefore leaves the branch diverged from the remote (4 ahead, 2859 behind) and still recorded as landed. Both earlier fixes were manual, so Athena's behavior never changed. This is now the third 403 landing push in a row.",
+  "other_causes": [
+    "Nothing detects an expired or insufficient push grant before landing begins.",
+    "The rebuilt branch loses the pushed records history, so the push cannot succeed even with a working credential unless the histories are merged first.",
+    "Nothing surfaces a repeated 403 as a permission problem, so each one is handled as a one-off."
+  ],
+  "open_hypotheses": [
+    "The 403 may come from a missing or expired credential grant. The fields do not say.",
+    "The 403 may come from branch protection that refuses non-fast-forward pushes. The fields do not say.",
+    "The one docs/decisions.md conflict may have come from the landed change itself or from the rebuild. The fields do not say."
+  ],
+  "contradictions": [
+    "The event's own fields give no 403 cause, so a permission cause for this case is inferred from earlier cases and not confirmed.",
+    "The earlier 403 cases involved a branch that was only unpushed. This case also has a diverged history, so it combines the 403 class with the branch-reset class."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Make landing safe to push in three steps. First, before landing, check that the credential can write to the working branch and delete the CI branch, and stop with a clear permission message if it cannot. Second, when finishing, rebuild the local branch so that the pushed branch tip is an ancestor, for example by merging main's commit into the branch and not resetting to it. Third, record a push failure as a landing pending a push, with a retry command that reports the state, and do not mark the job as cleanly landed until the push succeeds. Add tests that simulate a 403 push and a diverged remote, and confirm the branch can be pushed afterwards.",
+  "proposed_request": "Make `athena land` and drain finish a landing safely when the push to the working branch fails. 1. Before landing, check that the credential can push to the working branch and delete the CI branch. If it cannot, stop the landing before any merge and print which permission is missing. 2. After the merge, update the local working branch so the remote branch tip, including the records history, stays an ancestor of the local tip. Do not reset it onto main's merge or squash commit. 3. If the push still fails, for example with HTTP 403, record the landing as pending a push. Retry it with a command that reports the state, and show it in `athena status`. Do not report the job as fully landed until the push succeeds, and stop the drain with a message that names the permission problem. Acceptance: tests with a fake remote cover (a) a 403 push leaving the landing pending and the branch pushable once the permission returns, (b) a remote with extra history that the local branch keeps as an ancestor, and (c) a preflight refusal when the push permission is missing. Add a CHANGELOG.md entry and amend any decisions in docs/decisions.md that describe the landing reset.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.141572,
+    "input_tokens": 2,
+    "output_tokens": 1694
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [
+    "20261215-093214-tntj",
+    "20261215-050305-e5fm",
+    "20261214-193117-emw4",
+    "20261214-110333-e67n",
+    "20261214-001055-25sm"
+  ],
+  "from_jev": false
+}

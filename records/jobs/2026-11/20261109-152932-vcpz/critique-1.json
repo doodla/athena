@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-152932-vcpz",
+  "round": 1,
+  "at": "2026-12-15T18:53:26.150374764Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Decision 5 says no_change_reason copies the no_change detail only partly into the outcome reason. It copies the whole trimmed detail.",
+      "evidence": "no_change_reason formats `the producer made no change; it reported {kind}: {detail}` with the full trimmed detail. So in production, a Failed job whose report has no_change will show the detail twice in `what`: once in the reason and once in the new block. The block adds new information mainly in two cases: when no_change is empty (the `Some(_)` arm, line 44), and when there are report gaps ('the report is kept in ...', lines 47-51). The gaps case matches the request's 'the outcome reason only points to the producer report'. Fix: Correct the rationale in decision 5 and in the CHANGELOG text: the block's value is the summary, open issues and desires, and the no_change detail when the reason only points to the kept report. Optionally, leave out the no_change line when outcome.reason already contains that detail, or accept the duplicate and say so.",
+      "location": "Plan decision 5; crates/athena-core/src/run/candidate.rs:29-43",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The test fixture's outcome reason, 'the producer made no change', is not a string production writes.",
+      "evidence": "no_change_reason (candidate.rs:29-53) always writes 'the producer made no change; it reported …', '… and reported no reason: …' or '… and gave no report, so no reason is recorded', and may add the report-gaps suffix. The plan's fixture reason matches none of these. The test still fails without the change, but it does not mirror the failure the request describes. Fix: Use a realistic reason, for example the `Some(_)` arm text with the gaps suffix ('…the report is kept in <job>/…'). Keep the stop reason only in the report's summary and no_change detail, so the fails-without check still holds and the fixture matches the incident.",
+      "location": "Plan step 3/4, demonstration for criteria 3 and 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The cli dependents entry says no assertion reads the event's `what` and that Failed jobs there hold producer_report None. Both claims are inaccurate.",
+      "evidence": "the_prompt_for_a_rejected_job_names_the_unmet_criterion_and_the_major_finding reads prompt[\"event\"][\"what\"] (line 455) and asserts !what.contains(\"Failed checks\") (line 470). That job is Rejected, so it gets no block. a_failed_job_is_introspected (474) runs a full job through setup, so its Failed candidate can hold a real producer report. The new block and the redactor build then run in that test. It asserts only the record's status, so it should still pass, given the athena.toml committed by setup and the gitleaks binary that introspect already needs. Fix: Correct the dependents entry. Name a_failed_job_is_introspected as the cli test that exercises the new block end to end, and the Rejected prompt test as the one that pins the unchanged Rejected `what`.",
+      "location": "Plan Dependents, 'event text for failed jobs in the cli tests'; crates/athena-cli/tests/introspection.rs:455-470, 474-494",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan changes the code where the fault starts. In event_of_job (introspect.rs:1579-1620), `what` today is built only from the title, the outcome reason and failure_details. The plan adds a report block only for Failed jobs, using the existing clip, TEXT_CAP, DETAIL_CAP and more helpers (lines 945-1064) and the production redactor (`Athena::redactor`, lib.rs:284, through `JobConfig::at`, the same calls `introspect` makes at 1668-1669). It redacts before it clips, which redact_all (redact.rs:54-76) supports. The test fixture (athena_with_candidate, 2202-2265) does hard-code a Rejected outcome and commits no athena.toml, as the plan says, so the parameterised fixture and the lazy redactor are both needed. The include_str and run-time token forms exist at reading.rs:1635-1636 and 2262-2266, and redact.rs:96 confirms the `[secret:github-pat]` placeholder. Each demonstration names a real seam (event_of_job, reached through a committed-records fixture) and would fail without the change. Only small inaccuracies remain. The plan understates how much of the no_change detail already reaches the outcome reason. Its test fixture uses an outcome reason that production never writes. And its cli dependents entry misdescribes which failed jobs there hold a report. None of these leaves a criterion unshown, so the findings are minor."
+}
