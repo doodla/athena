@@ -145,6 +145,15 @@
 //!   job that a retry already names is not listed again. A job whose process is still running is never listed.
 //!   A job held for low disk space after its candidate was built (see "Low disk holds a job") is listed the
 //!   same way, so the next pass resumes it with no one running `athena retry`.
+//! - **A detached worker that dies leaves an interrupted job.** `athena ask --yes`, `retry --yes`, `go` and
+//!   the other commands that run a job start it in a detached worker (`wiring::start_worker`), which registers
+//!   its own process group as the job's worker while it runs. A worker that is killed, or lost with its
+//!   container, leaves the job dispatched with no process and its kept candidate; the pass reaps the registry
+//!   first, so the dead worker's entry is gone and the job is listed as interrupted and resumed from that
+//!   candidate with no one running `athena retry`. A job whose worker is still alive is not listed, not as
+//!   queued work and not as approved work either: the queue skips every job that has a process working on it.
+//!   The drain process itself is not supervised: if it is lost, the next `athena drain` or `athena retry`
+//!   picks the work up.
 //! - **The in-flight table.** The real steps keep a local file, `in-flight.json` in the state directory, with
 //!   one row per job being worked: job id, stage and worktree ([`InFlight`]). The stage is reported by the run
 //!   itself where it enters a stage (`athena_core::state::StageSink`, called by `Athena::go_with_stages`):
@@ -4795,20 +4804,23 @@ impl Steps for RealSteps<'_> {
             read: w.read,
             interrupted: false,
         };
+        // The registry is cleaned first, so a job whose process is gone (a worker that was killed, a restart)
+        // counts as interrupted, and a job that has a process working on it is not listed again.
+        self.athena.state.registry().reap();
         let mut items: Vec<Item> = steward::approved_work(&records)
             .into_iter()
             .map(item)
+            .filter(|i| !self.athena.running(&i.job))
             .collect();
         // A job a work decision approved can also sit on a drained channel: it is listed once.
         let queued: Vec<Item> = steward::queued_work(&records)
             .into_iter()
             .map(item)
             .filter(|i| !items.iter().any(|a| a.job == i.job))
+            .filter(|i| !self.athena.running(&i.job))
             .collect();
         items.extend(queued);
-        // A job a restart interrupted is worked by retrying it. The registry is cleaned first, so a job whose
-        // process is gone counts as interrupted.
-        self.athena.state.registry().reap();
+        // A job a restart interrupted is worked by retrying it.
         items.extend(
             steward::interrupted_work(&records, &|j| self.athena.running(j))
                 .into_iter()
