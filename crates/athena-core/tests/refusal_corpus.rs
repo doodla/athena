@@ -3839,6 +3839,334 @@ mod plan_side {
         assert_eq!(plan_mismatches(&wrong).len(), 2);
     }
 
+    // The matching and refusal rule check (`rule_findings`, called from `plan_findings`): a plan for a reading
+    // that declares a share above 0% of newly refused readings, or whose plan names `refusal_corpus`, must
+    // name a real input (a job id or a shipped file path with a directory) with the rule firing on it in a
+    // demonstration, and a concrete enforcement point that is not left unwired. It refuses more plans:
+    // expected 5% of newly refused plans (the reading's estimate, not a measurement); the higher refusal
+    // rate is intended, because those plans cost critic rounds on a rule never run on a real input. The
+    // sources are this request (job 20261108-220313-xxt2), the corpus wording of the rules above, and the
+    // synthetic fixtures the check must not accept.
+
+    /// What `plan_findings` must do with a rule case: no finding, or exactly one major Athena finding at the
+    /// location whose summary holds the text.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RuleExpected {
+        Accept,
+        Refuse(&'static str, &'static str),
+    }
+
+    struct RuleCase {
+        id: &'static str,
+        source: &'static str,
+        criterion: &'static str,
+        approach: &'static str,
+        observes: &'static str,
+        command: &'static str,
+        steps: &'static [&'static str],
+        expected: RuleExpected,
+    }
+
+    const DECLARED_RULE: &str = "the check refuses a plan; expected 5% of newly refused readings";
+    const WIRED_STEP: &str = "enforced in admission.rs plan_findings, called from planning.rs";
+    const REAL_INPUT: &str =
+        "job 20261025-055626-er96 is refused by the rule when it is run on the request";
+
+    fn rule_cases() -> Vec<RuleCase> {
+        let request = "this request, job 20261108-220313-xxt2";
+        let refuse_input =
+            RuleExpected::Refuse("real input", "no demonstration names a real input");
+        let refuse_wiring =
+            RuleExpected::Refuse("enforcement point", "no concrete enforcement point");
+        let case = |id, source, criterion, observes, steps| RuleCase {
+            id,
+            source,
+            criterion,
+            approach: "Approach.",
+            observes,
+            command: "cargo test",
+            steps,
+            expected: RuleExpected::Accept,
+        };
+        vec![
+            // Trigger forms.
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-declared-no-real-input",
+                    request,
+                    DECLARED_RULE,
+                    "the rule is read",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-declared-wrapped-share",
+                    "wording of the declaration in this table's header, wrapped over two lines",
+                    "the check refuses a plan; expected 5%\n of newly refused readings",
+                    "the rule is read",
+                    &[WIRED_STEP],
+                )
+            },
+            case(
+                "rule-declared-zero-percent",
+                "a job that adds no refusal rule declares 0% (decisions.md)",
+                "the check reports; expected 0% of newly refused readings",
+                "the rule is read",
+                &[],
+            ),
+            case(
+                "rule-status-refusal-count-no-trigger",
+                "a reporting job: status lists each rule with its refusal count; it adds no rule",
+                "status lists each rule with its refusal count",
+                "the rule is read",
+                &[],
+            ),
+            case(
+                "rule-seam-wording-no-trigger",
+                "the seam rule's own wording in admission.rs tests",
+                "planning refuses a plan with no seam",
+                "the rule is read",
+                &[],
+            ),
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-seam-wording-declared",
+                    "the seam rule's wording with a declared share",
+                    "planning refuses a plan with no seam; expected 5% of newly refused readings",
+                    "the rule is read",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                approach: "Map each form to a refusal_corpus case.",
+                expected: refuse_input,
+                ..case(
+                    "rule-plan-names-corpus",
+                    "the planner brief's corpus rule",
+                    "planning refuses a plan with no seam",
+                    "the rule is read",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                command: "cargo test -p athena-core --test refusal_corpus",
+                ..case(
+                    "rule-corpus-only-in-command",
+                    "a plan that runs the corpus as a regression",
+                    "planning refuses a plan with no seam",
+                    "the rule is read",
+                    &[],
+                )
+            },
+            // Real-input forms.
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-synthetic-athena-toml",
+                    "a seeded fixture: a bare athena.toml with an ssh remote",
+                    DECLARED_RULE,
+                    "a seeded athena.toml with an ssh remote is refused",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-synthetic-changelog",
+                    "a bare file name, not a shipped path",
+                    DECLARED_RULE,
+                    "the output matches CHANGELOG.md",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-generic-words-only",
+                    "generic words that name no input",
+                    DECLARED_RULE,
+                    "the incident proposal is refused",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-input-without-firing",
+                    "a shipped path that is only read",
+                    DECLARED_RULE,
+                    "crates/athena-context/prompts/verifier.md is read",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                expected: refuse_input,
+                ..case(
+                    "rule-firing-without-input",
+                    "a firing word with no input",
+                    DECLARED_RULE,
+                    "the rule fires",
+                    &[WIRED_STEP],
+                )
+            },
+            RuleCase {
+                expected: refuse_input,
+                command: "cargo test crates/athena-context/prompts/verifier.md refused",
+                ..case(
+                    "rule-path-only-in-command",
+                    "the command is not read for a real input",
+                    DECLARED_RULE,
+                    "the rule is read",
+                    &[WIRED_STEP],
+                )
+            },
+            case(
+                "rule-complete-job-id",
+                "job 20261025-055626-er96, the risks rule's source",
+                DECLARED_RULE,
+                REAL_INPUT,
+                &[WIRED_STEP],
+            ),
+            case(
+                "rule-complete-shipped-path",
+                "a shipped verifier.md, named by its path",
+                DECLARED_RULE,
+                "crates/athena-context/prompts/verifier.md:3 is refused by the check",
+                &[WIRED_STEP],
+            ),
+            // Enforcement-point forms.
+            RuleCase {
+                expected: refuse_wiring,
+                ..case(
+                    "rule-no-enforcement-point",
+                    request,
+                    DECLARED_RULE,
+                    REAL_INPUT,
+                    &["Add the rule."],
+                )
+            },
+            RuleCase {
+                expected: refuse_wiring,
+                ..case(
+                    "rule-path-without-wiring",
+                    request,
+                    DECLARED_RULE,
+                    REAL_INPUT,
+                    &["Edit admission.rs to add the rule."],
+                )
+            },
+            RuleCase {
+                expected: refuse_wiring,
+                ..case(
+                    "rule-left-unwired",
+                    request,
+                    DECLARED_RULE,
+                    REAL_INPUT,
+                    &[WIRED_STEP, "The rule is left unwired."],
+                )
+            },
+            case(
+                "rule-not-left-unwired",
+                request,
+                DECLARED_RULE,
+                REAL_INPUT,
+                &[WIRED_STEP, "The rule must not be left unwired."],
+            ),
+            case(
+                "rule-no-caller-description",
+                request,
+                DECLARED_RULE,
+                REAL_INPUT,
+                &[WIRED_STEP, "The helper has no caller outside admission.rs"],
+            ),
+        ]
+    }
+
+    fn rule_plan_for(case: &RuleCase) -> (athena_data::records::Reading, JobPlan) {
+        let mut reading = super::base_reading("");
+        reading.acceptance_criteria = vec![Criterion {
+            text: case.criterion.into(),
+            kind: CriterionKind::Content,
+        }];
+        let mut plan = plan_for(vec![entry(
+            "recorded exit code",
+            "verify.rs judge",
+            Some("cargo test -p athena-core verify"),
+            None,
+        )]);
+        plan.approach = case.approach.into();
+        plan.steps = case.steps.iter().map(|s| s.to_string()).collect();
+        plan.demonstrations[0].observes = case.observes.into();
+        plan.demonstrations[0].command = case.command.into();
+        (reading, plan)
+    }
+
+    /// The rule cases that fail their expectation, each as a line naming the case and its source.
+    fn rule_mismatches(cases: &[RuleCase]) -> Vec<String> {
+        let verifier = Policy {
+            role: Role::Verifier,
+            root: std::path::PathBuf::from("."),
+            commands: Default::default(),
+            writes: false,
+            evidence: None,
+        };
+        let mut found = Vec::new();
+        for c in cases {
+            let (reading, plan) = rule_plan_for(c);
+            let got = plan_findings(&plan, &reading, &verifier, &|_| false);
+            let ok = match c.expected {
+                RuleExpected::Accept => got.is_empty(),
+                RuleExpected::Refuse(location, text) => {
+                    got.len() == 1
+                        && got[0].severity == Severity::Major
+                        && got[0].source == FindingSource::Athena
+                        && got[0].location.as_deref() == Some(location)
+                        && got[0].summary.contains(text)
+                }
+            };
+            if !ok {
+                found.push(format!(
+                    "{} ({}): expected {:?}, got {got:?}",
+                    c.id, c.source, c.expected
+                ));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn rule_cases_get_the_expected_outcome() {
+        let cases = rule_cases();
+        let ids: std::collections::BTreeSet<&str> = cases.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), cases.len(), "rule case ids are unique");
+        assert!(
+            cases.iter().any(|c| c.expected == RuleExpected::Accept)
+                && cases
+                    .iter()
+                    .any(|c| matches!(c.expected, RuleExpected::Refuse(..))),
+            "the table holds accepted and refused plans"
+        );
+        let mismatches = rule_mismatches(&cases);
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn a_rule_case_that_expects_the_wrong_outcome_is_reported() {
+        let mut wrong = rule_cases();
+        wrong.retain(|c| matches!(c.id, "rule-complete-job-id" | "rule-declared-no-real-input"));
+        for c in &mut wrong {
+            c.expected = match c.expected {
+                RuleExpected::Accept => RuleExpected::Refuse("real input", "no demonstration"),
+                RuleExpected::Refuse(..) => RuleExpected::Accept,
+            };
+        }
+        assert_eq!(rule_mismatches(&wrong).len(), 2);
+    }
+
     // The open-questions rule: only a `User:` or `Host:` question stays open, and one that says the code
     // answers it is refused. It refuses more plans; expected 5% of newly refused plans (the reading's
     // estimate, not a measurement); the higher refusal rate is intended, because those plans spent critic

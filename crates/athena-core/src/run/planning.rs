@@ -496,7 +496,9 @@ impl Athena {
         // reading the code settles never costs a critic round. They also refuse a risk or a dependent that
         // defers the search for callers and tests to the producer, and an open question about whether
         // existing tests break or what a named function does on its failure or retry path, so impact the
-        // planner can find by searching is never left open.
+        // planner can find by searching is never left open. For a reading or plan that adds a rule matching
+        // text or refusing an input, they also require a demonstration that names a real input with the rule
+        // firing on it, and a concrete enforcement point that is not left unwired.
         let athena_findings = plan_findings(
             &plan,
             ctx.reading,
