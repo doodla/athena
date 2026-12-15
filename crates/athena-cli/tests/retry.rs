@@ -1408,3 +1408,207 @@ fn retrying_a_login_expiry_stop_resumes_from_the_kept_work() {
     );
     assert!(athena.check_history().unwrap().violations.is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// The retry preview: how the earlier attempt stopped, the mode and the cost range, before any paid stage.
+
+/// Wraps `script` so that every model call is counted and logged as `model:<role>` in `log`.
+fn counted(script: Script, log: Arc<Mutex<Vec<String>>>) -> (Script, Arc<Mutex<usize>>) {
+    let calls = Arc::new(Mutex::new(0usize));
+    let seen = calls.clone();
+    let wrapped: Script = Box::new(move |spec| {
+        *seen.lock().unwrap() += 1;
+        log.lock().unwrap().push(format!("model:{:?}", spec.role));
+        script(spec)
+    });
+    (wrapped, calls)
+}
+
+/// A UI that logs every line as `ui:<line>` in the same log as the model calls.
+struct Logged(Arc<Mutex<Vec<String>>>);
+
+impl athena_core::Ui for Logged {
+    fn line(&self, text: &str) {
+        self.0.lock().unwrap().push(format!("ui:{text}"));
+    }
+}
+
+/// Runs `athena retry <job> --dry-run` as the command does (the preview, then its display) and checks that
+/// no model was called. Returns the preview and the text printed.
+fn dry_run(
+    athena: &Athena,
+    job: &str,
+    calls: &Arc<Mutex<usize>>,
+) -> (athena_core::reading::RetryPreview, String) {
+    let before = *calls.lock().unwrap();
+    let preview = athena.retry_preview(job, &Lines::default()).unwrap();
+    assert_eq!(*calls.lock().unwrap(), before, "a dry run calls no model");
+    let printed = athena_cli::display::retry_preview(&preview);
+    (preview, printed)
+}
+
+fn outcome_reason(fx: &Fixture, job: &str) -> String {
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    records.jobs[job].outcome.as_ref().unwrap().reason.clone()
+}
+
+#[test]
+fn a_dry_run_of_a_stale_job_prints_the_merge_mode_and_the_stop_reason_and_calls_no_model() {
+    let fx = Fixture::new();
+    let scenario = Scenario {
+        during_verification: Some(commit_a_hand_edit_once(fx.root())),
+        ..Scenario::default()
+    };
+    let (script, calls) = counted(scenario.script(), Arc::default());
+    let athena = fx.athena(script);
+    let job = athena
+        .ask("add a greeting", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    assert_eq!(run_retry(&athena, &job).state, OutcomeState::Stale);
+    let (preview, printed) = dry_run(&athena, &job, &calls);
+    assert_eq!(preview.mode, athena_core::reading::RetryMode::MergeStale);
+    assert!(printed.contains("stopped    job"), "{printed}");
+    assert!(printed.contains("stale:"), "{printed}");
+    assert!(printed.contains(&outcome_reason(&fx, &job)), "{printed}");
+    assert!(
+        printed.contains("merge the stale candidate onto the branch tip"),
+        "{printed}"
+    );
+    assert!(printed.contains("no cost estimate"), "{printed}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.request_jobs().len(), 1, "a dry run records nothing");
+}
+
+#[test]
+fn a_dry_run_of_a_content_only_rejection_prints_the_build_on_rejected_mode_and_calls_no_model() {
+    let fx = Fixture::new();
+    let (script, _, _) = two_phases(first_attempt(verdict_unmet(&[1])), second_attempt());
+    let (script, calls) = counted(script, Arc::default());
+    let athena = fx.athena(script);
+    let job = athena
+        .ask("add a greeting", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    assert_eq!(run_retry(&athena, &job).state, OutcomeState::Rejected);
+    let (preview, printed) = dry_run(&athena, &job, &calls);
+    assert_eq!(
+        preview.mode,
+        athena_core::reading::RetryMode::BuildOnRejected
+    );
+    assert!(printed.contains("rejected:"), "{printed}");
+    assert!(printed.contains(&outcome_reason(&fx, &job)), "{printed}");
+    assert!(
+        printed.contains("build on the rejected candidate and fix only the findings"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_dry_run_of_an_unmet_behavior_criterion_prints_the_start_over_mode_and_calls_no_model() {
+    let fx = Fixture::new();
+    let (script, _, _) = two_phases(first_attempt(verdict_unmet(&[2])), second_attempt());
+    let (script, calls) = counted(script, Arc::default());
+    let athena = fx.athena(script);
+    let job = athena
+        .ask("add a greeting", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    assert_eq!(run_retry(&athena, &job).state, OutcomeState::Rejected);
+    let (preview, printed) = dry_run(&athena, &job, &calls);
+    assert_eq!(preview.mode, athena_core::reading::RetryMode::StartOver);
+    assert!(printed.contains("rejected:"), "{printed}");
+    assert!(printed.contains("start over from the base"), "{printed}");
+    assert!(!printed.contains("rejected candidate"), "{printed}");
+}
+
+#[test]
+fn a_job_that_failed_with_no_candidate_and_no_verification_starts_over_from_the_base() {
+    // The shape of the records of job 20261028-065911-m6m5: it failed before the verifier, with no
+    // verification and no candidate kept. The retry must say it starts over, not that kept work is reused.
+    let fx = Fixture::new();
+    let idle = Scenario {
+        edits: vec![],
+        ..Scenario::default()
+    };
+    let (script, calls) = counted(idle.script(), Arc::default());
+    let athena = fx.athena(script);
+    let job = athena
+        .ask("add a greeting", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    assert_eq!(run_retry(&athena, &job).state, OutcomeState::Failed);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(records.jobs[&job].verification.is_none());
+    let (preview, printed) = dry_run(&athena, &job, &calls);
+    assert_eq!(preview.mode, athena_core::reading::RetryMode::StartOver);
+    assert!(printed.contains("failed:"), "{printed}");
+    assert!(printed.contains("start over from the base"), "{printed}");
+    assert!(!printed.contains("kept candidate"), "{printed}");
+    assert!(!printed.contains("merge the stale"), "{printed}");
+}
+
+#[test]
+fn a_retry_prints_the_stop_reason_mode_and_cost_before_its_first_model_call() {
+    let fx = Fixture::new();
+    let (script, _, _) = two_phases(first_attempt(verdict_unmet(&[1])), second_attempt());
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (script, _) = counted(script, log.clone());
+    let athena = fx.athena(script);
+    let job = athena
+        .ask("add a greeting", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    assert_eq!(run_retry(&athena, &job).state, OutcomeState::Rejected);
+    log.lock().unwrap().clear();
+    athena.retry(&job, &Logged(log.clone())).unwrap();
+    let log = log.lock().unwrap().clone();
+    let at = |needle: &str| {
+        log.iter()
+            .position(|l| l.starts_with(needle))
+            .unwrap_or_else(|| panic!("{needle:?} missing from {log:#?}"))
+    };
+    let first_model = at("model:");
+    for needle in ["ui:stopped    job", "ui:mode       ", "ui:cost       "] {
+        assert!(at(needle) < first_model, "{needle:?} came late: {log:#?}");
+    }
+    assert!(
+        log[at("ui:mode")].contains("build on the rejected candidate"),
+        "{log:#?}"
+    );
+}
+
+#[test]
+fn the_cost_range_of_a_mode_comes_from_earlier_retries_of_that_mode_only() {
+    // One content-only rejection is retried and the retry runs, so build-on-rejected has one sample (its
+    // recorded spend); no start-over retry exists, so that mode has no estimate.
+    let fx = Fixture::new();
+    let (script, _, _) = two_phases(first_attempt(verdict_unmet(&[1])), second_attempt());
+    let athena = fx.athena(script);
+    let (_, again) = reject_then_ask_again(&athena, "add a greeting");
+    run_retry(&athena, &again);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let spent = records.jobs[&again].spent_usd();
+    let none = athena_data::JobId::parse("20261101-000000-abcd").unwrap();
+    let range = athena_core::reading::retry_cost_range(
+        &records,
+        athena_core::reading::RetryMode::BuildOnRejected,
+        &none,
+    )
+    .expect("one earlier retry of this mode ran");
+    assert_eq!((range.samples, range.low, range.high), (1, spent, spent));
+    assert!(
+        athena_core::reading::retry_cost_range(
+            &records,
+            athena_core::reading::RetryMode::StartOver,
+            &none,
+        )
+        .is_none(),
+        "no start-over retry is recorded"
+    );
+}

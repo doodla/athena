@@ -549,6 +549,13 @@ pub fn audit_report(
     out
 }
 
+/// What `athena retry <job> --dry-run` prints: the stop reason, the mode and the cost range.
+pub fn retry_preview(preview: &athena_core::reading::RetryPreview) -> String {
+    let mut out = preview.lines().join("\n");
+    out.push_str("\ndry run    no model was called and nothing was recorded\n");
+    out
+}
+
 pub fn queued(job: &str, commit: &str) -> String {
     format!(
         "queued     {job} · {} (nothing read, no model called)\nnext       athena go {job}   # reads it, then asks to run it\n",

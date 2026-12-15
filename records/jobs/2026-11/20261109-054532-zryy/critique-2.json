@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-054532-zryy",
+  "round": 2,
+  "at": "2026-12-15T14:24:51.17234255Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "`guard_hand_command` runs git discovery and `common_dir()?` before it checks whether the command is exempt. Every exempt command therefore pays for that work, including `athena hook`, which agents run on each tool call. An exempt command can also now fail on a git error it never hit before.",
+      "evidence": "In step 5, `guard_hand_command` calls `Git::discover` and `git.common_dir()?` before `refuse_during_landing` returns Ok for exempt commands. The plan exempts `Hook` (main.rs:1182-1184), which agent hook strings call (claude.rs:149, steward.rs:123). A `common_dir()` error is passed up with `?`, so an exempt command such as `status`, `hook` or `check-reading` could exit 1 where it ran before. That breaks criterion 2 (behaves as before) for exempt commands. Fix: Call `writes_working_copy(&cli.command)` first and return Ok at once when it is None. Discover the repository only for guarded commands. Treat any discovery or `common_dir` error as 'not guarded' so `open` reports its usual error. Add an exempt command (for example `hook` or `check-reading` run outside a repository) to the main.rs classification test.",
+      "location": "Plan step 5 / Decision 3 (`guard_hand_command`: discover, then `StateDir::for_repository(&git.common_dir()?)`, then `refuse_during_landing`, which checks `writes_working_copy` first)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "In the sections it guards, the change turns a wait into a named refusal. It does not shorten any window in which an Athena command could change the copy under a landing. The plan says this, but the CHANGELOG should not suggest more protection than it gives.",
+      "evidence": "Every guarded write goes through `commit_records_in`, which takes `repository.lock` (commits.rs:261). The three sections that take the marker already hold that lock (close.rs:257, 557; land.rs:341). The 'kept moving' bails (close.rs:417, 601) can only be reached by writers that do not take the lock. The drain's `rebuild_if_due` (drain.rs:2856-2869) is serialized by an in-process mutex, not by the repository lock, and stays uncovered. Fix: Keep the CHANGELOG limit text the plan describes. Also state plainly that inside a landing the change replaces a silent wait with a refusal, and that the setup.sh rebuild is the follow-up that adds new protection.",
+      "location": "Decision 4 / Risks (first risk) / Criterion 6 demonstration",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves the one major finding from round 1. Every hand-run command that can write is now checked once, at process start, before it takes any marker. That covers Ask (including --later), Retry, Propose, Correct, AcceptProposal, ApproveWork, Go, Land, Drain, Plan and Start. Library paths never call the check, so a drain's own landings cannot be refused by their own marker. I checked the plan's claims against the snapshot and they hold. `run` is at main.rs:1050. `lock_repository` is at state.rs:138, the `job_lock_held` probe at 159-170, and both landing sections take the repository lock at close.rs:257 and 557. The `landed` lines are emitted while that lock is held, at close.rs:420 and 568. `resync_onto_merge` is at land.rs:340-368, and its line at 355 fires only on the rebuilt path. Its only production caller is `after_merge`, at gh/landing.rs:980. Drain workers are threads, not child `athena` processes: the only binary spawns are `reexec` (main.rs:749) and drain-restart (drain.rs:4492). The re-exec exemption matches `PidGuard::acquire` (drain.rs:4169). `drain_state`, `RealProcs` and `write_record` are public. The guard finds the state directory the same way `wiring::open` does (`StateDir::for_repository(common_dir)`), and `athena_agent::nested_marker` exists. The tests for the refusals check the child's exit code, a stderr that names the landing, and `timed_out`. They state that the clean-tree checks are regression guards only, which answers round-1 minors 4 and 5. Round-1 minors 2 (Start) and 3 (the drain's setup.sh rebuild is not covered; the limit is stated and a follow-up named) are answered. Two minor points remain: the order of work inside `guard_hand_command`, and the modest real gain from the change, which the plan already admits."
+}

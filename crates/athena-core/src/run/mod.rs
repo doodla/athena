@@ -201,7 +201,7 @@ impl LoopReplay {
 }
 
 /// A stopped job's kept candidate that a retry resumes from.
-struct ResumeSeed {
+pub(crate) struct ResumeSeed {
     job: JobId,
     mark: ResumeMark,
     /// True for a stale job's candidate: it is merged (three-way) onto the branch tip and the merged tree is
@@ -210,7 +210,7 @@ struct ResumeSeed {
 }
 
 /// What a retry of a stale job does with the candidate that job kept.
-enum StaleSeed {
+pub(crate) enum StaleSeed {
     /// The candidate merges cleanly onto the branch tip: it is re-checked and re-verified there, with no
     /// planner or producer run.
     Merge(Box<ResumeSeed>),
@@ -220,7 +220,7 @@ enum StaleSeed {
 
 /// A stale job's candidate that conflicts with the branch tip, and what the producer run that resolves it
 /// starts from.
-struct StaleConflict {
+pub(crate) struct StaleConflict {
     job: JobId,
     /// The paths git reported as conflicted.
     paths: Vec<String>,
@@ -535,7 +535,7 @@ impl Athena {
     /// blocking findings that cite only documentation files); the rejected candidate must
     /// still be in the repository; and the files agents see at `head` must be those the rejected job's base
     /// had (only `records/` differs), so that starting from the old candidate cannot undo later work.
-    fn tree_seed(
+    pub(crate) fn tree_seed(
         &self,
         records: &Records,
         request: &str,
@@ -562,7 +562,7 @@ impl Athena {
     /// ([`resumable_job`]); its resume mark must exist, and the candidate and base commits must still be in
     /// the repository; and the files agents see at `head` must be those the job's base had (only `records/`
     /// differs), so that resuming cannot undo later work. Otherwise `None`: the retry plans and produces.
-    fn resume_seed(
+    pub(crate) fn resume_seed(
         &self,
         records: &Records,
         request: &str,
@@ -602,7 +602,7 @@ impl Athena {
     /// [`StaleSeed::Merge`], a conflict is [`StaleSeed::Conflict`] with git's conflicted tree as the seed.
     /// Otherwise `None`: the retry starts from the base, as any retry does. The job's resume mark is not
     /// used: a job that goes stale has none, so the candidate is read from the job's `candidate` record.
-    fn stale_seed(
+    pub(crate) fn stale_seed(
         &self,
         records: &Records,
         request: &str,

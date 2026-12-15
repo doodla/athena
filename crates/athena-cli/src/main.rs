@@ -45,12 +45,21 @@ enum Command {
     },
     /// Try a rejected, failed, timed out, stale or interrupted job again, starting from its introspection
     /// record (the proposed next request, the cause and the prevention) and shown as `ask` shows a reading;
-    /// Enter runs it. A stale job keeps its verified candidate: the retry merges it onto the branch tip. A
-    /// clean merge is checked and verified again with no planner or producer run; a conflict starts a producer
-    /// from the conflicted merge. The retry starts from the base when the candidate cannot be merged (it is
-    /// gone, or the branch no longer holds its base).
+    /// Enter runs it. Before any model is called it prints how the earlier attempt stopped, the mode the retry
+    /// will use and a cost range from earlier retries of that mode. There are three modes. Merging a stale
+    /// candidate: a stale job keeps its verified candidate, and the retry merges it onto the branch tip; a clean
+    /// merge is checked and verified again with no planner or producer run, and a conflict starts a producer
+    /// from the conflicted merge. Building on the rejected candidate and fixing only the findings: a rejection
+    /// whose checks passed and whose unmet criteria or blocking findings are about documentation only starts
+    /// the producer from the rejected candidate while the base is unchanged. Starting over from the base: any
+    /// other job. The retry starts from the base when the candidate cannot be merged (it is gone, or the
+    /// branch no longer holds its base) or used (the base changed). A job that stopped for the environment
+    /// after its candidate was built resumes that candidate.
     Retry {
         job: String,
+        /// Print the stop reason, the mode and the cost range, then exit without calling any model.
+        #[arg(long)]
+        dry_run: bool,
         /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
         #[arg(long)]
         yes: bool,
@@ -1055,7 +1064,12 @@ fn run(cli: Cli) -> Result<u8> {
             later,
             json,
         } => commands::ask(request, yes, later, json),
-        Command::Retry { job, yes, json } => commands::retry(job, yes, json),
+        Command::Retry {
+            job,
+            dry_run,
+            yes,
+            json,
+        } => commands::retry(job, dry_run, yes, json),
         Command::Propose { json } => commands::propose(json),
         Command::ScoreJev { cut, derive, json } => commands::score_jev(cut, derive, json),
         Command::Review {
@@ -1488,6 +1502,31 @@ host rules: all required rules are in force
             assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
         }
         assert!(!help.contains("a rejected or failed job again"), "{help}");
+    }
+
+    #[test]
+    fn retry_help_names_all_three_modes_and_the_dry_run_flag() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("retry")
+            .expect("a retry subcommand")
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "Merging a stale candidate",
+            "Building on the rejected candidate and fixing only the findings",
+            "Starting over from the base",
+            "--dry-run",
+            "without calling any model",
+        ] {
+            assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
+        }
+        let parsed = Cli::try_parse_from(["athena", "retry", "j", "--dry-run"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Retry { dry_run: true, .. }
+        ));
     }
 
     /// The long help of `athena drain` as a person reads it.
