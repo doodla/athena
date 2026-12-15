@@ -1,0 +1,342 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261215-011137-q9sa",
+  "round": 1,
+  "at": "2026-12-15T09:46:08.722869924Z",
+  "invocation_seq": 2,
+  "approach": "Root cause: `athena ask --yes`, `retry --yes`, `accept-proposal --yes`, `approve-work --yes` and `go` all end in `go_and_report` (crates/athena-cli/src/main.rs:946), which calls `athena.go(...)` inside the launching process. The job lives only as long as that process. It leaves no worker for the process registry (crates/athena-agent/src/procs.rs:338-413) to track between agent calls, so a command time limit or a reclaimed container kills it with no custody record. The drain's pickup of interrupted jobs already exists (steward::interrupted_work, steward.rs:474; drain.rs:4809-4819), so only the start path is missing.\n\nFix, in the shared start path. `go_and_report` takes a start mode (`Wait` or `Detach`) and gains the one spawn site. For a job that will dispatch (state Proposed with a capability reading, or Blocked), `Detach` calls a new `wiring::start_worker`. That function builds the args `go <job> --worker <user|flag>` and calls the existing `wiring::spawn_detached` (own process group, log file, wiring.rs:70). The binary is `athena.athena_bin`, which `open` sets from `current_exe` (wiring.rs:178). If that path is gone after a rebuild, `installed_binary()` is the fallback. The parent then polls the worker log for the line `worker     started job <id> pid <pid>`, or for the worker's exit. It prints the job id, worker pid and log path, and returns 0.\n\nThe hidden `--worker` mode of `go` is the in-process run plus custody. The worker registers itself (`Registry::register(own pid as pgid, job, \"worker\")`) before it prints the started line. It unregisters when it ends, through a drop guard. Being registered for the whole job means `Athena::running` (status.rs:1096) is true for the full run, so `go_job`'s \"is running\" refusal (run/mod.rs:509-511) and `interrupted_work` stay correct between agent calls. If the worker is killed, its entry goes stale. `reap()` drops it, the job is Dispatched with no process, and the drain lists it as interrupted and retries it from the kept candidate. No new supervisor, record or data file is added.\n\nAll five commands that reach `show_proposal`/`go_and_report` get a `--wait` flag, which keeps today's in-process behaviour. The interactive Enter path in `prompt_loop` stays attended and in-process. A job that does not dispatch (Queued, Declined, Closed) takes the in-process path unchanged, so `go` on a queued job still reads it. A nested run without `ATHENA_SCRATCH_DIR` also stays in-process, because a worker could not find that run's private scratch copy. Tests prove it with the real binary under the existing nested marker plus `ATHENA_SCRATCH_DIR`, and a gated check holds the worker mid-run. Existing binary.rs `go` calls get `--wait`.",
+  "decisions": [
+    {
+      "choice": "One start function in the shared path (`go_and_report` with a `Start` mode) used by `ask --yes`, `retry --yes`, `accept-proposal --yes`, `approve-work --yes` and `go`; the only spawn site is `wiring::start_worker`.",
+      "reason": "All five commands reach `go_and_report` through `show_proposal` (main.rs:1015-1048) or `commands::go` (commands.rs:300-304), so the class is fixed once. `git diff` shows no spawn code in commands.rs.",
+      "rejected": [
+        {
+          "option": "Detach only inside `commands::retry` and `commands::ask`.",
+          "why": "This repairs the two instances named in the introspections and leaves `go`, `accept-proposal` and `approve-work` running in the caller."
+        },
+        {
+          "option": "A new supervisor process or custody record type.",
+          "why": "The registry and `spawn_detached` already give a process group, an owner pid and a job id (procs.rs:340-346), and the drain already resumes interrupted jobs. A new record would also touch records and gate code the brief puts out of scope."
+        }
+      ]
+    },
+    {
+      "choice": "The worker registers itself in the registry (own pid as pgid, owner = itself) and the parent never registers it.",
+      "reason": "`reap()` kills a group whose `owner_pid` is dead (procs.rs:406-408). An entry owned by the short-lived parent would get the worker killed the moment the caller exits. Self-registration also makes `running()` true for the whole job and goes stale if the worker is SIGKILLed, which is what `interrupted_work` needs.",
+      "rejected": [
+        {
+          "option": "The parent registers the worker's pgid.",
+          "why": "The owner is the parent, so `reap()` kills the worker after the caller ends, which defeats the fix."
+        },
+        {
+          "option": "Rely on the producer/checker group entries alone.",
+          "why": "Between agent calls the job has no entry, so `running(job)` is false and a drain could pick up a live job."
+        }
+      ]
+    },
+    {
+      "choice": "`--wait` (default off) on the five commands. `--yes` and `go` detach by default. Enter at the prompt and a nested run with no scratch dir stay in-process.",
+      "reason": "The reading accepted by the user makes detach the default for `--yes` runs. `go` shares the start function, so it detaches too. A job that is not about to dispatch has nothing long to detach.",
+      "rejected": [
+        {
+          "option": "An opt-in `--detach` flag.",
+          "why": "The failing callers are agents and time-limited commands that do not pass new flags, so an opt-in would leave the cause in place."
+        },
+        {
+          "option": "Detach inside a nested run with no scratch dir.",
+          "why": "The worker would copy a fresh scratch tree and not find the job; it would also outlive the job that is exercising Athena."
+        }
+      ]
+    },
+    {
+      "choice": "Parent confirms the start by polling the per-job log (`<state>/workers/<job>.log`) for the worker's started line, for up to 10 s. A worker that exits without printing it is an error (exit 1, log tail). A timeout with a live worker is reported as started with a note.",
+      "reason": "The `spawn_detached` doc says the caller must check that the worker started (wiring.rs:67-69). The log line, not a registry entry, is the signal, because a fast job can finish and unregister before the parent looks.",
+      "rejected": [
+        {
+          "option": "Poll the registry for an entry.",
+          "why": "A fast worker can close and unregister before the poll sees it, which looks the same as a failed start."
+        },
+        {
+          "option": "No check.",
+          "why": "A mistyped binary path or lock failure would print 'started' for a job that never ran."
+        }
+      ]
+    },
+    {
+      "choice": "Exit-by-exit table of the changed start stage (`start_job` Detach, and the worker). Each line is: exit, handler, state left, who reads it next.",
+      "reason": "success: `start_worker` returns the pid and the started line is seen. Left: job Proposed, then Dispatched in the worker, with a registry entry `<pgid>.json`. Read by `Athena::running` (status.rs:1096), `athena status`, `go_job` (run/mod.rs:509). Parent exit 0.\nspawn error: `spawn_detached` returns io::Error and `start_job` returns Err naming `athena go <job> --wait`. Left: job Proposed with its stored reading, no entry. Read by `queued_work` (steward.rs:408-447), so a drain runs it. Exit 1.\nworker exits before the started line: parent returns Err with the log tail (made `pub` from drain.rs:4451). Left: whatever `go` recorded; no entry because the guard unregisters. Exit 1.\ntimeout with a live worker: prints started plus a note. State as in success. Exit 0.\nnot dispatchable (Queued, Declined, Closed): the in-process `go_and_report` path runs unchanged, with its exit codes as at main.rs:946-979.\nworker finishes landed or rejected: the guard unregisters; `go` has already written the outcome record. Read by status and the drain. The exit code stays only in the log.\nworker `go` returns Err (held, locked, LowDisk, SlotWait, budget): the guard unregisters; the job stays as `go` left it. Read by `athena status` and the drain's `held` handling (drain.rs:5009-5013).\nworker killed (SIGKILL, container reclaim): no unregister; `reap()` (procs.rs:404-410) drops the stale entry. Left: Dispatched with no process, which `interrupted_work` lists. Read by drain.rs:4813 and `reclaim_interrupted` (drain.rs:4959). Needs a running drain; supervising the drain is out of scope.\nhold: `athena stop` signals the worker's group via `stop_all` (procs.rs:416-439), which ends as 'killed'. `hold` of a request is a plan item, not a worker exit.\ninterrupt (Ctrl-C of the parent): cannot reach the worker, which is in its own group (wiring.rs:92-95). Only the in-process `--wait` path is interruptible.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Add `--wait` to Ask, Retry, Go, AcceptProposal and ApproveWork, plus hidden `go --worker <user|flag>`. Give `go_and_report` a `Start` mode (Wait or Detach) with the detach branch, `show_proposal` a `wait` argument, and `prompt_loop` the `Wait` mode. Update the exit-code module doc.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "Pass `wait` and the worker mode through `ask`, `retry` and `go`. Add the worker entry that registers, prints the started line, runs the in-process `go` and unregisters.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/wiring.rs",
+      "action": "modify",
+      "purpose": "Add `start_worker` (the one spawn site over `spawn_detached`, binary choice, per-job log path, start check) and `register_worker` returning a drop guard. Add unit tests for the args and guard.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Add `started(job, pid, log)` text and a unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Module doc: a dead detached worker is an interrupted job that the drain resumes. Make `tail_lines` `pub`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Doc comment on `interrupted_work`: it names jobs whose registered worker died. No behavior change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/detached_worker.rs",
+      "action": "create",
+      "purpose": "Real-binary tests: detach with a live worker in another group, caller SIGKILL survival, worker kill then interrupted_work then drain resume, and `--wait`.",
+      "governance": false,
+      "exists": false
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Library test of the registered-worker guard: running while registered, interrupted once dead.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/binary.rs",
+      "action": "modify",
+      "purpose": "Add `--wait` to the two nested `go` calls so they keep testing the in-process path. This file is not in the expected deliverable list; the change is forced by the new default.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append one entry with a Provenance bullet: root cause, the detached tracked worker, and the introspections 20261026-104733-r58t and 20261215-011111-n8cw. No earlier entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One line under Unreleased for the detached worker and `--wait`.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read tests/common/mod.rs, tests/binary.rs:195-239 and tests/drain.rs:2594-2618, 6315-6407 for the fixtures to copy.",
+    "display.rs: add `started(job, pid, log) -> String` giving `started    job <id> · worker pid <pid> · log <path>` and `next       athena status <id>`, with a unit test.",
+    "wiring.rs: add `worker_log(state_root, job)` (`<state>/workers/<job>.log`). Add `start_worker(athena, job, accepted_by) -> Result<Worker{pid,log}>` that picks `athena.athena_bin` (falling back to `installed_binary()` when it no longer exists), builds `[\"go\", job, \"--worker\", \"user\"|\"flag\"]`, calls `spawn_detached` with cwd `athena.git.dir()`, then polls the log for the started line, for up to 10 s at 50 ms. It errors with the log tail if the pid is gone (`drain::RealProcs.start_marker`) without the line. Add `register_worker(athena, job) -> WorkerGuard` that calls `Registry::register(std::process::id() as i32, job, \"worker\")` and unregisters on drop. Add unit tests for the args and the guard.",
+    "drain.rs: make `tail_lines` `pub` and add the module-doc bullet on detached workers and interrupted pickup. steward.rs: doc comment on `interrupted_work`.",
+    "main.rs: add `wait: bool` (`--wait`) to Ask, Retry, Go, AcceptProposal and ApproveWork, and hidden `worker: Option<String>` to Go. Add `enum Start {Wait, Detach}`. Change `go_and_report(athena, job, accepted_by, json, start)`: for Detach, load records at head, resolve the job, and if it is Proposed with a capability reading (or Blocked) and the run is not nested-without-scratch, call `wiring::start_worker`. Print `display::started` or the JSON `{job, state:\"started\", worker_pid, log}` and return 0. Otherwise call the existing in-process body. `show_proposal` takes `wait`, passes `Detach` for `--yes` (or `Wait` with `--wait`), and `prompt_loop` passes `Wait`. Update the module doc on exit codes.",
+    "commands.rs: `ask`, `retry` and `go` take `wait`. `go` with `--worker <who>` calls `wiring::register_worker`, prints `worker     started job <id> pid <pid>` (stdout, flushed), runs `athena.go` in-process with the matching AcceptedBy, prints the result as today, and drops the guard. Update the dispatch in `run` (main.rs:1052-1093) for all five commands.",
+    "Remove no spawn code from drain.rs; confirm with grep that `spawn_detached` has exactly two callers (`wiring::start_worker` and drain.rs `Lifecycle::spawn`).",
+    "binary.rs: add `--wait` to the two `go` invocations.",
+    "retry.rs: add `a_registered_worker_keeps_a_job_running_and_a_dead_one_leaves_it_interrupted` using `Fixture::athena`, the `interrupted` helper and `wiring::register_worker`.",
+    "Write detached_worker.rs helpers: a gated config (replace the fmt check's `run` with the gate script, using an absolute gate directory), `nested_binary(fx, scratch)` with the nested env, `interrupted_in_scratch()` (ask, go detached, wait for `at-check`, `kill -KILL -- -<pgid>`, release), `pgrp_of(pid)` from /proc/<pid>/stat, `alive(pid)`, and `wait_for_closed(scratch, job)` with a 60 s cap.",
+    "Write the four tests (retry --yes detach, kill then interrupted_work then drain resume, caller-group SIGKILL survival, `--wait`). Copy the small `StubPage` and landing stub from tests/drain.rs. Assert the resumed job's recorded invocations hold no Producer or Planner role.",
+    "docs/decisions.md: append one entry (read the last entry first for the number and format) with a Provenance bullet citing job 20261215-011137-q9sa and introspections 20261026-104733-r58t and 20261215-011111-n8cw. State that no refusal rule is added, so no refused-share figure applies. Add the CHANGELOG.md line under Unreleased.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo test -p athena-cli --test detached_worker`, `cargo test -p athena-core` and `cargo test -p xtask`. Fix what fails."
+  ],
+  "risks": [
+    {
+      "risk": "The gated check may not run, or may run differently, in a nested run, so the worker is never held mid-run.",
+      "mitigation": "binary.rs:195-239 shows nested runs execute the repository's checks and land with the fake agents. The test waits for the gate file with a 60 s cap and fails, never hangs. The producer first runs the test and confirms `at-check` appears."
+    },
+    {
+      "risk": "Existing callers or scripts that read the exit code of `ask --yes` or `go` (0 landed, 2 not) see 0 at start.",
+      "mitigation": "Exit codes are documented in main.rs:3-5 and the doc is updated. `--wait` keeps the old codes. A search of tests found no binary caller other than binary.rs, which is updated."
+    },
+    {
+      "risk": "A worker killed by container reclaim is resumed only if a drain runs.",
+      "mitigation": "Supervising the drain is out of scope (brief). The job is left Dispatched with no process, so `athena status` shows 'interrupted' and `athena retry` works by hand. The decisions entry says so."
+    },
+    {
+      "risk": "Worker registration races with the parent: the job has no entry for a moment after the spawn.",
+      "mitigation": "The job is still Proposed then, so `interrupted_work` (which needs Dispatched) cannot list it. The worker registers before it prints the started line and before it calls `go`. The parent waits for that line."
+    },
+    {
+      "risk": "`kill` and /proc are Linux-specific in the tests.",
+      "mitigation": "System facts state a Linux host. The tests fail with a clear message, not skip, if `/bin/kill` or /proc is missing."
+    },
+    {
+      "risk": "Replacing the fmt check's `run` string in `test_config()` by text match could break if the string changes.",
+      "mitigation": "The test asserts the replacement happened (the config differs) before use."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "go_and_report signature and start behavior",
+      "dependent": "crates/athena-cli/src/main.rs `go_and_report` callers: `show_proposal` (main.rs:1027), `prompt_loop` (main.rs:1007) and `commands::go` (commands.rs:303)",
+      "kind": "code",
+      "test": "detached_worker.rs (ask --yes, retry --yes, go via the real binary). prompt_loop passes `Wait` explicitly, so Enter at a terminal stays in-process.",
+      "reason": null
+    },
+    {
+      "name": "show_proposal with yes=true",
+      "dependent": "crates/athena-cli/src/main.rs `show_proposal` callers: commands::ask (commands.rs:22), commands::retry (commands.rs:33), Command::AcceptProposal (main.rs:1073), Command::ApproveWork (main.rs:1079)",
+      "kind": "code",
+      "test": "detached_worker.rs for ask and retry. accept-proposal and approve-work take the same `wait` argument and the same function; the work_decisions.rs and proposals.rs binary tests run without `--yes` (grep of tests found no `--yes` use besides retry.rs help), so they never reach the new branch.",
+      "reason": null
+    },
+    {
+      "name": "go exit and output behavior",
+      "dependent": "crates/athena-cli/tests/binary.rs lines 169 and 220: `athena go <job>` expecting a synchronous result (exit 0 and a landing, or a low-disk refusal)",
+      "kind": "code",
+      "test": "binary.rs modified to pass `--wait`; `cargo test -p athena-cli --test binary` still asserts both outcomes.",
+      "reason": null
+    },
+    {
+      "name": "exit codes of ask --yes, retry --yes and go",
+      "dependent": "main.rs module doc, lines 3-5: 'for go, the job landed'",
+      "kind": "rule",
+      "test": null,
+      "reason": "A detached start exits 0 once the worker has started (a start failure exits 1); the job outcome is read from `athena status` or the log. The doc is updated in step 5. `--wait` keeps the old 0 landed and 2 not landed."
+    },
+    {
+      "name": "process registry entries (job, pgid, owner_pid, what)",
+      "dependent": "crates/athena-core/src/status.rs:1096 `Athena::running` and `state_name` (1100-1106); `go_job` Dispatched branch (run/mod.rs:509-527); `Athena::retry` refusal 'is running'",
+      "kind": "code",
+      "test": "retry.rs `a_registered_worker_keeps_a_job_running_and_a_dead_one_leaves_it_interrupted`, plus the existing retry.rs:534 `a_job_that_is_still_running_is_refused_by_retry` and retry.rs:1246.",
+      "reason": "A worker entry with what=\"worker\" is read only by job id and by `group_alive`/`process_alive`; `Entry` and `Registry::register` are not changed (procs.rs:373-383)."
+    },
+    {
+      "name": "registry reaping of worker entries",
+      "dependent": "crates/athena-agent/src/procs.rs `reap` (401-413) and `stop_all` (416-439)",
+      "kind": "code",
+      "test": "detached_worker.rs kill test (reap then `interrupted_work`).",
+      "reason": "The worker is its own owner and its own group leader. `reap` keeps a live worker and drops it when it is dead. `stop_all` (`athena stop`) now also terminates workers, which is the intended kill switch."
+    },
+    {
+      "name": "interrupted and queued job pickup",
+      "dependent": "crates/athena-core/src/steward.rs `interrupted_work` (474) and `queued_work` (408), called by drain.rs:4798-4819 and `reclaim_interrupted` (drain.rs:4959)",
+      "kind": "code",
+      "test": "detached_worker.rs kill-and-drain test, and the existing tests/drain.rs:6315 and :6369.",
+      "reason": "Unchanged in behavior (steward.rs gets a doc comment only). A job killed while Proposed is found by `queued_work` (channel `cli` is in DRAINED_CHANNELS, steward.rs:338-342). A job killed while Dispatched is found by `interrupted_work`."
+    },
+    {
+      "name": "drain helper visibility and docs",
+      "dependent": "crates/athena-cli/src/drain.rs `tail_lines` (4451, private) and `log_file` (3956); module doc at drain.rs:1-80",
+      "kind": "code",
+      "test": "Existing drain.rs unit tests (restart tests at drain.rs:6489-6556) and tests/drain.rs.",
+      "reason": "`tail_lines` becomes `pub` with an unchanged body and its caller at drain.rs:4434 unchanged. Only the doc comment grows. The drain restart log path is unchanged."
+    },
+    {
+      "name": "nested-run behavior",
+      "dependent": "crates/athena-core/src/nested.rs `prepare` and wiring.rs:180-201 (nested open); tests/live.rs:35",
+      "kind": "code",
+      "test": "detached_worker.rs (scratch-dir path) and binary.rs (`--wait`).",
+      "reason": "A nested run with `ATHENA_SCRATCH_DIR` detaches and the worker reopens the same scratch (nested.rs:26-31, reuse when repo/.git exists). A nested run without it stays in-process. live.rs runs a nested command and is unaffected unless it passes `--yes` (grep: it does not)."
+    },
+    {
+      "name": "hint text that tells the user to run `athena go`",
+      "dependent": "crates/athena-cli/src/display.rs `follow_up` and `queued` hint text ('athena go {job}', display.rs:554, 913) and their unit tests",
+      "kind": "code",
+      "test": "New unit test for `display::started` in display.rs; existing display tests unchanged.",
+      "reason": "The commands still exist; the hints stay true (go now starts a worker). Only a new `display::started` function and its unit test are added."
+    },
+    {
+      "name": "docs/decisions.md, CHANGELOG.md and new Rust files",
+      "dependent": "xtask/tests/policy.rs boundary scan and docs/decisions.md format check (xtask/src/decisions.rs)",
+      "kind": "rule",
+      "test": "cargo test -p xtask and cargo test -p athena-cli --test budgets.",
+      "reason": "The appended entry follows the existing format (Provenance bullet) and uses no banned words or email-like text. No prompt file changes, so the budgets in docs/system-facts.md and tests/budgets.rs are untouched."
+    },
+    {
+      "name": "concurrency settings",
+      "dependent": "athena.toml `[parallel] max_concurrency` path into drain_concurrent (drain.rs:3283)",
+      "kind": "host_setting",
+      "test": "Existing tests/drain.rs concurrency tests, unchanged.",
+      "reason": "The drain calls `Athena::go_with_stages` directly (drain.rs:4974) and never goes through the CLI start path, so detach and `--wait` do not apply to drained jobs."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff and the change description (CHANGELOG entry and the new decisions.md entry).",
+      "command": "git diff -- crates/athena-cli/src/main.rs crates/athena-cli/src/wiring.rs",
+      "observes": "`go_and_report` and `show_proposal` in main.rs take the start mode and call `wiring::start_worker`. The decisions.md entry and the CHANGELOG line name the root cause: the job ran in the launching process with no supervised, registered worker.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Check the diff. `spawn_detached` is called from `wiring::start_worker` only (and from the existing drain.rs:4506 Lifecycle::spawn). commands.rs and main.rs call `start_job`/`go_and_report`; `commands::go`, `ask`, `retry`, `AcceptProposal` and `ApproveWork` pass a mode and spawn nothing.",
+      "command": "git diff -- crates/athena-cli/src",
+      "observes": "One start function serves all five commands, with no spawn code in an individual command.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Test `retry_yes_returns_at_once_with_a_live_worker_in_another_process_group`. It builds `Fixture::with_config`, with the fmt check's `run` replaced by a gated check (`sh -c 'touch G/at-check; while [ ! -e G/release ]; do sleep 0.1; done'`). The test_config `test` check stays. It runs the real binary (`env!(\"CARGO_BIN_EXE_athena\")`) with `ATHENA_NESTED` and `ATHENA_SCRATCH_DIR` set, so the fake deterministic driver is used (binary.rs:195-239 does the same). Setup: `ask` (job A), then `go A` (detached). Wait for the gate file, SIGKILL the worker's group so A is interrupted, release the gate. Then run `retry A --yes --json` spawned in its own process group and time it. Assert that it returns while the retried job is not closed, and that the JSON has `job`, `worker_pid` and `log`. Assert worker_pid != the caller's pid and its pgrp (field 5 of /proc/<pid>/stat) != the caller's pgrp and the test's pgrp, and that the worker is live (not zombie). Then poll `Records::load(Git::at(scratch/repo))` until the new job is Closed, landed, or fail after 60 s.",
+      "command": "cargo test -p athena-cli --test detached_worker",
+      "observes": "The command exits 0 at once. A worker pid in another process group is alive. The job later closes landed.",
+      "fails_without": "The old `retry --yes` ran the job in the caller: the JSON has no `worker_pid` and the process does not return until the job closed, so the 'returns while still open' and `worker_pid` assertions fail.",
+      "seam": "Production entry point: the real binary's `retry` -> `commands::retry` -> `show_proposal` -> `go_and_report` -> `wiring::start_worker` -> `spawn_detached`. Guards: the job must be Proposed with a capability reading; the nested marker with `ATHENA_SCRATCH_DIR` keeps the scratch copy shared with the worker. Fixtures: `Fixture`, `test_config` and the gated check are in tests/common/mod.rs (exist); the nested env pattern is in binary.rs:195-209 (exists). The helper `interrupted_in_scratch` and the proc-stat readers are added in step 11."
+    },
+    {
+      "criterion": 4,
+      "method": "Test `a_killed_worker_leaves_an_interrupted_job_that_a_drain_pass_resumes_from_the_kept_candidate`. It uses the same real-binary setup: `ask`, then `go A` detached. When the gate file appears the job is at the checks stage, so the candidate is kept. SIGKILL the worker's group with `/bin/kill -KILL -- -<pgid>`. Release the gate. Build an in-process `Athena` over the scratch repo and state (`Git::at(scratch/repo)`, `StateDir::new(scratch/state)`, `FakeAgentDriver::deterministic()`, as `Fixture::athena` and wiring.rs:188-199 do). Call `registry().reap()`, then assert `steward::interrupted_work(&records, &|j| athena.running(j))` lists A and `athena.running(A)` is false. Run `drain::drain` over `RealSteps` with a stub page and a landing stub (the drain.rs:6396 pattern, copied into the new file). Assert one drain job with `outcome == \"passed\"`, that its request is `try again on A`, and that the new job's recorded invocations hold no Producer or Planner role. Also run `cargo test -p athena-core` to keep `interrupted_job_with_a_candidate_resumes_without_planner_or_producer` (run/tests.rs:8318) green.",
+      "command": "cargo test -p athena-cli --test detached_worker",
+      "observes": "The killed job is listed as interrupted and the drain resumes it from the kept candidate with no `athena retry` run by anyone.",
+      "fails_without": "Without the change there is no detached worker to kill: `go A` runs in the test's own child and returns only when the job is closed. The 'gate reached while the command has returned and A is still dispatched' step times out and fails.",
+      "seam": "Production entry points: `steward::interrupted_work` (exists, steward.rs:474) and `drain::drain` with `RealSteps` (exists, drain.rs:4536; used by tests/drain.rs:6327-6336). Fake: the deterministic driver through the nested marker for the worker, and `FakeAgentDriver::deterministic()` injected into the in-process `Athena` struct literal (the pattern in tests/common/mod.rs:183-199). The stub page and lander are small copies of tests/drain.rs:2594-2618; they do not contain the logic under test. The new test file is added in step 11."
+    },
+    {
+      "criterion": 5,
+      "method": "Test `ending_the_caller_does_not_stop_the_detached_job`. The caller is `sh -c '<athena> ask \"...\" --yes --json > out; sleep 60'`, spawned with `.process_group(0)`, in nested mode with the gated check. Wait for `out` to carry `worker_pid` and for the gate file to appear. SIGKILL the caller's group (`kill -KILL -- -<caller pgid>`). Assert the worker pid is still alive and in a different group, then create the release file. Poll the records until the job closes landed, or fail after 60 s.",
+      "command": "cargo test -p athena-cli --test detached_worker",
+      "observes": "The job closes landed although its caller's whole process group was killed mid-run.",
+      "fails_without": "On the old code the job runs inside the caller's group (sh's child athena), SIGKILL ends it and the job never closes. The poll times out and fails.",
+      "seam": "Real binary `ask --yes` -> `show_proposal` -> `start_worker`. Seams as in the criterion 3 demonstration. The `sh` wrapper only models a time-limited launcher. The code under test is in the binary, not in the wrapper."
+    },
+    {
+      "criterion": 6,
+      "method": "Test `wait_keeps_the_job_in_the_calling_process` in detached_worker.rs: nested `ask --yes --wait --json` returns after the job is landed, with exit 0 and no `worker_pid` key. The existing binary.rs nested `go` tests, now with `--wait`, still land (binary.rs:220) and still show the low-disk refusal (binary.rs:169-181). The library tests in retry.rs and drain.rs run unchanged, and the new retry.rs test covers the registered-worker guard.",
+      "command": "cargo test --locked",
+      "observes": "All existing and new tests pass. `--wait` runs the old attended path.",
+      "fails_without": "If `--wait` did not run in-process, the nested `go` tests in binary.rs would return before landing and fail, and the new `--wait` test would not see state `landed`.",
+      "seam": "The `--wait` flag on Ask/Retry/Go parsed by clap in main.rs (added in step 5); the real binary with the nested marker (exists, binary.rs:195-209). New unit test in retry.rs: `a_registered_worker_keeps_a_job_running_and_a_dead_one_leaves_it_interrupted` uses `Fixture::athena` (exists) and `wiring::register_worker` (added in step 3)."
+    },
+    {
+      "criterion": 7,
+      "method": "Read the diff. The drain.rs module doc has a bullet that interrupted jobs include the death of a detached worker. docs/decisions.md has one new entry appended at the end, with a Provenance bullet citing both introspections; no earlier line is changed (the diff shows only added lines there). CHANGELOG.md has a line under Unreleased. Run `cargo test -p xtask` for the decisions-format and boundary-word checks in xtask/tests/policy.rs.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs docs/decisions.md CHANGELOG.md",
+      "observes": "All three files record the new start behavior; only additions appear in decisions.md.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "Run each as its own command: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0.",
+      "fails_without": "Not applicable: a repository-wide gate. A failure would show any clippy or fmt violation or a broken existing test.",
+      "seam": "Existing Athena checks (fmt, clippy, test); no new seam."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "812b60b47d5ebc69ee7b96205a0fabdc4aef3964368a13f0ecadf267e8303c1b"
+}

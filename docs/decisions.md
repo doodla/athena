@@ -5770,3 +5770,69 @@ should replace those estimates with its figures.
   mechanism-none entry, the skip, the zero and unknown base cases, the pre-push form) and `cargo test -p xtask --bin
   xtask` (the install tests and one push through a local bare repository). Not measured: how often the gate refuses a
   push, and how long the first push takes.
+
+## D193 · A drain call may start while spend is below the budget; only spend reaching it ends the run
+
+- **Case:** `athena drain --budget` refused a call when what was spent plus the call's whole cap was more than the
+  budget (`Budget::room` gave `Short`), so a run stopped as "budget spent" with money left: a cap of 0.80 after 0.60
+  spent was refused against a budget of 1.00 although the call usually costs less than its cap. The person running
+  drain paid for a budget that the run could not use.
+- **Decision:** The rule changes in one place, `Budget::fits` and `Budget::room` in `crates/athena-cli/src/drain.rs`,
+  so every guard gets it (the start of a job, the run after a reading, the re-check after a rebase, the rating, the
+  source check, the approval, the read that fills a plan, the read-ahead and the plan-ahead cap). A call may start when
+  spend plus the caps held by calls in flight plus its cap is within the budget, as before, or when nothing is in
+  flight (held is zero to 1e-9) and spend is below the budget. `Room::Short`, and so the stop "budget spent", applies
+  only once spend has reached the budget (to the same tolerance). A call that does not fit beside calls in flight waits
+  for them (`Room::Wait`) and is never started beside them past the budget. So spend can end above the budget by at
+  most what one call that started alone cost over what was left. `--budget` is still the value the user gave, and
+  `spent` is still the real cost added by `Budget::add`; no field is added. This changes the budget rule of D98 (3);
+  that item, the budget item of D100 (4) on the source check, `docs/design/async-drain.md` and the `athena drain
+  --help` text still state the old rule and are out of date.
+- **Alternatives:**
+  - (a) Test spend below the budget at each call site: eight places that can drift apart, and the symptom and not the
+    cause.
+  - (b) Start any call while spend is below the budget, even beside calls in flight: several workers could all start
+    past the budget at once.
+  - (c) A hard ceiling that never lets spend pass the budget: the rule that left money unused.
+  - (d) Test that nothing is held with `== 0.0`: `Budget::release` clamps at zero, but float residue such as 4e-17 can
+    remain, and a call would then wait for nothing in flight.
+- **Tradeoff:** Spend can pass `--budget` by up to one call's overshoot, and the report prints spend beside the budget,
+  so it may show more than the budget. A request whose reading spends the last of the budget stays read and is not run
+  (the old rule did not start a job unless its read and run caps both fit). How often drain now overshoots is not
+  known. The per-job `[budget] job_usd` hold (`budget short`) and the per-role caps are unchanged.
+- **Reversal cost:** Low; restore the two comparisons in `Budget::fits` and `Budget::room` and the tests named below.
+- **Provenance:** Read: `crates/athena-cli/src/drain.rs` (`Budget`, `Drain::run_job`, `Drain::reserve`, `rate`,
+  `approve_all`, `pick_ahead`), `crates/athena-cli/tests/drain.rs`, `docs/decisions.md` D98 and D100. Ran: `cargo test -p
+  athena-cli a_call_may_start_below_the_budget`, `cargo test -p athena-cli a_cap_that_would_pass_the_total_beside_held_caps_waits`
+  and `cargo test -p athena-cli` (the tests that asserted the old stop were moved to the new one). Not measured: how
+  often drain now ends above the budget, and by how much.
+
+## D194 · Restart tolerance extends the records-based resume; Temporal is not adopted now
+
+- **Case:** Sri asked that Athena "not care about restarts" and to consider Temporal. Reading `drain.rs` for every
+  step shows most steps already survive a kill (the pid file, the queue and plan, the landing of a merge through
+  `land_pr`), and four do not: a job that passed and was killed before its landing was attempted, the debt of a
+  re-check owed after a rebase (memory only), a kill between the push and the stored pull request link, and a landed
+  change to Athena's own code with no rebuild. `docs/design/restart-tolerance.md` has the table.
+- **Decision:** Amends D145 in prose only: its crash recovery (build job 9) is specified by
+  `docs/design/restart-tolerance.md`, as an extension of the in-flight table, the records and `land_pr`'s
+  re-entrant merge. A settle step at drain start decides each leftover row from records and the host, one new
+  record kind (`athena.step/1`) makes the owed re-check durable, and the push and pull request open ask the host
+  first. Temporal is not adopted. Nothing is built by this entry.
+- **Alternatives:**
+  - (a) Adopt Temporal: workflows and activities replay after a restart. It still needs the host check on the merge,
+    adds a server, a database and a second history beside the records, and its Rust SDK status is unverified (recall,
+    not fetched).
+  - (b) Do nothing more: four faults stay.
+  - (c) Make the drain loop itself a workflow: the largest rewrite, the same server cost.
+- **Tradeoff:** The records-based resume is custom code Athena must keep correct, with no replay engine, timers or
+  visibility UI. The figures for the size of the work (300 to 500 lines) and the cost of Temporal are estimates.
+  Two rows of the table were not confirmed by a kill test and the host's answer to a second pull request for one
+  head was not read.
+- **Reversal cost:** Low until built: the design file is dropped. The revisit conditions are in its section 8.
+- **Provenance:** Read: `crates/athena-cli/src/drain.rs` (`Drain::attempts`, `run_job`, `land`,
+  `recheck_after_rebase`, `drain_with`, `PidGuard`, `RealSteps::land`, `in_flight`),
+  `crates/athena-core/src/gh/landing.rs` (`land_pr`, `publish`), `crates/athena-core/src/run/mod.rs` (`resume_seed`),
+  `crates/athena-core/src/store.rs`, `crates/athena-core/src/disk.rs`, `docs/design/async-drain.md`,
+  `docs/records.md`. Not run: no restart or kill test was made. Not fetched: the Temporal documentation and the SDK
+  repository, so the Temporal rows are from recall and are labelled so in the design.

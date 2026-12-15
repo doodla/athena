@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-071031-gj4j",
+  "round": 1,
+  "at": "2026-12-15T07:18:36.400278655Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Criterion 1 asks for a dispatched job that lands with no producer rerun. The demonstration never dispatches a job, never runs the closing path and never counts producer runs.",
+      "evidence": "Criterion 1: 'A land.rs test dispatches a job, rebuilds the branch ... and shows plan returns a landing result ... with no producer rerun'. The plan's test calls `plan(&git, &pass(..), &tip, ..)` on an a.txt/PRIVATE.md fixture and argues there is no rerun because `plan` is pure. Production landing goes through close.rs:257-333: `plan` runs under the lock, then `build_commit(&tree, &head, ..)` runs the in-process gate. A gate refusal there fails the job (close.rs:335-344), and a pure `plan` test cannot show that refusal does not happen. The user default 'outcome-check' asks the criteria to check jobs landing, not wiring. A seam exists for a full run: the fake-driver `Script` closure runs during the producer turn (run/tests.rs:698-711), and `Counts` counts invocations. Fix: Add a go-level test in run/tests.rs with 'land' in its name, so `cargo test -p athena-core land` selects it. Use a `Script` that, during the producer turn, builds a squash M with the tree of the prediction commit's parent, then rebuilds the branch with `resync_tip` + `reset --hard` (or `athena.resync_onto_merge`). Assert the job ends `Landed`, that `Counts` shows exactly one producer invocation, and that the landing commit holds the candidate's change. Keep the land.rs `plan` tests as unit coverage.",
+      "location": "Demonstrations, Criterion 1 (land.rs test built on repo() and calling plan directly)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "This landing plan has no commit-shape table and no realistic-branch fixture. It also leaves out the other rebuild path, plan_rebase.",
+      "evidence": "Decision 6 lists input forms in prose. There is no table mapping each commit shape to its expected Plan. The fixtures are synthetic: repo() with a.txt and PRIVATE.md (land.rs:470-483) and a hand-made squash. Real branches look like commits.rs:255-276 and run/mod.rs:1311: the base is the job's prediction commit with records, built on the current tip, and it follows another job's landing commit L. Shapes that need an expected result include: (a) prediction P after L, host squash of L, resync (should land); (b) P before L, so J2 dispatched while J1 was in flight and P is inside the squashed range (should stay Stale, because J1's governed change is not in P's tree); (c) a squash onto a main that moved (land.rs:564-578 shape: tree differs, Stale); (d) a merge commit that was pulled (resync_tip returns None, base still an ancestor); (e) a recurring tree or revert; (f) `plan_rebase` + `reset_keep` under the lock at gh/landing.rs:804-826, a second rebuild that rewrites prediction commits onto a moved remote and is missing from the Dependents list. Fix: Add a commit-shape table: shape, how the branch is built, the expected `equivalent_base` result, and the expected Plan or stale_seed result. Cover (a) to (f). Build at least the criterion 1 and 4 fixtures from real job commits (a prediction commit with records and a landing commit made through `go`, as `stale_records` does at run/tests.rs:8396), not only from repo(). List `plan_rebase` (gh/landing.rs:812) in Dependents, give its expected outcome, and name its test.",
+      "location": "Approach / Decision 6 / Demonstrations (fixtures)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The lock only delays the tip read. A rebuild can still start right after the read, and the claim that the lock prevents seeing a half-done rebuild is true without it.",
+      "evidence": "resync_onto_merge moves the branch with a single `reset_keep` (land.rs:324), so an unlocked `head()` already sees either the old tip or the new one. `tip_after_rebuild` drops the lock at once, so a rebuild can start between the read at run/mod.rs:455 and the prediction commit at run/mod.rs:1311. That commit re-reads the head under the lock (commits.rs:263), so P lands on the new tip anyway. `job_record.base_commit` (run/mod.rs:1289), the evidence snapshot and `stale_seed` would still use the old `head`. Only `equivalent_base` covers that window. Fix: Say in Decision 4 and in Risks that the lock meets criterion 3 only at the moment of the read, and that the post-read window is covered by `equivalent_base`, which equal trees make safe. Do not claim it prevents half-done reads.",
+      "location": "Decision 4 / Step 5 (tip_after_rebuild)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "When no commit matches, which is every genuinely stale job, the lookup walks the whole first-parent history.",
+      "evidence": "Step 1 runs `git log --first-parent --format=%H %T <tip>` with no lower bound. The plan says the walk is 'bounded by branch length', which in practice means the length of the repository's history. Fix: Bound the walk to the rebuilt section, for example `git log --first-parent <head> ^<merge-base(base, head)>`, or stop once commits are older than the base's committer time. Test that bound in the athena-git unit test.",
+      "location": "Step 1 (Git::commit_with_tree)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The go-level test's assertion that the landing has the new file passes even without the change.",
+      "evidence": "`commit_records_in` re-reads the head under the repository lock (commits.rs:261-265), so the prediction commit, and therefore the landing, is built on the moved tip whether or not `go_job` read the head under the lock. Only the evidence-directory check (written at run/mod.rs:1188-1189, before the lock at 1311) can fail without the change. Fix: Keep the evidence-directory check as the discriminating assertion. Also assert that the new job's recorded `base_commit` (job record, run/mod.rs:1289) equals the moved tip; that value comes from the head `go_job` read.",
+      "location": "Demonstrations, Criterion 3 (b)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A bug fix is filed under '### Changed', but the Unreleased section has a '### Fixed' heading.",
+      "evidence": "CHANGELOG.md:10 has '### Changed' and CHANGELOG.md:31 has '### Fixed', both under '## [Unreleased]'. Fix: Add the entry at the top of '### Fixed' under [Unreleased].",
+      "location": "Step 7 (CHANGELOG)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot: land.rs, run/mod.rs, run/close.rs, commits.rs, state.rs, gh/landing.rs, Git::replay and the athena-gate landing check. The plan's code claims hold. `plan` returns the \"no longer an ancestor\" Stale at land.rs:159-163. `stale_seed` checks ancestry at run/mod.rs:614. `lock_repository` is a flock on a fresh handle (state.rs:138-142), so the reasoning that nesting it would deadlock is right. `Git::replay` keeps each commit's tree when the squash tree equals the landed tree (lib.rs:905-931). The gate says it does not use ancestry for landings (invariant.rs:377). So the equal-tree lookup is sound, and so is continuing the existing checks from the commit it finds. Two gaps need a revision. First, criterion 1 asks for a test that dispatches a job and shows it lands with no producer rerun. The plan only tests the pure function `land::plan` on a synthetic repository, so the real closing path (close.rs:257-333, including the in-process gate on the landing commit) is never run with a base that is off the branch. Second, this is a landing plan, and it has neither a commit-shape table nor a realistic-branch fixture: a prediction commit with records, another job's landing commit, a host squash, and `resync_onto_merge`. It also leaves out the second rebuild path, `plan_rebase` (gh/landing.rs:804-826). The remaining points are minor: the lock on the tip read only delays that read, the history walk has no bound when nothing matches, the new CHANGELOG entry belongs under Fixed, and one assertion in the criterion 3 test cannot fail."
+}

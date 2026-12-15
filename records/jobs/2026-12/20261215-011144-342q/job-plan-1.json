@@ -1,0 +1,262 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261215-011144-342q",
+  "round": 1,
+  "at": "2026-12-15T01:23:58.765279355Z",
+  "invocation_seq": 3,
+  "approach": "Change the one admission rule, `Budget::fits` and `Budget::room` in crates/athena-cli/src/drain.rs (lines 386-400), so every guard gets it: run_job's start check (1718) and the run reserve after a reading (1762), the re-check (1947), the rating (2706), the source check (2744), and the four `fits` callers (approve_all 2296, plan-fill read 2442, pick_ahead 3124, plan-ahead cap 3213). Rule, with the existing 1e-9 tolerance: `fits(cap)` = spent+held+cap <= total, OR (nothing in flight, `held <= 1e-9`, and spent < total). `room(cap)` = Fits if `fits`; else Short only when spent >= total (to the tolerance); else Wait. Wait then always means caps are held beside it, because `fits` is true for spent < total with nothing held. So no worker starts beside in-flight calls past the total, and a call that starts alone may overshoot by at most its own cost. Update the module docs, the Room, Budget and Stop::BudgetSpent docs, `Stop::meaning` and the code comments. Rewrite the existing tests that asserted the old stop (I read each one and give its new numbers below). Add tests for the new rule, a D193 entry and a changelog bullet. Answers to the round-1 findings. Findings 1 and 2: the criterion 4 demonstration now sets `fails_without` and a named `seam`, and lists the rewritten tests. Finding 3: crates/athena-cli/src/main.rs is no longer touched. Its `athena drain --help` text (258-259, 278-279) states the old rule, so it is named as a follow-up in the changelog entry and in an open question, and no test pins it (tests/drain.rs:2500 checks flag names and stop labels only). admission.rs and budgets.rs are not changed: admission.rs's `budget` hits (929-952, 1348-1510, 2025-2029) are about `[budget] job_usd` and test-name text, and budgets.rs tests prompt token budgets, not drain spend.",
+  "decisions": [
+    {
+      "choice": "Put the rule in `Budget::fits` and `Budget::room` only, with a private `EPS = 1e-9`, `idle()` (`held <= EPS`) and `spent_up()` (`spent >= total - EPS`): `fits` = `spent + held + cap <= total + EPS || (idle() && !spent_up())`; `room` = Fits if `fits`, else Short if `spent_up()`, else Wait. Call sites keep their match arms; message strings stay (tests/drain.rs:668 'no room' and 10424 'does not fit the budget' pin two of them).",
+      "reason": "Every start check goes through `room` (run_job 1718, `reserve` 3031) or `fits` (2296, 2442, 3124, 3213), so one change fixes them all (user default root-cause). Budget.total is the `--budget` value (`Budget::new(limits.budget_usd)`, drain.rs:2792); `spent` is what `add` records, 'what a call cost, which may be more than its cap' (drain.rs:364, 402-404); `held` is 'caps reserved by calls that are in flight' (369-372). Those meanings are what the rule needs, so no new field is added. Wait cannot spin forever: if not `fits` and not `spent_up`, then `idle()` is false, so a cap is held, and a held cap is released when its call ends (1755, 1829, 1964, 2712, 2755, 3186-3198, 3222); `reserve` also gives up when a thread crashed (3037) and `run_job` when a stop is set or a thread crashed (1712).",
+      "rejected": [
+        {
+          "option": "Test `spent < total` at each call site (1721, 2707, 2749, 3036 and the four `fits` callers).",
+          "why": "Spreads one rule over eight places that can drift; it is the symptom, not the root cause."
+        },
+        {
+          "option": "Test `held == 0.0` exactly.",
+          "why": "`release` is `(held - cap).max(0.0)` (drain.rs:413), so float residue such as 4e-17 is possible; an exact test would make a call wait for nothing in flight. The 1e-9 tolerance matches the old check at 387. A unit test covers the residue."
+        },
+        {
+          "option": "Let a call start whenever spent < total, even beside in-flight calls.",
+          "why": "Several workers could all start past the total. Keeping a call beside in-flight calls to spent+held+cap <= total bounds overshoot to one call that starts alone."
+        },
+        {
+          "option": "Change only `room` and leave `fits` as it is.",
+          "why": "The brief names both. Left alone, approve_all, the plan-fill read, the read-ahead pump and the plan-ahead cap would keep refusing with money left while `room` starts the call."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed rule, one per call site. SUCCESS (Fits): run_job holds `needed` (1735) and reads, then reserves the run cap (1762) and runs (1826); release and add at 1755-1756 and 1829-1830; the next reader of the state is the next `room` call. WAIT in run_job: spent < total with caps held; `stop_requested` at 1726 returns RunStep::Requested (ended as Stop::Requested), else `pause` (1729) and re-judge; `st.stop` or `st.crashed` returns RunStep::Ended (1712). WAIT in `reserve` (3038): pause; a crash returns false (3037). SHORT in run_job (spent >= total): RunStep::Budget (1721) becomes ItemEnd::Budget (2095), then pass_over and set_stop(Stop::BudgetSpent) (2917-2922); the item stays queued. SHORT in the run reserve after a reading (1762): false, so the job line is 'not run' with 'the budget did not leave room for the run' and RunStep::Budget (1818-1822); this is now reached only when the reading's own cost brought spend to the total. SHORT in the re-check (1947-1955): landing text 'not landed: the re-check after the rebase does not fit the budget' and LandStep::Budget, then ItemEnd::Budget (2155). SHORT in the rating (2706-2707): returns Some(Stop::BudgetSpent), no rating taken. SHORT in the source check (2744-2749): note 'the source check was not made' and Some(Stop::BudgetSpent). `fits` false in approve_all (2296-2303): note 'not approved: no room' and the proposal stays waiting. `fits` false in the plan-fill read (2442-2448): note_once 'was not read to fill its plan' and the item is read at its turn by run_job. `fits` false in pick_ahead (3121-3124): Pick::Wait or Done (3143). `fits` false at the plan-ahead cap (3213-3228): the plan is left for when the job starts. FAIL/ERROR: a failed read or run never reaches the rule; its money is added (1756, 1830). INTERRUPT: a stop request (1726) or a crash (3037, 1712), unchanged. REBUILD RESTART (3485-3499): `budget_left <= 0.0` already ends as BudgetSpent and agrees with the new Short; the restarted drain begins with `Budget::new(budget_left)`, spent 0, so it starts a call.",
+      "reason": "The brief requires the exits of a changed core flow to be tabulated. No exit gains new handling code. All of them read the same `Budget` state next, and the reports print spend beside the budget (display.rs:798-803), which may now show spend above the budget by up to one call's overshoot.",
+      "rejected": []
+    },
+    {
+      "choice": "Do not edit crates/athena-cli/src/main.rs, which is outside the brief's deliverables. Name its stale `athena drain --help` text (258-259, 278-279) and docs/design/async-drain.md:179 in the changelog entry as follow-ups outside this change. Update `Stop::meaning` (drain.rs:1177, printed by display.rs:771) and the drain.rs docs, which are deliverable files and are what the person running drain sees in the report.",
+      "reason": "Answers finding 3: a change outside the listed deliverables widens the scope. The root-cause default says to name a fault outside the job's scope and propose its fix. No test pins the help wording (tests/drain.rs:2500 checks flag names and labels; the unit test at drain.rs:5841 checks only non-empty label and meaning).",
+      "rejected": [
+        {
+          "option": "Edit main.rs anyway, as round 1 did.",
+          "why": "It was flagged as widening the scope, and the brief's out-of-scope list and deliverables do not include it."
+        }
+      ]
+    },
+    {
+      "choice": "Write the new integration tests so they assert only facts that do not depend on whether a waiting worker starts before or after the previous job's rating. For example, after a's run ends, b may start before a's rating is taken, because nothing is then in flight. Use budgets where both orders give the same result: 1.7 with the `Shared` fixture (both jobs land, spend 1.6, peak 1, whichever order) and 0.5 (the first job overshoots, so the second is Short whenever it is judged, spend 0.6, peak 1, 1 landed).",
+      "reason": "Round 1 proposed budget 0.8 for the held-caps test. With the `Shared` costs (read 0.1, run 0.5, rate 0.2; tests/drain.rs:9037-9134) b can start at spent 0.6 before a's rating, so the landed count would depend on timing. At 1.7, b's start and a's rating are each judged against spent < 1.7 in either order, ending at 1.6. At 0.5, spend is 0.6 >= 0.5 as soon as a's run ends, so both b's start and a's rating are Short.",
+      "rejected": [
+        {
+          "option": "Budget 0.8 with `Shared` and assert one landed.",
+          "why": "Racy as shown; it could pass or fail on thread timing."
+        }
+      ]
+    },
+    {
+      "choice": "D193 is appended after D192 (docs/decisions.md:5735-5772) with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet, in D192's format, and it does not use the words 'amends' or 'supersedes'. It says in prose that it changes the budget rule of D98 (3) (docs/decisions.md:2213-2216) and that D98 (3), the source-check sentence at decisions.md:2286 and docs/design/async-drain.md:179 are now out of date. No earlier line is edited.",
+      "reason": "The decision-link parser reads those phrases (crates/athena-data/src/decision_links.rs), and `decision_gate` holds a job whose change adds a phrase with no `[[link]]` in docs/decision-links.toml; that file is not a deliverable. drain.rs has no `[[governs]]` entry (a search of docs/decision-links.toml for 'drain' finds nothing), so no reconcile is required. docs/spec.toml OLY-A-63 (3927-3940, mechanism none) says the budget stop counts money actually spent; the new rule agrees with it, so the spec is unaffected.",
+      "rejected": [
+        {
+          "option": "Write 'Amends D98' and add a [[link]] to docs/decision-links.toml.",
+          "why": "decision-links.toml is not in the deliverables list."
+        }
+      ]
+    },
+    {
+      "choice": "No refusal or matching rule is added, so no refusal_corpus case is needed and crates/athena-core/tests/refusal_corpus.rs is not touched. The inputs are three numbers (spent, held, cap) against a total. Boundary forms are covered by the unit tests: spent 0, spent just under, equal to and over the total; held 0, held float residue and held above 0; cap 0, cap below and above the room.",
+      "reason": "The change relaxes arithmetic in a drain guard; it is no parser, stem list or reading check. It makes the drain refuse fewer calls, never more, so there is no refusal rate to measure. There is no landing, history-check or attribution rule, so no commit-shape table applies.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "New rule in `Budget::fits` and `Budget::room`, with `idle()` and `spent_up()` helpers; update the module docs, Room, Budget, Stop::BudgetSpent, LandStep and ItemEnd docs, `Stop::meaning` and comments; rewrite the six old-rule unit tests and add `a_call_may_start_below_the_budget_and_room_turns_short_once_spend_reaches_it` and `a_cap_that_would_pass_the_total_beside_held_caps_waits`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Rewrite the old-rule integration tests at 658, 1578, 1596, 6057, 6092, 6573, 7290-7301, 7541, 9427 and 10409 to the new stop point, and add `a_call_may_start_below_the_budget_and_drain_stops_as_budget_spent_once_it_is_reached` and `a_cap_that_would_pass_the_total_beside_held_caps_waits_and_starts_after_they_end`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D193 after D192 with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet; no earlier line edited; no 'amends' or 'supersedes' wording.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet under Unreleased / Changed: root cause, new rule, limits, follow-ups outside this change, tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read drain.rs 340-420 and the call sites at 1718, 1762, 1947, 2296, 2442, 2706, 2744, 3025, 3124 and 3213 again before editing. In `impl Budget`, add `const EPS: f64 = 1e-9`, `fn idle(&self) -> bool { self.held <= Self::EPS }` and `fn spent_up(&self) -> bool { self.spent >= self.total - Self::EPS }`. Set `fits(cap)` = `self.spent + self.held + cap <= self.total + Self::EPS || (self.idle() && !self.spent_up())`. Set `room(cap)` = Fits if `fits(cap)`, else Short if `spent_up()`, else Wait. Leave every call site and message string as it is.",
+    "Update the wording to the new rule, as listed in the criterion 1 demonstration: the module docs (Concurrency bullet ~80-82, read-ahead ~93, re-check ~109-110, Budget bullet ~208-211, dropping the claim that a job starts only when its reading and its run both fit), the Room variants (~355-361), the Budget `held` doc (~369-371), the `fits` and `room` docs, `Stop::BudgetSpent` (~1106-1108), `Stop::meaning` (~1177), the LandStep and ItemEnd docs (~1551, ~1584) and the comments at ~773, ~1720 and ~3021-3024. State that a call may start while spend is below the budget, that a call beside in-flight calls never starts past the total, that one call that starts alone may overshoot, and that only spend reaching the budget ends the run as 'budget spent'. Do not edit main.rs.",
+    "In the drain.rs unit tests, rewrite `room_tells_waiting_for_a_running_call_from_a_real_shortfall` (5231), `a_call_starts_only_when_spend_plus_its_cap_fits` (5720, renamed), `nothing_starts_after_a_job_cost_more_than_its_cap_not_even_the_retry_reading` (5735), `a_reading_that_used_up_the_room_for_the_run_stops_before_the_run` (5756), `read_ahead_must_fit_the_budget` (7492) and `reserve_waits_for_a_held_cap_to_come_back_and_gives_up_on_a_real_shortfall` (7997) as set out in the criterion 4 demonstration. Add `a_call_may_start_below_the_budget_and_room_turns_short_once_spend_reaches_it` (Budget 1.0, spent 0.6, cap 0.8 Fits, then spent 1.0 Short) and `a_cap_that_would_pass_the_total_beside_held_caps_waits` (budget 10, spent 3, held 6: Wait for 5 and 100, Fits for 1; nothing held gives Fits for 100; spent 10 gives Short; residue gives Fits).",
+    "In crates/athena-cli/tests/drain.rs, rewrite the tests at 658, 1578, 1596, 6057, 6092, 6573, 7290-7301, 7541, 9427 and 10409 with the numbers in the criterion 4 demonstration (read each actual spend from the failure message if a figure differs). Add `a_call_may_start_below_the_budget_and_drain_stops_as_budget_spent_once_it_is_reached` (Stub, items a, b, c, limits(1.0), the log and the spend 1.4) near 1578, and `a_cap_that_would_pass_the_total_beside_held_caps_waits_and_starts_after_they_end` in the module with `Shared` and `run_with` (Shared, 2 workers, budget 1.7, run_ms 300, peak 1, both landed, spend 1.6, QueueEmpty).",
+    "Run `cargo test -p athena-cli`, then `cargo test --locked` for the whole workspace. Fix each remaining test that asserted spend+cap > budget by moving it to spend >= budget, or by asserting the new start. Do not loosen an assertion that guards another behavior, and do not add `#[allow]`.",
+    "Append D193 to docs/decisions.md after the last line of D192 (5772), in D192's format. Case: drain refused a call whose cap did not fit although money was left. Decision: the rule, the tolerance, spend passing the budget by at most one call that starts alone, no start beside in-flight calls past the total, and the `fits` callers that follow. Alternatives: per call-site tests, a hard ceiling, start beside held caps. Tradeoff: overshoot, a request read and not run, D98 (3), decisions.md:2286, async-drain.md:179 and the drain `--help` text now out of date. Reversal cost. Provenance: read drain.rs `Budget`, `run_job`, `reserve`, `rate`, `approve_all`, `pick_ahead`; ran the tests named above; not measured: how often drain now overshoots. Do not use 'amends' or 'supersedes'. Edit no earlier line.",
+    "Add one bullet at the top of `## [Unreleased]` / `### Changed` in CHANGELOG.md (after line 11): the request (retry of 20261214-225903-mtq2), the root cause (`Budget::room` and `fits` compared spend plus the whole cap with the budget, so drain refused a call with money left), the fix and its file, the limits, the follow-ups outside this change (main.rs help text 258-259 and 278-279, docs/design/async-drain.md:179) and the tests (`cargo test -p athena-cli a_call_may_start_below_the_budget`, `cargo test -p athena-cli a_cap_that_would_pass_the_total_beside_held_caps_waits`, `cargo test -p athena-cli --test drain`). Touch no other bullet.",
+    "Run `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`, and fix what they report."
+  ],
+  "risks": [
+    {
+      "risk": "A call could wait for ever if `held` never returns to 0: a panic between hold and release, or float residue.",
+      "mitigation": "`reserve` gives up on `st.crashed` (3037) and `run_job` returns Ended on a crash or stop (1712); the idle test is `held <= 1e-9`, not `== 0.0`, and a unit test covers residue. Wait needs held above the tolerance, since with nothing held and spent < total `fits` is true."
+    },
+    {
+      "risk": "Spend can now pass `--budget` by up to one call's overshoot. A user who reads the budget as a hard ceiling sees a larger bill.",
+      "mitigation": "This is the requested behavior. A call beside in-flight calls never starts past the total; only a call that starts alone may overshoot. `Stop::meaning`, the Budget docs, D193 and the changelog say so. The report already prints spent beside the budget (display.rs:798-803)."
+    },
+    {
+      "risk": "Wait now occurs where the old rule gave Short (spent < total with caps held), so the rating, source check or re-check can wait while holding the landing lock (2704, 1980).",
+      "mitigation": "Those waits end when the in-flight calls release, which happens before landing (1829) and needs no landing lock; the same wait already existed for Wait under the old rule. The Priced and Rebasing wait tests (9615, 10436) stay in the suite."
+    },
+    {
+      "risk": "Tests I did not trace (for example `a_refused_reading_made_ahead_gives_back_its_cap...` at budget 2.8, tests/drain.rs near 2289-2296, other fixtures with small budgets) may assume the old stop. The new numbers I give for the rewrites are derived by reading the stub costs, not by running them.",
+      "mitigation": "Step 5 runs the whole `cargo test --locked`. The producer moves each failing test to the spend the run actually reaches, reading the figure from the failure message, and never loosens an assertion that guards another behavior."
+    },
+    {
+      "risk": "The new concurrency tests could be racy: whether the waiting worker starts before or after the previous job's rating changes the order of calls.",
+      "mitigation": "The two integration tests use budgets (1.7 and 0.5) where the outcome is the same in either order (spend 1.6 and both land; spend 0.6 and one lands), and they assert only those facts and `peak`."
+    },
+    {
+      "risk": "D193 could be held by the decision gate if it words its link to D98 as an 'amends' or 'supersedes' phrase.",
+      "mitigation": "D193 avoids both words and says in prose that it changes the budget rule of D98 (3); decision-links.toml is not edited and has no entry for drain.rs."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Budget::room admission rule",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::run_job` (1699-1735): the start check and the hold of `needed`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli a_call_may_start_below_the_budget; cargo test -p athena-cli a_cap_that_would_pass_the_total_beside_held_caps_waits; the rewritten 1578 test `a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued`",
+      "reason": null
+    },
+    {
+      "name": "Budget::room (reserve path)",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::reserve` (3025-3041), used by the run reserve after a reading (1762), the re-check (1947), the rating (2706) and the source check (2744)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli reserve_ (the rewritten `reserve_waits_for_a_held_cap...` and the unchanged `reserve_gives_up_a_wait_once_a_thread_has_panicked`); cargo test -p athena-cli --test drain a_re_check (the rewritten 10409 and the unchanged `a_re_check_waits_for_the_run_beside_it_and_then_runs`); cargo test -p athena-cli --test drain the_source_check_runs_only_when_its_whole_cap_fits (rewritten); cargo test -p athena-cli --test drain a_rating_waits (unchanged: Wait then Fits)",
+      "reason": null
+    },
+    {
+      "name": "Budget::fits admission rule",
+      "dependent": "crates/athena-cli/src/drain.rs `approve_all` (2296), the plan-fill read in the pass (2442), `pick_ahead` (3124) and the plan-ahead cap (3213), which call `Budget::fits` directly and treat false as 'no room' (no Wait)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain an_approval_that_does_not_fit_the_budget (rewritten), the_pass_reads_only_within_the_budget (rewritten), plan_reserves_only_the_read_cap_with_the_stub_caps (rewritten) and the_default_plan_budget_affords_a_read (rewritten); cargo test -p athena-cli --lib read_ahead_must_fit_the_budget (rewritten) and a_refused_reading_made_ahead_gives_back_its_cap (rerun; budget 2.8)",
+      "reason": null
+    },
+    {
+      "name": "Budget::fits with `--budget 0` and small plan budgets",
+      "dependent": "crates/athena-cli/src/drain.rs `plan` (3694-3704, reserve = read cap) used by `athena plan`",
+      "kind": "code",
+      "test": null,
+      "reason": "`plan` uses the same `fits`; with budget 0 spent >= total holds, so `athena plan --budget 0` still reads nothing (main.rs:350 says 0 means read nothing). A small positive budget now reads one request, which is the requested rule. The default-budget plan test needs no edit: it calls `plan` at 2.0 with read cap 2.0, which fits by sum both before and after."
+    },
+    {
+      "name": "Stop::BudgetSpent",
+      "dependent": "Stop::BudgetSpent now reached only when spend >= budget: item-end handling (ItemEnd::Budget 2095, LandStep::Budget 2155, 2917-2922), the rate and source-check returns (2707, 2749) and the rebuild restart (3485-3499)",
+      "kind": "code",
+      "test": null,
+      "reason": "These consume only the Short result and `Budget::spent()`; none computes the rule. The restart already tests `limits.budget_usd - spent <= 0.0` (3487-3493), the same condition as Short up to the 1e-9 tolerance, and a restarted drain gets `Budget::new(budget_left)` with spent 0, so it starts a call. Existing restart tests are unchanged and are run in cargo test --locked (criterion 4)."
+    },
+    {
+      "name": "Report spend against the budget",
+      "dependent": "Report.spent_usd may exceed Report.budget_usd by up to one call's overshoot: crates/athena-cli/src/display.rs:798-803 prints 'spent X of Y'; commands.rs:367-445 build `Limits` and call drain and drain_restart",
+      "kind": "code",
+      "test": null,
+      "reason": "display.rs only formats the two numbers with `usd` and asserts nothing; commands.rs passes `--budget` through and does not compare spend with it. The tests that assert spent <= budget (tests/drain.rs 9440, 9458, 10432; drain.rs 7534) are rewritten or rerun as part of criterion 4."
+    },
+    {
+      "name": "Wording of the budget rule and of the 'budget spent' stop",
+      "dependent": "crates/athena-cli/src/drain.rs `Stop::meaning` (1176-1178) printed by display.rs:771, and the `athena drain --help` after_help text in crates/athena-cli/src/main.rs (258-259, 278-279)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain drain_help_documents_the_flags_and_lists_every_stop_reason; cargo test -p athena-cli --lib every_stop_reason_has_a_label_and_a_meaning",
+      "reason": "`Stop::meaning` is updated in drain.rs. The help text in main.rs is outside the deliverables and stays as it is (finding 3); no test pins its budget wording. tests/drain.rs:2500 checks flag names and stop labels, and the unit test at drain.rs:5841 only that label and meaning are non-empty."
+    },
+    {
+      "name": "Per-job budget check and admission",
+      "dependent": "crates/athena-core/src/admission.rs (`budget` hits at 929-952, 1348-1510, 2025-2029) and the `[budget] job_usd` 'budget short' hold (drain.rs BUDGET_SHORT; reading::budget_reserve)",
+      "kind": "rule",
+      "test": null,
+      "reason": "They read `[budget] job_usd` through `config.check_budget()` (admission.rs:937) and test-name text, not the drain `--budget` or `Budget`. The brief puts the hold out of scope. admission.rs is therefore not changed although it is in the brief's list."
+    },
+    {
+      "name": "Prompt token budgets",
+      "dependent": "crates/athena-cli/tests/budgets.rs and the budget lines of docs/system-facts.md",
+      "kind": "rule",
+      "test": null,
+      "reason": "They measure prompt-set sizes (`BudgetSet`), not drain spend. The plan changes no prompt file or brief, so `system_facts_budgets_match_computed` is unaffected and budgets.rs is not changed."
+    },
+    {
+      "name": "Old statements of the budget rule in the docs",
+      "dependent": "docs/decisions.md D98 (3) (2213-2216) and the source-check sentence at 2286, docs/design/async-drain.md:179, docs/decision-links.toml and `decision_gate`, docs/spec.toml OLY-A-63 (3927-3940)",
+      "kind": "rule",
+      "test": null,
+      "reason": "D98 and the line at 2286 are not edited (the brief forbids it); D193 says in prose that they are out of date and uses neither 'amends' nor 'supersedes', so no `[[link]]` is needed. docs/design/async-drain.md is outside the deliverables and is named as a follow-up. OLY-A-63 says the stop counts money actually spent, which the new rule keeps; it has mechanism none, so no test pins it."
+    },
+    {
+      "name": "`--budget` and the caps",
+      "dependent": "The `--budget` value and the per-role caps in athena.toml and defaults.toml (reader, job, rate caps read by `steps.caps()` and held per call)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Neither the value, its meaning (the USD limit of the run) nor the caps change; only the rule that compares them changes. Both files are out of scope."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of the non-test code and docs of drain.rs.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs",
+      "observes": "`Budget::fits` is `spent + held + cap <= total + EPS || (idle && !spent_up)` and `Budget::room` returns Short only when `spent_up()` (spent >= total to the tolerance), Wait when not `fits` and not spent_up, Fits when `fits`. The wording of the rule is updated at the module docs (the Concurrency bullet ~80-82, read-ahead ~93, the re-check ~109-110, the Budget bullet ~208-211), the Room variants (~355-361), the Budget `held` doc (~369-371), the `fits` and `room` docs, `Stop::BudgetSpent` (~1106-1108), `Stop::meaning` (~1177), the LandStep and ItemEnd docs (~1551, ~1584) and the comments at ~773, ~1720 and ~3021-3024. A search of drain.rs for 'plus the next call' and 'spend plus the cap exceeds' leaves no old wording. The phrases 'budget spent' and the stop label are unchanged.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "The filter runs two tests that share the prefix `a_call_may_start_below_the_budget`: a unit test in drain.rs (`a_call_may_start_below_the_budget_and_room_turns_short_once_spend_reaches_it`) and an integration test in crates/athena-cli/tests/drain.rs (`a_call_may_start_below_the_budget_and_drain_stops_as_budget_spent_once_it_is_reached`). Unit: `Budget::new(1.0)`, `add(0.6)`; `room(0.8) == Room::Fits` and `fits(0.8)`; then `add(0.4)` makes spent 1.0 and `room(0.8) == Room::Short` and `!fits(0.8)`; a spend of 1.0 less 1e-12 is Short too. Integration: `Stub { items: vec![\"a\",\"b\",\"c\"], outcomes: passing(), ratings: RefCell::new(vec![3,3,3]), ..Stub::default() }` run by `drain::drain(&stub, limits(1.0), &Quiet)`. The Stub costs are read 0.1, run 0.5, rating 0.2; its caps are 0.2, 1.0 and 0.3 (tests/drain.rs:38-39, 127-134, 204-322).",
+      "command": "cargo test -p athena-cli a_call_may_start_below_the_budget",
+      "observes": "Unit: Fits at spent 0.6 with cap 0.8, Short at spent 1.0. Integration: after item a, spent is 0.8; b needs 0.2+1.0 of caps, and 0.8+1.2 > 1.0, which the old rule refused, but b starts because spent < total and nothing is in flight. The log is `read a, run a, land a, rate, read b, run b, land b`. After b, spent is 1.4 >= 1.0, so the rating is not taken (no second `rate`), `report.stop == Stop::BudgetSpent`, landed is 2, `report.queued` is [c] and `display::drain(&report)` contains 'budget spent'.",
+      "fails_without": "With the old `Budget::room`, `room(0.8)` at spent 0.6 is Short (0.6+0.8 > 1.0), so the unit Fits assertion fails. In the integration test b is never read: the log ends after `rate`, spend is 0.8, queued is [b, c], and the assertions on `read b`, spend 1.4 and landed 2 fail.",
+      "seam": "Production entry points: `Budget::room` and `Budget::fits` (drain.rs:386-400) directly in the unit test, and `drain::drain` (the loop: run_job 1699, rate 2703, ItemEnd::Budget 2917) in the integration test. Fixture: `Stub` (tests/drain.rs:41), with `passing()` (328) and `limits()` (332), injected by struct literal. All exist today (read). The loop logic stays in drain.rs and not in the double. The two new tests are added by plan steps 3 and 4."
+    },
+    {
+      "criterion": 3,
+      "method": "The filter runs two tests that share the prefix `a_cap_that_would_pass_the_total_beside_held_caps_waits`: a unit test in drain.rs and an integration test in the concurrent module of tests/drain.rs (`..._waits_and_starts_after_they_end`). Unit: `Budget::new(10.0)`, `add(3.0)`, `hold(6.0)`: `room(5.0) == Wait`, `room(100.0) == Wait`, `room(1.0) == Fits` (3+6+1 = 10 exactly) and `!fits(5.0)`; `release(6.0)` leaves nothing in flight, so `room(100.0) == Fits`; `add(7.0)` makes spent 10, so `room(0.1) == Short`; a residue case (`hold(0.1)`, `hold(0.2)`, `release(0.1)`, `release(0.2)`) still gives `room(50.0) == Fits`. Integration: `Shared { items: vec![\"a\",\"b\"], plan: independent(&[\"a\",\"b\"]), run_ms: 300, ..Shared::default() }` run through `run_with(&shared, 2, 1.7)`, which calls `drain::drain_concurrent` with 2 workers. Also run `cargo test -p athena-cli jobs_side_by_side`: the rewritten `jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget` uses budget 0.5.",
+      "command": "cargo test -p athena-cli a_cap_that_would_pass_the_total_beside_held_caps_waits",
+      "observes": "Unit: Wait, Wait, Fits, Fits, Short, Fits as listed. Integration at 1.7: each job holds 1.2 and 2.4 > 1.7, so the second waits while spent < total. `shared.peak == 1`, the second `start` entry in the log comes after the first job's `end`, both jobs land (`landed_jobs == [a, b]`), spend is 1.6 within 1e-9 and the stop is `QueueEmpty`; this holds whether b starts before or after a's rating. Rewritten test at 0.5: `peak == 1`, the first job starts alone although 1.2 > 0.5, and the second is Short once spend is 0.6, so the stop is `BudgetSpent`, 1 job landed and `report.spent_usd` is 0.6, above the budget by less than the call's cap.",
+      "fails_without": "With the old rule the 1.7 run ends after one job: after the first job's run, spent 0.6 + 1.2 > 1.7 is Short, so it stops as BudgetSpent with one landed, and 'both jobs land' fails. A variant that starts a call whenever spent < total and ignores held caps gives `peak == 2`, so the `peak == 1` assertions fail and the unit `room(5.0) == Wait` fails. A variant that lets Wait turn into Fits while caps are still held fails the Wait assertions.",
+      "seam": "Production entry points: `Budget::room` and `Budget::fits` (unit, no double), and `drain::drain_concurrent` (drain.rs:3261) through `Drain::run_job` (1699), `Drain::reserve` (3025) and the wait in `pause` (3014). Fixture: the `Shared` thread-safe stub (tests/drain.rs ~8960-9134, with `active`/`peak` counters at 8987-8988 and 9051-9052) and the `run_with` helper (9144); both exist today (read). Injection is by struct literal and the helper's budget argument; the stub's costs (read 0.1, run 0.5, rate 0.2) and caps (0.2, 1.0, 0.3) are data, and the budget logic under test is the drain's own. The two new tests are added by plan steps 3 and 4."
+    },
+    {
+      "criterion": 4,
+      "method": "Run the whole workspace suite. After it passes, run `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`. The tests that assert the old stop are rewritten to the new stop point. In drain.rs unit tests: `room_tells_waiting_for_a_running_call_from_a_real_shortfall` (5231; room(5.0) after spent 7 becomes Fits and Short is shown at spent 10), `a_call_starts_only_when_spend_plus_its_cap_fits` (5720; renamed, fits(2.01) at nothing in flight is true while held 0.1 and spent 1.5 refuses 0.51), `nothing_starts_after_a_job_cost_more_than_its_cap_not_even_the_retry_reading` (5735; run_cost 2.5 so spent is 3.0), `a_reading_that_used_up_the_room_for_the_run_stops_before_the_run` (5756; read_cost 1.4 and budget 1.4, log is only the read), `read_ahead_must_fit_the_budget` (7492; `read b` is logged only after `end a`, since a's hold blocks the read-ahead, and b is then read), `reserve_waits_for_a_held_cap_to_come_back_and_gives_up_on_a_real_shortfall` (7997; the Short half first releases the 6 and adds 19 so spent is 20, because with 6 still held and spent 1 the cap-20 call would now Wait for ever). In tests/drain.rs: `the_pass_reads_only_within_the_budget` (658; limits(0.0) reads nothing, limits(1.0) reads), `a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued` (1578; limits(0.8), renamed), `a_rating_that_does_not_fit_the_budget_is_not_taken` (1596; limits(1.1), and the room-for-rating half limits(1.2)), `plan_reserves_only_the_read_cap_with_the_stub_caps` (6092; drain at 0.3 now reads, at 0.0 it does not), `the_default_plan_budget_affords_a_read_where_drain_would_need_a_read_and_a_run` (6057; drain half `budget_usd: 0.0`, renamed), `an_approval_that_does_not_fit_the_budget_is_not_made_and_the_proposal_stays_open` (6573; limits(0.0) refuses, limits(1.1) approves), `passed_over_item_is_logged_once_with_its_reason` (7290-7301; limits(0.8)), `the_source_check_runs_only_when_its_whole_cap_fits_and_otherwise_drain_stops_as_budget_spent` (7541; first half limits(0.8)), `jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget` (9427; budget 0.5), `a_re_check_that_does_not_fit_the_budget_is_not_run_and_ends_the_run_for_the_budget` (10409; limits(0.6) so spent 0.6 has reached the budget at the re-check, with the spend assertion `<= 0.6 + 1e-9`). Unchanged by the rule and left as they are: `jobs_side_by_side_wait_for_each_others_caps...` (9445), `a_re_check_waits_for_the_run_beside_it_and_then_runs` (10436), `a_rating_waits_for_the_run_beside_it...` (9615), `a_refused_reading_beside_a_running_job...` (9574), `a_worker_that_panics...` (9643) and `reserve_gives_up_a_wait_once_a_thread_has_panicked` (8021). Others that fail get the same treatment (move the budget to the spend the run reaches, or assert the new start); a guard on another behavior is never loosened. `a_refused_reading_made_ahead_gives_back_its_cap...` (7504, budget 2.8) is rerun and adjusted only if it fails.",
+      "command": "cargo test --locked",
+      "observes": "All tests pass, clippy and fmt exit 0 with no `#[allow]` added. Each rewritten test asserts the new stop point (spend >= budget, or a start while spend < budget), not spend+cap > budget.",
+      "fails_without": "Two ways. (a) With the rule unchanged and the rewritten tests in place, they fail: for example `a_reading_that_used_up_the_room_for_the_run_stops_before_the_run` expects the log [read] but the old rule never starts the job (1.5 > 1.4); the rewritten `read_ahead_must_fit_the_budget` expects b to be read after a ends but the old rule stops first; the rewritten approval test expects an approval at 1.1 but the old rule refuses. (b) With the new rule and the old tests unedited, they fail: at 1.9 the old 1578 test sees `read b` in the log and not `[read a, run a, land a, rate]`, the old 10409 test sees the re-check run, and the old 6057 test sees a reader run at budget 2.0.",
+      "seam": "Production entry points: `drain::drain` (serial), `drain::drain_concurrent` (2 workers), `drain::plan` and `Drain::reserve`, all reaching `Budget::room` and `Budget::fits`. Fixtures that exist today (read): `Stub` (tests/drain.rs:41), `Shared` (~8960), `Priced` (9465), `Rebasing` (10094) and the `Fixture` with `real_steps` (6057-6084) in tests/drain.rs, and `Stub` (drain.rs:5250), `World` (~6700) and `Lane` (~7800) among the drain.rs unit tests. Injection is by struct literal passed to the entry point with a `limits(budget)` value. The rewrites are plan steps 3 and 4. The guarded loop logic stays in drain.rs and is never inside a double."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff of both files.",
+      "command": "git diff -- docs/decisions.md CHANGELOG.md",
+      "observes": "docs/decisions.md only gains a D193 section after the last line of D192 (line 5772). It has Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet. The Provenance names `Budget::fits` and `Budget::room`, the files read, the tests run, and what was not measured (how often drain now overshoots the budget). It does not contain 'amends' or 'supersedes', and no earlier line changes. CHANGELOG.md gains one bullet at the top of `## [Unreleased]` / `### Changed`: the root cause (`Budget::room` and `fits` compared spend plus the whole cap with the budget, so a call was refused with money left), the new rule and its limits (spend can pass `--budget` by up to one call's overshoot; a request whose reading spends the budget is read and not run; held caps are never started beside past the total), the tests, and the follow-ups outside this change (the `athena drain --help` text in main.rs and docs/design/async-drain.md:179). Existing bullets are untouched.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "User: The `athena drain --help` text (crates/athena-cli/src/main.rs:258-259, 278-279) and docs/design/async-drain.md:179 state the old rule, and neither file is in this job's deliverables. Should a follow-up job update them? This plan leaves both as they are and names them in the changelog entry.",
+    "User: Under the new rule a request whose reading spends the last of the budget stays read and is not run (the 'not run' line at drain.rs:1818-1822), which the old rule avoided by requiring the read and run caps to fit before starting. The brief's rule allows it, so the plan keeps it and records it as a limit in D193 and the changelog. Is that acceptable?"
+  ],
+  "producer_section_sha256": "0915608d7578490a9a498c548cecce54dd3ef1110668aa4f818562683d5ba070"
+}

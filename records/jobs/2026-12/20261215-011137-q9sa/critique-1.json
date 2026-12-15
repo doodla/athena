@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-011137-q9sa",
+  "round": 1,
+  "at": "2026-12-15T09:49:02.024213673Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/binary.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/binary.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "blocker",
+      "summary": "The gated check that is meant to hold the worker mid-run never runs in a nested run, so the tests for criteria 3, 4 and 5 cannot work.",
+      "evidence": "crates/athena-core/src/run/mod.rs:2120-2121: \"A resumed job takes its recorded checks and a nested run runs none\". Line 2143 runs checks only in `else if self.nested.is_none()`, and the `else` at 2227 records each check with `exit_code: None` without running it. The worker is opened through wiring.rs:180-200 with `nested: Some(outer)`. So the fmt check's `run`, replaced by the gate script, is never run, `G/at-check` never appears, and every test that waits for it fails after 60 s, with or without the change. Risk 1 says binary.rs:195-239 shows nested runs execute the repository's checks; it shows no such thing. The plan names a seam the code does not provide. Fix: Add a real hold seam that works in a nested run, and list it under files and dependents. For example, have the deterministic `FakeAgentDriver` (used only under the nested marker, wiring.rs:189) wait on a gate file named by a test environment variable before the verifier invocation, so the kept candidate already exists when the worker is killed. Give the seam its own unit test, and rebuild the criterion 3, 4 and 5 tests on it. Correct the risk note.",
+      "location": "Demonstrations for criteria 3, 4 and 5; Steps 10-11; Risks bullet 1",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The worker reports 'started' before `go` checks its preconditions, so a start that `go` then refuses still exits 0.",
+      "evidence": "Step 6 has the worker register and print `worker     started job <id> pid <pid>` before it calls `athena.go`. `go` can then refuse at once: the kill switch (`refuse_if_stopped`, lib.rs:301-307), the job lock (run/mod.rs:475-477, 'already running in another athena process'), the low-disk check (the refusal binary.rs:164-181 asserts) and 'is running' (run/mod.rs:509-511). The parent has already printed 'started' and exited 0. The refusal is only in the worker log, so a caller (usually an agent) believes a job is running when it is not. Today `go` exits non-zero in all of these cases. The 'exits before the started line' branch can then catch only a registration failure. Fix: Print the started line only once `go` has taken the job lock and begun dispatch, for example from the `Stages` callback on the first stage entered, or after the Dispatched record is written. Treat a worker that exits before that line as a failed start, exit 1 with the log tail. Alternatively, have the parent run the cheap checks first (`refuse_if_stopped`, `running`, a lock probe). Add a test: with `athena stop` in effect, `ask --yes` exits non-zero.",
+      "location": "Decision 4, exit table rows 'worker go returns Err' and 'worker exits before the started line'; Step 6",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents list leaves out two readers of registry entries by job, and both change behaviour now that a worker entry exists for the whole job.",
+      "evidence": "crates/athena-core/src/manage.rs:145-153: `close` on a Dispatched job refuses when any registry entry has `e.job == id`. crates/athena-core/src/disk.rs:226-236: `reclaim_interrupted_targets` skips every job that has a registry entry. Before this change both saw entries only during agent or check calls; now they see the worker's entry for the whole run. The list names only status.rs:1096, run/mod.rs:509 and the retry refusal. Fix: Add both readers to the dependents list, each with a test: `athena close` refuses a job whose worker is registered and accepts it once the worker is dead and reaped; `reclaim_interrupted_targets` keeps the build directory of a job whose worker is registered.",
+      "location": "Dependents: 'process registry entries'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "README.md describes the synchronous behaviour of `athena go` and is not updated.",
+      "evidence": "README.md:90 (the `go` command row), :93 ('`athena go` finishes it ... prints the space freed') and :218-219 ('`athena go` prints them and exits with an error'). With detach as the default, `go` returns at start, and that output goes to the worker log. Fix: Update those README lines to describe the detached start and `--wait`, or say why they are left as they are.",
+      "location": "Files / Dependents (docs)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "In the criterion 3 test, the check that `retry --yes` returns before the job closes is a race.",
+      "evidence": "The gate is released before `retry A --yes` runs, so nothing holds the retried job. A resumed nested job with fake agents can close within a few hundred ms. The check that 'it returns while the retried job is not closed' then depends on timing, and the test can fail even with the change. Fix: Keep the hold closed for the retried run, using a fresh gate, and release it only after the test has checked that the job is still open and the worker is alive.",
+      "location": "Demonstration for criterion 3",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The drain's queued-job pickup does not check whether a job is running, so a running drain can race the new worker for a job still in Proposed.",
+      "evidence": "steward::queued_work (steward.rs:408-447) lists Proposed jobs on channel `cli` that have a stored reading, and it never consults `running`. A drain that picks the job up while the worker holds it fails with 'already running in another athena process' (run/mod.rs:475-477). The lock prevents double work, but the drain records the failure. Fix: Have the drain skip queued items for which `athena.running(job)` is true. Since the worker registers before it calls `go`, this closes the window. Otherwise, record in the risks why the race is acceptable.",
+      "location": "Exit table 'success'; Risks bullet 'Worker registration races'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. It names the in-process start in `go_and_report` (main.rs:946) as the root cause and fixes it once, in the shared start path, using the existing `spawn_detached`, the process registry and `interrupted_work`. Having the worker register itself is the right answer to how `reap()` handles owners (procs.rs:401-413). The design is sound, but the main demonstrations cannot work as written. The tests for criteria 3, 4 and 5 hold the worker mid-run with a gated check under the nested marker, and a nested run never runs checks: run/mod.rs:2120-2121 says \"a nested run runs none\", and the branch at :2143 only runs checks when `self.nested.is_none()`. The gate file never appears, so those tests time out with or without the change. The plan's risk note claims the opposite. Two other problems: the worker prints its \"started\" line before `go` checks its preconditions (kill switch, job lock, low disk), so a start that is refused is reported as exit 0; and the dependents list leaves out two registry readers. I checked all of this by reading the snapshot; nothing was run. Verdict: revise."
+}

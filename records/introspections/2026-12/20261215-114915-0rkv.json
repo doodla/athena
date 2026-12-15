@@ -1,0 +1,42 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-114915-0rkv",
+  "at": "2026-12-15T11:49:15.948817079Z",
+  "trigger": "rejection",
+  "job": "20261215-011137-q9sa",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "The job to run accepted jobs under a detached, tracked worker was rejected at the final verdict. Two of 8 acceptance criteria were unmet: (1) `--wait` keeps the old attended in-process behavior and the existing retry.rs and drain.rs tests pass; (2) fmt, clippy and `cargo test` pass, each run as its own command or as a recorded Athena check on the final tree. The producer marked both met. It said it ran fmt, clippy and `cargo test --locked --quiet` and all were clean. The verifier gave two major findings that behavior criteria 6 and 8 lack evidence citing commands that ran (D43). It also gave one blocker: a new unit test writes the fake producer's deliverable into `/nonexistent`, which fails for any non-root user, at wiring.rs around line 292. The failed check is the test check (wiring::tests::the_hold_leaves_every_other_role_alone, PermissionDenied, os error 13; 165 passed, 1 failed). That check ran. It is not an acceptance criterion.",
+  "failure_class": "20261215-114937-928g",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "The new test was written to use a path (/nonexistent) that only works when the writer ignores permissions. The producer ran the full suite in its own environment, where it passed. The recorded check ran as a different user, where it failed. Nothing told the producer that tests must pass for a non-root user, and nothing ran the new tests under the check's user before the verdict. The producer's report also cited its runs in a form the verifier would not accept under D43, so two criteria were unproven even apart from the failure.",
+  "other_causes": [
+    "The producer left the full-suite part 'to Athena's checks' and gave evidence that does not satisfy D43, so the verifier rejected criteria 6 and 8 on evidence.",
+    "Test fixtures use a fake path instead of a temp directory, a common pattern that nothing flags."
+  ],
+  "open_hypotheses": [
+    "The producer may have run as root and the check as a non-root user. The fields do not state the producer's user, so this is not confirmed.",
+    "The job may have been rejected on D43 evidence alone even if the test had passed. This cannot be separated from the fields."
+  ],
+  "contradictions": [
+    "The producer says `cargo test --locked --quiet` exited 0 on the final tree, while the recorded test check failed on the same tests. The environments differ, but the fields do not show how.",
+    "The failed test output says 'xtask test-shard 1 6 (did not finish)', which may point to a shard problem rather than only the wiring test."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Add a code check that runs the tests the diff adds or changes as a non-root user, and also scans new tests for absolute paths outside a temp directory (such as /nonexistent), before the job reaches the verifier. If it fails, the producer sees the failing test name and gets one chance to fix it. Also tell the producer in its brief that tests must pass without root and that D43 evidence must cite commands it ran.",
+  "proposed_request": "Make Athena's pre-verdict check catch tests that only pass as root. Before the verifier runs, run the tests the job adds or changes as a non-root user, and flag any new test that writes to an absolute path outside a temp directory. Show the producer the failing test name and let it fix it once. Add to the producer brief that tests must pass without root and that its report must cite the commands it ran (D43). Acceptance: replay the check on job 20261215-011137-q9sa's diff and show it flags wiring::tests::the_hold_leaves_every_other_role_alone; show it passes unchanged on a diff with no new tests. Run cargo fmt --check, cargo clippy --all-targets -- -D warnings and cargo test as separate commands and cite them.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.17530690000000002,
+    "input_tokens": 4,
+    "output_tokens": 3270
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

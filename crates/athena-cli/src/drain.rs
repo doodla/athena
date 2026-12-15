@@ -77,8 +77,8 @@
 //!   the group before it is done, so an item that depends on another starts after it has finished. The groups
 //!   flatten to the plan order, so with one worker the items start exactly in plan order. Landing
 //!   and rating go one at a time (a lock), and every model call's cap is held against the budget while it is
-//!   in flight, so jobs side by side cannot overspend it. A call whose cap fits what is spent but not beside
-//!   the caps held by calls in flight waits for them to end; only when spend plus the cap exceeds the budget
+//!   in flight, so jobs side by side never start a call past the budget. A call whose cap does not fit beside
+//!   the caps held by calls in flight waits for them to end; only when spend has reached the budget
 //!   does the run end as [`Stop::BudgetSpent`] (a refused reading holds nothing and never ends it). The first reason to stop ends the run: no worker
 //!   starts another job, jobs already started are finished (a failure or a refusal stops no sibling that is
 //!   in flight), and the first reason found is the one reported. A worker that panics is not isolated: the
@@ -90,7 +90,8 @@
 //!   running batch that has not finished, by the rule the plan groups by: a path equals another or lies inside
 //!   it as a directory, and the shared append-only files (`CHANGELOG.md`, `docs/decisions.md`, `README.md`)
 //!   are ignored. An item whose touched paths are unknown is not read ahead. Reads and plans made ahead are
-//!   charged to the budget like any other, start only when a read and a run both fit it, count against the
+//!   charged to the budget like any other, start only when a read and a run both fit it (or nothing is in flight
+//!   and the budget is not yet spent), count against the
 //!   job limit, and a reading is run as it is,
 //!   never read a second time. *Stale readings:* a landing may change what a reading assumed. When the job
 //!   starts, the paths landed since its reading began are compared with the paths the reading touches by the
@@ -106,8 +107,8 @@
 //!   [`rebase_needs_recheck`] decides: yes when a path the rebase touched overlaps a path the candidate changed
 //!   (the rule of [`stale_paths`]) or is a `Cargo.toml` or `Cargo.lock` at any depth; otherwise the job lands
 //!   with no checks run again. The checks are [`Steps::rerun_checks`], with [`Steps::rerun_cap`] held against
-//!   the budget first (a cap that fits only once the calls in flight end is waited for); a cap that spend
-//!   plus the cap exceeds ends the run as [`Stop::BudgetSpent`] without a failure counted. A re-check that fails is owed again on the landing retry (the branch is then already moved, so
+//!   the budget first (a cap that fits only once the calls in flight end is waited for); once spend has
+//!   reached the budget the run ends as [`Stop::BudgetSpent`] without a failure counted. A re-check that fails is owed again on the landing retry (the branch is then already moved, so
 //!   `rebase` answers [`Rebased::Unchanged`]), and a job that fails it twice ends like any landing that fails
 //!   twice. Every rebase that moved a branch is counted, and so is every one that needed a re-check: the share
 //!   is [`Report::rebases`] and a line in [`Report::notes`] naming the rule. It is kept for the run only. With
@@ -206,9 +207,12 @@
 //!   met": it shows the last recorded rating, marked as not taken after a landing, and says the page is
 //!   unchanged.
 //! - **Budget.** Every model call is guarded: the money already spent, by what the calls actually cost and not
-//!   by what they were expected to cost, plus the call's cap must fit the budget ([`Budget::fits`]). That covers
-//!   a job's reading, its run, the re-reading of a retry, and the rating. A job is started only when its
-//!   reading and its run both fit, so a request is not left read and never run for want of money.
+//!   by what they were expected to cost, must be below the budget ([`Budget::fits`]). A call may start while
+//!   spend is below the budget: beside calls in flight it must also fit with their caps held, and a call that
+//!   starts with nothing in flight may cost more than what is left. So spend can pass the budget by at most
+//!   what one such call costs over what was left, and only spend reaching the budget ends the run as
+//!   "budget spent". That covers a job's reading, its run, the re-reading of a retry, and the rating. A
+//!   request whose reading spends the last of the budget is left read and not run.
 //! - **A rating alone does not end the run.** "Target met" needs two more things, both by code:
 //!   1. *An outcome-changing landing.* A rating after landings that touched only other paths (for example
 //!      docs or the loop's own code) rates a page that did not change. At least one landing in the run must
@@ -231,8 +235,8 @@
 //!      When it fails, drain keeps running and the report names the statement ([`Report::held_back`]).
 //!
 //!   The source check is a model call per study, so it is guarded like the others: the reserve is
-//!   [`Steps::check_cap`] (the verifier's cap times the number of studies), it must fit the budget or drain
-//!   stops as "budget spent", and what the calls cost is added to the spend ([`Check::cost`]).
+//!   [`Steps::check_cap`] (the verifier's cap times the number of studies), it must fit the budget by the same
+//!   rule or drain stops as "budget spent" once spend has reached it, and what the calls cost is added to the spend ([`Check::cost`]).
 //! - **Retry.** An item gets two attempts (an interrupted job's first attempt is its retry, see above). After a rejected or failed run the second attempt reads the job
 //!   again with `athena retry`, then runs it. The retry's producer starts from the base, except after a
 //!   rejection with every check passed and either only content criteria unmet or no unmet criterion and only
@@ -352,12 +356,13 @@ pub struct Caps {
 /// What the budget says to a call that is about to start: see [`Budget::room`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Room {
-    /// What is spent, plus the caps in flight, plus this cap is within the budget: the call may start.
+    /// What is spent, plus the caps in flight, plus this cap is within the budget, or nothing is in flight and
+    /// what is spent is below the budget: the call may start.
     Fits,
-    /// The cap fits what is spent, but not beside the caps of calls still in flight (so some are in flight).
-    /// Once those calls end it fits or not, by what they cost.
+    /// What is spent is below the budget, but the cap does not fit beside the caps of calls still in flight
+    /// (so some are in flight). Once those calls end it fits, or the budget is spent, by what they cost.
     Wait,
-    /// What is spent plus the cap exceeds the budget. No call that ends can change that, so the run stops.
+    /// What is spent has reached the budget. No call that ends can change that, so the run stops.
     Short,
 }
 
@@ -368,7 +373,7 @@ pub struct Budget {
     spent: f64,
     /// Caps reserved by calls that are in flight and have not yet reported their cost. With one job at a time
     /// this is zero whenever a call is about to start. A call that does not fit beside them waits for them
-    /// ([`Budget::room`]); it is the spend plus its cap, not these, that ends the run.
+    /// ([`Budget::room`]); it is the spend reaching the budget, not these, that ends the run.
     held: f64,
 }
 
@@ -381,21 +386,37 @@ impl Budget {
         }
     }
 
-    /// Whether a call capped at `cap` may start: what is spent, plus the caps of the calls in flight, plus
-    /// this cap must not exceed the budget.
+    /// The slack allowed in a comparison, so float residue does not decide it.
+    const EPS: f64 = 1e-9;
+
+    /// True when no call is in flight (what is held is zero, to the tolerance).
+    fn idle(&self) -> bool {
+        self.held <= Self::EPS
+    }
+
+    /// True when what is spent has reached the budget.
+    fn spent_up(&self) -> bool {
+        self.spent >= self.total - Self::EPS
+    }
+
+    /// Whether a call capped at `cap` may start: either what is spent, plus the caps of the calls in flight,
+    /// plus this cap does not exceed the budget; or nothing is in flight and what is spent is still below the
+    /// budget. The second case lets one call that starts alone cost more than what is left, so the budget is
+    /// spent up to the last call and not left over; a call beside others never starts past the budget.
     pub fn fits(&self, cap: f64) -> bool {
-        self.spent + self.held + cap <= self.total + 1e-9
+        self.spent + self.held + cap <= self.total + Self::EPS || (self.idle() && !self.spent_up())
     }
 
     /// Whether a call capped at `cap` may start now, must wait for calls in flight, or can never start.
-    /// Money only goes out when a call ends, so [`Room::Short`] cannot change; [`Room::Wait`] can.
+    /// [`Room::Short`] only once what is spent has reached the budget. Money only goes out when a call ends,
+    /// so that cannot change; [`Room::Wait`] can, because it means caps are held by calls in flight.
     pub fn room(&self, cap: f64) -> Room {
         if self.fits(cap) {
             Room::Fits
-        } else if self.spent + cap <= self.total + 1e-9 {
-            Room::Wait
-        } else {
+        } else if self.spent_up() {
             Room::Short
+        } else {
+            Room::Wait
         }
     }
 
@@ -770,8 +791,8 @@ pub trait Steps {
         Check::pass("no checks to run again")
     }
     /// The most [`Steps::rerun_checks`] may cost; held against the budget while it runs. It waits for calls
-    /// in flight when it fits only once they end. If spend plus this cap exceeds the budget, the checks are
-    /// not run and the run ends as [`Stop::BudgetSpent`].
+    /// in flight when it fits only once they end. If spend has reached the budget, the checks are not run
+    /// and the run ends as [`Stop::BudgetSpent`].
     fn rerun_cap(&self) -> f64 {
         0.0
     }
@@ -1103,9 +1124,10 @@ pub enum Stop {
     /// passed a model-backed check against the pinned source, which fails on a contradicted or omitted
     /// statement; the model-free self-consistency check of each model stays as a floor under it.
     TargetMet,
-    /// What is spent plus the next call's cap exceeds the budget. A call whose cap fits what is spent but not
-    /// beside the caps of calls still running waits for them first, so a refused reading, or a cap that a
-    /// sibling holds for the moment, does not end the run.
+    /// What is spent has reached the budget. A call may start while spend is below the budget, even when its
+    /// cap is more than what is left, if nothing is in flight; so spend can end a little over the budget.
+    /// A call whose cap does not fit beside the caps of calls still running waits for them first, so a
+    /// refused reading, or a cap that a sibling holds for the moment, does not end the run.
     BudgetSpent,
     /// The environment, not the item, is at fault: an item failed twice and the closing reason of its second
     /// failure says the producer's login expired or free disk space is low
@@ -1174,7 +1196,7 @@ impl Stop {
                 "a rating taken after a landing in this run reached the target rating, a landing in this run changed what the explainer is built from, and all of the page's text passed its check against the pinned source"
             }
             Stop::BudgetSpent => {
-                "spend plus the next model call's cap would exceed the budget once the calls still running have ended (a call waits for them first); the rest stays queued"
+                "spend has reached the budget once the calls still running have ended (a call may start while spend is below it, and waits for calls running beside it first); the rest stays queued"
             }
             Stop::Environment => {
                 "an item failed twice because the producer's login expired or free disk space is low, so every later item would fail the same way; fix that and run the drain again (an item that fails twice for any other reason is passed over and does not stop the batch)"
@@ -1548,7 +1570,7 @@ enum LandStep {
     Landed,
     Waiting,
     NotLanded,
-    /// The checks owed after a rebase could not start: their cap does not fit what is left of the budget.
+    /// The checks owed after a rebase could not start: spend has reached the budget.
     Budget,
 }
 
@@ -1581,7 +1603,7 @@ enum RunStep {
         reason: String,
         retried: Option<String>,
     },
-    /// What is spent plus the next call's cap exceeds the budget, with no call in flight that could change it.
+    /// What is spent has reached the budget, which no call in flight can change.
     Budget,
     JobLimit,
     /// Another worker had already ended the run.
@@ -1694,8 +1716,8 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         self.st().stop.is_some()
     }
 
-    /// Reads and runs one job. Starts only when the reading and the run both fit the budget, counting the
-    /// caps that jobs already in flight hold.
+    /// Reads and runs one job. Starts when the reading and the run both fit the budget, counting the caps
+    /// that jobs already in flight hold, or when nothing is in flight and spend is still below the budget.
     fn run_job(&self, item: &Item, from: ReadOf<'_>, source: Source) -> RunStep {
         // An approved job was read when it was approved; its first attempt is only a run. So is a job whose
         // reading was made ahead and still holds.
@@ -1717,7 +1739,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 }
                 match st.budget.room(needed) {
                     Room::Fits => break,
-                    // Spent plus this job's cap exceeds the budget: nothing in flight can change that.
+                    // Spend has reached the budget: nothing in flight can change that.
                     Room::Short => return RunStep::Budget,
                     // Only the caps of calls in flight stand in the way: wait for them, and give up the wait
                     // when a stop is asked for, as the start of any job does.
@@ -2744,7 +2766,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     let (mut st, room) = self.reserve(self.st(), cap);
                     if !room {
                         st.notes.push(format!(
-                            "the source check was not made: its cap of ${cap:.2} does not fit what is left of the budget"
+                            "the source check was not made: the budget is spent (its cap is ${cap:.2})"
                         ));
                         return Some(Stop::BudgetSpent);
                     }
@@ -2917,7 +2939,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             ItemEnd::Budget => {
                 self.pass_over(
                     &item.job,
-                    &self.last_reason(&item.job, "the budget did not cover its read and run"),
+                    &self.last_reason(&item.job, "the budget was spent before its read and run"),
                 );
                 self.set_stop(Stop::BudgetSpent);
             }
@@ -3020,7 +3042,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
 
     /// Holds `cap` against the budget for a call that is about to start, and returns true; the guard comes
     /// back with it. When the cap does not fit beside the calls in flight but would fit once they end
-    /// ([`Room::Wait`]), waits for them. Returns false, holding nothing, when what is spent plus the cap exceeds
+    /// ([`Room::Wait`]), waits for them. Returns false, holding nothing, when what is spent has reached
     /// the budget ([`Room::Short`]) or when a thread has panicked, since a cap it held may never come back.
     fn reserve<'g>(
         &self,
@@ -5234,10 +5256,13 @@ mod tests {
         // 6 held + 4 is exactly the budget; 5 does not fit beside the held cap, but fits once it is gone.
         assert_eq!(budget.room(4.0), Room::Fits);
         assert_eq!(budget.room(5.0), Room::Wait);
-        // The call that held 6 cost 7: spent 7 and nothing in flight, so 5 can never fit.
+        // The call that held 6 cost 7: spent 7 and nothing in flight, so any cap starts while below the budget,
+        // and once spend reaches 10 none can.
         budget.release(6.0);
         budget.add(7.0);
         assert_eq!(budget.room(3.0), Room::Fits);
+        assert_eq!(budget.room(5.0), Room::Fits);
+        budget.add(3.0);
         assert_eq!(budget.room(5.0), Room::Short);
         // With nothing in flight, `room` is `fits`: it never says Wait.
         assert!((0..40).all(|n| {
@@ -5717,28 +5742,85 @@ mod tests {
     }
 
     #[test]
-    fn a_call_starts_only_when_spend_plus_its_cap_fits() {
+    fn a_call_starts_while_spend_is_below_the_budget_and_not_after() {
         let budget = Budget::new(2.0);
         assert!(budget.fits(2.0), "exactly the budget fits");
-        assert!(!budget.fits(2.01));
+        assert!(
+            budget.fits(2.01),
+            "nothing in flight and nothing spent: it starts"
+        );
         let mut spent = Budget::new(2.0);
         spent.add(1.5);
         assert!(spent.fits(0.5));
+        assert!(
+            spent.fits(0.51),
+            "nothing in flight and spend below the budget"
+        );
+        // Beside a call in flight the whole cap still has to fit.
+        spent.hold(0.1);
+        assert!(spent.fits(0.4));
         assert!(!spent.fits(0.51));
-        // A call that cost more than its cap leaves less room, never more.
+        // Once spend reaches the budget nothing starts, however small the cap.
         let mut over = Budget::new(2.0);
         over.add(2.5);
         assert!(!over.fits(0.0001));
+        let mut exact = Budget::new(2.0);
+        exact.add(2.0);
+        assert!(!exact.fits(0.0001));
+    }
+
+    #[test]
+    fn a_call_may_start_below_the_budget_and_room_turns_short_once_spend_reaches_it() {
+        let mut budget = Budget::new(1.0);
+        budget.add(0.6);
+        // 0.6 + 0.8 is more than 1.0, but nothing is in flight and 0.6 is below the budget.
+        assert!(budget.fits(0.8));
+        assert_eq!(budget.room(0.8), Room::Fits);
+        // The call cost its whole cap and spend has reached the budget: the run is over.
+        budget.add(0.4);
+        assert!(!budget.fits(0.8));
+        assert_eq!(budget.room(0.8), Room::Short);
+        // Just under the budget, to the tolerance, counts as reached.
+        let mut near = Budget::new(1.0);
+        near.add(1.0 - 1e-12);
+        assert_eq!(near.room(0.5), Room::Short);
+    }
+
+    #[test]
+    fn a_cap_that_would_pass_the_total_beside_held_caps_waits() {
+        let mut budget = Budget::new(10.0);
+        budget.add(3.0);
+        budget.hold(6.0);
+        // 3 + 6 + 1 is exactly the budget; 5 and 100 would pass it beside the held cap.
+        assert_eq!(budget.room(1.0), Room::Fits);
+        assert_eq!(budget.room(5.0), Room::Wait);
+        assert_eq!(budget.room(100.0), Room::Wait);
+        assert!(!budget.fits(5.0));
+        // Once the held call has ended nothing is in flight and spend is below the budget: any cap starts.
+        budget.release(6.0);
+        assert_eq!(budget.room(100.0), Room::Fits);
+        // Spend reaching the budget is Short, whatever is held or not.
+        budget.add(7.0);
+        assert_eq!(budget.room(0.1), Room::Short);
+        budget.hold(1.0);
+        assert_eq!(budget.room(0.1), Room::Short);
+        // Float residue left by hold and release is not a call in flight.
+        let mut residue = Budget::new(10.0);
+        residue.hold(0.1);
+        residue.hold(0.2);
+        residue.release(0.1);
+        residue.release(0.2);
+        assert_eq!(residue.room(50.0), Room::Fits);
     }
 
     #[test]
     fn nothing_starts_after_a_job_cost_more_than_its_cap_not_even_the_retry_reading() {
-        // Budget 3.0; the reading (cap 0.5) cost 0.5 and the run (cap 1.0) cost 2.2 and was rejected. Spent is
-        // 2.7, so the retry's reading (0.5) plus its run (1.0) cannot fit, and neither is started.
+        // Budget 3.0; the reading (cap 0.5) cost 0.5 and the run (cap 1.0) cost 2.5 and was rejected. Spent is
+        // 3.0, the whole budget, so the retry's reading and run are not started.
         let stub = Stub {
             calls: RefCell::new(Vec::new()),
             read_cost: 0.5,
-            run_cost: 2.2,
+            run_cost: 2.5,
             outcome: OutcomeState::Rejected,
         };
         let report = drain(&stub, limits(3.0), &Quiet).unwrap();
@@ -5748,23 +5830,24 @@ mod tests {
             ["read Queued(\"j1\")", "run job-a"],
             "no retry reading, no second run, no rating, no landing"
         );
-        assert!((report.spent_usd - 2.7).abs() < 1e-9);
+        assert!((report.spent_usd - 3.0).abs() < 1e-9);
         assert_eq!(report.queued.len(), 1, "the item stays queued");
     }
 
     #[test]
-    fn a_reading_that_used_up_the_room_for_the_run_stops_before_the_run() {
-        // Budget 1.4: the reading (cap 0.5) fits with the run (cap 1.0)? 1.5 > 1.4, so the job never starts.
+    fn a_reading_that_used_up_the_budget_stops_before_the_run() {
+        // Budget 1.4: the reading (cap 0.5) and the run (cap 1.0) do not both fit, but nothing is in flight
+        // and nothing is spent, so the job starts. The reading costs 1.4, the whole budget: the run is not made.
         let stub = Stub {
             calls: RefCell::new(Vec::new()),
-            read_cost: 0.1,
+            read_cost: 1.4,
             run_cost: 0.1,
             outcome: OutcomeState::Landed,
         };
         let report = drain(&stub, limits(1.4), &Quiet).unwrap();
         assert_eq!(report.stop, Stop::BudgetSpent);
-        assert!(stub.calls.borrow().is_empty(), "{:?}", stub.calls.borrow());
-        assert_eq!(report.spent_usd, 0.0);
+        assert_eq!(*stub.calls.borrow(), ["read Queued(\"j1\")"]);
+        assert!((report.spent_usd - 1.4).abs() < 1e-9);
     }
 
     fn model(changed_by: &[&str]) -> serde_json::Value {
@@ -7491,13 +7574,22 @@ mod read_ahead_tests {
     #[test]
     fn read_ahead_must_fit_the_budget() {
         // 1.5 is exactly what a's reading and run cap (0.5 + 1.0) need. While a runs, another reading and run
-        // do not fit beside the run's held cap, and after a they do not fit what is left either, so b is
-        // never read and the drain stops for lack of budget.
+        // do not fit beside the run's held cap, so b is not read ahead. After a nothing is in flight and spend
+        // is below the budget, so b is read at its turn.
         let world = World::chain(1).gate("a", &[]);
         let report = drain_concurrent(&world, limits(1.5), &Quiet, 2).unwrap();
-        assert_eq!(report.stop, Stop::BudgetSpent, "{:?}", report.notes);
-        assert_eq!(report.landed, 1);
-        assert_eq!(world.count("read b"), 0, "{:?}", world.entries());
+        assert_eq!(world.count("read b"), 1, "{:?}", world.entries());
+        assert!(
+            world.at("end a") < world.at("read b"),
+            "{:?}",
+            world.entries()
+        );
+        // Spend at or over the budget ends the run before the read: none is made.
+        let spent = World::chain(1).gate("a", &[]);
+        let report_spent = drain_concurrent(&spent, limits(0.05), &Quiet, 2).unwrap();
+        assert_eq!(report_spent.stop, Stop::BudgetSpent);
+        assert_eq!(spent.count("read b"), 0, "{:?}", spent.entries());
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.notes);
     }
 
     #[test]
@@ -8011,10 +8103,15 @@ mod landing_queue_tests {
             assert!(room, "it waited for the held cap and then fit");
             assert!((st.budget.held - 6.0).abs() < 1e-9);
         });
-        // 1 spent: a cap of 20 would be 21 in all, which no call that ends can change.
-        let (st, room) = d.reserve(d.st(), 20.0);
-        assert!(!room, "spent plus the cap exceeds the budget");
-        assert!((st.budget.held - 6.0).abs() < 1e-9, "nothing was held");
+        // The call that held 6 cost 19: spent is 20, the whole budget, which no call that ends can change.
+        {
+            let mut st = d.st();
+            st.budget.release(6.0);
+            st.budget.add(19.0);
+        }
+        let (st, room) = d.reserve(d.st(), 1.0);
+        assert!(!room, "spend has reached the budget");
+        assert!(st.budget.held.abs() < 1e-9, "nothing was held");
     }
 
     #[test]

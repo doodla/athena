@@ -1,0 +1,185 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261215-011137-q9sa",
+  "n": 1,
+  "at": "2026-12-15T09:40:41.584539749Z",
+  "invocation_seq": 1,
+  "base_commit": "980e892d125fac17e328a0a55acea67b291d8ff5",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Run accepted jobs under a detached, tracked worker that survives callers",
+  "summary": "Root cause: `athena ask --yes`, `athena retry --yes` and `athena go` run a long job inside the calling process (`go_and_report` in crates/athena-cli/src/main.rs), so a command time limit or a reclaimed container kills it with no custody. Fix it at that entry point: these commands start the job through the existing `wiring::spawn_detached` as a worker registered in the process registry, and return at once with the job id and log path. The drain's existing interrupted-job pickup then resumes it if the worker dies. Prior jobs 20261026-100656-h9wq and 20261214-225903-mtq2 are addressed in the assumptions.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "rust",
+      "how": "All changes and tests are Rust."
+    },
+    {
+      "id": "tested",
+      "how": "New tests cover the detach, the survival of the caller and the resume path."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix is in the shared start path, not in one command or one job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the real binary and check that a separate worker survives and is resumed."
+    },
+    {
+      "id": "buy-first",
+      "how": "It reuses the existing spawn_detached, registry and interrupted_work instead of adding a supervisor."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the operator, or an agent, who starts a job with `athena ask --yes` or `athena retry --yes` from a time-limited command or a reclaimable container, and the verifier who runs the tests. They want the job to survive the caller and, if its worker dies, to be resumed.",
+    "Root cause: the job runs inside the launching process, so it lives only as long as that process. Athena starts no supervised worker of its own. Both introspections (20261026-104733-r58t, 20261215-011111-n8cw) ask for a detached, tracked worker with resume. The interrupted-job pickup already exists in drain.rs (steward::interrupted_work), so the missing piece is the start path.",
+    "Code survey: I read crates/athena-cli/src/main.rs (`show_proposal` and `go_and_report` run the job in-process; `run` dispatches Command::Retry to commands::retry), crates/athena-cli/src/commands.rs (`retry`, `ask`), crates/athena-cli/src/wiring.rs (`spawn_detached` starts a detached process group; `installed_binary`), and crates/athena-cli/src/drain.rs (Lifecycle::spawn reuses spawn_detached; the module doc says interrupted jobs are retried and the in-flight table is only noted). The drain runs a worker through `Steps::run` and `registry().reap()`. I did not find a records change: no new record or data file is added, so check_record_file and AnyRecord are not touched. The property is measured directly: after the command returns, a process separate from the caller is running the job and the registry holds it.",
+    "Existing code: the change reuses crates/athena-cli/src/wiring.rs `spawn_detached` and `installed_binary`, crates/athena-core/src/steward.rs `interrupted_work`, and the process registry via `state.registry()`. It adds no second supervisor.",
+    "Design choice: a detached start becomes the default for `--yes` runs, with a `--wait` flag keeping the old in-process behavior for tests and attended use. The default JSON output gains `worker_pid` and `log`.",
+    "Prior job 20261026-100656-h9wq (an abandoned retry of the code-health check; its retry 20261026-104801-0pwx landed a3728b4): it has no candidate and its only finding was Superseded. Its deliverables (code_health.rs, status.rs, gh.rs, steward.rs, records.rs, Cargo.lock and the rest) are dropped. None is carried into this change.",
+    "Prior job 20261214-225903-mtq2 (budget drain change to drain.rs, admission.rs, tests/budgets.rs): it was dispatched, has no candidate and has no findings. Its work is unrelated to custody and is dropped. This change touches drain.rs only to add a test and doc lines.",
+    "No config or workflow change is needed: athena.toml, defaults.toml and .github/workflows are not touched. No prompt files change, because the reader prompt has no token headroom.",
+    "This adds no refusal rule, so no refused-share figure applies. It refuses nothing that was accepted before."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: jobs started by `athena ask --yes` and `athena retry --yes` run in the launching process, with no supervised worker. The fix is in the shared start path `show_proposal` and `go_and_report` in crates/athena-cli/src/main.rs, which now starts a worker through `wiring::spawn_detached`. `git diff` shows that path changed, not one command only.",
+      "kind": "content"
+    },
+    {
+      "text": "`ask --yes`, `retry --yes` and `go` share one start function in crates/athena-cli/src, so the whole class is covered. `git diff` shows no copy of the spawn code in individual commands.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests (for example detached_worker.rs) runs the real binary through `retry --yes` with the fake agent driver. The command returns at once with the job id and a live worker pid that is not the caller's pid and is in a different process group. The test then waits until the job closes. It fails on the old code, where the job ran in the caller. Run `cargo test -p athena-cli --test detached_worker`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test kills the worker mid-run. It then checks that `steward::interrupted_work` lists the job and that a drain pass resumes it from the kept candidate with no one running `athena retry`. It fails without the change, because the old in-process run left no worker record to find. Run `cargo test -p athena-cli` and `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test for the cause: ending the caller process (SIGKILL to the caller's group) does not stop the detached job. Run `cargo test -p athena-cli --test detached_worker`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "`--wait` keeps the old attended in-process behavior, and the existing tests in crates/athena-cli/tests/retry.rs and drain.rs still pass. Run `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The module docs in crates/athena-cli/src/drain.rs, a new appended entry in docs/decisions.md with a Provenance bullet, and CHANGELOG.md record the new start behavior. No existing decisions entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass. Each is run as its own command, or is a recorded Athena check on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/wiring.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-cli/tests/detached_worker.rs",
+      "action": "create",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Everything in the abandoned 20261026-100656-h9wq scope: code_health.rs, status.rs, gh.rs, records.rs, Cargo.lock changes, and the design-review role.",
+    "Everything in 20261214-225903-mtq2: the budget drain behavior, admission.rs and tests/budgets.rs.",
+    "A refusal rule or any new gate on readings.",
+    "Supervising the drain process itself across container reclaim. The existing drain-restart and the interrupted-job pickup stay as they are.",
+    "Editing existing docs/decisions.md entries, anything under records/, athena.toml, defaults.toml, workflows and prompt files."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6855753646677472,
+      "p_user_intervenes": 0.06502177068214804,
+      "cost_usd": {
+        "p10": 0.557276665854658,
+        "p50": 1.5537164941714048,
+        "p90": 6.772784894297703
+      },
+      "wall_time_s": {
+        "p10": 609.1889499560001,
+        "p50": 2228.9469201429997,
+        "p90": 4656.246526154999
+      }
+    }
+  },
+  "departures": "The change touches the run start path with process-level tests, so cost and time sit above the reference. Acceptance and verification odds are a little lower for the same reason.",
+  "urgent_reason": "It cuts wasted work from long runs killed by a command time limit or a container reclaim, which are redone from the start.",
+  "hard_reason": "It changes the run pipeline: how an accepted job is started, supervised and resumed, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}

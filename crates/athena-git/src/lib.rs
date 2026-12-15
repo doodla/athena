@@ -408,6 +408,28 @@ impl Git {
         }
     }
 
+    /// The newest commit on `tip`'s first-parent chain, outside the history of `excluding`, whose tree is
+    /// `tree`; `None` when there is none. A second parent of a merge is not looked at, and neither is a commit
+    /// reachable from `excluding`, so the walk covers only what `tip` gained since it parted from `excluding`.
+    pub fn commit_with_tree(
+        &self,
+        tip: &str,
+        excluding: &str,
+        tree: &str,
+    ) -> Result<Option<String>> {
+        let listing = self.run([
+            "log",
+            "--first-parent",
+            "--format=%H %T",
+            tip,
+            &format!("^{excluding}"),
+        ])?;
+        Ok(listing.lines().find_map(|line| {
+            let (commit, commit_tree) = line.trim().split_once(' ')?;
+            (commit_tree == tree).then(|| commit.to_string())
+        }))
+    }
+
     /// The fetch URL of the repository's own `origin`, when Athena may publish to it (OLY-B-BND-01).
     ///
     /// It refuses a `remote` other than `origin`, an `origin` that does not exist, an `origin` whose fetch
@@ -2101,6 +2123,73 @@ mod tests {
         let err = git.replay(&onto, &landed, &tip, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"), "{err}");
         assert_eq!(git.head().unwrap().unwrap(), onto);
+    }
+
+    #[test]
+    fn commit_with_tree_finds_the_newest_match_outside_the_excluded_history() {
+        let (dir, git) = repo_with(&[("a.txt", "1\n")]);
+        let root = git.head().unwrap().unwrap();
+        write_files(dir.path(), &[("a.txt", "2\n")]);
+        let a = commit_all(&git, "A");
+        write_files(dir.path(), &[("a.txt", "3\n")]);
+        let b = commit_all(&git, "B");
+        // A rebuilt chain from the root: S has A's tree, T differs, U has A's tree again.
+        git.run(["checkout", "-q", "-b", "rebuilt", &root]).unwrap();
+        write_files(dir.path(), &[("a.txt", "2\n")]);
+        let s = commit_all(&git, "S");
+        write_files(dir.path(), &[("a.txt", "4\n")]);
+        let t = commit_all(&git, "T");
+        write_files(dir.path(), &[("a.txt", "2\n")]);
+        let u = commit_all(&git, "U");
+        assert_eq!(git.tree_of(&a).unwrap(), git.tree_of(&s).unwrap());
+        let a_tree = git.tree_of(&a).unwrap();
+
+        // The newest match from the tip wins; the excluded history is not searched.
+        assert_eq!(
+            git.commit_with_tree(&u, &b, &a_tree).unwrap(),
+            Some(u.clone())
+        );
+        assert_eq!(
+            git.commit_with_tree(&t, &b, &a_tree).unwrap(),
+            Some(s.clone())
+        );
+        // A tree that is absent, or held only by a commit reachable from `excluding`, gives None.
+        assert_eq!(
+            git.commit_with_tree(&u, &b, &git.tree_of(&b).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git.commit_with_tree(&u, &b, &git.tree_of(&root).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git.commit_with_tree(&u, &b, &git.tree_of(&t).unwrap())
+                .unwrap(),
+            Some(t.clone())
+        );
+        assert_eq!(git.commit_with_tree(&u, &b, &"0".repeat(40)).unwrap(), None);
+
+        // A tree held only by the second parent of a merge is not found.
+        git.run(["checkout", "-q", "-b", "side", &u]).unwrap();
+        write_files(dir.path(), &[("side.txt", "x\n")]);
+        let x = commit_all(&git, "X");
+        git.run(["checkout", "-q", "rebuilt"]).unwrap();
+        write_files(dir.path(), &[("a.txt", "5\n")]);
+        commit_all(&git, "V");
+        git.run(["merge", "-q", "--no-ff", "-m", "merge", "side"])
+            .unwrap();
+        let tip = git.head().unwrap().unwrap();
+        assert_eq!(
+            git.commit_with_tree(&tip, &b, &git.tree_of(&x).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git.commit_with_tree(&tip, &b, &a_tree).unwrap(),
+            Some(u.clone())
+        );
     }
 
     #[test]

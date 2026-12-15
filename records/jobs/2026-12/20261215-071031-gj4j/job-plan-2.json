@@ -1,0 +1,333 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261215-071031-gj4j",
+  "round": 2,
+  "at": "2026-12-15T07:27:34.918827189Z",
+  "invocation_seq": 4,
+  "approach": "One shared lookup, `land::equivalent_base(git, base, head)`: it returns the base when the base is an ancestor of the head, else the newest commit on the head's first-parent chain, outside the base's own history, whose tree equals the base's tree (new `Git::commit_with_tree(tip, excluding, tree)`, one `git log --first-parent --format='%H %T' <tip> ^<excluding>`), else None. `land::plan` calls it where it now returns the 'no longer an ancestor' Stale. It rebinds `p` to the commit it returns, and the exclusion-rule, `head == p`, records-only (`merge_tree`) and governed-fingerprint checks run unchanged from it. A real governed change after that commit still gives the existing 'governed content changed' Stale. No equal-tree commit gives the old Stale text. `Athena::stale_seed` swaps its `is_ancestor` guard for the same lookup and merges from the commit it returns. A small `Athena::tip_after_rebuild` takes `lock_repository`, reads the tip and drops the lock. `go_job` and the dispatch re-read use it, so a dispatch that starts while a landing rebuild holds the lock waits and reads the new tip. The lock is not kept across dispatch, because `commit_records_in`, `close.rs:257` and `close.rs:557` take it again and a second flock handle in one process would deadlock. It orders only the moment of the read. A rebuild that starts after the read is covered by `equivalent_base`, which is safe because the trees are equal. Criterion 1 is shown on a real job: a go-level test in run/tests.rs (name contains `land`) where the producer turn rebuilds the branch with the real `resync_tip` and `reset_keep` on a tree-equal squash, and the job ends Landed with one producer run. land.rs unit tests cover each commit shape, including `plan_rebase`. CHANGELOG gets one entry at the top of `### Fixed`.",
+  "decisions": [
+    {
+      "choice": "Put the lookup in land.rs as `pub fn equivalent_base`, backed by `Git::commit_with_tree(tip, excluding, tree)` in athena-git, and bound the walk with `^<base>` (finding 4).",
+      "reason": "Criterion 6 wants the same lookup in `plan` and `stale_seed`. The git helper keeps the `%H %T` parsing beside `is_ancestor` (athena-git/src/lib.rs:394) and gets its own unit test. `git log --first-parent <head> ^<base>` returns only commits not reachable from the base, which is the rebuilt section. A genuinely stale job (no match) no longer walks all history when the base shares history with the head, as a rebuild's base does. Only an unrelated history (an orphan rewrite, land.rs:821) has no shared ancestor, so it walks the head's whole first-parent chain once (one git process; time not measured). A tree that recurs (a change and its revert) is safe: the newest match is used, and every later check compares head content with that commit's tree, which equals the base's tree. `merge_tree` takes its base as a tree (athena-git/src/lib.rs:750), so the result does not depend on which commit carries it. The athena-git test proves the bound: an excluded ancestor with the wanted tree is not returned, a second-parent side commit is not returned, a newer match wins, and an absent tree gives None.",
+      "rejected": [
+        {
+          "option": "`git log --first-parent <head>` with no lower bound (the round-1 plan)",
+          "why": "A stale job walks the whole history on every plan and retry. The critic's finding 4 asked for a bound."
+        },
+        {
+          "option": "Stop at commits older than the base's committer time",
+          "why": "Clock skew and replayed commits (replay keeps the old message but gets a new commit time) make a time cut unreliable; `^base` is exact."
+        },
+        {
+          "option": "Compare `tree_of` per commit from Rust",
+          "why": "One process spawn per commit."
+        },
+        {
+          "option": "Pass the `landed` and `merged` ids from the resync into `plan`",
+          "why": "`plan` has only `verified` and `head`; the resync result is not recorded. A tree match needs no extra state."
+        }
+      ]
+    },
+    {
+      "choice": "In `plan`, rebind `p` to the equivalent commit after the lookup and change nothing else in the body.",
+      "reason": "The equivalent commit has the base's tree, so `classification_changes`, `fingerprint(head; p)`, `merge_tree(p, head, c)` and `fingerprint(tree; p)` give the results they would give for the base. The candidate `c` need not descend from it. The guard `landed != verified.fingerprint()` (land.rs:199) still refuses a landing whose content differs from what was verified. The fingerprint and exclusion rules are untouched (out of scope). Where `p` shows in output (`first_governed_change`, land.rs:343), it names the rebuilt commit.",
+      "rejected": [
+        {
+          "option": "Skip the checks when the tree matches",
+          "why": "A real governed change after the equivalent commit must stay Stale (criterion 2)."
+        }
+      ]
+    },
+    {
+      "choice": "In `stale_seed`, keep every guard (`retried_job`, state Stale, no violations, candidate commit present, `rev_parse` of commit and base, run/mod.rs:596-613) and replace only `!is_ancestor(&base, head)` with `equivalent_base`. Use the returned commit as the merge base in `merge_tree_report` and as `mark.base_commit`.",
+      "reason": "`resume_candidate` merges with `merge_tree(&mark.base_commit, &p, &old_commit)` (run/mod.rs:687) and `diff_tree(&mark.base_commit, ...)` only on the non-merge path (run/mod.rs:721). The original base may be unreachable after the rebuild and later pruned; the equivalent commit is on the branch. For an ancestor base the result is the base itself, so test run/tests.rs:8435 (`mark.base_commit == candidate.base_commit`) is unchanged. Nothing else in `resume_candidate` assumes ancestry (grep of `base_commit` in run/mod.rs: lines 534, 538, 567, 571, 611, 623, 687, 721, 783, 862, 920, 1289).",
+      "rejected": [
+        {
+          "option": "Keep the original base in the mark",
+          "why": "Same tree, but it may be off every branch and pruned later."
+        }
+      ]
+    },
+    {
+      "choice": "Add `Athena::tip_after_rebuild` (take `lock_repository`, read `self.head()`, drop the lock) and use it at `go_job` (run/mod.rs:455) and the dispatch re-read (run/mod.rs:1077). Do not hold the lock through dispatch. State plainly that the lock orders only the read (finding 3).",
+      "reason": "`resync_onto_merge` takes the lock at land.rs:312 and keeps it until `reset_keep` moved the branch (land.rs:324); `rebase_job_branch` does the same at gh/landing.rs:804-814. A reader that takes the lock first sees the old tip or, once the holder is done, the new one. `reset_keep` is one move, so an unlocked `head()` already never saw a half-done rebuild; the lock adds only that a dispatch starting during a rebuild waits for it (criterion 3), which also means the evidence snapshot (run/mod.rs:1189) and the job record's `base_commit` (run/mod.rs:1289) are taken from the rebuilt tip. It does not stop a rebuild that starts after the read. That window (a rebuild between line 455 and the prediction commit at run/mod.rs:1311, which re-reads the head under the lock at commits.rs:263) is covered by `equivalent_base`, safe because the trees are equal. `lock_repository` is `File::lock` on a fresh handle (state.rs:138-142), so a second take in the same process blocks forever. `commit_records_in` (commits.rs:261), close.rs:257 and close.rs:557 take it later in the same `go`, so holding it across dispatch would deadlock. Holders found by grep over `crates/`: commits.rs:261, land.rs:312, close.rs:257 and 557, steward.rs:62 (a counter write), gh/landing.rs:804, manage.rs:410. None calls `go`, and none waits on a model call while holding it. `dispatch` has two callers, `go_job` (run/mod.rs:474) and itself (run/mod.rs:1088).",
+      "rejected": [
+        {
+          "option": "Hold the lock for the whole of dispatch",
+          "why": "Self-deadlock with the later `lock_repository` calls, and it would block every other job's landing for the whole run."
+        },
+        {
+          "option": "Retry on a moved tip after reading",
+          "why": "The brief asks that dispatch wait and then read the new tip; a lock wait does that with no polling."
+        },
+        {
+          "option": "Claim the lock prevents a half-done read",
+          "why": "It does not: the branch moves in one `reset --keep`."
+        }
+      ]
+    },
+    {
+      "choice": "Show criterion 1 with a go-level test in run/tests.rs whose name contains `land`, plus land.rs unit tests (finding 1).",
+      "reason": "A pure `plan` test cannot show that the gate does not refuse the landing commit (close.rs:333-344 fails the job on a gate refusal) or that the verifier and producer run once. The go-level test uses the production flow: job 1 lands through `go` (a real prediction commit with records and a real landing commit), job 2 is asked, and a `Script` closure (run/tests.rs:698-711 shape; `Script` is `Box<dyn Fn(&AgentInvocation) -> FakeTurn + Send + Sync>`, athena-agent/src/fake.rs:43) acts during job 2's producer turn. It rebuilds the branch with the real `land::resync_tip` and `Git::reset_keep` (the two steps of `resync_onto_merge`, land.rs:315 and 324, without the lock: no `go` code holds the repository lock during the producer turn, but the test does not need it) on a squash with job 1's tree and no job-2 commit. The test then asserts: the job is Landed; `Counts` (run/tests.rs:3698) grew by exactly one producer and one verifier; the candidate's recorded `base_commit` is not an ancestor of the final head; some commit on the head's first-parent chain has its tree; the landing commit holds job 2's README text. The double only triggers the rebuild; the decision is made by production `plan`. Fixture differences from the real repository: the squash's parent is the bootstrap commit instead of a main tip fetched from a host, and the host is not involved.",
+      "rejected": [
+        {
+          "option": "Keep only the `plan` unit test (the round-1 plan)",
+          "why": "It does not show the landing, the gate or the rerun count."
+        },
+        {
+          "option": "Call `Athena::resync_onto_merge` from the closure",
+          "why": "The closure is built before the `Athena` exists; a shared `OnceLock` would add machinery for a lock the test does not need."
+        }
+      ]
+    },
+    {
+      "choice": "Commit-shape table. Each line: shape; how the branch is built; `equivalent_base` result; `plan` result; `stale_seed` result; test.",
+      "reason": "S1 Base is an ancestor (no rebuild; or `resync_tip` returned None because the merged commit is already in head, a merge commit that was pulled, land.rs:225); base itself; unchanged; unchanged; existing land.rs:650, 660, 684, 710 and run/tests.rs:8417, 8440, 8478.\nS2 Job commits after the landed one (reading, prediction P, later commits); host squash M has the landed commit's tree; `resync_tip` replays them onto M; P' has P's tree; Some(P'); Tree; clean Merge seeded from P'; new land.rs T1, the go-level test and the stale_seed test.\nS3 S2 and a governed edit after P' on the rebuilt branch; Some(P'); Stale 'governed content changed (first by ...)'; Conflict or Merge from P'; land.rs T2.\nS4 S2 and records-only, intervention or excluded owner-path commits after P' (the fixture uses the repo's excluded PRIVATE.md, as land.rs:660 does); Some(P'); Tree through `merge_tree` with the excluded file kept; land.rs T1.\nS5 P before the landed commit (J2 dispatched while J1 was in flight, so J1's landing sits on P and the squash holds both); `replay` skips the commits already inside M; no commit has P's tree because M has J1's governed change; None; Stale 'no longer an ancestor' (as before); None (as before); land.rs T3 and the stale_seed negative test.\nS6 Squash onto a main that moved (M also has other content, as land.rs:564-578); P' differs from P by that content; None; Stale (as before); None; land.rs T3.\nS7 The base's tree recurs (edit then revert after the rebuild); newest match, here the head; `head == p`, Tree; land.rs T2 (revert variant) and the athena-git test.\nS8 `plan_rebase` + `reset_keep` under the lock (gh/landing.rs:666, 804-826): onto a commit with the fork's tree, replayed commits keep their trees: Some(P'), Tree. Onto with new content, or a non-landed commit that conflicts and is kept as records only (code dropped): trees differ, None, Stale. Grep shows no production caller of `rebase_job_branch` or `plan_rebase` (only gh/mod.rs re-export and gh/landing.rs tests), so it is checked at the `plan_rebase` level: land.rs T4.\nS9 Retry after a block (close.rs:483-565): `Verified::from_record` with the recorded `candidate.base_commit`, then the same `plan`; same result as the first landing; covered by the unit tests, no extra go-level test.\nS10 Other branch or detached HEAD: decided before the lookup (land.rs:135-158); unchanged; existing land.rs:684, 710, 773, 784.\nS11 Unrelated history (orphan rewrite, land.rs:821): no shared ancestor, so the walk covers the head's whole first-parent chain once; no equal tree there; None; Stale; existing land.rs:821 stays green (its orphan commit adds b.txt, so its tree differs).",
+      "rejected": [
+        {
+          "option": "A prose list of input forms only",
+          "why": "The critic asked for a table over all shapes the real branch holds."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed flow, one line per exit.",
+      "reason": "`equivalent_base` success: base is an ancestor, returns Some(base); `plan` continues at land.rs:164 as before.\n`equivalent_base` success: equal-tree commit found; `plan` rebinds `p`; it ends in `Plan::Tree`, the existing exclusion-rule Stale (land.rs:170), the replay-conflict Stale (land.rs:182), the governed Stale (land.rs:193), or the verified-content bail (land.rs:199).\nFail (no commit): the unchanged Stale text at land.rs:160; close.rs:298-325 writes the stale outcome; `retry_landing` bails 'can no longer land' (close.rs:560-563); a later `athena retry` reaches `stale_seed`, which returns None and the retry starts from the base.\nError: a git failure in `is_ancestor`, `tree_of` or the log propagates with `?` like the old `is_ancestor` error (exit 128 for a missing object, athena-git/src/lib.rs:403); `land_or_block` returns Err before any record or commit, the lock drops.\nHold: none added. Interrupt: the lookup only reads, nothing is written.\n`stale_seed`: clean merge gives `StaleSeed::Merge` (mark.base_commit = the equivalent commit, read by `resume_candidate` at run/mod.rs:687); a conflict gives `StaleSeed::Conflict` with a seed commit on the head (unchanged, run/mod.rs:632); None gives a retry from the base (run/mod.rs:1154-1162); an Err propagates from `dispatch` before any record.\n`tip_after_rebuild` success: lock taken, head read, lock dropped; nothing recorded. Waiting: blocks without a timeout while a landing, rebuild, `commit_records_in` or manage commit holds the lock; those hold it for git work only. Error: the lock file cannot be opened, or 'no commits yet' (lib.rs:273); `go_job` returns Err before the job lock, records or state exist. Interrupt or kill while waiting: the flock goes with the process and nothing was written, so a later `go` starts clean; the kill switch is checked at run/mod.rs:453 before the wait, not during it (a wait ends when its short holder ends). Fail and hold: cannot happen in this helper.",
+      "rejected": []
+    },
+    {
+      "choice": "The CHANGELOG entry goes first under `### Fixed` in `[Unreleased]` (CHANGELOG.md:31-33), not `### Changed` (finding 6). It also says docs/decisions.md D10 (line 283: 'the base commit P is an ancestor of the branch tip H'), docs/design/parallel-jobs.md:97 and docs/design/athena-v0.md:209 and :880 still state the old rule and are not edited here.",
+      "reason": "The entry is a bug fix. The brief puts docs/decisions.md out of scope and the `[[governs]]` table in docs/decision-links.toml lists only D08's two files (lines 203-208), so no decision gate fires on land.rs, run/mod.rs or athena-git/src/lib.rs.",
+      "rejected": [
+        {
+          "option": "Amend D10 in this change",
+          "why": "docs/decisions.md is out of scope; the user is asked below."
+        }
+      ]
+    },
+    {
+      "choice": "No refusal_corpus case is added.",
+      "reason": "No parser, stem list, stop list or reading check is added or changed. The matching rule changed here compares git trees; its input forms are the commit shapes S1-S11 above, each mapped to a named test. `cargo test -p athena-core --test refusal_corpus` runs as a regression check in criterion 8; its cases were not re-read this round, so no case id is cited.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-git/src/lib.rs",
+      "action": "modify",
+      "purpose": "Add `Git::commit_with_tree(tip, excluding, tree) -> Result<Option<String>>` (one `git log --first-parent --format=%H %T <tip> ^<excluding>`, newest match) after `is_ancestor` (about line 409), with a unit test in the tests module.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "Add `pub fn equivalent_base`; make `plan` use it before the 'no longer an ancestor' Stale and continue from the commit it returns; update the module doc (lines 3-31); add tests T1-T4.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "`stale_seed` uses `equivalent_base`; add `tip_after_rebuild` and use it in `go_job` (line 455) and the dispatch re-read (line 1077); update the comments at 582-588 and 1145-1148.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the go-level landing test (criterion 1), the two lock-wait tests (criterion 3) and the two `stale_seed` tests (criterion 4).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One new bullet first under `### Fixed` in `[Unreleased]`; no existing entry edited.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "1. crates/athena-git/src/lib.rs: add `pub fn commit_with_tree(&self, tip: &str, excluding: &str, tree: &str) -> Result<Option<String>>` after `is_ancestor` (about line 409). It runs `self.run([\"log\", \"--first-parent\", \"--format=%H %T\", tip, &format!(\"^{excluding}\")])` and returns the first hash whose tree equals `tree`, else None. Add the unit test `commit_with_tree_finds_the_newest_match_outside_the_excluded_history` in the tests module with `repo_with`, `commit_all` and `commit_tree`: newest match from the tip; None for an absent tree; None for a tree held only by a commit reachable from `excluding`; None for a tree held only by a second parent of a merge.",
+    "2. crates/athena-core/src/land.rs: add `pub fn equivalent_base(git: &Git, base: &str, head: &str) -> Result<Option<String>>`: `if git.is_ancestor(base, head)? { return Ok(Some(base.to_string())) }`, else `Ok(git.commit_with_tree(head, base, &git.tree_of(base)?)?)`. Document it (first-parent only, `^base` bound, equal tree is the whole claim). In `plan` replace the `is_ancestor` guard (land.rs:159-163) with `let Some(equivalent) = equivalent_base(git, p, head)? else { return Ok(Plan::Stale(<same text>)) }; let p = equivalent.as_str();` so the rest of the body runs from it. Update the module doc (lines 3-31): P may be replaced by an equal-tree commit of a rebuilt branch.",
+    "3. land.rs tests (keep existing ones unchanged): T1 `a_job_lands_after_a_squash_rebuild_leaves_its_base_with_an_equal_tree`; T2 `a_governed_change_after_the_rebuilt_base_still_makes_the_job_stale` with the revert variant; T3 `a_squash_with_a_different_tree_or_one_that_holds_the_base_leaves_the_job_stale`; T4 `a_job_lands_after_plan_rebase_moves_its_base_onto_an_equal_tree` (call `crate::gh::plan_rebase`, then `reset_keep`, with an equal-tree and a changed `onto`). Use the real `resync_tip` and `reset --hard`.",
+    "4. crates/athena-core/src/run/mod.rs: in `stale_seed` replace `|| !self.git.is_ancestor(&base, head)?` with a `let Some(base) = crate::land::equivalent_base(&self.git, &base, head)? else { return Ok(None) };` placed after the two `rev_parse` checks (so a missing object still returns None before the lookup). Use the returned commit in `merge_tree_report` and `mark.base_commit`. Add `fn tip_after_rebuild(&self) -> Result<String> { let _lock = self.state.lock_repository()?; self.head() }` with a doc comment: a landing rebuild holds this lock, the lock orders only the read, the lock is not kept because of the later takers. Use it at `go_job` (line 455) and at the re-read branch of `dispatch` (line 1077). Leave lines 2345 and 2417 (status reads). Fix the comments at 582-588 and 1145-1148 ('an ancestor or an equal-tree commit').",
+    "5. crates/athena-core/src/run/tests.rs: add the go-level landing test (criterion 1), the two lock-wait tests, `stale_seed_merges_when_the_branch_was_rebuilt_on_an_equal_tree_base` and `stale_seed_is_none_when_the_base_was_squashed_into_the_branch`. Before the lock-wait test relies on the evidence-directory check, assert it is absent after `ask`. In the go-level test make job 2's producer edit differ from job 1's README text, and compare `counts.all()` before and after job 2.",
+    "6. CHANGELOG.md: insert one new bullet as the first item under `### Fixed` in `[Unreleased]` (before the entry at line 33): root cause (a landing rebuild replaces the tip, so a passed job's base is no longer an ancestor though no governed content moved, and a dispatch could read the tip before the rebuild ended); fix (`equivalent_base`, `Git::commit_with_tree`, `tip_after_rebuild`); limits (first-parent only, equal tree needed, walk bounded by `^base`, the lock orders only the read, `plan_rebase` has no production caller); follow-up (D10 line 283 and the design docs not updated); tests. Edit no existing entry.",
+    "7. Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-git`, `cargo test -p athena-core land`, `cargo test -p athena-core run`, `cargo test -p athena-core stale_seed`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli`, then `cargo test --locked`."
+  ],
+  "risks": [
+    {
+      "risk": "The tree-equal commit could be the wrong base (a tree that recurs), or the lookup could cost time on a long history.",
+      "mitigation": "The lookup runs only when the base is not an ancestor, which was a Stale before. It is one `git log` call bounded by `^base`, so a rebuilt base walks only the rebuilt section. Only an unrelated history walks the whole first-parent chain (S11; time not measured). Every later check still runs from the equivalent commit, and `plan` still refuses a landing whose fingerprint differs from the verified one (land.rs:199)."
+    },
+    {
+      "risk": "Deadlock: `lock_repository` is a flock on a fresh handle, so a second take in the same process blocks forever.",
+      "mitigation": "`tip_after_rebuild` takes the lock only around the tip read and drops it, so nothing nests it. The criterion 3 `go` test and the existing parallel tests (run/tests.rs:11511-11741) would hang if it were nested. The new tests declare the test thread's lock inside the scope closure so a failed assertion releases it before the scope joins the worker."
+    },
+    {
+      "risk": "The lock does not stop a rebuild that starts after the tip is read; the job record's `base_commit` and the evidence snapshot can then name the old tip.",
+      "mitigation": "Stated in decision 4 and the CHANGELOG. That window is covered by `equivalent_base` (equal trees make the replayed base safe) and by `commit_records_in` re-reading the head under the lock (commits.rs:263). The plan claims the lock only orders the read."
+    },
+    {
+      "risk": "A dispatch now waits for any holder of the repository lock, for example another worker's landing under `[parallel] max_concurrency = 2`.",
+      "mitigation": "Holders do git work only (landing gate and fast-forward, rebuild, records commit, staged commit, a counter write); none waits on a model call or on `go`. The wait has no timeout, as for the existing takers. A holder that dies releases the flock."
+    },
+    {
+      "risk": "The go-level landing test may be refused by the in-process gate or another check because the fixture's squash has no host history behind it, which would hide a real defect or show a fixture one.",
+      "mitigation": "The producer runs it and reports which check refused. A fixture refusal is fixed in the fixture (for example the squash message); a refusal that a real rebuild would also cause is reported and not worked around, because the production gate is not a deliverable of this job."
+    },
+    {
+      "risk": "A test that expects `stale_seed` or `plan` to refuse a non-ancestor base could now match an equal-tree commit.",
+      "mitigation": "run/tests.rs:8522 uses the candidate commit as base; its tree has no closing records, so no branch commit has it (candidate.rs:132-135). land.rs:821's orphan commit adds b.txt, so its tree differs. The full `cargo test --locked` run confirms it."
+    },
+    {
+      "risk": "A rebuild that changes the tree of the base (the host squash differs from the landed commit, or a main that moved) still leaves the job stale.",
+      "mitigation": "A job that stays Stale is no worse off than before. The CHANGELOG states the equal-tree and first-parent limits, and the retry path (`stale_seed`) still gives a clean merge where the lookup does not apply."
+    },
+    {
+      "risk": "The criterion 3 wait test depends on timing.",
+      "mitigation": "It asserts ordering only: the worker is not finished after 300 ms (`is_finished`) and the evidence directory is absent. A slow machine can only make the negative check pass falsely, never fail; the positive checks (tip equals the moved tip, `base_commit` equals the moved tip) have no timing bound."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "land::plan result for a base that is not an ancestor",
+      "dependent": "crates/athena-core/src/run/close.rs:277 (`land_or_block`, 3-attempt loop under `lock_repository` at line 257) and close.rs:560 (`retry_landing`) read the `Plan` from `land::plan`",
+      "kind": "code",
+      "test": "New land.rs T1-T4 and the go-level run/tests.rs landing test; existing land.rs:650, 660, 684, 710, 821 and the cli tests lifecycle.rs:1891, 2165, 2328 and retry.rs:461.",
+      "reason": "Stale writes the stale outcome (close.rs:298-325) or bails 'can no longer land' (close.rs:560-563); Tree builds the landing commit on the head (close.rs:333, 565). For an ancestor base `equivalent_base` returns the base itself, so every existing close and landing test sees no change. A rebuilt base now gets Tree where it got Stale."
+    },
+    {
+      "name": "stale_seed result and ResumeMark.base_commit",
+      "dependent": "crates/athena-core/src/run/mod.rs:1154 (`dispatch`, the one caller of `stale_seed`); `resume_candidate` (run/mod.rs:664-709) reads `mark.base_commit` for `merge_tree` (687); `athena retry` and drain retries reach it",
+      "kind": "code",
+      "test": "New run/tests.rs stale_seed tests (criterion 4) and existing 8417, 8440, 8478.",
+      "reason": "The mark's base is the equivalent commit instead of the recorded one. `resume_candidate` uses it only as a merge-base tree (687) and, on the non-merge path, for `diff_tree` (721); line 783 sets the new job's base to the new prediction. For an ancestor base the mark is unchanged (run/tests.rs:8435)."
+    },
+    {
+      "name": "resync_onto_merge / resync_tip (the rebuild; unchanged)",
+      "dependent": "crates/athena-core/src/gh/landing.rs:980 (`after_merge` calls `resync_onto_merge`), crates/athena-core/src/test_support.rs:562, crates/athena-cli/tests/trailer_stop.rs:134",
+      "kind": "code",
+      "test": "The go-level run/tests.rs landing test runs the same two steps (`resync_tip`, `reset_keep`).",
+      "reason": "How the branch is rebuilt is out of scope and not touched. `resync_onto_merge` already holds the repository lock from before it reads the head (land.rs:312) until after `reset_keep` (land.rs:324); the plan only makes a dispatch wait on it. The existing resync tests (land.rs:534, 635 and gh/after_merge_tests.rs) cover it."
+    },
+    {
+      "name": "the second rebuild path, plan_rebase + reset_keep",
+      "dependent": "crates/athena-core/src/gh/landing.rs:666 (`plan_rebase`) and :762-828 (`rebase_job_branch`, lock at 804, `reset_keep` at 814)",
+      "kind": "code",
+      "test": "New land.rs T4 (plan_rebase with an equal-tree and with a changed `onto`); existing gh/landing.rs:1051-1209 and 1279-1353 are unchanged.",
+      "reason": "Neither function changes. A grep over the repository finds no production caller (gh/mod.rs:52-55 re-exports them; the other hits are gh/landing.rs tests and design docs), so no job runs this path today. Its replayed commits keep their trees when `onto` has the fork's tree, so a later plan lands (S8). A `rebase_job_branch` that is wired in later takes the same lock, so `tip_after_rebuild` waits on it too."
+    },
+    {
+      "name": "`go_job` tip read now waits on the repository lock",
+      "dependent": "Every `Athena::go` caller: crates/athena-cli/src/drain.rs (drain workers, including `[parallel] max_concurrency = 2` in athena.toml, where another worker's landing at close.rs:257 holds the repository lock), crates/athena-cli/src/main.rs, crates/athena-core/src/scope_guard.rs, code_health.rs, test_support.rs, run_pin_tests.rs",
+      "kind": "code",
+      "test": "Criterion 3 tests; existing parallel tests run/tests.rs:11511-11741 and crates/athena-cli/tests/drain.rs run through `go_job` with the lock free.",
+      "reason": "The lock is held only for one `rev-parse`. `go_job` holds no job lock and no build-folder slot at the read (line 455 precedes `try_lock_job` at 460), and the holders do no waiting on a `go` or a model call (landing, rebuild, `commit_records_in`, manage commit, steward counter write), so there is no cycle. A parallel worker waits at most for another worker's landing. No `go` caller holds the lock (grep of `lock_repository` over `crates/`: only the seven sites in the decision). The drain's 'landing lock' in the CHANGELOG is a drain-level mutex, not this flock: drain.rs has no `lock_repository`."
+    },
+    {
+      "name": "repository lock (state.rs:138)",
+      "dependent": "commits.rs:261, run/close.rs:257 and 557, steward.rs:62, manage.rs:410, gh/landing.rs:804 (the other takers of `lock_repository`)",
+      "kind": "code",
+      "test": "Criterion 3 (b): the full `go` takes the lock again at `commit_records_in` after the test drops it, and finishes.",
+      "reason": "The lock is unchanged and never held across their calls: `tip_after_rebuild` drops it before it returns, and nothing nests it."
+    },
+    {
+      "name": "closing records of a job that lands from an equal-tree base: `candidate.base_commit` and `outcome.base_commit` name a commit that is no longer on the branch",
+      "dependent": "crates/athena-gate: jobs.rs:415 (`commit_exists` on the reading's base), invariant.rs:185, content.rs:146, landing_tests.rs; close.rs:40 (`introducing_commit(HEAD, reading path)`), close.rs:483-485 and 530 (`retry_landing` reads the recorded base)",
+      "kind": "rule",
+      "test": "The go-level run/tests.rs landing test runs the in-process gate (`build_commit`, close.rs:333) on the landing commit over a replayed parent, and the job's closing records are written.",
+      "reason": "The gate does not require the recorded base to be an ancestor: jobs.rs:415 only checks the object exists, and the `is_ancestor` calls at invariant.rs:185 and content.rs:146 concern other ranges (an outcome's `through_commit`, history exemptions). The object stays in the store, so close.rs:483-485 and 530 can still read it. `introducing_commit` searches by path from HEAD, so after the rebuild it finds the replayed reading commit. No record shape changes, so records validation is unchanged."
+    },
+    {
+      "name": "the documented rule 'a base that is no longer an ancestor makes the job stale'",
+      "dependent": "docs/decisions.md:283 (D10 'the base commit P is an ancestor of the branch tip H'), docs/design/parallel-jobs.md:97, docs/design/athena-v0.md:209 and :880, crates/athena-core/src/status.rs:52 (doc comment), the land.rs module doc (lines 3-31)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Only the land.rs module doc is updated here (it is in a deliverable). D10 and the design docs are out of scope or not deliverables; the CHANGELOG entry names them as follow-up. No code reads them. docs/decision-links.toml governs only D08's two files (lines 203-208), so no decision gate fires on this change."
+    },
+    {
+      "name": "new method `Git::commit_with_tree`",
+      "dependent": "crates/athena-git/src/lib.rs `Git` API (about 780 callers by name; the new method has none yet)",
+      "kind": "code",
+      "test": "athena-git unit test `commit_with_tree_finds_the_newest_match_outside_the_excluded_history`.",
+      "reason": "An added method; no existing method changes. It has its own unit test (criterion 8)."
+    },
+    {
+      "name": "governance files and prompt budgets",
+      "dependent": "athena.toml, defaults.toml, workflows, records/, docs/decisions.md, docs/system-facts.md budget lines",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Not changed. No prompt file changes, so the budget lines and `system_facts_budgets_match_computed` are unaffected. No config key is added and no host setting is read."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Three tests, the first on a real job. (1) New run/tests.rs test `a_job_lands_without_a_rerun_after_the_branch_is_rebuilt_on_an_equal_tree_squash`. Build `repo()`, a shared `Arc<Counts>` and a `Script` closure that wraps `counting(counts, None)`. Take `start = athena.head()`, land job 1 with `finished_job(&athena)` (asks and runs `go`: a real prediction commit with records and a real landing commit L1), then take `landed = athena.head()`. Arm the closure by putting `(start, landed)` in a shared `Mutex<Option<..>>`; ask job 2 with different request text. In job 2's producer turn the closure takes the pair once and does the real rebuild: `M = git.commit_tree(&git.tree_of(&landed), &[&start], 'Squash of job 1', false)`, `tip = land::resync_tip(&git, &git.head(), &landed, &M, false)` expecting Some, and `git.reset_keep(&tip)`. It also replaces the producer's `turn.edits` with a different README text, so job 2 has a change of its own (base_script's README text is already in the tree after job 1). Then run `athena.go(job2)`. Assertions: `Finished.state == Landed`; `counts.all()` producer and verifier grew by exactly 1 each since job 1; job 2's `candidate.base_commit` (the prediction commit P2) is not an ancestor of the final head; `git log --first-parent --format=%T <head>` holds `tree_of(P2)`; README at HEAD holds job 2's text. (2) New land.rs test `a_job_lands_after_a_squash_rebuild_leaves_its_base_with_an_equal_tree` (T1): `repo()`, L (a.txt edit), P (PRIVATE.md commit on L), Q (another PRIVATE.md commit), candidate C on a side branch from P with `f = fingerprint(C; P)`, `M = commit_tree(tree_of(L), [base0])`, real `resync_tip(&git, &Q, &L, &M, false)`, `reset --hard`, assert `!is_ancestor(P, tip)`, then `plan(&git, &pass(&P, &C, &f), &tip, &Dispatched::Branch('main'))` is `Plan::Tree(t)` with `fingerprint(t; P) == f`, PRIVATE.md kept and a.txt changed. (3) land.rs T4 `a_job_lands_after_plan_rebase_moves_its_base_onto_an_equal_tree`: `onto = commit_tree(tree_of(base0), [base0])`, `plan_rebase(&git, &onto, &P, &L, false)` is `Rebase::Moved`, `reset_keep(tip)`, then `plan` is `Plan::Tree`; with an `onto` that adds `other.txt` it is `Plan::Stale` containing 'no longer an ancestor'.",
+      "command": "cargo test -p athena-core land",
+      "observes": "Job 2 ends Landed with one producer run and one verifier run, and the landing commit holds the candidate's change, though its prediction commit is no longer on the branch. `plan` gives `Plan::Tree` for a base that is not an ancestor, found through the equal-tree commit, after a squash rebuild and after a `plan_rebase` rebuild.",
+      "fails_without": "Without `equivalent_base`, `plan` returns `Plan::Stale('the job's base commit is no longer an ancestor of the branch')` at land.rs:160; the go-level job ends Stale, so the Landed assertion fails, and the two unit tests fail on the `Plan::Tree` pattern.",
+      "seam": "Entry points: `Athena::go` (run/mod.rs:417), which reaches `land::plan` through `land_or_block` (close.rs:277), and `land::plan` / `land::resync_tip` / `plan_rebase` called directly. Fixture: real temporary git repositories from `repo()` (run/tests.rs:289, land.rs:470); `athena_with(.., script)` (run/tests.rs:192) takes the `Script` closure at construction, and the closure calls only the production rebuild steps; it holds no landing logic. `Counts` and `counting` exist (run/tests.rs:3698, 3731), as do `finished_job` (3055) and `Git::commit_tree` / `reset_keep`. `equivalent_base` and `Git::commit_with_tree` are added by steps 1-2."
+    },
+    {
+      "criterion": 2,
+      "method": "New land.rs tests on real git, using the T1 fixture. T2 `a_governed_change_after_the_rebuilt_base_still_makes_the_job_stale`: after the real `resync_tip` + `reset --hard`, commit a governed a.txt edit on the rebuilt branch; `plan` is `Plan::Stale(reason)` and `reason` contains 'governed content changed' and the edit's subject. Revert variant in the same test: edit a.txt, then revert it (the base's tree recurs at the head): `plan` is `Plan::Tree` (S7); with only the edit it is Stale. T3 `a_squash_with_a_different_tree_or_one_that_holds_the_base_leaves_the_job_stale`: (a) M2 is a commit on base0 that edits a.txt differently (as land.rs:642): `resync_tip` replays P onto it, P' has a different tree, `plan` is `Plan::Stale` containing 'no longer an ancestor' (S6); (b) P is placed before the landed commit and the squash holds both (S5): no commit has P's tree, `plan` is Stale with the same text. Existing `a_base_that_is_no_longer_an_ancestor_makes_the_job_stale` (land.rs:821) stays green.",
+      "command": "cargo test -p athena-core land",
+      "observes": "A real governed change on the rebuilt branch still gives Stale 'governed content changed'; a rebuild with no equal-tree commit still gives Stale 'no longer an ancestor'.",
+      "fails_without": "If the lookup returned the equivalent commit but `plan` skipped the governed-fingerprint check, T2 would get `Plan::Tree` and fail. If the lookup were missing, T2's reason would be 'no longer an ancestor' and the 'governed content changed' assertion would fail.",
+      "seam": "Entry points `land::plan` and `land::resync_tip` called directly, as land.rs:586 and 654 do. Fixture: `repo()`, `commit_message` and `pass` (land.rs:470-531), real git, nothing faked. Exists; `equivalent_base` is added by step 2."
+    },
+    {
+      "criterion": 3,
+      "method": "Two new run/tests.rs tests using `std::thread::scope` as run/tests.rs:11972 does. (a) `tip_after_rebuild_waits_for_the_repository_lock`: inside the scope closure the test thread takes `athena.state.lock_repository()` (declared inside the closure so a failed assertion drops it before the scope joins the worker; the same applies to (b)). A scoped worker calls `athena.tip_after_rebuild()`. After 300 ms assert `!worker.is_finished()`. While holding the lock, move the branch with `commit_file(&repo, ...)`; drop the lock; join; the worker's tip equals `athena.head()` after the move. (b) `go_waits_for_the_repository_lock_and_reads_the_tip_after_the_rebuild`: `ask` a job; assert `!evidence_dir(&athena.state, &job).exists()` first (`crate::snapshot::evidence_dir` is `job_dir/evidence`, snapshot.rs:34; `evidence_dir` is used only after dispatch, at run/mod.rs:1188, verification.rs:199, producer.rs:721, records_criteria.rs:735; reading.rs:428 only names the path, which step 5 confirms before relying on the check). Take the lock; run `athena.go(job)` in a scoped worker; sleep 300 ms; assert the worker has not finished and the evidence directory still does not exist. Move the branch with `commit_file`, drop the lock, join. Assert `Landed`, and (finding 5) that the job record's `base_commit` (`records.jobs[job].job.base_commit`, written at run/mod.rs:1289 from the head `go_job` read) equals the moved tip. Landing on the moved tip alone is not the discriminator, because `commit_records_in` re-reads the head (commits.rs:263).",
+      "command": "cargo test -p athena-core run",
+      "observes": "The tip read blocks while the repository lock is held and returns the post-rebuild tip once it is released. A full `go` writes no evidence snapshot while the lock is held, then records the moved tip as its base and lands.",
+      "fails_without": "If `go_job` read the head without the lock, `go` would pass run/mod.rs:455, write the evidence directory at run/mod.rs:1189 and record the old tip as `base_commit`; both the evidence assertion and the `base_commit` assertion fail, and (a) returns the old tip.",
+      "seam": "Entry points `Athena::go` (run/mod.rs:417) and `Athena::tip_after_rebuild` (added by step 4). The holder is the real `StateDir::lock_repository` (state.rs:138), the same lock `resync_onto_merge` takes at land.rs:312, taken through `athena.state` on the test thread. The branch move uses `commit_file` (run/tests.rs:359) and the `athena(&repo,&state)` helper (run/tests.rs:180). `Athena` is shared across scoped threads in existing tests (run/tests.rs:11972-11979). Nothing is faked."
+    },
+    {
+      "criterion": 4,
+      "method": "New run/tests.rs tests next to `stale_seed_merges_a_candidate_the_tip_does_not_conflict_with` (line 8417). `stale_seed_merges_when_the_branch_was_rebuilt_on_an_equal_tree_base`: `start = athena.head()`, then `stale_records(&athena)` (line 8396: a job landed through `go`, outcome turned to stale in memory) gives `(first, records, head)`. `M = git.commit_tree(&git.tree_of(&start), &[], ..)`, a parentless commit with the bootstrap tree, and `tip = land::resync_tip(&git, &head, &start, &M, false)` (Some: reading, prediction and landing commits are replayed with their trees), then `git.reset_keep(&tip)`. Assert `!is_ancestor(candidate.base_commit, tip)`. `stale_seed(&records, 'try again on <job>', &test_redactor(), &tip)` is `Some(StaleSeed::Merge(seed))` with `seed.merge`, `seed.mark.candidate == *candidate`, `seed.mark.base_commit` different from the recorded base, an ancestor of `tip` and with the same tree as it. Companion `stale_seed_is_none_when_the_base_was_squashed_into_the_branch`: `M2 = commit_tree(tree_of(&head), &[], ..)` holds the whole job, so the replay skips every commit and the tip is M2; no commit has the base's tree; the result is None. Existing tests at 8417, 8440 and 8478 stay green. At 8522 the base is the candidate commit, whose tree (base plus the README edit, without closing records, candidate.rs:132-135) differs from the landing commit's tree, so the result is still None.",
+      "command": "cargo test -p athena-core stale_seed",
+      "observes": "The kept candidate is still merged (a clean seed on an equal-tree base commit that is on the branch) when its recorded base is off the branch; with no equal-tree commit the result is None.",
+      "fails_without": "Without the lookup, `stale_seed` returns None at the `is_ancestor` guard (run/mod.rs:614), so the `Some(StaleSeed::Merge)` assertion fails.",
+      "seam": "Entry point `Athena::stale_seed` (run/mod.rs:589), called directly as the tests at 8425 do. Fixture: `repo()`, `athena(&repo,&state)`, `stale_records` (run/tests.rs:8396), `test_redactor` (8412) and the real `resync_tip`. Nothing is faked. Exists, except `equivalent_base` (step 2)."
+    },
+    {
+      "criterion": 5,
+      "method": "Read `git diff crates/athena-core/src/land.rs`: `plan` calls `equivalent_base(git, p, head)?` where `is_ancestor` stood (land.rs:159), before the Stale 'no longer an ancestor', and rebinds `p` to the returned commit. The classification, `head == p`, `merge_tree` and `fingerprint(git, head, p)` code below is unchanged. `Grep equivalent_base` in land.rs shows its definition, its one call in `plan` and the tests. Then run the criterion 1 and 2 tests.",
+      "command": "cargo test -p athena-core land",
+      "observes": "The lookup sits before the 'no longer an ancestor' Stale, and the records-only and governed-fingerprint checks use its commit.",
+      "fails_without": "If `plan` still returned Stale at the ancestor check, the criterion 1 unit tests fail; if the later checks used the old `p`, they would see a base that is not on the branch and the criterion 2 tests would not match."
+    },
+    {
+      "criterion": 6,
+      "method": "Read `git diff crates/athena-core/src/run/mod.rs`: `stale_seed` calls `crate::land::equivalent_base` in place of `is_ancestor(&base, head)` (run/mod.rs:614) and uses its commit for `merge_tree_report` and `mark.base_commit`. `go_job` and the dispatch re-read call `tip_after_rebuild`, which takes `self.state.lock_repository()` before `self.head()`. `Grep 'self.head()' run/mod.rs` shows it only inside that helper and at the unchanged status reads (2345, 2417 before the edit). Then run the criterion 3 and 4 tests.",
+      "command": "cargo test -p athena-core stale_seed",
+      "observes": "Both sites use the one lookup and the lock precedes the tip read.",
+      "fails_without": "Without the shared call the criterion 4 test fails; without the lock the criterion 3 tests fail."
+    },
+    {
+      "criterion": 7,
+      "method": "`git diff --stat` lists only crates/athena-core/src/land.rs, crates/athena-core/src/run/mod.rs, crates/athena-core/src/run/tests.rs, CHANGELOG.md and crates/athena-git/src/lib.rs. No athena.toml, defaults.toml, workflow, records/ or docs/decisions.md. `git diff CHANGELOG.md` shows only added lines: one new bullet as the first item under `### Fixed` in `## [Unreleased]` (CHANGELOG.md:31-33), in the style of the entries there (root cause, fix with function names, limits, tests). It says the lookup is first-parent only, bounded by `^base`, needs an equal tree, and that the lock orders only the read. It says D10 (docs/decisions.md:283), docs/design/parallel-jobs.md:97 and docs/design/athena-v0.md:209 and :880 still state the old rule and are not edited here.",
+      "command": "git diff --stat",
+      "observes": "One added CHANGELOG entry and no change to the governed files.",
+      "fails_without": "A missing entry, an edit to an existing entry or to a governance file shows in the stat and the diff."
+    },
+    {
+      "criterion": 8,
+      "method": "Run the three checks Athena records: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`. Also run `cargo test -p athena-git` (new unit test `commit_with_tree_finds_the_newest_match_outside_the_excluded_history`: real repo with `repo_with` and `commit_all`; a base chain R, A, B and a rebuilt chain S (tree of A), T, U (tree of A again) with a merge commit whose second parent has a unique tree. It checks the newest match from the tip, None for an absent tree, None for a tree only in the excluded history (this fails without `^excluding`), and None for a tree only on a second parent), `cargo test -p athena-core --test refusal_corpus` (regression), and `cargo test -p athena-cli` (it calls `go`, `resync_onto_merge` and `retry`; its Stale tests, lifecycle.rs:1891, 2165, 2328 and retry.rs:461, build their staleness from a branch that gains commits, so their bases stay ancestors).",
+      "command": "cargo test --locked",
+      "observes": "All three checks are green and the crates that call `plan`, `stale_seed`, `resync_onto_merge` and `go` pass.",
+      "fails_without": "A changed ancestor or lock behavior shows in the existing land, run, close, retry and drain tests (for example run/tests.rs:8478 and 11511-11741, land.rs:710 and 821, the cli drain and retry tests).",
+      "seam": "Whole-workspace checks. The new athena-git test uses `testutil::repo_with` and `commit_all` (athena-git/src/lib.rs:1230-1252), which exist, and `Git::commit_tree` (lib.rs:689)."
+    }
+  ],
+  "open_questions": [
+    "User: docs/decisions.md D10 (line 283) says a landing requires 'the base commit P is an ancestor of the branch tip H'. This change lets a base land when an equal-tree commit is on the branch, and docs/decisions.md is out of scope for this job. Do you want a follow-up job that adds an entry saying 'Amends D10' (with its link in docs/decision-links.toml)? This plan only notes it in the CHANGELOG."
+  ],
+  "producer_section_sha256": "fa222c3e521f5e9e33b3c78fc565176221b83106eaacf649fcdebfada2783e76"
+}

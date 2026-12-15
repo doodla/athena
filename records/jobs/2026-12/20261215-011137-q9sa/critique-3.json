@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-011137-q9sa",
+  "round": 3,
+  "at": "2026-12-15T10:14:40.629864464Z",
+  "invocation_seq": 8,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-agent/src/procs.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-agent/src/procs.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/binary.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/binary.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "Two tests run a command right after the SIGKILL without waiting for the worker to die. If the worker is still exiting, `reap()` still sees it alive.",
+      "evidence": "Step 10 says `interrupted_in_scratch` kills the worker group, and the next step at once runs `retry A --yes` (criterion 3) or `registry().reap()` (criterion 4). The hold test runs `hold <job>` again with no wait. `kill -KILL` returns once the signal is sent, not once the process has exited. If the second command reaps first, `group_alive` is still true, so `retry` or `hold` refuses with 'is running', and the test fails at random even with the change. Fix: After each kill, poll /proc/<worker_pid>/stat until the process is gone or in state Z (5 s cap, then fail). Do this inside `interrupted_in_scratch` and in the hold test, before the next command.",
+      "location": "Steps 10-11 (`interrupted_in_scratch`, `hold_is_refused_while_the_worker_lives_and_accepted_after_it_died`); Demonstration for criterion 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The parent's preflight calls `running(job)` without reaping first. A stale entry left by a worker killed before dispatch blocks `athena go` on that job until another command reaps.",
+      "evidence": "status.rs:1096-1098: `running` only reads the registry entries. Step 5's preflight is `refuse_if_stopped`, `running`, `state.job_lock_held`, with no reap. A worker SIGKILLed before dispatch (for example during a re-read) leaves the job Proposed, which is detachable, with a stale entry. The parent then refuses 'running', while `go_job` itself would have reaped (run/mod.rs:469). This is the same problem the plan fixed for `hold` in Decision 9. Fix: Call `athena.state.registry().reap()` before the preflight's `running` check, as `commands::hold` now does. Add one assertion: after a pre-dispatch worker is killed, `go <job>` starts again.",
+      "location": "Decision 8 exit row (2); Step 5 parent preflight",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "drain.rs already reads /proc for a dead or zombie process and for a recycled pid. The plan writes a second parser and leaves pid reuse as a risk, when an existing pattern covers it.",
+      "evidence": "drain.rs:4004-4016 `linux_marker` parses /proc/<pid>/stat after the last ')', treats states Z and X as dead, and reads field 22 as a start marker. drain.rs:4018-4027 `ps_marker` covers systems without /proc. `NotRunning::Recycled` (drain.rs:4039) is how the drain detects a reused pid. Plan step 2 checks only state Z, not X, and only on Linux. Fix: Have the procs.rs check treat X as dead as well as Z, and follow `linux_marker`'s parsing. In D194's tradeoff, point to the drain's `Recycled` start-marker check as the model for the later pid-reuse fix.",
+      "location": "Decision 5 / Decision 10 (procs.rs zombie check; pid-reuse risk)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Nothing enforces that a hidden `go --worker` is its own process-group leader. The plan relies on documentation.",
+      "evidence": "Decision 2 registers own pid as pgid. If the worker is not the group leader, `group_alive(pid)` is false at once, and the entry is dropped on the next reap. Fix: In `go_worker`, refuse to start, with a clear message, when `getpgrp() != getpid()` (read field 5 of /proc/self/stat). This needs no new dependency.",
+      "location": "Risks: 'A hand-run `go --worker`'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves the one major finding from round 2. `athena hold` (reading.rs:1066) and the status.rs:1186 hint are now in the dependents list. `commands::hold` reaps the registry before `set_hold`, and both a library test and a real-binary test cover hold before and after the worker dies. The round 1 blocker (no seam to hold the worker mid-run) and majors (the started line printed too early, the missing close and reclaim readers) stayed resolved. I checked the main claims in the snapshot. `spawn_detached` (wiring.rs:70-104) inherits the environment, writes stdout and stderr to the log, and reaps the child only while its parent lives. Nested `prepare` reuses ATHENA_SCRATCH_DIR when repo/.git exists (nested.rs:26-31), so a worker started in the scratch repo sees the job. The `dispatched` line comes after the disk, start-hold and budget refusals, at run/mod.rs:1338. A resumed job also passes through `dispatch` (resume at :1387), so `retry --yes` of an interrupted job emits the line. `job_lock_held` is a probe that takes no lock (state.rs:159-170). The binary.rs:169 low-disk test still holds: the worker's `held` line and its error reach the log tail. No other test passes `--yes` or calls `go`, `retry`, `accept-proposal` or `approve-work` through the binary. All remaining findings are minor or nit: kill-then-act races in the test helpers, a parent preflight that does not reap first, and the existing drain.rs code for zombies and recycled pids, which the plan could follow."
+}
