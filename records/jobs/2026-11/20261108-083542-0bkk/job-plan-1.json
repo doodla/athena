@@ -1,0 +1,379 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261108-083542-0bkk",
+  "round": 1,
+  "at": "2026-12-14T19:24:38.40913031Z",
+  "invocation_seq": 3,
+  "approach": "Revision of the round-1 plan; the design is unchanged except where a finding or a new read of the code forced a change. (1) Finding 1: criterion 7's demonstration now names its seam. (2) Finding 2: crates/athena-core/src/run_pin_tests.rs is dropped. Its three `Athena::ask` tests move into reading.rs, a listed deliverable, and call `Athena::read_for` (reading.rs:525). `ask`, `retry` and `correct` all reach it (reading.rs:1220, :1435) and it runs the real `read_once` and `refusing_check`. The files are now exactly five, all in the brief's list. (3) New this round: reading the corpus showed the old rule would have broken an existing case. The case `structural-term-plain-use-beside-quoted-mentions-is-refused` (refusal_corpus.rs:1805-1820) holds the sentence 'Also fix the ladder.' after a generated root-cause body that says 'fix it there'. With every earlier sentence as left context, the new first step would have refused it as a bundle, not as `check_defined_terms`. The left side of a sentence-opening 'Also' is now the previous sentence only. The change itself: reword the `small` default in defaults.toml with a second sentence, so the reader's one-line render and its 1998-of-2000 token set do not move. Add the pure reading check `check_separable_changes(reading, request, attempt)` in checks.rs as the first `step!` line of `refusing_check`. It reads only the request's own plain prose, plus `attempt.request` for a retry. It refuses a reading that has a capability when two changes are paired with a joiner. A bundle passes only as a decline (capability null) whose reason names `small` and lists the separate requests in order. The reader gets one re-read through the existing refusal path, so a bundle fails or ends declined before any planner or producer runs. Add corpus cases, unit tests, `read_for` tests and a CHANGELOG entry.",
+  "decisions": [
+    {
+      "choice": "Wire the check as one `step!(check_separable_changes(reading, request, attempt));` line, first in `refusing_check` (checks.rs:535 onward), not inside `build_reading`.",
+      "reason": "Acceptance criterion 4 says build_reading, but build_reading (reading.rs:781-948) holds no request text, no earlier attempt and no repo files. `read_once` calls `refusing_check` right after it (reading.rs:714-745). The repo rule is that a new check is one step! line there and never a direct call (checks.rs:515-517; tests `no_check_bypasses_refusing_check`, refusal_corpus.rs:3606, and `every_acceptance_check_has_a_refusing_corpus_case`, :3205). First position means the bundle verdict comes before unrelated refusals. It still runs before planning or producer spend: the reader is the first model stage and `go` on a declined reading bails at run/mod.rs:488-493.",
+      "rejected": [
+        {
+          "option": "Call the check inside build_reading",
+          "why": "It has no request or attempt, and a direct call breaks `no_check_bypasses_refusing_check` and the corpus coverage rule."
+        },
+        {
+          "option": "Add the step last, after check_scope_limit",
+          "why": "A bundled reading would be refused first for an unrelated gap (survey, governance); the reader would fix that and only then learn that the request must be declined."
+        }
+      ]
+    },
+    {
+      "choice": "Decline-only outcome: a bundled request passes only when the reading has capability null and a decline_reason that names `small` (whole word, case-insensitive, via `has_phrase`, surveys.rs:39). The refusal text asks that the reason list the separate single-change requests in order, a repair of checks already failing on main first.",
+      "reason": "A reading with a capability and deliverables cannot be checked to cover only one of the changes, because the check has no model of which deliverable belongs to which change. A decline is mechanical to check, and every other check skips a reading with no capability (checks.rs:34 pattern). A declined job ends in JobState::Declined and `go` refuses it with the reason (run/mod.rs:488-493). The request allows 'decline it with a reason, or propose separate ordered requests'; the ordered proposal lives inside the decline reason.",
+      "rejected": [
+        {
+          "option": "Accept a narrowed reading that names the other change in out_of_scope",
+          "why": "The check cannot verify that deliverables and criteria really leave the other change out; it would be prose judged by a regex."
+        },
+        {
+          "option": "Auto-queue the split requests",
+          "why": "No existing seam queues requests from a reading; it would add state and write paths far above one focused change."
+        }
+      ]
+    },
+    {
+      "choice": "What the check scans, and the left-side rule. Text is `plain_request_prose(request)` (terms.rs:189), which drops quoted spans, example lists, paths, fenced code and Athena's generated lines (terms.rs:62-80, 133-141, 186-208). Bullet lines (`is_bullet`, topics.rs:266) are dropped; the rest is lowercased with curly apostrophes made straight and split with `sentences` (checks.rs:332). For each sentence: (a) if it opens with `also`, `also,` or `additionally`, right = the rest and left = the PREVIOUS non-empty sentence only; (b) otherwise take the earliest whole-word JOINER from [plus, and also, as well as, in addition to, along with, while you're at it, while you are at it]; left = the text before it in that sentence, right = the text after. When `attempt` is Some, `plain_request_prose(&attempt.request)` is added to the left. It is a bundle when `holds_change(left)`, `holds_change(right)` and `!companion(right)`. `holds_change` is true for a whole word equal to a stem or the stem plus s, es, d, ed or ing, for stems [add, fix, repair, change, raise, lower, remove, delete, record, study, write, build, refactor, rename, replace, implement, update, design, document, enforce, split, move, extend, restore], or for an INHERITED phrase [already failing, failing on main, failing on the base, broken on main, red on main, inherited failure, inherited check]. `companion(right)` skips determiners [a, an, the, its, their, new, more, some, own, one], then at most one lead verb from [add, write, include, update, extend], then determiners again, and tests whether the next word is in [test, tests, changelog, docs, doc, documentation, entry, note, notes, comment, comments, example, examples, fixture, fixtures]. Then `attempt.request` is scanned by itself the same way (a retry of a bundled request). An `athena retry` request is only 'try again on <job>' (reading.rs:1323 area), so the bundle sits in `EarlierAttempt.request` (reader.rs:44) for that half. `correct` passes the original request, not the correction line, to `read_for` (reading.rs:1426-1447), so a correction is never scanned.",
+      "reason": "Quoted and example text must not count: this job's own request quotes both shapes in a 'for example' parenthesis and must be read normally. Acceptance bullets are checks, not asks. The previous-sentence-only left side for an 'Also' opener keeps the existing case refusal_corpus.rs:1805-1820 refused by check_defined_terms: its previous sentence is 'keep the names' (the parenthesised list is dropped) and holds no change word. A companion test, changelog or docs entry is part of one change (ensure_changelog always adds CHANGELOG.md, reading.rs:326), so a deliverable count would refuse single changes.",
+      "rejected": [
+        {
+          "option": "Match joiner words on the raw request text",
+          "why": "It would refuse this job's own request and any request that quotes the shapes."
+        },
+        {
+          "option": "Use all earlier sentences as the left side of an 'Also' opener",
+          "why": "The generated root-cause body says 'fix it there' and 'change the code', so the existing corpus case at refusal_corpus.rs:1805 would be refused by the new step instead of check_defined_terms."
+        },
+        {
+          "option": "Count deliverable groups in the reading",
+          "why": "A single change with its test, changelog and docs has several groups."
+        },
+        {
+          "option": "Treat bare 'and' as a joiner",
+          "why": "It would refuse most requests ('add a test and a changelog entry')."
+        }
+      ]
+    },
+    {
+      "choice": "Keep the new rule out of the reader's always-loaded text. The defaults.toml edit is a second sentence; reader.md, READING_RULES, docs/spec.toml and docs/system-facts.md are not edited, although the brief lists reader.md and docs/spec.toml as expected deliverables.",
+      "reason": "`DefaultsModel::render` shows only the first sentence of each statement (athena-data/src/defaults.rs:55-83), so the reader's `small` line is byte for byte unchanged and the reader set stays 1998 of 2000 (docs/system-facts.md; budgets.rs:34-39). The reader learns the rule from the refusal correction (reading.rs:545-562). Several checks have no READING_RULES line already (check_history_fixture, check_timing_claim, check_outcome_state), and adding one would change pinned counts (briefs.rs:4689, 5129). docs/spec.toml holds no entry for this mechanism, and its OLY-A-55..60 entries (spec.toml:3826-3894) are out of scope. The spec coverage gate judges BRIEF.md and docs/spec.toml only when they change (xtask/src/spec_gate.rs:7-8). The producer and verifier briefs read the full statement through `get`, and their budget sets do not compose defaults (budgets.rs:42-61).",
+      "rejected": [
+        {
+          "option": "Put the new sentence first, or reword the first sentence",
+          "why": "It would change the reader render and exceed the 2-token headroom, forcing a removal elsewhere."
+        },
+        {
+          "option": "Edit reader.md or READING_RULES to tell the reader first time",
+          "why": "It needs a removal to stay in budget and a change to two pinned counts, to save one re-read."
+        }
+      ]
+    },
+    {
+      "choice": "The check's doc comment, the CHANGELOG entry and a corpus test carry the declared share: 'This check refuses more readings; the higher refusal rate is intended.' and 'expected 5% of newly refused readings', labelled an estimate, plus a Limits paragraph.",
+      "reason": "A replay of accepted readings holds a job that newly refuses over 10% unless it declares a share (checks.rs:28-32). `check_reading_text` (replay.rs:54-65) calls `check_reading_acceptance` with no attempt, so the retry half cannot be measured by the replay and the Limits paragraph says so. Records are absent from this snapshot, so 5% is an estimate. Precedent: `timing_claim_refusal_is_declared_intended` (refusal_corpus.rs:3515-3603). The new test omits that test's docs/decisions.md assertions because no decision entry is added.",
+      "rejected": [
+        {
+          "option": "Declare no share",
+          "why": "A replay over 10% newly refused would hold the job."
+        }
+      ]
+    },
+    {
+      "choice": "The ask-level tests live in reading.rs, driven through `Athena::read_for`, with a fixture added by plan step 6. Only the model's JSON is scripted.",
+      "reason": "This answers finding 2: run_pin_tests.rs is not a deliverable and its harness is private to that file. `Athena::read_for` is the function `first_reading` (reading.rs:1220) and `correct` (reading.rs:1435) call. It runs the real `read_once`, `build_reading` and `refusing_check`, and returns the invocations and the error text, so it shows the reader runs at most twice and no other role runs. The fixture is `crate::test_support::make_athena(&git, state, vec![Box::new(StudyStub)], script)` (test_support.rs:893, exists; the same call is already used in reading.rs:1650 and :2080). Beside it: a local `StudyStub` `Capability` with id 'study' (copy of run_pin_tests.rs:29-77 without `pins_repo`), a throwaway git repo built as at reading.rs:1624-1648, a `JobConfig` built as in `build_sized` (reading.rs:2086-2093) with `commit` set to the repo's HEAD, `Request` as in `set_aside_job` (reading.rs:1671), the redactor of `build_sized`, and the `Quiet` ui (lib.rs:189). The scripted reading JSON is a copy of run_pin_tests.rs:166-190, which `Athena::ask` accepts today; the decline JSON sets capability null, a decline_reason and empty deliverables and criteria (build_reading only needs criteria when a capability is named, reading.rs:944). `go` on a declined job is existing behavior (run/mod.rs:488-493) and is not re-tested.",
+      "rejected": [
+        {
+          "option": "Keep the three tests in run_pin_tests.rs",
+          "why": "It is not among the brief's deliverables (finding 2)."
+        },
+        {
+          "option": "Make run_pin_tests.rs's harness pub(crate)",
+          "why": "That still edits a file outside the deliverables."
+        },
+        {
+          "option": "Only a source-order assertion that `read_once` calls `refusing_check`",
+          "why": "It is wiring evidence and not the behavior; the read_for tests show the reader stops at two runs and no other role runs."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stage (`read_once` and `read_for`), one line per exit. ACCEPT (check returns None: no bundle, a decline whose reason names `small`, or a question set): reading.rs:743 returns the reading and :757-762 stores refusal None; the next reader is `ask`/`queue` then `go`, which dispatches, or for a decline sets JobState::Declined (run/mod.rs:488-493); tested by `separable_changes_declined_bundle_naming_small_is_read_as_a_decline` and `separable_changes_single_change_request_is_read_in_one_run`. REFUSE on the first read: reading.rs:744 gives Err((rule, text)); :764-775 stores a ReadingRefusal with rule `check_separable_changes`; `read_for` (:542-578) reads once more with REFUSAL_HEADING in the brief; tested by the same decline test. REFUSE on the second read: :775 returns ReadError::Refused; `read_for` returns reading None and the text; `ask` leaves Proposal.reading None with reader_error set and nothing is dispatched; `go` on it re-reads (run/mod.rs:483-486); a drained request refused twice by this rule is set aside as 'needs rewording' by `set_aside_reason` (reading.rs:1568 area; rule key is the name string); tested by `separable_changes_bundled_request_is_refused_on_both_reads_and_only_the_reader_runs`. ERROR: the check is a pure function with no I/O and can only refuse, so it adds no error exit; a reader that does not run or does not finish returns before it (reading.rs:693-713) and is unchanged. HOLD: the budget hold is `check_budget` at reading.rs:599, before the reader, unchanged; the check holds nothing. INTERRUPT: an interrupted reader run is handled at :693-704 before the check, unchanged; the check cannot be interrupted.",
+      "reason": "Required tabulation of every exit of the changed stage; each exit is tested by a read_for test or a corpus case, or is shown unreachable from the check.",
+      "rejected": [
+        {
+          "option": "Add a new error or hold exit for a bundle",
+          "why": "The existing refusal path already re-reads once and records the rule; a new exit would need new state."
+        }
+      ]
+    },
+    {
+      "choice": "Input forms the rule handles, and the corpus case for each. Refused forms (new cases, rule check_separable_changes): bundle-plus-joiner -> separable-study-plus-failing-checks and separable-ceiling-change-plus-recording; bundle-inherited-check-repair -> separable-study-plus-failing-checks; bundle-also-sentence -> separable-also-sentence; bundle-retry-adds-repair -> separable-retry-adds-check-repair (the job 20261108-031148-h23t shape, rebuilt from the job brief); bundle-retried-request-bundled -> separable-retried-request-was-bundled; bundle-declined-without-small -> separable-declined-without-small. Accepted forms: bundle-declined-names-small -> separable-declined-naming-small; bundle-companion-test-changelog-docs -> separable-single-change-with-test-changelog-docs; bundle-example-or-quoted -> separable-example-list-in-parentheses (this job's request, verbatim) and separable-quoted-joiner; bundle-joiner-in-acceptance-bullet -> separable-joiner-only-in-acceptance-bullet. Existing cases that must keep their outcome: steward-three-dash-bullets, star-bullets, numbered-dot-parts, numbered-paren-parts-not-read-today, lettered-paren-parts-not-read-today (refusal_corpus.rs:2152-2218), root-cause-cites-two-jobs-without-relying (:2226), retry-complaint-reading-names-the-job (:2256) and structural-term-plain-use-beside-quoted-mentions-is-refused (:1805, still refused by check_defined_terms).",
+      "reason": "A matching rule must map each input form to a corpus case. The cited interventions' request text is not in the snapshot (records are absent), so each rebuilt case says 'rebuilt from the job brief' in its source, as the other cases do. INPUT_FORMS (refusal_corpus.rs:90) grows from 77 to 87 with these ten tags, so `corpus_covers_the_listed_input_forms` (:3126) passes.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "defaults.toml",
+      "action": "modify",
+      "purpose": "Governance file, listed as a deliverable and named by criterion 1. Append a second sentence to the `small` statement saying that separable changes, and repairs of checks already failing on main, go to separate jobs, and that a request bundling them is declined, naming the separate requests in order, before any planning or producer spend. id, applies_to, source and every other default are unchanged.",
+      "governance": true,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "action": "modify",
+      "purpose": "Add `pub fn check_separable_changes(reading, request, attempt) -> Result<()>` with its tables (JOINERS, CHANGE_STEMS, INHERITED, ACCOMPANIMENTS, determiners, lead verbs) and helpers (`bundle_in`, `holds_change`, `companion`, a whole-word joiner finder), with a doc comment giving the root cause, input forms, Limits, 'This check refuses more readings; the higher refusal rate is intended.' and 'expected 5% of newly refused readings' (an estimate). Add the first `step!` line in `refusing_check` and its place in the order list above `check_reading_acceptance`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Tests only (no production change): direct unit tests of `check_separable_changes`, `separable_changes_has_one_step_line`, the refusal-text test, and the four `read_for` tests on a small fixture (`StudyStub` capability, a throwaway repo, `JobConfig`, scripted reader) built on `crate::test_support::make_athena`. All new test names start with `separable_changes_`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "purpose": "Add `separable_change_cases()` chained into `cases()`, ten new INPUT_FORMS tags (77 to 87), `the_small_default_sends_separable_changes_to_separate_jobs` and `separable_changes_refusal_is_declared_intended`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One new `- ` item first under `## [Unreleased]` / `### Changed`, naming `reading::check_separable_changes`, the `small` wording, the declined shapes (a study plus a fix to checks already failing on main; a ceiling change plus new recording; the retry shape of job 20261108-031148-h23t, a retry of study job 20261108-023653-70wy that also repaired failing spec coverage), the root cause, the 5% estimate, Limits and the test commands.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Edit defaults.toml: keep the first sentence of the `small` statement byte for byte and append: 'Separable changes, and repairs of checks already failing on main, go to separate jobs: a request that bundles them is declined, naming the separate requests in order, before any planning or producer spend.' Do not touch id, applies_to, source or any other default. Use no banned boundary word.",
+    "In crates/athena-core/src/reading/checks.rs add the tables, helpers and `pub fn check_separable_changes(reading: &Reading, request: &str, attempt: Option<&EarlierAttempt>) -> Result<()>`. `plain_request_prose`, `is_bullet`, `has_phrase` and `sentences` are reached through `use super::*`, as `has_phrase` already is at checks.rs:653. Return Ok at once when `reading.question.is_some()`, or when `reading.capability.is_none()` and the lowercased decline_reason holds `small` as a whole word. Otherwise find a bundle with `bundle_in(request, attempt.map(|a| a.request.as_str()))`, or `attempt.is_some_and(|a| bundle_in(&a.request, None))`. `bundle_in` follows decision 3 exactly: prose from `plain_request_prose`, bullet lines dropped, lowercase, curly apostrophes straightened, `sentences`, the 'Also' opener with the PREVIOUS sentence as its left side, the earliest whole-word JOINER otherwise, the retry context added to the left, then `holds_change(left)`, `holds_change(right)` and `!companion(right)`. With no bundle return Ok. With a bundle, a reading with a capability, or a decline whose reason does not name `small`, is refused with `bail!` text that starts 'the reading was refused because the request bundles separable changes', quotes the two clauses, names the `small` default, and says to set capability to null and give a decline_reason that names `small` and lists the separate single-change requests in order, a repair of checks already failing on main first, and that a correction cannot narrow it. Write the doc comment: root cause (nothing at reading compared a request with the `small` default, so a request that bundled separable changes ran as one job and the person running Athena split it by hand), the cited jobs 20261108-031148-h23t and 20261108-023653-70wy and the two shapes from the interventions, the input forms, 'This check refuses more readings; the higher refusal rate is intended.', 'expected 5% of newly refused readings' marked as an estimate, and a Limits: paragraph (joiner forms only; the retried job's seeded text and a retry of a retry are not seen; the replay passes no attempt; a correction does not narrow a bundle).",
+    "In `refusing_check` (checks.rs:535) add `step!(check_separable_changes(reading, request, attempt));` as the first step line, before `check_prior_result_and_scope`, and add the check to the order list in the doc comment above `check_reading_acceptance` (checks.rs:480-492). Touch no other step.",
+    "In crates/athena-core/tests/refusal_corpus.rs add `separable_change_cases()` and chain it in `cases()` (:317). Build each case from `case()` and `base_reading()` and change one field; mark each source 'rebuilt from the job brief' or 'verbatim'; pin `bullets_expected` by running the parser. Refuse (check_separable_changes): separable-study-plus-failing-checks, separable-ceiling-change-plus-recording, separable-also-sentence ('Raise the ceiling. Also add new recording.'), separable-retry-adds-check-repair (attempt = earlier('20261108-023653-70wy', <study request>)), separable-retried-request-was-bundled (request 'Try again on 20261108-023653-70wy.', attempt.request bundled), separable-declined-without-small (capability None, reason 'not a request'). Accept: separable-declined-naming-small, separable-single-change-with-test-changelog-docs, separable-example-list-in-parentheses (this job's request, verbatim), separable-quoted-joiner, separable-joiner-only-in-acceptance-bullet. Add the ten tags bundle-plus-joiner, bundle-inherited-check-repair, bundle-also-sentence, bundle-retry-adds-repair, bundle-retried-request-bundled, bundle-declined-names-small, bundle-declined-without-small, bundle-companion-test-changelog-docs, bundle-example-or-quoted and bundle-joiner-in-acceptance-bullet to INPUT_FORMS (:90, size 77 to 87). Add `the_small_default_sends_separable_changes_to_separate_jobs` (parse the real defaults.toml; statement, id, applies_to, source, other ids and the rendered line) and `separable_changes_refusal_is_declared_intended` (modelled on :3515-3587 with `replay_declaration` giving Some(5), the doc comment and the CHANGELOG item; omit the decisions.md part).",
+    "In crates/athena-core/src/reading.rs tests add short unit tests, named `separable_changes_*`: direct calls of `check_separable_changes` for each joiner, the 'Also' opener, the companion exemption (test, changelog, docs, and 'add a test'), quoted and example text, bullet lines, the retry context, a retried bundled request, and a decline with and without `small`; `separable_changes_has_one_step_line` (copy of `scope_limit_has_one_step_line`, reading.rs:9667-9680, plus the order against `check_prior_result_and_scope`); and `separable_changes_refusal_text_names_the_small_default`. Reuse `refuser_for` (:7581) and a reading from `terms_reading` (:7586) or `governed_reading` (:4928) that passes the other checks.",
+    "In the same reading.rs tests module add the read_for fixture and four tests. The fixture: a `StudyStub` capability with id 'study'; a throwaway repo built as at reading.rs:1624-1648 (athena.toml, defaults.toml, README.md); `JobConfig` built as in `build_sized` (:2086-2093) with `commit` from `git.run([\"rev-parse\", \"HEAD\"])`; `make_athena` with a `Script` closure that records each `spec.role` and returns the study reading JSON copied from run_pin_tests.rs:166-190, or, when `spec.user_prompt` holds `athena_context::briefs::REFUSAL_HEADING`, a decline JSON (capability null, decline_reason naming `small` with '1.' and '2.', empty deliverables and criteria); `athena.read_for(&jc, &Records::default(), &job, &request, attempt, &[], 1, 1, 0.0, &redactor, &crate::Quiet)`. Tests, written control first: `separable_changes_single_change_request_is_read_in_one_run` ('Study the demo, and add a test and a changelog entry for it.': one invocation, reading Some, no error); `separable_changes_bundled_request_is_refused_on_both_reads_and_only_the_reader_runs` ('Study the demo, plus fix the checks already failing on main.', reader unchanged on both reads: reading None, error names `small`, two invocations, all Role::Reader, rule check_separable_changes on both); `separable_changes_declined_bundle_naming_small_is_read_as_a_decline`; `separable_changes_retry_that_adds_a_check_repair_is_refused` (attempt Some).",
+    "Add the CHANGELOG.md item as the first bullet under `## [Unreleased]` / `### Changed`, as one `- ` line: root cause, the `small` wording, `reading::check_separable_changes` and its first position in `refusing_check`, the declined and split shapes (a study plus a fix to checks already failing on main; a ceiling change plus new recording; the retry of job 20261108-023653-70wy that job 20261108-031148-h23t also used to repair failing spec coverage), 'higher refusal rate is intended', 'expected 5% of newly refused readings' as an estimate, `Limits:` and the test commands. No reader prompt, config key or record changes.",
+    "Run `cargo fmt --all`, then `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-core separable_changes`, `cargo test -p athena-core`, `cargo test -p athena-cli --test budgets`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. If an existing test changes outcome, fix the check and not the test, unless the changed expectation is justified in the test comment (none is expected; see dependents). Do not edit reader.md, docs/spec.toml, docs/system-facts.md, run_pin_tests.rs or the reader brief rules."
+  ],
+  "risks": [
+    {
+      "risk": "False refusals of a single change that happens to use a joiner ('Fix X, plus handle Y' where Y is part of X, or 'change A as well as change B' meant as one edit).",
+      "mitigation": "Both sides must hold a change word. The right side must not be a companion (test, changelog, docs, entry, note, comment, example, fixture), including after a lead verb such as 'add' or 'write'. Quoted spans, example parentheticals, paths, generated lines and bullet lines are ignored. The reader gets one re-read with the refusal text, and a drained request refused twice is set aside, not lost. The corpus holds an Accept case for each form."
+    },
+    {
+      "risk": "False negatives: a bundle with no joiner ('Raise the ceiling and add recording'), a bundle whose second change is only in a retry's seeded introspection text, a retry of a retry, or an 'Also' sentence after a sentence with no change word. The text of job 20261108-031148-h23t's request and the cited interventions is not in the snapshot, so those shapes are rebuilt from the job brief.",
+      "mitigation": "The doc comment's Limits paragraph and the CHANGELOG say so. The `small` default text still tells the producer and verifier. The mechanism is kept narrow on purpose: widening it to bare 'and' would refuse most requests."
+    },
+    {
+      "risk": "A person cannot narrow a declined bundle with `athena correct`: `correct` re-reads the original request (reading.rs:1426-1447), so the bundle is still in the scanned text and a reading with a capability is refused again. A retry of an old bundled job is also declined.",
+      "mitigation": "This is the requested behavior ('including a retry'). The decline reason lists the separate requests in order; the way forward is `athena close` and `athena ask` for each. The refusal text and the Limits paragraph say so."
+    },
+    {
+      "risk": "Reader token budget: the reader set is 1998 of 2000, so a longer first sentence in `small` would fail the budgets test.",
+      "mitigation": "The addition is a second sentence and `render` shows only the first (defaults.rs:55-83). The new corpus test asserts the rendered line is unchanged, and the budgets test covers the computed size."
+    },
+    {
+      "risk": "The read_for fixture in reading.rs has several moving parts (stub capability, repo, JobConfig, scripted JSON) and the scripted reading could be refused by an unrelated check, which would make the control test fail for the wrong reason.",
+      "mitigation": "The scripted study reading is a copy of run_pin_tests.rs:166-190, which `Athena::ask` accepts today with the same checks. Step 6 starts with the single-change control (`separable_changes_single_change_request_is_read_in_one_run`) before the refused cases, so a fixture fault shows there. Shared setup lives in small helper functions to stay under the function-length pin."
+    },
+    {
+      "risk": "The brief lists crates/athena-context/prompts/reader.md and docs/spec.toml as expected deliverables, and criterion 4 says 'wired into build_reading'; this plan edits neither file and wires the check in `refusing_check`.",
+      "mitigation": "The reasons are in decisions 1 and 4: reader.md has 2 tokens of headroom and the reader render is unchanged, docs/spec.toml has no entry that this mechanism changes, and build_reading has no request text while the repo's mechanism tests require the step! line in `refusing_check`. A verifier can run the step-line test and the read_for tests."
+    },
+    {
+      "risk": "The 5% share is an estimate; the real share of past accepted readings that bundle with a joiner is unknown because records are absent in this snapshot.",
+      "mitigation": "The criterion, doc comment and CHANGELOG label it an estimate. The verification replay (replay.rs:54-65) measures the real share and holds the job if it passes the declared share plus the margin."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "refusing_check gains a first step",
+      "dependent": "crates/athena-core/src/reading.rs:736 (`read_once` runs `refusing_check` on every first read, re-read, retry and `correct`; `first_reading` at :1203-1220 and the read at :1435 reach it through `read_for`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core separable_changes (new read_for tests); the existing run_pin_tests.rs:1948 test and run/tests.rs:11058 keep passing: 'study the demo' and 'describe the demo' hold no joiner, and the correction line is not scanned.",
+      "reason": null
+    },
+    {
+      "name": "reading rules applied to stored readings and requests",
+      "dependent": "crates/athena-core/src/reading/replay.rs:54-65 (`check_reading_text`, run by `athena check-reading` and the verification replay of past accepted readings)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus separable_changes_refusal_is_declared_intended. The replay passes no attempt, so it sees only a bundle in the request text itself; the replay holds a job above its declared share plus the margin (replay.rs:296-308), and the criterion and doc comment declare 'expected 5% of newly refused readings'.",
+      "reason": null
+    },
+    {
+      "name": "corpus coverage rule for every step! check",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:3205 `every_acceptance_check_has_a_refusing_corpus_case`, :3226 `an_extra_check_with_no_case_is_reported`, :3606 `no_check_bypasses_refusing_check`, :3126 `corpus_covers_the_listed_input_forms`",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus: the new Refuse cases give the check a refusing case, the step is one step! line in refusing_check, and INPUT_FORMS grows from 77 to 87 with the new tags.",
+      "reason": null
+    },
+    {
+      "name": "an existing Refuse case with a sentence-opening 'Also'",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:1805-1820 case structural-term-plain-use-beside-quoted-mentions-is-refused (request holds 'Keep the names (ladder, layer, tier). Also fix the ladder.' after the generated root-cause body that says 'fix it there')",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus corpus_cases_get_the_expected_outcome: it stays Refuse(check_defined_terms) because the left side of an 'Also' opener is the previous sentence only ('keep the names', with no change word).",
+      "reason": null
+    },
+    {
+      "name": "a correction line that opens with 'also'",
+      "dependent": "crates/athena-core/src/run/tests.rs:11048-11071 (`correct(..., \"also describe the license\")`) and reading.rs:1426-1447",
+      "kind": "code",
+      "test": null,
+      "reason": "`correct` gives `read_for` the original request and puts the correction only in `history` for the reader's brief; the check scans `request.text` and `attempt.request`, never the history, so the line is never scanned. Its right side ('describe the license') holds no change stem in any case."
+    },
+    {
+      "name": "requests Athena generates",
+      "dependent": "crates/athena-core/src/hestia.rs:1017-1072 (`root_cause_request_at`), `work_decisions::approve_request`, and the steward's queued requests",
+      "kind": "code",
+      "test": null,
+      "reason": "Their own text holds none of the joiner phrases (a search of hestia.rs, work_decisions.rs, steward.rs and proposals.rs finds 'also' and 'plus' only in comments). Generated lines are skipped by `plain_request_prose` (terms.rs:62-80, 189-208). The corpus cases root-cause-cites-two-jobs-without-relying and the generated root-cause and approval cases stay accepted. A model-written steward request that bundles two changes is declined, which is the intent."
+    },
+    {
+      "name": "relative order and count of step! lines in refusing_check",
+      "dependent": "crates/athena-core/src/reading.rs tests at 5305-5313, 5787-5793, 7810-7816, 8509-8515, 8989-8995, 9031-9037 and 9667-9680 (step-line order and count)",
+      "kind": "code",
+      "test": null,
+      "reason": "Each compares the position of two named step lines or counts one line; a new first line leaves every relative order and count unchanged."
+    },
+    {
+      "name": "request strings seen by the new check",
+      "dependent": "request literals passed to ask, queue, retry, correct or refusing_check in crates/**/*.rs and non-Rust fixtures under crates/",
+      "kind": "code",
+      "test": "cargo test -p athena-core and cargo test -p athena-cli (whole crates)",
+      "reason": "A search of crates for 'plus', 'also', 'and also', 'as well as', 'along with', 'in addition to', 'while you're at it', 'already failing' and 'failing on main' finds only comments, doc text, `source` strings, verify.rs messages and the two cases named above; the non-Rust files under crates/ hold none. So no existing request is refused."
+    },
+    {
+      "name": "defaults.toml `small` statement",
+      "dependent": "crates/athena-data/src/defaults.rs:55-83 (`render` shows only the first sentence; tests `render_shows_only_the_first_sentence` and `repository_defaults_parse`), crates/athena-cli/tests/budgets.rs:34-39,125, docs/system-facts.md budget lines (reader 1998 of 2000)",
+      "kind": "code",
+      "test": "`the_small_default_sends_separable_changes_to_separate_jobs` asserts the rendered `small` line is unchanged; `cargo test -p athena-cli --test budgets system_facts_budgets_match_computed` shows the reader set still computes 1998 of 2000, so docs/system-facts.md needs no edit.",
+      "reason": null
+    },
+    {
+      "name": "full `small` statement text",
+      "dependent": "Producer and verifier briefs that read the full statement through `DefaultsModel::get` (athena-data/src/defaults.rs:51); include_str users of defaults.toml (briefs.rs:1748, run_pin_tests.rs:123, admission.rs:1084, code_health.rs:1269, hestia.rs:3599, work_decisions.rs:556, scope_guard.rs:1436, athena-cap-change/src/lib.rs:143,160, athena-cap-study/src/lib.rs:170)",
+      "kind": "code",
+      "test": null,
+      "reason": "A search for 'Prefer one focused change' and 'wish list' finds the text only in defaults.toml, docs/design/athena-v0.md:1560, BRIEF.md:56 and two fixtures that carry their own copy; no test asserts the real statement. The producer and verifier budget sets do not compose defaults (budgets.rs:42-61)."
+    },
+    {
+      "name": "defaults.toml as a build input",
+      "dependent": "xtask/src/main.rs:301-311 (`BUILD_INPUT_GLOBS` lists defaults.toml as a CI cache input) and the CI workflow that hashes it",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Editing defaults.toml changes only the build-input hash, so the CI cache key is renewed once; no behavior depends on the hash."
+    },
+    {
+      "name": "a new rule name `check_separable_changes` in reading_attempt.refusal.rule",
+      "dependent": "crates/athena-core/src/reading.rs:1568 `set_aside_reason` and crates/athena-core/src/status.rs:186,458 (per-rule refusal counts)",
+      "kind": "code",
+      "test": "set_aside_reason_needs_two_reads_refused_by_the_same_rule (reading.rs:1702) passes unchanged.",
+      "reason": "Both key on the rule string and not a fixed list, so a request refused twice by the new rule is set aside as 'needs rewording' by the same code as for other rules and status counts it automatically."
+    },
+    {
+      "name": "the reader brief's list of reading rules",
+      "dependent": "crates/athena-context/src/briefs/reader.rs:287-310 `READING_RULES` and briefs.rs:4664-4689, 5129 (count pinned at 14)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan adds no rule line; check_history_fixture, check_timing_claim and check_outcome_state already have none, and the pinned count stays true. The reader learns of this rule from the refusal correction (reading.rs:545-562)."
+    },
+    {
+      "name": "size limits on reading.rs and checks.rs",
+      "dependent": "crates/athena-core/src/code_health.rs:39-41,1903 (`MAX_FILE_LINES` 2000 production lines, `MAX_FN_LINES` 200, and `reading_rs_functions_stay_under_the_function_limit`)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core code_health (and reading_rs_functions_stay_under_the_function_limit)",
+      "reason": "The new production code is one function with small helpers, about 150 lines, in checks.rs (40945 bytes today, well under 2000 production lines); reading.rs gets tests only, split into short functions over shared helpers."
+    },
+    {
+      "name": "jobs that end declined or unread",
+      "dependent": "crates/athena-core/src/run/mod.rs:483-493 (`go` on a job with no reading re-reads it; on JobState::Declined it refuses with the decline reason) and crates/athena-cli/src/drain.rs (a drained bundled request is declined or set aside)",
+      "kind": "code",
+      "test": "separable_changes_declined_bundle_naming_small_is_read_as_a_decline shows the decline is accepted by the reader stage.",
+      "reason": "Both paths are unchanged; the new check only changes which readings reach them. A request declined for bundling is closed by the person (`athena close`) and asked again as the separate requests the decline reason lists."
+    },
+    {
+      "name": "correct and retry of an old bundled job",
+      "dependent": "A narrowing `athena correct` on a declined bundle, and `athena retry` of a job whose own request was bundled (reading.rs:1340-1447 and :1278)",
+      "kind": "code",
+      "test": "separable_changes_retried_request_was_bundled (reading.rs unit test) and the corpus case separable-retried-request-was-bundled.",
+      "reason": "`correct` re-reads the original request, which still holds the bundle, so a reading with a capability is refused again; the person closes the job and asks the separate requests. `retry` of a bundled job is declined, which is the requested 'including a retry'. Both are stated in the Limits paragraph and the CHANGELOG entry."
+    },
+    {
+      "name": "prose that summarises the `small` default or the reading checks",
+      "dependent": "docs/design/athena-v0.md:1560 (table row for `small`) and docs/architecture.md:46-53 (reading gate described in general)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The v0 row summarises the first sentence, which is unchanged; architecture.md gives `check_governance_coverage` as one example, not a full list."
+    },
+    {
+      "name": "CHANGELOG Unreleased items",
+      "dependent": "CHANGELOG.md tests that find an item by name: reading.rs:9698-9719 (item with `reading::check_scope_limit`), refusal_corpus.rs:3286 and :3573",
+      "kind": "code",
+      "test": "scope_limit_doc_and_changelog_name_the_cause and timing_claim_refusal_is_declared_intended keep passing.",
+      "reason": "The new item is one extra `- ` line placed first under `### Changed`; those tests search by their own check name and ignore other items."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A new test in refusal_corpus.rs (step 4) parses the real defaults.toml with `athena_data::DefaultsModel::parse(include_str!(\"../../../defaults.toml\"))`, which exists. It asserts that the `small` statement starts 'Prefer one focused change; size is a design choice, not a wish list.', that it also says separable changes and repairs of checks already failing on main go to separate jobs, and that `small` keeps applies_to [\"*\"] and source 'BRIEF.md O1'. It asserts the id list of the other defaults is unchanged, and that `render()` still holds the exact line `- small [*]: Prefer one focused change; size is a design choice, not a wish list.`, so the reader token set does not move. Also run `git diff defaults.toml`, which must show one changed statement line.",
+      "command": "cargo test -p athena-core --test refusal_corpus the_small_default_sends_separable_changes_to_separate_jobs",
+      "observes": "The test passes and the diff touches only the `small` statement line.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Two layers; also run `cargo test -p athena-core --test refusal_corpus`. (a) Corpus: `separable_change_cases()` (step 4) runs through `refusing_check` via `run` (refusal_corpus.rs:3070). Refuse cases: separable-study-plus-failing-checks (a study plus a fix to checks already failing on main), separable-ceiling-change-plus-recording, separable-also-sentence, separable-retry-adds-check-repair (the job 20261108-031148-h23t shape: attempt = earlier('20261108-023653-70wy', study request); request 'Try again on 20261108-023653-70wy, and also fix the spec coverage checks that are already failing on main.'), separable-retried-request-was-bundled and separable-declined-without-small. Accept case: separable-declined-naming-small, whose reason names `small` and lists 1. and 2. (b) Reader level, in reading.rs (step 6): `separable_changes_bundled_request_is_refused_on_both_reads_and_only_the_reader_runs` asks `read_for` for 'Study the demo, plus fix the checks already failing on main.' with a reader that returns the same study reading both times. It asserts reading None, an error naming `small`, two invocations, every invocation Role::Reader, and `reading_attempt.refusal.rule == 'check_separable_changes'` on both. `separable_changes_declined_bundle_naming_small_is_read_as_a_decline` scripts a decline naming `small` on the read whose brief holds `athena_context::briefs::REFUSAL_HEADING`. It asserts reading Some with capability None, error None, two invocations, and a first attempt refused by the rule while the second has refusal None. `separable_changes_retry_that_adds_a_check_repair_is_refused` passes `attempt = Some(&earlier)` and the retry text.",
+      "command": "cargo test -p athena-core separable_changes",
+      "observes": "Every bundled shape is refused or declined with a reason naming `small`; the reader runs at most twice and no other role runs. The new test names appear in the output.",
+      "fails_without": "Delete the `step!(check_separable_changes(...))` line or the function body: every separable-* Refuse case is accepted (`corpus_cases_get_the_expected_outcome`, refusal_corpus.rs:3081, lists them), `every_acceptance_check_has_a_refusing_corpus_case` (:3205) reports no refusing case for the check, and the read_for test finds a reading and no error.",
+      "seam": "Production entry points: `athena_core::reading::refusing_check` (exists, refusal_corpus.rs:3070-3071), fed by `Case`, `case()`, `base_reading()` and `earlier()` (exist, refusal_corpus.rs:72-290) with new cases added by step 4; and `Athena::read_for` (exists, reading.rs:525). `read_for` runs the real `read_once`, `build_reading` and `refusing_check`; it is the function `first_reading` (:1220) and `correct` (:1435) call. It is driven from the reading.rs tests module with `crate::test_support::make_athena` (exists, test_support.rs:893), a scripted `Script` closure injected as its last argument that returns `FakeTurn::output(json)` (exists, athena-agent/src/fake.rs:29,43), a `StudyStub` capability and a throwaway git repo (added by step 6). Guards and preconditions: the repo's HEAD commit is `JobConfig.commit`, so the snapshot and `ls_tree` work, and athena.toml has `[capabilities.study]` so the stub is enabled. Only the model's JSON is scripted; the check is not in the double."
+    },
+    {
+      "criterion": 3,
+      "method": "Also run `cargo test -p athena-core --test refusal_corpus`. Corpus Accept cases through `refusing_check`: separable-single-change-with-test-changelog-docs ('Add a --json flag to athena status, plus a test, a changelog entry and docs for it.'), separable-example-list-in-parentheses (this job's own request, verbatim, with the two shapes in a 'for example' parenthesis), separable-quoted-joiner, and separable-joiner-only-in-acceptance-bullet. The existing Accept cases listed in the corpus-mapping decision keep their outcome. Reader level: `separable_changes_single_change_request_is_read_in_one_run` calls `read_for` for 'Study the demo, and add a test and a changelog entry for it.' with the study-reading script, and asserts one invocation, reading Some with capability Some('study'), and no error. It also checks that `check_separable_changes` returns Ok for that reading directly.",
+      "command": "cargo test -p athena-core separable_changes",
+      "observes": "Single-change requests, including one with its own test and changelog, are read in one reader run and pass the new check.",
+      "fails_without": "An over-broad check (refusing any `plus`, reading bullets or quoted examples, or not skipping companion nouns) refuses separable-single-change-with-test-changelog-docs, separable-example-list-in-parentheses, separable-quoted-joiner and separable-joiner-only-in-acceptance-bullet, and the read_for test then sees a refusal on both reads. The same scripted reader is accepted for 'Study the demo.' when the check does not fire.",
+      "seam": "The same production entry points as criterion 2: `refusing_check` (exists) with corpus Accept cases added by step 4, and `Athena::read_for` (exists) over `make_athena` (exists) with the stub capability, git repo and scripted `Script` added by step 6. The scripted JSON is the one `Athena::ask` accepts today (run_pin_tests.rs:166-190)."
+    },
+    {
+      "criterion": 4,
+      "method": "`separable_changes_has_one_step_line` in reading.rs (a copy of `scope_limit_has_one_step_line`, reading.rs:9667-9680) counts exactly one `step!(check_separable_changes(` line in the body of `refusing_check` and asserts it comes before the `step!(check_prior_result_and_scope(` line. `separable_changes_refusal_text_names_the_small_default` calls `check_separable_changes` on a bundled request and a reading with a capability, and asserts the error text contains `small`, 'bundles separable changes', and 'in order'. A test that the decline reason is required to name `small` is the case separable-declined-without-small. The reader-level tests of criterion 2 show that no planner, producer or verifier invocation follows a refused or declined read. `Grep` of `pub fn check_separable_changes` and the step! line in checks.rs by a reviewer is optional.",
+      "command": "cargo test -p athena-core separable_changes",
+      "observes": "One named check, wired as one step line, before the other checks; the refusal text names the `small` default.",
+      "fails_without": "Without the step line the count test finds zero lines; without `small` in the text the text test fails."
+    },
+    {
+      "criterion": 5,
+      "method": "The new test (step 4, modelled on refusal_corpus.rs:3515-3587) reads CHANGELOG.md with `include_str!`, collapses white space with `collapsed` (:3510) and asserts the item naming `reading::check_separable_changes` holds: the `small` default, 'a study plus a fix to checks already failing on main', 'a ceiling change plus new recording', 'job 20261108-031148-h23t', 'job 20261108-023653-70wy', 'higher refusal rate is intended', 'expected 5% of newly refused readings', 'estimate' and 'Limits:'. It also asserts that `athena_core::reading::replay_declaration` (exists, replay.rs:263) reads `share == Some(5)` from a criterion with that text and from the check's own doc comment (read from the source text as the timing test does), and that the doc comment holds the same sentences, 'Limits:' and the two job ids.",
+      "command": "cargo test -p athena-core --test refusal_corpus separable_changes_refusal_is_declared_intended",
+      "observes": "The entry and the doc comment both state the cause, the shapes and the declared share.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the whole corpus: every pre-existing Accept case stays Accept, and every pre-existing Refuse case keeps its named check, because the new first step passes them. This holds because no existing request literal holds a joiner phrase: a search of crates/**/*.rs for 'plus', 'also', 'and also', 'as well as', 'along with', 'in addition to', 'already failing' and 'failing on main' finds them only in comments, doc text and `source` strings, with two exceptions that the rule handles. One is 'Also fix the ladder.' (refusal_corpus.rs:1814), whose previous sentence holds no change word. The other is the correction line 'also describe the license' (run/tests.rs:11066), which `correct` keeps out of the scanned request (reading.rs:1426-1447). Also run `cargo test -p athena-core reading::` and `cargo test -p athena-cli --test budgets`. The 5% share is an estimate and is measured only by the verification replay (replay.rs:54-65), which is not run here. No existing expectation changes, so no test comment needs a justification.",
+      "command": "cargo test -p athena-core --test refusal_corpus",
+      "observes": "No previously accepted corpus case is refused; the declared share is recorded as an estimate; the reader set stays 1998 of 2000.",
+      "fails_without": "If the new rule refused an existing accepted shape, or took an earlier sentence as the left of the 'Also' opener, `corpus_cases_get_the_expected_outcome` (refusal_corpus.rs:3081) names the case. If the `small` edit moved the reader render, `system_facts_budgets_match_computed` (budgets.rs:125) fails.",
+      "seam": "Production entry point `refusing_check` over the existing corpus (exists, refusal_corpus.rs:3070) and `DefaultsModel::render` (exists, athena-data/src/defaults.rs:58) through the budgets sets (exists, budgets.rs:34-39). No double is added."
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three recorded checks on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The pins to watch are `reading_rs_functions_stay_under_the_function_limit` (code_health.rs:1903; MAX_FN_LINES is 200, code_health.rs:41), the production-line limit MAX_FILE_LINES 2000 (code_health.rs:39) for checks.rs, the budgets test, `repository_defaults_parse` (athena-data/src/defaults.rs:92), the corpus mechanism tests, and the existing step-order tests in reading.rs (5305, 5787, 7810, 8509, 8989, 9031), which compare positions of other step lines and are unaffected by a first-position insert. The new first step is exercised, unchanged, by existing ask-level tests: `a_refused_reading_is_read_again_at_once_with_the_refusal_text_and_the_second_is_recorded` (run_pin_tests.rs:1948, request 'study the demo'), `preflight_correct_is_not_gated_by_admission` (run/tests.rs:11058, request 'describe the demo' and correction 'also describe the license') and the athena-cli drain and retry tests.",
+      "command": "cargo test --locked",
+      "observes": "fmt, clippy and the whole test suite pass.",
+      "fails_without": "A regression in any existing test, for example the new check refusing 'study the demo' or 'describe the demo', a clippy lint in the new helpers, or a function over the length limit, fails the run.",
+      "seam": "The production entry points are the existing suites that `cargo test --locked` runs: `refusing_check` over the existing corpus (exists, refusal_corpus.rs:3070), `Athena::ask`, `correct` and `go` through the existing fake-agent harnesses `athena_with` (run_pin_tests.rs:154, exists), `ask_with_costly_reader` (run/tests.rs:11048, exists) and crates/athena-cli/tests/drain.rs (exists), and `DefaultsModel::render` through budgets.rs. The fixtures are the existing scripted `FakeAgentDriver` readers injected through `Athena.driver`; this plan adds or edits none of them (the new read_for fixture is added only inside the reading.rs tests module)."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "9073560c6a8eacc373a03205e39a2cc5403d7d93dcb1dc83337caf8ad4478884"
+}

@@ -176,8 +176,8 @@ path equals a candidate path or lies inside it, or the other way round, with `CH
 `README.md` ignored; and any touched `Cargo.toml` or `Cargo.lock`, at any depth, also forces a re-check, because
 a manifest change can break a candidate that never touched it. Otherwise the job lands with no checks run again;
 the merged-content check of `land_pr` stays the safety net. The re-check is `Steps::rerun_checks`, and its
-`Steps::rerun_cap` is held against the budget first. A cap that does not fit ends the run as budget spent, with no
-failure counted and the job left for a later run. A re-check that fails is owed again on the landing retry
+`Steps::rerun_cap` is held against the budget first. Once spend has reached the budget the run ends as budget spent,
+with no failure counted and the job left for a later run; a cap that does not fit beside calls in flight waits for them. A re-check that fails is owed again on the landing retry
 (the retry finds the branch already moved and `rebase` answers `Unchanged`, so the drain remembers the debt), and
 failing it twice ends like any landing that fails twice. Only moved rebases count: the share is the rebases that
 needed a re-check over the rebases that moved a branch, kept in memory for the run, in `Report::rebases` and in a

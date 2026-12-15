@@ -255,8 +255,11 @@ enum Command {
     /// within their role's limit are approved and their jobs worked, as are jobs already approved. Proposals
     /// above the limit, or from an unknown role, are listed as waiting for a person; drain never rejects one.
     #[command(after_help = "\
-Budget: before every model call (a reading, a run, the re-reading of a retry, a rating, the source check) the money spent so far, \
-as the calls actually cost, plus the call's cap from athena.toml must fit --budget; otherwise nothing more starts.
+Budget: a model call (a reading, a run, the re-reading of a retry, a rating, the source check) starts while the money spent so far, \
+as the calls actually cost, is under --budget; once it reaches --budget nothing more starts. A call that starts alone may take \
+spend past --budget: normally by up to its cap from athena.toml (the source check's cap is the verifier's cap times the number of \
+studies), and by more if it costs more than its cap. Calls running side by side still hold their caps, so a call whose cap does not \
+fit beside theirs waits for them.
 
 Landing: only a merged, verified pull request counts as landed. Without `[landing] merge_via_rest = true` in \
 athena.toml the pull request stays open and the item is not landed.
@@ -269,14 +272,14 @@ from: a path under studies/, the site generator (xtask/) or the publish workflow
 the landing did not change the outcome. (2) All of the page's text (claims, the intro with its transition and \
 glossary, and every other study file but the pin and the rule results) must pass a model-backed check against \
 the pinned source, which fails on a contradicted or omitted statement and names it. That check is a model \
-call per study: the verifier's cap times the number of studies must fit --budget, and its cost counts. Each \
+call per study: it starts while spend is under --budget, and its cost counts. Each \
 study model's self-consistency check runs first, as a floor.
 
 Stop reasons:
   target met        a rating taken after a landing reached --rating-threshold, a landing changed the outcome, \
 and the page text passed the source check
-  budget spent      spend plus the next call's cap would exceed --budget once the calls still running have \
-ended (a call waits for them first); the rest stays queued
+  budget spent      spend reached --budget once the calls still running have ended (a call starts while \
+spend is under it, so the last one may go past it; a call waits for the ones running first); the rest stays queued
   environment       an item failed twice because the producer's login expired or free \
 disk space is low, so every later item would fail the same way; fix that and run the drain again. An item that \
 fails twice for any other reason is passed over (\"failed twice; left for the scope guard and Hestia\") and the \
