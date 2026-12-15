@@ -254,6 +254,11 @@ impl Athena {
         verification: Verification,
     ) -> Result<GoResult> {
         let id = ctx.id().clone();
+        // The marker first, then the repository lock: hand-run commands are refused while this landing uses
+        // the working copy (see `StateDir::hold_working_copy`).
+        let _hold = self
+            .state
+            .hold_working_copy(&format!("landing of job {id}"))?;
         let _lock = self.state.lock_repository()?;
         let mut result: Option<(OutcomeState, String, String, Option<String>)> = None;
         let mut score = None;
@@ -554,6 +559,9 @@ impl Athena {
         let landing_message = message(&reading.title, &body, &trailers);
         let dispatched =
             Dispatched::from_record(job.job.as_ref().and_then(|j| j.dispatch_branch.as_deref()));
+        let _hold = self
+            .state
+            .hold_working_copy(&format!("landing of job {id}"))?;
         let _lock = self.state.lock_repository()?;
         for _attempt in 0..3 {
             let head = self.head()?;

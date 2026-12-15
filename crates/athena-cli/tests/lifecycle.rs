@@ -4334,3 +4334,323 @@ fn a_close_that_fails_to_commit_keeps_the_job_directory_and_claims_nothing() {
         said(&ui)
     );
 }
+
+// Hand-run commands while a landing or the rebuild after a merge holds the working copy.
+
+/// The fixture's state directory as the spawned binary resolves it (`$ATHENA_STATE_DIR/<name>-<key>`), so an
+/// in-process `Athena` and the binary see the same marker. The test process does not set `ATHENA_STATE_DIR`,
+/// which would race with the other tests; only the last component of `repo_state_dir` is used.
+fn shared_state(fx: &Fixture) -> athena_core::state::StateDir {
+    let key = athena_data::paths::repo_state_dir(&fx.root().join(".git"));
+    athena_core::state::StateDir::new(fx.state.path().join(key.file_name().unwrap()))
+        .with_free_space(athena_core::test_support::plenty_of_space)
+}
+
+fn shared_athena(fx: &Fixture, script: athena_agent::fake::Script) -> athena_core::Athena {
+    let mut athena = fx.athena(script);
+    athena.state = shared_state(fx);
+    athena
+}
+
+/// How one run of the real `athena` binary ended.
+struct Spawned {
+    code: Option<i32>,
+    stderr: String,
+    /// The binary was still running after the deadline and was killed.
+    timed_out: bool,
+}
+
+/// Runs `athena <args>` in the fixture's repository and waits for it at most 20 seconds, so a command that
+/// waits for a lock the test holds fails the test and does not hang it.
+fn run_athena(fx: &Fixture, args: &[&str]) -> Spawned {
+    use std::io::Read;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_athena"))
+        .env_remove("ATHENA_NESTED")
+        .env_remove("ATHENA_SCRATCH_DIR")
+        .env("ATHENA_STATE_DIR", fx.state.path())
+        .current_dir(fx.root())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (code, timed_out) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status.code(), false);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break (None, true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Spawned {
+        code,
+        stderr: reader.join().unwrap(),
+        timed_out,
+    }
+}
+
+/// The hand-run commands that write to the working copy: a record on the branch (`focus`, `ask --later`), the
+/// pending introspections (`start`), and a job runner (`go` of a job that does not exist).
+const HAND_COMMANDS: [&[&str]; 4] = [
+    &["focus", "mid landing"],
+    &["ask", "--later", "queued mid landing"],
+    &["start"],
+    &["go", "20990101-000000-zzzz"],
+];
+
+/// What the hand-run commands met, and what they left behind, inside one landing or rebuild.
+struct HandReport {
+    head_before: String,
+    ran: Vec<(String, Spawned)>,
+    head_after: String,
+    porcelain: String,
+}
+
+/// A `Ui` that, on the first line that starts with `trigger`, runs every hand command through the real binary
+/// while the run that said the line still holds the working copy.
+struct HandCommandsDuring<'a> {
+    fx: &'a Fixture,
+    trigger: &'static str,
+    report: Mutex<Option<HandReport>>,
+}
+
+impl<'a> HandCommandsDuring<'a> {
+    fn new(fx: &'a Fixture, trigger: &'static str) -> Self {
+        HandCommandsDuring {
+            fx,
+            trigger,
+            report: Mutex::new(None),
+        }
+    }
+
+    fn report(&self) -> HandReport {
+        self.report.lock().unwrap().take().unwrap_or_else(|| {
+            panic!(
+                "no line started with {:?}: the hook never ran",
+                self.trigger
+            )
+        })
+    }
+}
+
+impl athena_core::Ui for HandCommandsDuring<'_> {
+    fn line(&self, text: &str) {
+        let mut report = self.report.lock().unwrap();
+        if report.is_some() || !text.starts_with(self.trigger) {
+            return;
+        }
+        let head_before = self.fx.head();
+        let ran = HAND_COMMANDS
+            .iter()
+            .map(|args| (args.join(" "), run_athena(self.fx, args)))
+            .collect();
+        *report = Some(HandReport {
+            head_before,
+            ran,
+            head_after: self.fx.head(),
+            porcelain: self.fx.git.run(["status", "--porcelain"]).unwrap(),
+        });
+    }
+}
+
+/// Every hand command was refused at once, naming `holder`, and wrote nothing. The refusal is what separates
+/// this from the case with no landing: without the guard these commands wait for the repository lock until the
+/// deadline or run, and none of them says `holder`. The unchanged head and the clean tree are not proof of the
+/// guard (a command writes only through a commit that leaves no edits), only that nothing was disturbed.
+fn assert_refused_naming(report: &HandReport, holder: &[&str]) {
+    assert_eq!(report.ran.len(), HAND_COMMANDS.len());
+    for (command, spawned) in &report.ran {
+        assert!(
+            !spawned.timed_out,
+            "athena {command} was still waiting after 20 s: nothing refused it"
+        );
+        assert_eq!(
+            spawned.code,
+            Some(1),
+            "athena {command}: {}",
+            spawned.stderr
+        );
+        for needle in holder
+            .iter()
+            .copied()
+            .chain(["landing", "nothing was written"])
+        {
+            assert!(
+                spawned.stderr.contains(needle),
+                "athena {command} did not say {needle:?}: {}",
+                spawned.stderr
+            );
+        }
+    }
+    assert_eq!(report.head_after, report.head_before, "a command committed");
+    assert_eq!(report.porcelain.trim(), "", "the working copy is not clean");
+}
+
+fn focus_record_exists(fx: &Fixture, n: u32) -> bool {
+    fx.git
+        .path_exists(&fx.head(), &format!("records/focus/focus-{n}.json"))
+        .unwrap()
+}
+
+#[test]
+fn a_hand_command_is_refused_while_a_landing_holds_the_working_copy() {
+    let fx = Fixture::new();
+    let athena = shared_athena(&fx, Scenario::default().script());
+    let proposal = athena.ask("add a greeting", &Lines::default()).unwrap();
+    let hook = HandCommandsDuring::new(&fx, "landed");
+    let f = finished(
+        athena
+            .go(proposal.job.as_str(), AcceptedBy::User, &hook)
+            .unwrap(),
+    );
+    assert_eq!(f.state, OutcomeState::Landed, "{}", f.reason);
+    let report = hook.report();
+    assert_refused_naming(
+        &report,
+        &[&format!("landing of job {}", proposal.job.as_str())],
+    );
+    // The landing finished with a clean tree, and the marker is free again.
+    assert_eq!(fx.git.run(["status", "--porcelain"]).unwrap().trim(), "");
+    assert_eq!(athena.state.working_copy_holder(), None);
+    assert!(
+        !focus_record_exists(&fx, 1),
+        "a refused focus wrote a record"
+    );
+    // The same command works once the landing has ended.
+    let after = run_athena(&fx, &["focus", "after"]);
+    assert_eq!(after.code, Some(0), "{}", after.stderr);
+    assert!(focus_record_exists(&fx, 1));
+}
+
+#[test]
+fn a_hand_command_is_refused_while_a_retried_landing_holds_the_working_copy() {
+    let fx = Fixture::new();
+    let mut scenario = Scenario::default();
+    let root = fx.root().to_path_buf();
+    scenario.during_verification = Some(Arc::new(move || {
+        std::fs::write(root.join("README.md"), "# Demo\n\nmy own local edit\n").unwrap();
+    }));
+    let athena = shared_athena(&fx, scenario.script());
+    let proposal = athena.ask("add a greeting", &Lines::default()).unwrap();
+    let blocked = finished(
+        athena
+            .go(proposal.job.as_str(), AcceptedBy::User, &Lines::default())
+            .unwrap(),
+    );
+    assert_eq!(blocked.state, OutcomeState::Blocked, "{}", blocked.reason);
+    fx.git.run(["checkout", "--", "README.md"]).unwrap();
+
+    let hook = HandCommandsDuring::new(&fx, "landed");
+    let f = finished(
+        athena
+            .go(proposal.job.as_str(), AcceptedBy::User, &hook)
+            .unwrap(),
+    );
+    assert_eq!(f.state, OutcomeState::Landed, "{}", f.reason);
+    assert_eq!(f.reason, "landed on retry");
+    assert_refused_naming(
+        &hook.report(),
+        &[&format!("landing of job {}", proposal.job.as_str())],
+    );
+    assert_eq!(fx.git.run(["status", "--porcelain"]).unwrap().trim(), "");
+    assert_eq!(athena.state.working_copy_holder(), None);
+}
+
+#[test]
+fn a_hand_command_is_refused_while_the_landing_rebuild_holds_the_working_copy() {
+    let fx = Fixture::new();
+    let athena = shared_athena(&fx, Scenario::default().script());
+    let base = fx.head();
+    // The landed commit, then the host's squash of it: another commit with the same content, on the base.
+    std::fs::write(fx.root().join("README.md"), "# Demo\n\nlanded work\n").unwrap();
+    let landed = commit_by_hand(&fx, "Land a job\n\nAthena-Job: j1\n");
+    let tree = fx.git.tree_of(&landed).unwrap();
+    let merged = fx
+        .git
+        .run([
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &base,
+            "-m",
+            "Land a job (#7)\n",
+        ])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let hook = HandCommandsDuring::new(&fx, "the branch was rebuilt");
+    athena.resync_onto_merge(&landed, &merged, &hook).unwrap();
+
+    assert_refused_naming(
+        &hook.report(),
+        &[
+            "landing rebuild",
+            &format!("landed commit {}", &landed[..12]),
+            &format!("merged commit {}", &merged[..12]),
+        ],
+    );
+    assert_eq!(fx.head(), merged, "the branch holds the merged commit");
+    assert_eq!(fx.git.run(["status", "--porcelain"]).unwrap().trim(), "");
+    assert_eq!(athena.state.working_copy_holder(), None);
+}
+
+#[test]
+fn a_hand_command_writes_as_before_when_no_landing_holds_the_working_copy() {
+    let fx = Fixture::new();
+    let state = shared_state(&fx);
+
+    // 1. No marker file at all: the commands write their records and succeed.
+    let focus = run_athena(&fx, &["focus", "speed first"]);
+    assert_eq!(focus.code, Some(0), "{}", focus.stderr);
+    assert!(focus_record_exists(&fx, 1));
+    let before = fx.head();
+    let later = run_athena(&fx, &["ask", "--later", "queued with no landing"]);
+    assert_eq!(later.code, Some(0), "{}", later.stderr);
+    assert_ne!(fx.head(), before, "the queued request was committed");
+    assert_eq!(fx.git.run(["status", "--porcelain"]).unwrap().trim(), "");
+
+    // 2. A marker a landing held and released leaves a file with the old text, which is ignored.
+    drop(
+        state
+            .hold_working_copy("landing of job 20261109-000000-test")
+            .unwrap(),
+    );
+    assert!(state.root().join("working-copy.lock").exists());
+    let again = run_athena(&fx, &["focus", "again"]);
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+    assert!(focus_record_exists(&fx, 2));
+
+    // 3. While a landing holds it, a command that cannot write to the working copy still runs and one that
+    // can is refused; after the release it writes.
+    let held = state
+        .hold_working_copy("landing of job 20261109-000000-test")
+        .unwrap();
+    let status = run_athena(&fx, &["status"]);
+    assert_eq!(status.code, Some(0), "{}", status.stderr);
+    let refused = run_athena(&fx, &["focus", "x"]);
+    assert_eq!(refused.code, Some(1), "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("landing of job 20261109-000000-test"),
+        "{}",
+        refused.stderr
+    );
+    assert!(!focus_record_exists(&fx, 3));
+    drop(held);
+    let after = run_athena(&fx, &["focus", "x"]);
+    assert_eq!(after.code, Some(0), "{}", after.stderr);
+    assert!(focus_record_exists(&fx, 3));
+}

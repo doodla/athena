@@ -1,0 +1,162 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261109-054532-zryy",
+  "n": 1,
+  "at": "2026-12-15T14:00:50.158162643Z",
+  "invocation_seq": 1,
+  "base_commit": "a0ff7eef3e96563f84f4675b50f1d3f4a7d85c7b",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Refuse hand-run writes to the working copy during landing or rebuild",
+  "summary": "While a landing or post-landing rebuild holds the shared working copy, any hand-run Athena command that would write to it must refuse with a message naming the running landing (or write elsewhere). Without a landing the command behaves as before. Audience: the operator running Athena by hand beside a drain, and the landing/rebuild that must find a clean tree.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests in the crate that owns the guard; cargo test, clippy and fmt must pass."
+    },
+    {
+      "id": "mechanism",
+      "how": "The guard is enforced by a lock/marker check in code, not by prose."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criteria check a refused renewal with a clean tree, plus unchanged behavior with no landing."
+    },
+    {
+      "id": "strangers",
+      "how": "Refusal message and CHANGELOG entry written for an outside reader."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/state.rs (StateDir::lock_repository, repository.lock, try_lock_job, job_lock_held), crates/athena-core/src/run/mod.rs (tip_after_rebuild holds the lock only for a read; landing rebuild is resync_onto_merge), crates/athena-core/src/run/close.rs, crates/athena-core/src/land.rs and crates/athena-cli/src/drain.rs. A grep for 'renew' in crates/ and xtask/ found no function named claim renewal, so the producer must first find which hand-run command writes into the working copy (the request's 'renewing the claim' is taken as an example of such a command) and read its entry point before changing it.",
+    "Design assumption: the existing repository lock is held only briefly by some paths. The producer should add a durable 'landing in progress' marker or probe (for example a landing lock probed like job_lock_held, which names the job), set for the whole landing and rebuild. Write commands check it at the start, before any write. When it is set they refuse naming the job, and they never wait on the lock. This is a new refusal rule on hand commands only; drain and landing paths themselves must not be refused by their own marker.",
+    "Existing code: extend crates/athena-core/src/state.rs lock helpers and the call sites in crates/athena-core/src/run/ and crates/athena-cli/src/; do not add a parallel locking mechanism.",
+    "Anything not hand-run (drain, landing, rebuild) is unaffected. Refusal is chosen over writing elsewhere because it is simpler and keeps the tree clean.",
+    "No new refusal of job readings is introduced; this refuses commands, not readings, so no replay refusal-rate figure applies.",
+    "Environment: none; local files and git only, no CI, push or records-branch reach."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test starts a landing or rebuild (marker held), attempts the hand-run write command (claim renewal or the nearest equivalent), and asserts it returns an error whose message names the running landing's job. It also asserts git status of the working copy is clean afterwards and that the rebuild still finds a clean tree. Run: cargo test, naming the new test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test runs the same command with no landing in progress and asserts the same result as before the change (it writes and succeeds). Run: cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The new refusal test fails if the guard is removed: the guard check is the only thing separating the refused case from the allowed case, and the two tests differ only in the marker. Check by reading the tests in the diff.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The existing tests, including crates/athena-cli/tests/drain.rs and the landing tests in crates/athena-core/src/land.rs, still pass. Run: cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo clippy and cargo fmt --check pass on the final tree.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry that describes the guard: hand-run commands that write to the shared working copy refuse while a landing or rebuild holds it.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff changes only the lock/marker code in crates/athena-core/src/state.rs, the landing and rebuild call sites, the guarded command(s), their tests, and CHANGELOG.md. It changes no governance files (athena.toml, defaults.toml, workflows).",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.99
+    },
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/tests/lifecycle.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.4
+    }
+  ],
+  "out_of_scope": [
+    "Changing how drain schedules jobs or how landing decides to land",
+    "Changing the existing repository lock's behavior for other callers",
+    "Edits to records/ or docs/decisions.md",
+    "Governance files such as athena.toml and defaults.toml"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2400.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6844660194174758,
+      "p_user_intervenes": 0.06492753623188405,
+      "cost_usd": {
+        "p10": 0.5576208,
+        "p50": 1.5549071,
+        "p90": 6.798798
+      },
+      "wall_time_s": {
+        "p10": 609.4441323281271,
+        "p50": 2233.1889592881957,
+        "p90": 4656.989258017545
+      }
+    }
+  },
+  "departures": "The request is vague: no command named 'renew the claim' was found in the repository, and the guard touches landing, so cost, time and pass probability are worse than the reference.",
+  "hard_reason": "It adds a refusal rule that guards landing and the post-landing rebuild, which can hold or refuse hand-run work and changes how landing finds its tree.",
+  "producer_effort": "high"
+}

@@ -8765,6 +8765,50 @@ echo '--> src/x.rs:120:9' >&2"#
         assert_eq!(recorded.as_deref(), Some(moved.as_str()));
     }
 
+    /// Records, for each line a run says, whether a landing holds the working copy at that moment.
+    struct WorkingCopyProbe {
+        state: crate::state::StateDir,
+        seen: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl Ui for WorkingCopyProbe {
+        fn line(&self, text: &str) {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((text.to_string(), self.state.working_copy_holder()));
+        }
+    }
+
+    #[test]
+    fn landing_holds_the_working_copy_while_it_lands() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let job = athena.ask("describe the demo", &Quiet).unwrap().job;
+        let probe = WorkingCopyProbe {
+            state: athena.state.clone(),
+            seen: Default::default(),
+        };
+        assert_eq!(athena.state.working_copy_holder(), None);
+        let done = finished(athena.go(job.as_str(), AcceptedBy::User, &probe).unwrap());
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        let seen = probe.seen.lock().unwrap().clone();
+        let landed = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("landed "))
+            .unwrap_or_else(|| panic!("no landed line in {seen:?}"));
+        let holder = landed.1.as_deref().expect("the landing holds the marker");
+        assert!(
+            holder.contains(&format!("landing of job {job}")),
+            "{holder}"
+        );
+        // The marker is held for the landing only: an earlier line saw it free.
+        let first = seen.first().expect("the run said something");
+        assert_eq!(first.1, None, "{}", first.0);
+        assert_eq!(athena.state.working_copy_holder(), None);
+    }
+
     /// One `go` run with the early seam holding a recording fake, so nothing reaches a network.
     struct CiRun {
         git: Git,
