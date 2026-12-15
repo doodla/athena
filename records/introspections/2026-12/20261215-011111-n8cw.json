@@ -1,0 +1,44 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-011111-n8cw",
+  "at": "2026-12-15T01:11:11.124851603Z",
+  "trigger": "intervention",
+  "job": "20261214-225903-mtq2",
+  "intervention": "20261215-011101-8bs6",
+  "class_of_work": "other",
+  "category": "fixed-environment",
+  "what_happened": "The cloud container restarted at about 5:05pm Pacific and killed the running drain while the budget-rule job's candidate was in its checks. The job was left interrupted with no verdict. The person running Athena retried it by hand with `athena retry --yes`. This is the third container restart in two days to kill a drain mid-job.",
+  "failure_class": "20261016-161510-5rpp",
+  "new_class": false,
+  "earlier_cases": [
+    "20261214-172943-7kn0",
+    "20261214-124757-vj9s",
+    "20261016-161454-t2t0"
+  ],
+  "decisions_matched": [],
+  "cause": "Athena treats the container as durable and has no custody model for running work. The drain and its in-flight job are not tracked or checkpointed, and nothing detects that the process died with the container. Nothing resumes or retries the interrupted stage automatically. A person has to notice the death and relaunch or retry. Earlier cases with the same cause were recorded on the previous days, and no protection was added after them.",
+  "other_causes": [
+    "Interrupted jobs are not retried automatically, so every restart needs a manual retry."
+  ],
+  "open_hypotheses": [
+    "Whether the retry resumed from the finished producer output or rebuilt the candidate. The fields do not say.",
+    "Whether the drain was launched as a tracked task or as an untracked background process. The fields do not say."
+  ],
+  "contradictions": [
+    "The earlier restart cases involved the person running Athena relaunching the drain. In this case a single `athena retry --yes` was enough, which suggests a retry path for interrupted jobs already exists."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Give running drains and jobs a custody record. Mark the drain and its in-flight job in state as they run. On startup, or from a supervisor, detect a drain whose process is gone. Then mark the job interrupted, resume it from the last finished stage (for example, rerun only the checks after a finished producer), and restart the drain with the remaining daily budget carried forward. Launch the drain as a tracked, restartable process, not as an untracked background run.",
+  "proposed_request": "When the cloud container restarts and kills a running drain, Athena should recover by itself. Record which drain and which job are in flight. On the next start, detect a drain whose process died. Mark its job interrupted. Resume the job from its last finished stage; for example, rerun only the checks if the producer had finished. Restart the drain with the remaining daily budget carried forward. The person running Athena should not have to notice the death, work out the remaining spend or run `athena retry` by hand. Acceptance: (1) a test kills a drain mid-checks, and the next start resumes that job to a verdict without a new producer run; (2) the remaining daily budget after the restart equals the budget before the kill minus the spend already recorded; (3) `athena status` shows the interrupted and resumed state.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.134338,
+    "input_tokens": 2,
+    "output_tokens": 1169
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

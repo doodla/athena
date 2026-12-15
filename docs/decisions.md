@@ -5770,3 +5770,39 @@ should replace those estimates with its figures.
   mechanism-none entry, the skip, the zero and unknown base cases, the pre-push form) and `cargo test -p xtask --bin
   xtask` (the install tests and one push through a local bare repository). Not measured: how often the gate refuses a
   push, and how long the first push takes.
+
+## D193 · A drain call may start while spend is below the budget; only spend reaching it ends the run
+
+- **Case:** `athena drain --budget` refused a call when what was spent plus the call's whole cap was more than the
+  budget (`Budget::room` gave `Short`), so a run stopped as "budget spent" with money left: a cap of 0.80 after 0.60
+  spent was refused against a budget of 1.00 although the call usually costs less than its cap. The person running
+  drain paid for a budget that the run could not use.
+- **Decision:** The rule changes in one place, `Budget::fits` and `Budget::room` in `crates/athena-cli/src/drain.rs`,
+  so every guard gets it (the start of a job, the run after a reading, the re-check after a rebase, the rating, the
+  source check, the approval, the read that fills a plan, the read-ahead and the plan-ahead cap). A call may start when
+  spend plus the caps held by calls in flight plus its cap is within the budget, as before, or when nothing is in
+  flight (held is zero to 1e-9) and spend is below the budget. `Room::Short`, and so the stop "budget spent", applies
+  only once spend has reached the budget (to the same tolerance). A call that does not fit beside calls in flight waits
+  for them (`Room::Wait`) and is never started beside them past the budget. So spend can end above the budget by at
+  most what one call that started alone cost over what was left. `--budget` is still the value the user gave, and
+  `spent` is still the real cost added by `Budget::add`; no field is added. This changes the budget rule of D98 (3);
+  that item, the budget item of D100 (4) on the source check, `docs/design/async-drain.md` and the `athena drain
+  --help` text still state the old rule and are out of date.
+- **Alternatives:**
+  - (a) Test spend below the budget at each call site: eight places that can drift apart, and the symptom and not the
+    cause.
+  - (b) Start any call while spend is below the budget, even beside calls in flight: several workers could all start
+    past the budget at once.
+  - (c) A hard ceiling that never lets spend pass the budget: the rule that left money unused.
+  - (d) Test that nothing is held with `== 0.0`: `Budget::release` clamps at zero, but float residue such as 4e-17 can
+    remain, and a call would then wait for nothing in flight.
+- **Tradeoff:** Spend can pass `--budget` by up to one call's overshoot, and the report prints spend beside the budget,
+  so it may show more than the budget. A request whose reading spends the last of the budget stays read and is not run
+  (the old rule did not start a job unless its read and run caps both fit). How often drain now overshoots is not
+  known. The per-job `[budget] job_usd` hold (`budget short`) and the per-role caps are unchanged.
+- **Reversal cost:** Low; restore the two comparisons in `Budget::fits` and `Budget::room` and the tests named below.
+- **Provenance:** Read: `crates/athena-cli/src/drain.rs` (`Budget`, `Drain::run_job`, `Drain::reserve`, `rate`,
+  `approve_all`, `pick_ahead`), `crates/athena-cli/tests/drain.rs`, `docs/decisions.md` D98 and D100. Ran: `cargo test -p
+  athena-cli a_call_may_start_below_the_budget`, `cargo test -p athena-cli a_cap_that_would_pass_the_total_beside_held_caps_waits`
+  and `cargo test -p athena-cli` (the tests that asserted the old stop were moved to the new one). Not measured: how
+  often drain now ends above the budget, and by how much.
