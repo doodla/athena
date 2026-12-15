@@ -1,0 +1,337 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261108-220313-xxt2",
+  "round": 2,
+  "at": "2026-12-15T05:18:59.07469868Z",
+  "invocation_seq": 4,
+  "approach": "Add one pure, model-free rule to `admission::plan_findings` (crates/athena-core/src/admission.rs:177), after `dependents_deferral_findings` (admission.rs:318). The rule applies when the reading's own refusal-rule marker is present or the plan itself names the refusal corpus. The marker is a declared share above 0%: `replay_declaration_of(reading).share` (reading/replay.rs:289-291), which the reader brief requires of every reading that adds or tightens a refusal rule (briefs/reader.rs:370-373). The plan signal is the text `refusal_corpus` in the approach, a decision, a step or a file path, which REFUSAL_CORPUS_RULE (briefs/planner.rs:106-110) requires of a plan that adds a refusal or matching rule. This replaces round 1's noun-and-verb guess from criteria wording, which fired on `status lists each rule with its refusal count` (refusal_corpus.rs:410) and missed `X refuses Y` criteria. When the rule applies, the plan gets a Major finding at `real input` unless one demonstration's method, observes, seam or fails_without (never its command) holds a real input and a firing word. A real input is a job id token (a past request or incident) or a shipped data-file path that contains a directory slash (for example `crates/athena-context/prompts/verifier.md`). Bare file names, `.rs` paths and generic words such as `proposal` do not count. It gets a Major finding at `enforcement point` unless the approach, a step or a decision names a code token and a wiring word in one sentence, or if the plan says it leaves the rule unwired. `plan_round` already calls `plan_findings` before `critic_round` (planning.rs:500, then 532) and turns any Major into `RoundEnd::Mechanical` (512-527) with no critic call, so the ordering is unchanged and the planning.rs edit is a comment. Tests: unit tests in admission.rs, a rule table in refusal_corpus.rs `mod plan_side`, and two run-level tests in run/tests.rs that follow the pattern of run/tests.rs:2433 and 2469. planner.md line 9 is rewritten within the 12-token headroom, and the `docs/system-facts.md` budget line follows. The change set matches the earlier plan-check commit 2137a1fd7 (HISTORY.txt:765-772: CHANGELOG.md, planner.md, admission.rs, planning.rs, refusal_corpus.rs, docs/system-facts.md). The check reads only existing fields, so no record schema changes.\n\nFindings answered:\n1 (minor, system-facts.md): kept. `system_facts_budgets_match_computed` (athena-cli/tests/budgets.rs:125-129) fails unless the planner line equals the computed size, and any planner.md growth of 1 or more tokens moves it. Precedent: HISTORY.txt:764 and 772 and decisions.md:5211.\n2 (minor, refusal_corpus.rs): kept. The planner brief requires a plan that adds a refusal rule to list the corpus cases a step adds (briefs/planner.rs:108).\n3 (major, trigger): fixed in decision 1.\n4 (major, synthetic fixtures): fixed in decision 2.\n5 (minor, planner.md size): fixed in decision 7.\n6 (minor, sent back shown only generically): fixed in decision 8.\n7 (nit, `no caller`): fixed in decision 3.",
+  "decisions": [
+    {
+      "choice": "1. Trigger: the rule applies when the reading declares a share above 0% (`replay_declaration_of(reading).share` is `Some(n)` with n > 0) or when the plan's approach, a decision's choice or reason, a step, or a file path or purpose contains `refusal_corpus`. The noun-and-verb test is dropped. Unit and corpus cases cover `status lists each rule with its refusal count` (no declaration, no trigger) and a `planning refuses ...` criterion with `expected 5% of newly refused readings` (the rule applies).",
+      "reason": "Reused field and its documented meaning: `ReplayDeclaration.share` is 'The declared whole percent, 0 to 100, when a criterion states one' (reading/replay.rs:192-193). It is declared only as `N% of newly refused readings`, the first in criteria order (replay.rs:227-266, tied to the words `newly refused`; a decimal or an unrelated percent declares nothing). The reader brief requires that sentence of every reading that adds or tightens a refusal rule (briefs/reader.rs:370-373), so a declared share is the reading saying it adds a refusal rule; the signal is the reader's own wording, not a guess. Jobs that add no refusal rule state 0% (decisions.md:3982-3983 and 5209-5210), so share 0 does not trigger. `plan_findings` reads it through `crate::reading::replay_declaration_of` (re-exported by `pub use replay::*`, reading.rs:70) and changes nothing in replay.rs. The plan signal covers the request's 'or plan': REFUSAL_CORPUS_RULE (briefs/planner.rs:106-110) makes a plan that adds a refusal or matching rule name the corpus. Only the plan's prose and file list are read; a `refusal_corpus` that appears only in a demonstration command or in a dependent does not count, so a plan that merely runs the corpus as a regression is not caught. False-positive check against existing tests: the fake reader's only criterion is `<file> contains the request` (athena-agent/src/fake.rs:312) and no cli test declares a share (grep `newly refused` in crates/athena-cli/tests and crates/athena-agent/src found none); run/tests.rs `run_loop` declares `Some(20)` (3543, 3554) but passes config \"\" and `repo_with_config` strips `[job_plan]` (run/tests.rs:302-326), so no plan round runs; plan_side, `seam_findings` (admission.rs:1139) and `plan_findings_with` (admission.rs:1256) use criteria with no declaration and plans with no `refusal_corpus`. The critic named HISTORY.txt:718, 765 and 1113 (commit subjects `Refuse landing ...`, `Refuse plans that leave ...`, `Refuse a second retry ...`); I read those subjects only. The design does not depend on criterion wording, so `X refuses Y` criteria are covered by the declaration or the plan signal.",
+      "rejected": [
+        {
+          "option": "Keep the rule-noun plus refusal-verb test on criteria, with `_` split and `block` dropped",
+          "why": "It still fires on `status lists each rule with its refusal count` (refusal_corpus.rs:410), a reporting job. It misses `X refuses Y` criteria with no noun. Both stronger signals already exist, so a third guess only adds false positives."
+        },
+        {
+          "option": "Add a `rule_added` field to Reading or JobPlan",
+          "why": "Out of scope (no record schema change); it would need round-trip and migration work."
+        },
+        {
+          "option": "Trigger on the verb stem alone",
+          "why": "It would fire on `planning refuses a plan with no seam` (admission.rs:1143) and every reading that talks about refusal."
+        }
+      ]
+    },
+    {
+      "choice": "2. Real input: one demonstration, over its method, observes, seam and fails_without joined (not its command), must hold both (a) a real input and (b) a firing word as a whole word (fires, fired, firing, refused, refuses, rejected, rejects, matches, matched, caught, catches, denied, denies). A real input is a whitespace-split token, trimmed of surrounding punctuation and of a `:line` suffix, that is either a job id (`JobId::parse` succeeds and `is_request()`, athena-data/src/id.rs:138-155; a past request or incident) or a path with a directory slash (a leading `./` removed first) that ends .md, .txt, .json or .toml (a shipped file). Bare names (`athena.toml`, `CHANGELOG.md`), `.rs` paths, and the words proposal, incident, shipped and verbatim do not count.",
+      "reason": "The incident is plans that never ran the draft rule on real inputs it must catch. Round 1 accepted any `.md` name or the word `proposal` once `refused` appeared, so `a seeded athena.toml with an ssh remote is refused` and `the output matches CHANGELOG.md` would pass (critic finding 4). Job ids and slash paths are what a planner with Read, Grep and Glob over a plain copy can name: it has no records/ (system facts: plain copy for readers) and no way to confirm a bare name is not invented. The request's examples map as follows: a shipped verifier.md is a slash path (the repository holds crates/athena-context/prompts/verifier.md, crates/athena-cap-change/prompts/verifier.md and crates/athena-cap-study/prompts/verifier.md); a past request is a job id; an audience proposal is named by the job id it was rebuilt from, the corpus convention (refusal_corpus.rs:467-468 and 3668-3670), and `audience.rs` itself is the builder (`work_item`, audience.rs:98), a code file and not an input. Demonstration fields reused: `observes` is 'What running it observes', `fails_without` is 'What would fail if the behavior were missing', `seam` names the fixture used (records/plan.rs:77-91), so each can hold the input; `command` is 'The command or test that shows it' (plan.rs:81), so `cargo test ... verifier.md` does not count. The check shows the plan says it, not that the rule really fires; the critic still judges.",
+      "rejected": [
+        {
+          "option": "Count any file name with a data extension, or the words proposal, incident, shipped, verbatim",
+          "why": "Passes synthetic fixtures (critic finding 4)."
+        },
+        {
+          "option": "Count a `.rs` path as the real input, or a corpus case id marked `verbatim`",
+          "why": "A `.rs` path is normally the enforcement point and would pass any plan that names the code it edits; corpus ids have no recognisable shape and `plan_findings` has no corpus access. A corpus case's source is a job id or shipped file and counts through that."
+        },
+        {
+          "option": "Add a structured `real_inputs` field to Demonstration",
+          "why": "Changes the JobPlan record and the planner output schema, out of scope."
+        },
+        {
+          "option": "Run the draft rule on the input inside plan_findings",
+          "why": "The rule exists only as prose in the plan, so nothing can be run."
+        }
+      ]
+    },
+    {
+      "choice": "3. Enforcement point: a text unit (the approach, one step, one decision's choice or reason) that holds a code token (a token ending `.rs`, or containing `::`, or containing `()`, after removing a `:line` suffix) and a wiring phrase (enforce, enforced, enforces, called from, called by, called in, wired into, wired in, wires, runs in, invoked from). Unwired: a unit holding one of `left unwired`, `leave it unwired`, `leave the rule unwired`, `leaves it unwired`, `leaves the rule unwired`, `remains unwired`, `wired later`, `wired in a later`, `wired in a follow-up`, unless `not`, `never`, `no` or `cannot` is among the three words before the phrase. `no caller` is not a phrase. Either failure gives one Major finding at `enforcement point`.",
+      "reason": "The request needs one concrete enforcement point and no unwired rule. A code token with a wiring word in one sentence is the smallest mechanical proxy for where it is enforced and what calls it. A three-word window lets `must not be left unwired` and `must never be left unwired` pass, since the window before `left` is `must not be`. Dropping `no caller` fixes critic finding 7: `the helper has no caller outside admission.rs` is a plain description and stays accepted (pinned by a unit test). Risks and open questions are not read, so a risk that says the rule `could be left unwired` is not refused. Plans cite base code, not the line a new rule will occupy, so a `file:line` is not required.",
+      "rejected": [
+        {
+          "option": "Require a file:line citation",
+          "why": "Most correct plans describe code that does not exist yet."
+        },
+        {
+          "option": "Match the bare word `unwired`",
+          "why": "The negation window would then see `be left` for `must not be left unwired`, and refuse a plan that promises wiring."
+        }
+      ]
+    },
+    {
+      "choice": "4. Findings: Major, source Athena, from `athena_finding` (admission.rs:134), at location `real input` and location `enforcement point`, at most one each per plan, with summaries `The reading or plan adds a rule that matches text or refuses an input, but no demonstration names a real input from the incident (a job id or a shipped file path with a directory) and shows the rule firing on it` and `... but the plan names no concrete enforcement point (or leaves the rule unwired)`, each with evidence saying what to add. The doc comment of the new function states the root cause, what it cannot see, `expected 5% of newly refused plans (the reading's estimate, not a measurement)` and that the higher refusal rate is intended; the `plan_findings` doc comment (admission.rs:149-176) gains one bullet.",
+      "reason": "Major is the severity planning.rs:512-514 turns into `RoundEnd::Mechanical`, which sends the plan back with no critic call. The doc wording follows `risks_findings` (admission.rs:341-343) and states the refusal-rate intent of criterion 6.",
+      "rejected": [
+        {
+          "option": "Minor findings",
+          "why": "A Minor does not stop the plan reaching the critic (planning.rs:512-514), which is the failure to fix."
+        }
+      ]
+    },
+    {
+      "choice": "5. Exits of `planning_round` the check can reach. SUCCESS: no Major, so planning.rs:532 `critic_round`; Athena's findings go into the critic brief and the critic reads the plan next. MECHANICAL: a new Major with `mechanical_passes < MAX_MECHANICAL_PASSES` (808, value 2): planning.rs:516-527 returns `RoundEnd::Mechanical(PlanRevision{previous, findings})`; `plan_round` (340-343) bumps `mechanical_passes` and passes the revision to the next planner brief, which quotes the findings; no round is used and no critic call is made. LIMIT: a new Major after the last pass: planning.rs:528-529 `stop_on_mechanical_limit` (536-576) closes the plan with Athena's findings and calls `stop_planning`, which fails the job; the drain and `status` read the closed job next. FAIL, ERROR and INTERRUPT: planner failure, invalid output and a failed preflight stop at planning.rs:385-391, 462-470, 471-481 and 488-491, before `plan_findings` runs; the new check is a pure function over the plan and reading, so it cannot fail, error or be interrupted. HOLD: this function has no hold exit and the check adds none.",
+      "reason": "The brief requires one line per exit of a changed flow. The change adds one more way into the existing Mechanical and Limit exits and no new exit. Both are exercised by the run-level tests of decision 8 (the Mechanical path, and the Limit path with an empty critic queue).",
+      "rejected": [
+        {
+          "option": "A new RoundEnd variant for the rule",
+          "why": "The Mechanical path already does `no critic call, no round used, planner revises`; a variant would duplicate it."
+        }
+      ]
+    },
+    {
+      "choice": "6. Corpus mapping: a separate `RuleCase` table in `mod plan_side` of crates/athena-core/tests/refusal_corpus.rs, run by a new test that calls `plan_findings` and lists mismatches by id and source (as `plan_mismatches`, refusal_corpus.rs:3780). Existing plan_side cases `dependents-missing`, `dependents-blank-name`, `dependents-no-test-or-reason`, `dependents-whitespace-only-test-and-reason`, `dependents-test-only`, `dependents-reason-only` and `dependents-complete-ci-reuse` (3672-3733) use the criterion `The plan lists its dependents` with no declaration, so they cover the unaffected form only. Input forms and the case that holds each (all new; expected outcome in brackets). TRIGGER forms: declared 5% with no real input `rule-declared-no-real-input` (source: this request, job 20261108-220313-xxt2) [Refuse `real input`]; declared share written across a wrapped line `rule-declared-wrapped-share` (source: refusal_corpus.rs:467-471 wording) [Refuse `real input`]; declared 0% `rule-declared-zero-percent` (source: decisions.md:3982-3983 style) [Accept]; criterion `status lists each rule with its refusal count`, no declaration `rule-status-refusal-count-no-trigger` (source: refusal_corpus.rs:410, job 5724053) [Accept]; criterion `planning refuses a plan with no seam`, no declaration `rule-seam-wording-no-trigger` (source: admission.rs:1143) [Accept]; the same criterion with `expected 5% of newly refused readings` and no real input `rule-seam-wording-declared` [Refuse `real input`]; no declaration but the approach names `refusal_corpus` `rule-plan-names-corpus` [Refuse `real input`]; `refusal_corpus` only in a demonstration command `rule-corpus-only-in-command` [Accept]. REAL-INPUT forms: seeded bare `athena.toml` with an ssh remote and `refused` `rule-synthetic-athena-toml` (critic finding 4) [Refuse `real input`]; `the output matches CHANGELOG.md` `rule-synthetic-changelog` [Refuse `real input`]; the words `incident proposal` with `refused` `rule-generic-words-only` [Refuse `real input`]; a shipped path with no firing word `rule-input-without-firing` [Refuse `real input`]; a firing word with no input `rule-firing-without-input` [Refuse `real input`]; the shipped path only in the command `rule-path-only-in-command` [Refuse `real input`]; a job id with `fired` and a good enforcement step `rule-complete-job-id` (job 20261025-055626-er96) [Accept]; `crates/athena-context/prompts/verifier.md:3` with `refused` `rule-complete-shipped-path` [Accept]. ENFORCEMENT forms: real input and no enforcement sentence `rule-no-enforcement-point` [Refuse `enforcement point`]; a `.rs` path with no wiring word `rule-path-without-wiring` [Refuse `enforcement point`]; `left unwired` `rule-left-unwired` [Refuse `enforcement point`]; `must not be left unwired` with a good sentence `rule-not-left-unwired` [Accept]; `the helper has no caller outside admission.rs` with a good sentence `rule-no-caller-description` [Accept]. Each Refuse case expects exactly one Major Athena finding at the named location whose summary holds the text; each Accept case expects no finding.",
+      "reason": "The brief requires each input form of a matching or refusal rule to map to a corpus case id, and `cargo test -p athena-core --test refusal_corpus` to be a demonstration. A separate table leaves the dependents-focused `PlanCase` and its seven cases unchanged. The cases are plain structs fed to the production `plan_findings`; no rule logic is in the builder. I cite the case ids I wrote here and no result, because I cannot run the corpus.",
+      "rejected": [
+        {
+          "option": "Only unit tests in admission.rs",
+          "why": "The brief says a matching or refusal rule is mapped to corpus cases; the unit tests stay as well."
+        }
+      ]
+    },
+    {
+      "choice": "7. planner.md line 9 becomes `- Refusal/matching rule: fire it on a real input; name its enforcement point; refusal_corpus case per form.` (107 bytes; the current line is 73 bytes, counted by hand, so net growth is 34 bytes, within 36 bytes = 12 tokens at ceil(bytes/3)). The planner size moves from 1188 to 1199 or 1200 depending on the unknown byte count, and `- budget planner: 1188 of 1200` in docs/system-facts.md is set to the value the budgets test reports. The detail stays in planner.md only; REFUSAL_CORPUS_RULE (briefs/planner.rs) is not edited.",
+      "reason": "Critic finding 5 offers REFUSAL_CORPUS_RULE as the home for detail outside the budget. I checked that route: the Report is size-bounded by `PLANNER_REPORT_BASE_BYTES = 1749` plus the named rule lengths (briefs.rs:4584, 4607-4625), and REFUSAL_CORPUS_RULE is part of that base, so growing it would also need an edit to briefs/planner.rs and to that pinned constant, two more files outside the deliverables. The planner.md route keeps the pins: `refusal_corpus` stays (lib.rs:744, briefs.rs:2079); line 16 and the other pinned wordings are not touched; briefs.rs:2070 checks `refusal or matching rule` in the brief's Report text, not in planner.md. If the computed size exceeds 1200 the producer shortens an unpinned word in line 5 or 6, never line 9's `refusal_corpus`.",
+      "rejected": [
+        {
+          "option": "Put the real input and enforcement wording into REFUSAL_CORPUS_RULE",
+          "why": "Needs edits to briefs/planner.rs and the Report size bound in briefs.rs, two more unlisted files."
+        },
+        {
+          "option": "A longer line of about 130 bytes",
+          "why": "About 19 tokens of growth; it would exceed the 12-token headroom and force cuts of pinned lines."
+        }
+      ]
+    },
+    {
+      "choice": "8. Add a run-level proof that a plan with no real input is sent back before the critic. In crates/athena-core/src/run/tests.rs add a helper `run_planned_refusal` modelled on `run_planned_behavior` (run/tests.rs:1371-1404): the fake reader's output gets a second criterion `expected 5% of newly refused readings` (as `script_editing` does, 3327-3331), and a helper `refusal_plan(observes, step)` builds two demonstrations from `good_plan()` (1261). Test one (pattern of 2433): the planner queue holds a plan with no real input, then a plan with a job id, a firing word and an enforcement step; assert the call order is Reader, Planner, Planner, Critic, that the second planner prompt quotes `real input`, and that the first never did. Test two (pattern of 2469): the planner queue holds only the no-real-input plan and the critic queue is empty; assert the job fails with `PLANNING_STOPPED_PREFIX`, `real input` and `after 2 mechanical revisions`, three planner calls, and no critic, producer or verifier call.",
+      "reason": "The request asks for a test that seeds a plan with no real-input demonstration and asserts it is sent back. The generic round-level test (run/tests.rs:2433) seeds a missing seam, not this rule (critic finding 6), so it does not show this rule reaches `RoundEnd::Mechanical`. These tests drive `athena.go`, which reaches `plan_round`, `plan_findings` and `critic_round` as in production, with the existing queue double `planning_script` (1316). run/tests.rs is an unlisted file; it holds the tests of the planning flow.",
+      "rejected": [
+        {
+          "option": "Rely on the existing seam test (run/tests.rs:2433) as the sent-back evidence",
+          "why": "It shows only that a Major from another rule is sent back, not that this rule yields one."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "action": "modify",
+      "purpose": "Add the trigger (declared share above 0%, or `refusal_corpus` in the plan's prose or file list), the real-input rule, the enforcement-point and unwired rules in one function called from `plan_findings`, a doc bullet on `plan_findings`, and unit tests with the helper `rule_plan_findings`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "purpose": "Comment only: extend the comment above the `plan_findings` call (lines 493-499) to say the checks also send back a plan for a refusal or matching rule that has no real-input demonstration or enforcement point. No code change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/prompts/planner.md",
+      "action": "modify",
+      "purpose": "Rewrite line 9 to tell the planner to fire a new rule on a real input and name its enforcement point, keeping `refusal_corpus`, within 12 tokens of growth (34 bytes).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Record the change under `## [Unreleased]` / `### Changed`: root cause, fix, limits, `expected 5% of newly refused plans`, the planner.md and system-facts change, and the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "purpose": "Set `- budget planner: 1188 of 1200` to the value `system_facts_budgets_match_computed` reports after the planner.md edit. Unlisted by the reading; required by that test (precedent: HISTORY.txt:764 and 772).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "purpose": "Add the `RuleCase` table of decision 6 with a builder and a test that runs `plan_findings` on each case, in `mod plan_side`. Unlisted by the reading; the planner brief requires a plan step to add the corpus cases for a rule's input forms.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add `run_planned_refusal`, `refusal_plan` and two run-level tests that show a plan with no real input is sent back before the critic and stops without the critic at the mechanical limit. Unlisted by the reading; it holds the tests of the planning flow.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read admission.rs from `plan_findings` (177) and its test module (1086-1300) and reading/replay.rs:189-291. In admission.rs add `use crate::reading::replay_declaration_of` and `athena_data::JobId`, then a private function `rule_findings(plan, reading) -> Vec<Finding>` that returns nothing unless the rule applies: `replay_declaration_of(reading).share` is `Some(n)` with n > 0, or the lowercase text of the approach, each decision's choice and reason, each step, and each file's path and purpose contains `refusal_corpus`.",
+    "Add the real-input helpers: `has_firing_word(text)` (whole words fires, fired, firing, refused, refuses, rejected, rejects, matches, matched, caught, catches, denied, denies) and `names_real_input(text)` (a whitespace-split token, trimmed of surrounding punctuation and of a `:digits` suffix, that is a job id by `JobId::parse` with `is_request()`, or, after removing a leading `./`, contains `/` and ends .md, .txt, .json or .toml). A demonstration counts when `method`, `observes`, `seam` and `fails_without` joined hold both; `command` is not read.",
+    "Add the enforcement helpers: `names_enforcement_point(unit)` (a code token that ends `.rs` after removing a `:line` suffix, or contains `::` or `()`, and a wiring phrase from decision 3) and `leaves_unwired(unit)` (the phrases of decision 3, skipped when `not`, `never`, `no` or `cannot` is among the three words before the phrase). The units are the approach, each step, and each decision's choice and reason.",
+    "In `rule_findings` push one Major `athena_finding` (admission.rs:134) at location `real input` when no demonstration counts, and one at `enforcement point` when no unit names an enforcement point or any unit leaves the rule unwired, with the summaries and evidence of decision 4. Document root cause, what the rule cannot see, `expected 5% of newly refused plans (the reading's estimate, not a measurement)` and the intended higher refusal rate, in the style of `risks_findings` (admission.rs:322-343).",
+    "Call `findings.extend(rule_findings(plan, reading))` after `dependents_deferral_findings` at the end of `plan_findings` (admission.rs:318) and add a bullet to the `plan_findings` doc comment (149-176). Leave the order of the existing checks unchanged.",
+    "Add admission.rs unit tests with a helper `rule_plan_findings(criterion, observes, steps)` built on the `plan_findings_with` pattern (admission.rs:1256-1298: `reading()`, a `JobPlan` struct with `complete_dependent()`, a `Policy` with no commands, `plan_findings` called directly). Tests A to F of demonstration 3: no real input is a Major at `real input`; a complete plan has no finding; the synthetic forms (bare `athena.toml`, `CHANGELOG.md`, `proposal` and `incident`) are sent back; input without firing, firing without input and path only in the command are sent back; enforcement-point cases (none, `.rs` without wiring, `left unwired`, `must not be left unwired`, `has no caller`); trigger cases (share 0, `status lists each rule with its refusal count`, `planning refuses a plan with no seam` with and without a declaration, `refusal_corpus` in the approach, a wrapped `expected 5%\\n of newly refused readings` declaration).",
+    "Edit the comment above the `plan_findings` call in crates/athena-core/src/run/planning.rs (lines 493-499) to mention the new rule. Change no code.",
+    "In crates/athena-core/src/run/tests.rs add `run_planned_refusal` (modelled on `run_planned_behavior`, 1371-1404: the fake reader's output gets a second criterion `{ \"text\": \"expected 5% of newly refused readings\", \"kind\": \"content\" }`) and `refusal_plan(observes, step)` (from `good_plan()` with two demonstrations). Add two tests named `a_refusal_rule_plan_with_no_real_input_is_sent_back_before_the_critic` (pattern of 2433) and `a_refusal_rule_plan_that_never_names_a_real_input_stops_planning_without_the_critic` (pattern of 2469), with the assertions of decision 8.",
+    "Edit crates/athena-context/prompts/planner.md line 9 to `- Refusal/matching rule: fire it on a real input; name its enforcement point; refusal_corpus case per form.` Run `cargo test -p athena-context` and `cargo test -p athena-cli --test budgets`; if the planner size is above 1200, shorten an unpinned word in line 5 or 6. Then set `- budget planner: 1188 of 1200` in docs/system-facts.md to the reported size.",
+    "In crates/athena-core/tests/refusal_corpus.rs add, inside `mod plan_side`, a `RuleCase` struct (id, source, criterion text, the plan's approach, demonstration observes and command, steps, expected `Accept` or `Refuse(location, text)`), a builder that sets the reading criterion and the plan fields on the plain structs (with a complete dependent so only the new rule can fire), the cases of decision 6, and a test that runs `plan_findings` on each and lists the mismatches by id and source, in the style of `plan_mismatches` (3780). A Refuse case expects exactly one Major Athena finding at the named location whose summary holds the text.",
+    "Add the CHANGELOG.md entry at the top of `### Changed` under `## [Unreleased]` (CHANGELOG.md:8-10): the request, the root cause (a plan for a new matching or refusal rule was never run on the real inputs it must catch, so planning failed every round), the fix (the new function called from `plan_findings`, ordering before the critic unchanged), the planner.md line and system-facts budget change, the limits (a declaration, not proof; the trigger is the declared share or `refusal_corpus` in the plan), `expected 5% of newly refused plans (an estimate, not a measurement)` and the tests to run.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core admission`, `cargo test -p athena-core a_refusal_rule_plan`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-context`, `cargo test -p athena-cli --test budgets` and `cargo test --locked`."
+  ],
+  "risks": [
+    {
+      "risk": "False positives: a reading that declares a share above 0% without adding a plan-visible rule, or a plan that mentions `refusal_corpus` in a step for a regression run, is sent back for a real input it cannot give.",
+      "mitigation": "A share of 0 does not trigger (decisions.md:3982-3983, 5209-5210 use 0% for jobs that add no refusal rule). The plan signal reads only the approach, decisions, steps and files, not demonstration commands or dependents. The full `cargo test --locked` runs every existing reading through the rule, and the dependents list above names why none applies. The critic still reviews what passes."
+    },
+    {
+      "risk": "False negatives: a plan can name a real job id and say `refused` without ever running the rule, or a reading that adds a rule can omit both the declaration and the corpus.",
+      "mitigation": "The two signals are the reader's required declaration and the planner brief's required corpus mapping, so wording like `X refuses Y` is covered. The doc comment says the check is a declaration, not proof, as `defers_to_producer` (admission.rs:430-431) is for deferrals. A real-input marker must be a job id or a slash path in the same demonstration as a firing word, and bare names, `.rs` paths and generic words are rejected. The critic brief is unchanged and still judges whether the input really fires the rule."
+    },
+    {
+      "risk": "The planner.md edit exceeds the 12-token headroom, or the system-facts budget line goes stale.",
+      "mitigation": "The producer writes the 107-byte line, runs `cargo test -p athena-cli --test budgets`, and if the planner size is over 1200 shortens an unpinned word in planner.md line 5 or 6 (never `refusal_corpus`, line 12 or line 16). It then copies the reported size into docs/system-facts.md. The hand counts (73 bytes before, 107 after) are mine and not a measurement; the test is the check."
+    },
+    {
+      "risk": "A plan that promises `the rule must not be left unwired` is sent back for the word.",
+      "mitigation": "The window is three words and covers `not`, `never`, `no` and `cannot`; unit test E and the corpus case `rule-not-left-unwired` pin `must not be left unwired`, and `rule-no-caller-description` pins that `no caller` is not a phrase."
+    },
+    {
+      "risk": "Editing refusal_corpus.rs, docs/system-facts.md and run/tests.rs, none a reading deliverable, draws minor scope findings.",
+      "mitigation": "Each extra file is a minor finding (the same set changed in HISTORY.txt:765-772), not a blocker; the corpus table is separate and leaves the seven `dependents-*` cases unchanged; the run-level tests copy existing helpers."
+    },
+    {
+      "risk": "The run-level test's second criterion changes the fake reading in a way a reading check refuses.",
+      "mitigation": "The two tests use the existing queue double and a reader script that adds one criterion (the precedent at run/tests.rs:3327-3331 passes the reading checks with it); the second planner answer in test one holds a job id, a firing word and an enforcement step, so it passes every rule. If the extra criterion is refused by a reading check, the producer reports it as an open issue; the fallback is a single criterion whose text carries the declaration."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "plan_findings returns more Major findings",
+      "dependent": "crates/athena-core/src/run/planning.rs:500 `planning_round`, the one production caller of `plan_findings`; any Major or Blocker gives `RoundEnd::Mechanical` (512-527) or the limit stop `stop_on_mechanical_limit` (528-529, 536-576)",
+      "kind": "code",
+      "test": "cargo test -p athena-core a_refusal_rule_plan (new run-level tests, run/tests.rs) and a_seamless_behavior_demonstration_is_sent_back_before_the_critic (run/tests.rs:2433); for the cli, `cargo test -p athena-cli --test job_plan`, where the fake reader's only criterion is `<file> contains the request` (athena-agent/src/fake.rs:312), so the rule does not apply",
+      "reason": null
+    },
+    {
+      "name": "plan_findings output for a reading with no declaration",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:3776, 4030 and 4309, the `plan_side` cases that call `plan_findings` with the criterion `The plan lists its dependents` and assert exact finding counts",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus; those readings declare no share and the plans' approach and steps do not name `refusal_corpus` (plan_for, 3737-3761), so the rule adds no finding",
+      "reason": null
+    },
+    {
+      "name": "plan_findings output for a reading with no declaration",
+      "dependent": "crates/athena-core/src/admission.rs tests `seam_findings` (1139, criterion `planning refuses a plan with no seam`), `plan_findings_with` (1256, `the plan lists its dependents`) and `findings_for_path` (1015), which assert exact finding sets",
+      "kind": "code",
+      "test": "cargo test -p athena-core admission; none of these criteria declares `N% of newly refused readings` and their plans never name `refusal_corpus`, and the new cases `rule-seam-wording-no-trigger` and Test F pin the `planning refuses ...` wording as no trigger",
+      "reason": null
+    },
+    {
+      "name": "declared share as the trigger",
+      "dependent": "crates/athena-core/src/run/tests.rs `run_loop` (3379) with `Some(20)` declarations (3543, 3554), and `script_editing` (3315), which push `expected N% of newly refused readings` into the reader's criteria",
+      "kind": "code",
+      "test": null,
+      "reason": "These jobs call `repo_with_config(\"\")` (3390), which strips the `[job_plan]` table (run/tests.rs:309-326), so no plan round runs and `plan_findings` is never called for them. Only `repo_with_planning` tests plan, and their fake reading declares nothing. Nothing in them changes."
+    },
+    {
+      "name": "replay declaration read by admission",
+      "dependent": "crates/athena-core/src/reading/replay.rs `replay_declaration_of` (289) and `ReplayDeclaration` (191), and their callers run/mod.rs:326, 2372 and 2504 and reading.rs:5772 and 6141",
+      "kind": "code",
+      "test": "cargo test -p athena-core replay_declaration",
+      "reason": "admission.rs reads `replay_declaration_of(reading).share` and changes nothing in replay.rs; the replay, the hold and the verifier view keep their own use of it. Pinned by reading.rs:7234 `replay_declaration_of_reads_the_reading_criteria_and_out_of_scope`."
+    },
+    {
+      "name": "plan_findings output for a reading with no declaration",
+      "dependent": "crates/athena-cli/tests/lifecycle.rs, retry.rs, drain.rs and common/mod.rs readings (criteria such as `the tests still pass`, `README.md ends with a greeting line`, `athena.toml no longer has the test check`, lifecycle.rs:877), which go through the fake planner and `plan_findings`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test lifecycle and cargo test -p athena-cli --test drain, run in `cargo test --locked`; no cli test declares a share (no `newly refused` in crates/athena-cli/tests) and the fake planner text (fake.rs:429-444) never names `refusal_corpus`",
+      "reason": null
+    },
+    {
+      "name": "planner prompt text",
+      "dependent": "crates/athena-context/prompts/planner.md, composed with the contract into the planner frame (athena-core/src/run/planning.rs:417 and lib.rs:60), with the pins `refusal_corpus` (lib.rs:744; briefs.rs:2079), `seam, fake or fixture`, the external-service, landing, `answer each quoted finding` and `do not repeat a rejected design` wordings (lib.rs:745-781) and the `agent-reference` POINTER (lib.rs:791)",
+      "kind": "rule",
+      "test": "cargo test -p athena-context; the edit rewrites line 9 only and keeps `refusal_corpus`",
+      "reason": null
+    },
+    {
+      "name": "planner token budget (headroom 12)",
+      "dependent": "docs/system-facts.md line `- budget planner: 1188 of 1200`, embedded by `SYSTEM_FACTS` (athena-context/src/briefs.rs:1643) and checked by `system_facts_budgets_match_computed` (athena-cli/tests/budgets.rs:125-129); the facts length bound `SYSTEM_FACTS.len() < 6_000` (briefs.rs:3706) and the critic-set line (1202 of 1300)",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli --test budgets and cargo test -p athena-context; the producer sets the planner line to the reported value (1199 or 1200); the length bound is unaffected (same digit count) and the critic set is not edited",
+      "reason": null
+    },
+    {
+      "name": "planner brief Report text",
+      "dependent": "crates/athena-context/src/briefs/planner.rs `REFUSAL_CORPUS_RULE` (106) and the Report size bound in briefs.rs:4584 and 4607-4625; the briefs.rs:2066 test",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan does not edit briefs/planner.rs or briefs.rs, so the Report text, its `PLANNER_REPORT_BASE_BYTES` bound and the pinned needles are unchanged."
+    },
+    {
+      "name": "the list of Athena's own plan checks",
+      "dependent": "docs/design/job-planning.md section 3, prose that describes Athena's plan checks (cited in the `plan_findings` doc, admission.rs:149)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No code or test reads it: searching crates/ and xtask/ for `job-planning` finds only comments and test strings (status.rs:437, run/mod.rs:1119 and 1366, run/tests.rs:5566-5663, verify.rs:3390 onward). It is design prose outside the deliverables and is left unchanged; the rule is documented in the `plan_findings` doc comment and CHANGELOG.md."
+    },
+    {
+      "name": "JobPlan record shape",
+      "dependent": "Stored `JobPlan`, `Demonstration` and `PlanOutput` records and the resume path (`resumed_from`, athena-data/src/records/plan.rs:117)",
+      "kind": "code",
+      "test": null,
+      "reason": "The plan changes no record or output type and adds no data file; the check reads existing string fields of a new plan (planning.rs:500), not stored records, so `check_record_file`, `AnyRecord` and the round-trip tests are unaffected."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of admission.rs. Run `git diff -- crates/athena-core/src/admission.rs` and check: the new function is called from `plan_findings`; it triggers on a declared share above 0% (`replay_declaration_of`) or on `refusal_corpus` in the approach, a decision, a step or a file; it yields Major findings at `real input` and `enforcement point` as decisions 2 to 4 describe; the `plan_findings` doc comment lists the rule; the new function's doc comment states `expected 5% of newly refused plans`. The behavior is exercised by criterion 3.",
+      "command": "git diff -- crates/athena-core/src/admission.rs",
+      "observes": "A new function called from `plan_findings`, with the doc bullet. The diff shows no use of a rule noun or verb list on criteria. The real-input test reads method, observes, seam and fails_without and never `command`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the planning.rs diff: only comment lines changed, and the `plan_findings` call (planning.rs:500) still comes before `critic_round` (532). Then run the existing seam test, which shows a Major from `plan_findings` returns Mechanical with no critic call, and the corpus and admission cases for readings that add no rule. The new run-level tests (criterion 3) show the same path for this rule.",
+      "command": "cargo test -p athena-core a_seamless_behavior_demonstration_is_sent_back_before_the_critic",
+      "observes": "The existing test (run/tests.rs:2433) passes, so the Mechanical path with no critic call is unchanged. `git diff -- crates/athena-core/src/run/planning.rs` shows comment lines only. `cargo test -p athena-core --test refusal_corpus` accepts the cases `rule-status-refusal-count-no-trigger`, `rule-seam-wording-no-trigger`, `rule-zero-percent` and `rule-corpus-only-in-command`, and the seven `dependents-*` cases (3672-3733), so a reading or plan with no matching or refusing rule gets no new finding.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Unit tests in admission.rs call `plan_findings` on a reading whose criterion declares `expected 5% of newly refused readings` and on a plan built by the new helper `rule_plan_findings(criterion, observes, steps)` (a plain struct builder on the pattern of `plan_findings_with`, admission.rs:1256-1298). Test A: observes `the check is read`, a good enforcement step; assert exactly one Major finding, source Athena, location `real input`, summary containing `real input`. Test B: observes `crates/athena-context/prompts/verifier.md:3 and job 20261025-055626-er96 are refused by the check`, step `enforced in admission.rs plan_findings, called from planning.rs`; assert no finding. Test C, synthetic inputs `a seeded athena.toml with an ssh remote is refused`, `the output matches CHANGELOG.md`, `the incident proposal is refused`: each sent back at `real input`. Test D: a real input with no firing word, a firing word with no real input, and a path only in the command: each sent back. Test E: no enforcement sentence, a `.rs` path with no wiring word, and `left unwired` each give a Major at `enforcement point`; `must not be left unwired` and `the helper has no caller outside admission.rs`, each with a good sentence, give none. Test F: share 0, `status lists each rule with its refusal count`, and `planning refuses a plan with no seam` with no declaration add no finding; the seam criterion with a declaration, and a plan naming `refusal_corpus` in the approach with no declaration, do. Then the run-level tests (decision 8) and the corpus table (decision 6).",
+      "command": "cargo test -p athena-core admission",
+      "observes": "The seeded plan with no real-input demonstration gets a Major finding that names the missing real input, and the plan with a named real input, firing and enforcement point gets none. Also run `cargo test -p athena-core a_refusal_rule_plan` (the two new run-level tests: the plan is sent back with the order Reader, Planner, Planner, Critic and no critic call before the fix; with an empty critic queue the job stops at the mechanical limit) and `cargo test -p athena-core --test refusal_corpus` (the case ids of decision 6).",
+      "fails_without": "Without the new check `plan_findings` returns no finding for the seeded plan, so Test A's Major assertion fails, the corpus Refuse cases fail, and the run-level test sees a critic call straight after the first planner call.",
+      "seam": "Production entries: `plan_findings` (admission.rs:177), called directly by the admission unit tests and the corpus table, and `athena.go` -> `plan_round` -> `plan_findings` -> `critic_round` for the run-level tests. Fixtures: the plain `Reading` and `JobPlan` structs (exists: `reading()` at admission.rs:1086, `plan_for` at refusal_corpus.rs:3737, with a `Policy` that has no commands); the scripted planner and critic queues `planning_script` (run/tests.rs:1316, exists), injected through `athena_with`, and a fake reader whose output gets the declaration criterion (a new helper `run_planned_refusal` in plan step 8, modelled on `run_planned_behavior`, run/tests.rs:1371). The helpers `rule_plan_findings` (step 6), the corpus builder (step 10) and `run_planned_refusal` (step 8) only build structs and queues; none holds rule logic."
+    },
+    {
+      "criterion": 4,
+      "method": "Run the whole suite and the three checks Athena runs.",
+      "command": "cargo test --locked",
+      "observes": "All tests pass, including `cargo test -p athena-cli --test budgets` (the planner line in docs/system-facts.md equals the computed size), `cargo test -p athena-context` (the pinned `refusal_corpus` in planner.md and the `agent-reference` pointer, lib.rs:744 and 791), `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`.",
+      "fails_without": "If the rule fired on readings that add no rule, `cargo test -p athena-core admission`, the corpus or the cli `job_plan` tests would fail; if planner.md grew past its room or the system-facts line were stale, `system_facts_budgets_match_computed` (budgets.rs:125) would fail.",
+      "seam": "Existing: `cargo test --locked` over the workspace. The tests that carry readings into `plan_findings` (admission.rs tests, refusal_corpus.rs plan_side, run/tests.rs planning tests, cli job_plan tests with the fake reader and planner, athena-agent/src/fake.rs:300-445) exist; their readings declare no share and their plans do not name `refusal_corpus`."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the CHANGELOG.md [Unreleased] / Changed entry and the planner.md diff; run the budget and pin tests.",
+      "command": "cargo test -p athena-cli --test budgets",
+      "observes": "CHANGELOG.md has a new first entry under `## [Unreleased]` / `### Changed` (CHANGELOG.md:8-10) with the root cause, the fix in `admission` called from `plan_findings`, the unchanged ordering before the critic, the planner.md line and system-facts budget change, the limits (declaration, not proof; heuristic), `expected 5% of newly refused plans (an estimate, not a measurement)` and the tests. planner.md line 9 names a real input and an enforcement point and keeps `refusal_corpus`, with growth of 34 bytes (12 tokens or fewer). `system_facts_budgets_match_computed` passes against the updated line. Then `cargo test -p athena-context`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "The refusal-rate statement is in the new function's doc comment and the CHANGELOG entry; the corpus cases show which readings are not refused. Run the corpus and admission tests.",
+      "command": "cargo test -p athena-core --test refusal_corpus",
+      "observes": "The `rule-*` cases (decision 6) get their expected outcomes: the Accept cases (`rule-status-refusal-count-no-trigger`, `rule-seam-wording-no-trigger`, `rule-zero-percent`, `rule-corpus-only-in-command`, `rule-complete-job-id`, `rule-complete-shipped-path`, `rule-not-left-unwired`, `rule-no-caller-description`) get no finding, and the Refuse cases get exactly one Major finding at `real input` or `enforcement point`. The doc comment and CHANGELOG say `expected 5% of newly refused plans` and that the higher refusal rate is intended; the 5% is the reading's estimate, not a measurement. Then `cargo test --locked`.",
+      "fails_without": "If the rule refused plans for readings that add no rule, the four no-trigger Accept cases and the seven `dependents-*` cases (refusal_corpus.rs:3672-3733) would fail; if it refused too little, the Refuse cases would fail.",
+      "seam": "Production entry `plan_findings` through the new `RuleCase` table in `mod plan_side` (refusal_corpus.rs:3628), built from plain `Reading` and `JobPlan` structs by a builder that plan step 10 adds, with no rule logic in it; the existing `plan_for` and `findings` (3737, 3763) show the pattern."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "6a5ed5ded5ce38fd9485e4cecebfabbe400fc7fd31197199f8c3d429f9891030"
+}
