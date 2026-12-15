@@ -22,8 +22,10 @@
 //! or major finding (severity, summary, location), and, under a separate "Failed checks" heading, each failed
 //! check's name and the end of its output tail, capped at [`DETAIL_CAP`] entries of [`TEXT_CAP`] and
 //! [`TAIL_CAP`] characters (a verification with no failure detail says so; a job with none adds nothing).
-//! This text is not redacted again; the check output was redacted when it was stored. For earlier cases it
-//! reads the record
+//! This text is not redacted again; the check output was redacted when it was stored. For a failed job that has
+//! a stored producer report, `what` also carries the report's summary, open issues, desires and the reason it
+//! left the tree unchanged (`producer_report_block`), redacted again and clipped before it enters `what`. For
+//! earlier cases it reads the record
 //! id, job id, date, the one-line `what`, the class and the `cause`. It never reads transcripts, diffs,
 //! standard-error text or files of other jobs. It narrows earlier cases by `class_of_work` and `category`,
 //! caps them at [`CASE_CAP`], and passes only those fields to the model. On return, any id that was not on a
@@ -1055,6 +1057,76 @@ fn pre_verdict_block(unmet: &[&CriterionResult], report: Option<&ProducerReport>
     out
 }
 
+/// The producer's own final report of why it stopped: its summary, open issues, desires and the reason it left
+/// the tree unchanged. All strings are redacted in one pass (with the redactor `make_redactor` builds, only
+/// when there is text to show), then clipped, so a clip cannot leave half a secret. Lists are capped at
+/// [`DETAIL_CAP`] and text at [`TEXT_CAP`]. An empty string when the report has nothing to show.
+fn producer_report_block<R: FnOnce() -> Result<athena_gate::redact::Redactor>>(
+    report: &ProducerReport,
+    make_redactor: R,
+) -> Result<String> {
+    let nonblank = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .collect()
+    };
+    let issues = nonblank(&report.open_issues);
+    let desires = nonblank(&report.desires);
+    let mut texts: Vec<String> = Vec::new();
+    let has_summary = !report.summary.trim().is_empty();
+    if has_summary {
+        texts.push(report.summary.trim().to_string());
+    }
+    let shown_issues = issues.len().min(DETAIL_CAP);
+    let shown_desires = desires.len().min(DETAIL_CAP);
+    texts.extend(issues.iter().take(DETAIL_CAP).cloned());
+    texts.extend(desires.iter().take(DETAIL_CAP).cloned());
+    let mut no_change_kind = None;
+    if let Some(n) = &report.no_change {
+        let detail = if n.detail.trim().is_empty() {
+            "no detail given".to_string()
+        } else {
+            n.detail.trim().to_string()
+        };
+        no_change_kind = Some(n.kind.replace('_', " "));
+        texts.push(detail);
+    }
+    if texts.is_empty() {
+        return Ok(String::new());
+    }
+    make_redactor()?.redact_all(&mut texts)?;
+    let mut texts = texts.into_iter().map(|t| clip(&t, TEXT_CAP));
+    let mut out =
+        "\n\nThe producer's final report (the producer's own words, not checked by Athena):\n"
+            .to_string();
+    if has_summary {
+        out.push_str(&format!("Summary: {}\n", texts.next().unwrap_or_default()));
+    }
+    if shown_issues > 0 {
+        out.push_str(&format!("Open issues ({}):\n", issues.len()));
+        for t in texts.by_ref().take(shown_issues) {
+            out.push_str(&format!("- {t}\n"));
+        }
+        out.push_str(&more(issues.len()));
+    }
+    if shown_desires > 0 {
+        out.push_str(&format!("Desires ({}):\n", desires.len()));
+        for t in texts.by_ref().take(shown_desires) {
+            out.push_str(&format!("- {t}\n"));
+        }
+        out.push_str(&more(desires.len()));
+    }
+    if let Some(kind) = no_change_kind {
+        out.push_str(&format!(
+            "Why the producer left the tree unchanged ({kind}): {}\n",
+            texts.next().unwrap_or_default()
+        ));
+    }
+    Ok(out)
+}
+
 fn more(total: usize) -> String {
     if total > DETAIL_CAP {
         format!("- ({} more not shown)\n", total - DETAIL_CAP)
@@ -1067,8 +1139,8 @@ fn more(total: usize) -> String {
 /// and, under their own heading, each failed check. Counts and text are capped. Nothing is added when the
 /// verification passed. When a criterion is unmet, the producer's stored pre-verdict status and evidence for
 /// it (from `report`) follow the list, or a statement that none was recorded. The rest of the text comes from
-/// the stored `verification.json`; check output and the report were redacted when stored, and this text is
-/// not redacted again.
+/// the stored `verification.json`; check output and the report were redacted when stored, and this function's
+/// own text is not redacted again.
 fn failure_details(v: &Verification, report: Option<&ProducerReport>) -> String {
     if v.final_verdict == Verdict::Pass {
         return String::new();
@@ -1577,7 +1649,8 @@ impl Athena {
     }
 
     fn event_of_job(&self, job: &JobId) -> Result<Option<Event>> {
-        let records = GitRecords::load(&self.git, &self.head()?)?;
+        let head = self.head()?;
+        let records = GitRecords::load(&self.git, &head)?;
         let Some(job_records) = records.jobs.get(job.as_str()) else {
             return Ok(None);
         };
@@ -1589,28 +1662,42 @@ impl Athena {
             OutcomeState::Failed => (IntrospectionTrigger::Failure, "failed"),
             _ => return Ok(None),
         };
+        let mut what = format!(
+            "{}: {}{}",
+            job_records.title(),
+            outcome.reason,
+            job_records
+                .verification
+                .as_ref()
+                .map(|v| failure_details(
+                    v,
+                    job_records
+                        .candidate
+                        .as_ref()
+                        .and_then(|c| c.producer_report.as_ref())
+                ))
+                .unwrap_or_default()
+        );
+        // A failed job may have stopped with no verification: the producer's own stated reason is then the
+        // only record of why, so the review sees it (redacted and clipped).
+        if outcome.state == OutcomeState::Failed
+            && let Some(report) = job_records
+                .candidate
+                .as_ref()
+                .and_then(|c| c.producer_report.as_ref())
+        {
+            what.push_str(&producer_report_block(report, || {
+                let config = JobConfig::at(&self.git, &head)?.config;
+                self.redactor(&config, Some(job))
+            })?);
+        }
         Ok(Some(Event {
             trigger,
             job: Some(job.clone()),
             intervention: None,
             class_of_work: job_records.class().unwrap_or("unknown").to_string(),
             category: category.to_string(),
-            what: format!(
-                "{}: {}{}",
-                job_records.title(),
-                outcome.reason,
-                job_records
-                    .verification
-                    .as_ref()
-                    .map(|v| failure_details(
-                        v,
-                        job_records
-                            .candidate
-                            .as_ref()
-                            .and_then(|c| c.producer_report.as_ref())
-                    ))
-                    .unwrap_or_default()
-            ),
+            what,
             why: format!("the job ended {category}"),
             at: outcome.at,
             planning_stopped: outcome
@@ -2203,6 +2290,24 @@ mod tests {
         verification: Option<Verification>,
         candidate: Option<Candidate>,
     ) -> (tempfile::TempDir, tempfile::TempDir, Athena) {
+        athena_with_outcome(
+            OutcomeState::Rejected,
+            "verification failed",
+            verification,
+            candidate,
+            false,
+        )
+    }
+
+    /// As [`athena_with_candidate`], with the outcome's state and reason given, and, when `with_config`,
+    /// the repository's `athena.toml` and `defaults.toml` committed (the redactor reads them).
+    fn athena_with_outcome(
+        state_of_outcome: OutcomeState,
+        reason: &str,
+        verification: Option<Verification>,
+        candidate: Option<Candidate>,
+        with_config: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Athena) {
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let git = Git::at(dir.path());
@@ -2221,8 +2326,8 @@ mod tests {
             .unwrap();
         let outcome = Outcome {
             job: JobId::parse(JOB).unwrap(),
-            state: OutcomeState::Rejected,
-            reason: "verification failed".into(),
+            state: state_of_outcome,
+            reason: reason.into(),
             at: "2026-10-14T17:30:00Z".parse().unwrap(),
             totals: Some(crate::scoring::totals(&[], None)),
             branch: None,
@@ -2231,6 +2336,18 @@ mod tests {
             after_blocked: false,
             through_commit: None,
         };
+        if with_config {
+            std::fs::write(
+                dir.path().join("athena.toml"),
+                include_str!("../../../athena.toml"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("defaults.toml"),
+                include_str!("../../../defaults.toml"),
+            )
+            .unwrap();
+        }
         let mut files = vec![NewFile::record(&AnyRecord::Outcome(Box::new(outcome)))];
         if let Some(v) = verification {
             files.push(NewFile::record(&AnyRecord::Verification(Box::new(v))));
@@ -2912,6 +3029,109 @@ mod tests {
             violations: Vec::new(),
             producer_report: report,
         }
+    }
+
+    fn what_of_failed(candidate: Option<Candidate>) -> String {
+        what_of_state(
+            OutcomeState::Failed,
+            "the producer made no change",
+            candidate,
+        )
+    }
+
+    fn what_of_state(state: OutcomeState, reason: &str, candidate: Option<Candidate>) -> String {
+        let (_dir, _state, athena) = athena_with_outcome(state, reason, None, candidate, true);
+        athena
+            .event_of_job(&JobId::parse(JOB).unwrap())
+            .unwrap()
+            .unwrap()
+            .what
+    }
+
+    fn no_change_report(summary: &str) -> ProducerReport {
+        let mut report = producer_report(&[]);
+        report.summary = summary.into();
+        report.no_change = Some(athena_data::records::NoChange {
+            kind: "blocked".into(),
+            detail: "the base lacks the ledger schema that job 20261017-100000-abcd was to add"
+                .into(),
+        });
+        report
+    }
+
+    #[test]
+    fn a_failed_job_event_carries_the_producers_stated_reason() {
+        let mut report = no_change_report("Stopped: the base has no ledger schema");
+        report.desires = vec!["a base that holds the ledger schema".into()];
+        report.open_issues = std::iter::once("x".repeat(2000))
+            .chain((2..=9).map(|n| format!("issue {n}")))
+            .collect();
+        let what = what_of_failed(Some(candidate_with(Some(report))));
+        assert!(what.starts_with(": the producer made no change"), "{what}");
+        assert!(
+            what.contains(
+                "the base lacks the ledger schema that job 20261017-100000-abcd was to add"
+            ),
+            "{what}"
+        );
+        assert!(what.contains("(blocked)"), "{what}");
+        assert!(
+            what.contains("Stopped: the base has no ledger schema"),
+            "{what}"
+        );
+        assert!(
+            what.contains("a base that holds the ledger schema"),
+            "{what}"
+        );
+        assert!(
+            what.contains(&format!("- {}...", "x".repeat(TEXT_CAP))),
+            "{what}"
+        );
+        assert!(!what.contains(&"x".repeat(TEXT_CAP + 1)), "{what}");
+        assert!(what.contains("issue 8"), "{what}");
+        assert!(!what.contains("issue 9"), "{what}");
+        assert!(what.contains("- (1 more not shown)"), "{what}");
+        assert!(!what.contains("Failed checks"), "{what}");
+    }
+
+    #[test]
+    fn the_report_text_in_an_event_is_redacted() {
+        let token = format!(
+            "{}Zq8rT2vK9mW4xN7bP3cH6jL1sD5fG0aYuE2i",
+            ["gh", "p_"].concat()
+        );
+        let mut report = no_change_report(&format!("key {token}"));
+        report.desires = vec![
+            format!("use {token}"),
+            format!("{} {token}", "y".repeat(390)),
+        ];
+        let what = what_of_failed(Some(candidate_with(Some(report))));
+        assert!(what.contains("ledger schema"), "{what}");
+        assert!(!what.contains(&token), "{what}");
+        assert!(!what.contains(&token[..8]), "{what}");
+        assert!(what.contains("[secret:github-pat]"), "{what}");
+    }
+
+    #[test]
+    fn a_failed_job_without_a_report_keeps_the_old_text() {
+        let old = ": the producer made no change";
+        assert_eq!(what_of_failed(None), old);
+        assert_eq!(what_of_failed(Some(candidate_with(None))), old);
+        assert_eq!(
+            what_of_failed(Some(candidate_with(Some(producer_report(&[]))))),
+            old
+        );
+    }
+
+    #[test]
+    fn a_rejected_job_event_has_no_report_block() {
+        let candidate = candidate_with(Some(no_change_report("Stopped early")));
+        let what = what_of_state(
+            OutcomeState::Rejected,
+            "verification failed",
+            Some(candidate),
+        );
+        assert_eq!(what, ": verification failed");
     }
 
     const C: &str = "Tests call event_of_job itself";

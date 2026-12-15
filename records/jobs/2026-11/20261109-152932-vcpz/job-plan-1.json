@@ -1,0 +1,242 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261109-152932-vcpz",
+  "round": 1,
+  "at": "2026-12-15T18:52:15.301163231Z",
+  "invocation_seq": 3,
+  "approach": "In `Athena::event_of_job` (crates/athena-core/src/introspect.rs:1579), read the head once, and for an outcome that is Failed with `job_records.candidate.producer_report` present, append one block after the existing title, reason and `failure_details` text. A new helper `producer_report_block(report, make_redactor)` collects the summary, up to DETAIL_CAP non-blank open issues, up to DETAIL_CAP non-blank desires and the `no_change` kind and detail. It redacts them together with one `Redactor::redact_all` call, then clips each with `clip(.., TEXT_CAP)`, so a clip cannot leave half a secret. It writes the heading, the lines and the existing `more` line for each list past the cap. `make_redactor` is a closure that runs only when the report has something to show; it reads `JobConfig::at(&self.git, &head)?.config` and calls `self.redactor(&config, Some(job))`, the same two calls `introspect` makes at 1668-1669. A Rejected job, a Failed job with no candidate or no report, and a report with nothing to show get exactly the old `what`. `failure_details`, `pre_verdict_block`, `clip` and the Rejected path are not touched. The module doc (line 25) and the `failure_details` doc (1070-1071) say the text is not redacted again, so they are reworded. The test fixture `athena_with_candidate` is split so the outcome state, reason and committed config files can be set. CHANGELOG.md gets one entry under Unreleased/Fixed. Criterion 6 gets its own seam and fails-without: the existing `what_of`/`what_of_with` tests and the cli `introspect_job` tests run against the changed `event_of_job`, and a mutation of the guards or of the redactor timing turns named existing tests red.",
+  "decisions": [
+    {
+      "choice": "Redact every report string with the job's redactor in one `redact_all` call, then clip each to TEXT_CAP; cap each list at DETAIL_CAP before redaction. Build the redactor lazily through a closure that `producer_report_block` calls only when there is text to show.",
+      "reason": "The public default and criterion 5 want the redaction in the diff. Redacting before clipping means a clip cannot leave a fragment of a secret: the test puts a token across the 400-character cut. `introspect` redacts only the model's answer (apply_answer, 1742, 1831), never the event, so the event text has no other redaction. The redactor needs `JobConfig::at`, which errors when athena.toml or defaults.toml is missing at the commit (capability.rs:33-40). The existing `event_of_job` tests, `what_of` (2830) and `what_of_with` (2872), use `athena_with_candidate` (2202-2265), whose repo holds no athena.toml. The lazy build keeps them unchanged, because none has a Failed job with a report. In production `introspect` reads the same config next (1668), so a repo that reaches the block always has it.",
+      "rejected": [
+        {
+          "option": "Skip redaction because the report was redacted when stored",
+          "why": "The brief and the public default ask for redaction at this entry. `redact_report` (run/mod.rs:2626-2691) covers a report written by this build, but a stored record can be older or edited. A second pass is cheap and fails closed."
+        },
+        {
+          "option": "Build the redactor from `athena_gate::builtin_config()`",
+          "why": "It ignores the live `[personal_data]` allow-list that `introspect` uses. `JobConfig::at` is the existing source of the config."
+        },
+        {
+          "option": "Build the redactor at the top of `event_of_job` for every job, or pass `&Redactor` into the helper",
+          "why": "Every Rejected event and every fixture without athena.toml would then return Err, so `what_of` and `what_of_with` would panic at their `.unwrap()`. A closure keeps the old path free of the config read."
+        }
+      ]
+    },
+    {
+      "choice": "Add the block only for OutcomeState::Failed. Leave Rejected, `failure_details` and the failure-class logic unchanged.",
+      "reason": "The request and criterion 2 limit the change to failed jobs. A Rejected job already carries its verification and the pre-verdict block (1024-1056) and has no empty-diff outcome. The test (d) pins that a Rejected job with a report holding a summary and a no_change gets exactly the old text.",
+      "rejected": [
+        {
+          "option": "Add the block for Rejected jobs as well",
+          "why": "It changes the text of existing Rejected events and of the cases built from them, which the request does not ask for."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stage `event_of_job`, one line per exit.\n- Ok(None), job or outcome missing (1581-1586) or state not Rejected or Failed (1590): unchanged. `introspect_job` maps it to Ok(None) (1401) and `settle` returns None (1571), so nothing is recorded and no line is printed.\n- Ok(Some) with no block (Rejected; Failed with no candidate; Failed with a report holding no summary, issue, desire or no_change): `what` is the old text. `run_or_defer` (1421) reads it next.\n- Ok(Some) with the block (Failed with a report that has text): `what` is longer. `run_or_defer` either defers it (kill switch on, `defer` writes it to the pending dir, 1430-1445) or calls `introspect`, which puts it in `user_prompt` (1235) and in the Jev prompt (1700-1706). No record shape changes.\n- Err (new): `JobConfig::at` fails or the redactor cannot be built or run (gitleaks missing: redact.rs:1-6 fails closed). `introspect_job` hands it to `settle`, which prints 'introspection could not be recorded' and returns None (1572-1575). The job outcome is not touched, because an introspection never blocks a job (1396-1397). `requeue_kill_switch_failures` skips the event (`_ => continue`, 1517) and looks at it again on a later pass.\n- Fail and hold: `event_of_job` calls no model and writes nothing, so it has neither. The kill-switch hold sits later in `run_or_defer` (1422) and is unchanged.\n- Interrupt: a kill during the gitleaks scan leaves no file or record, because `event_of_job` writes nothing; a later `athena start` pass redoes the introspection from the stored outcome. So no new interrupt state exists.",
+      "reason": "The brief asks for each exit of a changed stage. The only new exit is the Err path, and it is fail-closed. It adds no condition that `introspect` did not already have: it needs the same config at the same head and the same redactor (1668-1669), so a job that now errors here would have errored there. The one difference is a deferred event: with the kill switch on, `defer` needs no config, so a Failed job with a report in a repo with no athena.toml is no longer queued. A repo that runs jobs always has athena.toml and defaults.toml (JobConfig::at is read to dispatch), so this cannot occur in production.",
+      "rejected": [
+        {
+          "option": "On a redaction error, keep the event without the block",
+          "why": "It would hide the producer's reason again and repeat the fault this job fixes. The stage's contract is that a redaction failure records nothing."
+        }
+      ]
+    },
+    {
+      "choice": "Test fixture: add `athena_with_outcome(state, reason, verification, candidate, with_config)` and make `athena_with_candidate` call it with Rejected, 'verification failed' and no config. With `with_config` it also writes athena.toml and defaults.toml with `include_str!(\"../../../athena.toml\")` and `include_str!(\"../../../defaults.toml\")` (the form at reading.rs:1635-1636). Add `what_of_failed(candidate)` beside `what_of_with`.",
+      "reason": "The existing helper hard-codes the outcome as Rejected with reason 'verification failed' (2222-2233). One parameterised writer keeps every existing test unchanged, because the old function keeps its signature and output. The new tests need a Failed outcome and a committed config for the redactor.",
+      "rejected": [
+        {
+          "option": "Edit the committed outcome after the fact in the test",
+          "why": "More fragile than parameterising the one writer."
+        },
+        {
+          "option": "Parse the config in the test and pass a redactor into `event_of_job`",
+          "why": "It changes the signature the production callers use (1399, 1515), and the test would then not exercise the config read the production path does."
+        }
+      ]
+    },
+    {
+      "choice": "Include only the summary, open issues, desires and the no_change kind and detail. Leave out `mistakes`, `learnings`, `files`, `checks_run` and `criteria_check`.",
+      "reason": "These are the fields the request names, and the no_change detail is the one that states the stop reason (`no_change_reason`, run/candidate.rs:24-46, copies it only partly into the outcome reason). `criteria_check` is already shown per unmet criterion by `pre_verdict_block`. Fewer fields keep the prompt bounded: at most 1 + 8 + 8 + 2 strings of 400 characters.",
+      "rejected": [
+        {
+          "option": "Add mistakes and learnings too",
+          "why": "Not asked for; they are lessons for later runs and not the cause of this stop, and they would lengthen every failed event."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "Add `producer_report_block` next to `pre_verdict_block` and call it from `event_of_job` for Failed jobs with a stored report; load the head once; reword the module doc (lines 19-25) and the `failure_details` doc (1066-1071); add `athena_with_outcome` and `what_of_failed` and four new tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an entry at the top of Unreleased/Fixed (after line 35), in the style of the entry at line 39: root cause, fix, caps, redaction, the new Err exit, tests, and the follow-up about docs/design/defaults-loop.md section 3.3.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In introspect.rs add `fn producer_report_block(report: &ProducerReport, make_redactor: impl FnOnce() -> Result<athena_gate::redact::Redactor>) -> Result<String>` next to `pre_verdict_block`. Collect the trimmed summary (skipped when blank), the first DETAIL_CAP non-blank open issues, the first DETAIL_CAP non-blank desires and, when `no_change` is Some, its kind (with `_` replaced by a space, as `no_change_reason` does) and its detail (or 'no detail given' when blank), remembering each list's total. When nothing was collected, return an empty string without calling `make_redactor`. Otherwise call `make_redactor()?`, run `redact_all` on the Vec, and clip each string with `clip(.., TEXT_CAP)`. Write '\\n\\nThe producer's final report (the producer's own words, not checked by Athena):', a 'Summary:' line, 'Why the producer left the tree unchanged (<kind>): <detail>', 'Open issues (<total>):' and 'Desires (<total>):' lists of '- ' lines, each list followed by `more(total)`.",
+    "In `event_of_job` (1579) read `let head = self.head()?;` once and pass `&head` to `GitRecords::load`. After the existing `what` string is built, for `OutcomeState::Failed` and `job_records.candidate.as_ref().and_then(|c| c.producer_report.as_ref())` Some, push `producer_report_block(report, || { let config = JobConfig::at(&self.git, &head)?.config; self.redactor(&config, Some(job)) })?` to `what`. Leave the Rejected path and `failure_details` unchanged.",
+    "In the tests module add `athena_with_outcome(state: OutcomeState, reason: &str, verification: Option<Verification>, candidate: Option<Candidate>, with_config: bool)`. It holds the body of `athena_with_candidate` with the outcome state and reason taken from its arguments; when `with_config` it also writes athena.toml and defaults.toml with `include_str!(\"../../../athena.toml\")` and `include_str!(\"../../../defaults.toml\")` into the repo before the 'Record the job' commit. Make `athena_with_candidate` call it with `OutcomeState::Rejected`, 'verification failed' and `false`. Add `what_of_failed(candidate: Option<Candidate>) -> String`, which builds the Failed fixture with config and returns `event_of_job(..).unwrap().unwrap().what`, and a `no_change_report` helper that fills a `ProducerReport` from `producer_report(&[])`.",
+    "Add the tests. (a) `a_failed_job_event_carries_the_producers_stated_reason`, as in the demonstration for criterion 3. (b) `the_report_text_in_an_event_is_redacted`, as for criterion 5, with the token built at run time. (c) `a_failed_job_without_a_report_keeps_the_old_text`: no candidate, a candidate whose report is None, and a report with nothing to show each give `what == \": the producer made no change\"`. (d) `a_rejected_job_event_has_no_report_block`: a Rejected job with a report holding a summary and a no_change gives exactly `\": verification failed\"`, built with `athena_with_outcome(Rejected, \"verification failed\", None, Some(..), true)`.",
+    "Reword the module doc (lines 19-25) to add the report block to the list of what `what` carries, and to say that the verification text is not redacted again while a failed job's report block is redacted before it enters `what`. Reword the `failure_details` doc (1070-1071) to say only that its own text is not redacted again. Run `cargo fmt --all` so the new code and tests match rustfmt.",
+    "Add a CHANGELOG.md entry at the top of Unreleased/Fixed (after line 35), in the style of the entry at line 39. It gives: the request; the root cause (`event_of_job` read only the outcome reason and the verification, so the review of job 20261017-205554-zaj2, introspection 20261109-075105-011b, never saw the producer's stated reason, blamed job size and led to 20261109-075120-7zqw and 20261109-075131-e5cg); the fix (`producer_report_block` and `event_of_job`, DETAIL_CAP and TEXT_CAP, one redaction pass before the clip, the redactor built only when there is text); the new Err exit through `settle`; the limits (the report is the producer's own claim; Rejected jobs and `failure_details` are unchanged; the three named jobs are not redone; docs/design/defaults-loop.md section 3.3 still says the text is not redacted again and lists only verification failures, a follow-up); 'No refusal rule is added'; and the tests `cargo test -p athena-core introspect` and `cargo test -p athena-cli --test introspection`.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core introspect`, `cargo test -p athena-cli --test introspection` and `cargo test --locked`, and read the output of each. Take the `producer_report_block` call out of `event_of_job` once to confirm that test (a) fails, then put it back."
+  ],
+  "risks": [
+    {
+      "risk": "`JobConfig::at` errors in a repo without athena.toml and defaults.toml, so the new code adds an Err exit that could stop an introspection.",
+      "mitigation": "The redactor is built through a closure that runs only for a Failed job whose report has text, so every Rejected event and every existing fixture is unaffected. An Err is printed by `settle` and records nothing, and the pending-queue path skips the event. Production always has both files at head, because `introspect` reads them next (1668)."
+    },
+    {
+      "risk": "The new tests need the gitleaks binary through `Redactor::new`.",
+      "mitigation": "The existing tests at 2372 and 2423 and the reading.rs tests already need the same binary, so the new tests run wherever those run. Redaction fails closed by design (redact.rs:1-6), so a missing binary shows as a failed test, not a leak."
+    },
+    {
+      "risk": "A large report makes the event text, and so the introspection prompt, long.",
+      "mitigation": "Each string is clipped to TEXT_CAP (400) and each list to DETAIL_CAP (8), so the block holds at most 19 strings of 400 characters. The test asserts the long issue is cut and the ninth issue is replaced by the 'more' line."
+    },
+    {
+      "risk": "Clipping before redaction could cut a secret in half and leave a fragment that gitleaks cannot match.",
+      "mitigation": "Redact the whole set first, then clip. Test (b) puts a token across the 400-character cut and asserts that neither the token nor its first eight characters appears in `what`."
+    },
+    {
+      "risk": "A producer's stated reason may be wrong, and the introspection could repeat it as the cause.",
+      "mitigation": "The report text is the producer's own words and the block states it as the producer's report, so the model weighs it as a claim and not as a verified fact. This is the same trust as the pre-verdict block (1024-1056). No claim is added about whether the report is true."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "event_of_job output and its new Err exit",
+      "dependent": "crates/athena-core/src/introspect.rs `introspect_job` (1398-1404) and `settle` (1565-1577)",
+      "kind": "code",
+      "test": "cargo test -p athena-core introspect (the new tests) and cargo test -p athena-cli --test introspection: Failed jobs there hold producer_report None and Rejected jobs get no block, so the result is unchanged; Err is printed as 'introspection could not be recorded' and records nothing.",
+      "reason": null
+    },
+    {
+      "name": "event_of_job output and its new Err exit",
+      "dependent": "crates/athena-core/src/introspect.rs `requeue_kill_switch_failures` (1513-1519) and `run_pending_introspections` (1540-1563)",
+      "kind": "code",
+      "test": null,
+      "reason": "`requeue_kill_switch_failures` skips an event whose `event_of_job` is Err (`_ => continue`, 1517) and `run_pending_introspections` reads stored events from the pending dir with `pending_files` and never calls `event_of_job`. A skipped job is looked at again on a later pass, and production always has athena.toml and defaults.toml at head, so the Err needs a failed gitleaks run."
+    },
+    {
+      "name": "event_of_job output for a failed job that holds a stored report",
+      "dependent": "crates/athena-core/src/run/mod.rs:451 (`go_with_stages` calls `introspect_job` after a Rejected or Failed finish) and the run tests in crates/athena-core/src/run/tests.rs",
+      "kind": "code",
+      "test": null,
+      "reason": "`go` ignores the return of `introspect_job` (451), so a longer `what` or a new Err cannot change a result, an outcome or a score. The run tests that assert `records.introspections.is_empty()` (6839, 6950, 7041, 7556) are held jobs with no outcome, so `event_of_job` returns Ok(None) before any report is read. The test at 2980 only counts reader calls, which the longer text does not change."
+    },
+    {
+      "name": "Event.what content",
+      "dependent": "crates/athena-core/src/introspect.rs `user_prompt` (1225-1255), `event_key`, `narrow_cases`, `defer` (1430-1445) and the Jev prompt (1703-1706)",
+      "kind": "code",
+      "test": "cargo test -p athena-core introspect",
+      "reason": "`user_prompt` puts `what` into the event JSON and checks `is_mistake` only for intervention categories (`rejected` and `failed` do not parse as one, so `what` is not read for a mistake). `narrow_cases` narrows by `class_of_work` and `category`, and `event_key` by trigger, job and intervention. `defer` serialises the Event into the state directory as before. None of them reads `what` for a decision, so the longer text is carried unchanged."
+    },
+    {
+      "name": "test fixture helper `athena_with_candidate`",
+      "dependent": "crates/athena-core/src/introspect.rs tests `what_of` (2830), `what_of_with` (2872) and the callers of `athena_with` and `athena_with_candidate` (2195-2265; apply_answer tests at 2368-2600)",
+      "kind": "code",
+      "test": "cargo test -p athena-core introspect: the helper keeps its signature and delegates to `athena_with_outcome` with Rejected, 'verification failed' and no config, so its repos and outputs are the same as before.",
+      "reason": null
+    },
+    {
+      "name": "event text for failed jobs in the cli tests",
+      "dependent": "crates/athena-cli/tests/introspection.rs (`introspect_job` calls at 1124, 1546, 1548, 1584; `producer_report: None` at 1165; Failed outcomes from `chain_outcome`, 1169-1182)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test introspection. No assertion reads the event's `what`, and these Failed jobs have no report to show, so their text is unchanged.",
+      "reason": null
+    },
+    {
+      "name": "the introspection record produced from the event",
+      "dependent": "crates/athena-core/src/manage.rs:513 (`run_pending_introspections`), manage.rs:400 and reading.rs:1469 (`introspect_intervention`), `Athena::error_review` (called at introspect.rs:1780)",
+      "kind": "code",
+      "test": null,
+      "reason": "They read the introspection record's fields (`cause`, `failure_class`, `status`) and never the event's `what`. The record schema (`IntrospectionRecord`, records.rs) is unchanged, so no record validation or round-trip test changes. The intervention path does not touch `event_of_job`."
+    },
+    {
+      "name": "no_change outcome (already_done, blocked, gave_up) and its detail",
+      "dependent": "docs/system-facts.md 'Empty producer diff' and `no_change_reason` in crates/athena-core/src/run/candidate.rs:24-54",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan only reads `ProducerReport.no_change` (records.rs:826-839, 'Why the producer left the tree unchanged'). It does not change `no_change_reason`, the stored report or the outcome reason, so the failure reason text and the empty-diff rule are the same."
+    },
+    {
+      "name": "redactor inputs read by event_of_job for a failed job with a report",
+      "dependent": "Redactor::new(config): athena.toml `[personal_data]` allow-list and the gitleaks binary (crates/athena-gate/src/redact.rs:24-30, secrets.rs:99-101)",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-core introspect: the new tests run the real redactor against the committed athena.toml.",
+      "reason": "The config comes from `JobConfig::at` at head, the same source `introspect` uses (1668). No key is added or changed. The gitleaks binary is already required by `introspect` for the same job and by the run that redacted the report (`redact_report`, run/mod.rs:2626-2648), so no new host requirement exists."
+    },
+    {
+      "name": "doc statement that the event text is not redacted again and lists only verification failures",
+      "dependent": "docs/design/defaults-loop.md:134-140 (section 3.3, 'Also reads ... This text is not redacted again') and the doc text at introspect.rs:19-25 and 1066-1071",
+      "kind": "rule",
+      "test": null,
+      "reason": "The two comments in introspect.rs are reworded in step 5. The design doc is not a deliverable of this job and no test reads it (a search of the Rust files for 'defaults-loop.md' finds only doc comments), so it is left as it is and named as a follow-up in the CHANGELOG entry's limits."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of `event_of_job` and of the new `producer_report_block` in introspect.rs.",
+      "command": "git diff -- crates/athena-core/src/introspect.rs",
+      "observes": "`event_of_job` loads `head` once and, only for OutcomeState::Failed with `candidate.producer_report` Some, appends the string `producer_report_block` returns. The helper takes the summary, the first DETAIL_CAP open issues and desires and the no_change kind and detail, calls `redact_all` once, clips each string with `clip(.., TEXT_CAP)`, and writes the `more(total)` line for each list past the cap.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "The new tests (c) and (d) assert `what` exactly. (c): a Failed job with no candidate, one whose candidate has `producer_report: None`, and one whose report has an empty summary, no lists and no_change None, each give `what == \": the producer made no change\"` (the title is empty in the fixture, as `starts_with(\": verification failed\")` at 2857 shows). (d): a Rejected job whose report has a summary and a no_change gives exactly `\": verification failed\"`. `git diff --stat` shows only introspect.rs and CHANGELOG.md, and the diff shows no hunk in `failure_details`, `pre_verdict_block` or the Rejected arm. The module and function doc rewording is comment text only.",
+      "command": "cargo test -p athena-core introspect",
+      "observes": "All introspect tests pass, the equalities hold, and the diff is limited to the two files.",
+      "fails_without": "If the block were built for a Failed job with no report, or for a Rejected job, `a_failed_job_without_a_report_keeps_the_old_text` and `a_rejected_job_event_has_no_report_block` would fail on their equality assertions with `what`. If `failure_details` or the Rejected path changed, `an_event_carries_the_unmet_criterion_and_the_major_finding` (2840) and the pre-verdict tests (2936-2990) would fail.",
+      "seam": "Production entry point: `Athena::event_of_job` (introspect.rs:1579), called as `what_of_with` does (2872-2879). Fixture: `athena_with_outcome` over a tempdir git repo with the stored outcome and candidate records committed (extension of `athena_with_candidate`, 2202-2265). The records are injected as committed files, and no double stands in for the logic. The helper's new parameters are added by plan step 3; `candidate_with` (2902) and `producer_report` (2881) exist."
+    },
+    {
+      "criterion": 3,
+      "method": "Unit test `a_failed_job_event_carries_the_producers_stated_reason` in introspect.rs. Fixture: state Failed, reason 'the producer made no change', no verification, athena.toml and defaults.toml committed, and a candidate whose report has summary 'Stopped: the base has no ledger schema', no_change kind `blocked` with detail 'the base lacks the ledger schema that job 20261017-100000-abcd was to add', one desire, and nine open issues: the first is 2000 'x' and the rest are 'issue 2' to 'issue 9'. It calls `event_of_job` and asserts on `what`.",
+      "command": "cargo test -p athena-core introspect",
+      "observes": "The test passes. `what` starts with ': the producer made no change'. It contains the summary, the no_change detail with the kind (`blocked`) and the desire. The long open issue appears as 400 'x' followed by '...' and not as 401 'x'. 'issue 8' appears, 'issue 9' does not, and the line '- (1 more not shown)' appears. 'Failed checks' does not appear.",
+      "fails_without": "With the report block missing from `event_of_job`, `what` is only the title and the outcome reason. `a_failed_job_event_carries_the_producers_stated_reason` then fails at its first assertion, that `what` contains the no_change detail (the base lacks the schema that an earlier job was to add).",
+      "seam": "Production entry point: `Athena::event_of_job` (introspect.rs:1579), called through the new `what_of_failed` helper in the style of `what_of_with` (2872). Guards and preconditions: a Failed outcome, a stored candidate record with `producer_report` Some, and athena.toml and defaults.toml at head, which the lazy redactor reads. Fixture: tempdir git repo from `athena_with_outcome(OutcomeState::Failed, \"the producer made no change\", None, Some(candidate_with(Some(report))), true)`, injected as committed record files. The `FakeAgentDriver` at 2248 is never called by `event_of_job`. The helper and `what_of_failed` are added by plan step 3; `candidate_with` and `producer_report` exist today."
+    },
+    {
+      "criterion": 4,
+      "method": "The same test as criterion 3. Its assertions check for report text that exists in no other part of `what` (the outcome reason is only 'the producer made no change'), so they hold only when the block is appended.",
+      "command": "cargo test -p athena-core introspect",
+      "observes": "With the change the test passes. With the production lines reverted and the test kept, it fails on the detail assertion and the rest of the module is green.",
+      "fails_without": "Athena's recorded fails-without run keeps the test and takes the `producer_report_block` call out of `event_of_job`. The first assertion of `a_failed_job_event_carries_the_producers_stated_reason`, that `what` contains the no_change detail, then panics, so `cargo test -p athena-core introspect` exits 101. Every other introspect test passes in that run.",
+      "seam": "The same as criterion 3. The revert removes only the production lines, so the fixture, the helper and the test exist in both runs. `event_of_job` is the production entry point, and the injected input is the committed candidate record."
+    },
+    {
+      "criterion": 5,
+      "method": "Unit test `the_report_text_in_an_event_is_redacted`. It builds the token at run time as `[\"gh\",\"p_\"].concat()` plus 'Zq8rT2vK9mW4xN7bP3cH6jL1sD5fG0aYuE2i' (the form at reading.rs:2262-2266), so no secret-shaped literal is written in a file. The summary is `format!(\"key {token}\")`; one desire is `format!(\"use {token}\")`; a second desire is 390 'y', a space and the token, so the 400-character cut falls inside the token. It calls `event_of_job` on the Failed fixture with committed config. The redaction is the production `Redactor` with the real gitleaks, as in the tests at introspect.rs:2372 and reading.rs:2260.",
+      "command": "cargo test -p athena-core introspect",
+      "observes": "`!what.contains(&token)`, `!what.contains(&token[..8])`, and `what.contains(\"[secret:github-pat]\")`. The diff also shows `redact_all` before `clip`.",
+      "fails_without": "If the `redact_all` call is removed, the token stays in `what` and `the_report_text_in_an_event_is_redacted` fails at `!what.contains(&token)`. If the clip ran before the redaction, the 390-character desire would be cut inside the token and a fragment such as `ghp_Zq8r` would remain, and the fragment assertion would fail.",
+      "seam": "The same entry point and fixture as criterion 3. The redactor is the production one, built inside `event_of_job` through `JobConfig::at` and `Athena::redactor` (lib.rs:284) from the committed athena.toml, so it is no double. The gitleaks binary is already needed by the existing tests at 2372 and 2423, so the test runs where they run."
+    },
+    {
+      "criterion": 6,
+      "method": "Athena records the three checks on the final tree; the verifier runs them as three whole commands, `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. It also runs `cargo test -p athena-core introspect` for the existing introspect tests and `cargo test -p athena-cli --test introspection` for the callers of `introspect_job`.",
+      "command": "cargo test --locked",
+      "observes": "Each command exits 0. The existing introspect tests (`what_of`, `what_of_with` and the pre-verdict tests) pass unchanged. The cli introspection tests (introspect_job at tests/introspection.rs:1124, 1546, 1548 and 1584) pass because their Failed jobs hold `producer_report: None` (1165) and their Rejected jobs get no block.",
+      "fails_without": "Without the change the recorded `test` check is red: the two new tests (`a_failed_job_event_carries_the_producers_stated_reason`, `the_report_text_in_an_event_is_redacted`) panic and `cargo test --locked` exits 101. Two mutations of the change would also turn existing tests red. First, an eager `JobConfig::at` at the top of `event_of_job`: `an_event_carries_the_unmet_criterion_and_the_major_finding` (2840) and the pre-verdict tests (2936-2990) panic at `.unwrap()`, because their fixture has no athena.toml (capability.rs:37). Second, a report block for a report with nothing to show: `a_failed_job_without_a_report_keeps_the_old_text` fails. A formatting slip in the new code fails `cargo fmt --all --check`, and an unused value or too many arguments fails clippy `-D warnings`.",
+      "seam": "Production entry points, all existing and read in the code: `Athena::event_of_job` (introspect.rs:1579) through `what_of` (2830) and `what_of_with` (2872) over the tempdir repo from `athena_with_candidate` (2202), which keeps its signature; and `Athena::introspect_job` (1398) through `setup(...)` in crates/athena-cli/tests/introspection.rs, a fixture that commits athena.toml (line 377). The `go` path (run/mod.rs:451) reaches the same function in the run tests. The injected input is committed records in a git repo, and the model driver double is `FakeAgentDriver`, which stands in only for the model and not for the logic under test. No new seam is needed for this criterion; the new tests' helper is added by step 3."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "4d9d6cea47bbf527324f2bee8ffd830fdb4ca6b65d8ab5397e3fa93eb817ceab"
+}
