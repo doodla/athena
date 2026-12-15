@@ -661,11 +661,19 @@ fn the_pass_reads_only_within_the_budget() {
         plan: vec![vague("vague")],
         ..Stub::default()
     };
-    // A read (cap 0.2) plus a run (cap 1.0) does not fit 1.0.
-    let report = drain::drain(&stub, limits(1.0), &Quiet).unwrap();
+    // A budget of 0 is spent before the first call: nothing is read.
+    let report = drain::drain(&stub, limits(0.0), &Quiet).unwrap();
     assert!(stub.log().is_empty(), "{:?}", stub.log());
     assert_eq!(report.refused.len(), 1);
     assert!(report.notes.iter().any(|n| n.contains("no room")));
+    // With money left the read (cap 0.2) is made, though a read plus a run (cap 1.0) is more than 1.0.
+    let stub = Stub {
+        items: vec!["vague"],
+        plan: vec![vague("vague")],
+        ..Stub::default()
+    };
+    drain::drain(&stub, limits(1.0), &Quiet).unwrap();
+    assert_eq!(stub.log().first().map(String::as_str), Some("read vague"));
 }
 
 #[test]
@@ -1575,15 +1583,16 @@ fn a_pass_that_landed_nothing_cannot_report_target_met_from_a_stale_rating() {
 }
 
 #[test]
-fn a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued() {
-    // Item a costs 0.8 with its rating. Item b needs room for a reading and a run (0.2 + 1.0) on top of that.
+fn a_budget_spent_stops_with_the_rest_still_queued() {
+    // Item a costs 0.8 with its rating. With a budget of 0.8 that is the whole budget, so b is not started
+    // although it was never judged by its cap.
     let stub = Stub {
         items: vec!["a", "b", "c"],
         outcomes: passing(),
         ratings: RefCell::new(vec![3, 3, 3]),
         ..Stub::default()
     };
-    let report = drain::drain(&stub, limits(1.9), &Quiet).unwrap();
+    let report = drain::drain(&stub, limits(0.8), &Quiet).unwrap();
     assert_eq!(report.stop, Stop::BudgetSpent);
     assert_eq!(stub.log(), ["read a", "run a", "land a", "rate"]);
     let queued: Vec<&str> = report.queued.iter().map(|i| i.job.as_str()).collect();
@@ -1593,9 +1602,39 @@ fn a_budget_too_small_for_the_next_call_stops_with_the_rest_still_queued() {
 }
 
 #[test]
+fn a_call_may_start_below_the_budget_and_drain_stops_as_budget_spent_once_it_is_reached() {
+    // Item a costs 0.8 with its rating. Item b needs room for a reading and a run (0.2 + 1.0) of caps on top
+    // of that, which 1.0 does not give: but 0.8 is below the budget and nothing is in flight, so b starts. It
+    // costs 0.6, spend is 1.4, and the rating of b is not taken, so c stays queued.
+    let stub = Stub {
+        items: vec!["a", "b", "c"],
+        outcomes: passing(),
+        ratings: RefCell::new(vec![3, 3, 3]),
+        ..Stub::default()
+    };
+    let report = drain::drain(&stub, limits(1.0), &Quiet).unwrap();
+    assert_eq!(
+        stub.log(),
+        [
+            "read a", "run a", "land a", "rate", "read b", "run b", "land b"
+        ]
+    );
+    assert_eq!(report.stop, Stop::BudgetSpent);
+    assert_eq!(report.landed, 2);
+    assert!(
+        (report.spent_usd - 1.4).abs() < 1e-9,
+        "{}",
+        report.spent_usd
+    );
+    let queued: Vec<&str> = report.queued.iter().map(|i| i.job.as_str()).collect();
+    assert_eq!(queued, ["c"]);
+    assert!(display::drain(&report).contains("budget spent"));
+}
+
+#[test]
 fn a_rating_that_does_not_fit_the_budget_is_not_taken() {
-    // With a budget of 1.3 the job fits to start (0.2 + 1.0 of caps). The run then costs 1.0, not the 0.5 the
-    // other tests use, so 0.1 + 1.0 is spent and the rating's cap of 0.3 no longer fits.
+    // With a budget of 1.1 the job starts (0.2 + 1.0 of caps with nothing spent). The run then costs 1.0, not
+    // the 0.5 the other tests use, so 0.1 + 1.0 = 1.1 is spent, the whole budget, and no rating is taken.
     let stub = Stub {
         items: vec!["a"],
         outcomes: passing(),
@@ -1603,7 +1642,7 @@ fn a_rating_that_does_not_fit_the_budget_is_not_taken() {
         run_cost: Some(1.0),
         ..Stub::default()
     };
-    let report = drain::drain(&stub, limits(1.3), &Quiet).unwrap();
+    let report = drain::drain(&stub, limits(1.1), &Quiet).unwrap();
     assert_eq!(stub.log(), ["read a", "run a", "land a"], "no rating call");
     assert_eq!(report.stop, Stop::BudgetSpent);
     assert_eq!(report.landed, 1);
@@ -1613,7 +1652,7 @@ fn a_rating_that_does_not_fit_the_budget_is_not_taken() {
         rating.is_none(),
         "no rating, so none can be called a result"
     );
-    // With room for the rating, the same run meets the target.
+    // With money left after the rating (1.1 + 0.2 = 1.3 of 1.4), the same run meets the target.
     let stub = Stub {
         items: vec!["a"],
         outcomes: passing(),
@@ -6054,7 +6093,7 @@ fn drain_works_the_requests_a_plan_read_in_plan_order_without_reading_them_again
 }
 
 #[test]
-fn the_default_plan_budget_affords_a_read_where_drain_would_need_a_read_and_a_run() {
+fn the_default_plan_budget_affords_a_read_and_a_drain_budget_of_zero_reads_nothing() {
     let fx = Fixture::new();
     let scenario = rated_scenario();
     let invocations = scenario.invocations.clone();
@@ -6062,16 +6101,17 @@ fn the_default_plan_budget_affords_a_read_where_drain_would_need_a_read_and_a_ru
     let (job, _) = athena.queue(FIRST).unwrap();
     let lander = RecordingLander::default();
     let steps = real_steps(&athena, &lander);
-    // With the repository's own caps (athena.toml) a read plus a run does not fit the default budget of 2.
+    // With the repository's own caps (athena.toml) a read plus a run is more than the default budget of 2,
+    // and a read alone fits it.
     let caps = steps.caps().unwrap();
     assert_eq!((caps.read, caps.run), (2.0, 50.0));
     assert!(caps.read + caps.run > 2.0 && caps.read <= 2.0);
 
-    // Drain at that budget reads nothing: the run would not fit.
+    // Drain with no budget reads nothing: the budget is spent before the first call.
     let refused = drain::drain(
         &steps,
         Limits {
-            budget_usd: 2.0,
+            budget_usd: 0.0,
             ..work_everything()
         },
         &Quiet,
@@ -6098,12 +6138,20 @@ fn plan_reserves_only_the_read_cap_with_the_stub_caps() {
     };
     drain::plan(&stub, 0.3, &Quiet).unwrap();
     assert_eq!(stub.log(), ["read vague"]);
+    // Drain reads at 0.3 too, since a call starts while spend is below the budget; at 0 it reads nothing.
     let stub = Stub {
         items: vec!["vague"],
         plan: vec![vague("vague")],
         ..Stub::default()
     };
     drain::drain(&stub, limits(0.3), &Quiet).unwrap();
+    assert_eq!(stub.log().first().map(String::as_str), Some("read vague"));
+    let stub = Stub {
+        items: vec!["vague"],
+        plan: vec![vague("vague")],
+        ..Stub::default()
+    };
+    drain::drain(&stub, limits(0.0), &Quiet).unwrap();
     assert!(stub.log().is_empty(), "{:?}", stub.log());
 }
 
@@ -6575,11 +6623,24 @@ fn an_approval_that_does_not_fit_the_budget_is_not_made_and_the_proposal_stays_o
         approvable: vec![in_limit_proposal()],
         ..Stub::default()
     };
-    // The reading and the run need 1.2 together.
-    let report = drain::drain(&stub, limits(1.1), &Quiet).unwrap();
+    // A spent budget (0) leaves no room.
+    let report = drain::drain(&stub, limits(0.0), &Quiet).unwrap();
     assert!(stub.log().is_empty(), "{:?}", stub.log());
     assert_eq!(report.waiting, vec![in_limit_proposal()]);
     assert!(report.notes.iter().any(|n| n.contains("not approved")));
+    // The reading and the run need 1.2 together, which 1.1 is short of; but with nothing spent and nothing in
+    // flight the approval is made.
+    let stub = Stub {
+        approvable: vec![in_limit_proposal()],
+        ..Stub::default()
+    };
+    let report = drain::drain(&stub, limits(1.1), &Quiet).unwrap();
+    assert!(
+        stub.log().iter().any(|l| l.starts_with("approve ")),
+        "{:?}",
+        stub.log()
+    );
+    assert!(report.waiting.is_empty(), "{:?}", report.waiting);
 }
 
 const LOW: &str = "20261015-130001-a1b2";
@@ -7286,16 +7347,16 @@ fn passed_over_item_is_logged_once_with_its_reason() {
         "c",
         &["run ended first", "job limit"],
     );
-    // Budget: a read and a run fit once.
+    // Budget: the first item (read, run and rating, 0.8) spends it all.
     assert_passed_over(
         &three(["a", "b", "c"], apart),
-        limits(1.5),
+        limits(0.8),
         "b",
         &["budget"],
     );
     assert_passed_over(
         &three(["a", "b", "c"], apart),
-        limits(1.5),
+        limits(0.8),
         "c",
         &["run ended first", "budget spent"],
     );
@@ -7538,8 +7599,8 @@ fn the_site_generator_is_an_outcome_changing_path() {
 // The source check is guarded by the budget and counted in the spend
 
 #[test]
-fn the_source_check_runs_only_when_its_whole_cap_fits_and_otherwise_drain_stops_as_budget_spent() {
-    // One item costs 0.8 (read 0.1, run 0.5, rating 0.2). The check's cap of 1.0 does not fit a budget of 1.5.
+fn the_source_check_runs_while_the_budget_is_not_spent_and_otherwise_drain_stops_as_budget_spent() {
+    // One item costs 0.8 (read 0.1, run 0.5, rating 0.2), the whole of a budget of 0.8: the check is not made.
     let stub = Stub {
         items: vec!["a"],
         outcomes: passing(),
@@ -7547,7 +7608,7 @@ fn the_source_check_runs_only_when_its_whole_cap_fits_and_otherwise_drain_stops_
         check_cap: 1.0,
         ..Stub::default()
     };
-    let report = drain::drain(&stub, limits(1.5), &Quiet).unwrap();
+    let report = drain::drain(&stub, limits(0.8), &Quiet).unwrap();
     assert_eq!(report.stop, Stop::BudgetSpent);
     assert!(!report.target_met());
     assert!(
@@ -7556,16 +7617,18 @@ fn the_source_check_runs_only_when_its_whole_cap_fits_and_otherwise_drain_stops_
         stub.log()
     );
     assert!(report.notes.iter().any(|n| n.contains("source check")));
-    // The same run with room for the cap meets the target.
-    let stub = Stub {
-        items: vec!["a"],
-        outcomes: passing(),
-        ratings: RefCell::new(vec![5]),
-        check_cap: 1.0,
-        ..Stub::default()
-    };
-    let report = drain::drain(&stub, limits(1.9), &Quiet).unwrap();
-    assert_eq!(report.stop, Stop::TargetMet);
+    // The same run with money left, even less than the check's cap, meets the target.
+    for budget in [1.5, 1.9] {
+        let stub = Stub {
+            items: vec!["a"],
+            outcomes: passing(),
+            ratings: RefCell::new(vec![5]),
+            check_cap: 1.0,
+            ..Stub::default()
+        };
+        let report = drain::drain(&stub, limits(budget), &Quiet).unwrap();
+        assert_eq!(report.stop, Stop::TargetMet, "budget {budget}");
+    }
 }
 
 #[test]
@@ -9425,9 +9488,32 @@ mod parallel {
 
     #[test]
     fn jobs_side_by_side_hold_their_caps_so_they_cannot_overspend_the_budget() {
-        // One job holds 0.2 + 1.0 while it works; a second would need 1.2 more, over 1.7 in all. The second
-        // waits for the first, which leaves 0.8 spent (read 0.1, run 0.5, rating 0.2): another 1.2 is over
-        // 1.7 whatever else ends, so the run stops for the budget with one job landed.
+        // One job holds 0.2 + 1.0 while it works, over the budget of 0.5, but it starts alone because nothing
+        // is spent. A second never starts beside it. Once the first has run, spent is 0.6 (read 0.1, run 0.5),
+        // which is over the budget: the second is not started and the run stops for the budget with one job
+        // landed, having spent more than the budget by less than the one call's overshoot.
+        let shared = Shared {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            run_ms: 300,
+            ..Shared::default()
+        };
+        let report = run_with(&shared, 2, 0.5);
+        assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "{:?}", shared.log());
+        assert_eq!(report.stop, Stop::BudgetSpent);
+        assert!(
+            (report.spent_usd - 0.6).abs() < 1e-9,
+            "{}",
+            report.spent_usd
+        );
+        assert_eq!(landed_jobs(&report).len(), 1);
+    }
+
+    #[test]
+    fn a_cap_that_would_pass_the_total_beside_held_caps_waits_and_starts_after_they_end() {
+        // Budget 1.7: the first job holds 1.2 of caps, so the second (1.2 more, 2.4 in all) waits although spend
+        // is below the budget. It starts once nothing is in flight; the order of the second's start and the
+        // first's rating does not change what is spent (0.8 + 0.8 = 1.6) or what lands.
         let shared = Shared {
             items: vec!["a", "b"],
             plan: independent(&["a", "b"]),
@@ -9436,9 +9522,21 @@ mod parallel {
         };
         let report = run_with(&shared, 2, 1.7);
         assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "{:?}", shared.log());
-        assert_eq!(report.stop, Stop::BudgetSpent);
-        assert!(report.spent_usd <= 1.7, "{}", report.spent_usd);
-        assert_eq!(landed_jobs(&report).len(), 1);
+        let runs: Vec<String> = shared
+            .log()
+            .into_iter()
+            .filter(|e| e.starts_with("start ") || e.starts_with("end "))
+            .collect();
+        assert_eq!(runs.len(), 4, "{runs:?}");
+        assert!(runs[0].starts_with("start ") && runs[1].starts_with("end "));
+        assert!(runs[2].starts_with("start ") && runs[3].starts_with("end "));
+        assert_eq!(landed_jobs(&report), ["a", "b"]);
+        assert!(
+            (report.spent_usd - 1.6).abs() < 1e-9,
+            "{}",
+            report.spent_usd
+        );
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", report.notes);
     }
 
     #[test]
@@ -10413,7 +10511,8 @@ mod rebase_recheck {
         }
         .moves("a", &["src/a.rs"], &["src/a.rs"]);
         let lines = Lines::default();
-        let report = drain::drain_concurrent(&steps, limits(2.0), &lines, 1).unwrap();
+        // The read (0.1) and the run (0.5) spend 0.6, the whole budget, before the re-check is due.
+        let report = drain::drain_concurrent(&steps, limits(0.6), &lines, 1).unwrap();
         assert_eq!(
             steps.log(),
             ["run a", "rebase a"],
@@ -10429,7 +10528,7 @@ mod rebase_recheck {
                 .any(|l| l.starts_with("plan       a passed over:") && l.contains(why)),
             "{said:#?}"
         );
-        assert!(report.spent_usd <= 2.0, "{}", report.spent_usd);
+        assert!(report.spent_usd <= 0.6 + 1e-9, "{}", report.spent_usd);
     }
 
     #[test]

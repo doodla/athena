@@ -1,0 +1,128 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261215-011144-342q",
+  "base_commit": "9ee67f6e777a18e63894fbe93619c36aa0647461",
+  "base_fingerprint": "sha256:bb99901055f23b7f6ea2004107398ea506c065361a3618e9bc7133215b21f07b",
+  "previous_job": "20261214-125330-zwk2",
+  "candidate_commit": "e184ca9f5f07e0324f83bb3a1e0b151c4849ac50",
+  "candidate_tree": "842b007b8a0b3088d8616645cf1daf31536859e8",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 529920
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 357946
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 427826
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 502404
+    }
+  ],
+  "fingerprint": "sha256:4c8c25a8c11fe72eb84299283b77eeaf831697ba5ebf48ae6faaf49349aaf9af",
+  "violations": [],
+  "producer_report": {
+    "summary": "`athena drain` now starts a call while spend is below `--budget`, and stops as 'budget spent' only once spend reaches the budget. Root cause: `Budget::fits` and `Budget::room` in drain.rs compared spend plus the whole cap with the budget, so a call was refused with money left. The new rule: a call starts if spend + caps held + its cap is within the budget, or if nothing is in flight and spend is below the budget. `Room::Short` applies only when spend has reached the budget (tolerance 1e-9). A call that does not fit beside in-flight calls waits (`Room::Wait`), so it never starts beside them past the budget. Spend can pass the budget by at most one call that started alone. The docs, `Stop::meaning` and the old-rule tests were moved to the new rule, and two new unit tests and two new integration tests were added. D193 is appended to docs/decisions.md, and CHANGELOG.md has one new bullet. In this send-back I found the failing `retry` target passing on rerun. A full `cargo test --locked -q`, clippy, fmt, the policy test and the mirrors test all pass.",
+    "files": [
+      "crates/athena-cli/src/drain.rs",
+      "crates/athena-cli/tests/drain.rs",
+      "docs/decisions.md",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-cli --test retry",
+        "result": "pass",
+        "note": "the failing target from the send-back; 28 passed on rerun. The retry tests do not touch drain budgets, so the earlier failure looks like a timing flake under load (not proven)"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test --locked -q",
+        "result": "pass",
+        "note": "whole workspace rerun, every target ok, 0 failed"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean"
+      },
+      {
+        "command": "cargo test -q -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test -q -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -q -p athena-cli a_call_may_start_below_the_budget",
+        "result": "pass",
+        "note": "unit and integration test both pass"
+      },
+      {
+        "command": "cargo test -q -p athena-cli a_cap_that_would_pass",
+        "result": "pass",
+        "note": "unit and integration test both pass"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "In crates/athena-cli/src/drain.rs, Budget::fits and Budget::room let a call start when spent < total and nothing is in flight, even if spent+cap > total. Room::Short applies only once spent >= total. The module docs, the Room docs and the Stop::BudgetSpent notes describe the new rule. Check with git diff.",
+        "status": "met",
+        "evidence": "drain.rs Budget (about lines 390-421): `fits` is `spent + held + cap <= total + EPS || (idle() && !spent_up())`; `room` is Fits if fits, else Short if spent_up(), else Wait. Docs on fits/room, the module docs, the Room, LandStep and ItemEnd docs, Stop::BudgetSpent and Stop::meaning were reworded to the new rule. Read with `git diff -- crates/athena-cli/src/drain.rs`."
+      },
+      {
+        "criterion": "A test in drain.rs or crates/athena-cli/tests/budgets.rs shows a drain with budget 1.00 and spent 0.60 starts a call capped at 0.80, and then ends as 'budget spent' once spend reaches 1.00. It fails on the old Budget::room. Run `cargo test -p athena-cli`.",
+        "status": "met",
+        "evidence": "Unit test a_call_may_start_below_the_budget_and_room_turns_short_once_spend_reaches_it (drain.rs: Budget 1.0, spent 0.6, room(0.8) Fits, spent 1.0 Short) and integration test a_call_may_start_below_the_budget_and_drain_stops_as_budget_spent_once_it_is_reached (tests/drain.rs: Stub items a,b,c, limits(1.0), b starts, stop BudgetSpent, c queued). Ran `cargo test -q -p athena-cli a_call_may_start_below_the_budget`: 1 passed in each target. The old room gives Short at spent 0.6 + cap 0.8 > 1.0, so the Fits assertion fails there (reasoned from the old code, not run against it)."
+      },
+      {
+        "criterion": "A test shows that with spent < total and held caps in flight, a call whose cap would pass the total beside them gets Room::Wait. It starts only after the in-flight calls end, and never beside them past the total. Run `cargo test -p athena-cli`.",
+        "status": "met",
+        "evidence": "Unit test a_cap_that_would_pass_the_total_beside_held_caps_waits (drain.rs: budget 10, spent 3, held 6: Wait for 5 and 100, Fits for 1; Fits once released; Short at spent 10) and integration test a_cap_that_would_pass_the_total_beside_held_caps_waits_and_starts_after_they_end (tests/drain.rs: Shared, 2 workers, budget 1.7, peak 1, both land). Ran `cargo test -q -p athena-cli a_cap_that_would_pass`: 1 passed in each target."
+      },
+      {
+        "criterion": "Existing budget and drain tests that asserted the old stop (spend+cap>budget) are updated to the new rule. `cargo test` passes, `cargo clippy --all-targets` is clean and `cargo fmt --check` passes.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I also ran them: `cargo test --locked -q` (all targets ok, 0 failed; the athena-cli drain integration target 234 passed), `cargo clippy --all-targets --locked -- -D warnings` clean, `cargo fmt --all --check` clean. The earlier `retry` target failure passed on rerun (28 passed) and does not read drain budgets."
+      },
+      {
+        "criterion": "A new appended entry in docs/decisions.md records the change with a Provenance bullet, and existing entries are not edited. CHANGELOG.md lists the change.",
+        "status": "met",
+        "evidence": "`git diff -- docs/decisions.md CHANGELOG.md`: decisions.md only gains D193 after the last line of D192 (@@ -5770,3 +5770,39), with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet, and no 'amends' or 'supersedes'. CHANGELOG.md gains one bullet at the top of Unreleased / Changed. `cargo test -p xtask --test policy` and `--test mirrors` pass."
+      }
+    ],
+    "open_issues": [
+      "Follow-ups outside the deliverables, named in CHANGELOG.md and D193: the `athena drain --help` text in crates/athena-cli/src/main.rs and docs/design/async-drain.md still state the old rule.",
+      "Under the new rule a request whose reading spends the last of the budget stays read and is not run. This is recorded as a limit in D193 and the changelog.",
+      "The send-back failure in `athena-cli --test retry` did not reproduce: it passed alone (28 passed) and in the full `cargo test --locked -q` rerun."
+    ],
+    "mistakes": [],
+    "learnings": [
+      "The `retry` integration target passed on rerun with no change, and it does not read drain budgets, so the earlier failure looks like a timing flake under load; I did not prove it.",
+      "Policy hooks block grep, head, tail, echo and writes under /tmp for the producer; use `cargo test -q` to keep output short."
+    ],
+    "desires": [
+      "A way to read the full output of a large test run when the policy hook blocks reads outside the working directory."
+    ]
+  }
+}
