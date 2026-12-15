@@ -1,0 +1,157 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261109-095039-c6ce",
+  "n": 1,
+  "at": "2026-12-15T16:40:37.275542351Z",
+  "invocation_seq": 2,
+  "base_commit": "09bc339842cb4ab623e0000ba21b5ccec49d9d55",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Show retry mode, stop reason and cost range; add retry --dry-run",
+  "summary": "`athena retry <job>` will print the earlier attempt's stop reason, the retry mode (merge a stale candidate, build on the rejected candidate, or start over from the base) and a cost range from earlier retries of that mode before any model call. `--dry-run` prints this and exits. The retry help text names all three modes. Job 20261028-065911-m6m5 is referenced as the replay case; its own candidate is dropped.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the printed mode, stop reason and zero model calls, not that wiring exists."
+    },
+    {
+      "id": "tested",
+      "how": "Tests per mode, for help text, and the replay; fmt, clippy and test pass."
+    },
+    {
+      "id": "small",
+      "how": "One focused change to the retry command, its preview and help."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running `athena retry` (the owner) should see what the retry will do and cost before paying, as the request states.",
+    "Code survey: read crates/athena-cli/src/main.rs (Retry subcommand at lines 46-59, help test at ~1472), crates/athena-cli/src/commands.rs (retry at line 25 calls athena.retry then show_proposal), crates/athena-core/src/reading.rs (Athena::retry at ~1278, which calls ask(), where the reader model runs, after preflight), crates/athena-core/src/reading/retry.rs (tree_retry_seed and qualifies_for_tree_retry decide the build-on-rejected mode; retried_job), and crates/athena-cli/tests/retry.rs (fixtures reject, run_retry, a_stale_job_can_be_retried, a_content_only_rejection_retries_from_the_rejected_tree). The merge mode is the stale case (land.rs); base start is the fallback. The mode and cost are computed from Records with no model call. The entry point resolves the job, then preflight, then ask(); the dry-run exits after the mode is printed, before ask(). No new record or data file is added, so no records validation allow-list change (check_record_file/AnyRecord) applies. Cost is measured directly from recorded spend of earlier retry jobs (request 'try again on ...') grouped by mode.",
+    "Existing code: reuses crates/athena-core/src/reading/retry.rs (tree_retry_seed, qualifies_for_tree_retry, retried_job), crates/athena-core/src/reading.rs Athena::retry and crates/athena-cli/src/commands.rs retry; extends them with a mode-classifying function and a dry-run path.",
+    "Field meaning: the new `--dry-run` flag is a new clap argument on Retry in crates/athena-cli/src/main.rs; it reuses no existing field. Cost range uses the existing per-job spend in records.",
+    "Job 20261028-065911-m6m5 (end state failed, low disk before the verifier, no verification) is addressed as a replay input: its records, replayed through the new mode function, must give start over from the base. Its earlier candidate (it added a reading replay and changed reading.rs, run/mod.rs, briefs.rs, lib.rs, records.rs, verify.rs, store.rs, docs/records.md) is dropped, not kept; only crates/athena-cli/src/main.rs and CHANGELOG.md overlap and are redone here for this request. Its single finding (low disk) is the environment and does not apply to this change.",
+    "Mode terms: merge = stale job whose candidate is kept; build on rejected = content-only rejection with a candidate commit and unchanged base (tree_retry_seed returns Some); start over = anything else, including no candidate or an unmergeable one.",
+    "With too few earlier retries of a mode the output says no estimate is available instead of inventing a range.",
+    "Helper code goes in crates/athena-core/src/reading/retry.rs; core is where the records and the classification rules live, so the CLI only prints."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Three tests in crates/athena-cli/tests/retry.rs, one per mode (merge a stale candidate, build on the rejected candidate, start over from the base), each run `athena retry <job> --dry-run`; each asserts the printed mode and the earlier stop reason, and that the scripted model received zero calls. Check by `cargo test -p athena-cli --test retry`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a non-dry-run `athena retry` prints the stop reason, mode and a cost range line before the first model call (the order is asserted against the scripted model's call log). Check by `cargo test -p athena-cli --test retry`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test builds the cost range from the recorded spend of earlier retries of the same mode only, and says no estimate is available when none exist. Check by `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test replays the records of job 20261028-065911-m6m5 (failed for low disk, no verification, no kept candidate) and asserts the printed mode is start over from the base, not reuse of kept work. Check by `cargo test -p athena-cli --test retry`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A unit test in crates/athena-cli/src/main.rs asserts the rendered long help of `retry` names all three modes, including building on the rejected candidate and fixing only the findings, and `--dry-run`. Check by `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The Retry doc comment in crates/athena-cli/src/main.rs names merging a stale candidate, building on the rejected candidate and fixing only the findings, and starting over from the base; Retry has a `dry_run: bool` `--dry-run` argument; commands.rs passes it through.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry for the retry preview and `--dry-run`, noting the corrected help text.",
+      "kind": "content"
+    },
+    {
+      "text": "No unrelated behavior changes: `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass, and the existing tests in crates/athena-cli/tests/retry.rs pass unchanged.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.99
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.99
+    }
+  ],
+  "out_of_scope": [
+    "Changing athena.toml, defaults.toml or workflows",
+    "Any change to how a retry runs after the preview (mode choice, seeding, merging) beyond printing it",
+    "Job 20261028-065911-m6m5's candidate work: the reading replay, athena.replay/1 record, check-reading command, and its changes to crates/athena-core/src/run/mod.rs, crates/athena-core/src/lib.rs, crates/athena-core/src/verify.rs, crates/athena-core/src/store.rs, crates/athena-context/src/briefs.rs, crates/athena-data/src/records.rs and docs/records.md are dropped",
+    "Disk cleanup or reservation before the verifier"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.9,
+        "p50": 2.0,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2400.0,
+        "p90": 5000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6833602584814217,
+      "p_user_intervenes": 0.06483357452966715,
+      "cost_usd": {
+        "p10": 0.5576820397261801,
+        "p50": 1.5570277039454117,
+        "p90": 6.8299989059840405
+      },
+      "wall_time_s": {
+        "p10": 609.6994215932683,
+        "p50": 2237.4390717059996,
+        "p90": 4664.314847355666
+      }
+    }
+  },
+  "departures": "Spans core, CLI and tests with a records replay, so cost and time are above the reference."
+}
