@@ -3,7 +3,13 @@
 
 use super::*;
 
-pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> Result<u8> {
+pub(crate) fn ask(
+    request: Vec<String>,
+    yes: bool,
+    later: bool,
+    json: bool,
+    wait: bool,
+) -> Result<u8> {
     let athena = open(true)?;
     if later {
         let (job, commit) = athena.queue(&request.join(" "))?;
@@ -19,10 +25,10 @@ pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> R
         return Ok(0);
     }
     let proposal = athena.ask(&request.join(" "), &Terminal)?;
-    show_proposal(&athena, proposal, yes, json)
+    show_proposal(&athena, proposal, yes, json, wait)
 }
 
-pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
+pub(crate) fn retry(job: String, yes: bool, json: bool, wait: bool) -> Result<u8> {
     let athena = open(true)?;
     let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;
     if !from_introspection {
@@ -30,7 +36,7 @@ pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
             "job {job} has no introspection record with a proposed request; retrying as 'try again on' does, from its request and findings"
         );
     }
-    show_proposal(&athena, proposal, yes, json)
+    show_proposal(&athena, proposal, yes, json, wait)
 }
 
 pub(crate) fn propose(json: bool) -> Result<u8> {
@@ -262,6 +268,8 @@ pub(crate) fn priority(job: String, level: String, json: bool) -> Result<u8> {
 
 pub(crate) fn hold(job: String, json: bool) -> Result<u8> {
     let athena = open(true)?;
+    // A job whose worker was killed still has its entry until a reap: the job is not running then.
+    athena.state.registry().reap();
     let id = athena.set_hold(&job)?;
     if json {
         print_json(&serde_json::json!({ "job": id.as_str(), "on_hold": true }))?;
@@ -297,10 +305,41 @@ pub(crate) fn focus(text: Option<String>, json: bool) -> Result<u8> {
     Ok(0)
 }
 
-pub(crate) fn go(job: String, json: bool) -> Result<u8> {
+pub(crate) fn go(job: String, json: bool, wait: bool) -> Result<u8> {
     let athena = open(true)?;
     warn_if_stale(&athena);
-    go_and_report(&athena, &job, AcceptedBy::User, json)
+    go_and_report(
+        &athena,
+        &job,
+        AcceptedBy::User,
+        json,
+        Start::from_wait(wait),
+    )
+}
+
+/// `athena go <job> --worker user|flag`, as [`wiring::start_worker`] starts it: this process is the job's
+/// detached worker. It is the leader of its own process group, so it registers its own pid as the group and
+/// is its own owner: the registry ends a group whose owner died, and the worker must not be ended when the
+/// command that started it is. The registration is removed when the run ends, however it ends; when the
+/// worker is killed, the next reap removes it and the job reads as interrupted, which a drain resumes.
+///
+/// It prints the started line (what [`wiring::start_worker`] waits for) once the job has begun, and the
+/// result as `go` prints it. Its output goes to the job's worker log.
+pub(crate) fn go_worker(job: String, who: &str) -> Result<u8> {
+    let accepted_by = match who {
+        "user" => AcceptedBy::User,
+        "flag" => AcceptedBy::Flag,
+        other => anyhow::bail!("a worker is started for `user` or `flag`, not {other:?}"),
+    };
+    let athena = open(true)?;
+    let pid = std::process::id();
+    let _worker = wiring::WorkerGuard::register(&athena.state.registry(), pid as i32, &job)?;
+    warn_if_stale(&athena);
+    let view = wiring::StartedView::new(Terminal, |id: &str| {
+        println!("{}", wiring::started_line(id, pid));
+    });
+    let result = athena.go_with_stages(&job, accepted_by, &view, &view)?;
+    report_go(&athena, result, false)
 }
 
 pub(crate) fn land(job: String, json: bool) -> Result<u8> {

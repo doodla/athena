@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-071031-gj4j",
+  "round": 2,
+  "at": "2026-12-15T07:30:55.570993616Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "If the gate refuses job 2's landing commit, the plan reports it and does not work around it. Criterion 1 would then be unshown, and this would only surface at the producer stage.",
+      "evidence": "close.rs:333-344 fails the job when `build_commit` is refused. The test's squash M is made with `commit_tree` with no trailer and no host history. Only the new landing commit is gated, against the rebuilt head as its parent (close.rs:333), so a refusal is unlikely, but the plan does not show this. Fix: Have the producer write and run the new `go` test (Step 5) before the other tests. Say in the plan that a gate refusal caused by the fixture is fixed in the fixture (message or parent), and that any other refusal is recorded as a finding against criterion 1.",
+      "location": "Risks: 'The go-level landing test may be refused by the in-process gate'; Decision 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The fix only applies when the host's squash has exactly the landed commit's tree, `records/` included. If the remote main moved at all, even by records only, every waiting job still goes stale.",
+      "evidence": "`equivalent_base` compares whole trees (Step 2). `plan`'s records-only path (land.rs:178-187) is reached only after the lookup succeeds, so a squash whose parent is a remote main that moved by records only gives the 'no longer an ancestor' Stale (S6). Fix: In the CHANGELOG limits, say plainly that a remote main that moved, even by records only, still leaves a job stale, so operators know what the fix does not cover.",
+      "location": "Decision 6 S6 / Risks: 'A rebuild that changes the tree of the base'",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The check that the worker has not finished after 300 ms passes with or without the change.",
+      "evidence": "Without `tip_after_rebuild`, `go` blocks anyway at `commit_records_in` (commits.rs:261) under the held lock, so `!is_finished()` is true either way. The evidence-directory and `base_commit` checks are what fail without the change. Fix: Label `!is_finished()` as a sanity check and name the evidence-directory and `base_commit` assertions as the ones that fail without the change.",
+      "location": "Demonstrations, Criterion 3 (a) and (b)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. Both round-1 majors are fixed. Finding 1: Decision 5 adds a test in run/tests.rs that runs a full `go`. It counts agent runs with `Counts`, rebuilds the branch with the real `resync_tip` and `reset_keep` during job 2's producer turn, and checks that the job ends Landed with one producer and one verifier run. The fake agent only triggers the rebuild; production `plan` makes the landing decision. Finding 2: Decision 6 has a commit-shape table (S1-S11), each shape mapped to a test. The criterion 1 and 4 fixtures are built from real prediction and landing commits made through `go`, and `plan_rebase` is now in the dependents list with its own test (T4). Minor findings 3-6 are addressed: the lock claim is honest, the walk is bounded by `^base`, `base_commit` is the assertion that fails without the change, and the CHANGELOG entry goes under `### Fixed`. I checked these claims by reading the code. `plan` (land.rs:132-206), `resync_tip`/`resync_onto_merge` (land.rs:218-339), `stale_seed` (run/mod.rs:589-651), `resume_candidate` (run/mod.rs:686-722), `go_job` (run/mod.rs:446-515) and the base and prediction commits (run/mod.rs:1188-1319) are where the plan says. The repository lock is taken at exactly the seven places the plan lists (grep), and `lock_repository` is a `File::lock` on a fresh handle (state.rs:138-142), so the criterion 3 tests can hold it from the test thread and block a worker. The gate ignores `Athena-Prediction` (athena-gate invariant.rs:21-22) and only checks that the reading's `base_commit` exists (jobs.rs:415). `replay` skips commits that change nothing (athena-git lib.rs:926), so the S5 negative case gives None. Without the change, the criterion 3 (b) test would fail: `go` would pass the tip read, write the evidence snapshot (run/mod.rs:1189) and record the old tip as `base_commit` (run/mod.rs:1289) before blocking at the prediction commit. Soundness: an equal tree is a strict test with no false positives, all later checks still run from the equivalent commit, and the verified-fingerprint guard is unchanged. Remaining points are minor: a possible gate refusal in the new `go` test that would leave criterion 1 unshown at the producer stage, and a limit worth stating plainly in the CHANGELOG. No blocker or major remains."
+}

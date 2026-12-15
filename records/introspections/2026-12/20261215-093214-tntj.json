@@ -1,0 +1,40 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-093214-tntj",
+  "at": "2026-12-15T09:32:14.397603974Z",
+  "trigger": "intervention",
+  "job": "20261215-071031-gj4j",
+  "intervention": "20261215-093207-9pke",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "Job 20261215-071031-gj4j landed as commit 07b18d9e9, but the landing's own push to the person running Athena/next5 failed with HTTP 403. The landed commit existed only in the local clone. The the person running Athena pushed it to origin/the person running Athena/next5 by hand. This is the second 403 landing push in a row, after case 20261215-050305-e5fm.",
+  "failure_class": "20261215-050323-1vg4",
+  "new_class": false,
+  "earlier_cases": [
+    "20261215-050305-e5fm"
+  ],
+  "decisions_matched": [],
+  "cause": "The landing treats the push of the landed commit as a final step with no recovery. It does not check beforehand that the credential can write to the working branch. It does not retry or hold the landing as pending a push. It also does not surface a repeated 403 as a permission or grant problem. The first occurrence was fixed by hand and Athena's behavior did not change, so the same failure happened on the next landing. The commit is recorded as landed while only the local clone has it.",
+  "other_causes": [
+    "Nothing links a repeated 403 across landings to a single permission fault, so each one is handled as a one-off."
+  ],
+  "open_hypotheses": [
+    "The 403 may come from a push credential or grant that lacks write access to the person running Athena/next5, or from one that has expired. The fields do not say which.",
+    "The 403 may come from branch protection or a host rule on the person running Athena/next5. The fields do not confirm this.",
+    "The CI-branch delete also failed in the earlier case. The fields do not say whether it failed here too."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Add a preflight to landing that checks the credential can push to the working branch (for example a dry-run push or a permission query) and can delete the CI branch. If the check fails, stop before landing and give a clear message that names the permission problem. If a push fails after landing, record the landing as pending-push, retry with backoff, and show it in athena status. Never report the landing as complete while the commit is only local. Stop the drain after the second consecutive 403 and tell the the person running Athena that the grant needs attention.",
+  "proposed_request": "Make `athena land` safe against a refused push to the working branch. (1) Before landing, check that the push credential can write to the working branch and delete the CI branch. If it cannot, refuse to land and say which permission is missing. (2) If the push still fails with HTTP 403 or another error after landing, record the landing as pending-push instead of complete, retry a bounded number of times, and show the pending state and the commit id in `athena status`. (3) If two consecutive landings hit a 403 push, stop the drain with a message that the push grant needs renewal. Acceptance: a test with a fake remote that returns 403 shows the preflight refusing the landing, and another test shows a failed push leaving a pending-push record that a later retry clears once the remote accepts the push. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.134128,
+    "input_tokens": 2,
+    "output_tokens": 1186
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

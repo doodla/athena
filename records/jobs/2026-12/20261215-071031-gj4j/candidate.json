@@ -1,0 +1,143 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261215-071031-gj4j",
+  "base_commit": "628626671033b8b96cb06c1c940cb517de5effe5",
+  "base_fingerprint": "sha256:4c8c25a8c11fe72eb84299283b77eeaf831697ba5ebf48ae6faaf49349aaf9af",
+  "previous_job": "20261215-011144-342q",
+  "candidate_commit": "83d2ce2602de80a62cb58a4ffd9a627044eb7e2c",
+  "candidate_tree": "335473275247d45b45569a183476db893cc8d91a",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 533767
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 53842
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 123063
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 531562
+    },
+    {
+      "path": "crates/athena-git/src/lib.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 87137
+    }
+  ],
+  "fingerprint": "sha256:1d9a2ac7a1201a7813325a786e18e560124e40d67964931e5ef0791a8b20cdac",
+  "violations": [],
+  "producer_report": {
+    "summary": "The change is in place. `plan` and `stale_seed` now accept a base that is no longer an ancestor of the branch, when a commit with the same tree as the base is on the branch's first-parent chain. A new `land::equivalent_base` does the lookup, backed by a new `Git::commit_with_tree`. `plan` and `stale_seed` both continue from the commit it returns. A real governed-content change after that commit still gives the 'governed content changed' Stale. `go_job` and the dispatch re-read take the repository lock to read the tip (`Athena::tip_after_rebuild`), so a dispatch that starts during a landing rebuild waits and reads the new tip. The lock is not held across dispatch, because later steps of the same run take it again and would deadlock. The send-back item was the report missing the criterion 4 entry, not missing code. `cargo test -p athena-core stale_seed` passes 5 of 5, including both new stale_seed tests. The land, landing and lock-wait tests also pass, as do the policy and mirrors checks, fmt and clippy. I did not run the full `cargo test --locked`.",
+    "files": [
+      "CHANGELOG.md",
+      "crates/athena-core/src/land.rs",
+      "crates/athena-core/src/run/mod.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "crates/athena-git/src/lib.rs"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-core stale_seed",
+        "result": "pass",
+        "note": "5 passed, including the two new tests stale_seed_merges_when_the_branch_was_rebuilt_on_an_equal_tree_base and stale_seed_is_none_when_the_base_was_squashed_into_the_branch"
+      },
+      {
+        "command": "cargo test -p athena-core --lib -- land tip_after waits_for_the_repository",
+        "result": "pass",
+        "note": "146 passed, including the new land.rs tests, the go-level landing test and both lock-wait tests"
+      },
+      {
+        "command": "cargo test -p athena-git commit_with_tree",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A land.rs test dispatches a job, rebuilds the branch via resync_tip/resync_onto_merge on a merged commit with an identical tree, and shows plan returns a landing result (not Plan::Stale) with no producer rerun; run `cargo test -p athena-core land`.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-core --lib -- land tip_after waits_for_the_repository` passed. It ran land::tests::a_job_lands_after_a_squash_rebuild_leaves_its_base_with_an_equal_tree and a_job_lands_after_plan_rebase_moves_its_base_onto_an_equal_tree. It also ran run::tests::...::a_job_lands_without_a_rerun_after_the_branch_is_rebuilt_on_an_equal_tree_squash, which lands a real job after resync_tip and reset_keep with one producer run and one verifier run."
+      },
+      {
+        "criterion": "A land.rs test shows a real governed-content change on the rebuilt branch still yields Plan::Stale; run `cargo test -p athena-core land`.",
+        "status": "met",
+        "evidence": "The same run passed land::tests::a_governed_change_after_the_rebuilt_base_still_makes_the_job_stale and land::tests::a_squash_with_a_different_tree_or_one_that_holds_the_base_leaves_the_job_stale. The existing a_base_that_is_no_longer_an_ancestor_makes_the_job_stale also passed."
+      },
+      {
+        "criterion": "A test shows dispatch while a landing rebuild holds the repository lock waits until the rebuild finishes and then reads the new tip; run `cargo test -p athena-core run`.",
+        "status": "met",
+        "evidence": "Passed in the same run: run::tests::...::tip_after_rebuild_waits_for_the_repository_lock and go_waits_for_the_repository_lock_and_reads_the_tip_after_the_rebuild. The second one asserts the job's base_commit equals the moved tip."
+      },
+      {
+        "criterion": "A run/tests.rs test shows stale_seed still merges the kept candidate when the base is not an ancestor but an equivalent-tree commit is on the branch; run `cargo test -p athena-core stale_seed`.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-core stale_seed` passed 5 of 5. stale_seed_merges_when_the_branch_was_rebuilt_on_an_equal_tree_base (run/tests.rs ~line 8557) rebuilds the branch with resync_tip and reset_keep. It asserts the recorded base is not an ancestor of the tip and that stale_seed returns Some(StaleSeed::Merge) with an equal-tree base commit that is on the branch. stale_seed_is_none_when_the_base_was_squashed_into_the_branch (~line 8595) is the negative case. The three existing stale_seed tests still pass."
+      },
+      {
+        "criterion": "In crates/athena-core/src/land.rs, plan searches the branch for a commit with the same tree as the base before returning the 'no longer an ancestor' Stale, then continues the records-only and governed-fingerprint checks from it.",
+        "status": "met",
+        "evidence": "Read the diff of crates/athena-core/src/land.rs. The new pub fn equivalent_base (ancestor check, then Git::commit_with_tree) is called in plan where the is_ancestor guard stood. plan rebinds p to the returned commit, so the exclusion, merge_tree and fingerprint checks run from it. The existing Stale text is returned only when the lookup finds nothing."
+      },
+      {
+        "criterion": "In crates/athena-core/src/run/mod.rs, stale_seed uses the same equivalent-base lookup as plan, and dispatch takes the repository lock before reading the branch tip.",
+        "status": "met",
+        "evidence": "The diff of run/mod.rs has stale_seed calling crate::land::equivalent_base and using its commit for the merge and for mark.base_commit. It adds Athena::tip_after_rebuild, which calls lock_repository, reads the head and drops the lock. go_job and the dispatch re-read now call it. The lock-wait tests passed."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry for the fix; no existing entry changes. athena.toml, defaults.toml, workflows, records/ and docs/decisions.md are unchanged.",
+        "status": "met",
+        "evidence": "`git diff --stat` lists only CHANGELOG.md (1 line added), land.rs, run/mod.rs, run/tests.rs and athena-git/src/lib.rs. No governance file or docs/decisions.md is touched."
+      },
+      {
+        "criterion": "Existing tests pass with no unrelated behavior change: `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` pass (or Athena's recorded checks on the final tree).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`; both were clean. The targeted tests, `cargo test -p xtask --test policy` and `cargo test -p athena-cli --test mirrors` passed. I did not run the full `cargo test --locked`."
+      }
+    ],
+    "open_issues": [
+      "docs/decisions.md D10 (line 283), docs/design/parallel-jobs.md and docs/design/athena-v0.md still say a base must be an ancestor of the tip. They are out of scope; the CHANGELOG entry notes them as follow-up.",
+      "I did not run the full `cargo test --locked`; Athena's recorded checks cover it."
+    ],
+    "mistakes": [
+      "The previous report omitted the criterion 4 entry in criteria_check, though the two stale_seed tests were already in the tree."
+    ],
+    "learnings": [
+      "The producer's Bash hook rejects pipes, grep, tail and `;` or `&&` chains; run one plain cargo command at a time."
+    ],
+    "desires": []
+  }
+}

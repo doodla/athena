@@ -556,6 +556,152 @@ fn a_job_that_is_still_running_is_refused_by_retry() {
     assert_eq!(fx.head(), before, "nothing was recorded");
 }
 
+/// A live process group, as a detached worker is: the leader of a group of its own.
+fn live_worker_group() -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+/// Ends a worker as a kill or a lost container does: the process is gone and its registry entry is not
+/// removed by anything but the next reap.
+fn kill_worker(worker: &mut std::process::Child) {
+    let _ = worker.kill();
+    let _ = worker.wait();
+}
+
+#[test]
+fn a_registered_worker_keeps_a_job_running_and_a_dead_one_leaves_it_interrupted() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let mut worker = live_worker_group();
+    // The guard is never dropped: the worker is killed, so nothing unregisters it.
+    std::mem::forget(
+        athena_cli::wiring::WorkerGuard::register(
+            &athena.state.registry(),
+            worker.id() as i32,
+            &job,
+        )
+        .unwrap(),
+    );
+    athena.state.registry().reap();
+    assert!(
+        athena.running(&job),
+        "a live worker means the job is running"
+    );
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(
+        athena_core::steward::interrupted_work(&records, &|j| athena.running(j)).is_empty(),
+        "a job with a live worker is not listed as interrupted"
+    );
+    let error = athena
+        .retry(&job, &Lines::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is running"), "{error}");
+
+    kill_worker(&mut worker);
+    athena.state.registry().reap();
+    assert!(!athena.running(&job), "the dead worker's entry was dropped");
+    let listed = athena_core::steward::interrupted_work(&records, &|j| athena.running(j));
+    assert_eq!(
+        listed.iter().map(|w| w.job.as_str()).collect::<Vec<_>>(),
+        [job.as_str()],
+        "the job is now listed as interrupted, for a drain to resume"
+    );
+    let (proposal, _) = athena.retry(&job, &Lines::default()).unwrap();
+    assert!(proposal.reading.is_some(), "and a retry is allowed");
+}
+
+#[test]
+fn close_refuses_a_job_whose_worker_is_registered_and_accepts_it_once_the_worker_is_dead() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let mut worker = live_worker_group();
+    let guard = athena_cli::wiring::WorkerGuard::register(
+        &athena.state.registry(),
+        worker.id() as i32,
+        &job,
+    )
+    .unwrap();
+    let before = fx.head();
+    let error = athena
+        .close(&job, "stuck", &Lines::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is running"), "{error}");
+    assert_eq!(fx.head(), before, "nothing was recorded");
+    std::mem::forget(guard);
+    kill_worker(&mut worker);
+    let closed = athena.close(&job, "stuck", &Lines::default()).unwrap();
+    assert_eq!(closed.state, OutcomeState::Abandoned);
+}
+
+#[test]
+fn reclaim_keeps_the_build_directory_of_a_job_with_a_registered_worker() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let id = athena_data::JobId::parse(&job).unwrap();
+    let target = athena.state.job_dir(&id).join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("x"), vec![0u8; 4096]).unwrap();
+    let mut worker = live_worker_group();
+    let guard = athena_cli::wiring::WorkerGuard::register(
+        &athena.state.registry(),
+        worker.id() as i32,
+        &job,
+    )
+    .unwrap();
+    let ui = Lines::default();
+    let removed = athena_core::disk::reclaim_interrupted_targets(
+        &athena.state,
+        std::slice::from_ref(&id),
+        &ui,
+    );
+    assert_eq!(removed, 0, "a running job keeps its build directory");
+    assert!(target.join("x").exists());
+    drop(guard);
+    let removed = athena_core::disk::reclaim_interrupted_targets(
+        &athena.state,
+        std::slice::from_ref(&id),
+        &ui,
+    );
+    assert!(
+        removed > 0,
+        "once its worker is gone the job is interrupted"
+    );
+    assert!(!target.exists());
+    kill_worker(&mut worker);
+}
+
+#[test]
+fn hold_is_refused_while_a_worker_is_registered_and_accepted_once_it_is_dead() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let mut worker = live_worker_group();
+    std::mem::forget(
+        athena_cli::wiring::WorkerGuard::register(
+            &athena.state.registry(),
+            worker.id() as i32,
+            &job,
+        )
+        .unwrap(),
+    );
+    let error = athena.set_hold(&job).unwrap_err().to_string();
+    assert!(error.contains("is running now"), "{error}");
+    kill_worker(&mut worker);
+    athena.state.registry().reap();
+    let held = athena.set_hold(&job).unwrap();
+    assert_eq!(held.as_str(), job);
+}
+
 #[test]
 fn a_job_with_no_introspection_falls_back_to_try_again_on() {
     let model = Model::default();

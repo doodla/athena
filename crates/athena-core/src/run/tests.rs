@@ -8530,6 +8530,241 @@ echo '--> src/x.rs:120:9' >&2"#
         assert!(has_seed(&records, &request));
     }
 
+    /// A landed job whose base the host's squash left off the branch: the branch is rebuilt, with the real
+    /// `resync_tip` and `reset_keep`, on a parentless commit that holds `tree_of` the starting commit (so the
+    /// replayed reading, prediction and landing commits keep their trees). Returns the job, its records, the
+    /// commit that held the job's work, the tip after the rebuild and the recorded base.
+    fn rebuilt_on_the_starting_tree(athena: &Athena) -> (JobId, Records, String) {
+        let start = athena.head().unwrap();
+        let (first, records, head) = stale_records(athena);
+        let git = &athena.git;
+        let merged = git
+            .commit_tree(
+                &git.tree_of(&start).unwrap(),
+                &[],
+                "Squash of the job",
+                false,
+            )
+            .unwrap();
+        let tip = crate::land::resync_tip(git, &head, &start, &merged, false)
+            .unwrap()
+            .expect("the branch must move");
+        git.reset_keep(&tip).unwrap().unwrap();
+        (first, records, tip)
+    }
+
+    #[test]
+    fn stale_seed_merges_when_the_branch_was_rebuilt_on_an_equal_tree_base() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let (first, records, tip) = rebuilt_on_the_starting_tree(&athena);
+        let candidate = records.jobs[first.as_str()].candidate.as_ref().unwrap();
+        assert!(
+            !athena
+                .git
+                .is_ancestor(&candidate.base_commit, &tip)
+                .unwrap(),
+            "the rebuild left the recorded base off the branch"
+        );
+        let request = format!("try again on {first}");
+        let seed = athena
+            .stale_seed(&records, &request, &test_redactor(), &tip)
+            .unwrap();
+        let Some(StaleSeed::Merge(seed)) = seed else {
+            panic!("expected a clean merge from the equal-tree commit");
+        };
+        assert!(seed.merge);
+        assert_eq!(seed.mark.candidate, *candidate);
+        // The mark's base is the rebuilt commit: it is on the branch and has the recorded base's tree.
+        assert_ne!(seed.mark.base_commit, candidate.base_commit);
+        assert!(
+            athena
+                .git
+                .is_ancestor(&seed.mark.base_commit, &tip)
+                .unwrap(),
+            "the mark's base is on the branch"
+        );
+        assert_eq!(
+            athena.git.tree_of(&seed.mark.base_commit).unwrap(),
+            athena.git.tree_of(&candidate.base_commit).unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_seed_is_none_when_the_base_was_squashed_into_the_branch() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let start = athena.head().unwrap();
+        let (first, records, head) = stale_records(&athena);
+        let git = &athena.git;
+        // The host's commit holds the whole job, base included: no commit of the branch has the base's tree.
+        let merged = git
+            .commit_tree(
+                &git.tree_of(&head).unwrap(),
+                &[],
+                "Squash of the job",
+                false,
+            )
+            .unwrap();
+        let tip = crate::land::resync_tip(git, &head, &start, &merged, false)
+            .unwrap()
+            .expect("the branch must move");
+        git.reset_keep(&tip).unwrap().unwrap();
+        let candidate = records.jobs[first.as_str()].candidate.as_ref().unwrap();
+        assert!(!git.is_ancestor(&candidate.base_commit, &tip).unwrap());
+        let request = format!("try again on {first}");
+        assert!(
+            athena
+                .stale_seed(&records, &request, &test_redactor(), &tip)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_job_lands_without_a_rerun_after_the_branch_is_rebuilt_on_an_equal_tree_squash() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let counts = Arc::new(Counts::default());
+        // The producer of the second job rebuilds the branch the way a landing rebuild does, with the first
+        // job's landed tree in a commit beside the branch, and edits the README its own way.
+        let armed: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let inner = counting(counts.clone(), None);
+        let path = repo.path().to_path_buf();
+        let trigger = armed.clone();
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Producer
+                && let Some((start, landed)) = trigger.lock().unwrap().take()
+            {
+                let git = Git::at(&path);
+                let merged = git
+                    .commit_tree(
+                        &git.tree_of(&landed).unwrap(),
+                        &[&start],
+                        "Squash of job one",
+                        false,
+                    )
+                    .unwrap();
+                let head = git.head().unwrap().unwrap();
+                let tip = crate::land::resync_tip(&git, &head, &landed, &merged, false)
+                    .unwrap()
+                    .expect("the branch must move");
+                git.reset_keep(&tip).unwrap().unwrap();
+                turn.edits = vec![(
+                    "README.md".into(),
+                    Some("# Demo\n\nA second demo.\n".into()),
+                )];
+            }
+            turn
+        });
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let start = athena.head().unwrap();
+        let (_first, done) = finished_job(&athena);
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        let landed = athena.head().unwrap();
+        let before = counts.all();
+
+        *armed.lock().unwrap() = Some((start, landed));
+        let second = athena.ask("describe the demo again", &Quiet).unwrap().job;
+        let done = finished(
+            athena
+                .go(second.as_str(), AcceptedBy::User, &Quiet)
+                .unwrap(),
+        );
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        assert!(armed.lock().unwrap().is_none(), "the rebuild ran");
+
+        // One producer run and one verifier run for the second job: nothing ran again.
+        let after = counts.all();
+        assert_eq!(after.1 - before.1, 1, "producer runs");
+        assert_eq!(after.3 - before.3, 1, "verifier runs");
+        // The job's base is off the branch after the rebuild, and a commit of the branch has its tree.
+        let head = athena.head().unwrap();
+        let records = records_of(&athena);
+        let base = records.jobs[second.as_str()]
+            .candidate
+            .as_ref()
+            .unwrap()
+            .base_commit
+            .clone();
+        assert!(!athena.git.is_ancestor(&base, &head).unwrap());
+        let trees = athena
+            .git
+            .run(["log", "--first-parent", "--format=%T", "HEAD"])
+            .unwrap();
+        assert!(
+            trees
+                .lines()
+                .any(|t| t == athena.git.tree_of(&base).unwrap()),
+            "no commit of the branch has the base's tree"
+        );
+        assert_eq!(readme_at_head(&athena), "# Demo\n\nA second demo.\n");
+    }
+
+    #[test]
+    fn tip_after_rebuild_waits_for_the_repository_lock() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let before = athena.head().unwrap();
+        let (worker_tip, moved) = std::thread::scope(|scope| {
+            // Declared in the scope, so a failed assertion releases the lock before the worker is joined.
+            let lock = athena.state.lock_repository().unwrap();
+            let worker = scope.spawn(|| athena.tip_after_rebuild().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!worker.is_finished(), "the read did not wait for the lock");
+            // The rebuild moves the branch while it holds the lock.
+            commit_file(&repo, "notes.md", "moved\n");
+            let moved = athena.head().unwrap();
+            assert_ne!(moved, before);
+            drop(lock);
+            (worker.join().unwrap(), moved)
+        });
+        assert_eq!(
+            worker_tip, moved,
+            "the read gave the tip before the rebuild"
+        );
+    }
+
+    #[test]
+    fn go_waits_for_the_repository_lock_and_reads_the_tip_after_the_rebuild() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let job = athena.ask("describe the demo", &Quiet).unwrap().job;
+        let evidence = crate::snapshot::evidence_dir(&athena.state, &job);
+        assert!(!evidence.exists(), "a read writes no evidence snapshot");
+        let (done, moved) = std::thread::scope(|scope| {
+            let lock = athena.state.lock_repository().unwrap();
+            let worker = scope.spawn(|| athena.go(job.as_str(), AcceptedBy::User, &Quiet));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!worker.is_finished(), "go did not wait for the lock");
+            assert!(!evidence.exists(), "go dispatched while the lock was held");
+            commit_file(&repo, "notes.md", "moved\n");
+            let moved = athena.head().unwrap();
+            drop(lock);
+            (finished(worker.join().unwrap().unwrap()), moved)
+        });
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        let records = records_of(&athena);
+        let recorded = records.jobs[job.as_str()]
+            .job
+            .as_ref()
+            .unwrap()
+            .base_commit
+            .clone();
+        assert_eq!(recorded.as_deref(), Some(moved.as_str()));
+    }
+
     /// One `go` run with the early seam holding a recording fake, so nothing reaches a network.
     struct CiRun {
         git: Git,

@@ -3,6 +3,12 @@
 //! Exit codes: 0 when the command did what it was asked (for `go`, the job landed); 2 when a job did not
 //! land (rejected, failed, stale, or blocked) or a check found violations; 1 when Athena itself erred. For
 //! `drain`, 0 means the target was met after a landing, and 2 any other stop.
+//!
+//! A job that `ask --yes`, `retry --yes`, `accept-proposal --yes`, `approve-work --yes` or `go` runs is run
+//! by a detached worker that is registered as the job's worker (see `wiring::start_worker`), so it outlives
+//! the command and whatever started it. Those commands then exit 0 as soon as the worker has begun the job,
+//! and 1 when the worker could not begin it (its log's last lines are printed); `--wait` runs the job in the
+//! command's own process instead, with the exit codes above.
 
 mod commands;
 
@@ -10,6 +16,7 @@ use anyhow::Result;
 use athena_cli::{display, drain, hooks, slot_exec, wiring};
 use athena_core::reading::Proposal;
 use athena_core::run::GoResult;
+use athena_core::store::{JobState, Records};
 use athena_core::{Athena, Ui};
 use athena_data::records::{AcceptedBy, OutcomeState};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -34,7 +41,9 @@ enum Command {
         /// The request, in a line or two.
         #[arg(required = true, num_args = 1..)]
         request: Vec<String>,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved). The
+        /// job runs in a detached worker that outlives this command and its caller: the command prints the job
+        /// id, the worker's pid and its log, and returns at once. `athena status` shows the job.
         #[arg(long, conflicts_with = "later")]
         yes: bool,
         /// Only record the request, to be read and run later with `athena go`; no model is called.
@@ -42,6 +51,9 @@ enum Command {
         later: bool,
         #[arg(long)]
         json: bool,
+        /// With `--yes`, run the job in this process and wait for its end, as before (exit 0 when it landed).
+        #[arg(long, requires = "yes")]
+        wait: bool,
     },
     /// Try a rejected, failed, timed out, stale or interrupted job again, starting from its introspection
     /// record (the proposed next request, the cause and the prevention) and shown as `ask` shows a reading;
@@ -51,11 +63,16 @@ enum Command {
     /// gone, or the branch no longer holds its base).
     Retry {
         job: String,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved). The
+        /// job runs in a detached worker that outlives this command and its caller: the command prints the job
+        /// id, the worker's pid and its log, and returns at once. If the worker dies, a drain resumes the job.
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         json: bool,
+        /// With `--yes`, run the job in this process and wait for its end, as before (exit 0 when it landed).
+        #[arg(long, requires = "yes")]
+        wait: bool,
     },
     /// Write a pending defaults proposal for every failure class whose introspections span enough distinct
     /// jobs. Proposals are records; `defaults.toml` is not edited. `athena status` lists them.
@@ -109,11 +126,15 @@ enum Command {
     /// `defaults.toml` as a deliverable and is read and run like any request. Enter runs it.
     AcceptProposal {
         id: String,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved). The
+        /// job runs in a detached worker, as `athena ask --yes` runs it.
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         json: bool,
+        /// With `--yes`, run the job in this process and wait for its end.
+        #[arg(long, requires = "yes")]
+        wait: bool,
     },
     /// Reject an open defaults proposal, with your reason. Its class is not proposed again until enough
     /// new introspections arrive.
@@ -129,11 +150,15 @@ enum Command {
     /// content of each cited record, then read it like any request. Enter runs it.
     ApproveWork {
         id: String,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved). The
+        /// job runs in a detached worker, as `athena ask --yes` runs it.
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         json: bool,
+        /// With `--yes`, run the job in this process and wait for its end.
+        #[arg(long, requires = "yes")]
+        wait: bool,
     },
     /// Reject an open steward proposal by its id, with your reason. The decision is appended as a record.
     RejectWork {
@@ -234,11 +259,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run a proposed job to its end, read a queued one, or retry the landing of a blocked one.
+    /// Run a proposed job to its end, read a queued one, or retry the landing of a blocked one. A job that runs
+    /// is run by a detached worker that outlives this command and its caller: the command prints the job id, the
+    /// worker's pid and its log, and returns at once, and a drain resumes the job if the worker dies.
     Go {
         job: String,
         #[arg(long)]
         json: bool,
+        /// Run the job in this process and wait for its end (exit 0 when it landed), instead of in a worker.
+        #[arg(long, conflicts_with = "worker")]
+        wait: bool,
+        /// Started by `athena` itself, in a process group of its own: run the job as the registered worker of
+        /// it. Not for use by hand.
+        #[arg(long, hide = true, value_parser = ["user", "flag"], value_name = "WHO")]
+        worker: Option<String>,
     },
     /// Push a verified job's branch, open a pull request, and wait for green checks. The merge is requested
     /// only when athena.toml sets `[landing] merge_via_rest = true`; run it again to see a merge.
@@ -943,8 +977,107 @@ fn land_pr_code(report: &athena_core::gh::PrReport) -> u8 {
     }
 }
 
-fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool) -> Result<u8> {
-    match athena.go(job, accepted_by, &Terminal)? {
+/// How a command that runs a job starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// In this process: it ends the job's run when it ends, and prints the result.
+    Wait,
+    /// In a detached worker of its own, registered as the job's worker, which runs on if this command, or
+    /// whatever started it, ends. This command prints the job, the worker and its log, and returns.
+    Detach,
+}
+
+impl Start {
+    /// `--wait` asks to run the job here; otherwise a job that is about to run is detached.
+    fn from_wait(wait: bool) -> Start {
+        if wait { Start::Wait } else { Start::Detach }
+    }
+}
+
+/// Whether `go` would run work for `job` now, and so should be handed to a worker: a proposed job with a
+/// reading that names a capability, or a blocked one whose landing is retried. Anything else (a queued job
+/// that `go` reads, a declined, closed or interrupted one, which `go` refuses) is quick and is answered here.
+/// A nested run with no `ATHENA_SCRATCH_DIR` stays here too: a worker would copy a fresh scratch tree and not
+/// find the job.
+fn job_to_detach(athena: &Athena, job: &str) -> Result<Option<athena_data::JobId>> {
+    let scratch_named = std::env::var_os("ATHENA_SCRATCH_DIR").is_some_and(|v| !v.is_empty());
+    if athena.nested.is_some() && !scratch_named {
+        return Ok(None);
+    }
+    let records = Records::load(&athena.git, &athena.head()?)?;
+    let Ok(id) = records.resolve(job) else {
+        return Ok(None);
+    };
+    let Some(record) = records.jobs.get(id.as_str()) else {
+        return Ok(None);
+    };
+    let dispatches = match record.state() {
+        JobState::Blocked => true,
+        JobState::Proposed => record
+            .latest_reading()
+            .is_some_and(|r| r.capability.is_some()),
+        _ => false,
+    };
+    Ok(dispatches.then_some(id))
+}
+
+/// Starts `job` in a detached worker (the one start function is [`wiring::start_worker`]) and reports the
+/// worker. The refusals that need no work are made here, so the caller hears them at once: the kill switch,
+/// a job that is already running, and a job lock another process holds.
+fn detach_and_report(
+    athena: &Athena,
+    id: &athena_data::JobId,
+    accepted_by: AcceptedBy,
+    json: bool,
+) -> Result<u8> {
+    athena.refuse_if_stopped()?;
+    athena.state.registry().reap();
+    if athena.running(id.as_str()) {
+        anyhow::bail!("job {id} is running");
+    }
+    if athena.state.job_lock_held(id) {
+        anyhow::bail!("job {id} is already running in another athena process");
+    }
+    let worker = wiring::start_worker(athena, id.as_str(), accepted_by)?;
+    if json {
+        print_json(&serde_json::json!({
+            "job": id.as_str(),
+            "state": "started",
+            "worker_pid": worker.pid,
+            "log": worker.log,
+            "confirmed": worker.confirmed,
+        }))?;
+    } else {
+        print!(
+            "{}",
+            display::started(id.as_str(), worker.pid, &worker.log, worker.confirmed)
+        );
+    }
+    Ok(0)
+}
+
+/// Runs `job` for a command that was asked to: in a detached worker when `start` is [`Start::Detach`] and the
+/// job is about to run, else here. Every command that runs a job (`ask --yes`, `retry --yes`,
+/// `accept-proposal --yes`, `approve-work --yes` and `go`) comes through here.
+fn go_and_report(
+    athena: &Athena,
+    job: &str,
+    accepted_by: AcceptedBy,
+    json: bool,
+    start: Start,
+) -> Result<u8> {
+    if start == Start::Detach
+        && let Some(id) = job_to_detach(athena, job)?
+    {
+        return detach_and_report(athena, &id, accepted_by, json);
+    }
+    let result = athena.go(job, accepted_by, &Terminal)?;
+    report_go(athena, result, json)
+}
+
+/// Prints what `go` ended with and returns the exit code.
+fn report_go(athena: &Athena, result: GoResult, json: bool) -> Result<u8> {
+    match result {
         GoResult::Reread(p) => {
             if json {
                 print_json(&proposal_json(&p))?;
@@ -1004,15 +1137,29 @@ fn prompt_loop(athena: &Athena, mut proposal: Proposal) -> Result<u8> {
             return Ok(0);
         }
         if line.is_empty() {
-            return go_and_report(athena, proposal.job.as_str(), AcceptedBy::User, false);
+            // Enter at a terminal runs the job here, where the person who pressed it is watching.
+            return go_and_report(
+                athena,
+                proposal.job.as_str(),
+                AcceptedBy::User,
+                false,
+                Start::Wait,
+            );
         }
         proposal = athena.correct(proposal.job.as_str(), line, &Terminal)?;
     }
 }
 
 /// Shows a fresh reading as `ask` does: with `--yes` it is printed and run without waiting; with
-/// `--json` it is printed as data; on a terminal Enter accepts it. Nothing runs unless the user accepts.
-fn show_proposal(athena: &Athena, proposal: Proposal, yes: bool, json: bool) -> Result<u8> {
+/// `--json` it is printed as data; on a terminal Enter accepts it. Nothing runs unless the user accepts. With
+/// `--yes` the job runs in a detached worker, unless `wait` asks for it to run here.
+fn show_proposal(
+    athena: &Athena,
+    proposal: Proposal,
+    yes: bool,
+    json: bool,
+    wait: bool,
+) -> Result<u8> {
     if yes {
         if let Some(r) = &proposal.reading
             && !json
@@ -1024,7 +1171,13 @@ fn show_proposal(athena: &Athena, proposal: Proposal, yes: bool, json: bool) -> 
             .as_ref()
             .is_some_and(|r| r.capability.is_some())
         {
-            return go_and_report(athena, proposal.job.as_str(), AcceptedBy::Flag, json);
+            return go_and_report(
+                athena,
+                proposal.job.as_str(),
+                AcceptedBy::Flag,
+                json,
+                Start::from_wait(wait),
+            );
         }
         if json {
             print_json(&proposal_json(&proposal))?;
@@ -1054,8 +1207,14 @@ fn run(cli: Cli) -> Result<u8> {
             yes,
             later,
             json,
-        } => commands::ask(request, yes, later, json),
-        Command::Retry { job, yes, json } => commands::retry(job, yes, json),
+            wait,
+        } => commands::ask(request, yes, later, json, wait),
+        Command::Retry {
+            job,
+            yes,
+            json,
+            wait,
+        } => commands::retry(job, yes, json, wait),
         Command::Propose { json } => commands::propose(json),
         Command::ScoreJev { cut, derive, json } => commands::score_jev(cut, derive, json),
         Command::Review {
@@ -1067,16 +1226,26 @@ fn run(cli: Cli) -> Result<u8> {
             note,
             json,
         } => commands::review(id, right, class, new_class, description, note, json),
-        Command::AcceptProposal { id, yes, json } => {
+        Command::AcceptProposal {
+            id,
+            yes,
+            json,
+            wait,
+        } => {
             let athena = open(true)?;
             let proposal = athena.accept_proposal(&id, &Terminal)?;
-            show_proposal(&athena, proposal, yes, json)
+            show_proposal(&athena, proposal, yes, json, wait)
         }
         Command::RejectProposal { id, why, json } => commands::reject_proposal(id, why, json),
-        Command::ApproveWork { id, yes, json } => {
+        Command::ApproveWork {
+            id,
+            yes,
+            json,
+            wait,
+        } => {
             let athena = open(true)?;
             let proposal = athena.approve_work(&id, &Terminal)?;
-            show_proposal(&athena, proposal, yes, json)
+            show_proposal(&athena, proposal, yes, json, wait)
         }
         Command::RejectWork { id, why, json } => commands::reject_work(id, why, json),
         Command::Audience { url, reader, json } => commands::audience(url, reader, json),
@@ -1089,7 +1258,15 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Hold { job, json } => commands::hold(job, json),
         Command::Release { job, json } => commands::release(job, json),
         Command::Focus { text, json } => commands::focus(text, json),
-        Command::Go { job, json } => commands::go(job, json),
+        Command::Go {
+            job,
+            json,
+            wait,
+            worker,
+        } => match worker {
+            Some(who) => commands::go_worker(job, &who),
+            None => commands::go(job, json, wait),
+        },
         Command::Land { job, pr: _, json } => commands::land(job, json),
         Command::Drain {
             budget,

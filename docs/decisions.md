@@ -5770,3 +5770,114 @@ should replace those estimates with its figures.
   mechanism-none entry, the skip, the zero and unknown base cases, the pre-push form) and `cargo test -p xtask --bin
   xtask` (the install tests and one push through a local bare repository). Not measured: how often the gate refuses a
   push, and how long the first push takes.
+
+## D193 · A drain call may start while spend is below the budget; only spend reaching it ends the run
+
+- **Case:** `athena drain --budget` refused a call when what was spent plus the call's whole cap was more than the
+  budget (`Budget::room` gave `Short`), so a run stopped as "budget spent" with money left: a cap of 0.80 after 0.60
+  spent was refused against a budget of 1.00 although the call usually costs less than its cap. The person running
+  drain paid for a budget that the run could not use.
+- **Decision:** The rule changes in one place, `Budget::fits` and `Budget::room` in `crates/athena-cli/src/drain.rs`,
+  so every guard gets it (the start of a job, the run after a reading, the re-check after a rebase, the rating, the
+  source check, the approval, the read that fills a plan, the read-ahead and the plan-ahead cap). A call may start when
+  spend plus the caps held by calls in flight plus its cap is within the budget, as before, or when nothing is in
+  flight (held is zero to 1e-9) and spend is below the budget. `Room::Short`, and so the stop "budget spent", applies
+  only once spend has reached the budget (to the same tolerance). A call that does not fit beside calls in flight waits
+  for them (`Room::Wait`) and is never started beside them past the budget. So spend can end above the budget by at
+  most what one call that started alone cost over what was left. `--budget` is still the value the user gave, and
+  `spent` is still the real cost added by `Budget::add`; no field is added. This changes the budget rule of D98 (3);
+  that item, the budget item of D100 (4) on the source check, `docs/design/async-drain.md` and the `athena drain
+  --help` text still state the old rule and are out of date.
+- **Alternatives:**
+  - (a) Test spend below the budget at each call site: eight places that can drift apart, and the symptom and not the
+    cause.
+  - (b) Start any call while spend is below the budget, even beside calls in flight: several workers could all start
+    past the budget at once.
+  - (c) A hard ceiling that never lets spend pass the budget: the rule that left money unused.
+  - (d) Test that nothing is held with `== 0.0`: `Budget::release` clamps at zero, but float residue such as 4e-17 can
+    remain, and a call would then wait for nothing in flight.
+- **Tradeoff:** Spend can pass `--budget` by up to one call's overshoot, and the report prints spend beside the budget,
+  so it may show more than the budget. A request whose reading spends the last of the budget stays read and is not run
+  (the old rule did not start a job unless its read and run caps both fit). How often drain now overshoots is not
+  known. The per-job `[budget] job_usd` hold (`budget short`) and the per-role caps are unchanged.
+- **Reversal cost:** Low; restore the two comparisons in `Budget::fits` and `Budget::room` and the tests named below.
+- **Provenance:** Read: `crates/athena-cli/src/drain.rs` (`Budget`, `Drain::run_job`, `Drain::reserve`, `rate`,
+  `approve_all`, `pick_ahead`), `crates/athena-cli/tests/drain.rs`, `docs/decisions.md` D98 and D100. Ran: `cargo test -p
+  athena-cli a_call_may_start_below_the_budget`, `cargo test -p athena-cli a_cap_that_would_pass_the_total_beside_held_caps_waits`
+  and `cargo test -p athena-cli` (the tests that asserted the old stop were moved to the new one). Not measured: how
+  often drain now ends above the budget, and by how much.
+
+## D194 · A job that a command runs is run by a detached, registered worker that outlives the command
+
+- **Case:** Long job runs were killed with their caller twice (jobs 20261026-100656-h9wq and 20261214-225903-mtq2,
+  introspections 20261026-104733-r58t and 20261215-011111-n8cw, failure class
+  untracked-long-run-killed-by-container-reclaim). Root cause: `athena ask --yes`, `retry --yes`,
+  `accept-proposal --yes`, `approve-work --yes` and `go` all ended in `go_and_report` in
+  `crates/athena-cli/src/main.rs`, which called `Athena::go` inside the launching process. The job lived only as long as
+  that process, and between agent calls no registry entry named it, so a command with a time limit or a reclaimed
+  container ended it with nothing left that could see it had been running. The drain already resumes an interrupted job
+  (`steward::interrupted_work`), so only the start path was missing.
+- **Decision:** There is one start function, `go_and_report` with `Start::Wait` or `Start::Detach`, and one place that
+  spawns, `wiring::start_worker` over the existing `wiring::spawn_detached`. With `--yes`, and for `go`, a job that is
+  about to run (proposed with a reading that names a capability, or blocked) is started as `athena go <job> --worker
+  user|flag`, in a process group of its own. The command checks what needs no work (the kill switch, a job already
+  running, a held job lock), waits up to 60 s for the worker's started line, prints the job id, the worker's pid and its
+  log (`<state>/workers/<job>.log`, or JSON with `worker_pid` and `log`) and exits 0. If the worker ends before it has
+  begun the job, the command exits 1 and prints the last 20 lines of the log, so a refusal such as low disk reaches the
+  caller. The worker registers its own pid as a process group with `what = "worker"` for the whole run
+  (`wiring::WorkerGuard`) and is therefore its own owner: the registry ends a group whose owner is dead, and an entry
+  owned by the short-lived command would have the worker ended when the command ended. A job with a live worker counts
+  as running, so `athena hold`, `close`, `retry` and a drain leave it alone; `athena stop` ends the worker, and so does
+  its own end. A worker that is killed, or lost with its container, leaves the job dispatched with a kept candidate and
+  a resume mark, and `Registry::reap` drops its entry, so `steward::interrupted_work` lists the job and a drain resumes
+  it from that candidate with no one running `athena retry`. The drain's queue now reaps first and skips a queued or
+  approved job that has a registered worker. `--wait` keeps the old behavior (the job runs in the command, exit 0 when
+  it landed); Enter at the prompt is `Start::Wait`; a job that is not about to run (queued, declined, closed,
+  interrupted) is answered in the command as before; a nested run with no `ATHENA_SCRATCH_DIR` stays in the command,
+  because a worker would copy a fresh scratch tree. `athena hold` reaps the registry before it asks whether the job is
+  running, so a dead worker's stale entry never refuses it. `process_alive` and `group_alive` in
+  `crates/athena-agent/src/procs.rs` now count a zombie as gone: a detached worker's parent has ended, nothing of Athena
+  waits for it, and kill(2) with signal 0 still succeeds for a zombie, so on a host whose init does not wait the dead
+  worker's entry would never be dropped and the job would never read as interrupted. The signal that the job has begun
+  is Athena's own progress line that starts `dispatched ` (`crates/athena-core/src/run/mod.rs`, in `dispatch`; read by
+  `wiring::StartedView`), or the first stage entered for a blocked job. Every refusal `go` makes before dispatch comes
+  before that line. Tests pin the line: `the_worker_view_signals_once_after_dispatch_and_not_on_a_refusal` in
+  `crates/athena-cli/tests/detached_worker.rs` runs the real `go_with_stages` with the view, and the core tests in
+  `crates/athena-core/src/run/tests.rs` already assert the line. No refusal rule or reading rule is added, so no
+  accepted reading is newly refused (0%).
+- **Alternatives:**
+  - (a) Detach only in `retry` and `ask`: repairs the two named instances and leaves `go`, `accept-proposal` and
+    `approve-work` running in the caller.
+  - (b) A new supervisor process or custody record: the registry, `spawn_detached` and the drain's interrupted-job pickup
+    already give a process group, an owner, a job id and a resume; a new record would touch the records and their gates.
+  - (c) An opt-in `--detach` flag: the callers that fail are agents and commands with time limits that do not pass new
+    flags, so an opt-in leaves the cause in place.
+  - (d) The command registers the worker: its owner would be the command, and the registry would end the worker when the
+    command ended.
+  - (e) A new `StageSink` method called at dispatch: it states the signal in the type, but it reaches `state.rs`,
+    `run/mod.rs` and their tests; the existing progress line marks the same point and is pinned.
+- **Tradeoff:** Callers that read the exit code of `ask --yes`, `retry --yes` or `go` now get 0 once the worker has begun,
+  not 0 or 2 for the job's end; `--wait` gives the old codes, and `athena status` shows the job. A re-read after a settings
+  change exits 1 where it exited 2 (its reading is in the log tail). A job with a live worker cannot be held, closed or
+  retried until `athena stop` or the worker's end. Ctrl-C in the command no longer reaches the job. Pid reuse is not
+  handled: `Entry` has no start time, so after a container is restarted an unrelated process group that has the dead
+  worker's id would read as the worker until it ends; a later fix adds the leader's start time (field 22 of
+  `/proc/<pid>/stat`) to `Entry` and treats a mismatch as dead. The drain process is not supervised: a worker's death is
+  repaired by the next drain or by `athena retry`, not by a supervisor. The 60 s wait ends with `confirmed: false` and
+  exit 0 when the worker is alive but has not dispatched yet. The test hold (`ATHENA_FAKE_HOLD_DIR`) is a test hook in
+  the nested driver of `wiring::open`; the real driver refuses to run nested and never reads it. README.md still
+  describes `ask`, `retry` and `go` as synchronous.
+- **Reversal cost:** Medium; pass `Start::Wait` from `show_proposal` and `go`, and remove `start_worker`, `WorkerGuard`,
+  `StartedView`, `HeldDriver`, the `--worker` and `--wait` flags and the `detached_worker` tests. The zombie-aware
+  liveness in `procs.rs` is correct on its own and can stay.
+- **Provenance:** Job 20261215-011137-q9sa; introspections 20261026-104733-r58t and 20261215-011111-n8cw. Read:
+  `crates/athena-cli/src/main.rs` (`go_and_report`, `show_proposal`), `crates/athena-cli/src/wiring.rs`
+  (`spawn_detached`), `crates/athena-cli/src/drain.rs` (`RealSteps::queue`), `crates/athena-core/src/steward.rs`
+  (`interrupted_work`), `crates/athena-core/src/run/mod.rs` (`go_job`, the `dispatched` line),
+  `crates/athena-core/src/reading.rs` (`set_hold`), `crates/athena-agent/src/procs.rs` (`Registry`). Ran: `cargo test -p
+  athena-cli --test detached_worker` (a real `retry --yes` that returns at once with a live worker in another process
+  group; the caller's group killed with the job still open; a killed worker's job listed as interrupted and resumed by a
+  drain pass with no producer or planner run; `--wait`; the kill-switch and low-disk refusals; `hold` before and after the
+  worker's death), `cargo test -p athena-cli --test retry worker`, `cargo test -p athena-agent procs` and `cargo test -p
+  athena-cli --lib wiring`. Not measured: how often a worker is killed in real use, and the time from a kill to a drain's
+  resume.

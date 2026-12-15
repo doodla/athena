@@ -217,7 +217,9 @@ fn nested_ask_and_go(fx: &Fixture, free_bytes: Option<&str>) {
     assert!(out.status.success(), "{stderr}\n{stdout}");
     assert!(stderr.contains("scratch copy"), "{stderr}");
     let job = job_id_of(&stdout);
-    let out = nested().args(["go", &job]).output().unwrap();
+    // `--wait` runs the job in this command, so the landing is there when it returns; the detached start
+    // (tests/detached_worker.rs) returns as soon as a worker has begun.
+    let out = nested().args(["go", &job, "--wait"]).output().unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),

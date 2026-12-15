@@ -82,7 +82,61 @@ mod sys {
     pub fn set_parent_death_signal(_cmd: &mut std::process::Command) {}
 }
 
-pub use sys::{process_alive, signal_group};
+pub use sys::signal_group;
+
+/// The state letter and process group of a process, from its `/proc/<pid>/stat` line, or `None` when there
+/// is no such line to read. The command name sits in parentheses and may hold spaces and parentheses, so the
+/// fields are read after the last closing one.
+fn proc_stat(pid: i32) -> Option<(char, i32)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&text)
+}
+
+fn parse_stat(text: &str) -> Option<(char, i32)> {
+    let rest = &text[text.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    Some((state, pgrp))
+}
+
+/// A process that has ended and waits to be reaped by its parent ('Z'), or is being removed ('X'). kill(2)
+/// with signal 0 succeeds for it, though it runs nothing.
+fn ended(state: char) -> bool {
+    matches!(state, 'Z' | 'X')
+}
+
+/// Whether this host shows processes in `/proc`. Without it the liveness answers are kill(2)'s alone.
+fn proc_readable() -> bool {
+    Path::new("/proc/self/stat").exists()
+}
+
+/// Whether a process exists and has not ended. A detached worker's parent is gone, so nothing of Athena
+/// reaps it: after it is killed it stays a zombie until the host's init waits, and kill(2) still says it is
+/// alive. A zombie counts as gone here, so a registry entry for a killed worker is dropped at the next
+/// [`Registry::reap`] whatever the host's init does.
+pub fn process_alive(pid: i32) -> bool {
+    sys::process_alive(pid) && !matches!(proc_stat(pid), Some((state, _)) if ended(state))
+}
+
+/// Whether some member of group `pgid` is in `/proc` and has not ended. `None` when `/proc` cannot be listed.
+fn group_member_running(pgid: i32) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if matches!(proc_stat(pid), Some((state, group)) if group == pgid && !ended(state)) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
 
 /// Puts a command in its own process group and ties it to its parent's life.
 pub fn isolate(cmd: &mut Command) {
@@ -127,9 +181,21 @@ pub fn retry_busy<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<
     retry_busy_with(BUSY_RETRIES, BUSY_PAUSE, op)
 }
 
-/// Whether any process of group `pgid` is alive.
+/// Whether any process of group `pgid` is alive: kill(2) finds the group, and a member of it has not ended
+/// (a zombie does not count; see [`process_alive`]). When `/proc` cannot be read, kill(2)'s answer stands.
 pub fn group_alive(pgid: i32) -> bool {
-    signal_group(pgid, 0)
+    if !signal_group(pgid, 0) {
+        return false;
+    }
+    if !proc_readable() {
+        return true;
+    }
+    // The group leader is the usual live member and is read directly; the rest of /proc is read only when
+    // the leader has ended or is gone.
+    if matches!(proc_stat(pgid), Some((state, group)) if group == pgid && !ended(state)) {
+        return true;
+    }
+    group_member_running(pgid).unwrap_or(true)
 }
 
 /// Terminates a process group: SIGTERM, then SIGKILL after `grace` if any member survives.
@@ -562,6 +628,108 @@ mod tests {
         child.wait().unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!group_alive(pgid), "the background sleep is gone too");
+    }
+
+    /// Waits until `/proc` shows `pid` as a zombie (5 s at most) and says whether it did.
+    fn became_zombie(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(proc_stat(pid), Some(('Z', _))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn the_stat_line_is_read_after_the_last_parenthesis() {
+        assert_eq!(parse_stat("42 (sleep) S 1 42 42 0 -1"), Some(('S', 42)));
+        assert_eq!(
+            parse_stat("43 (a) b) (c d) Z 7 99 99 0 -1"),
+            Some(('Z', 99)),
+            "a command name with spaces and parentheses"
+        );
+        assert_eq!(parse_stat("garbage"), None);
+        assert_eq!(parse_stat("44 (x) S"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_in_its_own_group_is_alive() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        assert!(process_alive(pid));
+        assert!(group_alive(pid));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_process_that_nobody_has_waited_for_is_not_alive() {
+        // The test is the parent and does not wait, so the zombie is certain, as for a detached worker whose
+        // parent is gone and whose init does not wait.
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        assert!(signal_group(pid, libc::SIGKILL));
+        assert!(became_zombie(pid), "the killed process shows as a zombie");
+        assert!(
+            sys::process_alive(pid),
+            "kill(2) alone still calls a zombie alive: the case this check exists for"
+        );
+        assert!(!process_alive(pid));
+        assert!(!group_alive(pid));
+        child.wait().unwrap();
+        assert!(!process_alive(pid));
+        assert!(!group_alive(pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_whose_leader_ended_but_has_another_member_is_alive() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        isolate(&mut cmd);
+        let mut leader = cmd.spawn().unwrap();
+        let pgid = leader.id() as i32;
+        assert!(became_zombie(pgid), "the shell left, unwaited");
+        assert!(!process_alive(pgid), "the leader itself is gone");
+        assert!(
+            group_alive(pgid),
+            "the background sleep is still in the group"
+        );
+        kill_group(pgid, Duration::from_millis(200));
+        leader.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while group_alive(pgid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!group_alive(pgid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_drops_the_entry_of_a_killed_unwaited_worker() {
+        let state = tempfile::tempdir().unwrap();
+        let registry = Registry::new(state.path());
+        let mut child = sleeper();
+        let pgid = child.id() as i32;
+        // The entry's owner is this process, which is alive: only the group's end can drop it.
+        registry.register(pgid, "job", "worker").unwrap();
+        assert!(registry.reap().is_empty());
+        assert_eq!(registry.entries().len(), 1, "a live worker stays");
+        assert!(signal_group(pgid, libc::SIGKILL));
+        assert!(became_zombie(pgid));
+        registry.reap();
+        assert!(
+            registry.entries().is_empty(),
+            "the zombie's entry is dropped"
+        );
+        child.wait().unwrap();
     }
 
     /// Not a test on its own: the parent process for `killing_the_parent_kills_its_agent`. It spawns an

@@ -1,0 +1,140 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261215-011144-342q",
+  "n": 1,
+  "at": "2026-12-15T01:12:06.512409668Z",
+  "invocation_seq": 1,
+  "base_commit": "521239cdc92ca717d45c1be429a79fa1aa5d69fe",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Let drain start calls until actual spend reaches the budget",
+  "summary": "Retry of job 20261214-225903-mtq2 (rejected, never verified, no findings, no candidate kept). I read \"the budget\" as the `athena drain --budget` limit: a call is refused today when spend plus its cap exceeds the budget, so drain stops with money left. Change it so a call may start while spend is below the budget, and drain stops as \"budget spent\" only once spend reaches it. The audience is the person running drain.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check drain starting a call and then stopping at the budget, run with cargo test."
+    },
+    {
+      "id": "tested",
+      "how": "cargo test, clippy and fmt --check must pass."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix changes the admission rule in Budget::fits and Budget::room, not one call site."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous job 20261214-225903-mtq2: no findings and no changed files were recorded, so nothing is carried over. This retry starts from the base and keeps that job's deliverables. Its out_of_scope items stay: the per-job [budget] job_usd 'budget short' hold and the per-role caps in athena.toml, edits to existing docs/decisions.md entries or records/, and prompt files.",
+    "Code survey: read crates/athena-cli/src/drain.rs. `Budget::fits` (line ~386) is spent+held+cap<=total. `Budget::room` (~392) returns Fits, Wait (spent+cap<=total but held beside it), or Short (spent+cap>total). Short ends the run as Stop::BudgetSpent at the call sites around lines 1721, 2707, 2749, 2922, 3036 and 3493. Existing tests are near lines 5231, 5745, 5765 and 7498. crates/athena-core/src/admission.rs mentions budget 12 times, so I checked it for the same rule. No record or data file is added, so there is no record-validation concern.",
+    "Design: new rule. A call may start if spent+held+cap<=total, or if nothing is in flight (held==0) and spent<total. When spent<total but caps are held beside it and the sum would exceed total, the result is Room::Wait. Room::Short applies only when spent>=total. So concurrent workers never start past the total beside in-flight calls. The cap still bounds a single call's overshoot.",
+    "Field meaning: Budget.total is the --budget value in USD and `spent` is the actual cost added by Budget::add. Neither is reused for a new purpose.",
+    "The change makes drain refuse fewer calls, not more, so no refusal-rate criterion is needed. Config: athena.toml and defaults.toml are not changed.",
+    "admission.rs is kept as a possible deliverable in case it holds a matching pre-check of spend+cap against the budget. If it does not, it stays unchanged."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "In crates/athena-cli/src/drain.rs, Budget::fits and Budget::room let a call start when spent < total and nothing is in flight, even if spent+cap > total. Room::Short applies only once spent >= total. The module docs, the Room docs and the Stop::BudgetSpent notes describe the new rule. Check with git diff.",
+      "kind": "content"
+    },
+    {
+      "text": "A test in drain.rs or crates/athena-cli/tests/budgets.rs shows a drain with budget 1.00 and spent 0.60 starts a call capped at 0.80, and then ends as 'budget spent' once spend reaches 1.00. It fails on the old Budget::room. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows that with spent < total and held caps in flight, a call whose cap would pass the total beside them gets Room::Wait. It starts only after the in-flight calls end, and never beside them past the total. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Existing budget and drain tests that asserted the old stop (spend+cap>budget) are updated to the new rule. `cargo test` passes, `cargo clippy --all-targets` is clean and `cargo fmt --check` passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md records the change with a Provenance bullet, and existing entries are not edited. CHANGELOG.md lists the change.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-cli/tests/budgets.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "The per-job [budget] job_usd 'budget short' hold and the per-role caps in athena.toml.",
+    "Editing existing entries in docs/decisions.md or anything under records/.",
+    "Prompt files.",
+    "athena.toml, defaults.toml and workflow files."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.72,
+      "p_verification_passes": 0.65,
+      "p_user_intervenes": 0.07,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.4,
+        "p90": 5.0
+      },
+      "wall_time_s": {
+        "p10": 500.0,
+        "p50": 2000.0,
+        "p90": 4400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6856677524429967,
+      "p_user_intervenes": 0.06239067055393586,
+      "cost_usd": {
+        "p10": 0.5562455371830861,
+        "p50": 1.5516069,
+        "p90": 6.762645427877097
+      },
+      "wall_time_s": {
+        "p10": 608.2157598541473,
+        "p50": 2219.4223030361645,
+        "p90": 4625.103887521478
+      }
+    }
+  },
+  "departures": null,
+  "hard_reason": "It changes the drain's budget admission rule, which decides when work is refused or the run stops.",
+  "producer_effort": "high"
+}

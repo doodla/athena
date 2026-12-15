@@ -1,0 +1,43 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-050305-e5fm",
+  "at": "2026-12-15T05:03:05.243899041Z",
+  "trigger": "intervention",
+  "job": "20261215-011144-342q",
+  "intervention": "20261215-050258-ydpp",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "A landed commit (8a1912b4c) for job 20261215-011144-342q existed only in the local clone. The landing's own push to the person running Athena/next5 failed with HTTP 403, after the delete of the CI branch had also failed. The the person running Athena pushed the commit to origin/the person running Athena/next5 by hand.",
+  "failure_class": "20261215-050323-1vg4",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "The landing treats the push of the landed commit as a final step with no recovery. It does not check up front that the credential can write to the branch and delete the CI branch. It does not retry, and it does not hold the landing as pending a push. Two 403s in a row point to missing push permission or a stale or expired grant. Nothing detects that before landing, so the commit is recorded as landed while only the local clone has it.",
+  "other_causes": [
+    "The failed CI-branch delete is not isolated from the push, so its failure may have led into the refused push.",
+    "The landing reports no explicit state such as landed-but-unpushed, so the gap is seen only when the the person running Athena notices."
+  ],
+  "open_hypotheses": [
+    "The 403 may come from an expired or under-scoped token or session claim. The fields do not say which.",
+    "The 403 may come from branch protection on the person running Athena/next5. The fields do not say.",
+    "The the person running Athena's manual push succeeded, so the same credential may have worked later. That would make the 403 transient or tied to the CI-branch step, but the fields cannot confirm it."
+  ],
+  "contradictions": [
+    "The the person running Athena's hand push to the same branch worked, which points against a plain lack of write permission as the cause.",
+    "The event lists no decisions, and the earlier cases are about local reset diverging from the pushed branch, not a refused push."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Add a preflight to landing that checks push and branch-delete permission on the target and CI branches before merging. Make the final push retry and, if it still fails, leave the job in a visible landed-unpushed state with the reason and a tracked command to push it. Do not report the job as landed until the push succeeds.",
+  "proposed_request": "Make `athena land` safe when the final push is refused. (1) Before merging, check that the credential can push to the working branch and delete the CI branch. If it cannot, stop and print the reason without changing anything. (2) Run the CI-branch delete as a best-effort step, so its failure cannot block or hide the push of the landed commit. (3) If the push gets HTTP 403 or another refusal, retry it a bounded number of times. If it still fails, record the job as landed-unpushed with the HTTP status. `athena status` must show this state, and a tracked `athena land --push-pending` command must finish the push. (4) Add tests with a fake remote that returns 403 on the push and on the CI-branch delete. Check that the job is not reported as landed and that the pending push can be finished. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.15476830000000005,
+    "input_tokens": 4,
+    "output_tokens": 2634
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

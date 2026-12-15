@@ -556,6 +556,23 @@ pub fn queued(job: &str, commit: &str) -> String {
     )
 }
 
+/// What a detached start prints: the job runs in a worker of its own that outlives this command, so the
+/// command returns at once. `confirmed` is false when the worker was still preparing its dispatch when the
+/// command stopped waiting for it.
+pub fn started(job: &str, pid: u32, log: &std::path::Path, confirmed: bool) -> String {
+    let mut out = format!(
+        "started    job {job} · worker pid {pid} · log {}\nnext       athena status {job}   # the worker runs on if this command or its caller ends\n",
+        log.display()
+    );
+    if !confirmed {
+        let _ = writeln!(
+            out,
+            "note       the worker had not dispatched the job yet; read the log for what it is doing"
+        );
+    }
+    out
+}
+
 /// What `land --pr` prints.
 pub fn land_pr(report: &athena_core::gh::PrReport) -> String {
     use athena_core::gh::Checks;
@@ -2070,6 +2087,28 @@ pub fn drain_restart(outcome: &crate::drain::RestartOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_detached_start_names_the_job_the_worker_and_its_log() {
+        let log = std::path::Path::new("/state/workers/20261215-011137-q9sa.log");
+        let text = started("20261215-011137-q9sa", 4242, log, true);
+        assert!(
+            text.starts_with(
+                "started    job 20261215-011137-q9sa · worker pid 4242 · log /state/workers/20261215-011137-q9sa.log\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("athena status 20261215-011137-q9sa"),
+            "{text}"
+        );
+        assert!(!text.contains("note "), "{text}");
+        let unconfirmed = started("20261215-011137-q9sa", 4242, log, false);
+        assert!(
+            unconfirmed.contains("note       the worker had not dispatched"),
+            "{unconfirmed}"
+        );
+    }
 
     #[test]
     fn forecast_headline_lines_start_with_the_forecasts_label_and_show_each_class() {

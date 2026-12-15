@@ -405,6 +405,10 @@ pub fn improvement_requests(records: &Records) -> Vec<String> {
 /// - a stored reading that fails a check is left out until a person runs `athena go`;
 /// - a re-read after a settings change that changed the scope is left out until a person runs `athena go`
 ///   (a reading made by `athena correct` is not held back).
+///
+/// The records do not say whether a process is working on a proposed job, so a caller that can ask (the
+/// drain) drops the jobs that have a registered worker: a worker that has begun but not yet dispatched its
+/// job leaves it proposed.
 pub fn queued_work(records: &Records) -> Vec<QueuedWork> {
     let mut found: Vec<(Timestamp, QueuedWork)> = records
         .jobs
@@ -471,6 +475,10 @@ pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)> {
 /// closing record and no process working on them (`running` says which are), oldest first. Drain retries
 /// them. A job that a later request already retries ("try again on <job>") is left out, so it is retried
 /// once. A job on any other channel is left alone.
+///
+/// A job run by a detached worker (`athena ask --yes`, `retry --yes`, `go`) counts as running while its worker
+/// is registered, so it is not listed; when the worker is killed or lost with its container, the registry is
+/// reaped, the job has no process, and it is listed here and resumed from its kept candidate.
 pub fn interrupted_work(records: &Records, running: &dyn Fn(&str) -> bool) -> Vec<QueuedWork> {
     let retried: BTreeSet<String> = records
         .jobs
