@@ -1,0 +1,196 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261215-091439-x879",
+  "n": 1,
+  "at": "2026-12-15T09:39:35.846494668Z",
+  "invocation_seq": 2,
+  "base_commit": "5b1d9181b15b9c4ebdd0f7b5ebc1f35a191da568",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Make reading rules flagging sensors and count overruled gates",
+  "summary": "Convert the reading rules (check_records_measure, check_code_survey, check_timing_claim, etc.) from refusals into flags that the owning role judges. Judgment-call rules also get a shadow typed question to Jev. Each owner has a wake threshold that rises in code when a wake was judged not worth it. Cross-role disagreements are scored so \"overruled\" in athena status counts. Audience: the Athena owner reading athena status and records.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "cargo test, clippy and fmt criteria"
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "behavior criteria run tests and athena status"
+    },
+    {
+      "id": "mechanism",
+      "how": "threshold raise enforced in code"
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/reading.rs, crates/athena-core/src/reading/checks.rs, crates/athena-core/src/reading/surveys.rs (entry build_reading, checks run in order after parse), crates/athena-core/src/gate_counts.rs and crates/athena-core/src/status.rs (where 'overruled' is computed and shown), crates/athena-core/src/hestia.rs, crates/athena-core/src/introspect.rs, crates/athena-cli/src/display.rs; records are written through existing record types validated by check_record_file/AnyRecord, and any new record type must be added to that allow-list and the round-trip test.",
+    "Term ladder: not used; 'sensor' means a check that returns a flag record instead of a refusal; 'wake threshold' means the minimum flag severity at which an owning role is invoked.",
+    "Terms: 'owner' is the pipeline role responsible for a rule (reader, critic, verifier, Hestia, error review); 'shadow' means Jev's typed answer is recorded but does not decide anything.",
+    "Existing code: crates/athena-core/src/reading/checks.rs, crates/athena-core/src/gate_counts.rs, crates/athena-core/src/status.rs are extended, not replaced.",
+    "Consumers: athena.toml wake-threshold keys are read by crates/athena-core; the threshold raise happens in code with no model call.",
+    "Field meaning: 'overruled' in gate_counts.rs/status.rs is the existing count that reads 0; it will count critic-accepted-then-verifier-rejected, verifier-passed-then-reverted or recurred, error-review-fixed-then-recurred, and Hestia flags not acted on.",
+    "Not a stricter refusal rule: this relaxes refusals, so newly refused readings are expected 0%.",
+    "athena.toml is changed to hold per-role wake thresholds and the shadow-question setting; it is a governance file deliverable named in a criterion."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "In crates/athena-core/src/reading/checks.rs each listed rule (check_records_measure, check_code_survey, check_timing_claim and the others shown under readings in athena status) returns a flag, not a refusal; Grep shows no remaining path where these rules refuse a reading.",
+      "kind": "content"
+    },
+    {
+      "text": "athena.toml gains per-role wake threshold keys and a shadow-question setting, and the diff to athena.toml shows them; the code reading them is in crates/athena-core.",
+      "kind": "content"
+    },
+    {
+      "text": "Run cargo test: a test feeds a reading that previously was refused by check_records_measure and shows it is accepted with a flag recorded; the test fails against the old code.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run cargo test: a test shows a wake judged not worth it raises the owner's threshold in code with no model call, and a later flag below the new threshold does not wake the owner.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Judgment-call rules (match, misread, adds a rule) record a typed question to Jev in shadow beside the rule's own result; the diff shows the record type is in the AnyRecord allow-list and covered by the round-trip test.",
+      "kind": "content"
+    },
+    {
+      "text": "Run cargo test: fixtures for critic-accepted/verifier-rejected, verifier-passed/reverted or recurred, error-review-fixed/recurred, and Hestia-flag-unacted each produce a nonzero overruled count in the gate counts used by athena status.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run cargo run -- status on the repository's records: the overruled column is not 0 for every gate when the records contain such disagreements; a test fails if all gates read 0 on a fixture with disagreements.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Each owning role reviews its sensors and record once per steward run, not per event; the diff shows the review invoked from the steward run path only, and a test counts one review per run.",
+      "kind": "content"
+    },
+    {
+      "text": "Refusal rate change: expected 0% of newly refused readings; the change refuses fewer readings and a replay on past readings newly refuses none.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md records the change; a new appended decision in docs/decisions.md with a Provenance bullet records the sensor design; no existing entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy and cargo test all pass on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/reading/surveys.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/gate_counts.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 1.0
+    }
+  ],
+  "out_of_scope": [
+    "Changing defaults.toml, .github/workflows, or records/",
+    "Replacing the verifier or critic roles themselves",
+    "Making Jev's shadow answers decisive before records show accuracy"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.4,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.5,
+        "p90": 12.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 4500.0,
+        "p90": 9000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6855753646677472,
+      "p_user_intervenes": 0.06502177068214804,
+      "cost_usd": {
+        "p10": 0.557276665854658,
+        "p50": 1.5537164941714048,
+        "p90": 6.772784894297703
+      },
+      "wall_time_s": {
+        "p10": 609.1889499560001,
+        "p50": 2228.9469201429997,
+        "p90": 4656.246526154999
+      }
+    }
+  },
+  "departures": "Large cross-cutting change touching many modules, so cost and time are above the reference and acceptance is lower.",
+  "urgent_reason": "Cuts rejected readings and person-in-the-loop rewording of requests, which are wasted retries.",
+  "hard_reason": "Changes reading rules that refuse work, the run pipeline's gates, and the gate scoring that judges other roles.",
+  "producer_effort": "high"
+}
