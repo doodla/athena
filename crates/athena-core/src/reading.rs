@@ -7388,109 +7388,62 @@ mod tests {
     }
 
     #[test]
-    fn code_survey_must_start_with_the_label_and_name_a_crates_path() {
-        // The label is not at the start.
-        let error = accept(&code_reading(
-            &["The Code survey: crates/athena-core/src/reading.rs was read"],
+    fn code_survey_needs_a_code_path_and_not_the_label() {
+        // The label is not required: any assumption that names a code path is enough.
+        for text in [
+            "The Code survey: crates/athena-core/src/reading.rs was read",
+            "I read crates/athena-core/src/reading.rs, the gate every reading passes",
+            "Read xtask/src/site.rs, the page builder",
+        ] {
+            accept(&code_reading(&[text], &[MODIFY_READING]))
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        // A path in the second of several assumptions counts.
+        accept(&code_reading(
+            &[
+                "The audience is the owner",
+                "Existing code: crates/athena-core/src/reading.rs",
+            ],
             &[MODIFY_READING],
         ))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("`Code survey:`"), "{error}");
-        // A survey with no crates/ path, or a bare `crates/`.
+        .unwrap();
+        // No path, a bare `crates/`, or a bare `xtask/` is still refused.
         for text in [
             "Code survey: I read the reading rules",
             "Code survey: crates/ was read",
+            "Code survey: xtask/ was read",
         ] {
-            assert!(
-                accept(&code_reading(&[text], &[MODIFY_READING])).is_err(),
-                "{text}"
-            );
+            let error = accept(&code_reading(&[text], &[MODIFY_READING]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("was refused"), "{text}: {error}");
         }
     }
 
     #[test]
-    fn code_survey_new_record_file_needs_named_evidence() {
+    fn a_new_record_file_needs_no_named_evidence() {
         let new_file = (
             "crates/athena-data/src/example.json",
             DeliverableAction::Create,
         );
-        let plain =
-            "Code survey: crates/athena-data/src/records.rs was read; the allow-list is wide";
-        let error = accept(&code_reading(&[plain], &[new_file]))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("check_record_file"), "{error}");
-        assert!(error.contains("AnyRecord"), "{error}");
-        assert!(error.contains("round-trip"), "{error}");
-        assert!(
-            error.contains("crates/athena-data/src/example.json"),
-            "{error}"
-        );
-        // A bare round-trip in prose is not a named test.
-        let prose =
-            "Code survey: crates/athena-data/src/records.rs was read; a round-trip is needed";
-        assert!(accept(&code_reading(&[prose], &[new_file])).is_err());
-        // A change to records.rs needs the same evidence.
         let records_rs = (
             "crates/athena-data/src/records.rs",
             DeliverableAction::Modify,
         );
-        assert!(accept(&code_reading(&[plain], &[records_rs])).is_err());
-        for evidence in [
-            "Code survey: crates/athena-data/src/records.rs: `check_record_file` accepts it",
-            "Code survey: crates/athena-data/src/records.rs: AnyRecord has a variant for it",
-            "Code survey: crates/athena-data/src/records.rs: `records_round_trip_every_kind` covers it",
-            "Code survey: crates/athena-data/src/records.rs: crates/athena-data/tests/round-trip.rs covers it",
-        ] {
-            accept(&code_reading(&[evidence], &[new_file]))
-                .unwrap_or_else(|e| panic!("{evidence}: {e}"));
-            accept(&code_reading(&[evidence], &[records_rs]))
-                .unwrap_or_else(|e| panic!("{evidence}: {e}"));
-        }
-        // The evidence may sit in a second survey assumption.
-        accept(&code_reading(
-            &[
-                SURVEY,
-                "Code survey: crates/athena-data/src/records.rs: `AnyRecord`",
-            ],
-            &[new_file],
-        ))
-        .unwrap();
-    }
-
-    #[test]
-    fn code_survey_record_file_requirement_ignores_ordinary_deliverables_and_criteria() {
-        // A new crate's manifest, a changed existing json and a new source file are not new record files.
+        let plain =
+            "Code survey: crates/athena-data/src/records.rs was read; the allow-list is wide";
         for deliverable in [
+            new_file,
+            records_rs,
+            ("crates/foo/records/one.rs", DeliverableAction::Create),
+            ("crates/foo/data/x", DeliverableAction::Create),
             ("crates/foo/Cargo.toml", DeliverableAction::Create),
-            ("crates/foo/src/lib.rs", DeliverableAction::Create),
-            ("crates/foo/data.json", DeliverableAction::Modify),
-            ("docs/example.json", DeliverableAction::Create),
         ] {
-            accept(&code_reading(&[SURVEY], &[deliverable]))
+            accept(&code_reading(&[plain], &[deliverable]))
                 .unwrap_or_else(|e| panic!("{deliverable:?}: {e}"));
         }
-        // A criterion that mentions records/ only to exclude it triggers nothing.
-        let mut reading = code_reading(&[SURVEY], &[MODIFY_READING]);
-        reading.acceptance_criteria.push(Criterion {
-            text:
-                "records/ is not changed; Run `git status --short`: no file under records/ appears"
-                    .into(),
-            kind: CriterionKind::Behavior,
-        });
-        accept(&reading).unwrap();
-        // A new file in a records or data directory is one.
-        for path in ["crates/foo/records/one.rs", "crates/foo/data/x"] {
-            assert!(
-                accept(&code_reading(
-                    &[SURVEY],
-                    &[(path, DeliverableAction::Create)]
-                ))
-                .is_err(),
-                "{path}"
-            );
-        }
+        // The path rule still applies to a reading that adds a record file.
+        assert!(accept(&code_reading(&[], &[new_file])).is_err());
     }
 
     #[test]
@@ -7523,19 +7476,10 @@ mod tests {
     }
 
     #[test]
-    fn code_survey_refusal_is_declared_intended() {
-        // The sentence alone declares no share, so a replay would hold a check like this at 10%.
-        let criterion = Criterion {
-            text: "The change refuses more readings: change readings of class code or tests with a behavior \
-                   criterion and no 'Code survey:' assumption naming a crates/ path are refused, and a higher \
-                   refusal rate is intended."
-                .into(),
-            kind: CriterionKind::Content,
-        };
-        assert_eq!(replay_declaration(&[criterion], &[]).share, None);
-        // The change does refuse the reading it names.
+    fn code_survey_relaxation_is_declared() {
+        // The relaxation still refuses a reading with no code path.
         assert!(accept(&code_reading(&[], &[MODIFY_READING])).is_err());
-        // The check's own doc comment and the changelog carry the same sentence.
+        // The check's own doc comment and the changelog say it now refuses fewer readings.
         let source = reading_source();
         let doc = source
             .split("pub fn check_code_survey")
@@ -7544,16 +7488,14 @@ mod tests {
             .rsplit("\n\n")
             .next()
             .unwrap();
-        assert!(
-            doc.contains("This check refuses more readings; the higher refusal rate is intended.")
-        );
+        assert!(doc.contains("This change relaxes the check; it refuses fewer readings."));
         // The changelog wraps lines, so compare with runs of white space made single spaces.
         let changelog = include_str!("../../../CHANGELOG.md")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(changelog.contains("refuses more readings"));
-        assert!(changelog.contains("higher refusal rate is intended"));
+        assert!(changelog.contains("refuses fewer readings"));
+        assert!(changelog.contains("expected 0% of newly refused readings"));
     }
 
     /// A behavior criterion that names a realistic-branch fixture with the three shapes the check requires.

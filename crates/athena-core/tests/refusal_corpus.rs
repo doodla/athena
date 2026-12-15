@@ -2335,6 +2335,66 @@ fn reading_check_cases() -> Vec<Case> {
         "Code survey: read crates/athena-core/src/reading.rs, the gate every reading passes".into(),
     ];
     out.push(c);
+    // The label, the record-evidence spelling and the crates/-only path are not required: a code path named in
+    // any assumption is enough.
+    let mut c = case(
+        "code-reading-with-an-unlabelled-survey",
+        "job 20261028-055601-hg0n, the same reading with an unlabelled assumption naming a path; rebuilt from the job brief",
+        &["dash-bullet", "code-survey"],
+        &code_request,
+        1,
+        Expected::Accept,
+    );
+    c.reading.class_of_work = "code".into();
+    c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+    c.reading.assumptions =
+        vec!["I read crates/athena-core/src/reading.rs, the gate every reading passes".into()];
+    out.push(c);
+    let mut c = case(
+        "code-reading-survey-names-no-path",
+        "job 20261028-055601-hg0n, the same reading with a survey that names no path; rebuilt from the job brief",
+        &["dash-bullet", "code-survey"],
+        &code_request,
+        1,
+        Expected::Refuse("check_code_survey"),
+    );
+    c.reading.class_of_work = "code".into();
+    c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+    c.reading.assumptions = vec!["Code survey: crates/ was read".into()];
+    out.push(c);
+    let mut c = case(
+        "code-reading-new-record-file-without-named-evidence",
+        "job 20261028-082151-67fa, a new record file with a survey that does not spell the evidence; rebuilt from the job brief",
+        &["dash-bullet", "code-survey"],
+        &code_request,
+        1,
+        Expected::Accept,
+    );
+    c.reading.class_of_work = "code".into();
+    c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+    c.reading.assumptions = vec![
+        "Code survey: crates/athena-data/src/records.rs was read; the allow-list is wide".into(),
+    ];
+    c.reading.deliverables = vec![deliverable(
+        "crates/athena-data/src/example.json",
+        DeliverableAction::Create,
+    )];
+    c.repo_files = None;
+    out.push(c);
+    let mut c = case(
+        "code-reading-names-an-xtask-path",
+        "job 20261028-055601-hg0n, a change under xtask/ with a survey that names an xtask path; rebuilt from the job brief",
+        &["dash-bullet", "code-survey"],
+        &code_request,
+        1,
+        Expected::Accept,
+    );
+    c.reading.class_of_work = "code".into();
+    c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+    c.reading.assumptions = vec!["Code survey: read xtask/src/site.rs".into()];
+    c.reading.deliverables = vec![deliverable("xtask/src/site.rs", DeliverableAction::Modify)];
+    c.repo_files = None;
+    out.push(c);
 
     // A code reading with a rule on commit classification, the history check or the attribution check needs a
     // behavior criterion that names a realistic-branch fixture. Each source job below is rebuilt from its brief:

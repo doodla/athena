@@ -113,16 +113,6 @@ pub fn check_criteria_evidence(reading: &Reading) -> Result<()> {
     )
 }
 
-/// The `Code survey:` assumptions of a reading: those whose trimmed text starts with that label, in any case.
-pub(super) fn code_surveys(reading: &Reading) -> Vec<&str> {
-    reading
-        .assumptions
-        .iter()
-        .map(|a| a.trim())
-        .filter(|a| a.to_lowercase().starts_with("code survey:"))
-        .collect()
-}
-
 /// Whether `text` names a path under `crates/`: `crates/` followed by a letter or digit.
 pub(super) fn names_crates_path(text: &str) -> bool {
     text.match_indices("crates/").any(|(at, marker)| {
@@ -133,102 +123,56 @@ pub(super) fn names_crates_path(text: &str) -> bool {
     })
 }
 
-/// Whether the deliverable adds or changes a record or data file under `crates/`: it is created there with a
-/// data extension (not a `Cargo.toml`) or under a `records` or `data` directory, or it is a `records.rs`.
-/// Only the deliverable list is read, never a criterion, so a criterion that says `records/` is not changed
-/// triggers nothing.
-pub(super) fn is_record_or_data_deliverable(d: &Deliverable) -> bool {
-    if !d.path.starts_with("crates/") {
-        return false;
-    }
-    let mut parts = d.path.split('/');
-    let file = parts.next_back().unwrap_or("");
-    if file == "records.rs" {
-        return true;
-    }
-    if d.action != DeliverableAction::Create || file == "Cargo.toml" {
-        return false;
-    }
-    let data_extension = file.rsplit_once('.').is_some_and(|(_, ext)| {
-        ["json", "jsonl", "ndjson", "toml", "yaml", "yml", "csv"].contains(&ext)
-    });
-    data_extension
-        || d.path
-            .split('/')
-            .any(|part| part == "records" || part == "data")
-}
-
-/// Whether a survey names evidence that a new record or data file is accepted: `check_record_file`,
-/// `AnyRecord`, or a round-trip test (an identifier with `round_trip` or `roundtrip`, or a path with
-/// `round-trip`). A bare word such as "allow-list" or "round-trip" in prose is not evidence.
-pub(super) fn names_record_evidence(survey: &str) -> bool {
-    survey
-        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/')))
-        .any(|token| {
-            let lower = token.to_lowercase();
-            token == "check_record_file"
-                || token == "AnyRecord"
-                || lower.contains("round_trip")
-                || lower.contains("roundtrip")
-                || (lower.contains("round-trip") && token.contains('/'))
+/// Whether `text` names a code path: `crates/` or `xtask/` followed by a letter or digit.
+pub(super) fn names_code_path(text: &str) -> bool {
+    ["crates/", "xtask/"].iter().any(|marker| {
+        text.match_indices(marker).any(|(at, m)| {
+            text[at + m.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric)
         })
+    })
 }
 
-/// Refuses a reading that changes code or tests with a behavior criterion and carries no code survey: an
-/// assumption that starts `Code survey:` and names a `crates/` path. A reading that also adds a record or data
-/// file under `crates/` (or changes a `records.rs`) must have a survey that names `check_record_file`,
-/// `AnyRecord`, or a round-trip test.
+/// Refuses a reading that changes code or tests with a behavior criterion and names no code path in any
+/// assumption: no `crates/` or `xtask/` path. A survey that starts `Code survey:` is the preferred form, and
+/// the label is not required.
 ///
 /// Root cause this check removes: the reading stage designs storage, override and test seams from a general
 /// idea of the feature, without surveying what the records validation accepts or where resolution and probing
 /// happen in the code. Jobs 20261028-055601-hg0n and 20261028-082151-67fa each began from a reading that
 /// fixed its seams that way, and introspections 20261028-055651-dhh0 and 20261028-082240-77as traced both to
-/// the missing survey. Reader briefs now ask for the survey (`CODE_SURVEY_GUIDE` in athena-context), and this
-/// check enforces it where readings are accepted. It costs no model call, and it reads the assumptions and
-/// the deliverable list, never the repository.
+/// the missing survey. Reader briefs ask for the survey (`CODE_SURVEY_GUIDE` in athena-context) as advice,
+/// and this check enforces only that the reading names a code path it read. It costs no model call, and it
+/// reads the assumptions, never the repository.
+///
+/// Rules removed because they tested spelling and not substance: the exact `Code survey:` label, the
+/// requirement that a `crates/` path (and not an `xtask/` path) is named, and the requirement that a reading
+/// adding a record or data file spells `check_record_file`, `AnyRecord` or a `round_trip` identifier.
 ///
 /// It applies when the reading has a capability and no question, its class of work is `code` or `tests`, and
 /// at least one criterion is a behavior criterion. A docs reading, a decline, a question and a reading with
 /// only content criteria need no survey.
 ///
-/// This check refuses more readings; the higher refusal rate is intended. A replay of accepted readings
-/// (`replay`) holds a job that newly refuses more than 10% unless the job's criteria declare a share, as
-/// "expected N% of newly refused readings", and give a reason when it is above 25%.
+/// This change relaxes the check; it refuses fewer readings.
 ///
-/// The error names the missing survey or the missing evidence and tells the reader what to write.
+/// The error says what to write.
 pub fn check_code_survey(reading: &Reading) -> Result<()> {
     if !changes_code_with_behavior_criterion(reading) {
         return Ok(());
     }
-    let surveys: Vec<&str> = code_surveys(reading)
-        .into_iter()
-        .filter(|s| names_crates_path(s))
-        .collect();
-    if surveys.is_empty() {
-        bail!(
-            "the reading was refused because it changes {} with a behavior criterion but has no `Code survey:` \
-             assumption that names a crates/ path; the criteria were designed from a general idea of the feature \
-             and not from the code. Read the code, then add an assumption that starts `Code survey:` and names \
-             the crates/ paths you read: the entry point and the order of resolution and probing, what the \
-             records validation allow-list accepts, and how the property is measured directly",
-            reading.class_of_work
-        );
+    if reading.assumptions.iter().any(|a| names_code_path(a)) {
+        return Ok(());
     }
-    let new_records: Vec<&str> = reading
-        .deliverables
-        .iter()
-        .filter(|d| is_record_or_data_deliverable(d))
-        .map(|d| d.path.as_str())
-        .collect();
-    if !new_records.is_empty() && !surveys.iter().any(|s| names_record_evidence(s)) {
-        bail!(
-            "the reading was refused because it adds or changes a record or data file ({}) but its `Code survey:` \
-             assumption does not name what accepts it; name `check_record_file`, `AnyRecord` or a round-trip test \
-             by its function name or path, as read in the records validation, not the word allow-list alone",
-            new_records.join(", ")
-        );
-    }
-    Ok(())
+    bail!(
+        "the reading was refused because it changes {} with a behavior criterion but no assumption names a \
+         crates/ or xtask/ path; the criteria were designed from a general idea of the feature and not from the \
+         code. Read the code, then add an assumption, preferably one that starts `Code survey:`, and names the \
+         crates/ paths you read: the entry point and the order of resolution and probing, what the records \
+         validation allow-list accepts, and how the property is measured directly",
+        reading.class_of_work
+    );
 }
 
 /// Whether the reading is a change reading the code checks apply to: it has a capability and no question, its

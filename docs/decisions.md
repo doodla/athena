@@ -5836,3 +5836,40 @@ should replace those estimates with its figures.
   `crates/athena-core/src/store.rs`, `crates/athena-core/src/disk.rs`, `docs/design/async-drain.md`,
   `docs/records.md`. Not run: no restart or kill test was made. Not fetched: the Temporal documentation and the SDK
   repository, so the Temporal rows are from recall and are labelled so in the design.
+
+## D195 · The code survey check asks for a named code path, not for a label or a spelling
+
+- **Case:** Sri: "Fix this shit. I can't believe we have arbitrary checks which prevent work from landing." The
+  request did not name the check that blocked work. Reading the reading checks, `check_code_survey` refused a code
+  or tests reading with a behavior criterion for two reasons that test spelling and not substance: no assumption
+  started with the exact label `Code survey:` and named a `crates/` path, and a reading that added a record or data
+  file under `crates/` had a survey that did not spell `check_record_file`, `AnyRecord` or a `round_trip` identifier.
+  A change under `xtask/` had no `crates/` path to name, so the reader had to cite an unrelated path to pass.
+- **Decision:** `check_code_survey` now accepts a code reading when any assumption names a code path, a `crates/` or
+  `xtask/` path followed by a name. The exact label, the record-evidence spelling and the `crates/`-only path are no
+  longer enforced. A gated reading with no code path in any assumption is still refused, so the check still forces
+  the reader to name code it read. The check keeps its name, its place in `refusing_check` and its gate
+  (`changes_code_with_behavior_criterion`). The reader guide (`CODE_SURVEY_GUIDE`) and the rule line in
+  `crates/athena-context/src/briefs/reader.rs` are unchanged: they describe the preferred form and are now advice.
+  The check refuses fewer readings; it adds no refusal, so the expected share of newly refused readings is 0%.
+- **Alternatives:**
+  - (a) Delete the check: it breaks the step-order tests and the reader rule line and leaves nothing that asks for a
+    named code path.
+  - (b) Relax `check_defined_terms`, which refuses plain uses of "tier" and "layer", or `check_criteria_evidence`:
+    the first needs `crates/athena-core/src/reading/terms.rs`, outside this job's files, and is left to a follow-up;
+    the second guards a real invariant, that the verifier never sees the producer's report.
+  - (c) Downgrade the check to a warning: `refusing_check` returns a refusing rule name and error only, so a warning
+    channel would touch record shapes and callers outside this job's files.
+- **Tradeoff:** Any assumption that names a code path now passes, for example a line that lists consumers, so the
+  evidence that the code was read is weaker than a labelled survey. The check still stops a reading with no code
+  path. It is not known which check blocked Sri's work, so this may not be the one; the next candidates are
+  `check_defined_terms` and `check_criteria_evidence`.
+- **Reversal cost:** Low: restore the label and record-evidence rules in `check_code_survey` and the tests in the
+  reading module and the refusal corpus.
+- **Provenance:** Read: `crates/athena-core/src/reading/surveys.rs` (`check_code_survey`, `names_crates_path`,
+  `changes_code_with_behavior_criterion`), `crates/athena-core/src/reading/checks.rs` (`refusing_check`),
+  `crates/athena-core/tests/refusal_corpus.rs`, the `code_survey` tests in `crates/athena-core/src/reading.rs`,
+  `crates/athena-context/src/briefs/reader.rs` (the rule line and `CODE_SURVEY_GUIDE`) and
+  `crates/athena-context/src/briefs.rs` (the tests that pin them). Run: `cargo test -p athena-core --test
+  refusal_corpus` and `cargo test -p athena-core code_survey`. Not measured: the share of past accepted readings
+  newly refused by the replay; it is 0% by construction, because the change only accepts more.
