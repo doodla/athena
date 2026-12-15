@@ -1,0 +1,148 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261108-164918-yakx",
+  "n": 1,
+  "at": "2026-12-15T06:54:58.83489807Z",
+  "invocation_seq": 2,
+  "base_commit": "6aba4e578aaabd4d6adeededbb5ae0ec9d6867a6",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Keep jobs from going stale when a landing rebuild replaces their base",
+  "summary": "A post-landing resync rebuilds the branch on a merged commit, so a job's base is no longer an ancestor even though no governed content moved. Dispatch waits out a rebuild, land::plan and the stale-retry path accept a branch commit with the same tree as the base, and tests cover all three behaviors. Audience: Athena operators who watch jobs pass and then go stale.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Tests for each behavior; cargo test, clippy and fmt must pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the landing, stale and wait paths in tests."
+    },
+    {
+      "id": "small",
+      "how": "One focused change in land.rs and run/mod.rs plus tests and changelog."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/land.rs (plan at ~L132 checks git.is_ancestor(p, head) and returns Plan::Stale; resync_onto_merge at ~L311 holds self.state.lock_repository() while resync_tip rebuilds and git.reset_keep moves the branch; first_governed_change; existing land tests near L822), crates/athena-core/src/run/mod.rs (dispatch at ~L1033 takes `head` from the caller; stale_seed at ~L589 requires self.git.is_ancestor(&base, head)), crates/athena-core/src/run/tests.rs (stale_seed tests near L8417), and crates/athena-git/src/lib.rs (Git::is_ancestor at L394, tree_of, run). No record or data file is added, so check_record_file/AnyRecord round-trip are not touched.",
+    "Environment: none; local git repositories in tests only, no CI, push or PR.",
+    "Equivalent base: search commits on the branch (rev-list of head) for one whose tree equals the base's tree and that is an ancestor of head; use it as p for the rest of plan (records-only replay, fingerprint, exclusion rules). If none is found, keep today's Stale message.",
+    "Dispatch waiting: dispatch (or its caller reading head) takes the repository lock that resync_onto_merge holds, so the branch tip is read only after a rebuild ends; the lock is released before the long run. A shared small helper may live in land.rs and be used by run/mod.rs; no new file is planned.",
+    "Tests go in the existing inline land.rs tests module and crates/athena-core/src/run/tests.rs, where the code is importable.",
+    "Governance files (athena.toml, defaults.toml, workflows) are not needed."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A land.rs test dispatches a job, rebuilds the branch with resync_tip/resync_onto_merge on a merged commit with an identical tree, and shows plan returns a landing tree (not Plan::Stale) with no producer rerun; run `cargo test -p athena-core land`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test shows a real governed change on the rebuilt branch still gives Plan::Stale; run `cargo test -p athena-core land`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A third test shows dispatch while a landing rebuild holds the repository lock waits until the rebuild finishes and then reads the new tip; run `cargo test -p athena-core run`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A run/tests.rs test shows stale_seed still merges the kept candidate when the base is not an ancestor but an equivalent-tree commit is on the branch; run `cargo test -p athena-core stale_seed`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "In crates/athena-core/src/land.rs the plan function, before returning the 'no longer an ancestor' Stale, searches the branch for a commit with the same tree as the base and continues the records-only and fingerprint checks from it.",
+      "kind": "content"
+    },
+    {
+      "text": "In crates/athena-core/src/run/mod.rs stale_seed accepts an equivalent base using the same lookup as plan, and dispatch takes the repository lock before reading the branch tip.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry describing the fix; no other existing entry changes.",
+      "kind": "content"
+    },
+    {
+      "text": "Existing tests pass with no unrelated behavior changes: `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` all pass (or the same checks Athena recorded on the final tree).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-git/src/lib.rs",
+      "action": "modify",
+      "p": 0.12
+    }
+  ],
+  "out_of_scope": [
+    "Changing how resync_tip rebuilds the branch",
+    "Changing governed-content fingerprint or exclusion rules",
+    "Changes to athena.toml, defaults.toml or workflows",
+    "Edits to records/ or docs/decisions.md"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.685064935064935,
+      "p_user_intervenes": 0.06366279069767442,
+      "cost_usd": {
+        "p10": 0.5569327440907584,
+        "p50": 1.5525268000000003,
+        "p90": 6.760228732123927
+      },
+      "wall_time_s": {
+        "p10": 608.8643803587555,
+        "p50": 2224.527071757373,
+        "p90": 4650.460268405648
+      }
+    }
+  },
+  "departures": "Hard landing-path change with three new tests including a lock-wait test, so cost and time are above the reference and pass probability is lower.",
+  "urgent_reason": "It cuts failed attempts and producer reruns: passing jobs rejected as stale after a rebuild, and retries that cannot reuse the kept candidate.",
+  "hard_reason": "It changes landing (land::plan staleness rule), the stale-retry path and when dispatch reads the branch tip, so a mistake could land stale or wrong content.",
+  "producer_effort": "high"
+}
