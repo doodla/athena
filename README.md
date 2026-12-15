@@ -201,12 +201,14 @@ under a path listed in `BUILD_PATHS` in `crates/athena-core/src/status.rs` since
 existed has no pid file, so `drain-status` and `drain-restart` cannot see it. Run `athena drain-stop` and let
 that drain finish before the first restart.
 
-**Budget.** Before every model call (a reading, a run, the re-reading of a retry, a rating, the source check)
-`drain` checks that the money already spent, as the calls actually cost, plus that call's cap from
-`athena.toml` fits `--budget`. If it does not, nothing more starts, even when an earlier job cost more than
-its cap. A job starts only when its reading and its run both fit, so no request is left read and never run for
-want of money. The source check is one call per study, so its reserve is the verifier's cap times the number of
-studies, and what it costs is added to the spend.
+**Budget.** A model call (a reading, a run, the re-reading of a retry, a rating, the source check) starts while
+the money already spent, as the calls actually cost, is under `--budget`. Once spend reaches `--budget`, nothing
+more starts and the run ends as `budget spent`. A call that starts alone may take spend past `--budget`: normally
+by up to its cap from `athena.toml`, and by more if it costs more than its cap. Calls running side by side still
+hold their caps, so a call whose cap does not fit beside theirs waits for them. A reading that was made stays
+stored and queued, so a request read but not run for want of money loses nothing. The source check is one call
+per study, so its cap is the verifier's cap times the number of studies, and what it costs is added to the
+spend. `athena plan --budget` is not changed: each read keeps its whole cap inside the budget.
 
 **Free disk space.** Builds that run out of disk fail in ways that look like faults in the work, so Athena checks
 free space against `[disk] min_free_gb` in `athena.toml` (gigabytes; the default is 10 when the setting is

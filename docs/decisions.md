@@ -5770,3 +5770,43 @@ should replace those estimates with its figures.
   mechanism-none entry, the skip, the zero and unknown base cases, the pre-push form) and `cargo test -p xtask --bin
   xtask` (the install tests and one push through a local bare repository). Not measured: how often the gate refuses a
   push, and how long the first push takes.
+
+## D193 · A drain call starts while spend is under the budget; the run stops once spend reaches it
+
+- **Case:** `athena drain --budget` refused a call when spend plus the call's cap would pass the budget
+  (`Budget::fits` and `Budget::room` in `crates/athena-cli/src/drain.rs`), so a run ended as `budget spent` with money
+  left. With the live caps (read 2.0, run 50.0) a job needed $52 of room to start. The request was: "This budget thing
+  is silly. Keep running until you hit it. It's not like you lose progress." A reading that is made stays stored and
+  queued, and the next drain runs it without reading it again, so stopping early saved nothing.
+- **Decision:** A call starts when spend has not reached the budget and either nothing is in flight or the whole cap
+  fits beside the caps held by calls in flight. `Room::Short` means spend has reached the total (within 1e-9), and ends
+  the run. `Room::Wait` means spend is under the budget but a call in flight stands in the way; it needs a call in
+  flight, so every wait ends on a release, a stop request or a worker panic. The old whole-cap test stays as
+  `Budget::fits_whole`. Calls made ahead of need (`pick_ahead`, `plan_ahead`) and `athena plan --budget` (`prepare`
+  with `whole_cap`) keep `fits_whole`. Float residue left in the held sum, and costs such as 0.1 + 0.3 + 0.2 + 0.1 +
+  0.3, are judged with the 1e-9 allowance the code already used. The per-job `job_usd` check and the per-role caps in
+  `athena.toml` are unchanged. This replaces the module-doc rule that a call must fit spend plus its cap; the module
+  docs, `Stop::BudgetSpent`, the `athena drain` help, the README Budget paragraph and `docs/design/async-drain.md`
+  now state the new rule.
+- **Alternatives:**
+  - (a) Start whenever spend plus held caps is under the budget, ignoring the new call's cap: two workers start side by
+    side at budget 1.7 (0 + 1.2 < 1.7) and commit 2.4.
+  - (b) Start whenever spend is under the budget, ignoring held caps: every worker starts at once and each may
+    overshoot by its cap.
+  - (c) Apply the new rule to `athena plan` too: its help promises that `--budget` is the most it spends reading, and
+    with the default plan budget of 2.0 and a read cap of 2.0 a read could pass $2.
+  - (d) Apply the new rule to reads and plans made ahead: a speculative read could take the money the rating or source
+    check of a job that already landed needs, and end the run with that job unrated.
+- **Tradeoff:** The user may spend more than `--budget`. A call that starts alone may take spend past the budget,
+  normally by up to its cap (the source check's cap is the verifier's cap times the number of studies), and by more
+  if it costs more than its cap. With the live caps a drain started with a budget of 2 can run a job capped at $50.
+  No bound of one cap is promised. A person who wants a ceiling sets the caps in `athena.toml`. A verified job awaiting
+  a re-check when spend has reached the budget stays not landed, as it did when spend passed the budget before.
+- **Reversal cost:** Low; make `Budget::fits` the body of `fits_whole` and `Budget::room` the three-way test it was,
+  drop the `whole_cap` argument of `prepare`, and restore the old tests.
+- **Provenance:** Read: `crates/athena-cli/src/drain.rs` (`Budget`, `Room`, `run_job`, `reserve`, `prepare`,
+  `pick_ahead`, `plan_ahead`, `plan`), `crates/athena-cli/tests/drain.rs`, the `athena drain` and `athena plan` help in
+  `crates/athena-cli/src/main.rs`, `README.md`, `docs/design/async-drain.md`. Ran: `cargo test -p athena-cli
+  starts_while_under_budget`, `cargo test -p athena-cli held_caps_still_make_a_call_wait`, `cargo test -p athena-cli
+  --test drain plan_keeps_every_read_whole_inside_its_budget` and `cargo test --locked`. Not measured: how often a run
+  now ends past its budget, or by how much.
