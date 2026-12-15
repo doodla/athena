@@ -1,0 +1,185 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261215-093657-fwpg",
+  "n": 1,
+  "at": "2026-12-15T09:37:41.853388723Z",
+  "invocation_seq": 1,
+  "base_commit": "e3613e64e03f3550441f833102ac5cb1f2e9f8de",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Record a refused landing push as landed-unpushed and add a finishing",
+  "summary": "When `athena land` cannot push the landed commit to the work branch (HTTP 403 or another refusal), it retries a bounded number of times. If it still fails, it records the host status and shows the job as landed-but-unpushed in `athena status`, and `athena land --push-pending` finishes the push. The CI-branch delete stays best-effort and separate. The audience is the person running Athena, who today finds the gap only by noticing it.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests with a fake remote; fmt, clippy and test criterion."
+    },
+    {
+      "id": "mechanism",
+      "how": "The landed-unpushed state is enforced in code and shown by status, not left as prose."
+    },
+    {
+      "id": "root-cause",
+      "how": "The push is retried and recorded where it runs, not patched for the one job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run tests that fail without the push-pending and retry paths."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: make a refused push of the landed commit visible and recoverable for the person running `athena land` and `athena status`.",
+    "Code survey: read crates/athena-core/src/gh/landing.rs (land_pr at ~180, publish at ~548 pushes via job.remote.push), crates/athena-core/src/gh/remote.rs (Remote trait; GitRemote::push and delete_branch run `git push`, errors carry git's text), crates/athena-core/src/gh/early.rs (replace_early; push_ci_branch and delete_ci_branch already only warn), crates/athena-core/src/run/mod.rs (~2095, CI-branch push), crates/athena-cli/src/main.rs (Land at ~245, dispatch ~1093) and commands.rs (land, status), crates/athena-core/src/status.rs (StatusView) and crates/athena-cli/src/display.rs (status rendering). Entry point is `athena land` -> commands::land -> land_pr. Records validation: any new record or data file under crates/ must be covered by check_record_file/AnyRecord and its round-trip test; the plan prefers a new field on the existing PrLink (crate pr module) over a new record kind.",
+    "Environment: GitHub origin over https; the push and the CI-branch delete use the user's git credential via `git push`. Tests use a fake Remote and never reach the network. Only the repository's own origin is written (guard_origin_write).",
+    "Field meaning: the pending-push marker is a new optional field on PrLink (default absent, so old links still load). It holds the host's status text, the attempt count and the commit. No existing field is reused.",
+    "Previous result, job 20261215-011144-342q (drain budget rule, landed, pass): its three findings (stale `athena drain --help` text in crates/athena-cli/src/main.rs, the pick_ahead doc comment in drain.rs, and a nit that is a recorded tradeoff) are unrelated to landing pushes and no longer apply to this change; they are left to a separate drain follow-up. Its candidate changes (drain.rs, tests/drain.rs, docs/decisions.md, CHANGELOG.md) are already landed and are not redone. Only a new CHANGELOG.md entry and a new appended decision are made here. Its landing is the incident this change addresses.",
+    "Previous result, job 20261214-225903-mtq2: dispatched, no candidate and no findings; it was superseded by job 20261215-011144-342q, so there is nothing to fix and no work to keep.",
+    "Previous result, job 20261215-093112-k3g4: queued, never run, no candidate. This reading is its retry in scope: it carries the same three asks and the same acceptance test.",
+    "Term landed-unpushed: the merge or landing commit exists in the local clone, but the push to origin's work branch was refused after the bounded retries. The job is not reported as landed in that state.",
+    "Retry bound: 3 attempts, injected through the existing poll/sleep seam so tests do not wait. Preflight permission checks from the proposal are not built, since git cannot test push rights without a push. This is a stated reduction."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-core/src/gh/tests.rs with a fake Remote whose delete_branch and then push return an HTTP 403 error: running `cargo test -p athena-core gh::` shows land does not report the job landed, the link records the 403 text, and the retries stop at the bound.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The same test (or a sibling) checks the status view for that job shows landed-but-unpushed with the host status and the single command `athena land --push-pending`. Check by running `cargo test -p athena-core status` and `cargo test -p athena-cli display`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows `athena land --push-pending` against a fake remote that now accepts the push pushes the recorded commit, clears the pending marker, and the job then reads as landed. Run `cargo test -p athena-cli`. The test fails if the push-pending path is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows that a failing CI-branch delete does not stop or hide the push of the landed commit (it is a warning only), and a push that fails once with 403 then succeeds within the bound lands normally with no pending marker.",
+      "kind": "behavior"
+    },
+    {
+      "text": "crates/athena-core/src/gh/landing.rs (and early.rs replace_early) push through one bounded-retry helper. A diff line shows the attempt bound and the error text kept on failure.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-cli/src/main.rs adds `--push-pending` to the Land command, with help text naming it as the way to finish an unpushed landing.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry for the landed-unpushed state, the retry, and `athena land --push-pending`. docs/decisions.md gets a new appended decision with a Provenance bullet citing proposal 20261215-092719-pecy and intervention 20261215-050258-ydpp. No existing decision entry is edited and nothing under records/ changes.",
+      "kind": "content"
+    },
+    {
+      "text": "Check tests for the existing landing and status behavior still pass, with no unrelated behavior changes: `cargo fmt --check`, `cargo clippy` and `cargo test` pass (a recorded passing Athena check on the final tree counts).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/gh/early.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/gh/remote.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/pr.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    }
+  ],
+  "out_of_scope": [
+    "Preflight permission checks before merging (git cannot test push rights without pushing); recorded in assumptions.",
+    "The drain budget work of job 20261215-011144-342q and its findings (main.rs drain help text, drain.rs pick_ahead comment); crates/athena-cli/src/drain.rs and crates/athena-cli/tests/drain.rs stay untouched.",
+    "Editing existing entries in docs/decisions.md or anything under records/.",
+    "athena.toml, defaults.toml, workflow files, prompt files.",
+    "Changing how the CI branch is pushed or deleted beyond keeping it best-effort."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.0,
+        "p90": 9.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 4000.0,
+        "p90": 9000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7080402010050252,
+      "p_verification_passes": 0.6855753646677472,
+      "p_user_intervenes": 0.06502177068214804,
+      "cost_usd": {
+        "p10": 0.557276665854658,
+        "p50": 1.5537164941714048,
+        "p90": 6.772784894297703
+      },
+      "wall_time_s": {
+        "p10": 609.1889499560001,
+        "p50": 2228.9469201429997,
+        "p90": 4656.246526154999
+      }
+    }
+  },
+  "departures": "The change spans core landing, status, CLI and tests, so cost and time are well above the reference median; the earlier attempts at this request never ran.",
+  "hard_reason": "It changes the landing flow (how a push refusal is retried, recorded and reported as landed or not) and adds a held state, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
