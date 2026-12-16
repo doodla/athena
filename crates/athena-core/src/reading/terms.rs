@@ -222,20 +222,32 @@ pub(super) fn named_term(word: &str) -> Option<&'static str> {
         })
 }
 
-/// The terms the reading defines: an assumption that starts `Term <word>:` and gives at least three words of
-/// meaning after the colon, as the reader writes a `Code survey:` line.
+/// The fewest words an assumption needs to define a term it names without the `Term <word>:` label: the term
+/// itself, a label-sized word and three words of meaning, the same floor as the labelled form.
+const MIN_UNLABELLED_DEFINITION_WORDS: usize = 5;
+
+/// The terms the reading defines, by what an assumption says and not by how it starts. Two forms count:
+/// an assumption that starts `Term <word>:` and gives at least three words of meaning after the colon (the
+/// usual label), and any assumption of at least [`MIN_UNLABELLED_DEFINITION_WORDS`] words that uses the term as
+/// a whole word (`Ladder: the ordered levels of requirements`, `Hermes is the studied agent, not a god`).
 pub(super) fn defined_terms(reading: &Reading) -> BTreeSet<&'static str> {
-    reading
-        .assumptions
-        .iter()
-        .filter_map(|assumption| {
-            let lower = assumption.trim().to_lowercase().replace('\u{2019}', "'");
-            let (word, meaning) = lower.strip_prefix("term ")?.split_once(':')?;
-            (meaning.split_whitespace().count() >= 3)
-                .then(|| named_term(word.trim()))
-                .flatten()
-        })
-        .collect()
+    let mut defined: BTreeSet<&'static str> = BTreeSet::new();
+    for assumption in &reading.assumptions {
+        let lower = assumption.trim().to_lowercase().replace('\u{2019}', "'");
+        if let Some((word, meaning)) = lower
+            .strip_prefix("term ")
+            .and_then(|rest| rest.split_once(':'))
+            && meaning.split_whitespace().count() >= 3
+            && let Some(term) = named_term(word.trim())
+        {
+            defined.insert(term);
+        }
+        let words = request_words(&lower);
+        if words.len() >= MIN_UNLABELLED_DEFINITION_WORDS {
+            defined.extend(words.iter().filter_map(|word| named_term(&word.text)));
+        }
+    }
+    defined
 }
 
 /// Refuses a reading that does not define a structural term (`ladder`, `rung`, `tier` or `layer`) or an
@@ -255,20 +267,24 @@ pub(super) fn defined_terms(reading: &Reading) -> BTreeSet<&'static str> {
 /// opening of `e.g.`, `i.e.`, `such as`, `for example` or `like`), paths and identifiers, or text Athena's own
 /// generators wrote or copied (the earlier introspections a root-cause request carries, and the rung line,
 /// proposal line and `## Source` onward of an approved-work request, each skipped only when the generator's own
-/// sentence is present). A term is defined by an assumption that starts `Term ladder:` or `Term Hermes:` (the
-/// plural and `'s` forms of a structural word are accepted) with at least three words of meaning; the line may
-/// cite the file that defines it. For an ambiguous name the error asks the line to say which recorded sense
-/// applies and to cite `docs/ontology.toml`. The error names the terms and the repair. Limits: quoted
-/// mentions, terms outside the list (milestone, glossary, and every ontology term not in the ambiguous-name
-/// list) and the sense of an ambiguous name are not covered: the check forces a restatement of the name but
-/// cannot verify that the restatement matches the recorded senses, so a line that names one of two senses
-/// passes. This check refuses more readings; the higher refusal rate is intended. The declared share, expected
-/// 2% of newly refused readings, is an estimate and not a measurement, over hand-written requests; the share
-/// the loop replay measures is recorded in the job's replay record at verification. Terms the repository
-/// defines (ladder, rung) are refused until the reading restates them with a `Term ladder:` line, and so are
-/// plain technical uses of tier (priority tiers) and layer (a caching layer). A proposed request read before
-/// this check whose plain prose uses a term is held until a person runs `athena go`:
-/// [`crate::steward::queued_work`] re-checks its stored reading and leaves it out of the queue.
+/// sentence is present). A term is defined by an assumption that names it as a whole word and says what it
+/// means: the usual `Term ladder:` or `Term Hermes:` line (the plural and `'s` forms of a structural word are
+/// accepted) with at least three words of meaning, or any other assumption of at least five words that uses
+/// the term, whatever its label. The line may cite the file that defines it. For an ambiguous name the error
+/// asks the line to say which recorded sense applies and to cite `docs/ontology.toml`. The error names the
+/// terms and the repair. Limits: quoted mentions, terms outside the list (milestone, glossary, and every
+/// ontology term not in the ambiguous-name list) and the sense of an ambiguous name are not covered: the check
+/// forces a restatement of the name but cannot verify that the restatement matches the recorded senses, so a
+/// line that names one of two senses passes, and so does a long assumption that merely mentions the term.
+/// Decision D195 relaxed this check: it used to refuse a reading whose definition did not start with the
+/// `Term <word>:` label, which refused work for wording and not for a missing definition. It now refuses
+/// fewer readings, and every reading it accepted before it still accepts. The job that relaxed it declared 0%
+/// of newly refused readings, which the replay of accepted readings measures at verification. What stays
+/// refused is the content gap: a term the request uses that no assumption of five words names. Terms the
+/// repository defines (ladder, rung) are refused until the reading restates them, and so are plain technical
+/// uses of tier (priority tiers) and layer (a caching layer). A proposed request read before this check whose
+/// plain prose uses a term is held until a person runs `athena go`: [`crate::steward::queued_work`]
+/// re-checks its stored reading and leaves it out of the queue.
 pub fn check_defined_terms(reading: &Reading, request: &str) -> Result<()> {
     if reading.capability.is_none() || reading.question.is_some() || reading.deliverables.is_empty()
     {
@@ -290,10 +306,11 @@ pub fn check_defined_terms(reading: &Reading, request: &str) -> Result<()> {
     bail!(
         "the reading was refused because the request uses {} as a structural term or an ambiguous name but the \
          reading does not define {}, so the work would be built on a guess at what it means. Repair: add an \
-         assumption that starts `Term {first}:` (one per term) saying what the term means in this job, in at \
-         least three words, and cite the file that defines it if there is one; for an ambiguous name say which \
-         of its recorded senses applies and cite docs/ontology.toml; a quoted or cited mention needs no \
-         definition",
+         assumption that names the term and says what it means in this job, in at least five words in all \
+         (usually `Term {first}:` followed by at least three words of meaning, one line per term, but any \
+         wording that names the term counts), and cite the file that defines it if there is one; for an ambiguous \
+         name say which of its recorded senses applies and cite docs/ontology.toml; a quoted or cited mention \
+         needs no definition",
         undefined.join(" and "),
         if undefined.len() == 1 { "it" } else { "them" }
     )

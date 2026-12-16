@@ -5944,7 +5944,7 @@ fn leftover_row() -> InFlightRow {
 }
 
 #[test]
-fn a_row_left_by_an_earlier_run_is_reported_and_not_acted_on() {
+fn a_row_of_a_job_with_no_record_is_reported_as_left_alone_and_stays_in_the_table() {
     let fx = Fixture::new();
     let watched = drain_watched(&fx, Scenario::default().script(), |root| {
         InFlight::at(root).set(leftover_row()).unwrap();
@@ -5956,9 +5956,12 @@ fn a_row_left_by_an_earlier_run_is_reported_and_not_acted_on() {
         .find(|n| n.contains("20260101-000000-zzzz"))
         .unwrap_or_else(|| panic!("{:?}", watched.report.notes));
     assert!(
-        note.contains("verifier") && note.contains("not acted on"),
+        note.contains("verifier")
+            && note.contains("left alone")
+            && note.contains("the job has no record"),
         "{note}"
     );
+    assert!(!note.contains("not acted on"), "{note}");
     // Only the queued request ran and landed; the leftover row is untouched.
     assert_eq!(watched.landed, std::slice::from_ref(&watched.job));
     assert!(
@@ -6404,6 +6407,180 @@ fn a_job_with_a_dead_registered_process_is_listed_and_retried_by_the_drain() {
     let records = Records::load(&fx.git, &fx.head()).unwrap();
     let request = records.jobs[line.job.as_str()].request.as_ref().unwrap();
     assert_eq!(request.text, format!("try again on {cli}"));
+}
+
+/// The jobs whose request is `try again on <job>`.
+fn retries_of(records: &Records, job: &str) -> Vec<String> {
+    let again = format!("try again on {job}");
+    records
+        .request_jobs()
+        .into_iter()
+        .filter(|j| j.request.as_ref().is_some_and(|r| r.text == again))
+        .map(|j| j.id().as_str().to_string())
+        .collect()
+}
+
+/// A row for `job` at `stage`, as a drain that was killed in that stage leaves it.
+fn leave_row(athena: &Athena, job: &str, stage: Stage) {
+    let id = athena_data::JobId::parse(job).unwrap();
+    InFlight::at(athena.state.root())
+        .set(InFlightRow {
+            job: job.to_string(),
+            stage,
+            worktree: athena.state.work_dir(&id),
+        })
+        .unwrap();
+}
+
+/// A script that kills the producer while `kill` is set. Once it is not, the first retry's reader reads the
+/// study `demo` and the second retry's reader reads the study `other`, so each retry lands its own files
+/// (the first landing would otherwise make the second retry's `create` of the same files refused).
+fn killing_then_two_studies(kill: Arc<std::sync::atomic::AtomicBool>) -> Script {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let first = killing_producer(kill.clone());
+    let second = rated_scenario_in("other").script();
+    let readers = AtomicUsize::new(0);
+    Box::new(move |spec| {
+        if kill.load(Ordering::SeqCst) {
+            return first(spec);
+        }
+        if spec.role == Role::Reader {
+            readers.fetch_add(1, Ordering::SeqCst);
+        }
+        if readers.load(Ordering::SeqCst) >= 2 {
+            second(spec)
+        } else {
+            first(spec)
+        }
+    })
+}
+
+#[test]
+fn a_killed_drains_in_flight_rows_are_recovered_and_each_recovery_is_stated() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = Fixture::new();
+    let kill = Arc::new(AtomicBool::new(true));
+    let athena = fx.athena(killing_then_two_studies(kill.clone()));
+    // The two channels production writes: the user's deferred request (`cli`) and the steward's.
+    let (cli, _) = athena.queue(FIRST).unwrap();
+    let cli = cli.as_str().to_string();
+    let steward = queue_steward_request(&athena, SECOND);
+    interrupt(&fx, &athena, &cli);
+    interrupt(&fx, &athena, &steward);
+    kill.store(false, Ordering::SeqCst);
+    // The killed drain left a row for each job and no process: no registry entry and no job lock.
+    leave_row(&athena, &cli, Stage::Verifier);
+    leave_row(&athena, &steward, Stage::Checks);
+    let before = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(before.jobs[&cli].request.as_ref().unwrap().channel, "cli");
+    assert_eq!(
+        before.jobs[&steward].request.as_ref().unwrap().channel,
+        "steward"
+    );
+
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    let report = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(report.landed, 2, "{text}");
+
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    for (job, stage) in [(&cli, "verifier"), (&steward, "checks")] {
+        let retries = retries_of(&records, job);
+        assert_eq!(retries.len(), 1, "one retry of {job}: {retries:?}\n{text}");
+        let started = report
+            .notes
+            .iter()
+            .any(|n| n.contains(job.as_str()) && n.contains(stage) && n.contains("retries it"));
+        assert!(started, "no start note for {job}: {:?}", report.notes);
+        let recovered = format!(
+            "job {job} was at stage {stage}; retried as job {}",
+            retries[0]
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains(&recovered)),
+            "no note {recovered:?} in {:?}",
+            report.notes
+        );
+    }
+    assert!(
+        report.notes.iter().all(|n| !n.contains("not acted on")),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        InFlight::at(athena.state.root()).read().rows.is_empty(),
+        "every row was removed when its item ended"
+    );
+    // A second drain finds both interrupted jobs retried and nothing to do.
+    assert!(steps.queue().unwrap().items.is_empty());
+}
+
+#[test]
+fn a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = Fixture::new();
+    let kill = Arc::new(AtomicBool::new(true));
+    let athena = fx.athena(killing_producer(kill.clone()));
+    let (cli, _) = athena.queue(FIRST).unwrap();
+    let cli = cli.as_str().to_string();
+    interrupt(&fx, &athena, &cli);
+    kill.store(false, Ordering::SeqCst);
+    leave_row(&athena, &cli, Stage::Checks);
+    // Another process runs the job: it holds the job lock, but is between two agent calls, so the registry
+    // has no entry for it.
+    let id = athena_data::JobId::parse(&cli).unwrap();
+    let held = athena
+        .state
+        .try_lock_job(&id)
+        .unwrap()
+        .expect("the lock is free");
+    assert!(!athena.running(&cli), "no registry entry");
+
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    assert!(steps.queue().unwrap().items.is_empty(), "not listed");
+    let said = steps.in_flight();
+    let line = said
+        .iter()
+        .find(|l| l.contains(&cli))
+        .unwrap_or_else(|| panic!("{said:?}"));
+    assert!(
+        line.contains("left alone") && line.contains("still works on it"),
+        "{line}"
+    );
+    let report = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+    assert!(report.jobs.is_empty(), "{}", display::drain(&report));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains(&cli) && n.contains("still works on it")),
+        "{:?}",
+        report.notes
+    );
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(retries_of(&records, &cli).is_empty(), "not retried");
+    assert_eq!(records.jobs[&cli].state(), JobState::Dispatched);
+
+    // Once the holder is gone the job is interrupted: listed, and the note says the drain retries it.
+    drop(held);
+    let listed: Vec<(String, bool)> = steps
+        .queue()
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| (i.job.clone(), i.interrupted))
+        .collect();
+    assert_eq!(listed, [(cli.clone(), true)]);
+    assert!(
+        steps
+            .in_flight()
+            .iter()
+            .any(|l| l.contains(&cli) && l.contains("retries it")),
+        "{:?}",
+        steps.in_flight()
+    );
 }
 
 #[test]
@@ -6860,16 +7037,23 @@ fn drain_real_steps_do_not_hold_an_item_for_a_stored_pause_that_no_longer_holds(
 /// A scenario whose job adds a study (a pin, claims and an intro), so its landing changes what the explainer
 /// is built from, and whose audience rates the page 4. Its source checker finds nothing wrong.
 fn rated_scenario() -> Scenario {
+    rated_scenario_in("demo")
+}
+
+/// [`rated_scenario`] for the study `studies/<study>/`, so two jobs of one test can each land their own study.
+fn rated_scenario_in(study: &str) -> Scenario {
     let mut scenario = Scenario::default();
     scenario.audience = json!({
         "rating": 4,
         "findings": [{ "text": "Clear.", "source": "heading: Start here" }]
     });
+    let paths =
+        ["pin.json", "claims.json", "intro.json"].map(|file| format!("studies/{study}/{file}"));
     scenario.reading = reading(
         &[
-            ("studies/demo/pin.json", "create"),
-            ("studies/demo/claims.json", "create"),
-            ("studies/demo/intro.json", "create"),
+            (paths[0].as_str(), "create"),
+            (paths[1].as_str(), "create"),
+            (paths[2].as_str(), "create"),
         ],
         &[
             ("content", "the demo study has a pin, claims and an intro"),
@@ -6880,13 +7064,9 @@ fn rated_scenario() -> Scenario {
         .files()
         .into_iter()
         .filter(|(path, _)| ["pin.json", "claims.json", "intro.json"].contains(path))
-        .map(|(path, body)| (format!("studies/demo/{path}"), Some(body)))
+        .map(|(path, body)| (format!("studies/{study}/{path}"), Some(body)))
         .collect();
-    scenario.report["files"] = json!([
-        "studies/demo/pin.json",
-        "studies/demo/claims.json",
-        "studies/demo/intro.json"
-    ]);
+    scenario.report["files"] = json!(paths);
     scenario
 }
 

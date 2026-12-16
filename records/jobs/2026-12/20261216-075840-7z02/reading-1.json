@@ -1,0 +1,151 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-075840-7z02",
+  "n": 1,
+  "at": "2026-12-16T08:00:17.194997146Z",
+  "invocation_seq": 2,
+  "base_commit": "6465c1e68243c9d16f82e01a28bb548fa60903e9",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Retry a stale drain job once on the new base, keeping its request",
+  "summary": "Reading of proposal 20261108-164503-mp0e: when `athena drain` finishes a job as stale because a sibling landed governed content first, drain queues one automatic retry (\"try again on <job>\") that uses the existing stale-seed merge in crates/athena-core/src/run/mod.rs. That retry re-verifies the merged candidate without a producer run when the merge is clean. The audience is the operator, whose passed work is no longer lost. Jobs 20261108-142640-egnb, 20261108-110309-qbwe, 20261108-063602-h7je, 20261107-224504-k8mh, 20261106-081018-0j4b, 20261106-042815-ntc7 and 20261106-030952-0f7a are evidence only; this change does not re-do their work.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Tests for the retry-once, no-second-retry and concurrency cases, plus fmt, clippy and test."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run drain tests that fail without the change."
+    },
+    {
+      "id": "thrash-stop",
+      "how": "A second stale outcome queues no further retry."
+    },
+    {
+      "id": "small",
+      "how": "Only the drain-side retry is built, not file-set serialization."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the operator running `athena drain`, who loses the spend of jobs that pass and then go stale; the verifier checks the result with the tests above.",
+    "Code survey: crates/athena-core/src/land.rs shows that landing is refused as stale when the fingerprint of governed content on the tip differs from the base. Every path is governed by default, because .gitattributes only marks CLAUDE.md, BRIEF.md and LICENSE. So a sibling that lands anything makes the others stale even when their files are disjoint. crates/athena-core/src/plan.rs (`disjoint`, `groups_in_order`) groups items by touched-path overlap only, and the shared append-only files are ignored. `athena retry` already merges the kept candidate onto the tip via `Athena::stale_seed` in crates/athena-core/src/run/mod.rs and re-verifies it, but drain in crates/athena-cli/src/drain.rs never calls it. The entry point is `drain` and its parallel variant (thread::scope workers). No record file or schema is added, so check_record_file and AnyRecord are untouched, and any queued retry is an ordinary job record.",
+    "Existing code: crates/athena-core/src/run/mod.rs (`stale_seed`), crates/athena-core/src/land.rs (`Plan::Stale`) and crates/athena-cli/src/drain.rs are reused; the change adds only the drain-side decision to retry once.",
+    "Design decision: the proposal's first half, never running governed-file jobs together, is not built. Because every path is governed, it would serialize nearly the whole queue and cancel the gain from parallel running that docs/design/parallel-jobs.md section 1 promises. The second half is built, and the retry is shown in the queue.",
+    "Environment: none beyond the local repository; no CI workflow, push, PR or network access is involved.",
+    "The retry runs the existing `try again on <job>` request path, so the original goal is kept and the stale job's candidate is reused.",
+    "Consumers: none found for new config; no config key is added, and `[parallel]` and `[landing]` keep their meaning."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A drain test in crates/athena-cli/src/drain.rs, run with `cargo test -p athena-cli`, uses a stale-ending job whose branch moved only on paths outside the job's own diff. It shows exactly one retry job is queued for it with the original request kept, and that the retry lands through the stale-seed merge path with no new producer invocation. The test fails when the new drain step is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second drain test in crates/athena-cli/src/drain.rs, run with `cargo test -p athena-cli`, uses a stale job whose retry also ends stale. It shows no second automatic retry is queued, and the drain reports the job as stale (thrash-stop). Another test shows a job that ends passed, rejected or blocked queues no automatic retry.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The same stale-retry test runs at `[parallel] max_concurrency` 1 and at a value above 1 and gives the same queued retry. The existing parallel and serial drain tests in crates/athena-cli/src/drain.rs still pass under `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The recorded fmt, clippy and test checks pass on the final tree.",
+      "kind": "behavior"
+    },
+    {
+      "text": "docs/design/parallel-jobs.md states, in the section on landing and stale jobs, that drain now retries a stale job once and says what it does not do: it does not serialize jobs by file set and does not land without re-verification. docs/decisions.md gets a new appended decision with a Provenance bullet citing proposal 20261108-164503-mp0e. No existing entry of docs/decisions.md is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry for the automatic stale retry. Only the deliverables change; no governance file is edited, and out_of_scope names athena.toml and defaults.toml.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.93
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "docs/design/parallel-jobs.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Serializing jobs by expected file set in crates/athena-core/src/plan.rs, which would serialize nearly everything because every path is governed.",
+    "Landing a stale job without re-verification.",
+    "Any change to athena.toml, defaults.toml or CI workflows.",
+    "Re-doing the work of the seven evidence jobs; none of their candidate files is kept or changed here.",
+    "Edits to existing entries of docs/decisions.md or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2600.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.706265664160401,
+      "p_verification_passes": 0.6837881219903692,
+      "p_user_intervenes": 0.06877697841726618,
+      "cost_usd": {
+        "p10": 0.5579270658937421,
+        "p50": 1.5715935674875359,
+        "p90": 6.816114198254824
+      },
+      "wall_time_s": {
+        "p10": 610.7216484797802,
+        "p50": 2250.207335523,
+        "p90": 4702.417583368574
+      }
+    }
+  },
+  "departures": "drain.rs is a very large file with a lock-protected parallel path, so cost and time are above the reference.",
+  "urgent_reason": "It cuts wasted spend: jobs that pass and then go stale are discarded and retried by hand.",
+  "hard_reason": "It changes the drain, the run pipeline, and what happens to a job when landing finds it stale, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}

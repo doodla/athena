@@ -1,0 +1,45 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-205351-b1xx",
+  "at": "2026-12-15T20:53:51.836254677Z",
+  "trigger": "intervention",
+  "job": "20261109-152932-vcpz",
+  "intervention": "20261215-205342-n7f2",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "For the fourth landing in a row, the landing's push to the person running Athena/next5 was refused with HTTP 403, and Athena had already rebuilt the local branch on the merged commit. The drain then stopped because setup.sh refused to run: a pre-push hook already existed. The the person running Athena merged origin/the person running Athena/next5 back in (no conflicts, landed code unchanged), pushed by hand, reran setup.sh to rebuild athena, and restarted the drain.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": false,
+  "earlier_cases": [
+    "20261215-153708-4ptf"
+  ],
+  "decisions_matched": [],
+  "cause": "The landing treats the push as a last step with no recovery. It does not check beforehand that the credential can write to the working branch. It rebuilds the local branch on the merged commit before the push has succeeded. It keeps no pending-push state and does not retry. It also does not treat repeated 403s as a permission problem. Earlier occurrences were fixed by hand, so Athena's behavior never changed. Because the local branch diverges from the remote, the following rebuild and setup step has to be redone by hand. The pre-push hook refusal then stops the drain as well.",
+  "other_causes": [
+    "setup.sh refuses to run when a pre-push hook already exists, so the post-landing rebuild fails and the drain stops (the same defect as class 20261214-110515-rk89).",
+    "The merge-back and restart are manual steps, and no Athena command carries them out."
+  ],
+  "open_hypotheses": [
+    "The 403 may come from an expired or under-scoped credential or a branch protection rule. The fields do not say which.",
+    "The existing pre-push hook may have been installed by an earlier landing or by hand. The fields do not say."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Change landing so that it (1) checks push permission to the working branch before landing and holds the batch with a clear permission message after a repeated 403; (2) moves the local branch onto the merged commit only after the push succeeds, or otherwise keeps the pushed history as an ancestor; (3) records a pending-push state and retries it; (4) lets setup accept a pre-push hook that Athena installed itself, so the rebuild does not stop the drain. Together these cover the whole class of landing push refusals leaving the branch diverged and the drain stopped.",
+  "proposed_request": "Make landing safe when the push to the working branch is refused. Outcomes: (1) Before landing, Athena checks that it can push to the working branch. If it cannot, the drain holds with a message naming the permission problem, and nothing is rebuilt. (2) The local working branch is moved onto the merged commit only after the push succeeds. If the push fails, the branch keeps the pushed history as an ancestor, and the landing is recorded as pending push and retried on the next drain. (3) setup.sh accepts a pre-push hook that Athena itself installed and refuses only a foreign one, with a clear message, so the post-landing rebuild does not stop the drain. Acceptance: tests that simulate a 403 push show the branch is not diverged from the remote, the landing is marked pending, and the next drain retries it. A test with an Athena-installed hook shows setup succeeds. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.139758,
+    "input_tokens": 2,
+    "output_tokens": 1367
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [
+    "20261215-093214-tntj",
+    "20261215-050305-e5fm",
+    "20261214-193117-emw4",
+    "20261214-110333-e67n"
+  ],
+  "from_jev": false
+}

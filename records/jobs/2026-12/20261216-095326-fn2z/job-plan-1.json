@@ -1,0 +1,312 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-095326-fn2z",
+  "round": 1,
+  "at": "2026-12-16T10:02:32.842736637Z",
+  "invocation_seq": 3,
+  "approach": "The drain already retries a dispatched `cli` or `steward` job whose process is gone. `RealSteps::queue` reaps the registry (drain.rs:4811) and calls `interrupted_work` (drain.rs:4813), and the test at tests/drain.rs:6369 shows it. Three faults remain. (a) The in-flight note says the row \"is not acted on\" (drain.rs:5075) and no line says the drain retries that job. (b) `athena status` shows \"interrupted\" with no stage or reason (status.rs:1103, 1190). (c) Liveness is judged by the registry alone (status.rs:1096-1098). A live job between agent calls, for example in the checks, has no registry entry and looks dead, so a second drain would retry it.\n\nThe root cause, as the code shows it: a job run's lifetime is tied to its launching process. A killed drain leaves dispatched jobs and in-flight rows. The rows are only noted, never acted on or explained, and nothing says why a job is interrupted or protects a job whose lock a live process holds.\n\nChanges, with `DRAINED_CHANNELS` (steward.rs:342) and the channel filter (steward.rs:491-494) untouched:\n1. state.rs gets `InFlightRow` and `IN_FLIGHT_FILE`, moved from drain.rs. drain.rs re-exports both. A new read-only `StateDir::in_flight_stage` is added, because status lives in core and cannot read the cli crate.\n2. status.rs gets `Athena::worked_on(job)`: a registry process or a held job lock (state.rs:159). `state_name` and the interrupted `next` lines use it, and the interrupted `next` line gains the stage and the reason. `Athena::running` stays registry-only.\n3. steward.rs gets a pure `leftover_row_outcome` that classifies each row (Live, Retry, AlreadyRetried, NotInterrupted, NoRecord, OtherChannel). It only adds code.\n4. drain.rs states one recovery per row at the start note. A new default hook `Steps::recovered(old, new)` adds the line \"job J was at stage S; retried as job X\" after a retry read gives a job. The queue closure at drain.rs:4813 passes `worked_on`.\n5. Tests, the module docs and a CHANGELOG entry.\n\nRevision answer to round-1 findings 1 and 2: the criterion 5 demonstration now sets `fails_without` and `seam`. It also uses single whole commands, because the verifier may run only whole simple commands.",
+  "decisions": [
+    {
+      "choice": "Add a separate `Athena::worked_on(job)` (registry process or held job lock) and use it only in `state_name`, the interrupted `next` lines and the drain queue closure. Leave `Athena::running` registry-only. The name avoids `RealSteps::live` (drain.rs:4554).",
+      "reason": "`go` takes the job lock at run/mod.rs:475 and then calls `self.running(id)` at run/mod.rs:510. If `running` probed the lock, a job's own run would see itself as running and bail with 'job is running' instead of the interrupted message. The other `running` callers are reading.rs:1066, 1215, 1293, 1302, 1324 and 1434, run/mod.rs:571 and status.rs:1186; reading.rs is out of scope, so they keep registry-only behaviour. Drain workers never lock a job `interrupted_work` can list. A worker's `go` locks the new retry job (run/mod.rs:475), and `Athena::retry` of the old job (reading.rs:1278-1337) takes no job lock, so the probe cannot cause an 'already running' refusal inside `drain_concurrent` (drain.rs:3283). A worker's own dispatched job, which holds its lock, is now skipped by a queue refresh. Before, it could be listed as interrupted between agent calls.",
+      "rejected": [
+        {
+          "option": "Extend `Athena::running` with `job_lock_held`",
+          "why": "It breaks run/mod.rs:510 (a run sees its own lock) and changes reading.rs behaviour, which is out of scope."
+        },
+        {
+          "option": "Probe the lock only inside `interrupted_work`",
+          "why": "Status would still show a lock-held job as interrupted, and `interrupted_work` takes a closure by design, so the probe belongs in the closure the caller passes."
+        }
+      ]
+    },
+    {
+      "choice": "Decide each leftover row's recovery in one pure function, `steward::leftover_row_outcome(records, job, worked_on)`, built on the same predicates as `interrupted_work` (state Dispatched, `retried_job`, `DRAINED_CHANNELS`). The drain only formats the result.",
+      "reason": "The note says 'retried' only for a job `interrupted_work` lists, so the note cannot disagree with what the drain does. A pure function of records and a closure is unit-testable for every variant. It reads `DRAINED_CHANNELS` and edits nothing.",
+      "rejected": [
+        {
+          "option": "Format the note in drain.rs from its own record reads",
+          "why": "It would duplicate the retried, state and channel logic and could drift from `interrupted_work`."
+        }
+      ]
+    },
+    {
+      "choice": "Show the stage and reason in status as text in the interrupted job's `next` line (still starting `athena retry {id}`), not as a new `JobLine` field.",
+      "reason": "`JobLine` is built as a struct literal in display.rs tests (display.rs:2715, 2809), and display.rs is out of scope. Status already renders `view.next` (display.rs:1513). tests/retry.rs:1145 asserts the line `starts_with(\"athena retry {job}\")`, which the new text keeps. `JobLine::hold` is documented as the disk-space hold (status.rs:94-99) and does not match the meaning needed.",
+      "rejected": [
+        {
+          "option": "New `JobLine.interrupted` field",
+          "why": "It breaks display.rs test literals; display.rs is out of scope."
+        },
+        {
+          "option": "Reuse `JobLine::hold`",
+          "why": "Its documented meaning is the low-disk hold, and display.rs:1083-1089 prints it as a hold."
+        }
+      ]
+    },
+    {
+      "choice": "Move `InFlightRow` and `IN_FLIGHT_FILE` to core state.rs, re-export them from drain.rs, and add read-only `StateDir::in_flight_stage(&JobId) -> Option<Stage>`.",
+      "reason": "Status is in core and core cannot depend on cli (crate reach in docs/system-facts.md). One definition keeps the file schema (job, stage, worktree) single. `drain::InFlightRow` (tests/drain.rs:13) and the drain.rs unit tests keep compiling through the re-export. The reader returns None on any error and moves nothing aside, unlike `InFlight::load` (drain.rs:948-960).",
+      "rejected": [
+        {
+          "option": "Status parses in-flight.json with an ad hoc struct",
+          "why": "It would be a second schema that can drift."
+        }
+      ]
+    },
+    {
+      "choice": "A row the drain cannot act on stays in the table, and its note says why (no record, job is <state>, already retried as X, or request on channel C the drain does not work). Only a retried or live row is acted on.",
+      "reason": "This is the smallest change that explains every row. The test at tests/drain.rs:5947 keeps its untouched-row assertions. Only its note text assertion changes.",
+      "rejected": [
+        {
+          "option": "Delete every stale row at drain start",
+          "why": "It is a new destructive behaviour that goes beyond the stated gaps."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow (start note, queue listing, retry read), one line per exit.\n1. Live: `worked_on` is true. Outcome Live, note 'left alone: a process still works on it' (drain.rs `RealSteps::in_flight`, new). The row stays. The queue skips the job because `interrupted_work` is given `worked_on` (drain.rs:4813). The next reader is the next drain or a status call.\n2. Retry succeeds: the read at drain.rs:4918-4934 calls `move_row` (drain.rs:994), which keeps the stage. `run_job` (drain.rs:1769) then calls `recovered(old,new)` and `self.note` adds 'job J was at stage S; retried as job X'. `TableSink::enter` (drain.rs:1019-1031) sets the row again, and `item_over` (drain.rs:5088) removes it at the end of the item.\n3. Retry read errors or is not runnable: `read` removes the old row (drain.rs:4932). On `Err`, `read.job` is None, so `recovered` is not called. On `Ok` with a reader error, the job exists, the row was removed, and `recovered` finds no row and returns None. The 'not read' job line (drain.rs:1792-1838) carries the reason, and the start note stays.\n4. Budget or job limit before the item: `run_job` returns Budget or JobLimit (drain.rs:1737-1743) before the read. The row stays and the start note said 'retries it', so the next drain handles it.\n5. Held (BudgetShort): `read.held` gives `RunStep::Held` (drain.rs:1808-1816) after the old row was removed (drain.rs:4932). This is existing behaviour.\n6. Killed again mid-retry: the row stays at its last stage. The retry job exists, so `retried_job` (steward.rs:478) excludes the old job and the next drain's note says 'already retried as X'. No second retry. This relies on the retry request text 'try again on J' being recorded by `athena.retry`.\n7. Corrupt table: unchanged (drain.rs:943-961). The line is kept and the rows are empty.\n8. Status, worked on: `state_name` gives 'running' and no `next` line is made.\n9. Status, interrupted: the `next` line names the stage (or 'stage unknown') and the reason. A job already retried keeps the 'retried as' line (status.rs:1177-1188).\n10. Records unreadable at the start note: the note says the row is left alone and the drain continues. The drain does not fail on a bookkeeping note.",
+      "reason": "Every exit leaves at most one retry per original job: `retried_job` filters retried jobs at steward.rs:487 (via the `retried` set at 475-480) and the retry request text is recorded by `athena.retry`. No exit can leave two retries of one job.",
+      "rejected": []
+    },
+    {
+      "choice": "Test the recovery with `work_everything()` limits (tests/drain.rs:5575, target rating 5) and not `limits(100.0)` (target rating 4).",
+      "reason": "`rated_scenario` rates the page 4 (tests/drain.rs:6864-6867). With target rating 4 the drain could stop with Stop::TargetMet after the first landing (drain.rs:2751-2793) and never run the second item. `work_everything()` exists for this ('Limits that do not stop at the first rating').",
+      "rejected": [
+        {
+          "option": "`limits(100.0)` as in the test at tests/drain.rs:6336",
+          "why": "That test has one drained item, so an early stop is harmless there. With two items it could stop before the second."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "purpose": "Hold `InFlightRow` and `IN_FLIGHT_FILE` (moved from drain.rs; the serde derives and fields are the same). Add read-only `StateDir::in_flight_stage(&JobId) -> Option<Stage>`, with a unit test over a temp state directory.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Add `pub enum LeftoverRow` and pure `pub fn leftover_row_outcome(records, job, worked_on)`, with unit tests for every variant. Additions only: `DRAINED_CHANNELS` and `interrupted_work` stay unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add `Athena::worked_on` (registry process or held job lock). Use it in `state_name` and the `retry_follow_up` call. Add the stage and reason to the interrupted `next` line. Add the new status tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Re-export the moved row type and file name. Add default `Steps::recovered`. Call it from `run_job` after a retry read gives a job. Rewrite `RealSteps::in_flight` to state a recovery per row. Pass `worked_on` to `interrupted_work` at drain.rs:4813. Rewrite the module docs (141-159, 254-259), the comment at 3351 and the `Steps::in_flight` doc (771-773).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add the two-channel recovery test and the lock-held test. Update the test at 5947 for the new note text.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an Unreleased entry naming the root cause and the three changes, and the residual by-hand `athena retry` gap.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "state.rs: add `InFlightRow` (job, stage, worktree; same serde derives) and `IN_FLIGHT_FILE` next to `Stage`. Add `StateDir::in_flight_stage(&JobId) -> Option<Stage>`: it reads `root/in-flight.json` with serde_json, returns None on any error and moves nothing aside. Add a unit test. In drain.rs, replace the definitions at drain.rs:883-893 with `pub use athena_core::state::{InFlightRow, IN_FLIGHT_FILE}`, so tests/drain.rs:13 and drain.rs:6604-6654 still compile.",
+    "status.rs: add `pub fn worked_on(&self, job: &str) -> bool` = `self.running(job)` or (`JobId::parse(job)` is Ok and `self.state.job_lock_held(&id)`). Use it in `state_name` (status.rs:1102) and in the `retry_follow_up` call (status.rs:1186). Leave `running` as it is. In `open_job_next_lines` (status.rs:1190), for an interrupted job with no retry, build the line from `in_flight_stage`: `athena retry {id}   # interrupted at stage <S> (or: stage unknown, no in-flight row): its process is gone (no registry process, no job lock held) · reads it again to resume · or: athena close {id} --why \"...\" (commits what the interrupted job left)`. Keep the 'retried as' branch.",
+    "steward.rs: add `pub enum LeftoverRow` and `pub fn leftover_row_outcome(records: &Records, job: &str, worked_on: &dyn Fn(&str) -> bool) -> LeftoverRow`, in this order: Live (closure true), NoRecord, NotInterrupted(state name; any state other than Dispatched), AlreadyRetried(id) via `crate::reading::retries_by_job` or `retried_job`, OtherChannel(channel) from `DRAINED_CHANNELS` read-only, else Retry. Add unit tests for each variant. Do not edit `DRAINED_CHANNELS` or `interrupted_work`.",
+    "drain.rs queue and note: at the `RealSteps::queue` closure (drain.rs:4813) pass `&|j| self.athena.worked_on(j)`. Rewrite `RealSteps::in_flight` (drain.rs:5068) to load records through `self.records()` and write, per row, 'the in-flight table holds a row left by an earlier run: job J was at stage S in <worktree>; <recovery>'. Live gives 'left alone: a process still works on it'. Retry gives 'its process is gone; this drain retries it as a new job, named when the retry is read (budget and job limit permitting)'. The other outcomes give 'left alone: <reason>' (no record, job is <state>, already retried as X, or request on channel C which the drain does not work). If the records cannot be read, say the row is left alone. Keep the corrupt-file line. Update the comment at drain.rs:3351 and the `Steps::in_flight` doc at drain.rs:771-773.",
+    "drain.rs hook: add `fn recovered(&self, _old: &str, _new: &str) -> Option<String> { None }` to `Steps`. In `run_job`, in the `Source::Read` arm (drain.rs:1769) after `self.steps.read(from)`, when `from` is `ReadOf::Retry(old)` and `read.job` is Some(new), call it and `self.note` any line. The real impl reads the moved row of `new` through `self.table().read()` and returns 'job J was at stage S; retried as job X', or None when there is no row.",
+    "drain.rs docs: replace 'it acts on none (recovery is later work)' (drain.rs:157) with the per-row recovery notes (live and left alone, retried as a new job, left alone with the reason) and the 'retried as job X' note. Update the interrupted-job bullet (141-147): a process counts as working on the job when the registry has it or its job lock is held. State the root cause. Do not claim the channel filter changed.",
+    "tests/drain.rs: add `a_killed_drains_in_flight_rows_are_recovered_and_each_recovery_is_stated` and `a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried` as in demonstrations 2 and 3, with `work_everything()` limits. Update `a_row_left_by_an_earlier_run_is_reported_and_not_acted_on` (5947): rename it, assert the new 'no record' note text, keep the untouched-row assertions.",
+    "status.rs tests: add the interrupted-with-stage, lock-held-running and no-row cases of demonstration 4, reusing `set_up`, `commit_in_tree` and `job_record` from `records_worktree_tests`.",
+    "CHANGELOG.md: add an entry under `[Unreleased]` (CHANGELOG.md:8) with the root cause (a run's lifetime is tied to its launching process; a killed drain left rows that were only noted and never explained; liveness was registry-only) and the three changes. Name the residual by-hand `athena retry` gap. Do not claim the channel filter was widened.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Fix any failure in the touched tests and in the tests listed in dependents. A step needs no external service: nothing calls GitHub, CI or a deploy."
+  ],
+  "risks": [
+    {
+      "risk": "The lock probe takes a shared lock for microseconds (state.rs:157-158). A `go` or `retry` of the same dispatched job at that instant could be refused as already running. Status now probes every dispatched job with no registry entry.",
+      "mitigation": "`job_lock_held` opens an existing job.lock read-only and never creates one (state.rs:159-163). Only dispatched jobs with no live registry entry are probed, and the existing reclaim sweep does the same (disk.rs:198, 243). The refusal is transient and retryable."
+    },
+    {
+      "risk": "The criterion text says the in-flight rows were never acted on. The code shows the drain retries the interrupted job (drain.rs:4813, test at tests/drain.rs:6369). A CHANGELOG or docs line that overstated this would be false.",
+      "mitigation": "The producer writes the root cause as the code shows it: a run's lifetime is tied to its launching process; the rows were only noted 'not acted on', never explained; liveness was registry-only. The verifier reads the diff for criterion 1."
+    },
+    {
+      "risk": "A by-hand `athena retry` of a lock-held job still passes (reading.rs:1293, out of scope), and docs/design/restart-tolerance.md:42 is stale in one clause (not a deliverable).",
+      "mitigation": "Both are stated in the CHANGELOG and the final report as follow-ups. The drain path, which duplicated retries, is guarded."
+    },
+    {
+      "risk": "drain.rs (about 358 KB), tests/drain.rs and status.rs are very large, so the producer may put code in the wrong place or break a nearby test.",
+      "mitigation": "Edits are localized to the cited lines. Run `cargo test -p athena-cli --test drain` and the full `cargo test --locked` before finishing."
+    },
+    {
+      "risk": "In the two-job recovery test both retries use `rated_scenario`, which creates the same study files. The second retry might fail on a collision if the lander merged the first.",
+      "mitigation": "`RecordingLander` only records landings, and `go` works from the base commit, so each retry builds independently (the existing test at tests/drain.rs:6315 lands one retry the same way). If the second retry does fail, the producer asserts on the two retry jobs and notes, which are the point of the criterion, and reports it."
+    },
+    {
+      "risk": "Moving `InFlightRow` out of drain.rs could leave imports unused (`Deserialize`, `Serialize` and `PathBuf` at drain.rs:316-324), which fails clippy with `-D warnings`.",
+      "mitigation": "Step 10 runs clippy; `serde` is also used by other types in drain.rs (14 occurrences), so the imports are likely still needed. Remove any that clippy flags."
+    },
+    {
+      "risk": "An in-process lock stands in for another process in the tests.",
+      "mitigation": "flock conflicts between separate open file descriptions in one process; the existing tests at state.rs:951-966 and disk.rs:1315 rely on the same behaviour."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Athena::running (kept registry-only)",
+      "dependent": "crates/athena-core/src/run/mod.rs:475-510 (`go` takes the job lock, then calls `Athena::running`) and run/tests.rs:8338",
+      "kind": "code",
+      "test": null,
+      "reason": "The plan adds `Athena::worked_on` and leaves `running` unchanged, so `go` does not see its own lock as a live process. Existing run tests are unaffected."
+    },
+    {
+      "name": "Athena::running callers",
+      "dependent": "crates/athena-core/src/reading.rs:1066, 1215, 1293, 1302, 1324, 1434; run/mod.rs:571; status.rs:1186 (`retry_follow_up` argument); tests/retry.rs:1256-1278 and tests/drain.rs:6383-6394 (assert on `running`)",
+      "kind": "code",
+      "test": null,
+      "reason": "They keep the registry-only `running`; reading.rs is out of scope. Residual gap: a by-hand `athena retry J` of a lock-held job with no registry entry is not refused (reading.rs:1293). It is stated in the CHANGELOG and the report as a follow-up. The drain path, which duplicated retries, is guarded."
+    },
+    {
+      "name": "interrupted_work liveness closure",
+      "dependent": "crates/athena-cli/src/drain.rs:4813 (`RealSteps::queue` closure for `interrupted_work`) and drain.rs:4960 (`reclaim_interrupted`, which already uses the registry and the job lock via disk.rs:198, 243)",
+      "kind": "code",
+      "test": "tests/drain.rs: drain_lists_and_retries_an_interrupted_job_and_leaves_one_on_another_channel_alone (6315), a_job_with_a_dead_registered_process_is_listed_and_retried_by_the_drain (6369), an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twice (6410), plus the new lock-held test.",
+      "reason": null
+    },
+    {
+      "name": "job lock taken by workers",
+      "dependent": "crates/athena-cli/src/drain.rs `drain_concurrent` workers (drain.rs:3283), whose `go` locks the retry job at run/mod.rs:475",
+      "kind": "code",
+      "test": "Existing concurrent-drain tests (tests/drain.rs:4618, 4625, 9208) and the full `cargo test --locked`. A worker's own locked job is no longer listed as interrupted by a queue refresh; the worker locks the new retry job, never one `interrupted_work` lists.",
+      "reason": null
+    },
+    {
+      "name": "in-flight note text 'it is not acted on'",
+      "dependent": "crates/athena-cli/tests/drain.rs:5947 (`a_row_left_by_an_earlier_run_is_reported_and_not_acted_on`) and :5803 (no in-flight note when no row is left)",
+      "kind": "code",
+      "test": "The test at 5947 is updated in place. Its row names a job with no record, so the note now says it has no record and is left alone. The 'row untouched' assertions stay and the old text assertion is replaced. The test at 5803 is unaffected because no row means no note.",
+      "reason": null
+    },
+    {
+      "name": "documented in-flight table behaviour",
+      "dependent": "docs/design/restart-tolerance.md:42 and docs/design/async-drain.md:209 (describe leftover rows as 'not acted on')",
+      "kind": "rule",
+      "test": null,
+      "reason": "These are design narratives, not deliverables, so they are not edited. The table's file, schema, stage reporting and removal rules are unchanged. The text at restart-tolerance.md:42 names acting on each row as later work, so it is stale in one clause. The module docs in drain.rs are updated and the CHANGELOG says so. docs/decisions.md and records/ are out of scope."
+    },
+    {
+      "name": "InFlightRow and IN_FLIGHT_FILE definitions moved to core",
+      "dependent": "crates/athena-cli/src/drain.rs:6604-6654 (in_flight unit tests) and tests/drain.rs:13 (imports `InFlight`, `InFlightRow`)",
+      "kind": "code",
+      "test": "tests/drain.rs: in_flight_row_names_the_producers_live_work_tree (5754), in_flight_row_moves_from_verifier_back_to_producer_when_the_rejected_job_is_retried (5861), the drain.rs in_flight_tests. drain.rs re-exports both, so `drain::InFlightRow` and `drain::IN_FLIGHT_FILE` resolve unchanged. The serde shape (job, stage, worktree) is unchanged.",
+      "reason": null
+    },
+    {
+      "name": "StatusView and JobLine shape",
+      "dependent": "crates/athena-cli/src/display.rs:1083-1099 (`plan_suffix`), :1513 (renders `view.next`), display.rs tests with `JobLine` literals (2715, 2809)",
+      "kind": "code",
+      "test": "Existing display.rs tests, including status_line_shows_retried_as (2806).",
+      "reason": "`JobLine` gets no new field and `next` stays a `Vec<String>`. display.rs is not edited. Only the text of the interrupted job's `next` line changes."
+    },
+    {
+      "name": "interrupted job `next` line wording in status.rs:1190",
+      "dependent": "crates/athena-cli/tests/retry.rs:1138-1169 and :1227 (assert a next line `starts_with(\"athena retry {job}\")`); crates/athena-core/src/run/mod.rs:525 (an error message with the same words, a separate string)",
+      "kind": "code",
+      "test": "tests/retry.rs status_shows_retried_as_and_no_retry_hint (1138). The new line starts with 'athena retry {id}', keeps 'reads it again to resume' and the close clause, and inserts the stage and reason after '#'. A repository search found no other assertion on the old text.",
+      "reason": null
+    },
+    {
+      "name": "status state 'interrupted' for jobs with no live process",
+      "dependent": "crates/athena-cli/tests/binary.rs:321-340, crates/athena-core/src/run/tests.rs:6953-6960, tests/lifecycle.rs:1929, 1998, 2059 (a held or interrupted job's state is 'interrupted')",
+      "kind": "code",
+      "test": "Those tests hold no job lock when status runs (the only in-test `try_lock_job` callers are state.rs, disk.rs and tests/drain.rs:11128, a lock on a job with no record), so `worked_on` is false and the state stays 'interrupted'. binary.rs reads the line that carries the hold text, which the new next line does not contain.",
+      "reason": null
+    },
+    {
+      "name": "jobs_by_state keys 'running' and 'interrupted'",
+      "dependent": "crates/athena-core/src/status.rs `jobs_by_state` consumers: display.rs:1240, 1336; tests/status_snapshot.rs:88-91; tests/lifecycle.rs:345, 3608. `snapshot.rs:260` computes its own counts from `job.state().name()`",
+      "kind": "code",
+      "test": "tests/status_snapshot.rs and the new status.rs case 2.",
+      "reason": "Counts change only for a dispatched job with no registry entry whose job lock is held, which no existing test builds. snapshot.rs does not use `state_name`."
+    },
+    {
+      "name": "refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the reading checks",
+      "kind": "rule",
+      "test": null,
+      "reason": "No refusal, parser, stem list or reading check is added or changed. `retried_job` (reading/retry.rs:201) and `retries_by_job` (reading/retry.rs:246) are only read. The 'try again on <job>' request text is unchanged."
+    },
+    {
+      "name": "none changed",
+      "dependent": "Hosting, CI and landing settings (host merge rules, CI caches)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The change adds no external call and no data file under crates/, so no `check_record_file` or `AnyRecord` change is needed. The state-directory file in-flight.json already exists, and this change keeps its schema."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The CHANGELOG entry and the drain.rs module-doc hunk state the root cause as the code shows it. A job run's lifetime is tied to its launching process. A killed drain leaves dispatched jobs and in-flight rows. The rows were only noted ('not acted on'), never explained, and liveness was judged by the registry alone. Neither says the channel filter was widened. Read the steward.rs hunks: they hold only added lines (the new enum, function and tests). No '-' line touches `DRAINED_CHANNELS` (steward.rs:342) or the filter in `interrupted_work` (steward.rs:491-494).",
+      "command": "git diff -- CHANGELOG.md crates/athena-cli/src/drain.rs crates/athena-core/src/steward.rs",
+      "observes": "The CHANGELOG and module-doc hunks name the root cause. The steward.rs diff is pure additions, with no removed or changed line near `DRAINED_CHANNELS` or the channel filter.",
+      "fails_without": "Without the wording, the diff would have no root-cause sentence. If the channel filter had been edited, a '-' line in steward.rs near 342 or 491-494 would show."
+    },
+    {
+      "criterion": 2,
+      "method": "New test in crates/athena-cli/tests/drain.rs. Entry point: `drain::drain(&steps, work_everything(), &Quiet)` over `real_steps(&athena, &lander)`, which drives the real `RealSteps::in_flight`, `queue`, `read`, `run` and `Athena::go_with_stages`. Setup uses existing helpers. `Fixture::new()`; `fx.athena(killing_producer(kill))` (tests/drain.rs:6287); `athena.queue(FIRST)` for the `cli` job; `queue_steward_request(&athena, SECOND)` for the `steward` job (tests/drain.rs:2621); `interrupt(&fx, &athena, &job)` for each (tests/drain.rs:6301); then `kill` is set to false. A row for each job is written with `InFlight::at(athena.state.root()).set(InFlightRow{job, stage: Verifier for the cli job and Checks for the steward job, worktree: athena.state.work_dir(&id)})`. No registry entry and no job lock exist, so there is no live process. Both channels are the ones production writes (`cli`, `steward`). Assertions on the report and records. For each original J, exactly one request job has the text 'try again on J'. A note contains J, its stage name and 'retried as job X', where X is that retry's id. A start note per row contains J, its stage and 'retries it'. No note contains 'not acted on'. `report.landed == 2`. in-flight.json is gone at the end (`InFlight::at(root).read().rows` is empty).",
+      "command": "cargo test -p athena-cli --test drain a_killed_drains_in_flight_rows_are_recovered_and_each_recovery_is_stated",
+      "observes": "Two retry jobs, one per original. Notes name each original job, its stage and its retry job. Both retries land and the table is empty.",
+      "fails_without": "On the old code `RealSteps::in_flight` yields 'it is not acted on' for each row (drain.rs:5075), and nothing names the retry job. The 'retried as job X' assertion, the 'retries it' assertion and the absence-of-'not acted on' assertion fail. If the recovery were wrongly applied twice, the exactly-one-retry assertion fails.",
+      "seam": "Production entry point `drain::drain`, taking `RealSteps` over the real `Athena`. The fake is the scripted agent `killing_producer` over `rated_scenario()`, injected through `fx.athena(script)`, plus `RecordingLander` (tests/drain.rs:5548). The in-flight rows are written by the real `InFlight::at(..).set`. All of these exist today (read at tests/drain.rs:5548, 6287, 6301, 2621, 5575). The hook `Steps::recovered` and the rewritten `RealSteps::in_flight` are added by plan steps 4 and 5. The logic under test (`leftover_row_outcome`, `recovered`) stays in production code, not in the double."
+    },
+    {
+      "criterion": 3,
+      "method": "New test in crates/athena-cli/tests/drain.rs. Interrupt a `cli` job as in the test at tests/drain.rs:6369: `fx.athena(killing_producer(kill))`, `athena.queue(FIRST)`, `interrupt`, then kill false. Write one in-flight row for it. Take `let held = athena.state.try_lock_job(&id).unwrap().expect(\"free\")` in the test, as another process would. The registry has no entry, which is the state of a live job between agent calls. Assert `steps.queue().unwrap().items` is empty. Assert `steps.in_flight()` has a line for the job containing 'left alone' and 'still works on it'. Run `drain::drain(&steps, work_everything(), &Quiet)` and assert `report.jobs` is empty and no request job has the text 'try again on <id>'. Then `drop(held)`, assert `queue()` lists the job with `interrupted == true`, and `in_flight()` now says 'retries it'. A second command, `cargo test -p athena-core steward::`, runs new unit tests of `leftover_row_outcome`. They cover Live (closure true), Retry, AlreadyRetried, NotInterrupted (a closed job), NoRecord and OtherChannel (a `web` request).",
+      "command": "cargo test -p athena-cli --test drain a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried",
+      "observes": "With the lock held, no item is listed, no retry job is created and the row is reported as left alone. With the lock released, the item is listed as interrupted. The unit tests cover every outcome variant.",
+      "fails_without": "The old queue closure calls `Athena::running`, which reads the registry only, so a lock-held job with no registry entry is listed as interrupted and retried. The empty-queue, no-retry and 'left alone' assertions fail. In the unit tests, a `leftover_row_outcome` that ignores the closure fails the Live case.",
+      "seam": "Production entry points `RealSteps::queue` (drain.rs:4789-4833), `RealSteps::in_flight` and `drain::drain`. The fixture is the real `StateDir::try_lock_job` (state.rs:145), injected by calling it in the test. flock conflicts between separate open file descriptions in one process, as the existing tests at state.rs:958-966 and disk.rs:1315 rely on, so the in-process lock stands in for another process. The `worked_on` closure and `leftover_row_outcome` are added by plan steps 2 and 3. `try_lock_job`, `real_steps`, `interrupt` and `killing_producer` exist."
+    },
+    {
+      "criterion": 4,
+      "method": "New tests in the `records_worktree_tests` module of crates/athena-core/src/status.rs, or a new test module beside it. Entry point `Athena::status` (status.rs:1200). Setup: `crate::code_health::tests::set_up()` and `commit_in_tree(&athena, &[job_record(TREE_JOB, \"c\")])` (status.rs:1915-1982). That makes a dispatched job (`JobRecords::state` returns Dispatched when a job record exists with no outcome, store.rs:151) that status lists as 'interrupted'. Case 1: write `<state root>/in-flight.json` with serde_json as one `crate::state::InFlightRow` at `Stage::Verifier` for that job, then call `athena.status()`. Assert the open line's state is 'interrupted' and that a `view.next` entry that starts with `athena retry <job>` contains 'verifier' and 'process is gone'. Case 2: hold `athena.state.try_lock_job(&JobId::parse(TREE_JOB).unwrap())` (it creates the job directory, state.rs:125-135) and call status. Assert the state is 'running', `jobs_by_state` has 'running' and not 'interrupted', and no `next` entry names the job, 'verifier' or 'process is gone'. Case 3: an interrupted job with no row says 'stage unknown'. The `next` entries are what `athena status` prints (display.rs:1513).",
+      "command": "cargo test -p athena-core status::",
+      "observes": "The interrupted job's next line names its last in-flight stage and why it is interrupted (its process is gone). The job whose lock a live process holds shows running with no such text.",
+      "fails_without": "The old `open_job_next_lines` prints only 'athena retry <id>   # reads it again to resume' (status.rs:1190), with no stage and no reason, and `state_name` shows a lock-held job as 'interrupted' (status.rs:1103). The 'verifier' / 'process is gone' assertions and the case 2 'running' assertion fail.",
+      "seam": "Production entry point `Athena::status`. The fixtures are the real `set_up()` Athena (crates/athena-core/src/code_health.rs tests) with real records committed by `commit_in_tree`, the real job lock, and a real in-flight.json written to the state directory. These exist (status.rs:1915-1982). `InFlightRow`, `StateDir::in_flight_stage` and `Athena::worked_on` are added by plan steps 1 and 2."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the three checks Athena runs, each as its own whole command on the final tree, in this order: `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked`. All three must exit 0. The test run includes the new tests of criteria 2-4, the new unit tests in steward.rs and state.rs, and the existing in-flight table tests (tests/drain.rs:5754-5995), the interrupted-job tests (tests/drain.rs:6267-6514) and the concurrent-drain tests (tests/drain.rs:4618 and 9208). It also includes tests/retry.rs:1138-1169, which asserts the interrupted `next` line starts with 'athena retry <job>', and tests/binary.rs:321-340, which reads the interrupted line of a held job. A recorded Athena check on the same tree counts.",
+      "command": "cargo test --locked",
+      "observes": "`cargo fmt --all --check` exits 0 with no diff. `cargo clippy` exits 0 with no warning. `cargo test --locked` exits 0 with no failed test across the workspace.",
+      "fails_without": "Each check fails if its part of the change is missing or wrong. (a) fmt fails on any unformatted hunk in the large drain.rs or tests/drain.rs edits. (b) clippy with `-D warnings` fails on an import left unused after `InFlightRow` moves out of drain.rs, on a `LeftoverRow` variant or helper that nothing uses, or on an unused `_old` parameter misuse. (c) test fails on the old tree in the new tests of criteria 2, 3 and 4, and on a half-done tree in the updated test at tests/drain.rs:5947, which asserts the new note text and not 'not acted on'. It also fails if `Steps::recovered` had no default body, because the `Stub` implementations in tests/drain.rs would not compile.",
+      "seam": "Production entry point: the cargo toolchain over the whole workspace, with the same commands and `--locked` as the Athena checks (fmt, clippy and test), so Cargo.lock is not changed. The fixture is the final tree itself, with no double. The tests it runs drive `RealSteps` over the real `Athena` with the scripted agent `killing_producer` (tests/drain.rs:6287, `fx.athena(script)`, exists) and `Athena::status` over `set_up()` (status.rs:1915-1982, exists). The new tests and hooks are added by plan steps 1-8, and fmt, clippy and test are run in step 10."
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff. CHANGELOG.md `[Unreleased]` (CHANGELOG.md:8) gains an entry that names the root cause and the three changes: a stated recovery per row, the lock-aware liveness guard, and the stage and reason in status. The drain.rs module docs no longer contain 'it acts on none (recovery is later work)' (now at drain.rs:157). They describe the per-row recovery notes (live and left alone, retried as a new job, or left alone with the reason), the 'retried as job X' note and the lock-aware liveness. The old comment 'recovery is later work' at drain.rs:3351 and the `Steps::in_flight` doc at drain.rs:771-773 ('The drain only notes these lines') are also updated.",
+      "command": "git diff -- CHANGELOG.md crates/athena-cli/src/drain.rs",
+      "observes": "A CHANGELOG hunk is added under Unreleased. The old sentence appears as a removed line and the new description is present in the module docs.",
+      "fails_without": "Without the change the diff has no CHANGELOG hunk and the module docs still say the drain acts on none."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "0092a407231273aacb2154acfc0e16fd8fb6fcef80c293a7b8bc2945857c045c"
+}

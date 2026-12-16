@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-205409-rv8j",
+  "round": 1,
+  "at": "2026-12-16T07:12:20.076119973Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The plan keeps `link.head`, which is always `landed`. The push the person running Athena makes, and the one that diverged, is of the local branch to its own upstream, and that upstream can hold commits after `landed`.",
+      "evidence": "`link.head` is set to `commit` in `publish` (landing.rs:585), and land_pr fails when the remote head is not `job.commit` (landing.rs:229-237). So the 'pushed head' is the job's landed commit, as Decision 2 admits. The hand merge that produced this failure class is in HISTORY.txt:17: 'Merge remote-tracking branch 'origin/operator/next5' into operator/next5'. It merged the local branch's own upstream, not `athena/<job>`. Grep finds no code where Athena pushes the local branch, so that upstream holds whatever the person last pushed. That is often the old tip, with records, hand edits or later job landings after `landed`. A keep-merge with second parent `landed` does not make that upstream tip an ancestor, so the push is still non-fast-forward and the hand merge recurs. The plan's own limit has the same cause: when a later job was committed before an earlier one merged, its link.head is off the rebuilt branch, so exit (c) skips it. The criterion 5 test pushes `<tip>:refs/heads/athena/ja`, a push nobody makes, so it passes on a shape that is not the failure. The test misses the class it claims to cover. Fix: Keep the pre-resync local tip `head` as the second parent of the keep-merge. It contains `landed`, every earlier keep-merge, and every state of the branch that could have been pushed. Optionally, also check the upstream tracking ref when it is an ancestor of `head`. This makes criterion 2 hold trivially, since `landed` is an ancestor of `head`, and removes the skip path in exit (c). Exclude `^head` in pr_commits. Rewrite the criterion 5 test: give a bare remote the local branch (not athena/ja) at the old tip, with records and hand-edit commits after `landed`. Show that the None form is rejected as non-fast-forward and the keep form is accepted. Add one more case: two landings whose PRs are open at the same time.",
+      "location": "Approach (2)-(3), Decisions 2 and 7, Demonstration for criterion 5; crates/athena-core/src/gh/landing.rs:224-237, 585; HISTORY.txt:17",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents list omits `content_commit` and `landed_job` in run/checks.rs. Both stop at a commit that has more than one parent, so the keep-merge disables the first CI-baseline reuse route for the next job.",
+      "evidence": "`content_commit` walks down from the job's base over records-only commits and stops when a commit does not have exactly one parent (checks.rs:1182-1185). `landed_job` returns None for such a commit (checks.rs:1199-1202). After the change the local HEAD, which is the next job's base, is the keep-merge on every production landing. So `reused_baseline` route 1, the landed candidate's run on its CI branch (checks.rs:1132-1139), now always yields 'the base is not the landing of one job'. Before the change, a resync that carried nothing left HEAD at `merged`, and route 1 applied. Route 2 needs `refs/remotes/origin/<default>` to be fetched and to have an equal fingerprint. The dependents list and the tests do not cover this reader. Fix: Add run/checks.rs to the deliverables. Make `content_commit` step over a keep-merge to its first parent: it has 2 parents, its tree equals its first parent's, and it is recognised the same way as `kept_heads`. Add a test that route 1 still hits when the base is a keep-merge on top of a landed squash. If you leave it unchanged, list it as a dependent and add a test showing the expected reuse still happens.",
+      "location": "Dependents list (omitted reader); crates/athena-core/src/run/checks.rs:1174-1201",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 4 check that the local branch is unchanged is vacuous: `gh::landing::land_pr` holds no git handle that can move the branch.",
+      "evidence": "The plan admits that the unchanged head 'is a pin of that fact'. The order that matters (`outcome?` at landing.rs:949 before `after_merge` at 959) is shown only by reading the code. The assertion would pass with or without the change. Fix: Keep the message assertions; they fail without the change. Either drive the refusal through a path that can move the branch, or state in the demonstration that the 'unchanged' half is shown by reading the code at landing.rs:949/959 and not by the test.",
+      "location": "Demonstration for criterion 4; crates/athena-core/src/gh/landing.rs:180",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`push_refused` wraps only the work-branch push and the replace. The incident's 403 may have come from the CI-branch push or delete, or from the records-branch push, and those still show raw text.",
+      "evidence": "The introspection summaries in the brief name 'delete the CI branch' as a permission the landing needs. `publish_ci_branch` (early.rs:353), `delete_ci_branch` (early.rs:422) and the records push (athena-git lib.rs:497) are not wrapped. The records available do not show which push returned the 403. Fix: Apply the classifier once at the `GitRemote` write methods (remote.rs:78-102), or name in the CHANGELOG limits the 403 paths that are left unwrapped.",
+      "location": "Decision 4 / Step 5; crates/athena-core/src/gh/early.rs:353, 422; crates/athena-git/src/lib.rs:497",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`check_pr_head` uses plain `rev-list --reverse`, so the old stack is mixed into the order it uses to find `last_landing` and to place interventions. Its correctness depends on the order of commit dates.",
+      "evidence": "`last_landing` is the last JobLanding in rev-list order (pr_check.rs:74-76), and an intervention counts as 'after the last landing' by its index (line 99). Commits of the old stack are not ancestors of the replayed intervention, so their relative position depends on date order. The fixture uses dates within one second. Fix: In the realistic-branch test, give the old stack and the replayed commits distinct, realistic dates (old stack earlier). Also add a case with an intervention in the old stack, and assert that `check_pr_head` still passes.",
+      "location": "Decision 3 / Dependents 'pre-merge range checks'; crates/athena-core/src/pr_check.rs:49, 74-76, 113-128",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan names the right stage: `resync_tip`/`resync_onto_merge` in land.rs drop pushed history. Its structure is careful: the None delegation keeps the existing harnesses unchanged, the `pr_commits` exclusion is in place, and it includes a commit-shape table, a realistic-branch fixture and an exit table. But it keeps the wrong commit. `link.head` always equals `landed` (landing.rs:229-237, 585). The divergence the person merges by hand is with the local branch's own upstream (HISTORY.txt:17 merges origin/operator/next5). Athena never pushes the local branch, so that upstream can hold commits after `landed`, and the plan's keep-merge leaves them out. The criterion 5 test pushes to `athena/<job>`, a push nobody makes, so it would pass without covering the class. Keeping the pre-resync tip `head` as the second parent is simpler and covers the whole class, including landings whose PRs are open at the same time. The dependents list also omits run/checks.rs `content_commit`/`landed_job`. They stop at multi-parent commits, so the keep-merge disables the first CI-baseline reuse route for every following job. The minor findings cover a vacuous 'branch unchanged' assertion, 403 paths left unwrapped, and a `check_pr_head` order that depends on commit dates. Verdict: revise."
+}

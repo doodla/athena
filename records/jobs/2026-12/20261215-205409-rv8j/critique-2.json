@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-205409-rv8j",
+  "round": 2,
+  "at": "2026-12-16T07:25:11.713487478Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/pr_check.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/pr_check.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/checks.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/checks.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The pushed tip is looked up as `<branch>@{upstream}` first. A branch made with `git checkout -b x origin/main` has origin/main as its upstream but is pushed to origin/x, so the lookup returns a stale origin/main. That ref is already in `merged`, so no keep commit is made and the hand merge comes back.",
+      "evidence": "`rev_parse` (lib.rs:330) resolves whatever ref it is given. The plan takes `@{upstream}` and falls back to `refs/remotes/origin/<branch>` only when no upstream is set. `@{upstream}` is where `git pull` reads from; the push a person makes goes to `@{push}`. The recorded failure (HISTORY.txt:17, 'Merge remote-tracking branch origin/operator/next5') happens to have both pointing at the same ref, so the fixtures would not catch the mismatch. Fix: Resolve `<branch>@{push}` first, then `refs/remotes/origin/<branch>`, then `@{upstream}`. Or treat every candidate that is an ancestor of `head` and not of the replayed tip as a tip to keep. Add a `published_tip` unit test where the upstream is origin/main and the branch was pushed under its own name.",
+      "location": "Decision 1 / Step 1 (`Git::published_tip`); crates/athena-git/src/lib.rs:330-345",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Each keep-merge's second parent holds the previous keep-merge, so `merge_base..tip` gains another old stack with every landing. Every later job branch pushed to the host carries all of them, and `check --history` judges every one with `classify_pre_merge` again. The plan names no growth risk.",
+      "evidence": "`check_after_cutover` builds `own_commits` from `rev-list merge_base..tip` (history.rs:143-148), and main receives only squashes. As a result, no commit of any old stack ever becomes reachable from main, so the merge base never moves past them. `pr_range` hides them from `pr_commits`/`check_pr_head`, but not from the history check or from the host's list of pull-request commits. Fix: Add a Risk entry that names the growth and its cost (CI `check --history` time, pull-request commit lists). State that the person's own hand merges already grow the history this way. Either bound it, for example by keeping only a pushed tip that is not already reachable through an earlier keep-merge's second parent, or say why no bound is needed.",
+      "location": "Risks / Dependents 'The local branch carries the old stack and the keep-merge in merge_base..tip'; crates/athena-gate/src/history.rs:142-167; .github/workflows/ci.yml:606-607",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`MergeMethods::choose` falls back to a rebase merge. On such a host, the next job's pull request, which now carries the keep-merge and the old stack, would be rebased onto main whole, replaying the old stack's commits. The plan says main never holds the keep-merge 'because squash only'.",
+      "evidence": "client.rs:572-578 picks Merge, then Squash, then Rebase. The system facts say the host squashes, but the code supports rebase-only repositories. Criterion 3's test models a rebase merge of the current job only, not the next pull request built on a keep-merge. Fix: Narrow the claim to squash hosts in the CHANGELOG limits and the dependents entry 'Host branch rules and protection'. Or state why a rebase-only host never applies here (system facts: squash-only support).",
+      "location": "Approach / Demonstration for criterion 3 ('covers any squash or rebase merge'); crates/athena-core/src/gh/client.rs:570-588",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. Both round-1 major findings are fixed. First, the plan now keeps the branch's own pushed tip, read from its tracking ref, instead of `link.head`. Second, `content_commit` in run/checks.rs:1179-1193 now steps over a keep-merge, and a new route-1 reuse test covers it. I checked the claims against the code: `resync_tip`/`resync_onto_merge` (land.rs:247-258, 340-368), `pr_commits` and `check_pr_head` (land.rs:297, pr_check.rs:47-50, 74-76, 99), `content_commit`/`landed_job` (checks.rs:1179-1202), `check_after_cutover` (history.rs:142-167), `record_bases`/`check_push` (pr.rs:198-218, 308-324), `rev_parse` (lib.rs:330-345, quiet, so a missing upstream gives None), `Git::run` (generic `IntoIterator`, so the `Vec<String>` risk is moot), and the harness callers (test_support.rs:510, 562; trailer_stop.rs:134). The approach works and each criterion has a test seam that exists in the code, plus a demonstration that fails without the change. The plan also has the commit-shape table, the realistic-branch fixture, and the athena-core, athena-gate and athena-cli test runs. The round-1 minors were answered too. Remaining issues, all minor: (1) the pushed-tip lookup prefers `@{upstream}`, which misses a branch whose upstream is origin/main but which is pushed under its own name; `@{push}` would be better. (2) Old stacks pile up behind each keep-merge, so every later job's work branch and pull request carries them, and the CI `check --history` judges them again. The plan names no such risk. (3) The plan claims the whole squash-or-rebase class is covered, but a rebase-merge host would replay the next pull request's carried old stack. Athena's own scope findings are not repeated."
+}

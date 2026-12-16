@@ -1,0 +1,39 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261216-034255-9snq",
+  "at": "2026-12-16T03:42:55.357854381Z",
+  "trigger": "intervention",
+  "job": "20261216-010126-w2f3",
+  "intervention": "20261216-034247-j7mt",
+  "class_of_work": "other",
+  "category": "mistake",
+  "what_happened": "The person running Athena had a hosted run that went idle several times with no background watcher running. The container was reclaimed three times (23:42Z, 01:00Z, 03:42Z). Each time it killed the running arbitrary-checks job (20261216-010126-w2f3), the last time during final review. Earlier, while a watcher ran continuously, there were no restarts for 16 hours. The person's correction is to keep a watcher running at all times while a job runs and restart it every 2 hours. No job work was judged.",
+  "failure_class": "20261016-161510-5rpp",
+  "new_class": false,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "Athena's long job runs depend on the host container staying alive, and the container is reclaimed when the session is idle. Athena does not track long runs, resume them after a reclaim, or warn that an idle session puts them at risk. Keeping the container alive is left to the person running Athena, who must remember to run a hand-made background watcher and restart it at its 2-hour limit. Nothing checks that a watcher is running while a job runs.",
+  "other_causes": [
+    "The watcher itself has a 2-hour limit, so keeping it alive means restarting it by hand.",
+    "A reclaim during final review wastes the whole run because nothing keeps partial progress or resumes the job automatically."
+  ],
+  "open_hypotheses": [
+    "Idle-session reclaim as the trigger is the person's inference from the restart timing and the earlier 16 quiet hours. The fields do not rule out another cause, such as a host-side maintenance restart."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Athena should run drain and retry as tracked, detached runs that report liveness. Athena should also provide its own keep-alive that holds the session active while any job runs and restarts itself at the 2-hour limit. After a container restart, Athena should detect the interrupted job and resume it automatically from its kept state. This replaces the hand-run watcher with one Athena supplies and checks, so a reclaim can neither go unnoticed nor lose a job.",
+  "proposed_request": "Make long Athena runs survive container reclaim without hand-run watchers. (1) Add a tracked, detached mode for drain and retry that writes to drain.log and reports its mode and liveness in `athena status`. (2) While any job or drain is running, Athena keeps the session active itself, using a keep-alive that restarts when it reaches its time limit, and shows in `athena status` whether it is alive. (3) At startup and in `athena status`, detect a job interrupted by a container restart and resume it from its kept candidate, keeping its original priority. (4) Warn when a job is running with no keep-alive. Acceptance: a test simulates a keep-alive that hits its limit and shows it restarts; a test shows an interrupted job is detected and resumed; `athena status` shows the keep-alive state. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.13782000000000005,
+    "input_tokens": 2,
+    "output_tokens": 1222
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [
+    "20261216-001614-tsps"
+  ],
+  "from_jev": false
+}

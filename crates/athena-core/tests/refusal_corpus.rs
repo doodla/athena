@@ -31,6 +31,12 @@
 //! reading restates the name in a `Term Hermes:` assumption, and requests that only quote it or carry it in a
 //! path, an identifier or Athena-generated text, which are accepted.
 //!
+//! Wording (D195): `check_code_survey` and `check_defined_terms` do not refuse a reading for the label of a
+//! survey or a definition. The `*-without-the-label-is-accepted` and `unlabelled-survey-*` cases hold an
+//! assumption that names a `crates/` path, or a term, without `Code survey:` or `Term <word>:`; a reading
+//! that names no `crates/` path, or a line too short to define a term, is still refused, and
+//! `the_real_invariant_checks_still_refuse` pins the prior-job and governance checks.
+//!
 //! What the mechanism covers, and what it does not:
 //! - Every `check_*` step in `refusing_check` must have a case in which that check refuses
 //!   (`every_acceptance_check_has_a_refusing_corpus_case`), so a new reading check cannot land without a case.
@@ -1781,6 +1787,42 @@ fn defined_terms_cases() -> Vec<Case> {
             .into(),
     ];
     out.push(c);
+    // D195: the label is not required; any assumption of five words or more that names the ladder defines it.
+    let mut c = case(
+        "structural-term-ladder-defined-without-the-label-is-accepted",
+        SRC_7BF8,
+        &["structural-term-defined"],
+        REQUEST_7BF8,
+        0,
+        Expected::Accept,
+    );
+    c.reading.assumptions = vec![
+        "Ladder: the ordered levels of requirements, from the owner's goals down to the code"
+            .into(),
+    ];
+    out.push(c);
+    // A short unlabelled line says too little to define it, and a line that never names it defines nothing.
+    for (id, line) in [
+        (
+            "structural-term-short-unlabelled-line-is-refused",
+            "Ladder: levels",
+        ),
+        (
+            "structural-term-assumption-that-never-names-it-is-refused",
+            "The requirements are ordered from the goals down to the code",
+        ),
+    ] {
+        let mut c = case(
+            id,
+            SRC_7BF8,
+            &["structural-term-plain-prose"],
+            REQUEST_7BF8,
+            0,
+            Expected::Refuse(refuse),
+        );
+        c.reading.assumptions = vec![line.into()];
+        out.push(c);
+    }
 
     // A root-cause request built by the real generator: the words are in earlier introspections' lines, in a
     // parenthesised list and in quotes only, so the reading needs no Term line.
@@ -1949,6 +1991,18 @@ fn ambiguous_name_cases() -> Vec<Case> {
         Expected::Accept,
     );
     c.reading.assumptions = vec![HERMES_DEFINED.into()];
+    out.push(c);
+    // D195: the label is not required; a line of five words or more that names Hermes defines it.
+    let mut c = case(
+        "ambiguous-name-hermes-defined-without-the-label-is-accepted",
+        SRC_0WTC,
+        &["ambiguous-name-defined"],
+        REQUEST_0WTC,
+        0,
+        Expected::Accept,
+    );
+    c.reading.assumptions =
+        vec!["Hermes: the studied self-improving agent, not part of Athena".into()];
     out.push(c);
 
     // Other uses in plain prose are refused: a possessive, a bullet, a lowercase spelling.
@@ -2334,6 +2388,39 @@ fn reading_check_cases() -> Vec<Case> {
     c.reading.assumptions = vec![
         "Code survey: read crates/athena-core/src/reading.rs, the gate every reading passes".into(),
     ];
+    out.push(c);
+    // D195: the label is not required; an assumption that names a crates/ path is the survey.
+    let mut c = case(
+        "code-reading-with-an-unlabelled-survey-is-accepted",
+        "job 20261028-055601-hg0n, the same reading with a survey that does not start `Code survey:`; rebuilt from the job brief",
+        &["dash-bullet", "code-survey"],
+        &code_request,
+        1,
+        Expected::Accept,
+    );
+    c.reading.class_of_work = "code".into();
+    c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+    c.reading.assumptions =
+        vec!["I read crates/athena-core/src/reading.rs, the gate every reading passes".into()];
+    out.push(c);
+    // A new record file whose unlabelled survey names no evidence is still refused: a content gap.
+    let mut c = case(
+        "unlabelled-survey-for-a-new-record-file-without-evidence-is-refused",
+        "job 20261028-082151-67fa, a new record file with a survey that names no evidence; rebuilt from the job brief",
+        &["dash-bullet", "code-survey"],
+        &code_request,
+        1,
+        Expected::Refuse("check_code_survey"),
+    );
+    c.reading.class_of_work = "code".into();
+    c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+    c.reading.assumptions =
+        vec!["I read crates/athena-data/src/records.rs and its allow-list is wide".into()];
+    c.reading.deliverables = vec![deliverable(
+        "crates/athena-data/src/example.json",
+        DeliverableAction::Create,
+    )];
+    c.repo_files = None;
     out.push(c);
 
     // A code reading with a rule on commit classification, the history check or the attribution check needs a
@@ -3220,6 +3307,32 @@ fn every_acceptance_check_has_a_refusing_corpus_case() {
         "no corpus case in which {missing:?} refuses; add a case to cases() in \
          crates/athena-core/tests/refusal_corpus.rs"
     );
+}
+
+/// D195 relaxed the wording checks (`check_code_survey`, `check_defined_terms`) only. The checks that guard a
+/// real invariant still refuse: a retry reading that omits the prior job, and a request that names a governance
+/// file the reading ignores.
+#[test]
+fn the_real_invariant_checks_still_refuse() {
+    let cases = cases();
+    for (id, check) in [
+        (
+            "retry-complaint-reading-omits-the-job",
+            "check_prior_result_and_scope",
+        ),
+        (
+            "request-names-a-governance-file-the-reading-ignores",
+            "check_governance_coverage",
+        ),
+    ] {
+        let c = cases
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("the corpus has no case {id}"));
+        assert_eq!(c.expected, Expected::Refuse(check), "{id}");
+        let (name, _) = run(c).unwrap_or_else(|| panic!("{id} was accepted"));
+        assert_eq!(name, check, "{id}");
+    }
 }
 
 #[test]

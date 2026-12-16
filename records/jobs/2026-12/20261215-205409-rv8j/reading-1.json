@@ -1,0 +1,152 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261215-205409-rv8j",
+  "n": 1,
+  "at": "2026-12-16T06:54:12.256169875Z",
+  "invocation_seq": 1,
+  "base_commit": "8a836eaf5bd9124dde5d1b4d407f1f27c30e7fe0",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Keep pushed history an ancestor when landing resyncs the local branch",
+  "summary": "Root cause: resync_tip in crates/athena-core/src/land.rs replays the branch onto the host's merge commit with reset_keep, so the previously pushed head stops being an ancestor of the local branch. A later push then fails or diverges, and the person running Athena has to merge by hand. Fix: give the resync the pushed head as history it must keep, so the rebuilt tip descends from both the merge commit and the pushed head. This adds no refusal rule. It is a follow-up to jobs 20261215-072127-qat6 and 20261109-152932-vcpz, which are cited only as evidence.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "The fix goes in resync_tip/resync_onto_merge, where the history is dropped, and not in a per-job workaround."
+    },
+    {
+      "id": "tested",
+      "how": "New tests that fail without the change; fmt, clippy and test are required."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check ancestry and unchanged branch state by running tests."
+    },
+    {
+      "id": "mechanism",
+      "how": "The rule is enforced by the code path and the tests, not by prose."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena, who today must merge by hand after a landing push fails with HTTP 403 and leaves the local branch diverged from the remote. They should never need that. The two introspections (20261215-153708-4ptf, 20261215-205351-b1xx) propose the same prevention.",
+    "Information the stage lacked: the landing step in land.rs resync_onto_merge/resync_tip knew only `landed`, `merged` and `head`. It did not know which commit was already pushed, so it rebuilt the branch with reset_keep onto a replay on `merged` and dropped the pushed head from the ancestry. The fix passes that pushed head (the remote head of the work branch) into the resync and keeps it as an ancestor.",
+    "Code survey: read crates/athena-core/src/land.rs (resync_onto_merge at 340-368, resync_tip at 247-258), crates/athena-git/src/lib.rs (reset_keep 858, merge_ff_only 844), crates/athena-core/src/gh/landing.rs (land_pr 180, publish 548 with check_push and remote.push, reset_keep caller near 814), crates/athena-core/src/gh/remote.rs (Remote::push, remote_head) and crates/athena-core/src/gh/early.rs (publish_ci_branch, delete_ci_branch). Entry point is gh::landing::land_pr, which publishes the branch and then merges, followed by resync_onto_merge. No record or data file is added under crates/, so check_record_file and AnyRecord are not touched. Not verified: the exact call site of resync_onto_merge and whether the gh/landing.rs reset_keep at about line 814 is the same step. The producer must confirm both.",
+    "Existing code: extend crates/athena-core/src/land.rs resync_tip/resync_onto_merge and crates/athena-git/src/lib.rs (replay, reset_keep). The existing tests in crates/athena-core/src/land.rs (for example a_job_lands_after_a_squash_rebuild_leaves_its_base_with_an_equal_tree) and crates/athena-core/src/gh/tests.rs must keep passing.",
+    "Environment: the landing pushes to a GitHub origin with a token. The push can be refused with HTTP 403 for a missing scope, and the CI branch delete needs write permission as well. Reads and writes: the work branch and CI branch on the remote, and the local checkout. The change is exercised in tests only, with a fake Remote and local temporary git repositories. It makes no network call.",
+    "Where the 403 itself comes from is outside the code: it is the credential's scope. The change fixes the local divergence. It also makes the landing report the push refusal clearly and leaves the local branch untouched until the push has succeeded, so the failure cannot strand the branch.",
+    "No refusal rule is added. The expected share of newly refused past accepted readings is 0%, because the change gives the landing information and does not refuse any work.",
+    "Previous job 20261215-072127-qat6 (a docs-only restart-tolerance design, landed, pass). Its minor findings are about docs/design/restart-tolerance.md. They do not touch landing code, so they do not apply here. Its five changed files are all dropped from this change and named in out_of_scope.",
+    "Previous job 20261109-152932-vcpz (introspect.rs producer-report block, landed, pass). Its nits concern docs/design/defaults-loop.md staleness and a comment reword. They do not apply to landing, so they are not addressed here. Its two changed files, introspect.rs and CHANGELOG.md, are not kept as deliverables of this change; the CHANGELOG entry for this job is new, not a continuation."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: the resync after a merge rebuilds the local branch onto the host's merge commit without keeping the already pushed head as an ancestor. A new CHANGELOG.md entry says so.",
+      "kind": "content"
+    },
+    {
+      "text": "In crates/athena-core/src/land.rs, resync_tip or resync_onto_merge takes the pushed head into account. Check the diff: the rebuilt tip is built so that both `merged` and the pushed head are ancestors of it.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-core/src/land.rs (or gh/tests.rs) sets up a local branch that has pushed a head, then a squash merge on the remote. After the resync it asserts the pushed head is an ancestor of the local tip, `merged` is an ancestor too, and the tree equals the replayed tree. Run `cargo test -p athena-core`. The test fails when the change is reverted. It covers the whole class (any squash or rebase merge), not one job's fixture.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test using the fake Remote in crates/athena-core/src/gh/tests.rs makes the push return a 403-style error. It asserts the landing returns an error that names the permission problem and that the local branch tip is unchanged. Run `cargo test -p athena-core`. It fails without the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "After the resync, a plain fast-forward push of the local branch to the remote work branch is accepted. The test asserts remote_head is an ancestor of the new local tip. This is the outcome the person running Athena checks: no manual merge is needed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "No new check or gate refuses a landing: the diff adds no path that refuses a reading that was accepted before. The expected share of newly refused past accepted readings is 0%.",
+      "kind": "content"
+    },
+    {
+      "text": "fmt, clippy and test pass. Evidence: the recorded Athena checks on the final tree, or `cargo fmt --check`, `cargo clippy`, `cargo test`.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-git/src/lib.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "docs/design/restart-tolerance.md, docs/decisions.md, docs/design/async-drain.md and docs/decision-links.toml from job 20261215-072127-qat6: that docs work is dropped here, and its landed result is not reopened.",
+    "crates/athena-core/src/introspect.rs from job 20261109-152932-vcpz: that work is dropped here and not reopened. docs/design/defaults-loop.md staleness is also left alone.",
+    "A pre-landing permission probe or a new refusal rule that holds batches after a repeated 403. Giving the stage the pushed-history information is enough, so none is added.",
+    "Changing the credential's scopes, athena.toml, defaults.toml, workflows or prompt files.",
+    "Edits to existing entries of docs/decisions.md or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2600.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.706265664160401,
+      "p_verification_passes": 0.6837881219903692,
+      "p_user_intervenes": 0.06733812949640287,
+      "cost_usd": {
+        "p10": 0.5579270658937421,
+        "p50": 1.5715935674875359,
+        "p90": 6.816114198254824
+      },
+      "wall_time_s": {
+        "p10": 610.7216484797802,
+        "p50": 2250.207335523,
+        "p90": 4702.417583368574
+      }
+    }
+  },
+  "departures": "This is a hard landing change in a large crate with a cold build, and the exact failing call site is not confirmed. So cost and time are above the reference, and the pass probabilities are lower.",
+  "urgent_reason": "It cuts repeated landing failures, which have each needed a manual merge by hand and wasted rejected or held attempts.",
+  "hard_reason": "It changes landing: how the local branch moves after a merge and when it moves relative to the push, so a mistake could lose or strand landed history.",
+  "producer_effort": "high"
+}

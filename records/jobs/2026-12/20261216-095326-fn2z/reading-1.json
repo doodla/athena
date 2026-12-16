@@ -1,0 +1,146 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-095326-fn2z",
+  "n": 1,
+  "at": "2026-12-16T09:54:14.799899017Z",
+  "invocation_seq": 1,
+  "base_commit": "0c746cedc0d9e6b2fd09ec01f748f4802664c723",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Recover jobs orphaned by a killed drain and report why in status",
+  "summary": "Retry of job 20261215-205424-c14v. Its channel-filter premise was wrong: every production request is on `cli` or `steward`, so the filter excludes nothing. The new reading targets the real gaps. The drain only notes leftover in-flight rows and acts on none, and `athena status` does not say why a job is interrupted. A job whose lock is still held by a live process is not protected from a duplicate retry. Audience: the operator who relaunches the drain after a container reclaim.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the recovery and the status output on records shaped like production (`cli` and `steward` requests), not wiring."
+    },
+    {
+      "id": "root-cause",
+      "how": "The cause is traced against the real writers: every production request is on `cli` or `steward`. The fix targets the unexplained in-flight rows, not the channel filter."
+    },
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test pass."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous job 20261215-205424-c14v: it stopped in planning, with no candidate and no changed files. Critic findings, each addressed: (blocker) the DRAINED_CHANNELS premise is dropped, and the filter in steward::interrupted_work is left as it is. (major) The demonstrations use only `cli` and `steward` requests, as production writes them. (major) The lock-probe guard is its own change with its own test and is not counted as the root-cause fix. (minor) A concurrent `go` of the same job is checked and reported in the diff. The earlier deliverables reading.rs and the channel change in steward.rs are dropped. drain.rs, status.rs, tests/drain.rs and CHANGELOG.md are kept as targets of the new work.",
+    "Code survey: I read crates/athena-core/src/steward.rs (interrupted_work, lines 474-507; DRAINED_CHANNELS, line 342), crates/athena-core/src/status.rs (Athena::running at line 1096 and state_name, which shows 'interrupted'), crates/athena-agent/src/procs.rs (Registry::entries, reap, register at lines 373-413), crates/athena-core/src/state.rs (try_lock_job and job_lock_held, lines 145-159), and crates/athena-cli/src/drain.rs (module docs at lines 141-159, drain_with at lines 3338-3355, the Steps queue at line 4811 and reap at lines 4811 and 4960). Entry point: drain_with runs reclaim_interrupted, then the in-flight note, then steps.queue(), which reaps the registry and then calls interrupted_work. The registry is therefore already reaped before a dispatched job is listed, so the drain already retries a dispatched `cli` or `steward` job whose process is gone. What is missing is that the in-flight row is only noted ('it is not acted on') and status gives no reason or stage. No new record or data file under crates/ is added, so no check_record_file or AnyRecord change is needed. The property is measured directly: the drain pass is run end to end on real records and the retry job and the status text are read.",
+    "Existing code: crates/athena-cli/src/drain.rs (the Steps::in_flight note and the drain_with in-flight loop), crates/athena-core/src/steward.rs::interrupted_work, crates/athena-core/src/status.rs (state_name and the status renderer), and crates/athena-core/src/state.rs::job_lock_held are extended. The new behavior reuses the existing in-flight table (IN_FLIGHT_FILE) and does not add a new store.",
+    "Assumption: the production custody evidence is the in-flight row (job, stage, worktree) plus the dispatched job record. The reading therefore (a) makes the drain turn each leftover row into a stated recovery, either 'retried as job X from stage S' or 'left alone because the process is live', and (b) lets `athena status` show an interrupted job's last stage and the reason. The three occurrences left a dead drain, stale in-flight rows and dispatched jobs. Recovery by drain already existed and nothing relaunched the drain, so a new OS-level supervisor is out of scope. A drain relaunch by the operator then recovers everything with an explanation.",
+    "Assumption: the live-process guard is Athena::running extended with job_lock_held (state.rs:159), so a job whose lock a live process holds is never listed as interrupted. This is a separate safety fix. The producer must name the code that handles a 'job is already running' refusal during drain_concurrent, or show that a worker never locks a job interrupted_work can list.",
+    "Assumption: this is not a new refusal rule. It adds information to notes and status and narrows retry only for lock-held jobs. The expected share of past accepted readings newly refused is 0%."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The CHANGELOG.md entry and the module docs in crates/athena-cli/src/drain.rs name the root cause: a job run's lifetime is tied to its launching process and a killed drain left in-flight rows only noted, never acted on or explained. They do not claim that the channel filter was widened. The diff shows DRAINED_CHANNELS and the channel filter in steward.rs unchanged.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs builds records with a `cli` job and a `steward` job, each dispatched, with an in-flight row left and no live process. It runs the drain pass end to end. It shows each job is retried exactly once (one new retry job per original) and that the drain's notes state the recovery for each row, naming the job and the stage. It must fail on the old code, where the row is only 'not acted on'. Check with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs, or a unit test in crates/athena-core/src/steward.rs, shows a dispatched job whose job lock is held by a live process is not listed or retried. It fails on the old code (the job is retried) and passes on the new. Check with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test in crates/athena-core/src/status.rs shows `athena status` for an interrupted job prints its last in-flight stage and why it is interrupted (its process is gone). A job whose process is alive prints running with no such text. It fails on the old code. Check with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy and cargo test all pass on the final tree (a recorded Athena check on the same tree counts).",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the change. The module docs of crates/athena-cli/src/drain.rs no longer say the drain 'acts on none (recovery is later work)' and describe the new recovery notes.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "The channel filter DRAINED_CHANNELS in steward::interrupted_work is not widened or removed, and crates/athena-core/src/reading.rs is not changed. Their earlier deliverables from 20261215-205424-c14v are dropped.",
+    "The code-health work of job 20261026-100656-h9wq, including code_health.rs, gh.rs, display.rs and store.rs",
+    "The budget removal of job 20261214-225903-mtq2 and the athena.toml caps",
+    "The landing-rebuild staleness work of job 20261108-164918-yakx (land.rs, run/mod.rs, athena-git)",
+    "A new OS-level detached daemon, container supervisor or automatic relaunch of a killed drain",
+    "Edits to existing docs/decisions.md entries or records/"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2400.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.706265664160401,
+      "p_verification_passes": 0.6826923076923077,
+      "p_user_intervenes": 0.06857962697274031,
+      "cost_usd": {
+        "p10": 0.5580496193455707,
+        "p50": 1.5751826492973187,
+        "p90": 6.838481718069209
+      },
+      "wall_time_s": {
+        "p10": 608.5399836888494,
+        "p50": 2250.207335523,
+        "p90": 4732.17054612758
+      }
+    }
+  },
+  "departures": "A larger multi-file change than average (drain.rs and status.rs are large) and a prior failed planning round, so cost and time are a little above the reference.",
+  "hard_reason": "It changes how the drain recovers interrupted jobs and adds a live-lock guard that can hold a retry, which touches the run pipeline and the drain.",
+  "producer_effort": "high"
+}

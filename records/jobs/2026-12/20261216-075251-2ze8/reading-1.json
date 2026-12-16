@@ -1,0 +1,165 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-075251-2ze8",
+  "n": 1,
+  "at": "2026-12-16T09:45:33.934683543Z",
+  "invocation_seq": 1,
+  "base_commit": "85367ed0cdad4d370a5b13c41ec1d25d7322b97c",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Build restart settle step: act on leftover in-flight rows at drain start",
+  "summary": "Build the first slice of docs/design/restart-tolerance.md (D194, option A): at drain start each leftover in-flight row is settled from records (Done, Land, Resume, or reported), so a job that passed but was killed before landing is landed, with no duplicate landing. Also print the per-invocation budget note (row 4). Rows 9, 10b and 11 are left to follow-up jobs. The audience is the maintainer, who runs the drain.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "lazy-requests",
+      "how": "Resolved 'the restart design' to docs/design/restart-tolerance.md (D194) from the repository instead of asking."
+    },
+    {
+      "id": "small",
+      "how": "Scoped to the first slice (rows 2, 4 and 8) of the design's three or four build jobs."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria are fault-injection tests that kill and restart a drain and count merges and landing records."
+    },
+    {
+      "id": "tested",
+      "how": "cargo test, clippy and fmt --check are named as criteria."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal: build the 'restart design' = docs/design/restart-tolerance.md (D194, option A, extend records-based resume, no Temporal). The user said to proceed without waiting, so this job builds the first slice: section 5 'settle rows' (row 2), the 'Land' action (row 8) and the row 4 note. Rows 9 (step marker record), 10b (adopt open PR) and 11 (rebuild at start) are follow-up jobs because 'small' prefers one focused change; the design itself estimates three or four build jobs.",
+    "Code survey: read docs/design/restart-tolerance.md in full; grepped crates/. Entry points are Steps::in_flight (crates/athena-cli/src/drain.rs:774 trait default, :5068 RealSteps, which prints 'not acted on'), Drain::attempts (drain.rs:2072) and enter_queue (drain.rs:1926). Existing tests are in crates/athena-cli/tests/drain.rs (in_flight_row_* near 5754-5960, which asserts 'not acted on' and will need updating). land_pr is in crates/athena-core/src/gh/landing.rs, and reclaim_interrupted is in crates/athena-core/src/disk.rs. The settle decision must be derived from records (outcome.json, candidate, verification) and the host, not from the row alone. The producer must read store.rs and landing.rs for how a landed commit is detected. No new record file is added, so check_record_file and AnyRecord are not touched.",
+    "Existing code: docs/design/restart-tolerance.md, docs/design/async-drain.md section 7, crates/athena-cli/src/drain.rs (Steps seam, LandingQueue, in_flight table), crates/athena-core/src/gh/landing.rs (land_pr, observe_merge) and crates/athena-core/src/run/mod.rs (resume_seed) are reused or extended; no new module.",
+    "Field meaning: none reused. No new record kind or config key in this slice, because the step marker athena.step/1 belongs to row 9.",
+    "Term ladder: not applicable. 'Settle' means deciding per leftover in-flight row, from records and the host, whether to remove it (Done), land it (Land), resume it through the retry path (Resume) or report it. 'Restart' means the Athena process stops mid-job, drain or landing.",
+    "No refusal rule is added or tightened. The change adds recovery actions and refuses no readings.",
+    "Governance: athena.toml, defaults.toml and workflows are not needed. Consumers: none found, since no config is added. A new appended decision in docs/decisions.md with a Provenance bullet records that the first slice is built; existing entries stay unedited.",
+    "A pointer to the build status is added to docs/design/restart-tolerance.md (Status line only), and CHANGELOG.md records the job."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A fault-injection test in crates/athena-cli/tests/drain.rs uses the Steps seam. A first drain is stopped after a job passed and before it landed, leaving an in-flight row. A second drain on the same state lands that job exactly once, with host.merge called once and one landing record. Check with `cargo test -p athena-cli --test drain`. The test must fail on the base tree, where the second drain does not land it.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a leftover row whose job already landed (outcome says landed and the landing commit is on the default branch) is settled as Done: the row is removed, nothing is landed again and merge is not called. Run with `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a leftover row for a job with no outcome is settled as Resume through the existing retry path, so the first attempt is a retry that resumes from the kept candidate without a producer run when a candidate exists. A row that matches no case is reported and left. Run with `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Each settle decision is printed in the drain's notes, and the old 'it is not acted on' text in RealSteps::in_flight (crates/athena-cli/src/drain.rs) is replaced. The existing in_flight_row_* tests are updated to match. A drain-start note says the budget and job limit are per invocation (row 4). Check by Grep of the diff.",
+      "kind": "content"
+    },
+    {
+      "text": "Settle runs once per leftover row before the queue is read (Drain::attempts or drain start), and the decision is derived from records and the host rather than the row alone. Check by reading the diff in crates/athena-cli/src/drain.rs.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` all pass, each run as its own command, or Athena's recorded passing checks on the same final tree are cited.",
+      "kind": "behavior"
+    },
+    {
+      "text": "docs/design/restart-tolerance.md Status line says the settle step (rows 2, 4 and 8) is built and rows 9, 10b and 11 remain. A new appended entry in docs/decisions.md with a Provenance bullet records it. No existing decisions entry or records/ file is edited. CHANGELOG.md has an entry for this job.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.93
+    },
+    {
+      "path": "docs/design/restart-tolerance.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.1
+    }
+  ],
+  "out_of_scope": [
+    "Adopting Temporal (D194 rejects it for now).",
+    "Row 9: the athena.step/1 step-marker record and the durable re-check debt.",
+    "Row 10b: adopting an already-open pull request before open_pr.",
+    "Row 11: rebuilding at start instead of refusing on a stale build.",
+    "Editing existing entries in docs/decisions.md or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 1.0,
+        "p50": 3.0,
+        "p90": 8.0
+      },
+      "wall_time_s": {
+        "p10": 1200.0,
+        "p50": 3200.0,
+        "p90": 7000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.706265664160401,
+      "p_verification_passes": 0.6826923076923077,
+      "p_user_intervenes": 0.06867816091954022,
+      "cost_usd": {
+        "p10": 0.5579883392550367,
+        "p50": 1.5751356,
+        "p90": 6.840151605966541
+      },
+      "wall_time_s": {
+        "p10": 610.9774728820121,
+        "p50": 2252.202379020929,
+        "p90": 4734.9648826972325
+      }
+    }
+  },
+  "departures": "This is a hard change to a 6,600-line drain.rs with fault-injection tests, so I put cost, time and the pass probability worse than the reference. It also adds the risk that the user wanted all rows built in one job.",
+  "hard_reason": "It changes the drain's resume and landing path (a passed job is landed at drain start), where a mistake could duplicate a landing or lose work.",
+  "producer_effort": "high"
+}

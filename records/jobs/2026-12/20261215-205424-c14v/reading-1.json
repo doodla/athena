@@ -1,0 +1,142 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261215-205424-c14v",
+  "n": 1,
+  "at": "2026-12-16T09:46:29.828348811Z",
+  "invocation_seq": 1,
+  "base_commit": "40625bdffc200c719fd5ea210ff4dbe567ba1d48",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Recover jobs orphaned by a dead launcher process, on any channel",
+  "summary": "Root cause: a job's run lives only as long as the process that launched it (a timed background command or a reclaimable container). The drain finds a dispatched job with no live process only on the two drained channels, so such a job is left stuck on any other channel. The fix makes interrupted-job detection cover every dispatched job whose process is gone and retries it from its kept candidate. Audience: the operator who relaunches the drain after a container reclaim. Prior jobs 20261026-100656-h9wq, 20261214-225903-mtq2 and 20261108-164918-yakx are only occurrences of this failure; their own change scopes were never verified and are not redone.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require new tests plus passing fmt, clippy and test."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix is placed in interrupted-job detection, not at one job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Tests run the drain pass and check that the retry is recorded."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: I read crates/athena-core/src/steward.rs (interrupted_work, DRAINED_CHANNELS, queued_work) and crates/athena-cli/src/drain.rs (the queue build near line 4811 reaps the registry, then lists interrupted work; module docs near lines 141 and 256-276). The records validation allow-list is not touched, because no new record or data file is added, so no check_record_file or AnyRecord change is needed. Recovery is measured directly: a drain pass over records holding a dispatched job with no live process.",
+    "Existing code: crates/athena-core/src/steward.rs interrupted_work and crates/athena-cli/src/drain.rs already retry interrupted jobs on the steward and cli channels. The change extends those paths rather than adding a new supervisor.",
+    "Gap identified: interrupted_work filters on DRAINED_CHANNELS, so a dispatched job on any other channel is never recovered. Which job lock or registry state marks a process as gone is read from the registry reap and running check the drain already uses. If more gaps exist (for example a drain that dies mid-pass), the producer should fix them where the process-liveness signal originates, not per job.",
+    "Job 20261026-100656-h9wq (superseded by retry 20261026-104801-0pwx): its finding no longer applies. Its code-health candidate is dropped and not a deliverable; its files (code_health.rs, status.rs, gh.rs, display.rs, docs/decisions.md and the rest) are excluded. Job 20261214-225903-mtq2 (budget removal) is dropped for the same reason: drain.rs and budgets.rs are touched only for interrupted recovery. Job 20261108-164918-yakx (landing rebuild staleness) is not redone: land.rs, run/mod.rs and athena-git are excluded.",
+    "No refusal rule is added: the failing stage lacked custody information about whether a dispatched job's process is alive. The fix supplies it to the drain's queue. Expected 0% of newly refused readings.",
+    "Environment: none. Local cargo build and tests only, with no CI, push or records reads."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: a job run's lifetime is tied to its launching process and the drain recovers only drained-channel jobs. The diff to crates/athena-core/src/steward.rs shows interrupted_work no longer limited to DRAINED_CHANNELS.",
+      "kind": "content"
+    },
+    {
+      "text": "A new unit test in crates/athena-core/src/steward.rs lists a dispatched job on a non-drained channel with no live process as interrupted. It fails on the old code and passes on the new; check with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs builds records with a dispatched job whose process is gone, runs the drain pass end to end, and shows the job is retried (a new retry job is recorded) exactly once. It also shows a job whose process is alive is not retried. It fails without the change; check with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy and cargo test all pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the change. The module docs in crates/athena-cli/src/drain.rs state that interrupted-job recovery covers every channel.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "The code-health work of job 20261026-100656-h9wq, including code_health.rs, gh.rs, display.rs and store.rs",
+    "The budget removal of job 20261214-225903-mtq2 and the athena.toml caps",
+    "The landing-rebuild staleness work of job 20261108-164918-yakx (land.rs, run/mod.rs, athena-git)",
+    "A new OS-level detached daemon or container supervisor",
+    "Edits to existing docs/decisions.md entries or records/"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2300.0,
+        "p90": 5000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.706265664160401,
+      "p_verification_passes": 0.6826923076923077,
+      "p_user_intervenes": 0.06867816091954022,
+      "cost_usd": {
+        "p10": 0.5579883392550367,
+        "p50": 1.5751356,
+        "p90": 6.840151605966541
+      },
+      "wall_time_s": {
+        "p10": 610.9774728820121,
+        "p50": 2252.202379020929,
+        "p90": 4734.9648826972325
+      }
+    }
+  },
+  "departures": "Slightly higher cost and lower pass probability than the reference: the drain.rs and tests/drain.rs files are very large, and the true gap is only partly confirmed from reading.",
+  "urgent_reason": "It cuts redo-work: interrupted jobs are currently abandoned and re-requested by hand, as in three past jobs.",
+  "hard_reason": "It changes how the drain finds and resumes interrupted jobs (run pipeline and drain), so a mistake could retry live jobs or double-run work.",
+  "producer_effort": "high"
+}
