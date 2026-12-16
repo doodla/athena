@@ -1,0 +1,43 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261215-234428-b7jc",
+  "at": "2026-12-15T23:44:28.667642745Z",
+  "trigger": "intervention",
+  "job": "20261215-194647-t3ht",
+  "intervention": "20261215-234422-5npb",
+  "class_of_work": "other",
+  "category": "fixed-environment",
+  "what_happened": "The cloud container restarted at 23:42Z. The restart killed the running queue drain while the urgent arbitrary-checks job (20261215-194647-t3ht) was in final review. The person running Athena retried the job and restarted the queue run by hand. No criteria, findings or checks were reported for this event.",
+  "failure_class": "20261016-161510-5rpp",
+  "new_class": false,
+  "earlier_cases": [
+    "20261215-071011-ysdb",
+    "20261215-011111-n8cw",
+    "20261214-172943-7kn0",
+    "20261214-124757-vj9s"
+  ],
+  "decisions_matched": [],
+  "cause": "Athena treats the container as durable and has no custody model for running work. The drain and its in-flight job are not tracked, checkpointed or supervised. Nothing detects that the process died with the container. Nothing resumes the interrupted stage (here, final review) or restarts the drain. A person has to notice the death and relaunch. This is the fifth recorded restart kill in about three days, and no protection was added after the earlier ones.",
+  "other_causes": [
+    "Final review is not checkpointed, so a kill during it loses the verifier run and the work has to be retried.",
+    "The urgent job was running when the restart came, so the loss hit priority work."
+  ],
+  "open_hypotheses": [
+    "Whether the retry resumed from the existing candidate or rebuilt from scratch, and what it cost, is not in the fields.",
+    "Whether the restart was a platform reclaim or a resource limit cannot be told from the fields."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Give the drain a tracked custody model. It would record the drain and its in-flight job and stage in the state directory with a heartbeat. A supervisor or the session start hook would check on start whether a drain was running and died. If so, it would mark the job interrupted and resume it from its last finished stage, carrying the remaining daily budget forward. It would also restart the drain with its original priority order. A detached hand launch would then no longer be needed. The gates (verifier, test and the others) show 0 disagreements, so this is not a relax or remove case.",
+  "proposed_request": "Make the queue drain survive container restarts. Outcome: if the container restarts and kills a running drain, the next session start detects it with no manual step. It marks the in-flight job interrupted. It resumes that job from its last finished stage (producer, checks or final review) without redoing finished work. It restarts the drain with the remaining daily budget and the original priority order. Record the drain's pid, job, stage and heartbeat in the state directory so the detection does not depend on a person noticing. Acceptance: (1) a test kills a drain mid-job in each of the producer, checks and final-review stages, and the recovery resumes from that stage. (2) A resumed job keeps its original priority. (3) The remaining daily budget is carried forward and not reset. (4) `athena status` shows when a recovery happened and which mode it used. (5) Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1317164,
+    "input_tokens": 2,
+    "output_tokens": 1219
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

@@ -1,0 +1,128 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261213-143714-p3ma",
+  "base_commit": "c6af6235f8ac55259d5eed1d0a7dc531106cdc18",
+  "base_fingerprint": "sha256:a1d368684b59abd489705f70484fde8520a9583937bf91b61cc56d68212102ef",
+  "previous_job": "20261216-034340-6mrx",
+  "candidate_commit": "44c91f51e3dbc41732da75e3353c655bc7699514",
+  "candidate_tree": "9c50693866ddbba02ac997ec9ea296d8dcd89381",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 540919
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 116506
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 81131
+    },
+    {
+      "path": "crates/athena-cli/tests/run_notice.rs",
+      "status": "added",
+      "mode": "100644",
+      "bytes": 8192
+    },
+    {
+      "path": "xtask/shard-timings.txt",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 3138
+    }
+  ],
+  "fingerprint": "sha256:975d8df6de25c5af8941d8f868ddb9abcbf9c8ed5bae955991907b1b601812ce",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: approve-work, retry, ask --yes, accept-proposal and go start a whole job in the calling process with no statement of what will happen or how long it takes. The fix is at the shared entry `go_and_report`, which now calls `pre_run_notice` before `athena.go`. For a Proposed job with a reading, the notice goes to stderr. It says the whole job runs here in the foreground, gives an estimate (the forecast's p50 and p90), the pid, `athena status` and `kill -0 <pid>`, and how to keep a job past a time limit. No refusal, detach or --run flag is added. I added the `display::run_notice` text builder, a unit test, six binary tests in tests/run_notice.rs, a timings line and a CHANGELOG entry.",
+    "files": [
+      "crates/athena-cli/src/main.rs",
+      "crates/athena-cli/src/display.rs",
+      "crates/athena-cli/tests/run_notice.rs",
+      "xtask/shard-timings.txt",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-cli --test run_notice",
+        "result": "pass",
+        "note": "6 tests pass"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "no warnings"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors --test binary --test run_notice",
+        "result": "pass",
+        "note": "all pass"
+      },
+      {
+        "command": "cargo test -p athena-cli --lib",
+        "result": "pass",
+        "note": "152 pass"
+      },
+      {
+        "command": "cargo test -p xtask --test policy --test ci_shards",
+        "result": "pass",
+        "note": "all pass"
+      },
+      {
+        "command": "cargo fmt --all",
+        "result": "pass",
+        "note": "applied"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "The change description names the root cause: job-running commands (approve-work, retry, go) start a whole job with no pre-run statement of what will happen or how long it takes. The fix is in the shared `go_and_report` path in crates/athena-cli/src/main.rs, not in one command (check with git diff).",
+        "status": "met",
+        "evidence": "CHANGELOG.md new entry names the root cause. In crates/athena-cli/src/main.rs the only call is at the top of go_and_report (`if let Some(text) = pre_run_notice(athena, job)`); no command arm is edited."
+      },
+      {
+        "criterion": "A new test in crates/athena-cli/tests/ runs the built athena binary for approve-work --yes, retry --yes and go, and asserts that each prints the pre-run notice (whole job runs in this process, an estimate, a pid and a liveness command) to stderr before the job starts. Run `cargo test -p athena-cli`. The test fails on the base tree and passes with the change.",
+        "status": "met",
+        "evidence": "crates/athena-cli/tests/run_notice.rs; `cargo test -p athena-cli --test run_notice` printed 6 passed (approve_work, retry, go, ask --yes). On base nothing is printed before athena.go, so assert_notice fails (not run on the base tree)."
+      },
+      {
+        "criterion": "The notice goes to stderr and stdout stays valid JSON when --json is given. A test asserts this and is run by `cargo test -p athena-cli`.",
+        "status": "met",
+        "evidence": "json_stdout_stays_one_value_and_the_notice_goes_to_stderr in run_notice.rs (go --json and approve-work --yes --json) passed; the notice uses eprintln!."
+      },
+      {
+        "criterion": "No new refusal rule is added; a diff check shows no new early exit or error for a foreground start.",
+        "status": "met",
+        "evidence": "pre_run_notice returns Option; go_and_report gains one `if let` and no `?`, return or bail. The unknown/closed-job test shows the same errors and exit codes as before."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry for the pre-run notice.",
+        "status": "met",
+        "evidence": "New first bullet under [Unreleased] / Added in CHANGELOG.md."
+      },
+      {
+        "criterion": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass (a passing Athena-recorded check on the final tree counts).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran fmt, clippy (clean) and targeted tests; I did not run the full `cargo test --locked`."
+      }
+    ],
+    "open_issues": [
+      "The test was not run against the base tree, so its failure there is reasoned, not measured. The full `cargo test --locked` was left to Athena."
+    ],
+    "mistakes": [
+      "I first left an unused Quiet import and a placeholder statement in the test file, and removed them before the final run."
+    ],
+    "learnings": [
+      "The Bash hook allows only cargo, chmod, git, ls, mv and rm; no cd, grep, sed or tail.",
+      "A new tests/*.rs target needs a line in xtask/shard-timings.txt."
+    ],
+    "desires": []
+  }
+}

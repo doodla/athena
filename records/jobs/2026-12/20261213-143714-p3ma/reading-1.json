@@ -1,0 +1,139 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261213-143714-p3ma",
+  "n": 1,
+  "at": "2026-12-16T05:43:34.847583011Z",
+  "invocation_seq": 1,
+  "base_commit": "b2e71950b425da0ae8972101d8f2969ced41aa2d",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Show what a long-running command will do before it starts",
+  "summary": "Root cause (jobs 20261102-001719-1fva, 20261213-123530-7zzm): `approve-work`, `retry` and `go` start a whole job in the calling process without saying so, how long it takes, or that a time-limited foreground call will kill it. Fix at the shared entry, `go_and_report` in athena-cli main.rs, so every command that runs a job first prints a notice with the whole-job run, the forecast time (when known), the process id and a liveness command. No refusal rule is added.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the notice printed before a run, not that the code exists."
+    },
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test passing."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix sits at the shared run entry."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person or agent running the athena CLI, who must learn before a run starts that the command runs the whole job in the foreground, for roughly how long, and how to check on it. That reader is the judge of the result.",
+    "Code survey: read crates/athena-cli/src/main.rs. Command::Retry, Command::ApproveWork and Command::Go all end in `go_and_report` (line ~946) or `show_proposal` (line ~1015), which calls `athena.go(job, AcceptedBy::Flag, ...)`. Resolution and reading run first, then `go` runs the job to its end with no output before it. The cause is the missing pre-run notice at that shared point; the `--yes` flag already exists on retry and approve-work. No record or data file is added under crates/, so no AnyRecord or round-trip change is needed.",
+    "Fix the cause at the shared run entry, not per command, so any future command that runs a job gets the notice. The notice goes to stderr so `--json` stdout stays parseable. It gives the process id, the mode (foreground), and a liveness command such as `athena status`. The time estimate uses the reading's forecast wall_time when present and is labelled an estimate.",
+    "Not adopted: detaching by default, a required --run flag, or refusing from a time-limited call. Athena cannot detect a caller's time limit, so a refusal could not work. Giving the information is the preferred route, so no refusal rule is added and no refusal-rate figure applies.",
+    "The 20261102-001719-1fva and 20261213-123530-7zzm candidates changed no files and neither was verified. Nothing is kept from them. Their scoped deliverables (watcher.rs, landing.rs, reading.rs, drain.rs and others) belong to different subjects and are dropped; this job does not touch them.",
+    "No governance file (athena.toml, defaults.toml, workflows) needs to change. CHANGELOG.md gets an entry as the default."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: job-running commands (approve-work, retry, go) start a whole job with no pre-run statement of what will happen or how long it takes. The fix is in the shared `go_and_report` path in crates/athena-cli/src/main.rs, not in one command (check with git diff).",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/ runs the built athena binary for approve-work --yes, retry --yes and go, and asserts that each prints the pre-run notice (whole job runs in this process, an estimate, a pid and a liveness command) to stderr before the job starts. Run `cargo test -p athena-cli`. The test fails on the base tree and passes with the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The notice goes to stderr and stdout stays valid JSON when --json is given. A test asserts this and is run by `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "No new refusal rule is added; a diff check shows no new early exit or error for a foreground start.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry for the pre-run notice.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass (a passing Athena-recorded check on the final tree counts).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/tests/run_notice.rs",
+      "action": "create",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Detaching jobs as background processes by default or adding a --run flag",
+    "Any refusal rule for foreground starts",
+    "Changes to the watcher, landing, reading or drain code scoped by the two earlier jobs",
+    "Editing records/ or docs/decisions.md entries",
+    "Changes to athena.toml, defaults.toml or workflows",
+    "Changing reader prompt files"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.68,
+      "p_verification_passes": 0.62,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.4,
+        "p90": 5.0
+      },
+      "wall_time_s": {
+        "p10": 500.0,
+        "p50": 2000.0,
+        "p90": 4500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.706265664160401,
+      "p_verification_passes": 0.6832797427652733,
+      "p_user_intervenes": 0.06743515850144091,
+      "cost_usd": {
+        "p10": 0.5578657992609479,
+        "p50": 1.5680595,
+        "p90": 6.819582726734204
+      },
+      "wall_time_s": {
+        "p10": 610.4659311946326,
+        "p50": 2246.545976642631,
+        "p90": 4706.437189695764
+      }
+    }
+  },
+  "departures": null
+}
