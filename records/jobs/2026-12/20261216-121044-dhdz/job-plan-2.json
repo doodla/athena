@@ -1,0 +1,481 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-121044-dhdz",
+  "round": 2,
+  "at": "2026-12-16T18:20:54.178459621Z",
+  "invocation_seq": 5,
+  "approach": "Root cause: `go_and_report` (crates/athena-cli/src/main.rs:966) is the one function that `go` (commands.rs:300-304), `ask --yes`, `retry --yes`, `accept-proposal --yes`, `approve-work --yes` (via `show_proposal`, main.rs:1040-1053) and the Enter prompt (`prompt_loop`, main.rs:1032) all pass through. It runs the whole job inside the launching command's own process, so the job's lifetime equals the caller's. The current notice (display.rs:353-362) only advises `nohup`; 7 introspections in 6 jobs show that advice did not prevent the failure.\n\nFix, in that one function: for a Proposed job with a capability reading (the test `pre_run_notice` already makes, main.rs:950-958), the command spawns `athena go <job>` as a worker and returns exit 0 at once. The worker has stdin null, stdout and stderr appended to `<state>/workers/<job>.log`, and the env marker `ATHENA_JOB_WORKER=<user|flag>`. It is started from `/proc/self/exe` on Linux, so a binary replaced during a long read does not break the start (finding 6). Its first act, only for the `go` subcommand and after the git-hook and cargo-shim dispatch (finding 5), is `rustix::process::setsid()`. rustix 1.1.5 is already in Cargo.lock:657, so there is no `unsafe` (workspace `unsafe_code = \"deny\"`, Cargo.toml:59). The parent returns only after `getsid(child) == child`. It prints the notice on stderr and `worker pid N · job ID · log PATH` on stdout.\n\nRound-2 addition (finding 4): the worker writes `athena worker: pid P, session S` first and `athena worker: ended, exit code N` last. A new reader in athena-core, `StateDir::worker_note`, is shown by `athena status` on a Proposed job that no process holds. It appears as a new `JobLine.worker` (and `JobTrace.worker`), next to the `hold` and `set_aside` notes, so a worker refused before it dispatches reads `proposed · worker ended, exit code 1: error: ... (log PATH)` and not a bare `proposed`.\n\nResumption is not rebuilt: a worker killed after dispatch leaves the job Dispatched with no lock holder, so status shows `interrupted` (status.rs:1112-1117), and `athena retry` and the drain's `interrupted_work` resume it. No refusal rule is added: 0% of past accepted readings are newly refused.",
+  "decisions": [
+    {
+      "choice": "Detach inside `go_and_report`, the shared entry, and only for a job that is Proposed with a capability reading.",
+      "reason": "Every run command reaches `go_and_report` (commands.rs:303, main.rs:1032, main.rs:1052; a Grep of `go_and_report` finds no other caller), so one change covers the class and nothing is special-cased per command. A retry of an interrupted job is a new Proposed job (`go_job` on a Dispatched job only bails with the `athena retry` advice, run/mod.rs:509-527), so resuming a dead worker detaches through the same code. Queued, Blocked, Dispatched, Declined and Closed jobs keep their old outputs (run/mod.rs:479-529).",
+      "rejected": [
+        {
+          "option": "Add `--detach` to each command",
+          "why": "Opt-in has the same weakness as the `nohup` advice that callers did not follow, and it is a per-command workaround."
+        },
+        {
+          "option": "Detach inside `Athena::go` in athena-core",
+          "why": "The drain calls `athena.go` directly (drain.rs:4939, :5004) and is itself the supervised process; detaching there would break its landing and budget accounting."
+        }
+      ]
+    },
+    {
+      "choice": "The worker calls `rustix::process::setsid()` first thing after parsing; the parent spawns it without `process_group`, polls (20 ms, up to 10 s) until `getsid(child) == child` (Errno::PERM counts as established), and returns only then. On Linux the binary is `/proc/self/exe` with `arg0` set to the file name of `Athena.athena_bin`; elsewhere it is `athena_bin` if that path exists, else `wiring::installed_binary()` (wiring.rs:63). A pure `worker_binary(athena_bin, is_linux, exists, installed)` holds that policy.",
+      "reason": "Answers finding 6. `athena_bin` is `std::env::current_exe()` (wiring.rs:178). On Linux a replaced file makes that path end in ` (deleted)`, which cannot be run, and `ask --yes` can wait minutes on the reader while a rebuild lands. `/proc/self/exe` still names the running image. Rust's std has no setsid, and `Command::process_group(0)` makes the child a group leader, after which setsid fails with EPERM. So the existing `wiring::spawn_detached` (wiring.rs:70-104: own group, not own session) cannot be reused as it is and stays untouched for drain-restart. rustix gives a safe setsid and getsid, so no `unsafe` and no `pre_exec` is needed, and the lock already lists rustix 1.1.5 (buy-first). Waiting for the session id closes the window in which a kill of the caller's group could still reach the worker. An early child exit or a timeout kills and reaps the child and returns an error naming `--foreground`; nothing was dispatched, so the job stays proposed. The parent keeps no reaper thread: it exits at once and init adopts the worker.",
+      "rejected": [
+        {
+          "option": "libc `pre_exec` with `setsid`",
+          "why": "Needs `unsafe` and a lint allow; procs.rs:40 states its libc calls are the only unsafe code in Athena, and libc is not a cli dependency."
+        },
+        {
+          "option": "Run the util-linux `setsid` binary",
+          "why": "Not present everywhere, and the pid the parent sees is not the worker's."
+        },
+        {
+          "option": "Reuse `spawn_detached` unchanged",
+          "why": "It is a new process group but not a new session, so a hangup or a signal to the caller's session could still reach the job, and criterion 2 asks for a different session."
+        },
+        {
+          "option": "Start the worker from `athena.athena_bin` only",
+          "why": "Fails with ` (deleted)` after a rebuild during a long read (finding 6)."
+        }
+      ]
+    },
+    {
+      "choice": "One pure function `detach_wanted(foreground, json, in_worker, nested, scratch_dir_set) -> !foreground && !json && !in_worker && (!nested || scratch_dir_set)` in commands.rs. It is fed by two process-wide settings that `main` sets once after parsing: `FOREGROUND` (the new global `--foreground` flag) and `WORKER` (`Option<AcceptedBy>`, set only when the subcommand is `Go` and the marker parses).",
+      "reason": "`--json` keeps its existing single-value output (main.rs:986-998 prints the final state, which a detached start does not have), as the accepted reading says. Under the nested marker the state is a throwaway copy per process unless `ATHENA_SCRATCH_DIR` names a persistent directory (nested.rs:24-45), so a second process would not see the job; a producer's own nested `go` inside a job's checks stays synchronous, as the outer job needs. Statics avoid changing the signature of five commands plus `show_proposal`, `prompt_loop` and `go_and_report`. Because `WORKER` is set only for `Go`, a stray inherited marker cannot change `ask --yes` or any other command (finding 5).",
+      "rejected": [
+        {
+          "option": "A new JSON shape for a detached start",
+          "why": "It would change an output scripts parse, against the reading."
+        },
+        {
+          "option": "Never detach under the nested marker",
+          "why": "The new tests need a deterministic fake-agent run in a real worker, and only the nested scratch fixture gives one; criterion 2 must run the plain `athena go <job>` a user would."
+        },
+        {
+          "option": "A `--detach` opt-in flag so the nested tests stay in-process",
+          "why": "It adds surface the reading does not ask for and tests an opt-in, not the default that the cause requires."
+        }
+      ]
+    },
+    {
+      "choice": "Carry the original `AcceptedBy` to the worker as the value of `ATHENA_JOB_WORKER` (`user` or `flag`). `main` reads it only after the git-hook and cargo-shim dispatch (main.rs:633-638) and only when the parsed subcommand is `Go`. In that case it calls `become_session_leader()` (a failure is printed, not fatal), prints `athena worker: pid P, session S` on stderr, and after `run` and the error print prints `athena worker: ended, exit code N`. `go_and_report` uses `commands::worker()` in place of its `accepted_by` argument.",
+      "reason": "Answers finding 5. `main` checks the binary name first: `pre-commit` and `commit-msg` run as git hooks and `cargo` runs the slot shim (main.rs:633-638), and children of the worker that do not clear their environment inherit the marker (git commits whose hooks link to this binary, binary.rs:16-23). All of those return before the worker code, and a stray marker on any subcommand other than `go` is ignored. `go` records `accepted_by`, and `Flag` is treated differently (run/mod.rs:1089 returns a reread for a non-Flag caller; `commands::go` hard-codes `AcceptedBy::User`, commands.rs:303), so a worker started by `ask --yes` must stay `Flag`. Agents and checks start from an empty environment (athena-agent/src/env.rs:3-16; claude.rs:69 `env_clear`), so a producer's nested `athena` never sees the marker. Removing the variable instead is not possible: `std::env::remove_var` is `unsafe` in edition 2024 (Cargo.toml:21) and unsafe code is denied.",
+      "rejected": [
+        {
+          "option": "A hidden `--worker` flag on `go`",
+          "why": "`commands::go` would need an accepted-by argument and a signature change, for a marker the env carries without touching any command."
+        },
+        {
+          "option": "Run the worker code at the top of `main`",
+          "why": "Hook and shim processes inheriting the marker would call setsid and print worker lines."
+        }
+      ]
+    },
+    {
+      "choice": "Show a worker that ended before it dispatched, in the status reader (option (a) of finding 4). In athena-core add to state.rs the constants `WORKER_START` (`athena worker: pid `) and `WORKER_END` (`athena worker: ended, exit code `), `StateDir::worker_log(job)` (`<root>/workers/<job>.log`) and `StateDir::worker_note(job) -> Option<String>`. `worker_note` reads the last 64 KiB of the log. It gives `Some(\"worker ended, exit code N[: <last error: line, at most 160 chars>] (log PATH)\")` only when the last worker marker in the log is an end line, and `None` for no log, an unreadable log, a start line last (a live or killed worker) and an empty tail; it never errors. In status.rs add `JobLine.worker: Option<String>` and `JobTrace.worker: Option<String>` (both `skip_serializing_if = \"Option::is_none\"`). They are set only when the state name is `proposed` and `!worked_on(job)`, as `hold` is set for a proposed job at status.rs:1159-1161. display.rs shows the note in `plan_suffix` and in `trace`. The CLI uses `worker_log` for the path it prints, so one function names the file for the writer and the reader.",
+      "reason": "Answers finding 4. `go_job` and `dispatch` refuse or return before the job is Dispatched: kill switch (run/mod.rs:468), a failed tip read or records load (:470-471), the paused-line bail (:1062-1064), a reread (:1072-1090; it calls the reader model), the low-disk holds (:1120-1132), the budget preflight (:1145). The parent has already exited 0, and `state_name` (status.rs:1112-1117) distinguishes running from interrupted only for a Dispatched job, so a refused worker would show as plain `proposed` forever. A reader that looks at the worker's own end line is permanent and answers at any time later, including for a reread, which a bounded wait in the parent cannot (a model call takes longer than any bound that still lets the command return at once). It follows the existing pattern of a state-directory file shown on a proposed job's status line (`hold`, `set_aside`). status.rs and state.rs are in `crates/` and are named here because only the status reader can tell `proposed, waiting` from `proposed, worker gone`. The CLI cannot do it from commands.rs alone: under the nested marker `athena status` opens the real repository, not the scratch copy (wiring.rs:180-182 acts only when `writes`; `status` calls `open(false)`, commands.rs:483), and `JobLine` is a core type.",
+      "rejected": [
+        {
+          "option": "Option (b): the parent waits, with a bound, until the worker holds the job Dispatched or exits, and passes the worker's exit code on",
+          "why": "It makes the return depend on pre-dispatch work, which includes a reader call for a reread (several seconds to minutes), so the command no longer returns at once, and past the bound the caller is blind again. It also shows nothing to a later `athena status`."
+        },
+        {
+          "option": "Put the note into the existing `hold` field",
+          "why": "`JobLine.hold` is documented as the disk-space hold of a proposed or interrupted job (status.rs:94-99), and display.rs:1083-1089 adds `(still queued)`; a worker note has a different meaning, so a new field is used."
+        },
+        {
+          "option": "A pid-liveness check for a start line with no end line (to flag a worker killed before dispatch)",
+          "why": "There is a short window between the worker's start line and its lock, so the check would give false alarms; the killed-before-dispatch case is left as a stated limit (risks)."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed stage `go_and_report`, plus the new worker-mode lines in `main` and the status reader, one line each (the job is Proposed with a capability reading unless noted). (1) Detach succeeds: new code in `go_and_report` (main.rs:966) prints the notice on stderr and `worker pid N · job ID · log PATH` on stdout and returns 0; the job is `proposed` until the worker's `athena.go` takes the job lock (run/mod.rs:475) and dispatches; `athena status` then reads it as `running` through `worked_on` (status.rs:1105-1114). (2) Pre-flight refusal, kill switch on (`refuse_if_stopped`, lib.rs:301) or the job lock already held (`job_lock_held`, state.rs:171; the message of run/mod.rs:476): Err, main.rs:653-655 prints `error: ...` and exits 1; no worker started; the job stays `proposed`; read next by the user. (3) Spawn error, child exit before its session exists, or no session within 10 s: `spawn_worker` kills and reaps the child and returns Err naming the log and `--foreground`; exit 1; the job stays `proposed`; the user runs `athena go <job>` or `--foreground`. (4) Worker finishes and closes the job (the `GoResult::Finished` arm, main.rs:986-1001): records are committed as today and the log ends `athena worker: ended, exit code N` (N from `finished_code`, main.rs:933); read next by `athena status` (a closed state, no worker note) and the records. (5) Worker gets `Reread` (stale reading, main.rs:973-985; stdin is null so `prompt_loop` is not reached): the reading and follow-up go to the log, exit 2, the job stays `proposed` with the new reading; `athena status` shows `proposed · worker ended, exit code 2 (log PATH)` through `worker_note`; the user runs `athena go` again. (6) Worker Err before dispatch (kill switch set after the parent returned, run/mod.rs:468; tip or records errors, :470-471; paused line, :1062-1064; low-disk hold, :1120-1132; budget preflight, :1145): `error: ...` and `ended, exit code 1` are in the log; the job stays `proposed` (a disk hold also shows through `hold`, status.rs:1160); `athena status` shows `proposed · worker ended, exit code 1: error: ... (log PATH)`; the user fixes the cause and runs `athena go <job>`. (6b) Worker Err after dispatch: core leaves the job failed, held or interrupted as today, state is no longer `proposed`, so no worker note; read next by `athena status` and the drain's steward. (7) Worker killed (SIGKILL, container reclaim) after dispatch: no end line; the OS frees the job lock; the job stays Dispatched; `athena status` shows `interrupted` (status.rs:1115) and `athena retry <job>` (run/mod.rs:524-526) resumes it, as does the drain through `steward::interrupted_work`, all unchanged. Killed before dispatch: the job stays `proposed` with no note, and `athena go <job>` is safe because nothing was dispatched (stated limit). (8) `--foreground`, `--json`, worker mode, or nested with no scratch directory: the old in-process path with its old outputs and exit codes (the foreground notice is not printed in worker mode). (9) Job not Proposed or unknown: `proposed_run` returns None and the old path runs unchanged (Queued reread, Blocked landing retry, Dispatched, Declined and Closed bail at run/mod.rs:479-529). (10) A hold exit cannot happen in this stage: holds are decided inside `athena.go`, which runs in the worker, so they surface as (4) or (6). (11) `worker_note` exits: no log, unreadable log, start line last or empty tail give None (status prints no note); end line last gives the note; it never returns an error, so `athena status` cannot fail because of a log.",
+      "reason": "One line per exit is required for a changed core flow. Each exit leaves a state that a reader already understands (job lock, records, `state_name`) or that the new `worker_note` reader makes visible, so no other reader changes.",
+      "rejected": [
+        {
+          "option": "Make the parent wait for the worker's first record before returning",
+          "why": "It would make the return depend on a model call or a checks run, which is the foreground behavior the cause removes."
+        }
+      ]
+    },
+    {
+      "choice": "Keep the three existing files outside the reading's deliverable list, each with the least edit, and add `xtask/shard-timings.txt` with a larger estimate. (a) tests/run_notice.rs: one line in `nested()` (:65-75) adding `--foreground`, so its six tests keep testing the foreground notice (its `assert_notice` asserts `runs the whole job`, `in this process, in the foreground` and `(pid N)`, :91-122, and each test expects a synchronous `go`). The detached notice is asserted in detach.rs. (b) tests/binary.rs: `--foreground` added to the two nested `go` calls (:169, :220), which assert exit status and `FAKE-CHANGE.md` right after `go` returns (:177-181, :221-238). (c) xtask/shard-timings.txt: one line `athena-cli --test detach 40.00` (an estimate, larger than run_notice's 25.00 at line 38, because detach.rs runs about nine nested job runs and waits on workers), because `checked_in_timings_cover_every_workspace_test_unit` (xtask/tests/ci_shards.rs:411-421) requires every workspace test target to be timed and cargo discovers the listed deliverable `tests/detach.rs` as a target.",
+      "reason": "Answers findings 1, 2, 3 and 8. Each edit is forced by criterion 7 (`cargo test --locked` passes) and the listed deliverable's behavior change; no smaller edit keeps the suite green. The reading lists the deliverables but the producer brief asks for tests broken outside them to be named and planned.",
+      "rejected": [
+        {
+          "option": "Make nested runs with a scratch directory never detach, so run_notice.rs and binary.rs need no edit",
+          "why": "The new test would then need an opt-in knob and would not run the plain default a user gets, so it would not show the cause is fixed."
+        },
+        {
+          "option": "Fold the six run_notice tests into detach.rs and delete run_notice.rs",
+          "why": "A bigger change to a file outside the list than one line."
+        },
+        {
+          "option": "Keep 15.00 for the new target",
+          "why": "It is below run_notice.rs's 25.00 for a file with fewer nested runs; the value is an estimate either way and only has to be present and positive."
+        }
+      ]
+    },
+    {
+      "choice": "Declare `rustix = { version = \"1\", features = [\"process\"] }` directly in crates/athena-cli/Cargo.toml, not in the root `[workspace.dependencies]`, and record that choice in D197.",
+      "reason": "Answers finding 9. Every other dependency in the athena-cli manifest uses `.workspace = true` (Cargo.toml of the crate, lines 15-33), and rustix has no workspace entry (a Grep of Cargo.toml finds it only in Cargo.lock:657, :822, :974). Naming the root Cargo.toml as a deliverable would add one more file outside the reading's list for no behavior; a single use in one crate does not need a shared version. The cost is one manifest line that departs from the convention, and D197 says so and says to move it to the workspace if a second crate needs rustix.",
+      "rejected": [
+        {
+          "option": "Add rustix to `[workspace.dependencies]` and use `rustix.workspace = true`",
+          "why": "Needs the root Cargo.toml, which is not a deliverable; moving it later is a one-line change."
+        }
+      ]
+    },
+    {
+      "choice": "Add no custody record, heartbeat, drain supervisor or refusal rule. Declared share of past accepted readings newly refused: 0%, by construction.",
+      "reason": "The job lock and the registry already identify a dead worker (status.rs:1105-1117, steward `interrupted_work`), and the reading puts a supervisor out of scope. The change gives the caller a job that does not depend on it and refuses no input: no admission, reading or gate code changes (the pre-flight refusals in `go_and_report` repeat checks `athena.go` already makes at run/mod.rs:468 and :475, only earlier), so no refusal_corpus case applies and `cargo test -p athena-core --test refusal_corpus` is not a demonstration here. The worker note is a display line, not a refusal.",
+      "rejected": [
+        {
+          "option": "A heartbeat file for each worker",
+          "why": "Out of scope, and it duplicates the job lock and registry liveness check."
+        }
+      ]
+    },
+    {
+      "choice": "D197 and the CHANGELOG entry name the root cause, the fix site, the 0% share, the limits (including `--json`, nested-without-scratch, a worker killed before dispatch, and the direct rustix declaration) and the tests. D197 states the reversal of the earlier pre-run-notice entry ('no detach by default', CHANGELOG [Unreleased] Added) without the words `Amends`, `Supersedes` or `Superseded by`.",
+      "reason": "`decision_gate` (run/checks.rs) calls `link_problems` for a change to docs/decisions.md, and a statement-opening phrase from `PHRASES` (athena-data/src/decision_links.rs:254-258) with no link in docs/decision-links.toml holds the job. No decision in decision-links.toml governs main.rs or display.rs (a Grep of `run_notice`, `detach` and `go_and_report` in docs/decisions.md and decision-links.toml finds none), so decision-links.toml stays untouched. D197 follows D196, the last entry (docs/decisions.md:5885).",
+      "rejected": [
+        {
+          "option": "Write `Amends D194` and add a link",
+          "why": "D194 concerns the drain's restart tolerance, not this change, and a link needs a third file outside the list."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Add the global `--foreground` flag to `Cli`; after parsing, call `commands::set_foreground` and set the worker (`commands::set_worker`) only when the subcommand is `Go` and the marker parses. In `main`, after the hook and cargo dispatch, for a worker: `become_session_leader()` (failure printed, not fatal), print `athena worker: pid P, session S`; after `run` and the `error:` print, print `athena worker: ended, exit code N` (N is 1 on Err). Replace `pre_run_notice` with `proposed_run(athena, job) -> Option<(JobId, Quantiles)>` (same checks as main.rs:951-958). In `go_and_report`: take `accepted_by` from `commands::worker()` in worker mode; when the job is proposed and `detach_wanted(...)`, run the two pre-flight refusals, call `spawn_worker`, print `run_notice` on stderr and the `worker pid` line on stdout, and return Ok(0); otherwise print `foreground_notice` (not in worker mode) and run as before. Update the exit-code header comment and the `Go` doc comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "The worker helpers: `WORKER_ENV = \"ATHENA_JOB_WORKER\"`, `parse_worker(&str) -> Option<AcceptedBy>` and `worker_marker()`, the `FOREGROUND` and `WORKER` settings with `set_foreground`, `foreground`, `set_worker`, `worker`, the pure `detach_wanted(foreground, json, in_worker, nested, scratch_dir_set)`, the pure `worker_binary(athena_bin, is_linux, exists, installed)`, `become_session_leader()` (rustix setsid) and `spawn_worker(binary, args, cwd, log, accepted_by) -> Result<u32>` (no process group; env marker; stdin null; stdout and stderr appended to the log; waits up to 10 s for `getsid(pid) == pid`, PERM counted as established; kills and reaps the child and errors on early exit or timeout). `commands::go` is unchanged. Unit tests: `detach_wanted_table`, `worker_marker_parses_user_and_flag_and_ignores_other_values`, `worker_binary_prefers_proc_self_exe_on_linux_and_falls_back_elsewhere`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Reword `run_notice(job, worker_pid, log, wall_time)` for the detached worker (own session, outlives the command, estimate, pid, `kill -0`, log path, `athena status`, `athena retry <job>`, the `proposed · worker ended` case, `--foreground`; no `nohup`, no `in the foreground`). Add `foreground_notice(job, pid, wall_time)` keeping the old first three lines and pointing to a run without `--foreground` or `--json`. Show `JobLine.worker` in `plan_suffix` and `JobTrace.worker` in `trace`. Update the run-notice unit test, add `the_foreground_notice_keeps_the_old_caution` and a plan_suffix/trace test for the worker note; add `worker: None` to the three test literals (:2141, :2715, :2807).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "create",
+      "purpose": "Integration tests that run the built binary under the nested and scratch fixture: the four run commands each start a session-leader worker and return at once; a job survives a SIGKILL of the launcher's process group; a worker refused before dispatch shows as ended in status and trace; the status reader's cases (hand-made log, lock held, newer start line, closed job); `--foreground`, worker mode (user and flag, accepted-by kept), `--json`, closed and unknown job, nested without a scratch directory, the kill switch and a marker outside `go` keep their behavior. Holds `wait_for_worker_end(log) -> String` (polls up to 120 s for the end line; panics with the log text on timeout) and a `Workers` drop guard that kills any recorded worker still running (finding 7).",
+      "governance": false,
+      "exists": false
+    },
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "purpose": "Add `WORKER_START` and `WORKER_END` constants, `StateDir::worker_log(job)` and `StateDir::worker_note(job)` (tail read of the log, never an error), a line in the module header naming worker logs, and unit tests (no log, start last, end last, error-line choice, 160-character cut, tail of a large log, a new start line after an end line).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add `JobLine.worker` and `JobTrace.worker` (documented, skipped when None); set them in `scan_jobs` (:1152-1164) and `trace` (:1434) only for state `proposed` with `!worked_on(job)`; add `worker: None` to the `job_line` constructor (:917).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/run_notice.rs",
+      "action": "modify",
+      "purpose": "One line in `nested()` (:65-75): add `--foreground` so its six tests keep testing the foreground notice, which the new default would otherwise detach. Update the module doc to say it covers the foreground notice. Forced by criterion 7 and the new default; no assertion changes. Not on the reading's list (finding 1).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/binary.rs",
+      "action": "modify",
+      "purpose": "Add `--foreground` to the two nested `go` calls (:169 and :220), which expect a synchronous result. Forced by the new default and criterion 7. Not on the reading's list (finding 2).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/Cargo.toml",
+      "action": "modify",
+      "purpose": "Add `rustix = { version = \"1\", features = [\"process\"] }` under `[dependencies]`, declared in the crate (finding 9; recorded in D197).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "Cargo.lock",
+      "action": "modify",
+      "purpose": "Add `\"rustix\"` to the `athena-cli` package's dependency list (cargo writes it; `--locked` must pass afterwards). No other package changes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "xtask/shard-timings.txt",
+      "action": "modify",
+      "purpose": "Add the line `athena-cli --test detach 40.00` (an estimate) in sorted position for the new test target; `checked_in_timings_cover_every_workspace_test_unit` requires it. Forced by the listed deliverable tests/detach.rs. Not on the reading's list (finding 3 and 8).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New item under [Unreleased] / Changed: the root cause (the job's lifetime equals the launching process's), the fix site `go_and_report`, the reversal of the earlier `no detach by default`, 0% newly refused, the status reader for an ended worker, the limits and the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D197 after D196: Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance (read: main.rs `go_and_report`, wiring.rs `spawn_detached`, status.rs `worked_on`, run/mod.rs `go_job`, steward.rs `interrupted_work`; ran: the tests above). It records the direct rustix declaration. Edit no earlier entry; avoid the phrases `amends`, `supersedes`, `superseded by`.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read main.rs:627-658 (`main`), :933-1004 (`finished_code`, `pre_run_notice`, `go_and_report`), commands.rs:300-304, display.rs:351-362 and :2087-2104, state.rs:1-190 and status.rs:1096-1177 and :1391-1444. Confirm the rustix 1.1.5 API in the registry source before using it: `process::setsid`, `process::getsid`, `process::kill_process_group`, `process::test_kill_process`, `Pid::from_raw`, the signal constant and `Errno::PERM`, and that the `process` feature adds no new package.",
+    "crates/athena-cli/Cargo.toml: add `rustix = { version = \"1\", features = [\"process\"] }` under `[dependencies]`. Run `cargo build` once so cargo adds `\"rustix\"` to the athena-cli entry of Cargo.lock; use `--locked` from then on.",
+    "crates/athena-core/src/state.rs: add the `WORKER_START` and `WORKER_END` constants, `worker_log(&JobId)` and `worker_note(&JobId)` (read the last 64 KiB; find the last line that starts with either constant; only an end line gives a note; the note carries the exit code, the last `error: ` line after the preceding start line cut to 160 characters, and the log path; every I/O failure gives None). Add the header line and the unit tests.",
+    "crates/athena-core/src/status.rs: add `JobLine.worker` and `JobTrace.worker` with doc comments (the documented meaning is new: a proposed job whose detached worker ended without dispatching it), set them only when the state name is `proposed` and `!self.worked_on(job.id())` (in `scan_jobs` beside the `hold` assignment, and in `trace`), and add `worker: None` to the `job_line` constructor.",
+    "crates/athena-cli/src/commands.rs: add `WORKER_ENV`, `parse_worker`, `worker_marker`, the `FOREGROUND` and `WORKER` settings and accessors, `detach_wanted`, `worker_binary`, `become_session_leader` and `spawn_worker`, with the three unit tests. `spawn_worker` opens the log for append (creating `workers/`), builds the command with args, `arg0`, cwd (the caller's current directory, so a nested worker finds the same source repository), stdin null, stdout and stderr to the log and `ATHENA_JOB_WORKER=<user|flag>`, does not call `process_group`, spawns, then polls `try_wait()` and `getsid(child)` every 20 ms for up to 10 s; on success it drops the child and returns the pid; on early exit or timeout it kills, waits, and returns an error naming the log and `--foreground`.",
+    "crates/athena-cli/src/display.rs: change `run_notice` to `(job, worker_pid, log: &Path, wall_time)` with the detached wording; add `foreground_notice(job, pid, wall_time)` (old first three lines, last line replaced); show `JobLine.worker` in `plan_suffix` and `JobTrace.worker` in `trace`; update the notice test, add `the_foreground_notice_keeps_the_old_caution` and the worker-note display test, and add `worker: None` to the three test literals.",
+    "crates/athena-cli/src/main.rs: add `#[arg(long, global = true)] foreground: bool` to `Cli` with a doc line. In `main`, after the hook and cargo dispatch and the parse, call `commands::set_foreground`, and when the subcommand is `Go` and `worker_marker()` is set call `commands::set_worker`, `become_session_leader()` and print `athena worker: pid P, session S` (S from `getsid(None)`). Compute the exit code, print the `error:` line, and in worker mode print `athena worker: ended, exit code N` last, using the state.rs constants. Replace `pre_run_notice` with `proposed_run`. In `go_and_report`: `let worker = commands::worker(); let accepted_by = worker.unwrap_or(accepted_by);`. If `proposed_run` is Some and `detach_wanted(foreground(), json, worker.is_some(), nested_marker().is_some(), ATHENA_SCRATCH_DIR set and non-empty)`: `athena.refuse_if_stopped()?`, bail if `athena.state.job_lock_held(&id)` with the run/mod.rs:476 message, then `spawn_worker(worker_binary(&athena.athena_bin, ..), [\"go\", id], current_dir, athena.state.worker_log(&id), accepted_by)`, eprintln `run_notice`, println the `worker pid N · job ID · log PATH` line and return Ok(0). Otherwise, when not in the worker, eprintln `foreground_notice`. Leave the `GoResult` handling unchanged. Update the module's exit-code comment (0 for a detached start) and the `Go` doc comment.",
+    "Write tests/detach.rs: `wait_for_worker_end`, the `Workers` drop guard (kill each recorded worker with no end line via `kill_process_group`, wait up to 5 s), a fixture helper (nested env, tempdir scratch, `ask` to seed a job; `seeded` and `a_failed_job` copied from run_notice.rs; a `scratch_athena` builder as in wiring.rs:189-199), and the tests named in the demonstrations: `every_run_command_starts_a_detached_session_leader_worker_and_returns`, `a_job_survives_the_death_of_its_launcher`, `a_worker_that_ends_before_dispatch_shows_as_ended_in_status`, `status_shows_an_ended_worker_only_for_a_proposed_job_nothing_holds`, `foreground_runs_the_job_in_this_process`, `worker_mode_runs_in_process_and_keeps_the_accepted_by`, `json_closed_and_unknown_jobs_keep_their_outputs`, `nested_without_a_scratch_directory_stays_in_process`, `the_kill_switch_refuses_before_a_worker_starts` and `the_worker_marker_is_ignored_outside_go`.",
+    "Edit tests/run_notice.rs (add `--foreground` once in `nested()`, update the module doc to say it covers the foreground notice) and tests/binary.rs (add `--foreground` to the two nested `go` calls).",
+    "Add `athena-cli --test detach 40.00` to xtask/shard-timings.txt in sorted position (after `athena-cli --test design_surface 3.00`... in alphabetical order: before `athena-cli --test drain`).",
+    "Add the CHANGELOG.md item under [Unreleased] / Changed and append D197 to docs/decisions.md in the existing format. Use no banned words and no email-like text, and none of `amends`, `supersedes`, `superseded by`.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Fix every failure on the final tree and report the result of each."
+  ],
+  "risks": [
+    {
+      "risk": "Detaching protects against a launcher with a time limit or a hangup, not against a whole-container kill.",
+      "mitigation": "This is the stated boundary of the reading: the change does not hide it. A reclaimed container kills the worker too (a session is not a container). The job is then Dispatched with no lock holder, `athena status` shows `interrupted`, and the existing `athena retry` and drain resume it (decision on exits, exit 7). The CHANGELOG and D197 name this limit; a supervisor or custody record stays out of scope."
+    },
+    {
+      "risk": "`go --json` and `ask --yes --json` callers are not detached and keep the old exposure.",
+      "mitigation": "A documented limit in the CHANGELOG and D197, per the accepted reading. The foreground notice, still printed on stderr for `--json`, tells the caller to drop `--json` to detach."
+    },
+    {
+      "risk": "A short window in which the worker is forked but has not yet called setsid, where a kill of the caller's group would reach it.",
+      "mitigation": "The parent returns only after `getsid(pid) == pid`, so the gap is closed before exit 0. If the session is not established within 10 s the parent kills and reaps the child and returns an error naming `--foreground`, with the job still proposed."
+    },
+    {
+      "risk": "The rustix API names or feature set differ from what the plan assumes (`process::setsid`, `process::getsid`, `process::kill_process_group`, `process::test_kill_process`, `Pid::from_raw`, `Signal::KILL`, `Errno::PERM`).",
+      "mitigation": "Step 1 has the producer check the rustix 1.1.5 source for each name and for the Errno to io::Error conversion before using them, and lets cargo update Cargo.lock. If the `process` feature or the call set differs, the producer reports it; no `unsafe` fallback is added."
+    },
+    {
+      "risk": "An error inside the worker is no longer shown to the caller, who got exit 0.",
+      "mitigation": "The parent runs `refuse_if_stopped` and the job-lock probe before spawning, so the two refusals `athena.go` would make first still show at once with exit 1. Every other error appears in the worker log, which the notice names, and now also on `athena status` and `athena status <job>` as `proposed · worker ended, exit code N: <error> (log PATH)` (finding 4), tested end to end with the low-disk refusal and by a hand-made log."
+    },
+    {
+      "risk": "A worker killed before it dispatches (SIGKILL or container reclaim in the first seconds) leaves a `proposed` job with a start line and no end line, so status shows a plain `proposed`.",
+      "mitigation": "A stated limit in the CHANGELOG and D197. Nothing was dispatched, so `athena go <job>` is safe and the state is the same as for a job never started; a pid check would give false alarms in the window between the start line and the job lock, so none is added."
+    },
+    {
+      "risk": "Other existing tests assume a synchronous `go` and break.",
+      "mitigation": "The plan lists each such test (run_notice.rs, binary.rs) and its one-line change; a Grep of the tests that run the binary found no other that runs a job. The producer runs the full `cargo test --locked`."
+    },
+    {
+      "risk": "The detach tests are timing-sensitive on a loaded CI runner, and a test that fails early could leave a worker running in its own session, beyond the reach of a timeout kill of the test's process group (finding 7).",
+      "mitigation": "Tests poll with a 120 s ceiling and print the log on failure; the existing nested fake runs take seconds. A `Workers` drop guard, declared after the tempdirs so it drops first, SIGKILLs the process group of each recorded worker whose log has no end line (the worker is its own group leader) and waits up to 5 s for it to go; it also kills the launcher group of the survival test. A worker that already ended is not signalled, so a reused pid is not hit."
+    },
+    {
+      "risk": "Worker logs accumulate in `<state>/workers/`.",
+      "mitigation": "The log is a plain file in the state directory, appended per run and small; the state directory's header says it holds what lives on one machine while work runs. No cleanup rule is added; the CHANGELOG names the file and its path."
+    },
+    {
+      "risk": "Starting the worker through `/proc/self/exe` makes `current_exe()` inside the worker resolve to the real image path, and `arg0` differs from the exec path.",
+      "mitigation": "The worker's `athena_bin` is used by the same code that used it before and points at the same binary; `arg0` is set to the file name of `athena_bin` so `name` in `main` and clap's usage text read `athena`. Every detach test starts a worker this way, so a break fails them."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`go_and_report` runs the job in the caller's process (now: detaches for a Proposed job)",
+      "dependent": "crates/athena-cli/src/main.rs `go_and_report` callers: commands.rs:303 (`go`), main.rs:1052 (`show_proposal`, reached by `ask --yes`, `retry --yes`, `accept-proposal --yes`, `approve-work --yes`, main.rs:1077-1105), main.rs:1032 (`prompt_loop`, the Enter prompt); modes json, --yes, terminal",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach every_run_command_starts_a_detached_session_leader_worker_and_returns (go, ask --yes, retry --yes, approve-work --yes). accept-proposal --yes shares `show_proposal` with those; the Enter prompt returns the same function's exit 0 and is covered by the `detach_wanted` table in `cargo test -p athena-cli --bin athena detach_wanted`, because no test drives a terminal (the guards at main.rs:976 and :1065 keep every test non-terminal).",
+      "reason": null
+    },
+    {
+      "name": "`run_notice` wording and the synchronous nested `go`",
+      "dependent": "crates/athena-cli/tests/run_notice.rs: six tests (:149-239) and `assert_notice` (:91-122), which assert `in this process, in the foreground` and a synchronous `go` under the nested scratch env",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test run_notice, with `--foreground` added once in `nested()`; the foreground notice keeps the asserted lines.",
+      "reason": null
+    },
+    {
+      "name": "synchronous nested `go` with ATHENA_SCRATCH_DIR",
+      "dependent": "crates/athena-cli/tests/binary.rs `nested_ask_and_go` (:193-239, `go` at :220) and `the_simulated_free_space_reaches_the_nested_run_when_a_minimum_is_set` (:149-182, `go` at :169, asserts the low-disk refusal text in the command's own output)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test binary, with `--foreground` added to both `go` calls. A Grep of the other tests that run the binary (reconcile.rs:153, review.rs:165, proposals.rs:265, lifecycle.rs:2788, retry.rs:1073) shows none runs a job: they run help, status, hold, release or audit, or remove ATHENA_SCRATCH_DIR.",
+      "reason": null
+    },
+    {
+      "name": "`display::run_notice` signature and text",
+      "dependent": "crates/athena-cli/src/display.rs unit test `the_run_notice_says_what_runs_for_how_long_and_how_to_check` (:2087-2104) and its one caller `pre_run_notice` (main.rs:959)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib the_run_notice (updated) and the_foreground_notice (new).",
+      "reason": null
+    },
+    {
+      "name": "the shared run path `Athena::go`",
+      "dependent": "crates/athena-cli/src/drain.rs:4939 and :5004 (`self.athena.go`, `go_with_stages`), and the `drain` and `drain-restart` commands (commands.rs:341-460)",
+      "kind": "code",
+      "test": null,
+      "reason": "The drain calls `Athena::go` and `go_with_stages` directly, not `go_and_report` (a Grep of `go_and_report` finds only main.rs:966, :1032, :1052 and commands.rs:303). The drain is itself the supervised process and runs jobs inline, so its landing, budget and in-flight rows are unchanged. `spawn_detached` (wiring.rs:70), used by drain-restart (drain.rs:4534), is not edited."
+    },
+    {
+      "name": "running or interrupted classification of a Dispatched job, and the job lock",
+      "dependent": "crates/athena-core/src/status.rs:1096-1118 (`running`, `worked_on`, `state_name`), crates/athena-core/src/steward.rs `interrupted_work` and `leftover_row_outcome` (:529-545), run/mod.rs:475 (`try_lock_job`) and :509-527 (Dispatched bail)",
+      "kind": "code",
+      "test": "The worker runs `athena.go` as a foreground run does, so it takes the job lock (run/mod.rs:475) and a live worker reads `running`, a dead one `interrupted`, with no edit to those functions. Covered by the criterion 3 test (`a_job_survives_the_death_of_its_launcher`), the existing status.rs tests, and tests/drain.rs `a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried`.",
+      "reason": null
+    },
+    {
+      "name": "the new env variable `ATHENA_JOB_WORKER`",
+      "dependent": "crates/athena-agent/src/env.rs:3-16 (the environment given to agents and checks) and claude.rs:69 (`env_clear`); main.rs:633-638 (git-hook and cargo-shim dispatch before any worker code); git hooks linked to this binary (binary.rs:16-23)",
+      "kind": "code",
+      "test": null,
+      "reason": "An agent or check starts from an empty environment plus an explicit list, so the marker never reaches a producer's nested `athena`. A hook or shim process that does inherit it returns at main.rs:633-638 before the marker is read, and `WORKER` is set only when the parsed subcommand is `go`, so a stray marker on `ask`, `status` or any other command is ignored. Covered by the `worker_marker` unit tests and the detach.rs test `the_worker_marker_is_ignored_outside_go`."
+    },
+    {
+      "name": "the new file `<state>/workers/<job>.log`",
+      "dependent": "crates/athena-core/src/state.rs (the state directory layout, header :1-5; the one enumeration of the state root is `read_dir(self.root.join(\"jobs\"))` at :269) and the disk and cleanup code that scans it; a Grep of `workers` in crates/ finds no existing use of the name",
+      "kind": "code",
+      "test": null,
+      "reason": "No code enumerates the state directory's entries to a fixed list, so a `workers` directory is not read by cleanup, disk or snapshot code. The log is a plain file under the state directory, not a record, so records validation (`check_record_file`, `AnyRecord`) has no case for it. It lies outside the job's own directory, which closing removes, so the reader can still show an ended worker. It is kept after the job ends and is small; no cleanup rule reads it. The state.rs unit tests cover the reader."
+    },
+    {
+      "name": "new `JobLine.worker` and `JobTrace.worker` fields (finding 4)",
+      "dependent": "crates/athena-core/src/status.rs (`JobLine`, `JobTrace`, `scan_jobs` :1134-1177, `trace` :1391-1444) and crates/athena-cli/src/display.rs (`plan_suffix` :1073-1100, `trace` :1848, test literals at :2141, :2715, :2807); `athena status --json`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (criterion 3 tests (b) and (c)); cargo test -p athena-core state (the `worker_note` unit tests); cargo test -p athena-cli --lib (the display tests with the new field).",
+      "reason": "Both fields are `skip_serializing_if = \"Option::is_none\"`, so `athena status --json` is unchanged unless a proposed job has an ended worker. A Grep of `JobLine` and `JobTrace` outside status.rs finds only display.rs; `drain::JobLine` (drain.rs:1245) is a different type with its own literals. The three display.rs test literals and the two status.rs constructors (status.rs:917 and :1434) gain `worker: None`; the drain's steward and `interrupted_work` read records, not these lines. The note shows only for state `proposed` with no live holder, so the existing `hold` and `set_aside` lines for proposed jobs are unchanged and add to it."
+    },
+    {
+      "name": "the accepted-by and records a detached job writes",
+      "dependent": "crates/athena-data/src/records.rs (`AcceptedBy`, job record field `accepted_by`, :645) and the records the run writes",
+      "kind": "code",
+      "test": "The worker runs `Athena::go` with the same `AcceptedBy` carried through the marker, so the records have the same shape; checked by the detach.rs test (c) of criterion 4, which reads `accepted_by` from the scratch records.",
+      "reason": null
+    },
+    {
+      "name": "a global `--foreground` flag",
+      "dependent": "crates/athena-cli/tests/retry.rs `the_retry_command_takes_a_job_and_the_same_options_as_ask` (:1070-1092) and other help tests; `athena --help` of every subcommand",
+      "kind": "code",
+      "test": null,
+      "reason": "The help tests assert that `--yes` and `--json` appear; a global flag adds a line without removing one. The flag is declared once on `Cli` with `global = true`, so every subcommand accepts it and only the run commands read it."
+    },
+    {
+      "name": "the set of workspace test targets (new `detach` target)",
+      "dependent": "xtask/tests/ci_shards.rs:411-421 (`checked_in_timings_cover_every_workspace_test_unit`) and :194 (`oracle_matches_files_on_disk`) over xtask/shard-timings.txt",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test ci_shards, after step 10 adds `athena-cli --test detach 40.00` (an estimate, as the file's other values are).",
+      "reason": null
+    },
+    {
+      "name": "a new direct dependency `rustix` (version 1, feature `process`), declared in the crate manifest and not in the workspace table",
+      "dependent": "Cargo.lock, crates/athena-cli/Cargo.toml and the `--locked` checks (fmt, clippy, test); the CI cache-key scan `athena_bin_keys_cover_every_compiled_in_file` (xtask/tests/policy.rs:1024-1038), which already includes every crates/*/Cargo.toml",
+      "kind": "rule",
+      "test": "cargo test --locked and cargo clippy --all-targets --locked -- -D warnings.",
+      "reason": "rustix 1.1.5 is already locked (Cargo.lock:657) with bitflags, errno, libc, linux-raw-sys and windows-sys, so only the athena-cli package entry gains `\"rustix\"`; the `process` feature takes no further package. The version is declared in the athena-cli manifest, so the root Cargo.toml and its `[workspace.dependencies]` are untouched (a Grep of the xtask tests finds no rule that requires `.workspace = true`). If cargo reports otherwise, the producer reports it."
+    },
+    {
+      "name": "the decision log gate for a change to docs/decisions.md",
+      "dependent": "docs/decisions.md and docs/decision-links.toml: `decision_gate` and `link_problems` (crates/athena-core/src/run/checks.rs, athena-data/src/decision_links.rs:254-258)",
+      "kind": "rule",
+      "test": "cargo test -p xtask and cargo test -p athena-data decision_links.",
+      "reason": "D197 uses none of the phrases `superseded by`, `supersedes` or `amends`, so the gate requires no link and docs/decision-links.toml stays unchanged; no existing entry is edited."
+    },
+    {
+      "name": "the binary the worker is started from (finding 6)",
+      "dependent": "crates/athena-cli/src/wiring.rs:178 (`athena_bin` = `current_exe`), wiring.rs:63 (`installed_binary`), and the users of `Athena.athena_bin`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --bin athena worker_binary (policy with an injected `exists`); every detach.rs test starts a real worker through `/proc/self/exe`.",
+      "reason": "`Athena.athena_bin` is left as it is for its other users; only `spawn_worker` picks `/proc/self/exe` on Linux, or `athena_bin` when it exists, else `installed_binary()`. `spawn_detached` and drain-restart (drain.rs:4520-4543) keep using `installed_binary()` unchanged."
+    },
+    {
+      "name": "prose that says a job runs in the foreground",
+      "dependent": "README.md:90 (`athena go <job>` runs a proposed job) and docs/design/athena-v0.md:152 (`A job runs in the foreground`)",
+      "kind": "rule",
+      "test": null,
+      "reason": "README:90 stays true (the command still runs the proposed job, now in a worker). docs/design/athena-v0.md:152 is historical design text that no code or check reads (a Grep of `foreground` finds it in code only in display.rs and run_notice.rs). Both are left as written, and D197 and the CHANGELOG record the change; updating README is a follow-up outside the listed files."
+    },
+    {
+      "name": "the earlier decision not to detach by default",
+      "dependent": "the earlier CHANGELOG [Unreleased] item for the pre-run notice, which says `no detach by default`",
+      "kind": "rule",
+      "test": null,
+      "reason": "Prose only; no code or check reads it. The new CHANGELOG item and D197 state that this change reverses that choice and why (the notice alone did not prevent the failure, 7 introspections in 6 jobs); the earlier item keeps its text as the record of what that change did."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The detach site is `go_and_report` in main.rs and the helpers it calls in commands.rs; `Command::Go`, `show_proposal`, `prompt_loop` and the per-command handlers carry no detach logic of their own. The CHANGELOG entry and D197 state the root cause in one sentence: the job runs inside the launching command's process, so its lifetime equals the caller's. Also run `cargo test -p athena-cli --bin athena detach_wanted` (the policy as a table: foreground, json, in-worker, nested with and without a scratch directory), `cargo test -p athena-cli --bin athena worker_marker` (the `ATHENA_JOB_WORKER` parser) and `cargo test -p athena-cli --bin athena worker_binary` (the binary-path policy).",
+      "command": "git diff -- crates/athena-cli/src/main.rs crates/athena-cli/src/commands.rs CHANGELOG.md docs/decisions.md",
+      "observes": "One detach site shared by go, ask --yes, retry --yes, approve-work --yes, accept-proposal --yes and the Enter prompt; the root cause named in the change description; the policy tables pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "For each of `go <job>`, `ask <text> --yes`, `retry <failed job> --yes` and `approve-work <item> --yes` (fixtures copied from run_notice.rs `seeded` and `a_failed_job`), run the built binary under ATHENA_NESTED plus a tempdir ATHENA_SCRATCH_DIR and time it. Assert exit 0, stdout holds `worker pid <N>` and the job id, and stderr holds the detached notice once, with the same pid, the log path, `athena status`, `athena retry <job>` and `detached worker`, and without `in the foreground` or `nohup`. Then poll the log (120 s ceiling) for `athena worker: pid <P>, session <S>` and `athena worker: ended, exit code 0`. Assert P == N, S == P, and S != `rustix::process::getsid(None)` of the test process.",
+      "command": "cargo test -p athena-cli --test detach every_run_command_starts_a_detached_session_leader_worker_and_returns",
+      "observes": "Each command returns at once with the job id and a worker pid; the worker is a session leader in a session other than the caller's; the job runs to its end in it.",
+      "fails_without": "On the base commit `go` runs the job in the foreground: it prints no `worker pid` line and creates no `workers/<job>.log`, so the first assertion fails. If `go_and_report` stopped re-launching, or only `go` and not `retry --yes` and `approve-work --yes` did, the table cases fail. If the worker skipped `setsid`, the parent's `getsid` wait would time out and the command would exit 1; if the parent did not wait, the session assertion S == P would race. If the worker were started from a deleted `current_exe` path the start would fail; every detach test starts through `/proc/self/exe`, so a broken exec through it fails all of them.",
+      "seam": "Production entry point: the built binary `athena <go|ask --yes|retry --yes|approve-work --yes>` (`env!(\"CARGO_BIN_EXE_athena\")`), main() -> run() -> commands::* -> `go_and_report` (main.rs:966). Guards and preconditions: the job is Proposed with a capability reading; not --json, not worker mode, no --foreground; the kill switch is off and the job lock is free. Fixture: `Fixture::new()` from tests/common/mod.rs (exists) plus env ATHENA_NESTED=<job id> and ATHENA_SCRATCH_DIR=<tempdir>, which makes `wiring::open` (wiring.rs:180-200, exists) build `FakeAgentDriver::deterministic` over the scratch repo; the worker inherits the env and reuses the scratch repo (nested.rs:26-45, exists). Only the model is faked; the detach, the job run and the records are real. A `Workers` drop guard (added in step 8, finding 7) records every `worker pid` the test sees, and on drop kills each worker whose log has no end line with `rustix::process::kill_process_group(pid, SIGKILL)` and waits up to 5 s for the process to go; it is declared after the tempdirs so it drops first. `wait_for_worker_end` only reads the log."
+    },
+    {
+      "criterion": 3,
+      "method": "(a) `a_job_survives_the_death_of_its_launcher`: start `sh -c '\"$0\" go \"$1\" > \"$2\" 2>&1; exec sleep 600' <athena> <job> <outfile>` as the launcher in its own process group (`CommandExt::process_group(0)`) with the nested and scratch env. Wait until the outfile holds `worker pid <N>` (the command has returned) and the log holds the `session` line. Assert the worker's process group differs from the launcher's. Kill the launcher's whole group with `rustix::process::kill_process_group(launcher pid, SIGKILL)` and reap it. Wait (120 s ceiling) for the log's end line; assert `scratch/repo/FAKE-CHANGE.md` exists, the scratch git log holds `Athena-Verified-Content` (as binary.rs:230-238 asserts), and `Records::load` over `Git::at(scratch/repo)` shows the job in a closed state (not Dispatched). (b) `a_worker_that_ends_before_dispatch_shows_as_ended_in_status` (finding 4): fixture `Fixture::with_config(&with_min_free_gb(&test_config(), 10))` with `ATHENA_FREE_BYTES=9000000000` (tests/common/mod.rs:73, :131; binary.rs:149-181 uses the same pair). Detached `go` returns 0; wait for `ended, exit code 1`; build an `Athena` over the scratch (`Git::at(scratch/repo)`, `StateDir::new(scratch/state)`, `FakeAgentDriver::deterministic()`, `wiring::capabilities()`, as wiring.rs:189-199 does) and assert `status()` lists the job as `proposed` (not `running`) with `worker` containing `exit code 1`, `low disk` and the log path, and `trace(job).worker` the same. (c) `status_shows_an_ended_worker_only_for_a_proposed_job_nothing_holds`: with `Fixture::athena` and an idle scenario, `ask` a proposed job, write a hand-made log (start line, `error: the paused line ...`, end line `exit code 1`) at `athena.state.worker_log(&job)`. Assert the note carries the error line, then that it is absent while `athena.state.try_lock_job` is held, absent after a new start line is appended, and absent for a closed job (from the `a_failed_job` pattern). The pure parser cases (no log, start last, end last, error-line choice, 160-character cut, 64 KiB tail) are unit tests in state.rs.",
+      "command": "cargo test -p athena-cli --test detach -- a_job_survives_the_death_of_its_launcher a_worker_that_ends_before_dispatch_shows_as_ended_in_status status_shows_an_ended_worker_only_for_a_proposed_job_nothing_holds",
+      "observes": "After the launcher and its process group are killed, the worker finishes and the job reaches a closing record and a landing; it is not left dispatched with no process. A worker that ended before dispatching is reported by the status reader with its exit code and last error, and is not shown as running.",
+      "fails_without": "On the base commit the job runs inside the `athena` child of the launcher: the output file never holds `worker pid` and no worker log appears, so the first test fails at its first wait. A worker left in the launcher's session or group would die with the group kill, leaving the job dispatched with no `FAKE-CHANGE.md` and no end line. Without `worker_note`, `JobLine.worker` stays None and the second and third tests fail on the missing note, so a worker refused before dispatch would show as a bare `proposed`.",
+      "seam": "Same production entry and nested-scratch fixture as criterion 2 (exists). The launcher is a real `sh` process started by the test, and the kill is a real SIGKILL to its group; nothing stands in for Athena's logic. For (b) the worker is the real binary run in the scratch fixture; the reader under test is the production `Athena::status`/`trace` over the scratch repo and state, built with the production wiring pieces, and the refusal comes from the real disk gate (run/mod.rs:1120). For (c) the log is written by hand because the log file is the interface between the worker and the reader; the reader is production code. The `Workers` drop guard of criterion 2 also kills the launcher group and any worker still running. Resuming a worker that is itself killed after dispatch is the existing interrupted-job path (status.rs:1112-1117, steward `interrupted_work`, covered by tests/drain.rs `a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried` and tests/retry.rs) and is not retested. `worker_note`, `JobLine.worker` and `JobTrace.worker` are added by steps 3 and 4; the test file by step 8."
+    },
+    {
+      "criterion": 4,
+      "method": "Tests in detach.rs, nested and scratch fixture: (a) `foreground_runs_the_job_in_this_process`: `go <job> --foreground` has `FAKE-CHANGE.md` when the command returns, `<state>/workers` does not exist, stderr has the foreground notice. (b)(c) `worker_mode_runs_in_process_and_keeps_the_accepted_by`: `ATHENA_JOB_WORKER=user athena go <job>` run directly runs in-process, prints the finished text, no `worker pid` line, and no new worker log; with `ATHENA_JOB_WORKER=flag` the job record's `accepted_by`, read from the committed scratch records (`Records::load` on `Git::at(scratch/repo)`, as main.rs:951-955 does), is the flag kind; the detached case from `ask --yes` also records the flag kind. (d)(e) `json_closed_and_unknown_jobs_keep_their_outputs`: `go <job> --json` prints one JSON value with `job` and `state` and no `worker pid`, stderr holds the foreground notice; `go <closed job>` and `go <unknown id>` give the same errors as before (`already closed`, run/mod.rs:528) and no worker log. (f) `nested_without_a_scratch_directory_stays_in_process`: `ask <text> --yes` with ATHENA_NESTED and no ATHENA_SCRATCH_DIR exits 0 with the run finished in the foreground. (g) `the_kill_switch_refuses_before_a_worker_starts`: with `scratch/state/STOP` created (procs.rs:17, :369), `go <job>` exits 1 with `the kill switch is on` and no worker log. (h) `the_worker_marker_is_ignored_outside_go` (finding 5): `ATHENA_JOB_WORKER=user athena ask <text> --yes` still detaches (prints `worker pid`, and its worker's log starts with the session line). Also run `cargo test -p athena-cli --test run_notice` (six tests with `--foreground`: foreground notice once and before the run; `--json` stdout stays one value; no notice for an unknown or closed job) and `cargo test -p athena-cli --test binary` (nested go calls pass `--foreground`).",
+      "command": "cargo test -p athena-cli --test detach",
+      "observes": "`--foreground` and worker mode run the job in-process; `--json`, unknown and closed jobs and nested-without-scratch keep their existing outputs; the worker keeps the original AcceptedBy and does not re-detach; the marker has no effect outside `go`; a kill-switch refusal still shows at once.",
+      "fails_without": "Without the `--foreground` flag clap refuses it and (a) fails. Without the worker-marker check the worker would detach again, and a second pid or log line would appear in (b) and (c). Without the Proposed-state, `--json`, kill-switch and nested-no-scratch conditions, the closed-job, `--json`, kill-switch and nested cases would detach and change their outputs. Without the carried accepted-by, (c) records `user` instead of `flag`. Without the `Go`-only gate on worker mode, (h) would not detach and would print no `worker pid` line.",
+      "seam": "Same binary entry and nested scratch fixture as criterion 2 (exists). `ATHENA_JOB_WORKER` is the production marker the parent sets; the test sets it by hand, which is the interface the worker takes. The accepted-by assertion reads the scratch repo's committed records. The kill switch is the plain `STOP` file under the scratch state directory, which `Registry::stopped` reads (lib.rs:301-306). The `Workers` guard of criterion 2 covers each test that starts a worker. No double replaces the logic under test."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff: `run_notice(job, worker_pid, log, wall_time)` now says the job runs in a detached worker with its own session that outlives the command, gives the estimate, the pid, `kill -0 <pid>`, the log path, `athena status` (`running`, or `interrupted` if the worker died, or `proposed` with `worker ended` if it was refused before it started) and `athena retry <job>`. A new `foreground_notice(job, pid, wall_time)` keeps the old first three lines and replaces the `nohup` line with a pointer to run without `--foreground` or `--json`. Run the unit tests `cargo test -p athena-cli --lib the_run_notice` and `cargo test -p athena-cli --lib the_foreground_notice`; the updated `the_run_notice_says_what_runs_for_how_long_and_how_to_check` (display.rs:2088) requires `detached worker`, the log path, `athena status` and `athena retry <job>` and the absence of `in the foreground` and `nohup`; on the base commit `run_notice` says `runs the whole job ... here, in this process, in the foreground` and advises `nohup`, so that test fails there.",
+      "command": "git diff -- crates/athena-cli/src/display.rs",
+      "observes": "The reworded notice names the detached worker, the log path, `athena status` and `athena retry`, and no longer says foreground; the status line and trace show the worker note when present.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff: CHANGELOG.md has a new item under [Unreleased] / Changed naming the root cause, the fix site, the reversal of the earlier `no detach by default`, the 0% newly refused share, the limits (`--json` and nested-without-scratch stay foreground; a container reclaim still ends the worker and `athena retry` or the drain resumes it; a worker killed before dispatch leaves a plain `proposed` job; Unix only; no supervisor; rustix declared in the crate manifest) and the tests. docs/decisions.md gains `## D197 · ...` after D196 with Case, Decision, Alternatives, Tradeoff, Reversal cost and Provenance bullets and no `Amends`, `Supersedes` or `Superseded by` phrase. `git status` shows no path under records/ and the diff shows no changed line in any earlier decision. Also run `cargo test -p xtask` (the decision-link and policy checks, and the shard timings).",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "A new changelog entry and one appended decision with a Provenance bullet; no existing decision text and nothing under records/ changes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "On the final tree run three commands in turn and read each exit code: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` (this demonstration's command). All three must exit 0.",
+      "command": "cargo test --locked",
+      "observes": "fmt, clippy and the whole workspace test suite pass, including the new detach tests, the new state.rs unit tests, the updated notice and binary tests, and the xtask shard and policy tests.",
+      "fails_without": "If Cargo.lock lacks `rustix` in the athena-cli entry, `--locked` fails the build. If xtask/shard-timings.txt lacks the `athena-cli --test detach` line, `checked_in_timings_cover_every_workspace_test_unit` fails. If run_notice.rs or binary.rs keep calling the nested `go` without `--foreground`, their assertions fail. If a `JobLine` or `JobTrace` literal in display.rs lacks the new field, the build fails. A clippy lint in the new code fails the clippy command.",
+      "seam": "Production entry point: Cargo's own `fmt`, `clippy` and `test` over the workspace, with the Athena checks' flags (`--locked`, `-D warnings`). Preconditions: Cargo.lock carries the athena-cli dependency on rustix after step 2, and xtask/shard-timings.txt has the new target (step 10). Fixture: none beyond the suites' own (each test builds its own temp repository and the nested fake driver); nothing is doubled for this criterion. The seam exists today; the new test target is added by step 8."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "150f8ff36f48804604ed1cb268c799dfc372ddc42ededd12e91b66854a20fcf0"
+}
