@@ -7388,23 +7388,30 @@ mod tests {
     }
 
     #[test]
-    fn code_survey_must_start_with_the_label_and_name_a_crates_path() {
-        // The label is not at the start.
-        let error = accept(&code_reading(
-            &["The Code survey: crates/athena-core/src/reading.rs was read"],
-            &[MODIFY_READING],
-        ))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("`Code survey:`"), "{error}");
-        // A survey with no crates/ path, or a bare `crates/`.
+    fn code_survey_needs_a_crates_path_and_not_the_label() {
+        // The label is not required (D195): any assumption that names a crates/ path is the survey.
+        for text in [
+            "The Code survey: crates/athena-core/src/reading.rs was read",
+            "I read crates/athena-core/src/reading.rs and its entry point",
+            "Survey: crates/athena-core/src/reading.rs",
+        ] {
+            accept(&code_reading(&[text], &[MODIFY_READING]))
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        // A line with no crates/ path, or a bare `crates/`, is not a survey, whatever its label.
         for text in [
             "Code survey: I read the reading rules",
             "Code survey: crates/ was read",
+            "I read the reading rules",
         ] {
+            let error = accept(&code_reading(&[text], &[MODIFY_READING]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("crates/"), "{text}: {error}");
+            assert!(error.contains("`Code survey:`"), "{text}: {error}");
             assert!(
-                accept(&code_reading(&[text], &[MODIFY_READING])).is_err(),
-                "{text}"
+                !error.contains("starts `Code survey:`"),
+                "the error still asks for the label: {error}"
             );
         }
     }
@@ -7457,6 +7464,19 @@ mod tests {
             &[new_file],
         ))
         .unwrap();
+        // The label is not required for the evidence either (D195), but a missing name still refuses.
+        accept(&code_reading(
+            &["I read crates/athena-data/src/records.rs: `check_record_file` accepts it"],
+            &[new_file],
+        ))
+        .unwrap();
+        let error = accept(&code_reading(
+            &["I read crates/athena-data/src/records.rs and the allow-list is wide"],
+            &[new_file],
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("check_record_file"), "{error}");
     }
 
     #[test]
@@ -7523,37 +7543,102 @@ mod tests {
     }
 
     #[test]
-    fn code_survey_refusal_is_declared_intended() {
-        // The sentence alone declares no share, so a replay would hold a check like this at 10%.
+    fn code_survey_relaxation_is_declared_and_still_refuses_a_missing_survey() {
+        // The relaxing job declares that it newly refuses nothing, so the replay holds it at 0% plus the margin.
         let criterion = Criterion {
-            text: "The change refuses more readings: change readings of class code or tests with a behavior \
-                   criterion and no 'Code survey:' assumption naming a crates/ path are refused, and a higher \
-                   refusal rate is intended."
+            text: "Expected 0% of newly refused readings, because the change only loosens refusal."
                 .into(),
             kind: CriterionKind::Content,
         };
-        assert_eq!(replay_declaration(&[criterion], &[]).share, None);
-        // The change does refuse the reading it names.
+        assert_eq!(replay_declaration(&[criterion], &[]).share, Some(0));
+        // A reading with no survey at all is still refused: that is a content gap and not wording.
         assert!(accept(&code_reading(&[], &[MODIFY_READING])).is_err());
-        // The check's own doc comment and the changelog carry the same sentence.
-        let source = reading_source();
-        let doc = source
+        // The check's own doc comment says it was relaxed, and no longer says the label is required.
+        let before = reading_source()
             .split("pub fn check_code_survey")
             .next()
-            .unwrap()
-            .rsplit("\n\n")
-            .next()
             .unwrap();
-        assert!(
-            doc.contains("This check refuses more readings; the higher refusal rate is intended.")
-        );
-        // The changelog wraps lines, so compare with runs of white space made single spaces.
-        let changelog = include_str!("../../../CHANGELOG.md")
+        let mut doc_lines: Vec<&str> = before
+            .lines()
+            .rev()
+            .take_while(|l| l.trim_start().starts_with("///"))
+            .map(|l| l.trim_start().trim_start_matches('/'))
+            .collect();
+        doc_lines.reverse();
+        let doc = doc_lines
+            .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(changelog.contains("refuses more readings"));
-        assert!(changelog.contains("higher refusal rate is intended"));
+        for needle in [
+            "Decision D195 relaxed this check",
+            "the label is not required",
+            "declared 0% of newly refused readings",
+            "It now refuses fewer readings",
+        ] {
+            assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
+        }
+        assert!(
+            !doc.contains("the higher refusal rate is intended"),
+            "{doc}"
+        );
+    }
+
+    /// Readings the rules accepted before D195 (a labelled survey, a labelled term) are accepted still, and the
+    /// job that relaxed the checks declares 0% of newly refused readings (the replay measures the real share).
+    #[test]
+    fn relaxed_checks_newly_refuse_nothing() {
+        let declared = replay_declaration(
+            &[Criterion {
+                text: "Expected 0% of newly refused readings, because the change only loosens refusal.".into(),
+                kind: CriterionKind::Content,
+            }],
+            &[],
+        );
+        assert_eq!(declared.share, Some(0));
+        assert_eq!(replay_limit_percent(declared.share), 5);
+        let new_file = (
+            "crates/athena-data/src/example.json",
+            DeliverableAction::Create,
+        );
+        let accepted_before = [
+            code_reading(&[SURVEY], &[MODIFY_READING]),
+            code_reading(
+                &["  code SURVEY: crates/athena-core/src/reading.rs"],
+                &[MODIFY_READING],
+            ),
+            code_reading(
+                &["Code survey: crates/athena-data/src/records.rs: `check_record_file` accepts it"],
+                &[new_file],
+            ),
+        ];
+        for reading in &accepted_before {
+            assert_eq!(
+                check_reading_text(reading, "change the reading rules"),
+                ReadingCheck::Accept
+            );
+        }
+        for (request, term, line) in [
+            (LADDER_REQUEST, "ladder", LADDER_DEFINED),
+            (
+                "The ladders are long.",
+                "ladders",
+                "  TERM Ladders: what the file docs/x.md calls levels",
+            ),
+            ("Compare Hermes with Athena.", "Hermes", HERMES_DEFINED),
+            (
+                "Compare Hermes with Athena.",
+                "Hermes",
+                "term hermes: a studied agent, not Athena",
+            ),
+        ] {
+            let reading = terms_reading(&[line]);
+            assert_eq!(
+                check_reading_text(&reading, request),
+                ReadingCheck::Accept,
+                "{term}: {line}"
+            );
+        }
     }
 
     /// A behavior criterion that names a realistic-branch fixture with the three shapes the check requires.
@@ -7663,14 +7748,25 @@ mod tests {
         let both = terms_error("The ladder has a tier.", &[]).unwrap();
         assert!(both.contains("ladder and tier"), "{both}");
         assert!(both.contains("define them"), "{both}");
-        // Too short a meaning, another word, or another label does not define it.
+        // Too short a meaning, or a line that never names the term, does not define it.
         for weak in [
             "Term ladder: levels",
-            "Term rung: the step of a ladder on the wall",
-            "Ladder: the ordered levels of requirements",
-            "Terms ladder: the ordered levels of requirements",
+            "Ladder: levels",
+            "Term rung: the step on the wall",
+            "A short note about the roles here",
         ] {
             assert!(terms_error(LADDER_REQUEST, &[weak]).is_some(), "{weak}");
+        }
+        // The label is not required (D195): another label, or none, defines the term when the line names it
+        // and says what it means in five words or more.
+        for wording in [
+            "Ladder: the ordered levels of requirements",
+            "Terms ladder: the ordered levels of requirements",
+            "Term rung: the step of a ladder on the wall",
+            "In this job the ladder means the ordered levels of requirements",
+            "  the LADDER's levels are ordered from goals to code",
+        ] {
+            assert_eq!(terms_error(LADDER_REQUEST, &[wording]), None, "{wording}");
         }
     }
 
@@ -7952,15 +8048,30 @@ mod tests {
                     && i.contains("expected 2% of newly refused readings")
             })
             .expect("a changelog item declares the share of the defined-terms check");
-        for (label, text) in [("the doc comment", &doc), ("the changelog item", &item)] {
-            assert!(
-                text.contains("expected 2% of newly refused readings"),
-                "{label} lacks the current share"
-            );
-            assert!(
-                !text.contains("expected 3% of newly refused readings"),
-                "{label} still holds the share of D164"
-            );
+        // The changelog item and D164 keep the share they declared when the check was added (D165 and D164).
+        assert!(
+            item.contains("expected 2% of newly refused readings"),
+            "the changelog item lacks its share"
+        );
+        assert!(
+            !item.contains("expected 3% of newly refused readings"),
+            "the changelog item still holds the share of D164"
+        );
+        // D195 relaxed the check: the doc comment now says it refuses fewer readings and declares 0%, and no
+        // longer carries the shares or the intended-refusal sentence of the first two decisions.
+        for needle in [
+            "Decision D195 relaxed this check",
+            "declared 0% of newly refused readings",
+            "It now refuses fewer readings",
+        ] {
+            assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
+        }
+        for stale in [
+            "expected 2% of newly refused readings",
+            "This check refuses more readings",
+            "the higher refusal rate is intended",
+        ] {
+            assert!(!doc.contains(stale), "the doc comment still says {stale:?}");
         }
         for (label, text) in [
             ("the doc comment", &doc),
@@ -7968,22 +8079,24 @@ mod tests {
             ("D164", &decisions),
         ] {
             for needle in [
-                "This check refuses more readings; the higher refusal rate is intended",
-                "estimate",
-                "hand-written requests",
                 "(ladder, rung) are refused until the reading restates them",
                 "priority tiers",
                 "caching layer",
-                "replay record at verification",
                 "held until a person runs `athena go`",
             ] {
                 assert!(text.contains(needle), "{label} lacks {needle:?}");
             }
         }
-        assert!(
-            doc.contains("This check refuses more readings; the higher refusal rate is intended."),
-            "{doc}"
-        );
+        for (label, text) in [("the changelog", &changelog), ("D164", &decisions)] {
+            for needle in [
+                "This check refuses more readings; the higher refusal rate is intended",
+                "estimate",
+                "hand-written requests",
+                "replay record at verification",
+            ] {
+                assert!(text.contains(needle), "{label} lacks {needle:?}");
+            }
+        }
         for needle in [
             "decide whether to narrow",
             "approve_request",
@@ -8070,21 +8183,26 @@ mod tests {
         ] {
             assert_eq!(terms_error(request, &[]), None, "{request:?}");
         }
-        // A `Term Hermes:` line of three or more words defines it, in any case; fewer words do not.
+        // A `Term Hermes:` line of three or more words defines it, in any case. So does any other line of five
+        // words or more that names it (D195): the label is not required.
         let request = "Compare Hermes with Athena.";
         for defined in [
             HERMES_DEFINED,
             "term hermes: a studied agent, not Athena",
             "  TERM HERMES: the Orchestration god of the Olympus Pantheon, per docs/ontology.toml",
+            "Hermes: a studied agent here",
+            "Terms Hermes: a studied agent here",
+            "Hermes\u{2019}s sense here is the studied agent, per docs/ontology.toml",
         ] {
             assert_eq!(terms_error(request, &[defined]), None, "{defined}");
         }
+        // Fewer words, or a line that never names Hermes, do not define it.
         for weak in [
             "Term Hermes: agent",
             "Term Hermes: a studied",
-            "Hermes: a studied agent here",
-            "Terms Hermes: a studied agent here",
+            "Hermes: agent",
             "Term Zeus: a studied agent here",
+            "The studied agent is meant here",
         ] {
             assert!(terms_error(request, &[weak]).is_some(), "{weak}");
         }
@@ -8224,11 +8342,11 @@ mod tests {
             "20261014-174815-7bf8",
             "20261017-173508-0wtc",
             "covers 2 of the 3 cited jobs",
-            "expected 2% of newly refused readings",
+            "declared 0% of newly refused readings",
             "AMBIGUOUS_NAMES",
             "docs/ontology.toml",
             "cannot verify that the restatement matches the recorded senses",
-            "This check refuses more readings; the higher refusal rate is intended.",
+            "It now refuses fewer readings",
         ] {
             assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
         }

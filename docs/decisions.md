@@ -5836,3 +5836,48 @@ should replace those estimates with its figures.
   `crates/athena-core/src/store.rs`, `crates/athena-core/src/disk.rs`, `docs/design/async-drain.md`,
   `docs/records.md`. Not run: no restart or kill test was made. Not fetched: the Temporal documentation and the SDK
   repository, so the Temporal rows are from recall and are labelled so in the design.
+
+## D195 · The code-survey and defined-terms checks read what an assumption says, not how it starts
+
+- **Case:** The owner saw work refused for wording. `check_code_survey` accepted a survey only when an assumption
+  began with the label `Code survey:`, and `check_defined_terms` accepted a definition only when an assumption began
+  with `Term <word>:` and gave three words of meaning. A reading that surveyed the code or defined the term in other
+  words was refused, and a reader that wrote the right content under another label lost a read. The owner asked, in
+  job 20261216-034340-6mrx (a retry of 20261216-010126-w2f3), to stop refusing readings for such arbitrary checks.
+- **Decision:** Relaxes D164 and D165 (the label of a definition) and the label of the code survey recorded in
+  `CHANGELOG.md`, and nothing else. A code survey is any assumption that names a `crates/` path (`crates/` followed
+  by a letter or digit); a new record or data file still needs a survey that names `check_record_file`, `AnyRecord`
+  or a round-trip test, now in any such assumption. A term is defined by an assumption that starts `Term <word>:`
+  with at least three words of meaning, as before, or by any assumption of at least five words that uses the term as
+  a whole word. Both functions, their names and their step lines are kept, so the corpus gate (a refusing case for
+  every check) holds. The checks that guard a real invariant are unchanged: the prior-job scope
+  (`check_prior_result_and_scope`), governance coverage (`check_governance_coverage`), criteria evidence, the scope
+  limit, the records measure and the environment reach. The secret and personal-data scans and the landing and history
+  checks are not touched. The relaxed checks accept every reading they accepted before, so the declared share of
+  newly refused readings is 0%.
+- **Alternatives:**
+  - (a) Make both functions return Ok at once: the corpus gate needs each check to refuse somewhere, the helpers
+    would be left unused, and the cited misreads (jobs 20261014-174815-7bf8 and 20261017-173508-0wtc) would no longer
+    be caught at all.
+  - (b) Delete both checks: the step lines are in `checks.rs`, and the same loss as (a).
+  - (c) Only widen the case or spacing of the label: the label was already matched after trimming and in any case,
+    so nothing would change for the refusals the owner sees.
+  - (d) Count any assumption that mentions the term with no length floor: `Term ladder: levels` would pass.
+- **Tradeoff:** A definition by mention is weaker than a label. `Term rung: the step of a ladder on the wall` now
+  also defines `ladder`, and a long assumption that names a `crates/` path counts as a survey whether or not it is
+  one. The checks force a restatement and a named path and cannot verify the sense, as they could not before. A
+  reading that never names a `crates/` path, or a request term that no assumption of five words names, is still
+  refused: that is a missing content and the one case left that refuses. The reader brief still asks for the two
+  labels, which still pass; reader text is unchanged because it has no token headroom.
+- **Reversal cost:** Low; restore the label filter in `survey_assumptions` and the labelled-only rule in
+  `defined_terms`, and the tests named below.
+- **Provenance:** Read: `crates/athena-core/src/reading/surveys.rs` (`check_code_survey`),
+  `crates/athena-core/src/reading/terms.rs` (`check_defined_terms`, `defined_terms`, `named_term`),
+  `crates/athena-core/src/reading/replay.rs` (`check_reading_text`, `replay_declaration`),
+  `crates/athena-core/src/reading/checks.rs` (the step lines), `crates/athena-core/tests/refusal_corpus.rs` and
+  `docs/decisions.md` D164 and D165. Relaxed: `check_code_survey` and `check_defined_terms`, because each refused a
+  reading for the wording of a label and not for a missing survey or definition. Ran: `cargo test -p athena-core
+  --test refusal_corpus` (the new unlabelled cases and `the_real_invariant_checks_still_refuse`) and `cargo test -p
+  athena-core relaxed_checks_newly_refuse_nothing`. Not measured: the share of past accepted readings newly refused
+  (it is 0% by construction, since the new rules accept a superset; the replay at verification measures it), and how
+  many reads the change saves.
