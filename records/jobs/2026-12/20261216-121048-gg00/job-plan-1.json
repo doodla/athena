@@ -1,0 +1,288 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-121048-gg00",
+  "round": 1,
+  "at": "2026-12-16T20:30:14.760322749Z",
+  "invocation_seq": 3,
+  "approach": "Add one claim step to the parallel drain, so two jobs whose readings name the same governance file never run side by side. The plan already keeps jobs apart when it knows both paths (`athena_core::plan::disjoint`, plan.rs:562, and `SHARED_APPEND_ONLY`, plan.rs:548). The gap is at job start. For a request that is not read yet, the plan's touches are path-like words of the request text (`plan_entry`, crates/athena-core/src/reading/topics.rs:409-413). The reading's real deliverables only exist after the worker reads it (drain.rs:1788), and nothing compares them with jobs in flight. The fix is in `Drain::run_job` (drain.rs:1739): after the read and before the run cap is reserved (between drain.rs:1806 and 1811), take the job's expected files from `Steps::plan_entry(item.job)`, which returns the reading's deliverables once a reading exists (topics.rs:397-401). Fall back to `State.touches` when it returns None, as `vet` does (drain.rs:2292-2300). Compare them with the claims of other items in flight, using the existing `overlap` (drain.rs:1095). When a pair overlaps and its more specific path passes `athena_core::admission::is_governance` (admission.rs:63, already `pub` in `pub mod admission`, lib.rs:103), the later job waits: it holds no budget cap, notes once why, and is woken by the existing 20 ms `pause` loop (drain.rs:3063). The claim is released at the end of `Drain::work` (drain.rs:2087), which includes the landing, because the sibling goes stale at the first job's landing (land.rs:209-227). Check and claim are one step under the state lock, and a waiter holds no claim, so no waits-for cycle can form. The serial path never holds a second claim, so it is unchanged. No second governed-path list is added and admission.rs is not modified. `is_governance` covers governance files only, a strict subset of the content the landing fingerprint covers (`fingerprint`, crates/athena-git/src/attrs.rs:139), so disjoint code files still go stale; the decision, the design doc and the changelog say so. Rebase and re-verify of a stale job is recorded as not built. Findings 1 and 2 (criterion 6 demonstration) are answered in the `demonstrations` entry for criterion 6: it now names its seam (Athena's own recorded checks, run on the final tree, no double) and what fails without the behavior.",
+  "decisions": [
+    {
+      "choice": "Make the check at job start in `Drain::run_job`, from the reading's deliverables (`Steps::plan_entry`), falling back to the plan's touches in `State.touches`.",
+      "reason": "For a request not yet read, the plan's touches are only path-like words from its text (topics.rs:409-413); once read they are the deliverables (topics.rs:397-401). The worker's reading (drain.rs:1788) can name files the text did not, and nothing compares them with jobs in flight. Only a check after the read sees the files the job will change. Test World can set a reading's files apart from the plan's (step 6), so the test fails without the check.",
+      "rejected": [
+        {
+          "option": "Change `Plan::disjoint` / `groups_in_order` in crates/athena-core/src/plan.rs",
+          "why": "Not a deliverable. It already separates equal-path overlap, governance files included (they are not in SHARED_APPEND_ONLY), and it cannot see a reading made after planning."
+        },
+        {
+          "option": "Filter the wave in `drain_with` (drain.rs:3365 onward) before dispatch",
+          "why": "Readings are not made yet at that point, so the same text-derived touches would be compared and the gap would stay."
+        }
+      ]
+    },
+    {
+      "choice": "The governed test is `athena_core::admission::is_governance` on the more specific (longer) path of an overlapping pair. The three shared append-only files (CHANGELOG.md, docs/decisions.md, README.md) stay exempt, as in the plan (drain.rs:1083-1092).",
+      "reason": "Criterion 3 requires `is_governance` and no new list. Nearly every job edits the three shared files; serializing on them would end parallel change jobs, and criterion 2 says disjoint jobs keep overlapping. `is_governance` returns false for a directory such as `.github/workflows/` (admission.rs:66), so a directory and a file inside it are judged on the file. Input forms of the matching rule, each a case of the new pure test `shared_governance_path_cases`: equal root file (defaults.toml); workflow file against `.github/workflows/`; nested `crates/x/clippy.toml` against `crates/x/`; `src/a.rs` against itself (no match, the plan handles it); CHANGELOG.md or docs/decisions.md against itself (no match); an empty set (no match). This is a scheduling rule, not a refusal or reading check, so no refusal_corpus case maps to it; the pure test is its corpus.",
+      "rejected": [
+        {
+          "option": "Treat every non-records path as governed, matching what `fingerprint` covers",
+          "why": "It would serialize nearly every pair of change jobs and contradicts criterion 2. Raised as a User question."
+        },
+        {
+          "option": "Add a `changes_governed_content` function to admission.rs",
+          "why": "It is a second governed-path rule and conflicts with criterion 3; it is the same broad rule as above."
+        }
+      ]
+    },
+    {
+      "choice": "A claim lasts from the check until `Drain::work` returns (run, landing and the item's attempts), not until `Steps::run` returns. Each `run_job` starts by dropping the item's own old claim, then claims again after any wait.",
+      "reason": "The sibling goes stale when the first job's landing moves the branch (land.rs:207-228). `RunStep::Passed` leads to `enter_queue` and `land` inside `attempts` (drain.rs:2172, 2194-2206), all inside `work`. Releasing at the end of the run would still start the sibling from the old base. The landing retry after `LandStep::NotLanded` loops inside `attempts` with `passed` set and never calls `run_job` (drain.rs:2112, 2194), so the claim is kept through it. Dropping the own old claim before waiting means a waiter holds no claim, so two retrying items cannot wait on each other.",
+      "rejected": [
+        {
+          "option": "Release when `Steps::run` returns",
+          "why": "The sibling's run would start from a base that the first job's landing then moves."
+        },
+        {
+          "option": "Keep the old claim while waiting on a retry",
+          "why": "Two retried items with changed deliverables could each wait for the other."
+        }
+      ]
+    },
+    {
+      "choice": "The wait holds no budget cap: it sits after `st.budget.release(needed)` (drain.rs:1804) and before `reserve(self.caps.run)` (drain.rs:1811), and the lock is dropped around every call into `Steps` (as at drain.rs:1765-1767).",
+      "reason": "A waiter holding the run cap could block the sibling's landing and rating, whose `reserve` waits for in-flight caps (drain.rs:3074-3089), and that would deadlock. Check and claim are atomic under the state lock, so of two jobs one claims first and the other waits for it; the first never waits for the second.",
+      "rejected": [
+        {
+          "option": "Wait after reserving the run cap",
+          "why": "Possible deadlock through `Room::Wait` (drain.rs:3087)."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the new claim stage, one line each. (1) No overlap or no known paths: claim stored under the lock, the run goes on to `Steps::run` (drain.rs:1875); `Drain::work` removes the claim and calls `notify_all` after `attempts` returns (new code after drain.rs:2089); a waiter reads the claims next at its 20 ms `pause`. (2) Overlap: one `note_once` (drain.rs:1663) naming the sibling and the path, then `pause`; on release the claim is taken and the run goes on as in (1). (3) `st.stop` set or `st.crashed` while waiting: no claim, a 'not run' line carrying the read cost is pushed (as the Budget exit does, drain.rs:1867-1871), `RunStep::Ended`, which `attempts` turns into `ItemEnd::Idle` (drain.rs:2146) and `finish` passes over with 'another job ended the run' (drain.rs:2981-2983). (4) `steps.stop_requested()` true while waiting: same line, `RunStep::Requested`, which becomes `ItemEnd::Stop` (drain.rs:2147), passed over with 'stop requested' and `Stop::Requested` set (drain.rs:2977-2980). (5) Reading not runnable or failed: the claim step is skipped; the existing exits at drain.rs:1827-1865 are unchanged. (6) No room for the run after the wait: `RunStep::Budget` (drain.rs:1867-1872), `work` removes the claim. (7) The run fails or is rejected: `RunStep::Failed`; the retry attempt drops and retakes the claim, and `work` removes it when the item ends. (8) Hold or needs-accepting from `Steps::run`: unchanged paths (drain.rs:1889-1927) leave `work` after which the claim is removed. (9) A worker panics: `CrashOnDrop` sets `crashed`, waiters leave through (3), and the claim is never read again. (10) Error exit: `run_job` returns no `Result`, so there is none.",
+      "reason": "Each exit names the file:line that handles it, the state it leaves and the code that reads that state next, as listed in the choice.",
+      "rejected": []
+    },
+    {
+      "choice": "Docs: append decision D198 to docs/decisions.md with a Provenance bullet, add a `[[link]]` older D145 newer D198 status amended to docs/decision-links.toml, update docs/design/parallel-jobs.md (status bullet and section 7), and add a CHANGELOG.md item. D198 is correct only if the last heading is D197: `^## D` shows D197 at decisions.md:5934 as the last.",
+      "reason": "The entry says the rule serializes jobs expected to edit the same governance file, shows the code that decides it, and says rebase and re-verify of a stale job is not built. D159's `athena retry` (decisions.md:4388, a stale job retried by merging its kept candidate onto the tip) stays the manual path. 'Amends D145 in prose only' needs a link (decision-links.toml header lines 13-19). D145 (decisions.md:3821) is the drain-overlap decision this refines. No existing entry is edited.",
+      "rejected": [
+        {
+          "option": "Add a [[governs]] table for drain.rs",
+          "why": "Not asked for, and every later drain change would then need a decision. No [[governs]] table names drain.rs, admission.rs or land.rs today."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add a `claims` field to `State` (and its initial value in `Drain::new`), the pure function `shared_governance_path` next to `overlap` (uses `overlap` and `athena_core::admission::is_governance`), the claim-and-wait step in `Drain::run_job` between the read and the run reserve, and the claim release in `Drain::work`. Add tests in `read_ahead_tests`, including a `reads_as` field, builder and `plan_entry` override on `World`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "Doc comment only: a short paragraph in the module header saying the staleness rule is unchanged, that the drain avoids starting two jobs expected to edit the same governance file (`Drain::run_job` in crates/athena-cli/src/drain.rs), and that disjoint governed files still go stale.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/parallel-jobs.md",
+      "action": "modify",
+      "purpose": "Add a bullet to the 'First slice built' list and text to section 7 for the new rule and its limit; say rebase and re-verify of a stale job is not built.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append decision D198 (after confirming D197 is the last heading) with a Provenance bullet; no existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add `[[link]]` older D145, newer D198, status amended, before the [[governs]] table, with a one-line comment as the others have.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one item at the top of `### Changed` under `[Unreleased]` naming the root cause, the fix, the limits and the tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read drain.rs `run_job` (1739-1950), `work` (2087), `vet` (2290-2300), `State` (1340) and `Drain::new` (the `touches: BTreeMap::new()` line near 2860). Confirm the last `## D` heading in docs/decisions.md is D197, so the new entry is D198.",
+    "Add `claims: BTreeMap<String, Vec<String>>` to `State` (the expected files of each item that holds a claim) and its initial value in `Drain::new`.",
+    "Add `fn shared_governance_path(a: &[String], b: &[String]) -> Option<String>` next to `overlap` (drain.rs:1095). Take the paths through `group_paths` (drops the three shared append-only files); for each overlapping pair take the longer (more specific) path and return it when `athena_core::admission::is_governance` is true. No list of paths is added.",
+    "In `run_job`, inside the block at drain.rs:1802-1818, after `planned` is read and when the reading is runnable: take the expected files from `self.steps.plan_entry(&item.job)` (called with the lock dropped), falling back to `st.touches[item.job]`. Remove the item's own old claim. If the set is empty, store nothing and go on. Otherwise loop under the lock: find another item's claim with `shared_governance_path`; none means insert the claim and go on; some means `note_once` the wait, `pause`, and re-check. Check `st.stop`/`st.crashed` under the lock (exit `RunStep::Ended`) and `steps.stop_requested()` with the lock dropped (exit `RunStep::Requested`). On either exit push a 'not run' line with the read cost (`read.cost + planned_read_cost`), as the Budget exit does at 1867-1871. The wait comes before `self.reserve(st, self.caps.run)` so it holds no cap.",
+    "In `Drain::work` (2087), after `attempts` returns, remove the item's claim and call `self.wake.notify_all()`, so a waiter wakes when the whole item, landing included, is over.",
+    "Extend `World` in `read_ahead_tests` with `reads_as: BTreeMap<String, Vec<String>>`, a `reads_as(job, paths)` builder and a `plan_entry` override returning `entry(job, paths, &[])` for those jobs and None otherwise. Add the tests: `two_jobs_expected_to_change_the_same_governance_file_never_run_together` (gates on each other's `read` line, order read from the log, one waiting note), `jobs_on_different_files_still_run_together`, `a_bound_of_one_keeps_plan_order_for_jobs_expected_to_change_the_same_file` and `shared_governance_path_cases`. A stop-while-waiting test uses `stop_after` so a waiter ends with `Stop::Requested`. Each gate wait is capped at 5 s, so a missing behavior fails an assertion and does not hang.",
+    "Add the doc paragraph to the land.rs module header; no code change in land.rs or admission.rs.",
+    "Write D198 in docs/decisions.md in the style of D197 (Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance saying what was read and which tests ran, and what was not measured). Add the D145 to D198 link in docs/decision-links.toml. Update docs/design/parallel-jobs.md (status bullet and section 7). Add the CHANGELOG.md item.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, then `git status` and `git diff --stat` to confirm only the listed paths changed and nothing under records/, athena.toml or defaults.toml."
+  ],
+  "risks": [
+    {
+      "risk": "A job waits for a sibling's whole landing, including the landing queue and CI waits, so a wait can be long and the second job's read cost is already spent.",
+      "mitigation": "The wait holds no budget cap and ends on a stop request, a stop reason or a crash. One note per wait names the sibling and the path. Only governance-file overlaps wait, and the plan already kept those apart when it knew the paths."
+    },
+    {
+      "risk": "Deadlock between waiters and landings or between two waiters.",
+      "mitigation": "Check and claim are one step under the state lock, and a waiter holds no claim (the item's own old claim is dropped before waiting), so the waits-for relation follows the claim order and has no cycle. The waiter holds no budget cap (decision 4), and the claim is not tied to the landing queue ticket, which is taken only after a pass (drain.rs:2172)."
+    },
+    {
+      "risk": "The reading's files differ from the real change, or `plan_entry` fails (the real one returns None when records or head cannot be read, drain.rs:4869-4873).",
+      "mitigation": "Fall back to `State.touches`; with no paths known there is no claim and no wait, which is today's behavior. The doc and the decision say the check is as good as the reading's deliverables."
+    },
+    {
+      "risk": "A job started outside the drain (`athena go` by hand, a detached worker as in D197) is not seen.",
+      "mitigation": "Stated as a limit in the decision and the changelog: only jobs of one drain are compared. A cross-process check would need the in-flight table and is out of scope."
+    },
+    {
+      "risk": "drain.rs is far over the length limits and grows by this change.",
+      "mitigation": "Splitting is out of scope in the brief; the added code is one small function, one step and one field, kept together near `run_job` and `overlap`."
+    },
+    {
+      "risk": "Test timing: the new tests rely on a gate with a 5 s cap and a 200 ms run window (drain.rs:7034-7039), so a slow machine could make the 'without the check' overlap look like order.",
+      "mitigation": "The assertions compare log positions (`end first` and `land first` before `start second`), not wall time. With the check present the order is forced by the claim, so the test does not depend on timing; a missing check fails by order, and a hang is capped by the 5 s gate."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "behavior of `Drain::run_job` (new claim step before the run) and `Drain::work` (claim released)",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::attempts` (drain.rs:2143, the only caller of `run_job`), reached from `run_serial` (3093), `run_batches`/`run_parallel` (3100 onward) and one worker with read-ahead (3319-3324): every `[parallel] max_concurrency` path",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib read_ahead_tests and cargo test -p athena-cli --test drain (the `mod parallel` tests, bound 2 and bound 1). Serial and bound-1 paths never hold a second claim, so they behave as before.",
+      "reason": null
+    },
+    {
+      "name": "State record layout (new `claims` field)",
+      "dependent": "crates/athena-cli/src/drain.rs `State` struct (1340) and its only construction site `Drain::new` (the `touches: BTreeMap::new()` line near drain.rs:2860)",
+      "kind": "code",
+      "test": null,
+      "reason": "Private to drain.rs; one construction site; nothing is serialized, so no record or schema changes."
+    },
+    {
+      "name": "`State.touches`, `paths_disjoint` and `Steps::plan_entry` (read, not changed)",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::vet` (2290-2300), `pick_ahead` and the planning pass `plan_entry` call at drain.rs:2509 and 3394, which read `State.touches`, `paths_disjoint` and `Steps::plan_entry`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib read_ahead_tests (existing read-ahead and re-check tests)",
+      "reason": "The new step only reads them as `vet` does. The test `World::plan_entry` override applies only to jobs in `reads_as`, which only the new tests set, so existing tests keep the default None (drain.rs:720)."
+    },
+    {
+      "name": "the staleness rule and its retry",
+      "dependent": "crates/athena-core/src/land.rs `plan` (161) and `first_governed_change` (687); `Athena::stale_seed` in crates/athena-core/src/run/mod.rs:633; decision D159",
+      "kind": "rule",
+      "test": "cargo test -p athena-core land:: (existing landing tests, including the one that asserts the text `governed content changed`). The rule is unchanged; land.rs gets a doc comment only, and jobs that still go stale are retried by `athena retry`.",
+      "reason": null
+    },
+    {
+      "name": "`admission::is_governance`",
+      "dependent": "crates/athena-core/src/reading/checks.rs:638 (`check_governance_coverage`) and crates/athena-core/src/run/planning.rs:929 (`plan_record`), the callers of `is_governance`; crates/athena-core/tests/refusal_corpus.rs",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": "Reused as it is, not modified; admission.rs is not changed, so no admission, reading or refusal rule changes. The new drain match is a scheduling rule, not a reading check, so no refusal_corpus case maps to it; the verifier may run `cargo test -p athena-core --test refusal_corpus` to confirm it is unaffected."
+    },
+    {
+      "name": "plan grouping and the passed-over reason",
+      "dependent": "crates/athena-core/src/plan.rs `groups_in_order`, `disjoint`, `shared_path` and `SHARED_APPEND_ONLY` (548); `drain.rs::sweep` (uses `shared_path`); the copy `SHARED_APPEND_ONLY`/`paths_disjoint` in drain.rs:1083-1110, which a test checks against `Plan::build`",
+      "kind": "code",
+      "test": "cargo test -p athena-core plan:: and the existing `batches_for` test in drain.rs",
+      "reason": "Not modified. The new step runs after the plan grouped the items, and the exemption for the three shared append-only files is kept by reusing `group_paths`' list."
+    },
+    {
+      "name": "the new decision phrase 'Amends D145 in prose only' and its link",
+      "dependent": "docs/decision-links.toml checks: `athena backtest` condition (a) (crates/athena-cli/src/backtest.rs), `crates/athena-core/src/run/checks.rs` (the governs check), `crates/athena-data/src/decision_links.rs`, `crates/athena-cli/src/decisions.rs`",
+      "kind": "rule",
+      "test": "cargo test -p athena-data decision_links and cargo test -p athena-cli decisions",
+      "reason": "A phrase in a new entry needs a matching `[[link]]`, so D145 to D198 is added. No [[governs]] table names a file this change touches (only D08, snapshot.rs and candidate.rs), so the governs check does not fire."
+    },
+    {
+      "name": "the changelog requirement for a change",
+      "dependent": "CHANGELOG.md and `changelog_required` (admission.rs:819, called from crates/athena-core/src/run/producer.rs:475)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core admission",
+      "reason": "The change edits CHANGELOG.md, so the requirement is met; admission.rs is not changed."
+    },
+    {
+      "name": "parallel-jobs.md section 9",
+      "dependent": "docs/design/parallel-jobs.md section 9 (shared append-only files); plan.rs doc comments at lines 38 and 546 cite it",
+      "kind": "code",
+      "test": null,
+      "reason": "Section 9 is not edited; only the status block and section 7 get text. No test reads the file (a search of *.rs and *.toml found only the two doc comments in plan.rs)."
+    },
+    {
+      "name": "`[parallel] max_concurrency`",
+      "dependent": "athena.toml `[parallel] max_concurrency = 2` (athena.toml:205) and `MAX_CONCURRENCY_CEILING` in crates/athena-data/src/config.rs",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli --test drain (config tests and `mod parallel`)",
+      "reason": "The value, the schema and the ceiling are unchanged; no config key is added, so athena.toml and defaults.toml are not edited. Both bound 1 and bound 2 paths are exercised by the tests of criterion 2."
+    },
+    {
+      "name": "a new 'not run' job line and a waiting note when a wait ends in a stop",
+      "dependent": "crates/athena-cli/src/drain.rs `Report.jobs` and `finish` (2977-2983), and display of the report's notes in crates/athena-cli/src/display.rs",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib read_ahead_tests (the new tests read the notes) and cargo test -p athena-cli --lib display",
+      "reason": "The line uses the same `JobLine` shape and 'not run' outcome as the existing Budget exit (drain.rs:1867-1871), and the note is a plain string in `State.notes` (drain.rs:1306); no new field is added to `Report`."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Unit test in the `read_ahead_tests` module of crates/athena-cli/src/drain.rs. Items a and b have plan touches src/a.rs and src/b.rs, so the real `Plan::build_with` puts them in one group. The new `World::reads_as` makes `plan_entry` report `defaults.toml` for both, the reading's deliverable. `drain_concurrent(&world, limits(100.0), &Quiet, 2)` (pub, drain.rs:3310) runs them; the window is 0, so `run_parallel` with 2 workers. Each run is gated on the other's `read` log line (the existing `World::gate`, drain.rs:6922), so without the check the second job starts inside the first one's 200 ms run. The test reads the order from the log: the job whose `start` comes first is `first`.",
+      "command": "cargo test -p athena-cli --lib read_ahead_tests::two_jobs_expected_to_change_the_same_governance_file_never_run_together",
+      "observes": "The log holds `end first` and `land first` before `start second`; both jobs end landed; the report notes hold one waiting note naming first and defaults.toml; the report is `Stop::QueueEmpty`.",
+      "fails_without": "With the claim step removed (or `shared_governance_path` always None), `start second` is logged before `end first` and the assertion on the log positions fails.",
+      "seam": "Production entry point: `drain::drain_concurrent` (pub, drain.rs:3310). Fake: `World`, the `Steps` implementation of `read_ahead_tests` (drain.rs:6814), injected as the `steps` argument. The seam exists for the drain, but `World` does not override `Steps::plan_entry` (default None, drain.rs:720) today. Plan step 6 adds a `reads_as: BTreeMap<String, Vec<String>>` field, a `reads_as(job, paths)` builder and a `plan_entry` override returning `entry(job, paths, &[])` for those jobs and None otherwise. The fake only supplies data (the reading's files); the claim, the wait and the order are production code."
+    },
+    {
+      "criterion": 2,
+      "method": "Two new tests in `read_ahead_tests`, plus the existing tests that already pin the parallel and serial paths. (a) `jobs_on_different_files_still_run_together`: items a and b whose readings name different governance files (`athena.toml`, `defaults.toml`), and a second pair on src files only, at bound 2, each gated on the other's `start` log line, so they pass only if the two run at once. (b) `a_bound_of_one_keeps_plan_order_for_jobs_expected_to_change_the_same_file`: both readings say `defaults.toml`, driven by `drain_concurrent(..., 1)` with window 0, which is `run_serial` (drain.rs:3320-3321). The existing `mod parallel` tests of crates/athena-cli/tests/drain.rs (9193 onward: peak of 2 at bound 2, bound 1 cases) then run unchanged with `cargo test -p athena-cli --test drain parallel`.",
+      "command": "cargo test -p athena-cli --lib read_ahead_tests",
+      "observes": "(a) Both starts are logged before either end and no waiting note exists. (b) The log reads `start a, end a, land a, start b, end b, land b` in plan order, both landed, no waiting note. The existing parallel and serial tests still pass.",
+      "fails_without": "The tests guard against over-serializing. If the check treated every governed path, or any src file, as a clash, (a) would run the jobs one after the other: the start gate times out after 5 s and the log assertion fails with an overlap of 1. If the claim leaked into the serial path and waited on a claim never released, (b) would hang to the drain's end and the assertion on order and landings would fail.",
+      "seam": "Same `drain_concurrent` and `World` with the step 6 additions (the `plan_entry` override and `reads_as`); the production path for bound 1 with window 0 is `run_serial` (drain.rs:3093), which never has two claims. For the existing tests, `Shared` in crates/athena-cli/tests/drain.rs (in `mod parallel`, 9193) exists and is not changed; it does not override `plan_entry`, so the claim step falls back to `State.touches`."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff with `git diff -- crates/athena-cli/src/drain.rs crates/athena-core/src/admission.rs`. The new pure function `shared_governance_path` in drain.rs calls the existing `overlap` (drain.rs:1095) and `athena_core::admission::is_governance`. Expected files come from `Steps::plan_entry` (the reading's deliverables) with `State.touches` as the fallback. The pure test runs the cases listed in the second decision.",
+      "command": "cargo test -p athena-cli --lib read_ahead_tests::shared_governance_path_cases",
+      "observes": "The diff has no new const array or list of path names that mean governed, and admission.rs is unchanged. The test passes for: equal defaults.toml (match); `.github/workflows/ci.yml` against `.github/workflows/` (match); `crates/x/clippy.toml` against `crates/x/` (match); `src/a.rs` against itself (no match); CHANGELOG.md and docs/decisions.md against themselves (no match); an empty set (no match).",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff, then run the two checks that read these files: `cargo test -p athena-data decision_links` (crates/athena-data/src/decision_links.rs) and `cargo test -p athena-cli decisions` (crates/athena-cli/src/decisions.rs).",
+      "command": "git diff -- docs/decisions.md docs/decision-links.toml docs/design/parallel-jobs.md",
+      "observes": "One appended `## D198 ·` entry with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet. The Decision says the rule serializes jobs expected to edit the same governance file, and that moving a stale verified job onto the new main and re-running only checks and the verifier is not built, with D159's `athena retry` the manual path. The diff of decisions.md has only added lines. A `[[link]]` D145 to D198 (amended) is in decision-links.toml. The parallel-jobs.md status block and section 7 say the same and name the limit: disjoint governed files still go stale. The decision-link tests pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff: one new item at the top of `### Changed` under `[Unreleased]`, in the style of the neighbouring items.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "The item names the root cause (the drain grouped jobs by the paths the request text named, so two jobs whose readings edit the same governance file could run together and the second went stale), the fix (a claim step in `Drain::run_job`, released in `Drain::work`), the limits (disjoint governed files still go stale; rebase and re-verify is not built; only jobs of one drain are compared) and the tests by name. It reads for an outside reader.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run Athena's three recorded checks on the final tree as separate whole commands: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Then `git status` and `git diff --stat` list the changed paths. Guards and preconditions: the tree is the producer's working tree after all steps; the lockfile is unchanged (`--locked`). The path rule is enforced by admission as well (admission.rs:17-19: a governance file changed without being a listed deliverable is refused); athena.toml, defaults.toml and records/ are not deliverables.",
+      "command": "cargo test --locked",
+      "observes": "fmt, clippy and test all pass. `git diff --stat` lists only: crates/athena-cli/src/drain.rs, crates/athena-core/src/land.rs (doc comment), docs/design/parallel-jobs.md, docs/decisions.md, docs/decision-links.toml and CHANGELOG.md (admission.rs may stay unchanged, a deliverable that needs no edit). Nothing under records/, athena.toml or defaults.toml changed.",
+      "fails_without": "Each of the three checks fails on a specific missing piece. (1) `cargo fmt --all --check` fails if the new drain.rs code is not formatted. (2) `cargo clippy ... -D warnings` fails if `shared_governance_path` or the `claims` field is added but not used (dead code), so a plan step left out of the wiring is caught. (3) `cargo test --locked` fails if the claim step over-serializes or the claim is never released in `Drain::work`: the existing `mod parallel` barrier tests of crates/athena-cli/tests/drain.rs then time out after their 5 s gate and assert a peak of 1, and the new read_ahead_tests fail. It also fails if D198 says 'Amends D145' with no matching `[[link]]`, because the decision-link tests read both files. A stray edit to athena.toml, defaults.toml or any non-deliverable path shows in `git diff --stat` and fails the criterion.",
+      "seam": "Production entry point: Athena's recorded checks, run through `athena_core::checks::run_check` (imported at crates/athena-core/src/run/mod.rs:6) on the job's tree, with the three argv strings listed in the brief; the verifier runs the same three commands by hand. Fixture: the final working tree of the producer, no fake or double and nothing injected: the checks run the real tests (including the new read_ahead_tests with their `World` fake from criterion 1 and 2) against the real code. The seam exists today (read: run/mod.rs imports `run_check`, and the commands are listed in the brief); no plan step adds it."
+    }
+  ],
+  "open_questions": [
+    "User: The stale jobs in the evidence went stale because a sibling's landing changed any governed content (the landing fingerprint covers every path except records/ and owner paths: crates/athena-git/src/attrs.rs:139-164; `land::plan` at land.rs:209-227), not only governance files. The criteria limit the rule to the same governance file (`is_governance`) and keep disjoint-file jobs parallel, so this change closes the gap between plan-time and reading-time files but does not stop the disjoint-file case. Should a follow-up serialize every pair of jobs that both change governed content, which in practice runs change jobs one at a time and leaves only reading and planning overlapping? Or should the follow-up be the rebase-and-re-verify path that this change records as not built?"
+  ],
+  "producer_section_sha256": "95545122ad5eb8b59d0c35833f702d68984ef7f648c7e2965828c534d64fc793"
+}
