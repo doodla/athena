@@ -1,0 +1,165 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-121044-dhdz",
+  "n": 1,
+  "at": "2026-12-16T17:56:10.387162628Z",
+  "invocation_seq": 1,
+  "base_commit": "89b022a0729bea53eda5b454379bfa65460af946",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Run jobs in a detached Athena-started worker, not the caller's process",
+  "summary": "Root cause: every command that runs a job (`go`, `run`, `retry`, via `go_and_report` in crates/athena-cli/src/main.rs) runs it in the caller's own process. A caller with a time limit, or a reclaimed container, kills the job. Fix it there: by default the command re-launches itself as a detached session leader worker (new session, output to a log file), returns at once with the job id, pid and how to check status. The job record and the existing interrupted-job retry then resume it. A `--foreground` flag keeps the old behaviour.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check that a job survives its launcher being killed, not that a flag exists."
+    },
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test criterion, plus new tests that fail without the change."
+    },
+    {
+      "id": "buy-first",
+      "how": "Reuse a crate already in Cargo.lock for setsid before writing unsafe code."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fix in the shared `go_and_report` path for all run commands."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: operators and agents who start Athena jobs from time-limited shells or reclaimable containers. They judge it by whether a started job survives its launcher. Evidence: the 7 introspections propose a tracked detached worker.",
+    "Code survey: read crates/athena-cli/src/main.rs (`pre_run_notice`, `go_and_report`, `Command::Go`), crates/athena-cli/src/display.rs (`run_notice`), and crates/athena-cli/src/drain.rs (interrupted-job detection and retry, already present). Records validation is untouched, because no new record or data file is added under crates/. The worker log goes to the state directory, not to records. The property is measured directly: the worker's session id differs from the caller's, and the job completes after the launcher is killed.",
+    "Existing code: the interrupted-job listing and drain retry in crates/athena-cli/src/drain.rs and crates/athena-core/src/steward.rs are reused unchanged for resuming a dead worker. This job adds no custody or heartbeat model. A drain supervisor is out of scope.",
+    "No refusal rule is added. The change gives the caller what it lacked, a job that does not depend on it, and refuses no readings (expected 0% of newly refused readings).",
+    "Detaching defaults on, because the notice that already tells callers to use `nohup` or `setsid` has not prevented the failure. Platform is Unix; the detach uses the standard library's `process::Command` with `pre_exec` and `setsid`, or the `libc` or `rustix` crate if it is already a dependency (buy-first). Prefer the crate already in Cargo.lock.",
+    "Field meaning: no existing field is reused. The new `--foreground` flag and the worker-mode marker are new. No athena.toml or defaults.toml change is needed.",
+    "Prior jobs: 20261026-100656-h9wq (superseded; its code-health work landed in retry 20261026-104801-0pwx), 20261214-225903-mtq2 (budget drain request) and 20261108-164918-yakx (landing rebuild staleness) are cited only as introspection sources. None has a recorded candidate, so no prior work is kept. Their deliverables (code_health.rs, status.rs, gh.rs, steward.rs, run.rs, store.rs, reading.rs, records.rs, Cargo.toml, drain.rs tests budgets.rs, admission.rs, land.rs, run/mod.rs, run/tests.rs, athena-git lib.rs) are dropped as out of scope. Their findings do not apply to this cause."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: job runs execute inside the launching command's process, so the job's lifetime equals the caller's. The fix is in `go_and_report` in crates/athena-cli/src/main.rs, which `go`, `run` and `retry` all pass through (check with git diff). It is not special-cased per command or job.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/ runs the built binary on a proposed job. The command returns at once, prints the job id and a worker pid, and the worker is a different session from the caller. Run with `cargo test`. The test fails on the base commit, where the command runs the job in the foreground.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test kills the launching process after the command returns. The job still reaches a closing record, or `athena status` lists it as `running`. It is not left dispatched with no process. Run with `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows `--foreground` and the internal worker mode (marked by an environment variable or hidden flag, so the worker does not re-detach forever) still run the job in-process. It also shows that jobs not in the proposed state, and `--json` output, keep their existing outputs. Run with `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "`run_notice` in crates/athena-cli/src/display.rs is reworded so it no longer says the job runs in the foreground. It says the job runs in a detached worker, gives the log path and `athena status` / `athena retry` for follow-up, and its unit test is updated. Check with git diff.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry. docs/decisions.md gets a new appended decision with a Provenance bullet. No existing decision entry and nothing under records/ is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass, as recorded on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "create",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-cli/Cargo.toml",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "Cargo.lock",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.7
+    }
+  ],
+  "out_of_scope": [
+    "A drain supervisor, heartbeats or a custody model for running work",
+    "Changing how interrupted jobs are detected or retried in drain.rs",
+    "Budget, admission or landing-rebuild changes from jobs 20261214-225903-mtq2 and 20261108-164918-yakx",
+    "Code-health work from job 20261026-100656-h9wq (code_health.rs, status.rs, gh.rs and related files); it landed in retry 20261026-104801-0pwx and is not redone",
+    "Changes to athena.toml, defaults.toml, workflows or records/"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.7,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2400.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6842105263157895,
+      "p_user_intervenes": 0.0724679029957204,
+      "cost_usd": {
+        "p10": 0.5582762152886702,
+        "p50": 1.5864487988009637,
+        "p90": 6.894201083298358
+      },
+      "wall_time_s": {
+        "p10": 609.6994215932683,
+        "p50": 2254.199191332999,
+        "p90": 4796.032382060877
+      }
+    }
+  },
+  "departures": "The change touches process spawning and tests that run a real detached child, so it carries more risk and cost than a typical change. Pass probability is lower than the reference.",
+  "urgent_reason": "Jobs killed with their launcher have caused failed attempts and redo-work retries in 6 jobs.",
+  "hard_reason": "The change alters the run pipeline: how every job-running command starts and supervises a job.",
+  "producer_effort": "high"
+}
