@@ -1,0 +1,142 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-121001-n2d5",
+  "n": 1,
+  "at": "2026-12-16T12:13:00.241018053Z",
+  "invocation_seq": 2,
+  "base_commit": "015d7909c21d3f12a182df0095a870a70b347215",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Keep pushed history an ancestor when landing rebuilds the local branch",
+  "summary": "Landing moves the local branch onto main's merge commit without making the already-pushed work-branch head an ancestor, so a later push is non-fast-forward and the person running Athena must merge by hand. Fix it at the origin: the landing is given the remote work-branch head and keeps it as an ancestor. It adds no refusal rule. Jobs 20261215-072127-qat6, 20261109-152932-vcpz and 20261216-034340-6mrx are named only as references; their landed work stays untouched.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "Fix at the landing rebuild, where the remote head was missing."
+    },
+    {
+      "id": "tested",
+      "how": "Tests added that fail without the change; fmt, clippy and test pass."
+    },
+    {
+      "id": "mechanism",
+      "how": "The ancestor and ordering property is enforced by tests."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena must be able to push a landed job without a manual merge; the information the landing lacked is the pushed head of the work branch, so give it that and sequence the local move after it.",
+    "Code survey: read crates/athena-core/src/gh/landing.rs (land_pr at ~180 pushes via job.remote.push and check_push; the rebase at ~754 moves the local branch with git.reset_keep and 'never pushes'; replace_early at ~554 replaces an early push) and crates/athena-core/src/land.rs and crates/athena-gate/src/landing_tests.rs (existing landing tests with real temp git repos and a bare origin). Entry point is land_pr; probing of the remote head must run before the local branch is moved. Property is measured directly: a test that builds a bare origin holding a pushed work-branch head, runs the landing/rebuild, and asserts git merge-base --is-ancestor of that head onto the local branch and that a plain push is a fast-forward. No new record or data file under crates/ is added, so check_record_file and AnyRecord are not involved.",
+    "Environment: the person running Athena performs the landing on their own local working copy via the athena CLI, with their own git credentials. It reads the origin's work branch head (fetch) and, on landing, writes by pushing the single work branch the push guard allows (landing.rs work_branch); it does not touch main on the remote or other refs. The tests run offline in temp directories against a local bare repository standing in for origin and make no GitHub API or CI calls. With no origin, the landing makes no remote read and no push, rebuilds the local branch exactly as before, and reports that nothing was pushed. With a non-GitHub origin (a plain git remote), the git fetch and push steps work the same, and the pull request step is skipped with a note as it is today. With a GitHub origin, the added fetch is read-only and the push goes to the work branch only. A 403 on that push leaves the local branch unmoved, so a retry is a fast-forward.",
+    "Reading of the cause: the remote head of the work branch was not an input to the local rebuild, so the rebuild could discard pushed history; the push was also treated as the last step after the local rewrite, so a failed push (for example a 403) left local and remote diverged.",
+    "Previous jobs: 20261215-072127-qat6 (docs/design/restart-tolerance.md, docs/decisions.md, async-drain.md, decision-links.toml) shares no code with this fix; its four minor doc findings are not touched and its work is kept as landed. 20261109-152932-vcpz (introspect.rs producer-report event) is kept as landed; its findings do not apply. 20261216-034340-6mrx (reading checks in surveys.rs, terms.rs, reading.rs, refusal_corpus.rs) is kept as landed; its findings do not apply.",
+    "Defaults applied: no refusal rule is added, so no refused-share figure is needed; the fix gives landing the remote head instead. CHANGELOG.md is a default deliverable; the cause is recorded in a new appended decision in docs/decisions.md with a Provenance bullet."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-core/src/gh/landing.rs builds a bare origin with a pushed work-branch head, runs the landing's local rebuild, and asserts the pushed head is an ancestor of the local branch and that pushing is a fast-forward; run `cargo test -p athena-core landing`. It fails when the new ancestor logic is reverted.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test covers a failed push (the push is rejected): the local branch is left where it was before the landing step, and the next attempt succeeds; run `cargo test -p athena-core landing`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test covers a repository with no origin: landing completes locally as before and pushes nothing; run `cargo test -p athena-core landing`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff in crates/athena-core/src/gh/landing.rs gives the rebuild the remote work-branch head as an input, and the local branch moves only after the push succeeds. The diff adds no new check that refuses or holds a landing.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md with a Provenance bullet names the root cause (remote head not an input to the rebuild; push treated as the last step), and CHANGELOG.md records the change. No existing decision entry or file under records/ is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass (Athena's recorded checks on the final tree).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-gate/src/landing_tests.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    }
+  ],
+  "out_of_scope": [
+    "New refusal or preflight rules that hold landing on a permission probe",
+    "Changes to docs/design/restart-tolerance.md, docs/design/async-drain.md and docs/decision-links.toml from job 20261215-072127-qat6 (kept as landed)",
+    "Changes to crates/athena-core/src/introspect.rs from job 20261109-152932-vcpz (kept as landed)",
+    "Changes to crates/athena-core/src/reading.rs, reading/surveys.rs, reading/terms.rs and tests/refusal_corpus.rs from job 20261216-034340-6mrx (kept as landed)",
+    "Edits to existing entries of docs/decisions.md, anything under records/, athena.toml, defaults.toml and workflows",
+    "Prompt files"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2200.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6832,
+      "p_user_intervenes": 0.06991404011461318,
+      "cost_usd": {
+        "p10": 0.5581109061660832,
+        "p50": 1.5752297,
+        "p90": 6.83681223784202
+      },
+      "wall_time_s": {
+        "p10": 608.8643803587555,
+        "p50": 2252.202379020929,
+        "p90": 4755.083289817575
+      }
+    }
+  },
+  "departures": "Landing is hard-gated code with git-based tests, so slightly lower verification pass odds and higher cost.",
+  "urgent_reason": "It cuts repeated landing failures and manual merges seen in 5 jobs.",
+  "hard_reason": "It changes landing, the sequencing of the local branch rebuild and the push, where a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
