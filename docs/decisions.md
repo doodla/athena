@@ -5836,3 +5836,48 @@ should replace those estimates with its figures.
   `crates/athena-core/src/store.rs`, `crates/athena-core/src/disk.rs`, `docs/design/async-drain.md`,
   `docs/records.md`. Not run: no restart or kill test was made. Not fetched: the Temporal documentation and the SDK
   repository, so the Temporal rows are from recall and are labelled so in the design.
+
+## D195 · The survey and term checks no longer refuse a reading for its wording
+
+- **Case:** Readings were refused only because an assumption did not start with the label `Code survey:` or
+  `Term ladder:`, though the reading did say what the check wants. The owner sees those refusals. Job
+  20261216-001632-kp02 asked for the relaxation and left no work; job 20261216-010126-w2f3 retries it.
+- **Decision:** `check_code_survey` and `check_defined_terms` relax the label rule of D164 and D165; D164 stands for
+  the content it records. `check_code_survey` accepts any assumption that names a `crates/` path as the survey, and
+  reads the record-file evidence (`check_record_file`, `AnyRecord`, a round-trip test) from any assumption.
+  `check_defined_terms` keeps the `Term <word>:` rule as it was and adds a second way to define a term: any
+  assumption that is not a `Term <word>:` line, names the term as a whole word and has at least three other words
+  (path-like tokens do not count as a mention). Both labelled forms are still accepted, so every reading the old
+  rules accepted is accepted. Neither check declares a share of newly refused readings: they refuse fewer
+  readings, and the job declares 0%.
+- **What stays:** a reading with no assumption that names a `crates/` path, a record or data file with no named
+  evidence in any assumption, a term that no assumption names with three other words, a one-word meaning, and a
+  `Term <word>:` line for another term are still refused. The refusals of `check_prior_result_and_scope`,
+  `check_governance_coverage`, `check_criteria_evidence`, `check_scope_limit`, `check_records_measure` and
+  `check_environment_reach` are not touched.
+- **What no longer holds:** the checks cannot tell a survey from another sentence that names a `crates/` path, or a
+  definition from another sentence that names the term. The D164 invariant that a line says what the term means
+  is enforced only as a mention with three other words. The reader brief still asks for the labelled form.
+- **Alternatives:**
+  - (a) Return Ok always from both checks: drops the floor built for jobs 20261014-174815-7bf8,
+    20261017-173508-0wtc, 20261028-055601-hg0n and 20261028-082151-67fa, and the step lines and corpus refusal
+    cases the gate tests pin. Whether to go that far is left to the owner.
+  - (b) Say it in the reader prompt only: `crates/athena-context/prompts/reader.md` has no token headroom, and prose
+    is not a mechanism.
+  - (c) Replace the label rule by the any-wording rule alone: not a superset, so a labelled definition such as
+    `Term ladder: a — b` would be newly refused.
+- **Tradeoff:** A weak assumption can now satisfy a check, such as a sentence that only names the path or the term.
+  The labelled forms were weak in the same way (D165 says the check cannot verify the meaning). The reader rule
+  lines in `crates/athena-context/src/briefs/reader.rs` still say the label, so readers keep writing it. The 0% is
+  a property of the code (the old rule is kept and the new one only adds accepted forms); it was not measured on
+  real records, which are absent from the working copy.
+- **Reversal cost:** Low: restore the prefix filter in `crate_path_assumptions` and drop `worded_terms`; the tests
+  that pin the new forms change with it.
+- **Provenance:** Relaxed checks: `check_code_survey` (`crates/athena-core/src/reading/surveys.rs`) and
+  `check_defined_terms` (`crates/athena-core/src/reading/terms.rs`), because readings were refused for wording
+  and the owner sees them. Read: those two files, `crates/athena-core/src/reading.rs` (the gate and the tests
+  of both checks), `crates/athena-core/tests/refusal_corpus.rs` and D164 and D165. Run:
+  `cargo test -p athena-core --test refusal_corpus` (new cases for an unlabelled path, an unlabelled definition,
+  and the refusals that stay, including `check_prior_result_and_scope` and `check_governance_coverage`) and
+  `cargo test -p athena-core --lib reading::tests`. Not measured: the share of past readings the replay refuses
+  newly; the replay runs at verification.

@@ -7376,6 +7376,52 @@ mod tests {
             &[MODIFY_READING],
         ))
         .unwrap();
+        // An assumption in any wording that names a crates/ path is a survey.
+        accept(&code_reading(
+            &["Read crates/athena-core/src/reading.rs, the gate every reading passes"],
+            &[MODIFY_READING],
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn code_survey_label_is_not_required() {
+        for text in [
+            "Read crates/athena-core/src/reading.rs, the gate every reading passes",
+            "Notes: crates/athena-core/src/reading.rs was read",
+            "The Code survey: crates/athena-core/src/reading.rs was read",
+        ] {
+            accept(&code_reading(&[text], &[MODIFY_READING]))
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+            check_code_survey(&code_reading(&[text], &[MODIFY_READING])).unwrap();
+        }
+        // The error says any wording is accepted.
+        let error = check_code_survey(&code_reading(&[], &[MODIFY_READING]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("any wording"), "{error}");
+    }
+
+    #[test]
+    fn code_survey_keeps_every_labelled_survey_the_base_accepted() {
+        accept(&code_reading(&[SURVEY], &[MODIFY_READING])).unwrap();
+        accept(&code_reading(
+            &["  code SURVEY: crates/athena-core/src/reading.rs"],
+            &[MODIFY_READING],
+        ))
+        .unwrap();
+        let new_file = (
+            "crates/athena-data/src/example.json",
+            DeliverableAction::Create,
+        );
+        accept(&code_reading(
+            &[
+                SURVEY,
+                "Code survey: crates/athena-data/src/records.rs: `AnyRecord`",
+            ],
+            &[new_file],
+        ))
+        .unwrap();
     }
 
     #[test]
@@ -7388,24 +7434,27 @@ mod tests {
     }
 
     #[test]
-    fn code_survey_must_start_with_the_label_and_name_a_crates_path() {
-        // The label is not at the start.
-        let error = accept(&code_reading(
+    fn code_survey_needs_a_crates_path_and_not_the_label() {
+        // The label is not at the start, and that is accepted.
+        accept(&code_reading(
             &["The Code survey: crates/athena-core/src/reading.rs was read"],
             &[MODIFY_READING],
         ))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("`Code survey:`"), "{error}");
-        // A survey with no crates/ path, or a bare `crates/`.
+        .unwrap();
+        accept(&code_reading(
+            &["Notes: crates/athena-core/src/reading.rs was read"],
+            &[MODIFY_READING],
+        ))
+        .unwrap();
+        // A survey with no crates/ path, or a bare `crates/`, is refused.
         for text in [
             "Code survey: I read the reading rules",
             "Code survey: crates/ was read",
         ] {
-            assert!(
-                accept(&code_reading(&[text], &[MODIFY_READING])).is_err(),
-                "{text}"
-            );
+            let error = accept(&code_reading(&[text], &[MODIFY_READING]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("crates/"), "{text}: {error}");
         }
     }
 
@@ -7457,6 +7506,24 @@ mod tests {
             &[new_file],
         ))
         .unwrap();
+        // The evidence may also sit in a second assumption with no label and no path, when another assumption
+        // names a crates/ path.
+        accept(&code_reading(
+            &[
+                SURVEY,
+                "The records validation was read: check_record_file accepts it",
+            ],
+            &[new_file],
+        ))
+        .unwrap();
+        // With no assumption that names a path, the evidence alone is still refused.
+        assert!(
+            accept(&code_reading(
+                &["The records validation was read: check_record_file accepts it"],
+                &[new_file]
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -7523,19 +7590,17 @@ mod tests {
     }
 
     #[test]
-    fn code_survey_refusal_is_declared_intended() {
-        // The sentence alone declares no share, so a replay would hold a check like this at 10%.
+    fn code_survey_relaxation_is_documented() {
+        // A criterion that loosens a check declares no newly refused readings.
         let criterion = Criterion {
-            text: "The change refuses more readings: change readings of class code or tests with a behavior \
-                   criterion and no 'Code survey:' assumption naming a crates/ path are refused, and a higher \
-                   refusal rate is intended."
+            text: "Expected 0% of newly refused readings, because the change only loosens refusal."
                 .into(),
             kind: CriterionKind::Content,
         };
-        assert_eq!(replay_declaration(&[criterion], &[]).share, None);
-        // The change does refuse the reading it names.
+        assert_eq!(replay_declaration(&[criterion], &[]).share, Some(0));
+        // The check still refuses the reading with no assumption that names a crates/ path.
         assert!(accept(&code_reading(&[], &[MODIFY_READING])).is_err());
-        // The check's own doc comment and the changelog carry the same sentence.
+        // The check's own doc comment says it now refuses fewer readings; the older changelog item stays.
         let source = reading_source();
         let doc = source
             .split("pub fn check_code_survey")
@@ -7544,9 +7609,8 @@ mod tests {
             .rsplit("\n\n")
             .next()
             .unwrap();
-        assert!(
-            doc.contains("This check refuses more readings; the higher refusal rate is intended.")
-        );
+        assert!(doc.contains("This check now refuses fewer readings"));
+        assert!(!doc.contains("This check refuses more readings"));
         // The changelog wraps lines, so compare with runs of white space made single spaces.
         let changelog = include_str!("../../../CHANGELOG.md")
             .split_whitespace()
@@ -7663,14 +7727,72 @@ mod tests {
         let both = terms_error("The ladder has a tier.", &[]).unwrap();
         assert!(both.contains("ladder and tier"), "{both}");
         assert!(both.contains("define them"), "{both}");
-        // Too short a meaning, another word, or another label does not define it.
+        // Too short a meaning, or a `Term` line for another term, does not define it.
         for weak in [
             "Term ladder: levels",
             "Term rung: the step of a ladder on the wall",
+        ] {
+            assert!(terms_error(LADDER_REQUEST, &[weak]).is_some(), "{weak}");
+        }
+        // The label is not required: another label, or none, defines it when the meaning is long enough.
+        for worded in [
             "Ladder: the ordered levels of requirements",
             "Terms ladder: the ordered levels of requirements",
         ] {
-            assert!(terms_error(LADDER_REQUEST, &[weak]).is_some(), "{weak}");
+            assert_eq!(terms_error(LADDER_REQUEST, &[worded]), None, "{worded}");
+        }
+    }
+
+    #[test]
+    fn defined_terms_accept_a_definition_in_any_wording() {
+        let request = "Order the work items by priority tier.";
+        for worded in [
+            "Tier here means the priority tier a work item sits in",
+            "The tier is the level a work item sits in",
+            "Work items sit in a tier, the level of their priority",
+        ] {
+            assert_eq!(terms_error(request, &[worded]), None, "{worded}");
+        }
+        // A mention with fewer than three other words, a mention in a path only, and no mention still refuse.
+        for weak in [
+            "Ladder: levels",
+            "Tier is fixed",
+            "Read crates/athena-core/src/tier/mod.rs, where the order is set",
+            "The order of the work items is set by their priority",
+        ] {
+            assert!(terms_error(request, &[weak]).is_some(), "{weak}");
+        }
+        assert!(terms_error(request, &[]).is_some());
+        // A `Term` line defines only the term it names, even when it uses another term in its meaning.
+        assert!(
+            terms_error(
+                "Use the ladder.",
+                &["Term rung: the step of a ladder on the wall"]
+            )
+            .is_some()
+        );
+        // The error says any wording is accepted.
+        let error = terms_error(request, &[]).unwrap();
+        assert!(error.contains("in any wording"), "{error}");
+    }
+
+    #[test]
+    fn defined_terms_keep_every_labelled_definition_the_base_accepted() {
+        for (request, definition) in [
+            (
+                "Order the work items by priority tier.",
+                "Term tier: the tier list",
+            ),
+            ("Add a caching layer.", "Term layer: the cache layer"),
+            ("Use the ladder.", "Term ladder: the ladder rung"),
+            ("Use the ladder.", "Term ladder: a \u{2014} b"),
+            (
+                "The ladders are long.",
+                "TERM Ladders: what the file docs/x.md calls levels",
+            ),
+            ("Use the ladder.", "  Term Ladder:   one two three  "),
+        ] {
+            assert_eq!(terms_error(request, &[definition]), None, "{definition}");
         }
     }
 
@@ -7902,7 +8024,7 @@ mod tests {
     }
 
     #[test]
-    fn defined_terms_refusal_is_declared_intended() {
+    fn defined_terms_relaxation_is_documented() {
         let declared = replay_declaration(
             &[Criterion {
                 text: "The change refuses more readings: expected 2% of newly refused readings"
@@ -7924,7 +8046,8 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        // D164 keeps the share it declared; the doc comment and the changelog carry the current one (D165).
+        // D164 keeps the share it declared; the changelog carries the one of D165. The doc comment declares
+        // none: this check now refuses fewer readings (D195).
         assert!(decisions.contains("expected 3% of newly refused readings"));
         // The share is judged in the defined-terms item only: another check (`check_environment_reach`, see
         // D165) now declares 3% in the same Unreleased section.
@@ -7952,21 +8075,38 @@ mod tests {
                     && i.contains("expected 2% of newly refused readings")
             })
             .expect("a changelog item declares the share of the defined-terms check");
-        for (label, text) in [("the doc comment", &doc), ("the changelog item", &item)] {
+        assert!(
+            item.contains("expected 2% of newly refused readings"),
+            "the changelog item lacks the current share"
+        );
+        assert!(
+            !item.contains("expected 3% of newly refused readings"),
+            "the changelog item still holds the share of D164"
+        );
+        // The doc comment now says the check refuses fewer readings and declares no share.
+        for needle in [
+            "refuses fewer readings than it did",
+            "any wording",
+            "never mentions",
+            "covers 2 of the 3 cited jobs",
+            "priority tiers",
+            "caching layer",
+            "held until a person runs `athena go`",
+        ] {
+            assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
+        }
+        for stale in [
+            "This check refuses more readings",
+            "expected 2% of newly refused readings",
+            "expected 3% of newly refused readings",
+        ] {
             assert!(
-                text.contains("expected 2% of newly refused readings"),
-                "{label} lacks the current share"
-            );
-            assert!(
-                !text.contains("expected 3% of newly refused readings"),
-                "{label} still holds the share of D164"
+                !doc.contains(stale),
+                "the doc comment still holds {stale:?}"
             );
         }
-        for (label, text) in [
-            ("the doc comment", &doc),
-            ("the changelog", &changelog),
-            ("D164", &decisions),
-        ] {
+        // The changelog and D164 are append-only and keep what they said when the check was added.
+        for (label, text) in [("the changelog", &changelog), ("D164", &decisions)] {
             for needle in [
                 "This check refuses more readings; the higher refusal rate is intended",
                 "estimate",
@@ -7980,10 +8120,6 @@ mod tests {
                 assert!(text.contains(needle), "{label} lacks {needle:?}");
             }
         }
-        assert!(
-            doc.contains("This check refuses more readings; the higher refusal rate is intended."),
-            "{doc}"
-        );
         for needle in [
             "decide whether to narrow",
             "approve_request",
@@ -8082,11 +8218,17 @@ mod tests {
         for weak in [
             "Term Hermes: agent",
             "Term Hermes: a studied",
-            "Hermes: a studied agent here",
-            "Terms Hermes: a studied agent here",
             "Term Zeus: a studied agent here",
         ] {
             assert!(terms_error(request, &[weak]).is_some(), "{weak}");
+        }
+        // The label is not required: another label, or none, defines it when the meaning is long enough.
+        for worded in [
+            "Hermes: a studied agent here",
+            "Terms Hermes: a studied agent here",
+            "Hermes here is the studied self-improving agent, not part of Athena",
+        ] {
+            assert_eq!(terms_error(request, &[worded]), None, "{worded}");
         }
         // A definition of the name leaves a structural term undefined, and the reverse.
         let error = terms_error("Compare the ladder with Hermes.", &[HERMES_DEFINED]).unwrap();
@@ -8224,11 +8366,9 @@ mod tests {
             "20261014-174815-7bf8",
             "20261017-173508-0wtc",
             "covers 2 of the 3 cited jobs",
-            "expected 2% of newly refused readings",
             "AMBIGUOUS_NAMES",
             "docs/ontology.toml",
             "cannot verify that the restatement matches the recorded senses",
-            "This check refuses more readings; the higher refusal rate is intended.",
         ] {
             assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
         }
