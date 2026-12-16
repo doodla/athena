@@ -1,0 +1,150 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-124855-1ebq",
+  "n": 1,
+  "at": "2026-12-16T12:49:23.320417376Z",
+  "invocation_seq": 1,
+  "base_commit": "fdd23cd1ef7be62d957e3db4a78cfb2b2fb7de89",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Keep the pushed work-branch head an ancestor when landing rebuilds",
+  "summary": "Retry of job 20261216-121001-n2d5, which died in planning (structured-output retries exhausted), so no code was written. Same goal: the post-merge rebuild of the local branch is given the remote work-branch head and keeps it as an ancestor, so the next push is a fast-forward, with no new refusal rule. The plan is kept small to avoid another oversized plan.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test criterion plus new tests for each exit"
+    },
+    {
+      "id": "outcome-check",
+      "how": "criteria assert the pushed head is an ancestor and the push is a fast-forward, not that wiring exists"
+    },
+    {
+      "id": "mechanism",
+      "how": "behavior enforced by code and tests"
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena, who today must merge by hand when a landing push is rejected as non-fast-forward after the local branch was rebuilt onto main's merge commit; the verifier judges the result.",
+    "Code survey: crates/athena-core/src/gh/landing.rs (Athena::land_pr ~835-961 calls after_merge at 959; after_merge 966-991 calls resync_onto_merge), crates/athena-core/src/land.rs (resync_onto_merge 340-368 takes the repository lock, calls resync_tip(git, head, landed, merged, sign), then reset_keep; resync_tip builds the new tip), crates/athena-gate/src/landing_tests.rs (landing tests), existing rebase_tests fixtures in landing.rs (repo(), job_commit, outside) and crates/athena-core/src/land.rs fixtures. No record or data file is added under crates/, so check_record_file/AnyRecord are not affected.",
+    "Environment: the push goes to the repository's origin on the hosting site with the user's credential (write to the work branch); tests use local bare repositories as origin only, no network, no CI workflow change. Records are not read or written beyond existing fixtures.",
+    "Job 20261216-121001-n2d5 findings addressed: the planning-stage error is not repeated by this reading's scope (the planner schema fix is a separate job and out of scope here); round-2 critic findings are fixed by design: (a) gh/mod.rs is not touched; (b) any keep of the pushed head is made only when the gate's own cutover state is Shown with c0 an ancestor of head (athena_gate::attribution::cutover_state), otherwise nothing is kept and nothing is pushed, with a test for config-names-cutover-but-no-manifest; (c) a hand-merged side branch is covered by a test or by accepting a first-parent merge only when it has the keep shape; (d) the no-origin test commits the same cutover athena.toml so only the missing origin skips remote work; (e) the error text on a refused rebuild says the merge is done, which branch was refused, and that `athena land <job>` reruns the rebuild, asserted in the failed-push test; (f) the claim about the repository lock is corrected, or the head is read under the lock; (g) no job-id filter on rebuild_after_merge.",
+    "Root cause to name in the change: the remote work-branch head is not an input to the post-merge rebuild, and the push is treated as the last step, so the local branch moves before the push and diverges from the remote.",
+    "Jobs 20261215-072127-qat6, 20261109-152932-vcpz and 20261216-034340-6mrx are references only; their landed work stays untouched.",
+    "Defaults applied: tested (cargo fmt/clippy/test), mechanism (the behavior is enforced by code and tests, not prose), outcome-check; no refusal rule is added so no refusal-rate figure applies."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-core/src/gh/landing.rs builds a bare origin with a pushed work-branch head, runs the post-merge rebuild with a cutover config and shown records state, and asserts the pushed head is an ancestor of the local branch and that pushing is a fast-forward; also asserts the next pull request head passes the CI head check (check_pr_head or its first-parent fingerprint comparison) with no offence. Run `cargo test -p athena-core landing`. It fails when the ancestor logic is reverted.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test covers a rejected push: the local branch stays where it was before the rebuild, the error says the merge is done, names the refused branch and says `athena land <job>` reruns the rebuild, and the next attempt succeeds. Run `cargo test -p athena-core landing`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test covers a repository with no origin (fixture commits the same cutover athena.toml and shown state, so only the missing origin skips remote work): the rebuild completes locally as before and pushes nothing. Run `cargo test -p athena-core landing`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test covers a config that names a cutover job but has no shown manifest: no keep is made and nothing is pushed. Run `cargo test -p athena-core landing`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff in crates/athena-core/src/gh/landing.rs and crates/athena-core/src/land.rs gives the rebuild the remote work-branch head as an input, and the local branch moves only after the push succeeds. The diff adds no new check that refuses or holds a landing on a permission probe, and does not touch crates/athena-core/src/gh/mod.rs.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md with a Provenance bullet names the root cause (remote head not an input to the rebuild; push treated as the last step), and CHANGELOG.md records the change. No existing decision entry and no file under records/ is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass (Athena's recorded checks on the final tree).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-gate/src/landing_tests.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "New refusal or preflight rules that hold landing on a permission probe",
+    "Fixing the planner's structured-output retry handling (separate job; the cause of the earlier failure)",
+    "Changes to crates/athena-core/src/gh/mod.rs",
+    "Changes to docs/design/restart-tolerance.md, docs/design/async-drain.md and docs/decision-links.toml from job 20261215-072127-qat6 (kept as landed)",
+    "Changes to crates/athena-core/src/introspect.rs from job 20261109-152932-vcpz (kept as landed)",
+    "Changes to crates/athena-core/src/reading.rs, reading/surveys.rs, reading/terms.rs and tests/refusal_corpus.rs from job 20261216-034340-6mrx (kept as landed)",
+    "Edits to existing entries of docs/decisions.md, anything under records/, athena.toml, defaults.toml and workflows",
+    "Prompt files",
+    "The earlier job 20261216-121001-n2d5 candidate: it recorded no changed files, so nothing is kept or dropped"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.9,
+        "p50": 2.4,
+        "p90": 7.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6832,
+      "p_user_intervenes": 0.0698140200286123,
+      "cost_usd": {
+        "p10": 0.5581721997173131,
+        "p50": 1.5806284983259855,
+        "p90": 6.8550568730436074
+      },
+      "wall_time_s": {
+        "p10": 609.1889499560001,
+        "p50": 2250.207335523,
+        "p90": 4754.571494682002
+      }
+    }
+  },
+  "departures": "Landing and rebuild is a complex core flow that already failed in planning once and drew nine critic findings, so cost, time and pass probability are worse than the reference.",
+  "urgent_reason": "Cuts a repeated failure class (5 jobs) that forces hand merges and wasted landing attempts.",
+  "hard_reason": "It changes landing: how the local branch is rebuilt after a merge and when it moves relative to the push.",
+  "producer_effort": "high"
+}
