@@ -1,0 +1,43 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261216-120943-5w12",
+  "at": "2026-12-16T12:09:43.187978255Z",
+  "trigger": "intervention",
+  "job": "20261216-095326-fn2z",
+  "intervention": "20261216-120935-cd32",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "For job 20261216-095326-fn2z, GitHub refused Athena's landing push to the the person running Athena/next5 working branch with HTTP 403. This was the 7th landing in a row. The landing had already rebuilt the local branch on main's merge commit. setup.sh built and adopted the new binary, then stopped at the pre-push hook step. The the person running Athena merged origin/the person running Athena/next5 back in. They resolved a CHANGELOG conflict by keeping the landed entry, checked that crates, docs, BRIEF.md and CHANGELOG.md matched the landed commit, and pushed by hand.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": false,
+  "earlier_cases": [
+    "20261216-074248-acjz",
+    "20261216-054159-6nfs",
+    "20261215-205351-b1xx",
+    "20261215-153708-4ptf"
+  ],
+  "decisions_matched": [],
+  "cause": "The landing treats its push as a last step with no protection. It does not check beforehand that the credential can write to the working branch. It rebuilds the local branch on main's merge commit before the push has succeeded. It keeps no pending-push state, does not retry, and does not treat repeated 403s as a permission or grant problem. A refused push therefore leaves the local branch diverged from the remote while the job is recorded as landed. Six earlier occurrences were each fixed by hand, so Athena's behavior never changed.",
+  "other_causes": [
+    "The post-landing setup.sh step stops at the pre-push hook, so a refused push also halts the rebuild and the drain.",
+    "A merge conflict in CHANGELOG.md arises because the rebuilt local branch and the old remote copy both carry changelog entries."
+  ],
+  "open_hypotheses": [
+    "The input does not say why GitHub returns 403. It could be an expired or under-scoped token, a branch rule, or a grant that was changed. The fields cannot tell these apart.",
+    "It is not shown whether the pre-push hook stop is the same foreign-hook refusal seen in an earlier case."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Change landing so the push is checked and sequenced before any local rewrite. Before landing, probe write access to the working branch and hold the landing with a clear permission message if the probe fails. Push first, and rebuild or reset the local branch only after the push succeeds. If the push is refused, record a pending-push state that keeps the remote history as an ancestor, retry it, and stop the drain with the HTTP status shown. Repeated 403s should be reported as a grant problem. This one design change covers the whole class of 403 landing pushes and the divergence they cause.",
+  "proposed_request": "Make `athena land` safe when the push to the working branch is refused. (1) Before landing, check that the configured credential can push to the working branch. If it cannot, hold the landing and tell the person running Athena that the grant is missing, naming the HTTP status. (2) Push the landed commit before rebuilding or resetting the local working branch. Never leave the local branch without the pushed history as an ancestor. (3) If the push fails after landing, record a pending-push state shown by `athena status`, retry the push with limited backoff, and stop the drain with a clear message instead of continuing. Do not report the job as fully landed until the push succeeds. (4) Make setup's post-landing rebuild succeed or skip cleanly when a pre-push hook exists, so a refused push does not also stop setup. Acceptance: a test with a fake remote that returns 403 shows the local branch is not diverged, the pending-push state is recorded, the drain stops with the message, and a later successful retry clears the state. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.141452,
+    "input_tokens": 2,
+    "output_tokens": 1450
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

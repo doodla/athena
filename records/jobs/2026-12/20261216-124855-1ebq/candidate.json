@@ -1,0 +1,164 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261216-124855-1ebq",
+  "base_commit": "e8976764ac8a9cd224e0e718b0760e0e60eed7db",
+  "base_fingerprint": "sha256:f0ffa514f890ad9bafdfe8df49feee5cc83c97a3e62e01b4cad580f40b60f821",
+  "previous_job": "20261216-095326-fn2z",
+  "candidate_commit": "c95a1259c3baa96a5a147f8c183f0d73747460fb",
+  "candidate_tree": "fe81dfbf246df5cd4faa3497962778716c2f97ac",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 547094
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 87945
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 73998
+    },
+    {
+      "path": "crates/athena-gate/src/landing_tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 67835
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 513998
+    }
+  ],
+  "fingerprint": "sha256:f5ff8aaf3957119852c217bb0d5083a49bc88b5c4cf584f6ed8cb6d127dea2a1",
+  "violations": [],
+  "producer_report": {
+    "summary": "The post-merge rebuild now takes the pushed work-branch heads as an input, and the local branch moves only after the pushes succeed.\n\n**Root cause.** The remote work-branch head was not an input to the rebuild, and the push was treated as the last step. `resync_tip` replayed a later job's pushed landing commit `X` as a new commit `X'` with no link to `X`. The local branch had already moved, so the next `athena land` was refused as a non-fast-forward.\n\n**Fix.**\n- **`land.rs`:** `Athena::rebuild_after_merge` reads the work-branch heads on origin for the job landings it replays. `resync_tip_keeping` adds a keep commit before such a landing, where the branch holds exactly that commit. The keep commit has the tree of the rebuilt tip so far and parents (tip, `X`). It then replays `X` on it, so `X'` has `X` as an ancestor.\n- **Pushes:** `X'` goes to `athena/<job>` as a plain fast-forward, guarded by `check_push`. Pushing happens outside the repository lock.\n- **Branch move:** The head is re-checked under the lock before `reset_keep`.\n- **Adoption:** A branch that already holds the replayed head from an earlier attempt is adopted and nothing is pushed.\n- **When no keep is made:** A keep is made only when the gate's own cutover state is shown (`cutover_state` is `Shown` and its `c0` is an ancestor of the head). With no origin or a pending cutover, the rebuild is the old single locked step and nothing is pushed. The merged job's own branch is never touched.\n- **Refused push:** The error says the pull request is merged, names the branch, says the local branch is unchanged, and says `athena land <job>` reruns the rebuild.\n- **Unchanged:** `resync_tip` and `resync_onto_merge` keep their signatures. `gh/mod.rs` is untouched, and no refusal or probe rule is added.\n- **`gh/landing.rs`:** `after_merge` calls `rebuild_after_merge`.\n\n**Tests.**\n- **`gh/landing.rs`, `keep_tests`:** five tests. They cover the keep, a refused push with the next attempt succeeding, adoption of an earlier push, no origin, and a config naming the cutover with no import. With `published_heads` forced empty, the three keep tests fail.\n- **`land.rs`:** three plain-git tests.\n- **Gate:** one test, with no gate source change, shows the existing gate accepts the keep commit as records-only.\n\n**Docs.** D196 is appended to `docs/decisions.md`, and one bullet is added at the top of `### Changed` in `CHANGELOG.md`.",
+    "files": [
+      "crates/athena-core/src/land.rs",
+      "crates/athena-core/src/gh/landing.rs",
+      "crates/athena-gate/src/landing_tests.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "clean after the last edit"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "two clone-to-slice lints in my new tests were fixed; the final run was clean"
+      },
+      {
+        "command": "cargo test --locked",
+        "result": "pass",
+        "note": "whole workspace, exit 0. The first attempt hit the 10-minute background limit and was rerun with a longer one. After it, only a doc comment and fmt-clean text changed."
+      },
+      {
+        "command": "cargo test -p athena-core landing",
+        "result": "pass",
+        "note": "66 passed, including the 5 gh::landing::keep_tests"
+      },
+      {
+        "command": "cargo test -p athena-core --lib land::tests",
+        "result": "pass",
+        "note": "30 passed, including the 3 new keep tests"
+      },
+      {
+        "command": "cargo test -p athena-gate landing_tests",
+        "result": "pass",
+        "note": "41 passed, including a_keep_merge_with_the_first_parents_tree_is_accepted"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed (boundary-word scan)"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib keep_tests, run with published_heads made to return an empty map (temporary edit, reverted)",
+        "result": "pass",
+        "note": "the 3 keep tests failed and the no-origin and no-manifest tests passed, as they should without the keep"
+      },
+      {
+        "command": "cargo test -p athena-core --lib keep_tests::a_config, run with the Shown-only guard temporarily loosened (reverted)",
+        "result": "pass",
+        "note": "failed on the two-parent-commit count, so the test catches a gate that trusts the config key alone"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A new test in crates/athena-core/src/gh/landing.rs builds a bare origin with a pushed work-branch head, runs the post-merge rebuild with a cutover config and shown records state, and asserts the pushed head is an ancestor of the local branch and that pushing is a fast-forward; also asserts the next pull request head passes the CI head check (check_pr_head or its first-parent fingerprint comparison) with no offence. Run `cargo test -p athena-core landing`. It fails when the ancestor logic is reverted.",
+        "status": "met",
+        "evidence": "Test: gh::landing::keep_tests::a_rebuild_keeps_the_pushed_head_of_a_stacked_job_so_its_next_landing_is_a_fast_forward. Command: `cargo test -p athena-core landing`, which printed 66 passed, 0 failed. The test checks cutover_state is Shown first. It then runs Athena::rebuild_after_merge over a bare origin with athena/<C>=X. It asserts X is an ancestor of the new head and of the pushed athena/<C> commit, and that check_push(remote=X, local=pushed) is Ok. It also asserts check_pr_head(merged, pushed) has no offences, with job kinds [JobLanding B, JobLanding C, RecordsOnly, JobLanding C]. Last, it asserts landed_commit_for equals the pushed head and that the real land_through_pr lands C on that range. With published_heads forced empty, this test and two others failed (\"the branch holds the replayed landing now\": left == right), so it fails when the ancestor logic is reverted."
+      },
+      {
+        "criterion": "A second test covers a rejected push: the local branch stays where it was before the rebuild, the error says the merge is done, names the refused branch and says `athena land <job>` reruns the rebuild, and the next attempt succeeds. Run `cargo test -p athena-core landing`.",
+        "status": "met",
+        "evidence": "Test: keep_tests::a_rejected_push_leaves_the_branch_where_it_was_and_the_next_attempt_succeeds, in the same 66-pass run. It creates refs/heads/athena/<C>.lock in the bare origin so git's own ref lock fails. It asserts Err, with text containing \"merged\", \"athena/<C>\" and \"athena land <B>\". The local head is unchanged, `git status --porcelain` is empty, athena/<C> is still X and main is still the merge. After the lock file is removed the second call returns Ok and the head descends from X and the merge. A third call changes nothing. A companion test, a_push_made_before_the_branch_moved_is_adopted_by_the_next_attempt, shows an earlier push is adopted."
+      },
+      {
+        "criterion": "A test covers a repository with no origin (fixture commits the same cutover athena.toml and shown state, so only the missing origin skips remote work): the rebuild completes locally as before and pushes nothing. Run `cargo test -p athena-core landing`.",
+        "status": "met",
+        "evidence": "Test: keep_tests::a_repository_with_no_origin_is_rebuilt_locally_and_pushes_nothing, in the 66-pass run. It uses the Shown world and runs `git remote remove origin`. It asserts cutover_state is still Shown and cutover_job_for is Some. After rebuild_after_merge returns Ok, the head tree equals the tree resync_tip gave before the call. There are no merge commits in merged..head, H_B and X are not ancestors, and the bare origin still has athena/<C>=X, athena/<B>=H_B and main=merged."
+      },
+      {
+        "criterion": "A test covers a config that names a cutover job but has no shown manifest: no keep is made and nothing is pushed. Run `cargo test -p athena-core landing`.",
+        "status": "met",
+        "evidence": "Test: keep_tests::a_config_naming_a_cutover_job_without_a_shown_manifest_keeps_and_pushes_nothing, in the 66-pass run. In the Import::Missing world, cutover_job_for names the job and cutover_state is Pending (asserted). After rebuild_after_merge returns Ok, the tree equals the plain rebuild's tree. There are no merge commits, X is not an ancestor, and athena/<C> is still X. When the guard was loosened to accept Pending, this test failed on the merge-commit count (1 vs 0), so it detects a gate that trusts the config key alone."
+      },
+      {
+        "criterion": "The diff in crates/athena-core/src/gh/landing.rs and crates/athena-core/src/land.rs gives the rebuild the remote work-branch head as an input, and the local branch moves only after the push succeeds. The diff adds no new check that refuses or holds a landing on a permission probe, and does not touch crates/athena-core/src/gh/mod.rs.",
+        "status": "met",
+        "evidence": "land.rs adds Athena::rebuild_after_merge and the private rebuild. published_heads reads remote_head(work_branch(job)) for each replayed job landing and passes the result to resync_tip_keeping(.., published, ..). In rebuild, the order is: plan under the lock; check_push then Remote::push for each Push; re-take the lock, re-check the head, move_branch (reset_keep). landing.rs after_merge now calls self.rebuild_after_merge(&report.link.job, ..). The only new bail! sites are the head-moved errors and the push-refused error text. No probe or hold is added. `git status --short` lists only CHANGELOG.md, landing.rs, land.rs, the gate's landing_tests.rs and docs/decisions.md, so gh/mod.rs is untouched."
+      },
+      {
+        "criterion": "A new appended entry in docs/decisions.md with a Provenance bullet names the root cause (remote head not an input to the rebuild; push treated as the last step), and CHANGELOG.md records the change. No existing decision entry and no file under records/ is edited.",
+        "status": "met",
+        "evidence": "docs/decisions.md gains D196 after D195 (49 added lines at the end of the file, no deleted lines in that file). It has Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet that begins with the root cause. CHANGELOG.md gains one bullet at the top of ### Changed under [Unreleased]. The `git diff --stat` of CHANGELOG.md shows 1 line added. No path under records/ is in `git status`. The words amends and supersedes are avoided, so no decision link is needed. `cargo test -p xtask --test policy` and `cargo test -p athena-cli --test mirrors` pass."
+      },
+      {
+        "criterion": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass (Athena's recorded checks on the final tree).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean) and `cargo test --locked` (exit 0) on the tree. Only a doc comment changed afterwards, and `cargo fmt --all --check` and `cargo test -p athena-core landing` passed after that edit."
+      }
+    ],
+    "open_issues": [
+      "The test jobs are built with test helpers (reading, dispatch, invocation, closing records and a real fingerprint amended in), not through ask and go, so their commits can differ from what the writers make. This is stated in the keep_tests module doc and in the CHANGELOG bullet.",
+      "The tests use local bare repositories as origin. The host's behavior on a pull request whose head gained a merge commit was not observed. D196 says so under Not measured.",
+      "Plan depends on the next pull request's range holding two job landings of one job (X and X'). check_pr_head and the real land_pr intent and landing records accept this in the criterion 1 test, but I did not run the full history check (`athena check --history`) on the resulting main. The gate test pins only judge() and classify_pre_merge for the keep commit and the replayed landing.",
+      "The adopt rule (the branch holds a descendant of the merged commit with the replayed tree) accepts any such head, for example a fix commit another process pushed that has the same tree. It cannot tell a rerun's own push from one made by someone else, and adopts both without pushing."
+    ],
+    "mistakes": [
+      "The first gate test squashed the landing's own tree, so replaying the landing on the keep commit was a no-op (parents were K's two parents). I changed the squash to hold none of the landing's change.",
+      "Two new tests used `[x.clone()]` slices, which clippy -D warnings rejects (cloned_ref_to_slice_refs). Fixed.",
+      "I first started `cargo test --locked` in the background without a timeout, and it was stopped at the 10-minute default. I reran it with a longer one."
+    ],
+    "learnings": [
+      "Every `landing()` records-branch commit takes the PR head as an extra parent. GitLandingRecords::landing writes the landing record with extra_parents [head], so a pushed commit also becomes reachable from athena/records.",
+      "cutover_state is Shown after GitLandingRecords::cutover(c0), which also writes the legacy-exempt record. A merge through land_through_pr runs that hook, so a fixture that needs a Pending state must make the host's squash by hand.",
+      "git log --diff-filter=A on a records path skips a merge commit whose tree equals its first parent's, so landed_commit_for(head, C) returns the replayed landing X', not the old X, after a keep.",
+      "git.replay returns `onto` unchanged when every replayed change is already in its tree. A gate test that squashes a landing's own tree and replays it onto the keep commit makes replay a no-op.",
+      "The cargo build slot is a queue: a test run started in the background holds it, and any other cargo command fails with exit 75 after 300 s until it ends."
+    ],
+    "desires": [
+      "A way to run the whole workspace suite in the foreground within the allowed timeout: the first background run hit the 10-minute default and had to be rerun with a longer timeout.",
+      "A tool to read the background task output file, which is outside the working directory and so blocked by the read policy."
+    ]
+  }
+}

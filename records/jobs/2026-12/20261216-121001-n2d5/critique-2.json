@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121001-n2d5",
+  "round": 2,
+  "at": "2026-12-16T12:37:19.254886714Z",
+  "invocation_seq": 6,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/gh/mod.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/gh/mod.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The scope condition for keeps does not match the gate's own cutover condition, so keeps are made where the old history walk still runs and refuses them",
+      "evidence": "`cutover_job_for` returns Some as soon as athena.toml sets `[history] cutover_job` (records.rs:312-318). The history check uses the post-cutover rule only for `CutoverState::Shown { c0 }` with c0 an ancestor of the head (history.rs:51-52). For `Pending` (history.rs:54-55) and `NotLanded` it runs `check_history_with_exempt`, the old walk with a landed set, which refuses 'job {} has already landed' (invariant.rs:743-745). A head holding K reaches both S_A and LA, so in those states B's next pull-request head fails the history check. That is exactly the regression Decision 4's rejected alternative ('Make keeps unconditional') says it avoids. Fix: Gate keeps on the same condition the gate uses: `athena_gate::attribution::cutover_state(git, &job)` is `Shown { c0 }` and c0 is an ancestor of `head`, as in history.rs:50-52. Add a test case where the config names a cutover job but no manifest is shown, and assert that no keep is made and nothing is pushed.",
+      "location": "Decision 4 / Approach step 2 last sentence / Step 4 (`cutover_job_for(git, head)` is Some gates keeps); crates/athena-gate/src/history.rs:50-56; crates/athena-core/src/gh/records.rs:312-318",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The claim that a job landed through a hand-merged side branch 'takes the old search' is wrong",
+      "evidence": "With `--first-parent --diff-merges=first-parent --diff-filter=A`, the hand merge commit M is diffed against its first parent and shows as adding the job's outcome.json. The first search therefore returns M, not nothing, and the fallback never runs. M's tree holds verification.json with the fingerprint, so the lookup returns M and land_pr compares the remote head with M. Fix: Accept a first-parent merge commit only when it has the keep shape, i.e. its second parent is (or descends from) the commit the old search returns. Otherwise use the old search. Or state the changed behavior and add a test for a hand-merged side branch.",
+      "location": "Decision 3 and Step 3 (`landed_commit_from_records` first-parent search)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The no-origin test cannot fail on the mutation it claims to catch, because the cutover condition skips keeping first",
+      "evidence": "`repo()` (landing.rs:1017-1023) commits only code.txt, with no athena.toml. With the plan's order (skip keeping when there is no cutover OR no origin), the no-origin repository skips the remote work for the cutover reason alone. A version that read the remote before checking for an origin would still pass, so the 'Fails without' claim does not hold. Fix: Commit the same cutover athena.toml (and, after the major fix, the Shown records state) in the no-origin fixture, so only the origin check stops the remote read.",
+      "location": "Demonstration for criterion 3 (`rebuild_after_merge_without_an_origin_rebuilds_locally_and_pushes_nothing` on `repo()`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan relies on 'the retry' but does not name the production retry or make the error point to it",
+      "evidence": "after_merge is reached only from Athena::land_pr (landing.rs:959). A retry means running `athena land <landed job>` again, which finds the link Landed and calls after_merge again. In the drain, the Err makes landing_from_report give NotLanded for a job whose pull request did merge. The plan's E7 text names only the branch. Fix: Make the E7/E8 error say that the merge is done, which branch was refused, and that `athena land <job>` reruns the rebuild. Assert that text in the criterion 2 test.",
+      "location": "Exit table E7/E8/E11 and Step 5 (retry wording)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The CI pull-request check `check_pr_head` is listed but not exercised on the keep shape",
+      "evidence": "pr_check.rs:74-138 adds rules beyond `pr_commits`: landing_problem for every JobLanding (LA included), and a check that the head's fingerprint against the first parent of the last landing (K^1) equals B's verified fingerprint. The criterion 1 test runs only `pr_commits(S, K)`. Fix: In the criterion 1 test, also run `check_pr_head(S, HEAD)` (or the first-parent fingerprint comparison it makes) and assert that no offence is raised. If the fixture records cannot pass landing_problem, state why that rule is unaffected.",
+      "location": "Dependents: classification of the commits of the next pull request (pr_check.rs:72)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Athena::land_pr does not take `lock_repository`, so a concurrent `athena land <B>` can read the local head before the rebuild moves it",
+      "evidence": "`lock_repository` callers are land.rs:341, landing.rs:804 (rebase_job_branch) and others, but not Athena::land_pr (landing.rs:~860-959). A separate `athena land B` (commands.rs:308,317) that reads head = LB while A's rebuild pushes K_B would see remote K_B != LB, store link.head = K_B and refuse with the extra-commits text (landing.rs:227-236). This is transient: the next attempt passes. Fix: Correct the Dependents claim and name this transient refusal in D196, or read the local head under the same lock in Athena::land_pr.",
+      "location": "Dependents: the max_concurrency landing path ('reached under the same repository lock')",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "`rebuild_after_merge` takes no job id, so 'job != landed job' cannot be evaluated as written",
+      "evidence": "The signature in Step 4 is (git, state, head, landed, merged, sign, ui). The filter 'stored head != landed' already excludes the landed job's link. Fix: Drop the job-id condition, or pass the landed job's id.",
+      "location": "Step 4 candidate filter ('job != landed job')",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 fixes the round-1 blocker and majors. The plan now targets the case that reaches the code. Stacked later jobs (B) have their landing commit pushed to athena/B while A's pull request is open. A's rebuild then replays LB under a new hash, so B's next land_pr finds remote head != job.commit (landing.rs:229-237); close_carried_prs (landing.rs:377-378) already describes this replay. Giving the rebuild the pushed heads of those branches, keeping each as the second parent of the rebuilt commit, pushing before reset_keep, and looking up the landing commit along the first-parent line together fix the cause where it starts. No refusal is added. I checked the named code in the snapshot: resync_tip and resync_onto_merge (land.rs:247, 340), Git::replay (athena-git lib.rs:927-954), GitRemote::remote_head and push (remote.rs:64-83), all_links and check_push (pr.rs:169, 308), classify_pre_merge (invariant.rs:320), pr_check, history.rs, world() and repo() (landing.rs:1225, 1017), write_executable and the gate helpers. All exist as described. A duplicate job in a pull-request range is not refused after the cutover: classify_pre_merge has no landed-set check, and Landing records do not check for duplicates. One new major finding remains. The plan limits keeps with `cutover_job_for(head).is_some()`, which only reads the config. The gate uses the new pre-merge rule only when the cutover state is Shown (history.rs:50-56). In the NotLanded and Pending states the old walk runs, and it would refuse \"job A has already landed\" (invariant.rs:743-745) on any head holding a keep commit. That is the regression Decision 4 says the condition prevents. The other findings are minor: the first-parent lookup and hand merges, a no-origin test the cutover check masks, the retry path, the CI PR check not being exercised, and the lock claim."
+}

@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121001-n2d5",
+  "round": 1,
+  "at": "2026-12-16T12:20:26.200286269Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "blocker",
+      "summary": "The keep-and-push path cannot be reached in production: land_pr merges only when the work branch head equals `landed`, so P is never beyond `landed`",
+      "evidence": "`land_pr` reads the remote head of the job's own branch and bails with `refusal_text` whenever `head != job.commit` (landing.rs:229-237), so the host is only asked to merge when athena/<job> holds exactly the landing commit. After that merge, `after_merge` (landing.rs:979-980) runs with P == `landed`, or with no branch if the host deleted it. Under the plan's own Decision 1 / exit 3 that means no keep and no push, which is the same behavior as today. The plan admits this in Dependents: work beyond `landed` on the job's own branch is something `land_pr` \"would already have refused to merge\". So on the production path the new code never fires and the failure class is unchanged. Fix: Find which push actually fails after the rebuild. The likely case is the next landing in a drain. `resync_tip` replays later jobs' landing commits under new hashes (lib.rs:927-953), and those jobs' work branches already hold the old commits from early pushes or stored links. Their `land_pr` then finds remote head != job.commit and refuses (landing.rs:229-237), or `check_push` refuses a non-fast-forward (pr.rs:315-321). Give the rebuild that information: the pushed heads of every athena/<job> branch whose commits it replays, or the stored links. Then keep each pushed head as an ancestor of the matching rebuilt commit, or have land_pr accept an equal-tree rewrite of it. Do not exclude the stacked-jobs case; it is the case to fix.",
+      "location": "Approach step 1/2 and Decision 1 (keep only when P is strictly beyond `landed` on athena/<landed job>); crates/athena-core/src/gh/landing.rs:209-237",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The plan scopes out the stacked/later-job case, which is the likely origin of the repeated failure",
+      "evidence": "The plan puts out of scope \"a pushed branch of a later job whose commits the replay rewrites\". Early pushes happen at verification start (system facts: \"Athena opens the pull request early\"), so in a drain a later job's branch is usually pushed before the earlier job merges and the rebuild rewrites it. The request asks to fix the whole class at its origin, not one instance. Fix: Make the later jobs' pushed work-branch heads inputs to the rebuild, as in the blocker fix, and show it with a two-job test.",
+      "location": "Risks, first bullet (stacked-jobs case not covered)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The behavior tests build a state production cannot reach, so they do not show the cause is fixed",
+      "evidence": "Each test pushes an extra commit X to origin athena/<JOB_A> after the merge and calls `rebuild_after_merge` directly. `land_pr` cannot produce that state (landing.rs:229-237). The tests show the new function works on a made-up input, not that the failure is gone, so criterion 1 (\"for the cause and not only for one job\") goes unshown. Criterion 2's \"fails without\" claims today's order is `reset_keep` before a push, but today's resync makes no push at all (land.rs:340-368). The ordering being tested only exists in the new code. Fix: Reproduce the real sequence through `after_merge`/`land_pr`, or through the drain path with the existing fakes plus real git. Job B's branch is pushed, job A is merged and the branch rebuilt, then B's landing push is a fast-forward and lands without manual merging. Assert that this fails on today's code.",
+      "location": "Demonstrations, criteria 1 and 2 (`rebuild_after_merge_keeps_the_pushed_work_branch_head...`, `..._push_is_rejected_and_the_retry_succeeds`)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The gate test does not cover the risky part of the new shape: the same job's landing reachable twice (squash S and original L1)",
+      "evidence": "The keep commit makes P's ancestry reachable again from the local branch, including L1, job A's landing commit (the plan says so in Risks bullet 2). S, the squash that also lands job A, is reachable too. invariant.rs:16-18 refuses a landing when \"no earlier commit validly landed it\" fails in a history walk. The planned test judges only HEAD (the two-parent commit, judged by its fingerprint per invariant.rs:27). Its fixture holds neither S nor L1, so it cannot show that a history walk over a branch holding both landings of job A passes. The plan's land-pr guard in landing.rs:540-543 (\"a squash of a job's landing plus any later commit is not a valid landing\") also hints that the next pull request range would carry L1 again. Fix: Build the realistic branch with S on main, L1 and X reached through the keep commit, then a later job's landing. Run the history walk (history.rs) and `pr_commits` over the next pull-request range, not just `judge(HEAD)`. If either refuses, the keep-commit design needs changing.",
+      "location": "Decision 4 / Step 8 gate test `a_same_tree_merge_that_keeps_a_pushed_head_passes_the_history_check`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The ancestor property does not survive the next rebuild: replay drops same-tree commits",
+      "evidence": "`Git::replay` skips any commit whose merge result equals the current tip's tree (`if tree == self.tree_of(&tip)? { continue; }`) and follows only first parents. The same-tree keep commit is dropped by the next landing's rebuild, so P is no longer an ancestor after the next landing. Fix: State this in D196, or make the property hold across rebuilds, for example by keeping pushed heads at each rebuild as in the blocker fix.",
+      "location": "Approach step 1 (keep commit) vs crates/athena-git/src/lib.rs:948-949",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The exit table's retry claims are inaccurate",
+      "evidence": "Exit 5 says the retry \"recomputes the same tip'\". `commit_tree` writes new commit objects whose hashes depend on the commit date, so the hash can differ (the push stays a fast-forward). In exit 6 the retry sees P = tip' and adds a second keep commit on top of a new replay. That is another merge, not the same tip'. Fix: Correct the wording, or on retry detect that the remote head already holds the rebuilt tree on `merged` and reset_keep to it directly.",
+      "location": "Exit table, exits 5 and 6",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A reader of the rebuild's lock ordering is missing from Dependents",
+      "evidence": "`tip_after_rebuild` documents and relies on `resync_onto_merge` holding the repository lock across the rebuild, and dispatch blocks on it. The plan adds an ls-remote, a fetch and a push under that lock. Risks bullet 3 mentions the lock but the Dependents list omits this reader and its doc. Rated minor rather than major because the lock is still taken and no behavior changes beyond added wait time. Fix: Add run/mod.rs `tip_after_rebuild` (and `land::equivalent_base`, which relies on rebuilt commits having equal trees) to Dependents, and update the doc comment to name the new method.",
+      "location": "Dependents list; crates/athena-core/src/run/mod.rs:413-426",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The reading is sound: give the landing rebuild the pushed work-branch history and order the local move after the push, with no refusal rule. The plan cannot deliver it. It keeps a pushed head only when the landed job's own athena/<job> branch holds work beyond `landed`. But `land_pr` merges only when that branch's head equals the landing commit (landing.rs:229-237), so the new keep-and-push path never runs in production, and the plan's Dependents section says as much. The failure is most likely the stacked case, which the plan explicitly scopes out. That case is a drain where the rebuild replays later jobs' already-pushed landing commits under new hashes, so their later push or land_pr check finds a head that is not an ancestor (pr.rs:315-321, landing.rs:229-237). The behavior tests set up that unreachable state by hand, so criterion 1 (\"for the cause\") goes unshown. The gate test judges only the merge commit, not a history holding both job A's squash and its original landing. The named files, functions and fixtures exist (resync_tip at land.rs:247, after_merge at landing.rs:966, world() at landing.rs:1225, owner_repo/judge at landing_tests.rs:42/300, ensure_commit/own_origin_url/commit_tree/replay in athena-git). I read the cited code; I ran nothing. Verdict: revise. The planner should trace the actual failing push and make the later jobs' pushed heads inputs to the rebuild."
+}

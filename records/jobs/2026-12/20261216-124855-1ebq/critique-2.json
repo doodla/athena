@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-124855-1ebq",
+  "round": 2,
+  "at": "2026-12-16T13:14:47.819024545Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Exit (g), where the head moves while the pushes run, leaves athena/<C> at X' and the local branch at X, and in the drain nothing reruns the rebuild",
+      "evidence": "After the pushes, the plan bails if the head moved. The rerun only adopts the pushed head when someone runs `athena land <B>`. The drain turns an error into Landing::NotLanded (drain.rs:3804-3819), and B's link is already Landed. If C's landing comes next, landed_commit_for(head, C) is still X while the remote holds X', so land_pr refuses at landing.rs:229-237. The plan's own risk 4 names a concurrent dispatch (max_concurrency = 2) as the cause of a moved head, and this window is new because the plan releases the lock during the push. Fix: When the head has moved at the re-check under the re-taken lock, re-plan from the new head before bailing. resync_tip_keeping needs no further push, because each remote head now matches the adopt rule (merged is its ancestor and the trees are equal). Then run reset_keep in the same locked step. Bail only if that re-plan still needs a push or conflicts. Add the case to the criterion-2 test or to a land.rs unit test.",
+      "location": "Decision 3 (order and lock); Decision 6 exits (g) and (h)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion-2 test never shows that `athena land <job>` reruns the rebuild, although the error text promises it",
+      "evidence": "The second attempt calls Athena::rebuild_after_merge directly. The promised path is Athena::land_pr: the link loads as Landed, landed_commit_for(head, B) returns H_B, then after_merge runs (landing.rs:899-959). The test does not cover that path, so the claim in the error is untested. Fix: In the second attempt, either go through the after_merge path with a Landed report (as after_merge_tests.rs does), or assert that landed_commit_for(head, B) still returns H_B after the failed attempt, which is what a rerun of land relies on.",
+      "location": "Demonstrations, Criterion 2",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "published_heads classifies every commit of landed..head, but the replay walk is first-parent only",
+      "evidence": "Git::replay walks `rev-list --first-parent` (athena-git lib.rs:928-933). After an earlier keep, the old X is reachable through K's second parent, so a plain rev-list landed..head classifies it as JobLanding(C) again. It also reads the remote branch for a job landing on a hand-merged side branch (brief item c), which the walk can never match. The result is harmless but means extra remote reads and ensure_commit calls. Fix: Use `rev-list --first-parent landed..head` in published_heads, the same set the walk visits. Add one sentence, or a unit test, saying that a hand-merged side branch never gets a keep.",
+      "location": "Step 3 (published_heads) against Step 2 (first-parent walk)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A concurrent `athena land C` in another process is not excluded while the rebuild pushes athena/<C>",
+      "evidence": "Athena::land_pr holds only try_lock_job(C) (landing.rs:853), and the rebuild takes no job lock for C before pushing to its branch. check_push and a plain push keep the race from rewriting anything. The loser still gets a confusing error, for example C's land judging head X' against local X. Fix: Before pushing a job's branch, try state.try_lock_job(J). If the lock is busy, skip the keep for that job and print one ui line, or document why it is not needed.",
+      "location": "Step 3; Decision 3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-2 plan resolves every blocker and major finding from round 1. Finding 1: it now keeps the work branches of stacked jobs. Those are the branches that really diverge, since publish pushes athena/<C> and a Landed link is never pushed again (landing.rs:184-191, 209-237). The new head X' is pushed as a fast-forward, guarded by check_push (pr.rs:308-324). Finding 2: criterion 1 now runs the real gh::land_pr through land_through_pr (test_support.rs:620-669) for the stacked job C, on the kept range. Finding 3: Decision 1 has a commit-shape table (local branch, origin/main, athena/B, athena/C, next pull request range, before and after), and the fixture has a stacked job plus records-only and intervention commits. Finding 4: check_pr_head, its rfind of the last landing, landed_commit_for and the real intent and landing are asserted on M..X'. I checked the design against the code, reading these: K, whose tree is its first parent's, passes invariant::check through the parent-fingerprint rule (invariant.rs:128-131). classify_pre_merge makes K RecordsOnly (invariant.rs:341-347). check_after_cutover gives merge_base M and classifies H_B, X, K and X' by the pre-merge rule (history.rs:142-166). landed_commit_from_records uses git log --diff-filter=A, which follows K's first parent because K matches it on that path, so it finds X'. H_B in the next pull request's range is already the case for today's stacked pull requests. The demonstrations use real git, a bare origin and real seams; the rejection comes from a ref lock file, not a double. The dependents list matches the callers I grepped (resync_onto_merge at test_support.rs:562 and trailer_stop.rs:134, resync_tip at run/tests.rs and in land.rs, after_merge at landing.rs:959). The remaining findings are minor: a head that moves during the push leaves a partial state the drain will not rerun, the rerun-via-land claim is untested, published_heads should walk first-parent only, and a concurrent land of the same job is not excluded."
+}

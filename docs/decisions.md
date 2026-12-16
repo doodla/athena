@@ -5881,3 +5881,52 @@ should replace those estimates with its figures.
   athena-core relaxed_checks_newly_refuse_nothing`. Not measured: the share of past accepted readings newly refused
   (it is 0% by construction, since the new rules accept a superset; the replay at verification measures it), and how
   many reads the change saves.
+
+## D196 · The rebuild after a merge takes the pushed work-branch heads as an input and moves the branch only after they are pushed
+
+- **Case:** The owner had to merge by hand when a landing push was refused as a non-fast-forward after the local
+  branch had been rebuilt onto the host's squash (job 20261216-124855-1ebq, a retry of job 20261216-121001-n2d5,
+  which ended in planning with no code). A job C landed on top of job B is pushed as `athena/<C>` and its pull
+  request opened before B merges. When B's pull request is squashed, `resync_tip` replays C's landing commit `X` onto
+  the host's commit under a new hash `X'`, so the pushed `X` is no ancestor of the local branch. `athena land <C>` then
+  refuses the pull request (its head is not the job's landing commit), and the push guard refuses a push of `X'` over
+  `X`.
+- **Decision:** `Athena::rebuild_after_merge` (`crates/athena-core/src/land.rs`) reads the work-branch heads on origin
+  for the job landings it replays, and `resync_tip_keeping` adds, before such a landing `X` whose branch holds exactly
+  `X`, one keep commit (the tree of the rebuilt tip so far, parents: that tip and `X`) and replays `X` on it. The
+  replayed landing `X'` has `X` as an ancestor, is pushed to `athena/<C>` as a plain fast-forward, and only after every
+  push succeeds does the local branch move. A branch that already holds a descendant of the merged commit with the
+  tree the replay gives (an earlier attempt pushed it) is adopted and nothing is pushed. A keep is made only when the
+  gate's own cutover state is shown (`[history] cutover_job` read at the head, `cutover_state` is `Shown` and its `c0`
+  an ancestor of the head); with no origin, a pending cutover or no pushed branch the rebuild is the old one and
+  nothing is pushed. The merged job's own branch is never read or pushed. No refusal or probe rule is added, and
+  `resync_tip` and `resync_onto_merge` keep their signatures.
+- **Alternatives:**
+  - (a) Push the merged job's own branch: no production code pushes a landed job's branch again, so no branch that
+    diverges is fixed.
+  - (b) Replace the remote head with the rebuilt commit: Athena never forces a landing head; replace is for the early
+    head only.
+  - (c) Push the whole rebuilt tip: it would publish records-only, intervention and hand commits that were never
+    pushed.
+  - (d) Give the replayed landing a second parent instead of a keep commit: it needs the gate to accept a landing
+    merge, and a log of the records path would pick the old commit as the landed one.
+  - (e) Move the local branch first and push after: that is the divergence.
+- **Tradeoff:** The next pull request's range holds the earlier job's landing, the old landing, the keep commit and the
+  replayed landing, so a job appears as two job landings in one range; the checks that read the range (`check_pr_head`,
+  the landing-intent and landing records) accept this and a test runs them. The keep needs the shown cutover, so a
+  repository before the cutover is rebuilt as before. A rerun after a refused push or a kill between the push and the
+  move adopts the earlier push, but the pushed branch stays updated while the local branch is unchanged until then.
+  Only stacked jobs whose branch holds exactly the landing commit are kept; a branch with an early candidate or a pushed
+  fix gets none.
+- **Reversal cost:** Low; make `published_heads` return an empty map and the rebuild is the old single locked step. A
+  keep commit already pushed stays in the history of its branch.
+- **Provenance:** Root cause: the remote work-branch head was not an input to the post-merge rebuild, and the push was
+  treated as the last step, so the local branch moved before any push and diverged from a branch already pushed. Read:
+  `crates/athena-core/src/land.rs` (`resync_tip`, `resync_onto_merge`), `crates/athena-core/src/gh/landing.rs`
+  (`land_pr`, `publish`, `after_merge`, `landed_commit_for`), `crates/athena-core/src/pr.rs` (`check_push`),
+  `crates/athena-core/src/gh/remote.rs`, `crates/athena-core/src/pr_check.rs` (`check_pr_head`),
+  `crates/athena-gate/src/invariant.rs` (`classify_pre_merge`) and `crates/athena-gate/src/attribution.rs`
+  (`cutover_state`). Ran: `cargo test -p athena-core landing` (the keep tests, with local bare repositories as origin and
+  a lock file in the bare repository as the refused push), `cargo test -p athena-core land::` and `cargo test -p
+  athena-gate landing_tests`. Not measured: how often a stacked job's branch is pushed before its predecessor merges,
+  and the host's own behavior on a pull request whose head gained a merge commit (the tests use local repositories).
