@@ -1,0 +1,47 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261216-154250-j0wq",
+  "at": "2026-12-16T15:42:51.008269733Z",
+  "trigger": "intervention",
+  "job": "20261216-124855-1ebq",
+  "intervention": "20261216-154242-357m",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "For job 20261216-124855-1ebq, GitHub refused Athena's landing push to the the person running Athena/next5 working branch with HTTP 403. This was the 8th landing in a row. The the person running Athena pushed the landed commit a4b4dfe9f352 by hand. They checked that crates, docs, BRIEF.md and CHANGELOG.md matched the landed commit. The landing is itself the fix for this problem, but the running binary was built before it, so it could not protect its own landing.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": false,
+  "earlier_cases": [
+    "20261216-120943-5w12",
+    "20261216-074248-acjz",
+    "20261216-054159-6nfs",
+    "20261215-205351-b1xx",
+    "20261215-153708-4ptf"
+  ],
+  "decisions_matched": [],
+  "cause": "The landing treats the push as a last step with no protection. It does not check beforehand that the credential can write to the working branch. It keeps no pending-push state, does not retry, and does not treat repeated 403s as a permission or grant problem. It records the landing as done even though only the local clone has the commit. Seven earlier occurrences were each fixed by hand, so Athena's behavior never changed. The fix finally built for this class cannot protect the landing that carries it, because the older installed binary does the landing.",
+  "other_causes": [
+    "A self-landing change is applied by the previous build, so a fix for landing behavior cannot help its own landing.",
+    "Nothing treats a run of identical refusals as a signal to stop and report a permission problem, so the same manual fix was repeated eight times."
+  ],
+  "open_hypotheses": [
+    "The input does not say why GitHub returns 403 (token scope, branch protection or grant expiry), so the underlying permission cause is unconfirmed.",
+    "The input does not show whether the landing fix includes a write-permission preflight or only a pending-push and retry path."
+  ],
+  "contradictions": [
+    "Unlike the earlier cases, the event does not mention a diverged local branch or a stale-build stop. The the person running Athena only pushed and checked that the files matched."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Make landing push-safe in three parts. First, check before landing that the credential can write to the working branch, and refuse early with a clear permission message if it cannot. Second, rebuild or move the local branch only after the push succeeds, or keep a pending-push record, retry, and hold the job as not-yet-landed until the push is confirmed. Third, stop after repeated 403s and report a grant problem instead of repeating a manual push. A self-landing catch-up step is also needed, so the first landing of this fix is covered by the new code and not by the old binary.",
+  "proposed_request": "Make `athena land` safe against a refused push to the working branch. Before landing, check that the credential can push to the working branch, and if it cannot, stop with a message that says the grant is missing and leave the job unlanded. Move or rebuild the local branch onto the merged commit only after the push succeeds. If a push is refused (HTTP 403 or other), keep a pending-push record, retry with backoff, and report the job as pending, not landed, until the remote has the commit. After two refusals in a row, stop the drain with a clear permission message. Add a catch-up step so that the first landing after this change is checked by the new code even though the older installed build lands it. Tests must use a fake remote that returns 403, and must show that the local branch stays an ancestor of the remote and that the job is not recorded as landed. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.141408,
+    "input_tokens": 2,
+    "output_tokens": 1384
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
