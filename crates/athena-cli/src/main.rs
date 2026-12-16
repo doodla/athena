@@ -10,6 +10,7 @@ use anyhow::Result;
 use athena_cli::{display, drain, hooks, slot_exec, wiring};
 use athena_core::reading::Proposal;
 use athena_core::run::GoResult;
+use athena_core::store::{JobState, Records};
 use athena_core::{Athena, Ui};
 use athena_data::records::{AcceptedBy, OutcomeState};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -943,7 +944,31 @@ fn land_pr_code(report: &athena_core::gh::PrReport) -> u8 {
     }
 }
 
+/// The notice for a job that `go` will run whole: a proposed job with a capability reading (the one state in
+/// which `go` dispatches). A read-only peek at records; any failure gives no notice and `go` then raises its
+/// own error.
+fn pre_run_notice(athena: &Athena, job: &str) -> Option<String> {
+    let head = athena.head().ok()?;
+    let records = Records::load(&athena.git, &head).ok()?;
+    let id = records.resolve(job).ok()?;
+    let record = records.jobs.get(id.as_str())?;
+    let reading = record.latest_reading()?;
+    if record.state() != JobState::Proposed || reading.capability.is_none() {
+        return None;
+    }
+    Some(display::run_notice(
+        id.as_str(),
+        std::process::id(),
+        &reading.forecasts.reader.wall_time_s,
+    ))
+}
+
 fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool) -> Result<u8> {
+    // Every command that runs a job comes through here: say first what it will do, on stderr so `--json`
+    // stdout stays one value.
+    if let Some(text) = pre_run_notice(athena, job) {
+        eprintln!("{text}");
+    }
     match athena.go(job, accepted_by, &Terminal)? {
         GoResult::Reread(p) => {
             if json {
