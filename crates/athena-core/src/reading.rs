@@ -5165,6 +5165,62 @@ mod tests {
         }
     }
 
+    /// Root cause of the failure class ambiguous-term-misread-as-narrow-deliverable (jobs
+    /// 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc): the reader was never told that a
+    /// delivery verb means a state the user can observe. The reader's rule line says it; this test ties that
+    /// line to the code that enforces it, so a renamed check, a new verb, a reworded state or a moved
+    /// governance path cannot leave the line behind.
+    #[test]
+    fn the_reader_delivery_rule_matches_the_checks_that_enforce_it() {
+        let line = athena_context::briefs::READING_RULES
+            .iter()
+            .find(|rule| rule.contains("`check_outcome_state`"))
+            .expect("the reader has no rule line for delivery requests");
+        // It names every delivery verb the check reads.
+        for (verb, _) in DELIVERY_VERBS {
+            assert!(
+                line.contains(verb),
+                "the rule lacks the verb {verb}: {line}"
+            );
+        }
+        // It gives a state phrase the check accepts.
+        assert!(
+            OUTCOME_STATE_PHRASES
+                .iter()
+                .any(|phrase| line.contains(phrase)),
+            "the rule gives no accepted state phrase: {line}"
+        );
+        // It names the workflow path the governance check lists, and both checks as run by the gate.
+        assert!(
+            GOVERNANCE_BY_NAMED_PATH
+                .iter()
+                .any(|(path, _)| *path == ".github/workflows/"),
+            "the governance table no longer names the workflows directory"
+        );
+        assert!(line.contains(".github/workflows"), "{line}");
+        let checks = include_str!("reading/checks.rs");
+        for check in ["check_governance_coverage", "check_outcome_state"] {
+            assert!(
+                checks.contains(&format!("step!({check}(")),
+                "{check} is no longer a step of the refusing check"
+            );
+            assert!(line.contains(&format!("`{check}`")), "{check}: {line}");
+        }
+        // The state the line asks for is what the check demands, for each verb: a file-only reading is
+        // refused by `check_outcome_state`, and a behavior criterion naming the state is accepted.
+        for (verb, _) in DELIVERY_VERBS {
+            let request = format!("{} the explainer page", verb.to_uppercase());
+            let file_only = governed_reading(&["docs/x.md"], &["docs/x.md exists"], &[]);
+            let (name, _) = refusing_check(&file_only, &request, None, &[], None)
+                .unwrap_or_else(|| panic!("{request}: a file-only reading was accepted"));
+            assert_eq!(name, "check_outcome_state", "{request}");
+            let mut stated = file_only.clone();
+            add_behavior(&mut stated, "The page is reachable at its public URL");
+            check_reading_acceptance(&stated, &request, None, &[], None)
+                .unwrap_or_else(|e| panic!("{request}: {e}"));
+        }
+    }
+
     #[test]
     fn delivery_verbs_are_found_after_lead_ins_and_markers() {
         let found: [(&str, &str); 12] = [

@@ -1,0 +1,76 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121044-dhdz",
+  "round": 1,
+  "at": "2026-12-16T18:13:31.595590884Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/run_notice.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/run_notice.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/binary.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/binary.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "xtask/shard-timings.txt is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, xtask/shard-timings.txt",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "If the worker stops before it dispatches, the job stays `proposed` with no process. The caller has already got exit 0, and no reader can tell this from a worker that is still starting.",
+      "evidence": "Several checks in `go_job` and `dispatch` refuse or return before the job is Dispatched. The paused-line bail is at run/mod.rs:1062-1064. A configuration or numbers change makes a `User` caller return `GoResult::Reread` (run/mod.rs:1072-1090), and that path calls the reader model. The low-disk refusal is another: binary.rs:149-181 asserts it today, and the plan adds `--foreground` to that test because under detach the refusal would only reach the log. In all these cases the parent has already printed 'runs in a detached worker' and exited 0. `state_name` (status.rs:1112-1117) only distinguishes running from interrupted for Dispatched jobs, so `athena status` shows plain `proposed`. The notice tells the caller to check `athena status`, so the caller waits on a job nothing is running. The parent's pre-flight covers only the kill switch and the job lock. The plan's statement that 'each exit leaves a state the existing readers already understand' does not hold for these exits. Fix: Show the reader that the worker ended. Option (a): `athena status`, or at least the status line for a proposed job, reads the end line of `<state>/workers/<job>.log` when no process holds the job lock. It then shows e.g. `proposed (worker ended, exit N: <last error line>; see <log>)`. Option (b): the parent waits, with a bound, until the worker either holds the job lock with the job Dispatched or exits, and passes on the worker's exit code and error when it exits first. A reread involves a model call, so say how (b) bounds that case, or use (a). Add a detach.rs test: start a detached `go` whose worker is refused before dispatch, e.g. a STOP file created after the parent returns, or a paused line. Assert that the reader you choose reports the ended worker and does not just show `proposed`. List the status.rs reader in Dependents.",
+      "location": "Decision 5, exits (5) and (6); Risks 'An error inside the worker'; crates/athena-core/src/run/mod.rs:1062-1090",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan does not say where in `main` the worker-mode code goes. If it runs before the git-hook and cargo-shim dispatch, hook processes would call setsid and print worker lines.",
+      "evidence": "`main` first checks the binary name: `pre-commit` and `commit-msg` run as git hooks, and `cargo` runs the build-slot shim. `ATHENA_JOB_WORKER` is inherited by every child the worker starts that does not clear its environment, such as git commits whose hooks link to the athena binary (binary.rs:16-23 installs them that way). Step 5 says only 'In `main`, when the worker marker is set'. Fix: Do the setsid call and the `athena worker:` start and end lines only after the hook and cargo dispatch, and only when the subcommand is `Go`. Alternatively, have the worker remove `ATHENA_JOB_WORKER` from its own environment after reading it, so its children never inherit it.",
+      "location": "Step 5; crates/athena-cli/src/main.rs:627-639",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The worker is started from `athena.athena_bin` (`current_exe`). If the installed binary is replaced during a long `ask --yes` read, starting the worker fails.",
+      "evidence": "`athena_bin` is `std::env::current_exe()`. On Linux, once the file is replaced it resolves to a path ending ` (deleted)`, which cannot be executed. A drain or `setup.sh` can rebuild while `ask --yes` waits on the reader for minutes. The parent would then exit 1 with the `--foreground` advice instead of starting the worker. Fix: On Linux, start the worker from `/proc/self/exe`, which still points to the running image. Otherwise fall back to `wiring::installed_binary()` when the `current_exe` path does not exist. State which one the plan uses.",
+      "location": "Step 6 (`spawn_worker(athena.athena_bin, ...)`); crates/athena-cli/src/wiring.rs:178",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A detach test that fails before `wait_for_worker_end` leaves a worker running in its own session. The worker escapes the check runner's process group and outlives the test's tempdir.",
+      "evidence": "The workers are session leaders by design, so a timeout kill of the test's process group does not reach them. The plan waits for the end line only on the success path ('Each test waits for the worker's end line before its tempdir is dropped'). A panic before that wait drops the tempdir while the worker still writes to the scratch directory. Fix: Give the fixture a Drop guard that kills each recorded worker pid with `rustix::process::kill_process_group` (the worker is its own group leader), then waits briefly for the log's end line or the process's exit.",
+      "location": "Step 7 / crates/athena-cli/tests/detach.rs",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The shard timing estimate for the new target looks low.",
+      "evidence": "run_notice.rs has 6 nested-run tests and is listed at 25.00 (shard-timings.txt:38). detach.rs has 7 tests, several of which run 4 commands to the landing or wait for a worker. 15.00 is probably an underestimate, though it is only an estimate either way. Fix: Use a value at least as large as run_notice's, e.g. 40.00, and keep labelling it an estimate.",
+      "location": "Step 9 / xtask/shard-timings.txt",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The new direct dependency breaks the manifest convention of `.workspace = true`.",
+      "evidence": "Every dependency in the athena-cli manifest, and in the xtask manifest, is declared with `.workspace = true`. The plan writes `rustix = { version = \"1\", features = [\"process\"] }` directly in the crate to avoid touching the root Cargo.toml. Fix: Keep it as is and record the choice in D197. Or add `rustix` to `[workspace.dependencies]` and name the root Cargo.toml as a deliverable.",
+      "location": "crates/athena-cli/Cargo.toml (plan's Files entry); crates/athena-cli/Cargo.toml:15-33",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan fixes the right place. I read crates/athena-cli/src/main.rs:966-1053 and commands.rs:300-304: every run command (`go`, `ask --yes`, `retry --yes`, `approve-work --yes`, `accept-proposal --yes` and the Enter prompt) goes through `go_and_report`, and the drain calls `Athena::go` directly. The other claims I checked also hold. rustix 1.1.5 is in Cargo.lock:657, and athena-cli does not list it yet. `job_lock_held` and `try_lock_job` use flock, so the lock is freed when the worker dies. `ATHENA_SCRATCH_DIR` reuse in nested.rs:26-45 lets the worker see the same scratch repository. The `worked_on` and `state_name` mapping is at status.rs:1105-1117. The run_notice.rs and binary.rs edits are forced (I checked their assertions), and so is the shard-timings line. The demonstrations run the real binary, a real launcher and a real SIGKILL, so they would fail on the base commit.\n\nOne major flaw remains. Decision 5 says every exit leaves a state the existing readers understand, but that is false for the many ways the worker can stop before it dispatches. Examples are a reread after a configuration change, a paused line, an admission refusal and a low-disk refusal. The caller has already got exit 0 and a notice saying the job runs. The job stays `proposed` with no process, and `athena status` cannot tell this apart from a worker that is still starting. The only record is a log line. That leaves the caller without exactly the information the request asks the change to provide. The other findings are minor: where the worker code goes in `main`, `current_exe` after the binary is replaced, test workers that can outlive a failed test, and the timing estimate.\n\nVerdict: revise."
+}

@@ -12,6 +12,7 @@ use athena_data::records::{
     CriterionKind, DeliverableAction, Forecast, OutcomeState, Quantiles, Reading, Score,
 };
 use std::fmt::Write;
+use std::path::Path;
 
 /// The result of `athena check --pr-head`: one line per offending commit (its sha and why), then a summary.
 pub fn pr_head_report(report: &athena_core::pr_check::PrReport) -> String {
@@ -348,14 +349,29 @@ pub fn duration(seconds: f64) -> String {
     }
 }
 
-/// The notice printed before a command runs a whole job: what it will do, for roughly how long, and how to
-/// check on it. `wall_time` is the reading's forecast, dispatch to the final verdict.
-pub fn run_notice(job: &str, pid: u32, wall_time: &Quantiles) -> String {
+/// The notice printed when a command hands a whole job to a detached worker and returns: what runs, where, for
+/// roughly how long, and how to check on it. `wall_time` is the reading's forecast, dispatch to the final
+/// verdict; `worker_pid` is the worker, a session leader that outlives the command.
+pub fn run_notice(job: &str, worker_pid: u32, log: &Path, wall_time: &Quantiles) -> String {
+    format!(
+        "athena runs the whole job {job} in a detached worker (pid {worker_pid}, its own session), so the job outlives this command and whatever launched it.\n\
+         Estimate (from the reading's forecast, and it can run longer): {} typical, {} at the slow end, from dispatch to the final verdict.\n\
+         The worker's output goes to {}. To check on it: `athena status` lists the job as `running` (`interrupted` if the worker died, or `proposed` with `worker ended` if it was refused before it started), or run `kill -0 {worker_pid}`.\n\
+         If the worker dies, `athena retry {job}` resumes the job. To wait for it here instead, use `athena go {job} --foreground`.",
+        duration(wall_time.p50()),
+        duration(wall_time.p90()),
+        log.display(),
+    )
+}
+
+/// The notice printed before a command runs a whole job in its own process (`--foreground`, or `--json`): what
+/// it will do, for roughly how long, and how to check on it.
+pub fn foreground_notice(job: &str, pid: u32, wall_time: &Quantiles) -> String {
     format!(
         "athena runs the whole job {job} here, in this process, in the foreground, until it ends.\n\
          Estimate (from the reading's forecast, and it can run longer): {} typical, {} at the slow end, from dispatch to the final verdict.\n\
          Process id (pid {pid}). To check on it: `athena status` lists the job as `running` (`interrupted` if the process died), or run `kill -0 {pid}`.\n\
-         A caller that stops a foreground command at a time limit also stops the job; `athena retry {job}` resumes it. To keep a job past such a limit, run `athena go {job}` under `nohup` or `setsid`.",
+         A caller that stops a foreground command at a time limit also stops the job; `athena retry {job}` resumes it. Run without `--foreground` or `--json` to start a detached worker that outlives the caller.",
         duration(wall_time.p50()),
         duration(wall_time.p90()),
     )
@@ -1096,7 +1112,11 @@ fn plan_suffix(j: &athena_core::status::JobLine) -> String {
         .set_aside
         .as_ref()
         .map_or(String::new(), |reason| format!(" · {reason}"));
-    format!("{priority}{plan}{hold}{retried}{on_hold}{set_aside}")
+    let worker = j
+        .worker
+        .as_ref()
+        .map_or(String::new(), |note| format!(" · {note}"));
+    format!("{priority}{plan}{hold}{retried}{on_hold}{set_aside}{worker}")
 }
 
 /// The lines of work the scope guard flagged or paused, one block each: level, first id and signals (T1 to
@@ -1852,6 +1872,9 @@ pub fn trace(t: &JobTrace) -> String {
         "job {} · {} · records in {}/",
         t.id, t.state, t.directory
     );
+    if let Some(note) = &t.worker {
+        let _ = writeln!(out, "worker      {note}");
+    }
     if let Some(req) = &t.request {
         let _ = writeln!(out, "\nrequest     {}", req.trim());
     }
@@ -2087,20 +2110,56 @@ mod tests {
     #[test]
     fn the_run_notice_says_what_runs_for_how_long_and_how_to_check() {
         let q = Quantiles::new(1.0, 5.0, 60.0).unwrap();
-        let text = run_notice("20261010-153012-k7q2", 4242, &q);
+        let log = Path::new("/state/workers/20261010-153012-k7q2.log");
+        let text = run_notice("20261010-153012-k7q2", 4242, log, &q);
         for needle in [
-            "runs the whole job 20261010-153012-k7q2 here, in this process, in the foreground",
+            "runs the whole job 20261010-153012-k7q2 in a detached worker",
+            "pid 4242",
+            "its own session",
             "Estimate",
             "5s typical",
             "1m at the slow end",
-            "pid 4242",
+            "/state/workers/20261010-153012-k7q2.log",
             "athena status",
+            "worker ended",
             "kill -0 4242",
             "athena retry 20261010-153012-k7q2",
-            "nohup",
+            "--foreground",
         ] {
             assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
         }
+        for banned in ["in the foreground", "nohup", "setsid", "in this process"] {
+            assert!(!text.contains(banned), "{banned:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_foreground_notice_keeps_the_old_caution() {
+        let q = Quantiles::new(1.0, 5.0, 60.0).unwrap();
+        let text = foreground_notice("20261010-153012-k7q2", 4242, &q);
+        for needle in [
+            "runs the whole job 20261010-153012-k7q2 here, in this process, in the foreground",
+            "5s typical",
+            "pid 4242",
+            "kill -0 4242",
+            "athena retry 20261010-153012-k7q2",
+            "Run without `--foreground` or `--json`",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+        assert!(!text.contains("nohup"), "{text}");
+    }
+
+    #[test]
+    fn the_trace_shows_the_note_of_a_worker_that_ended() {
+        let mut t = trace_with_critique(None);
+        assert!(!trace(&t).contains("worker  "), "{}", trace(&t));
+        t.worker = Some("worker ended, exit code 1: error: x (log /l)".into());
+        let text = trace(&t);
+        assert!(
+            text.contains("worker      worker ended, exit code 1: error: x (log /l)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2160,6 +2219,7 @@ mod tests {
             introspections: vec![],
             commits: vec![],
             directory: "records/jobs/x".into(),
+            worker: None,
         }
     }
 
@@ -2724,7 +2784,14 @@ mod tests {
             retried_as: None,
             on_hold: false,
             set_aside: None,
+            worker: None,
         };
+        let mut ended = line(Priority::Normal);
+        ended.worker = Some("worker ended, exit code 1: error: x (log /l)".into());
+        assert_eq!(
+            plan_suffix(&ended),
+            " · plan accepted r1 · worker ended, exit code 1: error: x (log /l)"
+        );
         assert_eq!(
             plan_suffix(&line(Priority::High)),
             " · priority high · plan accepted r1"
@@ -2816,6 +2883,7 @@ mod tests {
             retried_as: Some("20260101-000000-abcd".into()),
             on_hold: false,
             set_aside: None,
+            worker: None,
         };
         assert_eq!(plan_suffix(&line), " · retried as 20260101-000000-abcd");
         let mut set_aside = line.clone();

@@ -1,0 +1,47 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261216-175126-avch",
+  "at": "2026-12-16T17:51:26.823831024Z",
+  "trigger": "intervention",
+  "job": "20261216-121040-dkjm",
+  "intervention": "20261216-175118-ad2e",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "After job 20261216-121040-dkjm landed (commit 4fa3b11c3edf), the landing push to the person running Athena/next5 was refused with HTTP 403 again. The refusal came after the delete of the CI branch athena/ci/20261216-121040-dkjm had also failed. The commit was left local-only after the drain moved on. This was the first landing run by a binary that already had the keep-pushed-history fix, and that fix did not stop the 403. The the person running Athena pushed the branch by hand after checking that crates, docs, BRIEF.md and CHANGELOG.md matched the landed commit.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": false,
+  "earlier_cases": [
+    "20261216-155021-2nxy",
+    "20261216-154250-j0wq",
+    "20261216-120943-5w12",
+    "20261216-074248-acjz",
+    "20261216-054159-6nfs"
+  ],
+  "decisions_matched": [],
+  "cause": "The 403 comes from the credential's write permission on the working branch and on CI branch deletion, and the landing never checks or handles that permission. The keep-pushed-history fix only protects local history after a refused push. It does not stop the push being refused. The landing still records the job as landed with the commit only in the local clone, keeps no pending-push state, does not retry, and does not treat repeated 403s as a permission or grant problem. This is at least the ninth occurrence, and each one was fixed by hand.",
+  "other_causes": [
+    "The failed CI-branch delete shows the same credential also lacks delete rights, but nothing treats that as an early sign that the push will be refused.",
+    "Earlier occurrences were fixed by hand each time, so no one fixed the permission itself."
+  ],
+  "open_hypotheses": [
+    "The cause of the 403 itself is not in the fields: it may be a token scope, a branch protection rule, or an expired or missing grant.",
+    "Whether the fix works is unconfirmed: it may have worked for history but not for the push, or it may not have been exercised in this run."
+  ],
+  "contradictions": [
+    "The earlier cases say the fix was built to stop this class, but this landing, run by a binary that includes the fix, still needed a hand push. The fix cannot be the whole prevention."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Before a landing rewrites anything, run a preflight that checks the credential can push to the working branch and delete CI branches. Treat a 403 on either as a permission problem and stop with a clear message naming the missing grant. Record a pending-push state when a push is refused, so the landing is not recorded as complete. A later drain or status then shows the unpushed commit, and the push retries once the grant is restored. A 403 on the CI-branch delete should not be a silent warning, because it predicts the push refusal.",
+  "proposed_request": "Make landing safe against a refused push to the working branch. (1) Before landing, check that the credential can push to the working branch and delete athena/ci/* branches. If it cannot, stop before changing anything and tell the person running Athena which grant is missing. (2) If a push is refused with HTTP 403 after landing begins, record a pending-push state for the landed commit and do not mark the job fully landed. Show the pending push in athena status and in the drain's end summary. (3) Retry the push on the next drain or on an explicit command, and clear the state when the push succeeds. (4) Treat a failed CI-branch delete as a warning sign that is checked in the same preflight. Add tests with a fake remote that refuses pushes and deletes with 403. The tests should show that the preflight stops the landing, the pending state is recorded and shown, and the retry clears it once the remote accepts. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.14237999999999998,
+    "input_tokens": 2,
+    "output_tokens": 1442
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

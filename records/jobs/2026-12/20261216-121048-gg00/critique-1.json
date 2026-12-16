@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121048-gg00",
+  "round": 1,
+  "at": "2026-12-16T20:31:44.845016361Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "\"Governed file\" is read as an `is_governance` file, but the request's \"governed content\" is the landing fingerprint's class (every path except records/ and owner paths)",
+      "evidence": "attrs.rs:135-139: the fingerprint covers governed paths, meaning \"everything except `records/` and owner paths\". land.rs reports staleness as \"governed content changed\". admission.rs:63-68: `is_governance` covers only ROOT_GOVERNANCE, .gitattributes, workflow files and tool configs. Under this plan, two jobs whose readings both list crates/athena-cli/src/drain.rs (governed content, not a governance file) still run side by side, because decision 2 makes `src/a.rs` against itself \"no match\". Fix: Send this back to the reading. Either define \"same governed file\" as any shared path outside the shared append-only files (the existing `paths_disjoint` rule applied to reading deliverables), or state plainly that only governance config files are covered and explain why that addresses the class. Drop the requirement to use `is_governance` unless the reading means governance config files only.",
+      "location": "Reading, criterion 3, and plan decision 2",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The named root cause is not shown by the evidence: read jobs are already grouped on their deliverables, so the new check would not have prevented any recorded stale job",
+      "evidence": "topics.rs:397-401: once a job has a reading, `entry.touches` is the reading's deliverables. drain.rs:3464 inserts `entry.touches` into `State.touches`, and plan grouping and `pick_ahead` (drain.rs:3187) require `paths_disjoint`. All seven evidence jobs were approved retries with readings (\"Read as\" in the request), so they were already grouped on deliverables. They went stale because a sibling changed *disjoint* governed content: for example, 4bd944f (HISTORY.txt:854-863) touches none of h7je's drain.rs, and d6f8678 (HISTORY.txt:887-889) touches none of k8mh's defaults.toml or reading files. The plan concedes in its open question that \"disjoint code files still go stale\". Fix: Before planning, check the evidence pairs against their deliverables, using records or the drain log, and say how many the new check would have prevented. If the answer is none, the root-cause fix is the rebase-and-re-verify path, half (2), or serializing all change jobs. Raise this with the user instead of shipping a check that prevents no recorded case, and do not let CHANGELOG.md claim this root cause unless the data shows it.",
+      "location": "Approach (\"The gap is at job start\") and the CHANGELOG/D198 root-cause text",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "For a retry item the reading lives on the new job (`read.job`), not on `item.job`, so the claim could use the old job's deliverables or none",
+      "evidence": "drain.rs:1787-1795: for `ReadOf::Retry(old)` the read returns a new job id. drain.rs:1821 uses `read.job` and falls back to `item.job`. topics.rs:382 reads `job.latest_reading()` for the job passed in. Fix: Look up the expected files for `read.job` (the job that will actually run), and fall back to `item.job` and then `State.touches`.",
+      "location": "Plan step 4: `self.steps.plan_entry(&item.job)`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Judging a directory-versus-file overlap only on the longer path misses a governance directory named by one side",
+      "evidence": "`is_governance` rejects `.github/workflows/` (admission.rs:66). A reading that lists a whole directory holding a tool config, such as `crates/x/`, matches a sibling's `crates/x/clippy.toml` only through the file. That case is covered, but a sibling listing just `crates/x/` against one listing `crates/x/src/a.rs` is not, though the first may edit the config. Fix: If the rule stays narrow, state this limit in D198. Otherwise it goes away under the broader rule in the first finding.",
+      "location": "Plan decision 2 (\"the more specific (longer) path\")",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": "The request (failure class 20261108-151816-2cd4 and its seven stale jobs) is about \"governed content\": the landing fingerprint's class, which covers every path except records/ and owner paths (crates/athena-git/src/attrs.rs:135-139). The reading's criterion 3 narrows \"governed\" to `admission::is_governance`, which covers only a short list of root and tool config files (admission.rs:63-68). The reading also picks half (1), \"serialize jobs whose expected files share a governed file\". For jobs that were already read, which is every evidence job (each has a \"Read as\" line), the plan groups already do this: a read job's plan touches are its reading's deliverables (topics.rs:397-401), and drain.rs:3464 feeds them to grouping through paths_disjoint (drain.rs:1107). So the accepted scope would not have stopped any of the reported staleness, and the \"root cause\" it names is not the cause the evidence shows.",
+  "summary": "I checked the plan's code references and they hold: `run_job` at drain.rs:1739, `work` at 2087, `overlap` at 1095, `SHARED_APPEND_ONLY`/`group_paths` at 1083-1092, `pause` at 3063, `is_governance` at admission.rs:63, and D197 as the last decision heading. The claim-and-wait design avoids deadlock by holding no budget cap and no claim while it waits, it lists every exit, and its tests use the real `drain_concurrent` with a data-only `World` fake. The problem is what it fixes. The plan groups already use a read job's reading deliverables (topics.rs:397-401, fed in at drain.rs:3464), and every evidence job was a pre-read retry. So the new check only helps queued jobs that were not yet read and whose request text named too few paths, and only when the shared file is one of the few `is_governance` config files. It would likely have prevented none of the seven stale jobs in the evidence. That follows from a reading that treats \"governed\" (the landing fingerprint's class, everything but records/) as \"governance\" (`is_governance`). As written, the CHANGELOG and D198 would state a root cause the data does not support. The plan itself raises the disjoint-file gap as an open question. That question should go back to the reading before any code is written."
+}

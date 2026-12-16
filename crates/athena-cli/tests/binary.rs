@@ -166,7 +166,7 @@ fn the_simulated_free_space_reaches_the_nested_run_when_a_minimum_is_set() {
         .env("ATHENA_NESTED", "20261010-153012-k7q2")
         .env("ATHENA_SCRATCH_DIR", scratch.path())
         .env("ATHENA_FREE_BYTES", "9000000000")
-        .args(["go", &job])
+        .args(["go", &job, "--foreground"])
         .output()
         .unwrap();
     let said = format!(
@@ -217,7 +217,10 @@ fn nested_ask_and_go(fx: &Fixture, free_bytes: Option<&str>) {
     assert!(out.status.success(), "{stderr}\n{stdout}");
     assert!(stderr.contains("scratch copy"), "{stderr}");
     let job = job_id_of(&stdout);
-    let out = nested().args(["go", &job]).output().unwrap();
+    let out = nested()
+        .args(["go", &job, "--foreground"])
+        .output()
+        .unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),

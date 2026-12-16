@@ -1,0 +1,157 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-121048-gg00",
+  "n": 1,
+  "at": "2026-12-16T20:21:19.750038866Z",
+  "invocation_seq": 1,
+  "base_commit": "c954b8b814dda563a876952609419fff16f591ce",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Do not run jobs that touch the same governed files side by side",
+  "summary": "Reads proposal 20261108-164503-mp0e as: when `athena drain` picks jobs to run together at max_concurrency > 1, it must not start two jobs whose expected changed files share a governed file, so it runs them in sequence instead of leaving the second to go stale. Rebasing a stale verified job onto the new main is split off as a follow-up. The audience is the maintainer, who reads the drain log and the new tests.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check that overlapping jobs do not run together, and that the new test fails without the check."
+    },
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test must pass on the final tree."
+    },
+    {
+      "id": "small",
+      "how": "Delivers only the serialization half; the rebase half is deferred."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix is placed in drain grouping, where staleness originates, instead of adding a retry."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: stop spend being lost to staleness among parallel drain jobs; the maintainer and verifier judge it. Source: proposal evidence items 1-9 (the intervention 20261108-151750-mvmd and the introspection 20261108-151802-8q0g).",
+    "Reading choice: the introspection's proposed request has two halves, (1) serialize jobs with overlapping governed files and (2) rebase a stale verified job and re-run only checks and verifier. I deliver (1) as the focused change, because it prevents the staleness at its source and keeps the change small. Half (2) needs a new landing path and is left as a follow-up. Adjust this if the person wants both.",
+    "Code survey: I read crates/athena-cli/src/drain.rs (the parallel drain, which runs the items of one plan group together up to [parallel] max_concurrency), crates/athena-data/src/config.rs (`Parallel::max_concurrency`, ceiling 16; its doc says groups hold items with no dependency and disjoint touched paths), crates/athena-core/src/admission.rs (`is_governance`), and docs/design/parallel-jobs.md. Per that design doc, plan groups already guarantee no dependency and disjoint touched paths. The evidence shows jobs still went stale, because the expected paths used for grouping do not cover governed content changed by a sibling. The producer must find where the group is formed and which paths it uses. It must read the expected files from the plan or the reading deliverables, and treat a path as shared when either job lists it and it is governed. No new record or data file is added, so no records allow-list or AnyRecord round-trip change is expected.",
+    "Existing code: crates/athena-cli/src/drain.rs, crates/athena-core/src/admission.rs, crates/athena-data/src/config.rs and docs/design/parallel-jobs.md. The criteria extend the drain's grouping and reuse `is_governance`, not a second governed-path list.",
+    "Earlier retries named in the evidence (egnb, qbwe, h7je, k8mh, 0j4b, 042815-ntc7, 030952-0f7a) are not redone by this job: each one's own change stays untouched, and any of them still wanted is retried separately. Jobs 20261108-142640-egnb (changed defaults.toml, budgets.rs, athena-context lib.rs, run_pin_tests.rs, system-facts.md, context-engineer.md, CHANGELOG.md), 20261027-044511-kktq (changed defaults.toml, budgets.rs, system-facts.md, CHANGELOG.md) and 20261108-110309-qbwe (changed display.rs, display/status_view.rs, status.rs, CHANGELOG.md) went stale or were rejected on findings about their own scope. Their findings do not apply to this change, and their candidate files are dropped except CHANGELOG.md, which this job also edits.",
+    "Environment: none reached beyond the local repository; no CI workflow, push or PR change is made, and tests use a temporary local git repository.",
+    "Consumers: none found outside the drain; no config key is added, so athena.toml and defaults.toml do not change.",
+    "The serial path (max_concurrency = 1) already runs one job at a time, so it must behave unchanged."
+  ],
+  "question": "Should this job also build the second half (rebase a stale verified job onto the new main and re-run only checks and verifier)? I assumed not, to keep the change small.",
+  "acceptance_criteria": [
+    {
+      "text": "A new drain test with two jobs whose expected files include the same governed file, run at max_concurrency 2, shows the second job starts only after the first has finished. It never runs concurrently with the first. Run `cargo test` and the test named in the diff; it must fail when the new overlap check is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test with two jobs on disjoint files at max_concurrency 2 still runs them at the same time, and a test at max_concurrency 1 gives the same order and outcomes as before. Run `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The overlap check reads expected files from the plan or reading deliverables and uses the existing `is_governance` function in crates/athena-core/src/admission.rs for the governed test. The diff adds no second hard-coded governed-path list.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md with a Provenance bullet records the serialize-overlapping-governed-files rule and says the rebase-and-reverify of stale jobs is not built. docs/design/parallel-jobs.md is updated to match, and no existing decision entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an entry that names the root cause (grouping did not look at governed files that sibling jobs change) and the fix, written for an outside reader.",
+      "kind": "content"
+    },
+    {
+      "text": "Athena's recorded fmt, clippy and test checks on the final tree pass. Nothing under records/, athena.toml or defaults.toml changes, and the deliverables are the only changed paths.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/design/parallel-jobs.md",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "Moving a stale verified job onto the new main and re-running only checks and verifier (half 2 of the introspection's proposed request), and automatic one-time retry of overlapping stale jobs.",
+    "Retrying the earlier stale jobs themselves (egnb, qbwe, h7je, k8mh, 0j4b, 042815-ntc7, 030952-0f7a); their candidate changes are dropped.",
+    "Changing athena.toml, defaults.toml, CI workflows, or the [parallel] max_concurrency ceiling.",
+    "Splitting drain.rs into child modules or any other refactor.",
+    "Editing or annotating any existing entry in docs/decisions.md or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5600.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6847133757961783,
+      "p_user_intervenes": 0.07236467236467237,
+      "cost_usd": {
+        "p10": 0.5583189338458577,
+        "p50": 1.5868519,
+        "p90": 6.933354259310036
+      },
+      "wall_time_s": {
+        "p10": 609.9548177961993,
+        "p50": 2257.026559339585,
+        "p90": 4809.070426465786
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the change touches drain concurrency and needs realistic-history tests. Lower pass and acceptance odds: the choice to deliver only half of the proposal may not be accepted.",
+  "urgent_reason": "It cuts wasted time: finished jobs go stale and their spend is lost.",
+  "hard_reason": "It changes the drain, the loop that chooses which jobs run together and so which jobs can land, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}

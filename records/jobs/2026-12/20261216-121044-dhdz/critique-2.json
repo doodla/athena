@@ -1,0 +1,83 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121044-dhdz",
+  "round": 2,
+  "at": "2026-12-16T18:23:42.466230006Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/state.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/state.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/status.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/status.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/run_notice.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/run_notice.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/binary.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/binary.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "xtask/shard-timings.txt is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, xtask/shard-timings.txt",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The answer to finding 6 moves the failure instead of removing it. After the binary is replaced, a worker started from /proc/self/exe gets an `athena_bin` path ending in ' (deleted)'. The producer's cargo shim and the agent hooks are built from that path.",
+      "evidence": "wiring.rs:178 sets `athena_bin = std::env::current_exe()`. producer.rs:381 links the producer's `cargo` to `self.athena_bin` (`shim.install(&self.athena_bin)`, env.rs:290-297). claude.rs:149 writes `hook.athena_bin` into the agent hooks. In the finding-6 scenario the worker starts, but those links point to a deleted path. The job would then fail mid-run, after spending budget, instead of failing clearly at start. The plan's risk note says the worker's `athena_bin` 'points at the same binary', which does not hold here. Today's foreground run has the same exposure, so this is not a regression. Fix: In worker mode, when `current_exe()` names a path that does not exist, use `wiring::installed_binary()` for `Athena.athena_bin`. Or state this as a limit in D197 and the CHANGELOG.",
+      "location": "Decision 2 / Risk 'Starting the worker through /proc/self/exe'; crates/athena-cli/src/wiring.rs:178; crates/athena-core/src/run/producer.rs:381; crates/athena-agent/src/claude.rs:149",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The design requirement P4 in parallel-jobs.md (`athena go <one job>` keeps its output and exit codes and returns when the job ends) is a reader of the changed behavior, and the dependents list omits it.",
+      "evidence": "parallel-jobs.md:55 says '`athena go <job>` runs exactly one job and returns when it ends (read, `Command::Go` and `go_and_report`...)'. :78 says 'P4 | `athena go <one job>` behaves as it does today, including its output and exit codes.' Its planned launcher runs children with `--json` (:182), and `--json` stays in the foreground under this plan, so that design still works. But P4 as written becomes false for the default call. Fix: Add parallel-jobs.md to Dependents. State in D197 that P4 now holds for `--json` and `--foreground` only, and that the launcher it designs uses `--json`.",
+      "location": "Dependents (prose that says a job runs in the foreground); docs/design/parallel-jobs.md:55, :78",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A worker note can outlive a later run. Suppose a worker ended with an error, and the user then runs `athena go <job> --foreground` and that run also stops before dispatch. Status keeps showing the earlier worker's exit code and error.",
+      "evidence": "`worker_note` gives a note whenever the last worker marker in the log is an end line and the job is proposed with no lock holder. A foreground run writes nothing to `<state>/workers/<job>.log`, so a later foreground refusal leaves the old worker's note in place, and that note may name a different cause. Fix: Have the foreground path for a proposed job append a start marker (or a 'foreground run' line that `worker_note` treats as a start) to the worker log, if one exists. Or document that the note refers to the last detached worker only.",
+      "location": "Decision 5 (`worker_note`) / Decision 6 exits (6) and (8)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Two athena-core files are now edited outside the reading's deliverables. Athena already flagged this. The reason (only the status reader can show an ended worker) is sound, but it must reach the change description.",
+      "evidence": "Decision 5 explains why `JobLine` (a core type) and the state-directory reader must change. The Files entries do not say that the CHANGELOG or D197 will name these as additions beyond the listed deliverables. Fix: Name state.rs and status.rs, and why they are needed (answer to round-1 finding 4), in the D197 Tradeoff and the CHANGELOG item.",
+      "location": "Files: crates/athena-core/src/state.rs, crates/athena-core/src/status.rs",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Treating EPERM from `getsid` as success is right for non-Linux Unix, but no test covers it; on Linux the success path never returns EPERM.",
+      "evidence": "POSIX allows getsid to fail with EPERM for a process in another session. Linux does not, so the detach tests only exercise the `getsid(child) == child` branch. Fix: Keep it, and add a short comment that the branch exists for non-Linux Unix and is untested here.",
+      "location": "Decision 2 (`Errno::PERM counts as established`)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. The round-1 major finding (a worker refused before dispatch leaves a bare `proposed` after exit 0) is resolved. A new reader, `StateDir::worker_note`, reads the worker log's end line and appears as `JobLine.worker` and `JobTrace.worker`, set only for a proposed job no process holds, following the `hold` pattern at status.rs:1159-1161. It is tested end to end with the real low-disk refusal: run/mod.rs:1120-1123 returns an error whose text starts `environment: low disk` (disk.rs:111). It is also tested with a hand-made log for the lock-held, newer-start and closed cases. The round-1 minor findings are answered: worker mode only after the hook and cargo-shim dispatch and only for `Go`; `/proc/self/exe`; a `Workers` drop guard; a 40.00 timing estimate; the rustix choice recorded in D197. Checked in the code: `go_and_report` (main.rs:966) is the shared path, called only from main.rs:1032, main.rs:1052 and commands.rs; nested scratch reuse makes the worker see the parent's job (nested.rs:24-45); checks run with a cleared environment (checks.rs:624), so the marker cannot leak into the job's own tests; no source code runs `athena go` or `--yes` as a subprocess, and only run_notice.rs and binary.rs call `go` synchronously, both covered; `JobLine` and `JobTrace` literals exist only in status.rs and display.rs; the crate-reach parser in budgets.rs only reads `athena-*` dependencies. Remaining findings are minor: the worker's `athena_bin` can be a deleted path after a rebuild, so the shim and hook links break mid-run; the parallel-jobs.md P4 requirement is a reader the dependents list omits; a stale worker note can outlive a later foreground attempt; the two added core files should be named in the change description. No blocker or major remains, so the verdict is accept."
+}

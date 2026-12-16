@@ -1,6 +1,7 @@
 //! `athena`: an agent orchestration system's command line (design §3).
 //!
-//! Exit codes: 0 when the command did what it was asked (for `go`, the job landed); 2 when a job did not
+//! Exit codes: 0 when the command did what it was asked (for `go`, the job landed, or a detached worker was
+//! started for it and the command returned at once; a worker's own exit code is in its log); 2 when a job did not
 //! land (rejected, failed, stale, or blocked) or a check found violations; 1 when Athena itself erred. For
 //! `drain`, 0 means the target was met after a landing, and 2 any other stop.
 
@@ -24,6 +25,11 @@ use std::process::ExitCode;
     about = "Take a lazy request, show how it was read and what is predicted, run it on a sub-agent, verify it independently, and land a traceable commit."
 )]
 struct Cli {
+    /// Run a job in this process and wait for it, as a command that runs a job did before it started a
+    /// detached worker. Without it, `go`, `ask --yes`, `retry --yes`, `accept-proposal --yes` and
+    /// `approve-work --yes` start a worker in its own session and return at once.
+    #[arg(long, global = true)]
+    foreground: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -235,7 +241,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run a proposed job to its end, read a queued one, or retry the landing of a blocked one.
+    /// Run a proposed job to its end, read a queued one, or retry the landing of a blocked one. A proposed job
+    /// runs in a detached worker (its own session, output in the state directory's `workers/<job>.log`) and
+    /// the command returns at once with the worker's pid; `--foreground` or `--json` runs it in this process.
     Go {
         job: String,
         #[arg(long)]
@@ -644,17 +652,47 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
+    commands::set_foreground(cli.foreground);
+    // A detached job worker: `go` started by a command that runs a job. Only `go` reads the marker, so a copy
+    // that a child inherited changes no other command.
+    let in_worker = if matches!(cli.command, Command::Go { .. })
+        && let Some(accepted_by) = commands::worker_marker()
+    {
+        commands::set_worker(accepted_by);
+        announce_worker();
+        true
+    } else {
+        false
+    };
     let result = run(cli);
     // A background role (the steward) started by this command finishes before the process ends. The
     // command's own work is done by now, so nothing waited on it.
     athena_core::steward::wait_for_background();
-    match result {
-        Ok(code) => ExitCode::from(code),
+    let code = match result {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error:#}");
-            ExitCode::from(1)
+            1
         }
+    };
+    if in_worker {
+        eprintln!("{}{code}", athena_core::state::WORKER_END);
     }
+    ExitCode::from(code)
+}
+
+/// The worker's first act: a new session, then one line in its log with its pid and session, which the
+/// command that started it and `athena status` read. A failure to make the session is printed, not fatal.
+fn announce_worker() {
+    if let Err(error) = commands::become_session_leader() {
+        eprintln!("athena worker: {error:#}");
+    }
+    eprintln!(
+        "{}{}, session {}",
+        athena_core::state::WORKER_START,
+        std::process::id(),
+        commands::session_id().map_or_else(|| "unknown".to_string(), |s| s.to_string())
+    );
 }
 
 /// `athena check --host-rules`: reads the rulesets view of the repository `origin_url` names through `runner`
@@ -944,10 +982,13 @@ fn land_pr_code(report: &athena_core::gh::PrReport) -> u8 {
     }
 }
 
-/// The notice for a job that `go` will run whole: a proposed job with a capability reading (the one state in
-/// which `go` dispatches). A read-only peek at records; any failure gives no notice and `go` then raises its
-/// own error.
-fn pre_run_notice(athena: &Athena, job: &str) -> Option<String> {
+/// The job that `go` will run whole and its forecast wall time: a proposed job with a capability reading (the
+/// one state in which `go` dispatches). A read-only peek at records; any failure gives `None`, and `go` then
+/// raises its own error.
+fn proposed_run(
+    athena: &Athena,
+    job: &str,
+) -> Option<(athena_data::JobId, athena_data::records::Quantiles)> {
     let head = athena.head().ok()?;
     let records = Records::load(&athena.git, &head).ok()?;
     let id = records.resolve(job).ok()?;
@@ -956,18 +997,68 @@ fn pre_run_notice(athena: &Athena, job: &str) -> Option<String> {
     if record.state() != JobState::Proposed || reading.capability.is_none() {
         return None;
     }
-    Some(display::run_notice(
-        id.as_str(),
-        std::process::id(),
-        &reading.forecasts.reader.wall_time_s,
-    ))
+    Some((id, reading.forecasts.reader.wall_time_s))
 }
 
+/// Hands the proposed job `id` to a detached worker (`athena go <id>` in its own session, its output in the
+/// state directory's worker log) and returns at once: the job then no longer depends on the process, the time
+/// limit or the container that started it. The two refusals `go` makes first are made here too, so they still
+/// show at once with exit 1.
+fn start_worker(
+    athena: &Athena,
+    id: &athena_data::JobId,
+    wall_time: &athena_data::records::Quantiles,
+    accepted_by: AcceptedBy,
+) -> Result<u8> {
+    athena.refuse_if_stopped()?;
+    if athena.state.job_lock_held(id) {
+        anyhow::bail!("job {id} is already running in another athena process");
+    }
+    let log = athena.state.worker_log(id);
+    let binary = commands::worker_binary(
+        &athena.athena_bin,
+        cfg!(target_os = "linux"),
+        athena.athena_bin.exists(),
+        &wiring::installed_binary(),
+    );
+    let cwd = std::env::current_dir()?;
+    let pid = commands::spawn_worker(
+        &binary,
+        &commands::worker_arg0(&athena.athena_bin),
+        &["go".to_string(), id.as_str().to_string()],
+        &cwd,
+        &log,
+        accepted_by,
+    )?;
+    eprintln!("{}", display::run_notice(id.as_str(), pid, &log, wall_time));
+    println!("worker pid {pid} · job {id} · log {}", log.display());
+    Ok(0)
+}
+
+/// Every command that runs a job comes through here (`go`, and `ask`, `retry`, `accept-proposal` and
+/// `approve-work` with `--yes`, and the Enter prompt). A proposed job is handed to a detached worker, so its
+/// lifetime is not the caller's; `--foreground`, `--json` and a worker itself run it in this process.
 fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool) -> Result<u8> {
-    // Every command that runs a job comes through here: say first what it will do, on stderr so `--json`
-    // stdout stays one value.
-    if let Some(text) = pre_run_notice(athena, job) {
-        eprintln!("{text}");
+    let worker = commands::worker();
+    let accepted_by = worker.unwrap_or(accepted_by);
+    if let Some((id, wall_time)) = proposed_run(athena, job) {
+        let scratch_dir_set = std::env::var_os("ATHENA_SCRATCH_DIR").is_some_and(|v| !v.is_empty());
+        if commands::detach_wanted(
+            commands::foreground(),
+            json,
+            worker.is_some(),
+            athena_agent::nested_marker().is_some(),
+            scratch_dir_set,
+        ) {
+            return start_worker(athena, &id, &wall_time, accepted_by);
+        }
+        // Say first what it will do, on stderr so `--json` stdout stays one value.
+        if worker.is_none() {
+            eprintln!(
+                "{}",
+                display::foreground_notice(id.as_str(), std::process::id(), &wall_time)
+            );
+        }
     }
     match athena.go(job, accepted_by, &Terminal)? {
         GoResult::Reread(p) => {

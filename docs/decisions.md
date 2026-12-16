@@ -5930,3 +5930,64 @@ should replace those estimates with its figures.
   a lock file in the bare repository as the refused push), `cargo test -p athena-core land::` and `cargo test -p
   athena-gate landing_tests`. Not measured: how often a stacked job's branch is pushed before its predecessor merges,
   and the host's own behavior on a pull request whose head gained a merge commit (the tests use local repositories).
+
+## D197 · A command that runs a job hands it to a detached worker in its own session
+
+- **Case:** Seven introspections in six jobs (among them jobs 20261026-100656-h9wq, 20261214-225903-mtq2,
+  20261108-164918-yakx and 20261216-010126-w2f3; failure class untracked-long-run-killed-by-container-reclaim) record a
+  long job run killed because the process that started it ended: a background command with a time limit, or a
+  container that was reclaimed. Root cause: `go`, `ask --yes`, `retry --yes`, `accept-proposal --yes` and
+  `approve-work --yes` all end in `go_and_report` (`crates/athena-cli/src/main.rs`), which ran the whole job inside
+  the launching command's own process, so the job's lifetime equalled the caller's. The pre-run notice added earlier
+  told callers to use `nohup` or `setsid`; the failure kept recurring, so advice did not prevent it.
+- **Decision:** `go_and_report` hands a proposed job with a capability reading to a worker and returns at once with
+  exit 0. The worker is `athena go <job>` started with no input, its output appended to
+  `<state>/workers/<job>.log`, and the marker `ATHENA_JOB_WORKER=<user|flag>` that carries the original
+  `AcceptedBy`. It calls `rustix::process::setsid` first, so a hangup or a signal to the caller's session or group
+  does not reach it; the command returns only after `getsid(worker) == worker`, and prints `worker pid N · job ID ·
+  log PATH` on stdout and the notice (`display::run_notice`) on stderr. On Linux the worker starts from
+  `/proc/self/exe`, because a rebuild during a long read leaves `current_exe` ending in ` (deleted)`. The worker writes
+  `athena worker: pid P, session S` first and `athena worker: ended, exit code N` last; `StateDir::worker_note`
+  reads that end line, and `athena status` and `athena status <job>` show `worker ended, exit code N: error: ...
+  (log PATH)` on a proposed job that no process holds, so a worker refused before it dispatched is not a bare
+  `proposed`. The command runs the job in its own process, as before, for `--foreground` (new, global), for `--json`
+  (one value that holds the final state, which a detached start has not), in worker mode, and under the nested
+  marker without `ATHENA_SCRATCH_DIR` (each process would hold its own throwaway copy of the state). The kill switch
+  and the job lock are checked in the command before the worker starts, so those refusals still show at once with exit
+  1. A worker killed after it dispatched leaves the job dispatched with no lock holder, which `athena status` shows as
+  `interrupted`; `athena retry` and the drain's `interrupted_work` resume it, unchanged. The reasoning of the earlier
+  entry in `CHANGELOG.md` for the pre-run notice, that a job is not detached by default, is reversed: detaching is the
+  default now. The share of past accepted readings newly refused is 0%: no admission, reading or gate rule changes.
+- **Alternatives:**
+  - (a) A `--detach` flag on each command: opt-in has the weakness of the `nohup` advice, and it is a per-command
+    workaround.
+  - (b) Detach inside `Athena::go` in `athena-core`: the drain calls it directly and is itself the supervised process,
+    so detaching there would break its landing and budget accounting.
+  - (c) `libc` `pre_exec` with `setsid`: needs `unsafe`, which the workspace denies.
+  - (d) Reuse `wiring::spawn_detached`: it makes a new process group, not a new session, and a group leader cannot
+    call `setsid`; it stays as it is for `drain-restart`.
+  - (e) The command waits, with a bound, for the worker to dispatch and passes on its exit code: the return would
+    depend on pre-dispatch work (a reread calls the reader model), so it would no longer return at once.
+  - (f) A custody record, heartbeat or drain supervisor: out of scope; the job lock and the process registry already
+    tell a live worker from a dead one.
+- **Tradeoff:** A session is not a container: a worker still ends when the container is reclaimed, and is then
+  resumed by `athena retry` or the drain, as an interrupted job was. `--json` callers and a nested run without a
+  scratch directory keep the old exposure. A worker killed before it dispatched leaves a proposed job with a start line
+  and no end line, shown as plain `proposed` (a process check would give false alarms in the short window before the
+  worker takes the job lock); nothing was dispatched, so `athena go` is safe. An error inside the worker reaches the
+  caller through the log and `athena status`, not the exit code. Logs accumulate in `<state>/workers/`. Unix only.
+  `rustix` (already in `Cargo.lock`) is declared in `crates/athena-cli/Cargo.toml` and not in the workspace table,
+  because one crate uses it; move it there if a second crate needs it.
+- **Reversal cost:** Low; make `detach_wanted` return false and every command runs the job in its own process again.
+  The log files stay in the state directory, and `--foreground` stays accepted.
+- **Provenance:** Root cause: a job run executed inside the launching command's process, so its lifetime was the
+  caller's. Read: `crates/athena-cli/src/main.rs` (`go_and_report`, `show_proposal`, `prompt_loop`),
+  `crates/athena-cli/src/wiring.rs` (`spawn_detached`, `installed_binary`), `crates/athena-core/src/status.rs`
+  (`worked_on`, `state_name`), `crates/athena-core/src/run/mod.rs` (`go_job`, the refusals before dispatch),
+  `crates/athena-core/src/steward.rs` (`interrupted_work`) and `crates/athena-core/src/nested.rs`. Ran: `cargo test -p
+  athena-cli --test detach` (each run command starts a session-leader worker and returns; a job survives the kill of
+  its launcher's process group; a refused worker shows as ended in status and trace; `--foreground`, worker mode,
+  `--json`, closed and unknown jobs, nested without a scratch directory, the kill switch and a stray marker),
+  `cargo test -p athena-cli --test run_notice`, `cargo test -p athena-cli --test binary` and `cargo test -p athena-core
+  state::`. Not measured: how many of the seven kinds of kill a session survives on a real reclaimed container, and
+  how long a start takes on a loaded host.

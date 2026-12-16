@@ -1,6 +1,7 @@
-//! The pre-run notice: every command that runs a whole job says first, on stderr, what it will do, for
-//! roughly how long, and how to check on it. The built binary runs under the nested marker, so the agents
-//! are the deterministic fakes.
+//! The foreground notice: every command that runs a whole job in its own process (`--foreground`, which each
+//! call here passes, or `--json`) says first, on stderr, what it will do, for roughly how long, and how to
+//! check on it. The detached start and its notice are tested in `detach.rs`. The built binary runs under the
+//! nested marker, so the agents are the deterministic fakes.
 
 mod common;
 
@@ -68,6 +69,7 @@ fn nested(root: &Path, scratch: &Path, args: &[&str]) -> Output {
         .env("ATHENA_NESTED", CITED_JOB)
         .env("ATHENA_SCRATCH_DIR", scratch)
         .env_remove("CI")
+        .arg("--foreground")
         .args(args)
         .stdin(Stdio::null())
         .output()
