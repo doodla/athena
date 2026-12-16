@@ -1,0 +1,365 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261215-205409-rv8j",
+  "round": 1,
+  "at": "2026-12-16T07:09:52.748234803Z",
+  "invocation_seq": 4,
+  "approach": "Root cause: after the host squash- or rebase-merges a job's pull request, the landing resync rebuilds the local branch onto the host's merge commit without keeping the already pushed head as an ancestor. `resync_tip` (land.rs:247-258) calls `Git::replay` (athena-git lib.rs:927), and `resync_onto_merge` moves the branch with `reset_keep` (land.rs:353). Nothing tells that stage which commit is already pushed, although `after_merge` holds it in `report.link.head` (set from `remote_head` at landing.rs:209-227). The local branch then diverges from the remote work branch, and the person running Athena has to merge by hand. Fix, at that point, inside the five listed deliverables only. (1) athena-git lib.rs gets `Git::keep_ancestor(tip, keep, sign)`. It returns `tip` when `keep` is already an ancestor; otherwise it makes one commit with parents [tip, keep] and tip's tree (no content change). Its subject is `Keep pushed head <12 chars>` and its message has no `Athena-` line. It also gets `Git::kept_heads(base, head)`, which finds such keep-merges structurally: exactly 2 parents, the tree equal to the first parent's tree, and the subject prefix. (2) land.rs gets `resync_tip_keeping(git, head, landed, merged, sign, pushed: Option<&str>)`: the old replay, then `keep_ancestor` when `pushed` is Some. `resync_tip` keeps its 5-argument signature and delegates with None, so its callers (land.rs tests, run/tests.rs:8549/8611/8652) are untouched. `Athena::resync_onto_merge_keeping(landed, merged, pushed, ui)` does the same under the repository lock. It keeps the pushed head only if it is in the local store and on the old tip's history (else a ui line and the old replay-only rebuild). `resync_onto_merge` keeps its signature and delegates with None, so test_support.rs:562 and trailer_stop.rs:134 are untouched. (3) landing.rs `after_merge` (979-981) calls `resync_onto_merge_keeping(landed, merged, Some(&report.link.head), ui)`. (4) The keep-merge puts the pushed head and its pre-squash stack inside the next pull request's range `remote_base..head`; they would be named again in the next landing intent (records.rs:188-193) and landing record (records.rs:222-239). So `pr_commits` (land.rs:296) excludes each `kept_heads` second parent with `^<sha>`; a range with no keep-merge runs the same `rev-list` as today. `check_pr_head` (pr_check.rs) and the gate's history check are not edited: they judge every commit alone against its first parent, the old stack passed when its own pull request was checked, and the keep-merge has an equal tree, so it passes (invariant.rs:128-130). A new test shows it. (5) For the push-403 half of the class, landing.rs wraps a push or replace error whose text shows a refused credential (`error: 403`, `forbidden`, or `permission` with `denied`) in `push_refused`. The new message names the branch and says the credential cannot write to it. It says nothing was pushed, this call opened no pull request, the local branch was not changed, and write access must be granted before `athena land --pr` runs again. It is applied at `publish`'s push (landing.rs:571) and at the two `replace_early` call sites (landing.rs:219 and 557), so early.rs is untouched. The local branch is untouched on that path because `land_pr` has no git handle and `Athena::land_pr` returns at `outcome?` (landing.rs:949) before `after_merge` (959). No refusal rule is added: a push error is still an error, and every input accepted before is accepted now (0% newly refused). CHANGELOG.md gets a `### Fixed` entry under Unreleased naming the root cause, the fix and the limits. Answer to the revision finding (the host question): the code settles it, so no question stays open. No Athena step pushes the rebuilt local tip. Every push Athena makes to a work branch carries a job commit (`landed` or the early candidate) to that job's own branch, behind `check_push`, and a landed link is never pushed again; the host rules the code reads cover only `athena/records` and `main`. The plain push of criterion 5 is what the person running Athena does by hand, and the change makes it a fast-forward. Decision 7 has the file:line evidence.",
+  "decisions": [
+    {
+      "choice": "Keep the pushed head with a content-free merge commit [replayed tip, pushed head] carrying the replayed tip's tree, built by `Git::keep_ancestor` and applied inside new `resync_tip_keeping` before `reset_keep`. `resync_tip` and `resync_onto_merge` keep their signatures and delegate with None; only `after_merge` passes the pushed head. The exits of the changed stage `Athena::resync_onto_merge_keeping` and of the changed push step are tabulated in the Reason, one line each.",
+      "reason": "Meets criteria 2, 3 and 5: `merged` and the pushed head are both ancestors of the tip, and the tree equals the replayed tree. It sits where history is dropped. EXITS of resync_onto_merge_keeping: (a) no-op: `resync_tip_keeping` returns None (`merged` already in head, or `landed` not on head, land.rs:254-256): branch unchanged; next reader `after_merge` goes on to `watch_pages` (landing.rs:982). (b) replay conflict: Err with the 'branch is unchanged' context (land.rs:344-349), nothing moved; `after_merge` returns it with `?` (landing.rs:980), `Athena::land_pr` returns Err (959), the link stays Landed, and a rerun re-enters `after_merge`. (c) pushed head absent from the store or not on the old tip's history: a ui line and the old replay-only rebuild, then exit (f); this is what after_merge_tests.rs:35 (link.head = 40 'h') gets, so that test passes unchanged. (d) `keep_ancestor`'s `commit_tree` fails (for example signing): Err through the same context, only unreferenced objects exist, branch unchanged. (e) `reset_keep` refused by a local edit: bail 'the branch is unchanged' (land.rs:362-366), as today. (f) success: branch = keep-merge (or the replay tip in case c), ui line says 'rebuilt on the merged commit', then readers are `watch_pages`, `code_health_after_landing` (landing.rs:982-989), the next job's `head()`, `pr_commits` and `equivalent_base` (land.rs:149). (g) interrupt between `commit_tree` and `reset_keep`: only unreferenced objects exist, the repository lock (land.rs:341) is released with the process, the branch is unchanged, and a rerun redoes it because `merged` is still not an ancestor. (h) interrupt after `reset_keep`: state is (f); a rerun returns None through (a). EXITS of the push step in `publish`/`land_pr`: (i) push or replace accepted: as before. (j) push or replace refused for a credential: Err with the permission message; `open_pr` (landing.rs:575) and `store_link` (591) are not reached; for a replace the early record is not cleared (early.rs:47 not reached); the local branch is untouched; `Athena::land_pr` returns at `outcome?` (949) and a rerun repeats from `publish`. (k) any other push error: returned unchanged.",
+      "rejected": [
+        {
+          "option": "Reset the local branch to the remote work branch, or merge by hand",
+          "why": "Discards or rewrites local commits, and is the manual step the person running Athena should not need."
+        },
+        {
+          "option": "Add a `pushed` parameter to `resync_tip` and `resync_onto_merge`",
+          "why": "Forces edits to run/tests.rs:8549, 8611 and 8652, test_support.rs:562 and trailer_stop.rs:134, which are outside the five deliverables. Those harnesses must also stay replay-only (next decision)."
+        },
+        {
+          "option": "Change `Git::replay` to take the pushed head as a base",
+          "why": "`replay` also serves run/mod.rs:2386 and 2525 and display.rs:1396 for other purposes; a merge parent added after the replay is smaller."
+        },
+        {
+          "option": "A pre-landing permission probe, or a hold after a repeated 403",
+          "why": "A new refusal rule needing a network call, and out of scope in the brief. Giving the resync the pushed head removes the divergence without refusing work."
+        }
+      ]
+    },
+    {
+      "choice": "Production passes `Some(&report.link.head)` from `after_merge`. The harness callers (`land_through_pr` then `resync_onto_merge` in test_support.rs:562, and trailer_stop.rs:134) stay replay-only through the None delegation.",
+      "reason": "`link.head` is the recorded remote head of the work branch (landing.rs:209-227), the fact the reading names. It equals `landed` in practice because landing.rs:229-237 bails when the head is not the job's commit, but the recorded value is the right input. The harnesses stay replay-only because trailer_stop.rs:182-198 runs `athena check --history` and `--attribution` after the resync, and when nothing is carried the replay tip is `merged` itself, so a keep-merge there would be a first-parent commit no landing record names and would break its '0 finding(s)' assertion. In production the keep-merge lives only on the local branch and on work branches: main receives squash commits (docs/system-facts.md 'Host merge rules'), and reconcile and attribution read the default branch tip (reconcile.rs:192-240; attribution.rs:386), never the local branch.",
+      "rejected": [
+        {
+          "option": "Make `resync_onto_merge` itself keep `landed`",
+          "why": "Changes what every harness and run/tests.rs resync assertion sees, and breaks the post-C0 trailer_stop check above."
+        },
+        {
+          "option": "Pass `landed` instead of `link.head`",
+          "why": "Same value in practice, but the reading asks for the pushed head, and a rerun can find a different `landed` (landing.rs:80-86)."
+        }
+      ]
+    },
+    {
+      "choice": "Change the next pull request's range only in `pr_commits` (land.rs:296): add `^<second parent>` for each keep-merge found by `Git::kept_heads(remote_base, head)`. Do not edit `check_pr_head` (pr_check.rs:49) or the gate.",
+      "reason": "`pr_commits` feeds `GitLandingRecords::commits` (records.rs:128-143) and so the intent's `job_ids` (records.rs:188-193) and the landing record's commit list (records.rs:222-239); without the exclusion the next landing would name the already landed job again. `check_pr_head` and `check_after_cutover` (history.rs:142-167) only pass or fail each commit through `classify_pre_merge` (invariant.rs:320-353), judged alone against its first parent (gate lib.rs:217-247). The old stack was accepted when its own pull request was checked, and the keep-merge has `fp` equal to a parent's `fp`, so `invariant::check` returns no violation (invariant.rs:128-130). Extra commits there add no refusal. pr_check.rs is also not a listed deliverable. A new test calls `check_pr_head` on the realistic branch to prove it passes. A range with no keep-merge gives an empty `kept_heads`, so the `rev-list` arguments are identical to today's.",
+      "rejected": [
+        {
+          "option": "Also edit pr_check.rs to share a range helper",
+          "why": "Outside the listed deliverables and not needed for correctness, as shown above."
+        },
+        {
+          "option": "Leave `pr_commits` unchanged",
+          "why": "Every later landing record would list the earlier job's commits and its intent would name two jobs."
+        },
+        {
+          "option": "Mark the keep-merge with an `Athena-` trailer instead of structural detection",
+          "why": "`landed_commit` (landing.rs:34-51) and `squash_text` (athena-git lib.rs:869) read `Athena-Job` trailers and could select it by mistake."
+        }
+      ]
+    },
+    {
+      "choice": "Wrap push errors with `push_refused(err, branch)` in landing.rs only, at `job.remote.push` in `publish` and at the two `replace_early` call sites (landing.rs:219, 557). It matches the lowercased error text for `error: 403`, `forbidden`, or `permission` together with `denied`, and returns `err.context(message)`; any other error is returned unchanged.",
+      "reason": "The failing stage lacked a clear statement of what the 403 meant and that nothing had moved; the message supplies it and keeps the original git text in the chain (`{err:#}`). It needs no change to early.rs (not a listed deliverable). The matcher avoids a bare `403` so a commit hash such as `a4031bc` cannot trigger it (hex has no `o` or `r`). The error is still an error, so no input accepted before is refused. This is a runtime error-text classifier, not a reading check or parser, and I grepped crates/athena-core/tests/refusal_corpus.rs for 403, forbidden, permission and denied: the only hits (lines 468, 2704, 3438) are environment-assumption text in reading cases, so no corpus case id maps to this matcher. Its input forms are pinned by its own unit test: positive: GitHub `Permission to o/r.git denied to u.`, git `The requested URL returned error: 403`, `403 Forbidden`; negative: `non-fast-forward`, 'the remote branch moved', a hash containing 403.",
+      "rejected": [
+        {
+          "option": "Edit early.rs `replace_early` to wrap inside",
+          "why": "Outside the listed deliverables; the call sites in landing.rs reach the same code."
+        },
+        {
+          "option": "Match on the substring `403` alone",
+          "why": "A hash containing 403 would be reported as a permission problem."
+        }
+      ]
+    },
+    {
+      "choice": "Commit-shape table for the range rule changed in `pr_commits` (each shape is in the realistic-branch fixture of land::tests::the_next_pull_request_after_a_keep_names_only_its_own_job).",
+      "reason": "1. Job landing commit (JobLanding): in range, classified as before. 2. Records-only commit: RecordsOnly as before. 3. Intervention commit before the landing: DeclaredIntervention as before; after the last landing check_pr_head still refuses it, as before. 4. Owner-path commit: judged by rule 3 or 4 of `pr_commits` as before. 5. Retry-after-block landing (a later `outcome-landed.json` commit): JobLanding as before; classification code is unchanged. 6. The keep-merge: in range, 2 parents, tree equal to its first parent's, so RecordsOnly. 7. The pushed head and its pre-squash stack: excluded from `pr_commits` by `^pushed`; still listed by check_pr_head, which accepts them. 8. A merge commit that is not a keep (wrong subject or tree): not excluded, classified as before. The fixture differs from the real repository: no remote, the host merge is simulated with commit-tree and merge-tree, signing is off, and dates are within one second. Crates that call the classification: athena-core (land.rs, pr_check.rs, gh/records.rs) and athena-gate (`classify_pre_merge`); no gate code changes, and the verifier runs `cargo test -p athena-core` and `cargo test -p athena-gate`.",
+      "rejected": [
+        {
+          "option": "Exclude by commit date or by the commit's message text only",
+          "why": "Not structural; a hand-made merge could be dropped from the range and escape classification."
+        }
+      ]
+    },
+    {
+      "choice": "Keep the pushed head only when it is in the local store and an ancestor of the old tip; otherwise skip it with a ui line and rebuild replay-only as today.",
+      "reason": "A pushed head that is not on the old tip's history would import foreign commits into the branch. This is not an error and not a refusal: the landing completes exactly as before.",
+      "rejected": [
+        {
+          "option": "Fetch the pushed head or fail when it is absent",
+          "why": "A network call and a new error path; after_merge_tests.rs:35 uses a fake head that is not a commit."
+        }
+      ]
+    },
+    {
+      "choice": "Close the host-acceptance question from the code and keep no open question: no Athena step pushes the rebuilt local tip to a work branch, so the plan does not depend on what the host does with such a push. This answers the finding on open question 1 ('Does the host accept a plain push of the local branch to athena/<job> once its tip descends from the pushed head?').",
+      "reason": "Evidence, each read in the code. (1) Every push Athena makes to a work branch carries a job commit, never the local branch tip: `early.commit` at early.rs:262-287 (`remote.push` at 287, pinned `replace` at 275); `job.commit`, which `Athena::land_pr` sets to `landed` (landing.rs:907), at landing.rs:571, with `replace_early` at landing.rs:219 and 557 (early.rs:46); the CI branch at early.rs:353-358. (2) The branch names are per job: `work_branch(&id)` at landing.rs:874 and early.rs:259, and `check_push` (pr.rs:308-324) refuses any other branch and any remote head that is not an ancestor, so a push is a new branch or a fast-forward. `Remote::push` has no force option (remote.rs:35, 78-82); the one pinned force, `replace` (remote.rs:85-97), is for the job's own early head and is unchanged. (3) After the resync nothing pushes to the landed job's branch again: `after_merge` runs only for `LinkState::Landed` (landing.rs:974), a rerun finds the stored link (`load_link_or_adopt_early`, pr.rs:144-147; landing.rs:184-191), so `publish` is not reached, and the remote-head and replace work is gated on `LinkState::Open` (landing.rs:206). The next job pushes its own, different branch. (4) The host rules the code reads are `host_rules::BRANCHES = [athena/records, main]` (host_rules.rs:17, 81-85), and the docs name host rules only for those two (docs/design/records-history.md:80-84, 415-418; system-facts 'Host merge rules'); none concerns `athena/<job>`. (5) The only push of the post-resync tip is the one the person running Athena makes by hand, which criterion 5 models with a bare remote: git accepts it exactly when the remote head is an ancestor (athena-git lib.rs:528-529, test at lib.rs:1549-1556). No code or test of the plan reads or relies on how a particular host's protection treats that hand push, so it is not a question the plan leaves open. open_questions is therefore empty.",
+      "rejected": [
+        {
+          "option": "Keep a `Host:` open question about branch protection on `athena/*`",
+          "why": "The code shows the plan adds no push of the local tip and reads no host rule for work branches, so the answer cannot change any step."
+        },
+        {
+          "option": "Add a probe of the host rules for `athena/*`, or make Athena push the rebuilt tip to the work branch",
+          "why": "A new network call, a new write and a new refusal path; out of scope in the brief, and it would break the rule that Athena pushes only a job's own commit."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-git/src/lib.rs",
+      "action": "modify",
+      "purpose": "Add `Git::keep_ancestor(tip, keep, sign)` (no-op when `keep` is already an ancestor; else a commit with parents [tip, keep], tip's tree and a `Keep pushed head <12 chars>` message with no `Athena-` line) and `Git::kept_heads(base, head)` (second parents of first-parent keep-merges: 2 parents, equal tree, subject prefix, via a pub const). Unit tests in the crate's test module on real temporary repositories.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "Add `resync_tip_keeping` (`resync_tip` delegates with None) and `Athena::resync_onto_merge_keeping` (`resync_onto_merge` delegates with None; skips an absent or off-branch pushed head with a ui line). `pr_commits` excludes the keep-merge's second parent. Update the doc comments and module note (land.rs:24-27, 237-246). Add the tests for criteria 3, 5 and 6 and the edge test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "purpose": "`after_merge` calls `resync_onto_merge_keeping(landed, merged, Some(&report.link.head), ui)`. Add `push_refused` and apply it at `job.remote.push` in `publish` and at the two `replace_early` call sites (lines 219 and 557).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "purpose": "Add the `refuse_push` switch to `FakeRemote`, the refused push and replace tests, the pass-through test and the `push_refused` unit test (criterion 4), and the `after_merge` wiring test with a real landing commit as `link.head`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New bullet under `## [Unreleased]` `### Fixed` naming the root cause, the fix, the 0% newly refused share, the limits and the tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read athena-git lib.rs `replay` (927-954), `commit_tree` (711), `is_ancestor` (394), `parents` (596), `rev_parse`/`commit_exists` (340-350). Add `pub const KEEP_SUBJECT: &str = \"Keep pushed head \"`, `Git::keep_ancestor(tip, keep, sign)` (return tip when `is_ancestor(keep, tip)`; else `commit_tree(tree_of(tip), [tip, keep], message, sign)` with a plain explanatory message and no `Athena-` line) and `Git::kept_heads(base, head)` (`rev-list --merges --first-parent --parents base..head`; keep entries with exactly 2 parents, `tree_of(sha) == tree_of(first parent)` and a subject starting with KEEP_SUBJECT; return each second parent). Add unit tests: a keep-merge has both parents and the tip's tree; a no-op when already an ancestor; `kept_heads` finds only keep-merges, not a hand merge with another subject or a different tree.",
+    "In land.rs add `resync_tip_keeping(git, head, landed, merged, sign, pushed: Option<&str>)`: same early return as land.rs:254-256, then `replay`, then `keep_ancestor` when `pushed` is Some. Make `resync_tip(git, head, landed, merged, sign)` call it with None. Update the doc comment (237-246) and the module note (24-27) to say the pushed head is kept.",
+    "Add `Athena::resync_onto_merge_keeping(&self, landed, merged, pushed: Option<&str>, ui)`: the body of `resync_onto_merge` under the same lock. Keep `pushed` only when `git.commit_exists` and `git.is_ancestor(pushed, &head)`; otherwise emit a ui line saying the pushed head was not kept and continue replay-only. The success line keeps the words 'rebuilt on the merged commit' and adds that the pushed head stays in the history. Make `resync_onto_merge(landed, merged, ui)` delegate with None.",
+    "Change `pr_commits` to build its `rev-list --reverse` arguments from `<remote_base>..<head>` plus `^<sha>` for each `git.kept_heads(remote_base, head)?` (a private `pr_range` helper in land.rs). Update its doc comment. Do not edit pr_check.rs, early.rs, run/tests.rs, test_support.rs or trailer_stop.rs.",
+    "In gh/landing.rs add `fn push_refused(err: anyhow::Error, branch: &str) -> anyhow::Error`: lowercase `format!(\"{err:#}\")`; when it contains `error: 403`, `forbidden`, or both `permission` and `denied`, return `err.context(...)` saying the credential cannot write to `branch`, nothing was pushed, this call opened no pull request, the local branch was not changed, and write access must be granted before `athena land --pr` is run again; otherwise return `err`. Apply it as `.map_err(|e| push_refused(e, job.branch))` at `job.remote.push` (571) and on `replace_early(...)` at lines 219 and 557. Change `after_merge` (979-981) to call `resync_onto_merge_keeping(landed, merged, Some(&report.link.head), ui)`.",
+    "Write the land.rs tests, with `resync_tip_keeping` and the existing helpers: `a_resync_keeps_the_pushed_head_as_an_ancestor_for_each_merge_method` (squash and rebase shapes, the None control, the already-an-ancestor and second-call cases; criterion 3); `after_the_resync_a_plain_push_to_the_work_branch_is_a_fast_forward` (bare remote, None-form push rejected first, keep form accepted, `remote_head` is an ancestor; criterion 5); `the_next_pull_request_after_a_keep_names_only_its_own_job` (job landing, intervention, records-only commit, host squash, keep, new landing; asserts `pr_commits`, `check_pr_head`, `first_governed_change` and the control rev-list; criterion 6).",
+    "In gh/tests.rs add `refuse_push: RefCell<Option<String>>` to `FakeRemote` (Default None) and make `push` and `replace` bail with it before recording anything. Add `a_refused_push_names_the_permission_problem_and_leaves_the_branch` (publish), `a_refused_replace_names_the_permission_problem_and_leaves_the_branch` (early replace, modelled on gh/tests.rs:2484), `a_push_error_that_is_not_a_refusal_passes_through_unchanged` and `push_refused_reads_only_a_refused_credential`. All use a real `Git` as `ancestry` and assert the head and `status --porcelain` unchanged.",
+    "In gh/tests.rs add `after_a_merge_the_landing_keeps_the_pushed_head`: `set_up()` and `land()` from code_health::tests make the landing commit, a second commit follows it, a hand-made squash commit is `merged`, `link.head` is the real landing commit, and a local `PagesHost` fake with no runs and the existing `Lines` Ui record the order. Assert `merged` and the landing commit are both ancestors of the head, the tree is kept, the line 'rebuilt on the merged commit' precedes the Pages look, and `link.head` = 40 'h' still takes the replay-only path without error.",
+    "Add the CHANGELOG bullet under `## [Unreleased]` `### Fixed`: the root cause in one sentence, the fix at `resync_tip_keeping`/`keep_ancestor`, the `pr_commits` exclusion, the push-error message, 0% newly refused (no refusal rule), the limits (earlier pushed heads dropped by the next resync, `rebase_job_branch` unchanged, harnesses replay-only, the credential's scope not fixed, docs D88 not updated) and the test names.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` (and `cargo test -p athena-cli --test trailer_stop`, `cargo test -p athena-core --test divergence`, `cargo test -p athena-gate`). Report any failure outside the new tests with its cause; do not weaken an existing test. If the new `check_pr_head` assertion fails, report it as above."
+  ],
+  "risks": [
+    {
+      "risk": "Every production landing now leaves the local branch one empty keep-merge ahead of the host's merge commit, even when nothing else is carried. A hand-run `athena check --attribution` on the local HEAD would report that commit as unrecorded.",
+      "mitigation": "Replayed local commits are already unrecorded on the local branch in the same way. Main never holds the keep-merge (squash only), and the automatic attribution run reads the merged commit (main.rs:887-897). The harnesses stay replay-only so their history and attribution assertions are unchanged. The CHANGELOG says what the commit is."
+    },
+    {
+      "risk": "The next landing record or intent could name an earlier, already landed job because the pushed head and its pre-squash stack are ancestors again (records.rs:188-193, 222-239).",
+      "mitigation": "`pr_commits` excludes the keep-merge's second parent. The new land test asserts the commit list and the job named, with a control `rev-list` that does include the old landing commit."
+    },
+    {
+      "risk": "`check_pr_head` and the history check still see the old stack and might refuse the branch.",
+      "mitigation": "Read of `classify_pre_merge` (invariant.rs:320-353) and `invariant::check` (invariant.rs:128-130) says they accept it; the new test calls `check_pr_head(...).passed()`. If that assertion fails, the producer stops and reports the failing commit and rule instead of editing pr_check.rs or the gate, which are outside the deliverables."
+    },
+    {
+      "risk": "The next resync drops the older keep-merge (its change is empty, so `replay` skips it, athena-git lib.rs:948-950), so an earlier job's pushed head stops being an ancestor again.",
+      "mitigation": "Named as a limit in the CHANGELOG: only the head pushed for the landing being resynced is kept, which is the one whose work branch is live. An earlier job's pull request is already merged."
+    },
+    {
+      "risk": "Signing: `commit_tree(.., sign)` with `-S` fails if signing is configured but unavailable.",
+      "mitigation": "`replay` already signs its commits the same way (lib.rs:951), so no new failure class; exit (d) leaves the branch unchanged with the 'branch is unchanged' context."
+    },
+    {
+      "risk": "The 403 itself comes from the credential's scope; this change cannot grant it.",
+      "mitigation": "The wrapped message names the branch, says nothing was pushed and the local branch is unchanged, and says what to grant. A probe or a hold after a repeated 403 is out of scope and named so."
+    },
+    {
+      "risk": "Two commits now carry the job's trailers (the pushed head and the squash), so a pre-C0 `landed_commit` pick could differ, and same-second timestamps in tests could tie.",
+      "mitigation": "The picks only matter for a job whose link is not Landed (landing.rs:206-238; pr.rs:207-211); the new tests do not assert which commit the lookup returns, only ancestry."
+    },
+    {
+      "risk": "A host that protects `athena/<job>` branches could still refuse the hand push the person running Athena makes of the rebuilt local branch; the code cannot show the user's host settings.",
+      "mitigation": "No Athena step makes that push and no code reads or relies on it (decision 7: landing.rs:571, 907; early.rs:262-287; host_rules.rs:17). The change only guarantees the push is a fast-forward by git's rules, which the bare-remote test shows; a protection that refuses even fast-forwards would also refuse Athena's own work-branch pushes, which the code already assumes work."
+    },
+    {
+      "risk": "I could not run the tests; the plan's expectations rest on reading the code.",
+      "mitigation": "Every criterion has a named cargo test, and the producer runs `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. A failure outside the new tests is reported with its cause, not worked around by weakening a test. No new test target is added, so xtask/shard-timings.txt needs no line."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "resync_tip (signature unchanged; delegates to resync_tip_keeping with None)",
+      "dependent": "crates/athena-core/src/run/tests.rs:8549, 8611, 8652 and land.rs tests at 615, 654, 658, 673, 880, 983, 1006 (callers of `resync_tip`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core run::tests and cargo test -p athena-core land::tests (existing resync tests pass unchanged because None runs the old replay)",
+      "reason": null
+    },
+    {
+      "name": "Athena::resync_onto_merge (signature unchanged; delegates with None)",
+      "dependent": "crates/athena-core/src/test_support.rs:562 and crates/athena-cli/tests/trailer_stop.rs:134 (callers of `resync_onto_merge`)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test trailer_stop (runs `athena check --history` and `--attribution` after the resync, trailer_stop.rs:182-198); cargo test -p athena-cli --test cutover_fixture",
+      "reason": null
+    },
+    {
+      "name": "after_merge now passes Some(&report.link.head)",
+      "dependent": "crates/athena-core/src/gh/landing.rs:979-981 `after_merge`, called from `Athena::land_pr` (landing.rs:959) and from crates/athena-core/src/gh/after_merge_tests.rs:88, 155, 193",
+      "kind": "code",
+      "test": "cargo test -p athena-core gh::after_merge_tests (unchanged) and gh::tests::after_a_merge_the_landing_keeps_the_pushed_head (new, real commit)",
+      "reason": "after_merge_tests.rs builds `link.head` as 40 'h' (line 35), which is not a commit; `commit_exists` is false, so the keep is skipped with a ui line and the old rebuild runs. Those tests, which assert 'rebuilt on the merged commit' before the Pages line, pass unchanged."
+    },
+    {
+      "name": "pr_commits range (excludes the second parent of a keep-merge)",
+      "dependent": "crates/athena-core/src/gh/records.rs:128-143 `GitLandingRecords::commits`, used by `intent` (178) and `landing` (221); `athena_core::land::pr_commits` (land.rs:296) and its tests at land.rs:1104, 1162, 1208, 1277",
+      "kind": "code",
+      "test": "land::tests::the_next_pull_request_after_a_keep_names_only_its_own_job (new) and the existing pr_commits tests, whose ranges hold no keep-merge and so run the same rev-list as before",
+      "reason": null
+    },
+    {
+      "name": "pre-merge range checks, which still list the pushed head's old stack after a keep",
+      "dependent": "crates/athena-core/src/pr_check.rs:47 `check_pr_head` (used by crates/athena-cli/src/commands.rs:583, `athena check --pr-head`) and crates/athena-gate/src/history.rs:142-167 `check_after_cutover` (judges `merge_base..tip` with `classify_pre_merge`)",
+      "kind": "rule",
+      "test": "The same new land test calls check_pr_head on the realistic branch and asserts it passes; cargo test -p athena-gate",
+      "reason": "Both judge each commit alone against its first parent through classify_pre_merge (invariant.rs:320-353; gate lib.rs:217-247). The old stack passed when its own pull request was checked, and the keep-merge has the same tree as its first parent, so `invariant::check` returns no violation (invariant.rs:128-130). Nothing newly refused; neither file is edited."
+    },
+    {
+      "name": "attribution and reconcile over main's first-parent line",
+      "dependent": "crates/athena-core/src/reconcile.rs:192-240 `first_parent_line(main_tip)` and crates/athena-gate/src/attribution.rs:386, and crates/athena-cli/src/main.rs:887-897 (the incremental attribution check on the merged commit)",
+      "kind": "rule",
+      "test": null,
+      "reason": "They read the default branch tip (main's first-parent line, squash commits only), never the local branch, so the keep-merge, which exists only on the local branch and work branches, is never judged there. A hand-run `athena check --attribution` on the local HEAD already reports replayed local commits as unrecorded; the keep-merge adds no new class."
+    },
+    {
+      "name": "first-parent and equal-tree walks over the rebuilt branch",
+      "dependent": "crates/athena-core/src/land.rs:149 `equivalent_base` (via athena-git `commit_with_tree`, lib.rs:414), `plan`, and `first_governed_change` (land.rs:372)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test divergence; the new land test asserts `first_governed_change(merged, tip)` is None",
+      "reason": "The keep-merge's first parent is the replayed tip with an equal tree, so the walks see one extra commit with an equal tree and no governed change; `equivalent_base` returns `base` itself when it is an ancestor."
+    },
+    {
+      "name": "which commit counts as the job's landed commit once the pushed head is reachable again",
+      "dependent": "crates/athena-core/src/gh/landing.rs:34-86 `landed_commit`, `landed_commit_from_records`, `landed_commit_for` (used at landing.rs:808 and 899); crates/athena-core/src/pr.rs:198 `record_bases`",
+      "kind": "code",
+      "test": null,
+      "reason": "The lookups run for a job's next `land --pr`, which for a Landed link reaches neither `publish` nor the push guard: `record_bases` counts Open links only (pr.rs:207-211) and landing.rs:206-238 is gated on `LinkState::Open`. A different pick (the post-C0 lookup takes the oldest adder, now the pushed head) changes no stored state."
+    },
+    {
+      "name": "new `refuse_push` field on the test fake",
+      "dependent": "crates/athena-core/src/gh/tests.rs `FakeRemote` (line 1210) literals at 1490, 2749 and 3630",
+      "kind": "code",
+      "test": "cargo test -p athena-core gh::",
+      "reason": "The struct derives Default and every literal uses `..FakeRemote::default()` or `FakeRemote::default()`, so None is the old behavior."
+    },
+    {
+      "name": "push and replace error text at landing.rs:571, 219 and 557",
+      "dependent": "crates/athena-core/src/gh/tests.rs:2845 `a_push_the_guard_refuses_opens_nothing`, :2757 `land_pr_refuses_a_real_branch_with_a_declared_intervention_after_the_landing` and the early-replace tests around :2484",
+      "kind": "code",
+      "test": "cargo test -p athena-core gh::tests (a non-permission error passes through, new test c)",
+      "reason": "Their errors come from `check_push`/`check_replace`, `check_run` or 'the remote branch moved', none of which match `error: 403`, `forbidden` or `permission`+`denied`, so `push_refused` returns them unchanged."
+    },
+    {
+      "name": "every other push of a work or CI branch",
+      "dependent": "crates/athena-core/src/gh/early.rs:262-287 `open_early_pr` and 353-358 `publish_ci_branch`, crates/athena-core/src/pr.rs:308-324 `check_push`, crates/athena-core/src/gh/remote.rs:78-97 `GitRemote::push` and `replace` (the pushes that exist today)",
+      "kind": "code",
+      "test": "cargo test -p athena-core gh::tests (existing early-push and landing push tests unchanged)",
+      "reason": "The plan changes none of them: it adds no push, edits neither early.rs, pr.rs nor remote.rs, and wraps an error only at the three landing.rs sites. Each pushes a job commit (not the rebuilt local tip) to that job's own branch behind check_push or a pinned replace, and the changed resync runs only after the merge, once the link is Landed (landing.rs:974), when `publish` is no longer reached (landing.rs:184-191, 206)."
+    },
+    {
+      "name": "host branch rules and protection",
+      "dependent": "crates/athena-core/src/host_rules.rs:17 `BRANCHES = [athena/records, main]` and 81-85 (the host settings the code reads), and docs/design/records-history.md:80-84, 415-418",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The code reads host rules only for `athena/records` (no force-push, no deletion) and `main` (up to date before merging). Work branches `athena/<job>` are not read, and no step of the plan pushes to main, to `athena/records` or to a landed work branch. main still receives only the host's squash commit, so its linear history is unchanged; the keep-merge lives on the local branch."
+    },
+    {
+      "name": "documented resync behavior",
+      "dependent": "docs/decisions.md D88 (lines 1928-1957, the resync decision and its tradeoff), docs/design/native-pr-landing.md and docs/design/per-job-landing-branches.md:42-43",
+      "kind": "rule",
+      "test": null,
+      "reason": "Docs are not deliverables and existing decision entries are out of scope. The text still holds (the branch is rebuilt on the merged commit, later commits replayed); the keep adds a parent and no content. No check reads these lines against code names, and no function is renamed or removed. A docs follow-up is named in the CHANGELOG limits."
+    },
+    {
+      "name": "linear history on main",
+      "dependent": "docs/system-facts.md 'Host merge rules' (squash only, linear history on main) and the host's branch rules",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The keep-merge exists only on the local branch and on work branches; main receives the host's squash commit, so its history stays linear. The change pushes nothing to main."
+    },
+    {
+      "name": "other place that rewrites the local branch with reset_keep",
+      "dependent": "crates/athena-core/src/gh/landing.rs:762 `rebase_job_branch` (reset_keep at 814); grep found no non-test caller",
+      "kind": "code",
+      "test": null,
+      "reason": "It runs only when the work branch is absent or holds the job's early push (landing.rs:783-790), so a published head is never rewritten there. It is left unchanged and the CHANGELOG limits say so."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the new entry and the doc comments the diff adds on `resync_tip_keeping`, `Athena::resync_onto_merge_keeping` and `Git::keep_ancestor`.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "A new bullet under `## [Unreleased]` `### Fixed` names the root cause (the resync after a merge rebuilds the local branch onto the host's merge commit without keeping the already pushed head as an ancestor). It names the fix at `resync_tip_keeping`/`keep_ancestor`, the `pr_commits` exclusion, the push-error wrapper, the 0% newly refused share and the limits. The limits are: an earlier job's pushed head is dropped again by the next resync; `rebase_job_branch` is unchanged; the credential's scope is not fixed. The test names are listed.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read `git diff -- crates/athena-core/src/land.rs crates/athena-core/src/gh/landing.rs crates/athena-git/src/lib.rs`, and run the wiring test, which calls `Athena::after_merge` on a real temporary repository (set_up and land from code_health::tests, a hand-made squash commit as `merged`, `link.head` = the real landing commit).",
+      "command": "cargo test -p athena-core gh::tests::after_a_merge_the_landing_keeps_the_pushed_head",
+      "observes": "`resync_tip_keeping` returns `keep_ancestor(replayed tip, pushed)`, a commit with parents [replayed tip, pushed] and the replayed tip's tree. `after_merge` passes `Some(&report.link.head)`. The wiring test finds `merged` and the landing commit both ancestors of the head after `after_merge`, and the ui line 'rebuilt on the merged commit' still comes before the Pages line.",
+      "fails_without": "If `after_merge` still called `resync_onto_merge` (or passed None), the landing commit would not be an ancestor of the head and the test's first assertion fails.",
+      "seam": "Production entry `Athena::after_merge` (landing.rs:966, pub(crate)), reached from gh/tests.rs through `use super::*`. Fixture: a real temporary repository from `crate::code_health::tests::{set_up, land}` (exist, used at gh/tests.rs:4919). Fakes: a `PagesHost` with no runs and the existing `Lines` Ui (gh/tests.rs:3505), copied locally because after_merge_tests.rs is not a deliverable. The fakes hold no landing logic. The test is added by plan step 8."
+    },
+    {
+      "criterion": 3,
+      "method": "New land.rs test over real temporary repositories (existing helpers `repo`, `commit_message`, `merge_base`, land.rs:543-560). It loops over the merge shapes: a squash (commit-tree of the `merge_tree` result on a moved main, as at land.rs:593-607) and a rebase merge (the landed commit replayed onto the moved main with `Git::replay`, new id). The branch holds job A (pushed = `landed`), job B, records and a hand edit. For each shape it calls `resync_tip_keeping(.., Some(&landed))` and the `None` form, and also checks that a pushed head already an ancestor adds no commit and that a second call returns None.",
+      "command": "cargo test -p athena-core land::tests::a_resync_keeps_the_pushed_head",
+      "observes": "With the pushed head: `is_ancestor(landed, tip)` and `is_ancestor(merged, tip)` are true. `tree_of(tip)` equals `tree_of` of the None form. The first-parent subjects after `merged` are [keep, Hand edit, Records, Job B]. The None control tip does not have `landed` as an ancestor, which pins the old behavior. A pushed head already in `merged` (a merge-commit host merge) gives the replay tip unchanged.",
+      "fails_without": "If `pushed` were ignored (or `keep_ancestor` removed), `is_ancestor(landed, tip)` is false and the first assertion fails for both shapes.",
+      "seam": "Production entry `resync_tip_keeping` (pure over `&Git`, added by plan step 2) with `Git::keep_ancestor` (step 1). `pushed` is injected as an argument; the fixture is real temporary git repositories, nothing is faked. The helpers exist; the entry points are added by steps 1 and 2."
+    },
+    {
+      "criterion": 4,
+      "method": "New gh/tests.rs tests through `Rig::run_with` (gh/tests.rs:1508) and the production `land_pr` (landing.rs:180). `FakeRemote` (gh/tests.rs:1210, `Default`) gets a `refuse_push: RefCell<Option<String>>`; its `push` and `replace` bail with git's own 403 wording (`remote: Permission to example/project.git denied to u.` / `The requested URL returned error: 403`) when it is set. A real temporary repository is the `ancestry` (`Git` implements `Ancestry`, as landing.rs:919 uses it), its head is recorded before the call. (a) publish: remote head None. (b) replace: `store_early` (pr.rs:222) holds an earlier commit as the remote head, following the existing early-replace tests (gh/tests.rs:2484). (c) a non-permission error ('the remote branch moved') passes through unchanged. (d) a unit test of `push_refused` over the input forms in decision 4.",
+      "command": "cargo test -p athena-core gh::tests::a_refused_push",
+      "observes": "Both runs return Err; `{err:#}` contains the branch name, 'cannot write', 'local branch was not changed' and the original 403 text. `rig.remote.pushes`/`replaces` are empty, `host.opened` is 0, `load_link` is None, and the repository head and `status --porcelain` are unchanged. Case (c) has no 'cannot write'. Because `land_pr` has no git handle, the unchanged head is a pin of that fact; the ordering of the real `Athena::land_pr` (`outcome?` at landing.rs:949 before `after_merge` at 959) is by reading.",
+      "fails_without": "Without `push_refused` the error is the bare fake text, with no 'cannot write', so the message assertions fail; the classifier test fails on its first positive case.",
+      "seam": "Production entry `gh::landing::land_pr`, injected through `Rig::run_with` with `remote: &self.remote` (a `FakeRemote`) and a real `Git` as `ancestry`. `Rig`, `FakeHost` and `FakeRemote` exist; only the `refuse_push` switch is added (plan step 7). The fake holds no wrapping logic: the wrapper is `push_refused` in landing.rs."
+    },
+    {
+      "criterion": 5,
+      "method": "New land.rs test with a real bare remote, built as gh/tests.rs:2679-2715 does (`git init --bare`, `git remote add origin <path>`, `git push origin landed:refs/heads/athena/ja`). It runs the squash scenario, then for the None form moves the branch with `reset_keep` and tries a plain `git push origin <tip>:refs/heads/athena/ja`, and repeats from the same state for the `Some(&landed)` form. The remote head is read with the production `GitRemote::remote_head` (crate::gh). The push in this test stands for the one the person running Athena makes by hand; Athena itself pushes no rebuilt tip (decision 7, evidence in landing.rs:571, 907 and early.rs:262-287), so no host protection is read or relied on.",
+      "command": "cargo test -p athena-core land::tests::after_the_resync_a_plain_push_to_the_work_branch_is_a_fast_forward",
+      "observes": "The None-form push is rejected as non-fast-forward (asserted first). For the keep form `is_ancestor(remote_head, tip)` is true, the plain push is accepted, and the bare repository's ref equals the local tip.",
+      "fails_without": "With the None form (the base behavior) the plain push is rejected, which the test asserts before the keep form is run; a keep that did nothing would leave the same rejection.",
+      "seam": "Production entries `resync_tip_keeping` and `Git::reset_keep` (exists, athena-git lib.rs:858) with `GitRemote::remote_head` (exists, remote.rs:64). The bare repository is injected by path through `git remote add`; no network. Test added by plan step 6."
+    },
+    {
+      "criterion": 6,
+      "method": "New land.rs test on a realistic branch built with `land::fixtures` (land.rs:391): base, job A's reading and landing (the pushed head), an intervention commit, a records-only commit. It simulates the host squash, runs `resync_tip_keeping`, moves the branch, then adds job C's landing. It then calls `pr_commits`, `crate::pr_check::check_pr_head`, `first_governed_change`, and `rev-list merged..tip`. Also read `git diff` and confirm the only new error path is the wrapped push message.",
+      "command": "cargo test -p athena-core land::tests::the_next_pull_request_after_a_keep_names_only_its_own_job",
+      "observes": "`pr_commits` lists the replayed intervention (DeclaredIntervention), the replayed records-only commit, the keep-merge (RecordsOnly) and C's landing, and no commit of A's old stack; the job named by the landing commits is only C. A control `rev-list merged..tip` does list A's landing commit. `check_pr_head(...).passed()` is true. `first_governed_change(merged, tip)` is None. A range with no keep-merge returns the same commits as before (the existing pr_commits tests at land.rs:1162, 1208 and 1277 still pass). No new `bail!` takes input accepted before: 0% newly refused.",
+      "fails_without": "Without the `^<kept>` exclusion `pr_commits` includes A's JobLanding, so the 'only C' job assertion fails.",
+      "seam": "Production entries `pr_commits` and `check_pr_head` (both exist) on a real temporary repository; nothing is faked. Exclusion helper `Git::kept_heads` is added by plan steps 1 and 4."
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three checks Athena runs on the final tree, as separate commands: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Also run `cargo test -p athena-cli --test trailer_stop`, `cargo test -p athena-core --test divergence` and `cargo test -p athena-gate`, which reach the resync, the replay and `classify_pre_merge`. `cargo test --locked` also runs `cargo test -p athena-core --test refusal_corpus`; no reading code changes, so I cite no case id and expect no change there.",
+      "command": "cargo test --locked",
+      "observes": "fmt, clippy and the whole test suite pass. The unchanged harness tests (trailer_stop, the divergence tests, after_merge_tests.rs, run::tests resync cases) still pass, which shows the None path is the old code.",
+      "fails_without": "The suite fails if `after_merge` keeps passing no pushed head (the wiring, land, push-refused and next-pull-request tests fail), if `keep_ancestor` is removed, or if `resync_onto_merge` is changed to keep by default (trailer_stop's attribution assertion fails). fmt fails on unformatted new code, and clippy with `-D warnings` fails on an unused parameter or needless clone in it.",
+      "seam": "Production entry points are the three check commands over the Cargo workspace (the commands under 'Checks Athena will run on the result'); the fixture is the working tree after the change, and the test code injects its own temporary repositories and fakes. The seam exists today."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "f0fbebe634905d336e055fd3f6ef259e96c77336614512471017b647b923b23c"
+}
