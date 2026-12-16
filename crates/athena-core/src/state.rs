@@ -33,6 +33,18 @@ impl Stage {
     }
 }
 
+/// The file name of the in-flight table in the state directory.
+pub const IN_FLIGHT_FILE: &str = "in-flight.json";
+
+/// One row of the in-flight table: the job a run is working, the stage it last entered and its work tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightRow {
+    pub job: String,
+    pub stage: Stage,
+    /// The producer's live work tree, `StateDir::work_dir` of the job.
+    pub worktree: PathBuf,
+}
+
 /// Told by the run pipeline each time it enters a stage of a job: every producer invocation (so the
 /// producer's send-back after a failed self-check reports `Producer` again), the checks, the verifier and
 /// the landing. Nothing infers a stage from output text; this is the one source.
@@ -167,6 +179,17 @@ impl StateDir {
             file.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         )
+    }
+
+    /// The stage the in-flight table last recorded for `job`, for a status line. It only reads: a missing
+    /// file, a file that is not a table, or a job with no row gives `None`, and nothing is moved aside (the
+    /// drain, which owns the table, does that).
+    pub fn in_flight_stage(&self, job: &JobId) -> Option<Stage> {
+        let bytes = std::fs::read(self.root.join(IN_FLIGHT_FILE)).ok()?;
+        let rows: Vec<InFlightRow> = serde_json::from_slice(&bytes).ok()?;
+        rows.into_iter()
+            .find(|row| row.job == job.as_str())
+            .map(|row| row.stage)
     }
 
     /// The jobs other than `except` that are in flight: a process holds the job lock and the job has a
@@ -629,6 +652,41 @@ mod tests {
         assert_eq!(work, state.job_dir(&job()).join("work"));
         assert_eq!(work, PathBuf::from("/state/jobs/20261023-181804-j42y/work"));
         assert_ne!(work, state.kept_work_dir(&job()));
+    }
+
+    #[test]
+    fn in_flight_stage_reads_the_row_of_the_job_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().to_path_buf());
+        assert_eq!(state.in_flight_stage(&job()), None, "no file");
+        let other = JobId::parse("20261023-181805-k43z").unwrap();
+        let rows = vec![
+            InFlightRow {
+                job: other.as_str().to_string(),
+                stage: Stage::Checks,
+                worktree: state.work_dir(&other),
+            },
+            InFlightRow {
+                job: job().as_str().to_string(),
+                stage: Stage::Verifier,
+                worktree: state.work_dir(&job()),
+            },
+        ];
+        std::fs::write(
+            dir.path().join(IN_FLIGHT_FILE),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.in_flight_stage(&job()), Some(Stage::Verifier));
+        assert_eq!(state.in_flight_stage(&other), Some(Stage::Checks));
+        let third = JobId::parse("20261023-181806-m44a").unwrap();
+        assert_eq!(state.in_flight_stage(&third), None, "no row");
+        std::fs::write(dir.path().join(IN_FLIGHT_FILE), b"not json").unwrap();
+        assert_eq!(state.in_flight_stage(&job()), None, "not a table");
+        assert!(
+            dir.path().join(IN_FLIGHT_FILE).exists(),
+            "the read moves nothing aside"
+        );
     }
 
     #[test]

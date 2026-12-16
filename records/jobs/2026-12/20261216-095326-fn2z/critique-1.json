@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-095326-fn2z",
+  "round": 1,
+  "at": "2026-12-16T10:05:31.300462955Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The 'retried as job X' note would fire on every retry read that moves a row, not only when a leftover row is recovered.",
+      "evidence": "`RealSteps::read` moves the row for any `ReadOf::Retry` whose reading can run (drain.rs:4920-4931). That includes the drain retrying a job that was rejected or failed earlier in the same drain; the test at tests/drain.rs:5861 shows a verifier row moving on such a retry. The attempts loop sets `retry = again` for those jobs (drain.rs:2159). So 'job J was at stage verifier; retried as job X' would appear in ordinary rejection retries, where nothing is being recovered after a killed drain. Fix: Call `recovered` only when `item.interrupted` is true and this is the item's first retry read, or only for jobs that the start-of-drain note classified as Retry. Add an assertion to an existing rejected-retry test that no 'retried as job' note appears.",
+      "location": "Plan step 5 / Decision 6 exit 2 (Steps::recovered in run_job, drain.rs:1769)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The start note promises 'this drain retries it', but the item can end before the retry read for reasons other than budget or job limit.",
+      "evidence": "`Drain::attempts` can return before `run_job` when a stop is requested, the line is paused, the line is held, or the item is set aside (drain.rs:2087-2106). The drain can also stop on TargetMet or reach its job limit before the item's turn. The note's qualifier names only 'budget and job limit permitting'. Fix: Word the note as a plan, not a promise: 'listed for retry in this drain'. Rely on the later 'retried as job X' line as the confirmation. Alternatively, list every reason the retry can be skipped.",
+      "location": "Plan step 4 (Retry note wording) / Decision 6 exit 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The probe's side effects on `athena close` and on the reclaim sweep are not listed.",
+      "evidence": "`athena close` takes the job lock and refuses with 'job is running in another athena process' when it cannot get it (manage.rs:96-98). The status probe's brief shared lock can therefore make a close of an interrupted job fail at that instant. The reverse also happens: while a close or the drain-start reclaim (disk.rs:198, 243) holds a job's lock, status shows that job as 'running'. The risk bullet names only `go` and `retry`. Fix: Add `close` (manage.rs:96) and the reclaim sweep to the risk and to the CHANGELOG note on transient refusals. Showing 'running' during a close is arguably correct, so say so.",
+      "location": "Risks, first bullet (lock probe)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Rows for closed jobs stay in the table and are reported again on every drain.",
+      "evidence": "docs/design/restart-tolerance.md section 5, 'Settle rows', removes the row of a job that is done or landed. Under the plan, a row for a passed or closed job, for example one killed at the landing stage, gets 'left alone: job is <state>' at every drain start and is never removed. Fix: Say in the CHANGELOG or the final report that settling rows of closed jobs (Done or Land in restart-tolerance.md section 5) is follow-up work. Optionally remove the row when the job is closed, since that is not destructive.",
+      "location": "Decision 5 / leftover_row_outcome NotInterrupted",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A job interrupted under a plain `athena go` always shows 'stage unknown'.",
+      "evidence": "Only the drain's `TableSink` writes in-flight rows (drain.rs:1019-1031). A run started by `go` writes a resume mark instead (state.rs:493-507, `ResumeStage`). Fix: Optionally fall back to the resume mark's stage when there is no in-flight row, and keep 'stage unknown' only when neither exists.",
+      "location": "Plan step 2 (status stage source)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot to check the plan; I ran nothing. Its main claims hold. `RealSteps::queue` empties the registry of dead processes (drain.rs:4811) and then passes the registry-only `Athena::running` to `interrupted_work` (drain.rs:4813). The leftover-row note says \"it is not acted on\" (drain.rs:5075). The status line for an interrupted job gives no stage and no reason (status.rs:1190). `go` takes the job lock (run/mod.rs:475) before it calls `running` (run/mod.rs:510), so keeping `running` registry-only and adding a separate `worked_on` is the right split. `Athena::retry` takes no job lock, and interrupted items are never read ahead (drain.rs:3149), so the planned hook on `Source::Read` in `run_job` is reached. The test helpers the plan relies on exist: `killing_producer`, `interrupt`, `queue_steward_request`, `work_everything`, `set_up`, `commit_in_tree`, `job_record` and `TREE_JOB`. `Stage` already derives serde in core state.rs, so moving `InFlightRow` there and re-exporting it from drain.rs works. Each demonstration drives a production entry point (`drain::drain` over `RealSteps`, `Athena::status`) on `cli` and `steward` records shaped like production, and each would fail on the old code. `DRAINED_CHANNELS` and the channel filter stay untouched. I searched for readers of the changed note text, the status next line and the moved types; the dependents list covers them. I found no blocker or major problem. The minor findings: the new `recovered` note would also fire on ordinary retries of rejected jobs; the start note's promise \"this drain retries it\" can be false; the risk list leaves out `athena close`; and rows for closed jobs stay in the table and are reported on every drain."
+}
