@@ -11,7 +11,7 @@
 //! after that landing are records only. A declared intervention after the last landing (or with no landing
 //! at all) fails: a squash of it is not a valid landing until the cutover. Every offending commit is listed.
 
-use crate::land::{PrCommit, classify_commit};
+use crate::land::{PrCommit, classify_commit, pr_range};
 use anyhow::{Context, Result};
 use athena_data::history::LandingKind;
 use athena_data::records::Verdict;
@@ -45,14 +45,10 @@ impl PrReport {
 
 /// Checks the pull request `base..head`; see the module documentation.
 pub fn check_pr_head(git: &Git, base: &str, head: &str) -> Result<PrReport> {
-    let listing = git
-        .run(["rev-list", "--reverse", &format!("{base}..{head}")])
+    // The same range `pr_commits` judges: history a landing resync kept is not part of the pull request.
+    let listing = pr_range(git, base, head)
         .with_context(|| format!("could not list the commits between {base} and {head}"))?;
-    let shas: Vec<&str> = listing
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    let shas: Vec<&str> = listing.iter().map(String::as_str).collect();
     let mut report = PrReport {
         base: base.to_string(),
         head: head.to_string(),
@@ -540,5 +536,65 @@ mod tests {
         let (_dir, git, base) = pr_repo();
         let report = check_pr_head(&git, &base, &base).unwrap();
         assert!(!report.passed());
+    }
+
+    #[test]
+    fn history_a_landing_resync_kept_is_not_judged_again_in_the_next_pull_request() {
+        let (_dir, git, base) = pr_repo();
+        open_job(&git, "2026-10-24T11:30:00Z");
+        intervene(&git, "by hand\n");
+        let landing = land(&git, Verdict::Pass);
+        let pushed = records_only(&git, "20261024-140000-bbbb");
+        // The host squashes the pull request onto a base that moved on.
+        git.run(["checkout", "-q", "-b", "moved", &base]).unwrap();
+        let moved = fixtures::commit(&git, &[plain("other.txt", "o\n")], "Other work");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let tree = git.merge_tree(&base, &moved, &landing).unwrap().unwrap();
+        let merged = git
+            .commit_tree(&tree, &[&moved], "Landing (#1)\n", false)
+            .unwrap();
+        let replayed = crate::land::resync_tip(&git, &pushed, &landing, &merged, false)
+            .unwrap()
+            .unwrap();
+        let tip =
+            crate::land::resync_tip_keeping(&git, &pushed, &landing, &merged, false, Some(&pushed))
+                .unwrap()
+                .unwrap();
+        assert!(git.is_ancestor(&pushed, &tip).unwrap());
+
+        // The next pull request holds the records after the rebuild and the keep commit, and nothing of the
+        // old stack: the earlier landing is not judged against the moved base.
+        git.run(["reset", "-q", "--hard", &tip]).unwrap();
+        let next = records_only(&git, "20261024-150000-cccc");
+        let report = check_pr_head(&git, &merged, &next).unwrap();
+        assert!(report.passed(), "{:?}", report.offences);
+        assert_eq!(
+            report.commits.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [LandingKind::RecordsOnly; 3]
+        );
+        assert_eq!(report.commits[1].sha, tip);
+
+        // A merge that is not the resync's keep commit hides nothing, so the old landing is judged, and its
+        // content no longer matches the moved base.
+        let hand = git
+            .commit_tree(
+                &git.tree_of(&replayed).unwrap(),
+                &[&replayed, &pushed],
+                "Merge upstream\n",
+                false,
+            )
+            .unwrap();
+        git.run(["reset", "-q", "--hard", &hand]).unwrap();
+        let next = records_only(&git, "20261024-160000-dddd");
+        let report = check_pr_head(&git, &merged, &next).unwrap();
+        assert!(!report.passed());
+        assert!(
+            report
+                .offences
+                .iter()
+                .any(|o| o.sha == landing && o.reason.contains("differs from the content")),
+            "{:?}",
+            report.offences
+        );
     }
 }

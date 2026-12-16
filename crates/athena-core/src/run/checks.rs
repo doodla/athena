@@ -1174,11 +1174,16 @@ impl Athena {
     /// The commit that carries `base`'s governed content on the host: `base` itself, or the nearest ancestor
     /// reached by stepping over commits that change only files under `records/`. A job's own commits of
     /// records sit on the branch above the last landing (the base is one of them), and the host has never
-    /// seen them. The walk stops at a commit with other than one parent, and after
-    /// [`MAX_RECORDS_ONLY_COMMITS`] steps.
+    /// seen them. A commit that only keeps pushed history (`Git::keep_ancestor`, made by a landing resync)
+    /// holds the tree of its first parent, so the walk steps over it to that parent. The walk stops at any
+    /// other commit with other than one parent, and after [`MAX_RECORDS_ONLY_COMMITS`] steps.
     fn content_commit(&self, base: &str) -> Result<String> {
         let mut commit = base.to_string();
         for _ in 0..MAX_RECORDS_ONLY_COMMITS {
+            if let Some((first, _)) = self.git.kept_parents(&commit)? {
+                commit = first;
+                continue;
+            }
             let parents = self.git.parents(&commit)?;
             let [parent] = parents.as_slice() else {
                 break;

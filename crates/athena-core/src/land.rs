@@ -24,7 +24,9 @@
 //! A landing rebuild (`resync_tip`) replaces the branch tip with commits that hold the same trees, so a
 //! job that passed before it has a base that is no longer an ancestor of the tip though no governed content
 //! moved. The equal-tree commit stands in for the base, and every later check runs from it, so a real
-//! governed change after the rebuild still makes the job stale.
+//! governed change after the rebuild still makes the job stale. The rebuild also keeps the commit the remote
+//! already holds for the branch as an ancestor of the new tip (`resync_tip_keeping`), so a later push of the
+//! branch is a fast-forward and needs no merge by hand.
 //!
 //! The caller adds the closing records to the tree, gates the commit, and fast-forwards; a refused
 //! fast-forward makes the job `blocked`.
@@ -244,6 +246,9 @@ pub fn plan(git: &Git, verified: &Verified, head: &str, dispatched: &Dispatched)
 ///
 /// `None` when `merged` is already part of `head` (a merge commit that was pulled, or an earlier resync), or
 /// when `landed` is not on `head` (there is nothing of the job to replace).
+///
+/// This is the replay alone. A branch that was pushed also needs its pushed head kept as history, which
+/// [`resync_tip_keeping`] does; [`Athena::resync_onto_merge`] uses that one.
 pub fn resync_tip(
     git: &Git,
     head: &str,
@@ -251,10 +256,56 @@ pub fn resync_tip(
     merged: &str,
     sign: bool,
 ) -> Result<Option<String>> {
-    if git.is_ancestor(merged, head)? || !git.is_ancestor(landed, head)? {
+    resync_tip_keeping(git, head, landed, merged, sign, None)
+}
+
+/// [`resync_tip`] that also keeps `pushed`, the commit the remote already holds for the branch, in the
+/// history of the rebuilt tip.
+///
+/// The replay makes new commits, so the commits the branch had pushed are no longer behind the rebuilt tip.
+/// A plain push of the branch is then not a fast-forward of what the remote holds, and the push has to be
+/// merged by hand. Here the rebuilt tip gets one content-free commit ([`Git::keep_ancestor`]) whose second
+/// parent is `pushed`, so both `merged` and `pushed` are ancestors of the tip and its tree is the replayed
+/// tree. Nothing is kept when `pushed` is `None`, when it is not on `head` (a foreign commit is not imported),
+/// or when it is already behind the rebuilt tip (for example it is part of `merged`): the tip is the replay.
+pub fn resync_tip_keeping(
+    git: &Git,
+    head: &str,
+    landed: &str,
+    merged: &str,
+    sign: bool,
+    pushed: Option<&str>,
+) -> Result<Option<String>> {
+    if git.is_ancestor(merged, head)? || !branch_holds(git, landed, head)? {
         return Ok(None);
     }
-    Ok(Some(git.replay(merged, landed, head, sign)?))
+    let rebuilt = git.replay(merged, landed, head, sign)?;
+    match pushed {
+        Some(pushed) if git.is_ancestor(pushed, head)? => {
+            Ok(Some(git.keep_ancestor(&rebuilt, pushed, sign)?))
+        }
+        _ => Ok(Some(rebuilt)),
+    }
+}
+
+/// Whether `landed` is part of the branch's own history at `head`: an ancestor of it, and not only reachable
+/// through history a resync kept (see [`resync_tip_keeping`]). The kept stack holds the commits the job had
+/// when it was pushed; they are not the branch's own commits any more, since the rebuild replaced them, and a
+/// replay measured from one of them would walk down into the base branch's history. A `landed` that is only
+/// behind a kept head is treated as absent, as it was before the history was kept.
+fn branch_holds(git: &Git, landed: &str, head: &str) -> Result<bool> {
+    if !git.is_ancestor(landed, head)? {
+        return Ok(false);
+    }
+    let mut behind_a_keep = false;
+    for kept in git.kept_heads(landed, head)? {
+        behind_a_keep |= git.is_ancestor(landed, &kept)?;
+    }
+    if !behind_a_keep {
+        return Ok(true);
+    }
+    let chain = git.run(["rev-list", "--first-parent", head])?;
+    Ok(chain.lines().any(|commit| commit == landed))
 }
 
 /// One commit of a pull request, classified by what it contains (§5.3 of
@@ -293,10 +344,13 @@ pub struct PrCommit {
 ///
 /// The head is always the landing commit: the candidate that `go` pushes early, when verification starts, is
 /// replaced by the landing commit before the head is judged (`gh::land_pr`), so it never appears here.
+///
+/// The range is [`pr_range`]: the history a landing resync kept (see [`resync_tip_keeping`]) is not part of
+/// the pull request, so the earlier jobs it holds are not named again.
 pub fn pr_commits(git: &Git, remote_base: &str, head: &str) -> Result<Vec<PrCommit>> {
-    let listing = git.run(["rev-list", "--reverse", &format!("{remote_base}..{head}")])?;
+    let listing = pr_range(git, remote_base, head)?;
     let mut commits = Vec::new();
-    for sha in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for sha in &listing {
         commits.push(classify_commit(git, remote_base, head, sha)?);
     }
     if commits.is_empty() {
@@ -305,6 +359,32 @@ pub fn pr_commits(git: &Git, remote_base: &str, head: &str) -> Result<Vec<PrComm
         );
     }
     Ok(commits)
+}
+
+/// The commits of the pull request `remote_base..head`, oldest first, as `rev-list` lists them, less the
+/// history a landing resync kept. A resync (see [`resync_tip_keeping`]) ends the rebuilt branch in a commit
+/// that changes no file and has the branch's pushed head as its second parent (`Git::kept_heads` finds each
+/// one). That old stack was classified when its own pull request was; it is not part of the next one, so
+/// each kept head is excluded. A range with no such commit is listed exactly as `remote_base..head`.
+/// [`pr_commits`] and `check_pr_head` both use this, so they judge the same commits.
+pub(crate) fn pr_range(git: &Git, remote_base: &str, head: &str) -> Result<Vec<String>> {
+    let mut args = vec![
+        "rev-list".to_string(),
+        "--reverse".to_string(),
+        format!("{remote_base}..{head}"),
+    ];
+    args.extend(
+        git.kept_heads(remote_base, head)?
+            .into_iter()
+            .map(|kept| format!("^{kept}")),
+    );
+    let listing = git.run(&args)?;
+    Ok(listing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Classifies the one commit `sha` of the range `remote_base..head` by the rules of [`pr_commits`], which
@@ -334,14 +414,23 @@ pub fn classify_commit(git: &Git, remote_base: &str, head: &str, sha: &str) -> R
 }
 
 impl Athena {
-    /// Moves the current branch onto the commit the host made for a merged pull request (see [`resync_tip`]).
-    /// Local edits in the checkout are kept; if one is in the way of the move, the branch stays as it was and
-    /// the error says so.
+    /// Moves the current branch onto the commit the host made for a merged pull request (see
+    /// [`resync_tip_keeping`]). The commit the remote already holds for the branch (its upstream, else
+    /// `origin/<branch>`, as this clone last saw it) stays in the branch's history, so a plain push of the
+    /// branch is still a fast-forward and needs no merge by hand. Local edits in the checkout are kept; if one
+    /// is in the way of the move, the branch stays as it was and the error says so.
     pub fn resync_onto_merge(&self, landed: &str, merged: &str, ui: &dyn Ui) -> Result<()> {
         let _lock = self.state.lock_repository()?;
         let head = self.head()?;
         let sign = self.git.signs_commits()?;
-        let Some(tip) = resync_tip(&self.git, &head, landed, merged, sign).with_context(|| {
+        let rebuild = || -> Result<Option<String>> {
+            let pushed = match self.git.current_branch()? {
+                Some(branch) => self.git.published_tip(&branch)?,
+                None => None,
+            };
+            resync_tip_keeping(&self.git, &head, landed, merged, sign, pushed.as_deref())
+        };
+        let Some(tip) = rebuild().with_context(|| {
             format!(
                 "could not rebuild the branch on the merged commit {merged}; the branch is unchanged \
                  (it still holds {head})"
@@ -352,8 +441,15 @@ impl Athena {
         };
         match self.git.reset_keep(&tip)? {
             Ok(()) => {
+                let kept = match self.git.kept_parents(&tip)? {
+                    Some((_, pushed)) => format!(
+                        "; it keeps the pushed commit {} as history",
+                        &pushed[..pushed.len().min(12)]
+                    ),
+                    None => String::new(),
+                };
                 ui.line(&format!(
-                    "the branch was rebuilt on the merged commit {}; it held {} before",
+                    "the branch was rebuilt on the merged commit {}; it held {} before{kept}",
                     &merged[..merged.len().min(12)],
                     &head[..head.len().min(12)]
                 ));
@@ -1276,5 +1372,334 @@ mod tests {
         let (_dir, git, base) = pr_repo();
         let error = pr_commits(&git, &base, &base).unwrap_err().to_string();
         assert!(error.contains("nothing to record"), "{error}");
+    }
+
+    /// A branch that landed job A, then job B, then B's records (pushed there), then a hand edit; and a base
+    /// branch that moved on by itself.
+    struct Pushed {
+        _dir: tempfile::TempDir,
+        git: Git,
+        start: String,
+        moved: String,
+        landed: String,
+        job_b: String,
+        pushed: String,
+        head: String,
+    }
+
+    fn pushed_branch() -> Pushed {
+        let (dir, git) = repo();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "1\n2\n3\n").unwrap();
+        git.run(["commit", "-q", "-am", "lines"]).unwrap();
+        let start = git.head().unwrap().unwrap();
+        let landed = commit_message(
+            &git,
+            root,
+            "a.txt",
+            "A\n2\n3\n",
+            "Job A\n\nAthena-Job: ja\n",
+        );
+        let job_b = commit_message(
+            &git,
+            root,
+            "a.txt",
+            "B\n2\n3\n",
+            "Job B\n\nAthena-Job: jb\n",
+        );
+        let pushed = commit_message(
+            &git,
+            root,
+            "records/b.json",
+            "{}\n",
+            "Records\n\nAthena-Job: jb\n",
+        );
+        let head = commit_message(&git, root, "notes.txt", "hand\n", "Hand edit\n");
+        git.run(["checkout", "-q", "-b", "origin-main", &start])
+            .unwrap();
+        let moved = commit_message(&git, root, "other.txt", "o\n", "Other work");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        Pushed {
+            _dir: dir,
+            git,
+            start,
+            moved,
+            landed,
+            job_b,
+            pushed,
+            head,
+        }
+    }
+
+    /// What the host makes when it squash-merges `commit` onto `onto`, whose base is `base`.
+    fn host_squash(git: &Git, base: &str, onto: &str, commit: &str) -> String {
+        let text = git.squash_text(commit).unwrap();
+        let tree = git.merge_tree(base, onto, commit).unwrap().unwrap();
+        git.commit_tree(
+            &tree,
+            &[onto],
+            &format!("{}\n\n{}", text.title, text.body),
+            false,
+        )
+        .unwrap()
+    }
+
+    fn first_parent_subjects(git: &Git, range: &str) -> Vec<String> {
+        git.run(["log", "--first-parent", "--format=%s", range])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_resync_keeps_the_pushed_history_as_an_ancestor_for_each_merge_method() {
+        let b = pushed_branch();
+        let git = &b.git;
+        // The two ways the host merges: a squash commit, and the landed commit replayed (a rebase merge).
+        let squash = host_squash(git, &b.start, &b.moved, &b.landed);
+        let rebased = git.replay(&b.moved, &b.start, &b.landed, false).unwrap();
+        assert_ne!(rebased, b.landed);
+        for (method, merged) in [("squash", squash), ("rebase", rebased)] {
+            // The replay alone (the old behavior) loses the pushed commit: a push of it is not a fast-forward.
+            let replayed = resync_tip(git, &b.head, &b.landed, &merged, false)
+                .unwrap()
+                .unwrap();
+            assert!(git.is_ancestor(&merged, &replayed).unwrap(), "{method}");
+            assert!(!git.is_ancestor(&b.pushed, &replayed).unwrap(), "{method}");
+
+            let tip = resync_tip_keeping(git, &b.head, &b.landed, &merged, false, Some(&b.pushed))
+                .unwrap()
+                .unwrap();
+            assert!(git.is_ancestor(&b.pushed, &tip).unwrap(), "{method}");
+            assert!(git.is_ancestor(&merged, &tip).unwrap(), "{method}");
+            assert_eq!(
+                git.tree_of(&tip).unwrap(),
+                git.tree_of(&replayed).unwrap(),
+                "{method}"
+            );
+            assert_eq!(
+                git.kept_parents(&tip).unwrap(),
+                Some((replayed.clone(), b.pushed.clone())),
+                "{method}"
+            );
+            // Everything after the merged commit is still replayed in order, with the keep commit on top.
+            let subjects = first_parent_subjects(git, &format!("{merged}..{tip}"));
+            assert!(
+                subjects[0].starts_with(athena_git::KEEP_SUBJECT),
+                "{subjects:?}"
+            );
+            assert_eq!(subjects[1..], ["Hand edit", "Records", "Job B"], "{method}");
+            // A second run changes nothing.
+            assert_eq!(
+                resync_tip_keeping(git, &tip, &b.landed, &merged, false, Some(&b.pushed)).unwrap(),
+                None,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_with_nothing_pushed_is_rebuilt_without_a_keep_commit() {
+        let b = pushed_branch();
+        let git = &b.git;
+        let merged = host_squash(git, &b.start, &b.moved, &b.landed);
+        let replayed = resync_tip(git, &b.head, &b.landed, &merged, false)
+            .unwrap()
+            .unwrap();
+        // Nothing pushed.
+        let keep = |pushed: Option<&str>| {
+            resync_tip_keeping(git, &b.head, &b.landed, &merged, false, pushed)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(keep(None), replayed);
+        // The pushed commit is already part of the merged commit's history (a local main that tracks origin).
+        assert_eq!(keep(Some(&b.moved)), replayed);
+        assert_eq!(keep(Some(&b.start)), replayed);
+        // The pushed commit is not on the branch: a foreign commit is not imported.
+        git.run(["checkout", "-q", "-b", "foreign", &b.moved])
+            .unwrap();
+        let foreign = commit_message(git, git.dir(), "f.txt", "f\n", "Foreign");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        assert_eq!(keep(Some(&foreign)), replayed);
+        assert_eq!(git.kept_parents(&replayed).unwrap(), None);
+    }
+
+    #[test]
+    fn two_landings_with_open_pull_requests_keep_the_pushed_tip() {
+        let b = pushed_branch();
+        let git = &b.git;
+        // Job A merges first, with job B's pull request still open.
+        let merged_a = host_squash(git, &b.start, &b.moved, &b.landed);
+        let tip_a = resync_tip_keeping(git, &b.head, &b.landed, &merged_a, false, Some(&b.pushed))
+            .unwrap()
+            .unwrap();
+        assert!(git.is_ancestor(&b.pushed, &tip_a).unwrap());
+        // Job B's pull request still holds the commit it had before the rebuild. That commit is behind the
+        // kept history only, not on the branch's own line, so it is treated as absent: nothing moves, as it
+        // did before the history was kept, and no error is raised.
+        let merged_b = host_squash(git, &b.landed, &merged_a, &b.job_b);
+        assert_eq!(
+            resync_tip_keeping(git, &tip_a, &b.job_b, &merged_b, false, Some(&b.pushed)).unwrap(),
+            None
+        );
+        // Landed again from the rebuilt branch, job B's commit is on the branch's own line: it merges on top
+        // of A's squash, and the pushed tip is kept again.
+        let rebuilt_b = git
+            .run([
+                "log",
+                "--first-parent",
+                "--format=%H %s",
+                &format!("{merged_a}..{tip_a}"),
+            ])
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_suffix(" Job B").map(str::to_string))
+            .unwrap();
+        let merged_b = host_squash(
+            git,
+            &git.parents(&rebuilt_b).unwrap()[0],
+            &merged_a,
+            &rebuilt_b,
+        );
+        let tip_b = resync_tip_keeping(git, &tip_a, &rebuilt_b, &merged_b, false, Some(&b.pushed))
+            .unwrap()
+            .unwrap();
+        for ancestor in [&b.pushed, &merged_a, &merged_b] {
+            assert!(git.is_ancestor(ancestor, &tip_b).unwrap(), "{ancestor}");
+        }
+        assert_eq!(
+            git.show_file(&tip_b, "a.txt").unwrap().unwrap(),
+            b"B\n2\n3\n"
+        );
+        assert_eq!(
+            git.show_file(&tip_b, "notes.txt").unwrap().unwrap(),
+            b"hand\n"
+        );
+        assert!(
+            first_parent_subjects(git, &format!("{merged_b}..{tip_b}"))[0]
+                .starts_with(athena_git::KEEP_SUBJECT)
+        );
+    }
+
+    #[test]
+    fn the_next_pull_request_after_a_keep_names_only_its_own_job() {
+        let (_dir, git, base) = pr_repo();
+        let job_a = JobId::parse(PR_JOB).unwrap();
+        let job_c = JobId::parse("20261024-130000-abcd").unwrap();
+        let rid = |text: &str| athena_data::RecordId::parse(text).unwrap();
+        let intervention = |id: &str, file: &str| {
+            let id = rid(id);
+            vec![
+                plain(file, "by hand\n"),
+                plain(
+                    &format!("records/interventions/{}/{id}.json", id.month()),
+                    "{}\n",
+                ),
+            ]
+        };
+        // The branch as it was pushed, a day older than the rebuilt commits made below: an intervention,
+        // job A's landing, an intervention after it, and a records-only commit.
+        let old = git
+            .clone()
+            .with_env("GIT_COMMITTER_DATE", "1999-12-31T00:00:00Z")
+            .with_env("GIT_AUTHOR_DATE", "1999-12-31T00:00:00Z");
+        let i1 = fixtures::commit(
+            &old,
+            &intervention("20261024-121000-abcd", "a.txt"),
+            "Intervention one",
+        );
+        let mut landing = fixtures::landed(&job_a);
+        landing.push(plain("a.txt", "landed by A\n"));
+        let la = fixtures::commit(&old, &landing, "Landing A");
+        let i2 = fixtures::commit(
+            &old,
+            &intervention("20261024-122000-abcd", "b.txt"),
+            "Intervention two",
+        );
+        let pushed = fixtures::commit(
+            &old,
+            &[plain(
+                "records/introspections/2026-10/20261024-123000-abcd.json",
+                "{}\n",
+            )],
+            "Records",
+        );
+        // The host squashes job A's pull request onto a base that moved on.
+        git.run(["checkout", "-q", "-b", "moved", &base]).unwrap();
+        let moved = fixtures::commit(&git, &[plain("other.txt", "o\n")], "Other work");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let merged = {
+            let tree = git.merge_tree(&base, &moved, &la).unwrap().unwrap();
+            git.commit_tree(&tree, &[&moved], "Landing A (#1)\n", false)
+                .unwrap()
+        };
+        let replayed = resync_tip(&git, &pushed, &la, &merged, false)
+            .unwrap()
+            .unwrap();
+        let tip = resync_tip_keeping(&git, &pushed, &la, &merged, false, Some(&pushed))
+            .unwrap()
+            .unwrap();
+        assert_ne!(tip, replayed);
+        git.run(["reset", "-q", "--hard", &tip]).unwrap();
+        // Job C lands on the rebuilt branch.
+        let mut landing_c = fixtures::landed(&job_c);
+        landing_c.push(plain("c.txt", "landed by C\n"));
+        let lc = fixtures::commit(&git, &landing_c, "Landing C");
+
+        // Without the exclusion the pull request would list job A's whole old stack again.
+        let all = git.run(["rev-list", &format!("{merged}..{lc}")]).unwrap();
+        assert!(all.lines().any(|l| l == la) && all.lines().any(|l| l == i1));
+        let commits = pr_commits(&git, &merged, &lc).unwrap();
+        let listed: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
+        for old_commit in [&i1, &la, &i2, &pushed] {
+            assert!(!listed.contains(&old_commit.as_str()), "{old_commit}");
+        }
+        assert_eq!(listed.len(), 4, "{listed:?}");
+        assert_eq!(listed[2], tip);
+        assert_eq!(listed[3], lc);
+        assert_eq!(
+            kinds(&commits),
+            [
+                LandingKind::DeclaredIntervention,
+                LandingKind::RecordsOnly,
+                LandingKind::RecordsOnly,
+                LandingKind::JobLanding,
+            ]
+        );
+        let named: Vec<&JobId> = commits.iter().filter_map(|c| c.job.as_ref()).collect();
+        assert_eq!(named, [&job_c]);
+
+        // The gate judges the old stack and the keep commit one by one, and accepts each.
+        for sha in [&i1, &la, &i2, &pushed, &tip] {
+            let covered = classify_pre_merge(&git, sha).unwrap();
+            assert!(covered.is_ok(), "{sha}: {:?}", covered.err());
+        }
+        // The keep commit changes no governed content.
+        assert_eq!(first_governed_change(&git, &replayed, &tip).unwrap(), None);
+
+        // A merge that is not a keep commit hides nothing: another subject, or another tree.
+        let hand = git
+            .commit_tree(
+                &git.tree_of(&replayed).unwrap(),
+                &[&replayed, &pushed],
+                "Merge upstream",
+                false,
+            )
+            .unwrap();
+        let other_tree = git
+            .commit_tree(
+                &git.tree_of(&moved).unwrap(),
+                &[&replayed, &pushed],
+                &format!("{}abc", athena_git::KEEP_SUBJECT),
+                false,
+            )
+            .unwrap();
+        for commit in [&hand, &other_tree] {
+            let range = pr_range(&git, &merged, commit).unwrap();
+            assert!(range.contains(&la), "{commit}");
+        }
+        assert!(!pr_range(&git, &merged, &lc).unwrap().contains(&la));
     }
 }

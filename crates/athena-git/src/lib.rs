@@ -31,6 +31,9 @@ pub const MIN_GIT_VERSION: (u32, u32) = (2, 40);
 /// The only remote Athena publishes to: the repository's own `origin` (OLY-B-BND-01).
 pub const OWN_REMOTE: &str = "origin";
 
+/// The start of the subject of a commit made by [`Git::keep_ancestor`].
+pub const KEEP_SUBJECT: &str = "Keep pushed history ";
+
 /// The all-zero object id that `--index-info` uses to remove a path.
 const NULL_OID: &str = "0000000000000000000000000000000000000000";
 
@@ -951,6 +954,68 @@ impl Git {
             tip = self.commit_tree(&tree, &[&tip], &self.message(commit)?, sign)?;
         }
         Ok(tip)
+    }
+
+    /// The commit the remote holds for local branch `branch`, as the local clone last saw it: the branch's
+    /// upstream, else `refs/remotes/origin/<branch>`. `None` when neither names a commit (the branch was
+    /// never pushed). It reads local refs only and makes no network call.
+    pub fn published_tip(&self, branch: &str) -> Result<Option<String>> {
+        if let Some(tip) = self.rev_parse(&format!("{branch}@{{upstream}}"))? {
+            return Ok(Some(tip));
+        }
+        self.rev_parse(&format!("refs/remotes/{OWN_REMOTE}/{branch}"))
+    }
+
+    /// Adds `keep` to the history of `tip` without changing its content: a commit with parents `[tip, keep]`
+    /// and the tree of `tip`, whose subject starts with [`KEEP_SUBJECT`]. `tip` itself is returned when `keep`
+    /// is already part of its history. The message has no `Athena-` line, so nothing reads the commit as a
+    /// job landing. Nothing is moved; the new commit is unreferenced until the caller points a branch at it.
+    pub fn keep_ancestor(&self, tip: &str, keep: &str, sign: bool) -> Result<String> {
+        if self.is_ancestor(keep, tip)? {
+            return Ok(tip.to_string());
+        }
+        let message = format!(
+            "{KEEP_SUBJECT}{}\n\nThe branch was rebuilt on the commit the host made for a merged pull \
+             request. This commit changes no file. It keeps the commit the remote already holds for the \
+             branch in the branch's history, so a plain push of the branch is a fast-forward.\n",
+            &keep[..keep.len().min(12)]
+        );
+        self.commit_tree(&self.tree_of(tip)?, &[tip, keep], &message, sign)
+    }
+
+    /// The two parents of `commit` when it is a commit made by [`Git::keep_ancestor`]: exactly two parents,
+    /// the tree of the first, and a subject that starts with [`KEEP_SUBJECT`]. Anything else, including a hand
+    /// merge of the branch's own upstream, is `None`. The test is on structure, so a message alone cannot
+    /// pass it.
+    pub fn kept_parents(&self, commit: &str) -> Result<Option<(String, String)>> {
+        let parents = self.parents(commit)?;
+        let [first, second] = parents.as_slice() else {
+            return Ok(None);
+        };
+        let subject = self.run(["log", "-1", "--format=%s", commit])?;
+        if !subject.starts_with(KEEP_SUBJECT) || self.tree_of(commit)? != self.tree_of(first)? {
+            return Ok(None);
+        }
+        Ok(Some((first.clone(), second.clone())))
+    }
+
+    /// The kept second parent of every [`Git::kept_parents`] commit on the first-parent chain of
+    /// `base..head`, oldest first.
+    pub fn kept_heads(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        let listing = self.run([
+            "rev-list",
+            "--reverse",
+            "--merges",
+            "--first-parent",
+            &format!("{base}..{head}"),
+        ])?;
+        let mut kept = Vec::new();
+        for commit in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some((_, second)) = self.kept_parents(commit)? {
+                kept.push(second);
+            }
+        }
+        Ok(kept)
     }
 
     /// Writes the current index as a tree (used by the commit-msg hook) and returns its id.
@@ -2211,5 +2276,143 @@ mod tests {
         write_files(dir.path(), &[("a.txt", "mine\n")]);
         assert!(git.reset_keep(&next).unwrap().is_err());
         assert_eq!(git.head().unwrap().unwrap(), base);
+    }
+
+    /// A repository with a bare `origin` and a branch `work` with one commit past `main`, not yet pushed.
+    fn with_origin() -> (tempfile::TempDir, tempfile::TempDir, Git, String) {
+        let (dir, git) = repo_with(&[("a.txt", "1\n")]);
+        let bare = tempfile::tempdir().unwrap();
+        Git::isolated(bare.path())
+            .run(["init", "-q", "--bare", "-b", "main"])
+            .unwrap();
+        let path = bare.path().to_str().unwrap().to_string();
+        git.run(["remote", "add", "origin", &path]).unwrap();
+        git.run(["checkout", "-q", "-b", "work"]).unwrap();
+        write_files(dir.path(), &[("a.txt", "2\n")]);
+        let work = commit_all(&git, "work");
+        (dir, bare, git, work)
+    }
+
+    #[test]
+    fn published_tip_reads_the_upstream_then_the_same_name_then_nothing() {
+        let (_dir, _bare, git, work) = with_origin();
+        // Never pushed: no tracking ref, nothing to keep.
+        assert_eq!(git.published_tip("work").unwrap(), None);
+        // Pushed without `-u`: found by name.
+        git.run(["push", "-q", "origin", "work"]).unwrap();
+        assert_eq!(git.published_tip("work").unwrap(), Some(work.clone()));
+        // Pushed with `-u`: found by the configured upstream.
+        git.run(["push", "-q", "-u", "origin", "work"]).unwrap();
+        assert_eq!(git.published_tip("work").unwrap(), Some(work.clone()));
+        assert_eq!(
+            git.run(["config", "branch.work.remote"]).unwrap().trim(),
+            "origin"
+        );
+        // A branch that was never pushed, and a name that does not exist, give None.
+        git.run(["branch", "-q", "other"]).unwrap();
+        assert_eq!(git.published_tip("other").unwrap(), None);
+        assert_eq!(git.published_tip("missing").unwrap(), None);
+        // An upstream that is configured but whose ref is gone gives None.
+        git.run(["update-ref", "-d", "refs/remotes/origin/work"])
+            .unwrap();
+        assert_eq!(git.published_tip("work").unwrap(), None);
+    }
+
+    #[test]
+    fn keep_ancestor_adds_one_content_free_commit_with_both_parents() {
+        let (dir, _bare, git, pushed) = with_origin();
+        // A rebuilt tip that does not descend from the pushed commit but holds its tree.
+        git.run(["checkout", "-q", "main"]).unwrap();
+        write_files(dir.path(), &[("a.txt", "2\n")]);
+        let rebuilt = commit_all(&git, "Rebuilt");
+        assert_eq!(
+            git.tree_of(&rebuilt).unwrap(),
+            git.tree_of(&pushed).unwrap()
+        );
+        assert!(!git.is_ancestor(&pushed, &rebuilt).unwrap());
+
+        let kept = git.keep_ancestor(&rebuilt, &pushed, false).unwrap();
+        assert_eq!(
+            git.parents(&kept).unwrap(),
+            [rebuilt.clone(), pushed.clone()]
+        );
+        assert_eq!(git.tree_of(&kept).unwrap(), git.tree_of(&rebuilt).unwrap());
+        assert!(git.is_ancestor(&pushed, &kept).unwrap());
+        assert!(git.is_ancestor(&rebuilt, &kept).unwrap());
+        let message = git.message(&kept).unwrap();
+        assert!(message.starts_with(KEEP_SUBJECT), "{message}");
+        assert!(!message.contains("Athena-"), "{message}");
+
+        // Already part of the history: nothing is added.
+        assert_eq!(git.keep_ancestor(&kept, &pushed, false).unwrap(), kept);
+        assert_eq!(git.keep_ancestor(&kept, &rebuilt, false).unwrap(), kept);
+    }
+
+    #[test]
+    fn kept_heads_finds_only_commits_made_by_keep_ancestor() {
+        let (dir, _bare, git, pushed) = with_origin();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        let base = git.head().unwrap().unwrap();
+        write_files(dir.path(), &[("a.txt", "2\n")]);
+        let rebuilt = commit_all(&git, "Rebuilt");
+        let tree = git.tree_of(&rebuilt).unwrap();
+
+        // (1) a commit made by keep_ancestor is found.
+        let kept = git.keep_ancestor(&rebuilt, &pushed, false).unwrap();
+        assert_eq!(
+            git.kept_parents(&kept).unwrap(),
+            Some((rebuilt.clone(), pushed.clone()))
+        );
+        assert_eq!(git.kept_heads(&base, &kept).unwrap(), vec![pushed.clone()]);
+        // A range that stops before the keep commit finds nothing.
+        assert!(git.kept_heads(&base, &rebuilt).unwrap().is_empty());
+
+        // (2) a hand merge with another subject and an equal tree is not found.
+        let hand = git
+            .commit_tree(
+                &tree,
+                &[&rebuilt, &pushed],
+                "Merge remote-tracking branch",
+                false,
+            )
+            .unwrap();
+        assert_eq!(git.kept_parents(&hand).unwrap(), None);
+        // (3) the keep subject with a different tree is not found.
+        let other_tree = git.tree_of(&base).unwrap();
+        let changed = git
+            .commit_tree(
+                &other_tree,
+                &[&rebuilt, &pushed],
+                &format!("{KEEP_SUBJECT}abc"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(git.kept_parents(&changed).unwrap(), None);
+        // (4) the keep subject with one parent is not found.
+        let single = git
+            .commit_tree(&tree, &[&rebuilt], &format!("{KEEP_SUBJECT}abc"), false)
+            .unwrap();
+        assert_eq!(git.kept_parents(&single).unwrap(), None);
+        // (5) a merge of three parents with the keep subject is not found.
+        let triple = git
+            .commit_tree(
+                &tree,
+                &[&rebuilt, &pushed, &base],
+                &format!("{KEEP_SUBJECT}abc"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(git.kept_parents(&triple).unwrap(), None);
+        for commit in [&hand, &changed, &single, &triple] {
+            assert!(
+                git.kept_heads(&base, commit).unwrap().is_empty(),
+                "{commit}"
+            );
+        }
+        // (6) a keep commit that is only a second parent is off the first-parent chain and is not listed.
+        let merge = git
+            .commit_tree(&tree, &[&rebuilt, &kept], "Hand merge", false)
+            .unwrap();
+        assert!(git.kept_heads(&base, &merge).unwrap().is_empty());
     }
 }

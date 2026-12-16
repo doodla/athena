@@ -1217,6 +1217,8 @@ struct FakeRemote {
     extras: RefCell<Vec<(String, String)>>,
     /// A log shared with the host and the sleep, in which each replace is entered as `replace`.
     log: RefCell<Option<EventLog>>,
+    /// When set, every push and replace fails with this text before anything is recorded.
+    refuse_push: RefCell<Option<String>>,
 }
 type EventLog = std::rc::Rc<RefCell<Vec<String>>>;
 impl Remote for FakeRemote {
@@ -1226,6 +1228,9 @@ impl Remote for FakeRemote {
     fn replace(&self, branch: &str, commit: &str, expected_old: &str) -> Result<()> {
         if self.head.borrow().as_deref() != Some(expected_old) {
             bail!("the remote branch moved");
+        }
+        if let Some(text) = self.refuse_push.borrow().as_ref() {
+            bail!("{text}");
         }
         if let Some(log) = self.log.borrow().as_ref() {
             log.borrow_mut().push("replace".to_string());
@@ -1239,6 +1244,9 @@ impl Remote for FakeRemote {
         Ok(())
     }
     fn push(&self, branch: &str, commit: &str) -> Result<()> {
+        if let Some(text) = self.refuse_push.borrow().as_ref() {
+            bail!("{text}");
+        }
         self.pushes
             .borrow_mut()
             .push((branch.to_string(), commit.to_string()));
@@ -1567,6 +1575,383 @@ fn with_the_setting_off_no_merge_is_requested_and_the_pull_request_stays_open_an
         vec![("athena/bootstrap".to_string(), "cand1".to_string())]
     );
     assert_eq!(host.opened.get(), 1);
+}
+
+// ---- a refused credential, and the resync that keeps the pushed history ----
+
+const FORBIDDEN: &str = "remote: Permission to example/project.git denied to u.\nfatal: unable to \
+    access 'https://github.com/example/project.git/': The requested URL returned error: 403";
+
+fn refusing_rig() -> Rig {
+    let rig = Rig::new();
+    *rig.remote.refuse_push.borrow_mut() = Some(FORBIDDEN.to_string());
+    rig
+}
+
+#[test]
+fn a_refused_push_names_the_permission_problem() {
+    let rig = refusing_rig();
+    let host = FakeHost::new(Checks::Green);
+    // A real repository holds the local branch: nothing in the landing may move it.
+    let dir = tempfile::tempdir().unwrap();
+    let git = Git::isolated(dir.path());
+    git.run(["init", "-q", "-b", "main"]).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    git.run(["add", "-A"]).unwrap();
+    git.run(["commit", "-q", "-m", "work"]).unwrap();
+    let tip = git.head().unwrap().unwrap();
+
+    let err = rig
+        .run_with(&host, true, "athena/bootstrap", &tip, &git)
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("the credential cannot write to branch `athena/bootstrap`"),
+        "{text}"
+    );
+    assert!(text.contains("Nothing was pushed"), "{text}");
+    assert!(text.contains("the local branch was not changed"), "{text}");
+    // The host's own words stay in the message.
+    assert!(
+        text.contains("Permission to example/project.git denied"),
+        "{text}"
+    );
+    assert!(text.contains("error: 403"), "{text}");
+    // Nothing was recorded or opened, and the local branch is where it was.
+    assert!(rig.remote.pushes.borrow().is_empty());
+    assert_eq!(host.opened.get(), 0);
+    let state = StateDir::new(rig.dir.path().to_path_buf());
+    assert_eq!(load_link(&state, &rig.job).unwrap(), None);
+    assert_eq!(git.head().unwrap().unwrap(), tip);
+    assert!(git.run(["status", "--porcelain"]).unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_replace_names_the_permission_problem() {
+    // The early push worked and opening failed; replacing the early head is then refused.
+    let rig = refusing_rig();
+    let host = FakeHost::new(Checks::Green);
+    let state = StateDir::new(rig.dir.path().to_path_buf());
+    *rig.remote.head.borrow_mut() = Some("early1".into());
+    store_early(&state, &rig.job, "early1").unwrap();
+    let err = rig
+        .run_with(&host, true, "athena/bootstrap", "landing1", &Anc(true))
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("the credential cannot write to branch `athena/bootstrap`"),
+        "{text}"
+    );
+    assert!(text.contains("error: 403"), "{text}");
+    assert!(rig.remote.replaces.borrow().is_empty());
+    assert_eq!(host.opened.get(), 0);
+    assert_eq!(load_link(&state, &rig.job).unwrap(), None);
+    // The early head is still the one on record, so a later run starts from the same place.
+    assert_eq!(
+        load_early(&state, &rig.job).unwrap().as_deref(),
+        Some("early1")
+    );
+}
+
+#[test]
+fn a_push_error_that_is_not_a_refusal_passes_through_unchanged() {
+    let rig = Rig::new();
+    *rig.remote.refuse_push.borrow_mut() =
+        Some("! [rejected] work -> work (non-fast-forward)".to_string());
+    let host = FakeHost::new(Checks::Green);
+    let err = rig.run(&host, true, "athena/bootstrap").unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "! [rejected] work -> work (non-fast-forward)"
+    );
+}
+
+#[test]
+fn push_refused_reads_only_a_refused_credential() {
+    let refused = |text: &str| {
+        let err = super::landing::push_refused(anyhow::anyhow!("{text}"), "athena/x");
+        format!("{err:#}").contains("the credential cannot write to branch `athena/x`")
+    };
+    // What git and the host print when the credential may not write.
+    assert!(refused(
+        "remote: Permission to example/project.git denied to u."
+    ));
+    assert!(refused("The requested URL returned error: 403"));
+    assert!(refused("HTTP 403 Forbidden"));
+    // Other push failures, and a text that only holds the digits, are left alone.
+    assert!(!refused("! [rejected] work -> work (non-fast-forward)"));
+    assert!(!refused("the remote branch moved"));
+    assert!(!refused("object a4031bc9d2 is missing"));
+    assert!(!refused("could not resolve host"));
+}
+
+/// A repository from `set_up()` with a bare `origin`. Branch `work` landed job A, then job B, then records;
+/// it was pushed there with `-u`, and a hand edit came after. The host squashed job A onto a base that moved
+/// on (`merged`).
+struct PushedWork {
+    _dir: tempfile::TempDir,
+    _state: tempfile::TempDir,
+    bare: tempfile::TempDir,
+    athena: crate::Athena,
+    base: String,
+    moved: String,
+    landed: String,
+    pushed: String,
+    merged: String,
+}
+
+fn commit_file(git: &Git, path: &str, text: &str, message: &str) -> String {
+    let full = git.dir().join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, text).unwrap();
+    git.run(["add", "-A"]).unwrap();
+    git.run(["commit", "-q", "-m", message]).unwrap();
+    git.head().unwrap().unwrap()
+}
+
+/// What the host makes when it squash-merges `commit` onto `onto`, whose base is `base`.
+fn squash_onto(git: &Git, base: &str, onto: &str, commit: &str) -> String {
+    let text = git.squash_text(commit).unwrap();
+    let tree = git.merge_tree(base, onto, commit).unwrap().unwrap();
+    git.commit_tree(
+        &tree,
+        &[onto],
+        &format!("{}\n\n{}", text.title, text.body),
+        false,
+    )
+    .unwrap()
+}
+
+fn add_origin(git: &Git) -> tempfile::TempDir {
+    let bare = tempfile::tempdir().unwrap();
+    Git::isolated(bare.path())
+        .run(["init", "-q", "--bare", "-b", "main"])
+        .unwrap();
+    git.run(["remote", "add", "origin", bare.path().to_str().unwrap()])
+        .unwrap();
+    bare
+}
+
+fn pushed_work() -> PushedWork {
+    let (dir, state, athena) = crate::code_health::tests::set_up();
+    let git = &athena.git;
+    let bare = add_origin(git);
+    let base = git.head().unwrap().unwrap();
+    git.run(["checkout", "-q", "-b", "work"]).unwrap();
+    let landed = commit_file(git, "a.txt", "1\n2\n3\n", "Job A\n\nAthena-Job: ja\n");
+    commit_file(git, "a.txt", "1\n2\nB\n", "Job B\n\nAthena-Job: jb\n");
+    let pushed = commit_file(git, "records/b.json", "{}\n", "Records\n\nAthena-Job: jb\n");
+    git.run(["push", "-q", "-u", "origin", "work"]).unwrap();
+    commit_file(git, "notes.txt", "hand\n", "Hand edit\n");
+    git.run(["checkout", "-q", "-b", "moved", &base]).unwrap();
+    let moved = commit_file(git, "other.txt", "o\n", "Other work");
+    git.run(["checkout", "-q", "work"]).unwrap();
+    let merged = squash_onto(git, &base, &moved, &landed);
+    PushedWork {
+        _dir: dir,
+        _state: state,
+        bare,
+        athena,
+        base,
+        moved,
+        landed,
+        pushed,
+        merged,
+    }
+}
+
+#[test]
+fn after_the_resync_a_plain_push_of_the_branch_is_a_fast_forward() {
+    let w = pushed_work();
+    let git = &w.athena.git;
+    let remote = GitRemote {
+        git,
+        name: "origin",
+    };
+    let head = w.athena.head().unwrap();
+
+    // The replay alone, as the resync used to leave the branch: the remote refuses a plain push of it.
+    let replayed = crate::land::resync_tip(git, &head, &w.landed, &w.merged, false)
+        .unwrap()
+        .unwrap();
+    assert!(remote.push("work", &replayed).is_err());
+    assert_eq!(
+        remote.remote_head("work").unwrap().as_deref(),
+        Some(w.pushed.as_str())
+    );
+
+    let ui = Lines(RefCell::new(vec![]));
+    w.athena
+        .resync_onto_merge(&w.landed, &w.merged, &ui)
+        .unwrap();
+    let tip = w.athena.head().unwrap();
+    // What the remote holds is behind the new tip, so no merge by hand is needed.
+    let held = remote.remote_head("work").unwrap().unwrap();
+    assert_eq!(held, w.pushed);
+    assert!(git.is_ancestor(&held, &tip).unwrap());
+    assert!(git.is_ancestor(&w.merged, &tip).unwrap());
+    assert_eq!(git.tree_of(&tip).unwrap(), git.tree_of(&replayed).unwrap());
+    remote.push("work", &tip).unwrap();
+    assert_eq!(
+        remote.remote_head("work").unwrap().as_deref(),
+        Some(tip.as_str())
+    );
+    let lines = ui.0.borrow().join("\n");
+    assert!(lines.contains("rebuilt on the merged commit"), "{lines}");
+    assert!(lines.contains("keeps the pushed commit"), "{lines}");
+    drop(w.bare);
+}
+
+#[test]
+fn two_landings_with_open_pull_requests_push_cleanly() {
+    let w = pushed_work();
+    let git = &w.athena.git;
+    let remote = GitRemote {
+        git,
+        name: "origin",
+    };
+    let ui = Lines(RefCell::new(vec![]));
+    // Job A merges first, while job B's pull request is open.
+    w.athena
+        .resync_onto_merge(&w.landed, &w.merged, &ui)
+        .unwrap();
+    let tip_a = w.athena.head().unwrap();
+    remote.push("work", &tip_a).unwrap();
+    // Then job B, as the rebuilt branch holds it, merges onto A's squash.
+    let rebuilt_b = git
+        .run([
+            "log",
+            "--first-parent",
+            "--format=%H %s",
+            &format!("{}..{tip_a}", w.merged),
+        ])
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_suffix(" Job B").map(str::to_string))
+        .unwrap();
+    let parent_b = git.parents(&rebuilt_b).unwrap().remove(0);
+    let merged_b = squash_onto(git, &parent_b, &w.merged, &rebuilt_b);
+    w.athena
+        .resync_onto_merge(&rebuilt_b, &merged_b, &ui)
+        .unwrap();
+    let tip_b = w.athena.head().unwrap();
+    let held = remote.remote_head("work").unwrap().unwrap();
+    assert_eq!(held, tip_a);
+    for ancestor in [&held, &w.pushed, &merged_b] {
+        assert!(git.is_ancestor(ancestor, &tip_b).unwrap(), "{ancestor}");
+    }
+    remote.push("work", &tip_b).unwrap();
+    assert_eq!(
+        remote.remote_head("work").unwrap().as_deref(),
+        Some(tip_b.as_str())
+    );
+}
+
+#[test]
+fn a_local_main_that_tracks_origin_main_gets_no_keep_commit() {
+    let (_dir, _state, athena) = crate::code_health::tests::set_up();
+    let git = &athena.git;
+    let _bare = add_origin(git);
+    git.run(["push", "-q", "-u", "origin", "main"]).unwrap();
+    let base = git.head().unwrap().unwrap();
+    let landed = commit_file(git, "a.txt", "A\n", "Job A\n\nAthena-Job: ja\n");
+    commit_file(git, "notes.txt", "hand\n", "Hand edit\n");
+    // The host squashes onto the pushed main; the tracking ref is behind the squash.
+    let merged = git
+        .commit_tree(
+            &git.tree_of(&landed).unwrap(),
+            &[&base],
+            "Job A (#1)\n",
+            false,
+        )
+        .unwrap();
+    let head = athena.head().unwrap();
+    let replayed = crate::land::resync_tip(git, &head, &landed, &merged, false)
+        .unwrap()
+        .unwrap();
+    athena
+        .resync_onto_merge(&landed, &merged, &Lines(RefCell::new(vec![])))
+        .unwrap();
+    // The branch is the replay and nothing more: no extra commit, no merge, main stays linear.
+    assert_eq!(athena.head().unwrap(), replayed);
+    assert_eq!(git.kept_parents(&replayed).unwrap(), None);
+    assert_eq!(git.parents(&replayed).unwrap().len(), 1);
+}
+
+struct NoPages;
+impl PagesHost for NoPages {
+    fn pages_runs(&self, _: &str) -> Result<Vec<PagesRun>> {
+        Ok(vec![])
+    }
+    fn rerun_pages(&self, _: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn after_a_merge_the_landing_keeps_the_pushed_history() {
+    let w = pushed_work();
+    let git = &w.athena.git;
+    let report = PrReport {
+        link: PrLink {
+            pr_number: 7,
+            host: "github.com".into(),
+            repository: "example/project".into(),
+            head: w.landed.clone(),
+            job: "ja".into(),
+            state: LinkState::Landed,
+            merged_commit: Some(w.merged.clone()),
+            base_jobs: Vec::new(),
+        },
+        checks: None,
+        merge_requested: true,
+        reruns: 0,
+        failing_test: None,
+        warnings: vec![],
+    };
+    let ui = Lines(RefCell::new(vec![]));
+    let poll = Poll {
+        attempts: 1,
+        delay: Duration::ZERO,
+        sleep: &|_| {},
+    };
+    let before = w.athena.head().unwrap();
+    w.athena
+        .after_merge(&report, Some(&w.landed), &NoPages, &poll, &ui)
+        .unwrap();
+    let tip = w.athena.head().unwrap();
+    assert_ne!(tip, before);
+    // The pushed tip is an ancestor of the branch the landing leaves behind, next to the merged commit, and
+    // the content is the replayed content.
+    assert_eq!(
+        git.published_tip("work").unwrap().as_deref(),
+        Some(w.pushed.as_str())
+    );
+    assert!(git.is_ancestor(&w.pushed, &tip).unwrap());
+    assert!(git.is_ancestor(&w.merged, &tip).unwrap());
+    let replayed = crate::land::resync_tip(git, &before, &w.landed, &w.merged, false)
+        .unwrap()
+        .unwrap();
+    // The landing adds the keep commit, with the replayed content (the code-health step may queue a request
+    // after it, so the tip itself can hold a record more).
+    assert_eq!(
+        git.kept_heads(&w.merged, &tip).unwrap(),
+        vec![w.pushed.clone()]
+    );
+    let keep = git
+        .run([
+            "rev-list",
+            "--merges",
+            "--first-parent",
+            "-n1",
+            &format!("{}..{tip}", w.merged),
+        ])
+        .unwrap();
+    assert_eq!(
+        git.tree_of(keep.trim()).unwrap(),
+        git.tree_of(&replayed).unwrap()
+    );
+    assert!(w.base != w.moved);
 }
 
 /// An optional check run that is `status` and has not concluded.
