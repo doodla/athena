@@ -2171,6 +2171,14 @@ mod tests {
             path: path.into(),
             line,
             test,
+            in_function: None,
+        }
+    }
+
+    fn site_in(path: &str, line: u32, test: bool, in_function: &str) -> CallSite {
+        CallSite {
+            in_function: Some(in_function.into()),
+            ..site(path, line, test)
         }
     }
 
@@ -2238,6 +2246,31 @@ mod tests {
             section.contains("- CHANGELOG.md: does not exist\n- athena.toml: exists, 1234 bytes\n")
         );
         assert!(section.contains("- crates/a/src/x.rs: exists, 99 bytes\n"));
+    }
+
+    #[test]
+    fn a_planner_brief_shows_the_enclosing_function_of_each_call_site() {
+        let mut land = function("land_job", 12, 3, 0);
+        land.sites = vec![
+            site_in("crates/b/src/y.rs", 20, false, "drain_concurrent"),
+            site("crates/c/src/z.rs", 7, false),
+            site_in("crates/b/tests/it.rs", 9, true, "it"),
+        ];
+        let list = CallerList {
+            deliverable_parsed: true,
+            functions: vec![land],
+            unparsed: Vec::new(),
+        };
+        let brief = planner_brief(&with_callers(list));
+        let section = deliverables_text(&brief);
+        assert!(
+            section.contains(
+                "`land_job` (line 12): crates/b/src/y.rs:20 in drain_concurrent, crates/c/src/z.rs:7, crates/b/tests/it.rs:9 in it (test)\n"
+            ),
+            "{section}"
+        );
+        // A site with no enclosing function reads as before: no ` in ` after it.
+        assert!(!section.contains("crates/c/src/z.rs:7 in"), "{section}");
     }
 
     #[test]
