@@ -1,0 +1,249 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261215-205424-c14v",
+  "round": 1,
+  "at": "2026-12-16T09:50:55.454882157Z",
+  "invocation_seq": 3,
+  "approach": "Root cause: a job's run lives only as long as the process that launched it (a timed background command or a reclaimable container), and the drain's recovery of such an orphan (`steward::interrupted_work`, crates/athena-core/src/steward.rs:474-507) keeps a dispatched, process-less job only when its request channel is in DRAINED_CHANNELS (`steward` or `cli`, steward.rs:342; filter at :491-494). A job started from any other channel (for example `web`) and orphaned by a dead launcher is never listed or retried, and sits dispatched forever. Fix it at that origin. (1) In steward.rs, `interrupted_work` takes a request from every channel: replace the DRAINED_CHANNELS filter with `j.request.as_ref()?` (a dispatched job with no request has no text to retry, so it is still skipped). `athena retry` records its new request on channel `cli` (reading.rs:971,996), and nothing in the retry, read or run path reads the channel (the only `.channel` readers in non-test code are steward.rs:385, :420, :494 and reading.rs:1573), so the retry job runs and lands like any queued item. `queued_work` is unchanged. (2) Give the queue the real custody signal. `Athena::running` (status.rs:1096) reads only the process registry, which has an entry only while a subprocess group runs. A live foreground `athena go` between stages holds the job lock (run/mod.rs:475; state.rs:144-170) but has no registry entry, so widening the channels would let the drain retry a live job. Add `Athena::alive(job)` = `running(job)` or the job lock is held (`StateDir::job_lock_held`, state.rs:159; the kernel drops the flock when the process dies, so a dead launcher holds none). Use it only in the drain queue build at drain.rs:4813, after the existing `registry().reap()` at :4811. `running` itself stays unchanged. (3) Docs: drain.rs module docs (:141-147) say recovery covers every channel and name the registry and the job lock as the liveness signal; the doc comments of `interrupted_work`, DRAINED_CHANNELS and `Athena::retry` (reading.rs:1268-1277) match. (4) Tests (a steward.rs unit test and a drain.rs end-to-end test; the old test at drain.rs:6315 that asserted a `web` job is left alone is rewritten), then a CHANGELOG entry that names the root cause and states 0% newly refused readings (no refusal rule is added; the stage lacked custody information and now gets it).",
+  "decisions": [
+    {
+      "choice": "Widen `interrupted_work` to every channel (drop the DRAINED_CHANNELS filter, keep skipping a job with no request) and keep `queued_work` as it is.",
+      "reason": "The fault starts in the one function that lists orphaned jobs; fixing it there covers every channel and every launcher, not one job. A dispatched job with no closing record and no live process is orphaned whatever its channel; the retry reads its request again and keeps the candidate (reading.rs:1321-1325), so no work is lost. Queued or proposed requests on other channels are not orphaned (they just belong to another consumer), so queued_work (steward.rs:420), set_aside_work and set_aside_reason (reading.rs:1573) keep their filter.",
+      "rejected": [
+        {
+          "option": "Add a new OS-level detached supervisor or daemon that starts every job",
+          "why": "Out of scope in the brief; the drain pass is already the recovery loop, and a daemon would itself need custody after a container reclaim."
+        },
+        {
+          "option": "Keep the channel filter and add `web` to DRAINED_CHANNELS",
+          "why": "Fixes one channel name, not the class; DRAINED_CHANNELS also gates queued_work and set_aside_reason (reading.rs:1573), so the new channel would start auto-working its unread requests (decision D104 keeps other channels out on purpose)."
+        },
+        {
+          "option": "Add a refusal rule, for example refuse `athena go` from a timed foreground command",
+          "why": "Athena cannot see a caller's time limit; the failing stage lacked custody information, which can be given. Expected share of past accepted readings refused: 0%."
+        }
+      ]
+    },
+    {
+      "choice": "Add `Athena::alive(job)` in status.rs (registry entry or held job lock, `athena_data::JobId::parse(job)` then `self.state.job_lock_held(&id)`) and use it only in the drain queue build; leave `running` unchanged.",
+      "reason": "The job lock is the signal that survives between stages and is released by the kernel on process death (state.rs:144-170); the registry covers only subprocess groups. Without it, widening the channels would make the drain retry a live job between stages. `running` has other readers (reading.rs:1293,1324 retry/ask guards, status.rs:1102 `state_name`, tests in retry.rs and lifecycle.rs) that stay as tested. status.rs does not import JobId at the top (imports at :4-16), so the new method uses the full path `athena_data::JobId`.",
+      "rejected": [
+        {
+          "option": "Change `Athena::running` to include the lock probe",
+          "why": "Changes status output ('running' vs 'interrupted') and the retry/ask guards for every caller and test; larger blast radius than the drain needs."
+        },
+        {
+          "option": "Registry check only (as today)",
+          "why": "Retries a live job whose process is between stages, now on any channel, and so duplicates a running job."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stage (an interrupted item in the drain queue). success: the item is listed with interrupted=true (drain.rs:4812-4819); `retry` is read (Steps::read, ReadOf::Retry near drain.rs:4906-4918, calling `Athena::retry` at reading.rs:1278); one retry job is recorded on channel cli, run and landed; the next queue build skips the old job because `retried` names it (steward.rs:475-480, :487). fail: the retry job is rejected or fails; the item ends through the existing second-attempt path (drain.rs module docs near :240, code near :2159); the old job stays dispatched but is in `retried`, so it is not listed again; the retry job's own state is read next. error: the retry read returns no reading; drain.rs keeps `retry` true for the interrupted item and reads the retry job next, not a second retry (existing test an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twice, tests/drain.rs:6410). hold: a low-disk hold leaves the job dispatched with a resume mark (drain.rs docs :146-147, disk.rs); it is listed again next pass and resumes; the job lock is not held between passes, so `alive` is false. interrupt: the drain dies mid-pass; the retry job it had started is dispatched with no registry entry and no lock, so the next pass lists the retry job itself, while the original stays covered by `retried`; a job whose lock or registry entry shows a live process is never listed.",
+      "reason": "Every exit lands in existing, tested code that does not read the channel; only the listing condition changes (filter removed; liveness signal widened from registry to registry-or-lock).",
+      "rejected": [
+        {
+          "option": "Add a new custody record or marker file for the drain and its in-flight job",
+          "why": "The records and state already tell it: dispatched, no outcome, no registry entry, no job lock. A new record kind would also need the records allow-list and AnyRecord changes and adds nothing."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "interrupted_work lists a dispatched, process-less job of any channel (drop the DRAINED_CHANNELS filter at :491-494, keep skipping a job with no request); reword the doc comments of interrupted_work (:470-473) and DRAINED_CHANNELS (:340-341); add the unit test interrupted_work_lists_a_dispatched_job_on_any_channel.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add `Athena::alive(job)` beside `running` (:1096): registry entry or held job lock, documented as the custody signal; `running` and `state_name` unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Doc-only: the doc comment of `Athena::retry` (:1268-1277) says the drain retries an interrupted job of any channel and that the retry request is recorded on channel cli. No logic change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Queue build (:4811-4819) passes `|j| self.athena.alive(j)` to interrupted_work after reap(); module docs (:141-147, and :256-276 if they mention channels) say recovery covers every channel, using the registry and job lock as the liveness signal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add a_dispatched_job_of_any_channel_whose_process_is_gone_is_retried_once (dead, live-process and lock-held jobs on channel web); rewrite the test at :6315 that asserted a web job is left alone.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New item under [Unreleased] / Changed: the root cause, the fix in interrupted_work, Athena::alive and the queue build, the limits, 0% newly refused readings, and the tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-core/src/steward.rs, in `interrupted_work` (:474-507), replace `.filter(|r| DRAINED_CHANNELS.contains(..))?` with `j.request.as_ref()?`. Rewrite its doc comment (:470-473) and the DRAINED_CHANNELS comment (:340-341) to say that interrupted-job recovery covers every channel while queued work stays on the drained channels.",
+    "In crates/athena-core/src/status.rs, beside `running` (:1096), add `pub fn alive(&self, job: &str) -> bool { self.running(job) || athena_data::JobId::parse(job).is_ok_and(|id| self.state.job_lock_held(&id)) }` with a doc comment naming the registry and the job lock as the custody signal. Leave `running` and `state_name` unchanged.",
+    "In crates/athena-cli/src/drain.rs at :4811-4819 keep `registry().reap()` and pass `&|j| self.athena.alive(j)` to interrupted_work. Edit the module docs (:141-147: 'on a drained channel only' becomes every channel, with the registry and the job lock as the liveness signal) and align :256-276 if they mention channels. In crates/athena-core/src/reading.rs edit only the doc comment of `retry` (:1268-1277).",
+    "Add the unit test `interrupted_work_lists_a_dispatched_job_on_any_channel` in the steward.rs tests module, with the fixture style of steward.rs:2528-2600 plus `job: Some(Job)` built as store.rs:747 `dispatched()` does, so `state()` is Dispatched: dead jobs on steward, cli, web and slack are listed oldest first; an alive web job, a closed web job and a web job with a later 'try again on <id>' request are not. Confirm it fails with the filter line restored.",
+    "In crates/athena-cli/tests/drain.rs, rewrite the test at :6315 as drain_lists_and_retries_an_interrupted_job_on_every_channel (both jobs listed with interrupted=true, two report lines, two distinct 'try again on' retries, empty queue after). Add a_dispatched_job_of_any_channel_whose_process_is_gone_is_retried_once (W1 dead registry entry via exited_pid; W2 live sleep group registered with the test process as owner, killed and waited at the end; W3 a held `try_lock_job` guard), reusing request_on, interrupt, killing_producer, real_steps and RecordingLander.",
+    "Add the CHANGELOG.md item under [Unreleased] / Changed: the failure class untracked-long-run-killed-by-container-reclaim and the three jobs (20261026-100656-h9wq, 20261214-225903-mtq2, 20261108-164918-yakx) as occurrences, the root cause, the fix in `interrupted_work`, `Athena::alive` and the queue build, the limits (recovered at the next drain; no detached worker), 0% newly refused readings, and the test commands.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`; fix any test that depended on a non-drained dispatched job being left alone."
+  ],
+  "risks": [
+    {
+      "risk": "A live job of another channel (a foreground run between stages) is retried, duplicating work.",
+      "mitigation": "`alive` also checks the job lock, which a live `athena go` holds for the whole run (run/mod.rs:475) and the kernel releases when the process dies; test job W3 holds the lock with no registry entry and must not be retried. Residual: a launcher that is alive but stuck holds the lock and is left alone, as before."
+    },
+    {
+      "risk": "A burst of old orphaned non-drained jobs is retried in one drain and spends money.",
+      "mitigation": "A retry is a new job read from the kept candidate (reading.rs:1321-1325), and `retried` skips a job already named by a later request (steward.rs:475-488), so each orphan is retried once; the drain's budget and priority caps apply to the retry as to any item."
+    },
+    {
+      "risk": "An existing test relied on the old 'left alone' behavior.",
+      "mitigation": "Update the one existing test that built a dispatched non-drained job (tests/drain.rs:6315-6355) and run all of `cargo test -p athena-cli --test drain`, `--test retry` and `--test lifecycle`; a Grep for `request_on` shows its other use (:6191) is a read request that is never dispatched."
+    },
+    {
+      "risk": "Orphans are recovered only when someone runs a drain, not at once.",
+      "mitigation": "The CHANGELOG entry and the drain docs state it: this change adds recovery for orphans, not a detached worker; a job whose launcher dies is picked up the next time a drain runs. The brief excludes a daemon."
+    },
+    {
+      "risk": "A docs or decisions policy check may expect a decision entry for the widened recovery.",
+      "mitigation": "The change adds no refusal rule and no decision entry; existing docs/decisions.md entries are out of scope. If a policy test requires a new decision for a behavior change, the producer reports it in its output instead of editing existing entries."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "interrupted_work listing (channel filter removed)",
+      "dependent": "crates/athena-cli/src/drain.rs:4812-4819 (Steps::queue, the only caller of interrupted_work; found by Grep of crates/)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain (new a_dispatched_job_of_any_channel_whose_process_is_gone_is_retried_once; rewritten drain_lists_and_retries_an_interrupted_job_on_every_channel; a_job_with_a_dead_registered_process_is_listed_and_retried_by_the_drain; an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twice)",
+      "reason": null
+    },
+    {
+      "name": "behavior 'a dispatched job on another channel is left alone'",
+      "dependent": "crates/athena-cli/tests/drain.rs:6315-6355 (existing test asserts the `web` job is left Dispatched and not listed)",
+      "kind": "code",
+      "test": "Rewritten in step 5 as drain_lists_and_retries_an_interrupted_job_on_every_channel, expecting both jobs listed with interrupted=true, two distinct 'try again on' retries and an empty queue after; it must pass.",
+      "reason": null
+    },
+    {
+      "name": "interrupted item semantics",
+      "dependent": "crates/athena-cli/src/drain.rs item handling (Drain attempts, interrupted/retry flags, read-ahead near :3130-3149, drain_concurrent :3283) read Item.interrupted and the job id only",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib drain::tests; cargo test -p athena-cli --test drain drain_concurrent",
+      "reason": "They read the job id and the interrupted flag, never the channel (a Grep of non-test code for `.channel` finds only steward.rs:385,420,494 and reading.rs:1573), so items from other channels behave as `cli` ones."
+    },
+    {
+      "name": "retry of an interrupted job",
+      "dependent": "crates/athena-core/src/reading.rs:1278 Athena::retry and reading/retry.rs (interrupted check via `running` after `registry().reap()` at :1289)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry (an_interrupted_job_is_tried_again_with_its_original_request, a_second_retry_of_an_interrupted_job_is_refused_naming_the_first, a_dispatched_job_with_a_dead_registered_process_is_interrupted_and_accepted_by_retry)",
+      "reason": "Unchanged: `running` keeps its registry-only meaning; the drain lists only jobs that are also lock-free, so the retry guard at :1292-1294 sees the same state. The retry's request is on channel `cli` (reading.rs:971,996). The only edit is the doc comment of `retry`."
+    },
+    {
+      "name": "Athena::running",
+      "dependent": "crates/athena-core/src/status.rs:1096-1106 Athena::running and state_name (status job lines 'running' vs 'interrupted'), plus reading.rs:1293,1302,1324 and the other `running` callers",
+      "kind": "code",
+      "test": null,
+      "reason": "Not modified; `alive` is a new method beside it, so status output and the retry/ask guards are unchanged."
+    },
+    {
+      "name": "interrupted-job detection for build-directory reclaim",
+      "dependent": "crates/athena-core/src/disk.rs reclaim_interrupted / reclaim_interrupted_targets (:198, :243 use `try_lock_job`; :701 uses `job_lock_held`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core disk::tests",
+      "reason": "Already channel-independent (registry plus a free job lock); the drain now retries the same set of jobs the reclaim already treats as interrupted. Not edited."
+    },
+    {
+      "name": "DRAINED_CHANNELS",
+      "dependent": "crates/athena-core/src/steward.rs queued_work (:420), improvement_requests (:385), set_aside_work, and reading.rs:1573 set_aside_reason",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain a_read_request_on_a_channel_drain_does_not_work_stays_out_of_the_queue (tests/drain.rs:6188); cargo test -p athena-core reading::tests (set_aside_reason on `web`, reading.rs:1853)",
+      "reason": "The constant and these functions are untouched; only the doc comment of the constant is reworded. Queued and proposed requests on other channels remain left alone."
+    },
+    {
+      "name": "queue listing used by the concurrent drain",
+      "dependent": "max_concurrency drain path: crates/athena-cli/src/drain.rs drain_concurrent (:3283), which builds the queue through the same Steps::queue",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain drain_concurrent",
+      "reason": "A concurrent drain's own in-flight jobs hold the job lock in this process, and a flock probe from a second open file conflicts even in one process, so `alive` excludes them from the interrupted listing; before, only a registry entry did. Scheduling is unchanged."
+    },
+    {
+      "name": "job lock used as a liveness probe by the drain",
+      "dependent": "crates/athena-core/src/state.rs:159 job_lock_held, taken by run/mod.rs:475, gh/landing.rs:853 and manage.rs:96 via try_lock_job",
+      "kind": "code",
+      "test": "cargo test -p athena-core state::tests (tests at state.rs:951-966 cover held, released and absent locks)",
+      "reason": "`job_lock_held` opens an existing job.lock only (never creates it), takes a shared lock and drops it at once (state.rs:154-170); a command that tries the exclusive lock in that instant is refused as already running, which state.rs:158 documents and the drain pass tolerates. Retries use the new job's lock, not the old job's."
+    },
+    {
+      "name": "which channels the drain works",
+      "dependent": "docs/decisions.md D104 (:2395-2409) and other decision text on the drained channels",
+      "kind": "rule",
+      "test": null,
+      "reason": "D104 is about which queued requests the drain reads (`queued_work`), which is unchanged; this change covers only the recovery of dispatched jobs with no live process. Existing docs/decisions.md entries are out of scope and not edited."
+    },
+    {
+      "name": "records allow-list and system facts",
+      "dependent": "docs/system-facts.md and the records validation allow-list (check_record_file, AnyRecord)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No record kind or data file is added and no system fact changes; the change reads existing job records and the state directory, so no allow-list line changes."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Run the unit test that proves the behavior, then read the diff of steward.rs and CHANGELOG.md. The diff shows the DRAINED_CHANNELS filter removed from interrupted_work (old steward.rs:491-494) and the changed doc comments of interrupted_work and DRAINED_CHANNELS; the CHANGELOG item names the root cause (a job run's lifetime is tied to its launching process, and recovery covered only drained channels).",
+      "command": "cargo test -p athena-core interrupted_work_lists_a_dispatched_job_on_any_channel && git diff crates/athena-core/src/steward.rs CHANGELOG.md",
+      "observes": "The test passes. The diff shows `j.request.as_ref()?` in place of the channel filter. The CHANGELOG entry states the root cause, the fix location, the limits and 0% newly refused readings.",
+      "fails_without": "With the old DRAINED_CHANNELS filter in interrupted_work the `web` and `slack` jobs are not listed, so the test's assert_eq on the listed ids fails; the diff shows the filter gone.",
+      "seam": "Production entry point `athena_core::steward::interrupted_work(&Records, &dyn Fn(&str) -> bool)`, called directly from the steward.rs tests module. Fixture: a `Records::default()` with `JobRecords` inserted by hand (id, request on a chosen channel, `job: Some(Job)` built as store.rs:747 `dispatched()` does, so `state()` is Dispatched per store.rs:151-153), the pattern of steward.rs:2528-2600 plus the `job` field. The `running` argument is the injected double (`|id| id == alive_id`), a bare predicate that holds none of the logic under test. The fixture pattern exists; the new test fn is added in plan step 4."
+    },
+    {
+      "criterion": 2,
+      "method": "New unit test in the steward.rs tests module builds dispatched jobs (JobRecords with `job: Some(..)` and no outcome) on `steward`, `cli`, `web` and `slack` with different `received_at` times, plus a closed `web` job (outcome set), a `web` job the `running` closure reports alive, and a `web` job already named by a later request `try again on <id>`. Asserts the listed ids are exactly the dead dispatched jobs of every channel, oldest first (ties by id), and that the alive, closed and already-retried ones are absent.",
+      "command": "cargo test -p athena-core interrupted_work_lists_a_dispatched_job_on_any_channel",
+      "observes": "Listed ids equal the expected list; the test fails on the old code (web and slack jobs missing) and passes on the new.",
+      "fails_without": "Old code returns only the `steward` and `cli` jobs, so the expected list that also contains the `web` and `slack` jobs fails the assert_eq.",
+      "seam": "Production entry point `steward::interrupted_work` with a hand-built `Records` and the closure `|id| id == alive_id`. The retried case is real data: a second JobRecords whose request text is `try again on <id>`, read by `reading::retried_job` inside interrupted_work. Fixture pattern exists (steward.rs:2528-2600; `Job` literal at store.rs:747-779); the new test fn is added in step 4."
+    },
+    {
+      "criterion": 3,
+      "method": "New test in crates/athena-cli/tests/drain.rs, modeled on drain_lists_and_retries_an_interrupted_job_and_leaves_one_on_another_channel_alone (:6315) and a_job_with_a_dead_registered_process_is_listed_and_retried_by_the_drain (:6369). A producer-killing script (`killing_producer`, :6287) runs three jobs created on channel `web` via `request_on` (:6161) and cut to dispatched-with-no-outcome by `interrupt` (:6301); the kill flag is then cleared. W1: a registry entry for `exited_pid()` (:6358) as the dead launcher, so `reap()` at drain.rs:4811 drops it. W2: a live `sleep` process group (`process_group(0)`) registered in `athena.state.registry()` with this test process as the owner, so it stays alive. W3: `athena.state.try_lock_job(..)` held by the test, no registry entry (a live launcher between stages). Then `real_steps(&athena, &lander)`, `steps.queue()` lists only W1 as interrupted, `drain::drain(&steps, limits(100.0), &Quiet)`, then `Records::load` and a count of requests whose text is `try again on <W1>` (exactly one, passed and landed), none for W2 or W3 (both still Dispatched). A second `steps.queue()` lists nothing for W1. The sleep child is killed and waited at the end. The old test at :6315 is rewritten as `..._on_every_channel` to expect both the `cli` and the `web` job retried.",
+      "command": "cargo test -p athena-cli --test drain a_dispatched_job_of_any_channel_whose_process_is_gone_is_retried_once",
+      "observes": "Exactly one new retry job exists for W1, run and landed; none for the alive W2 or the lock-held W3; W2 and W3 stay dispatched; a repeat queue build lists no second retry for W1.",
+      "fails_without": "Without the change the drain queue omits the `web` job (the DRAINED_CHANNELS filter in interrupted_work, called at drain.rs:4813), so the report has no retry job for it and the exactly-one-retry assertion fails. With the filter widened but the lock probe missing, the lock-held job W3 would be retried and the not-retried assertion fails.",
+      "seam": "Production entry points `drain::drain` and `Steps::queue` (through `real_steps`, which builds the real steps over the Fixture's git repository and state directory). Injected: the `Fixture`, the `killing_producer` agent script passed to `fx.athena(..)`, the `RecordingLander` as the lander double (it records landings only; the drain decides what to retry), the registry entries and the held job lock. All exist in tests/drain.rs today (`request_on`, `interrupt`, `killing_producer`, `exited_pid`, `RecordingLander` at :2604, `real_steps`); the new test fn and the rewrite of the :6315 test are added in step 5. `Athena::alive` and the widened interrupted_work come from steps 1-3."
+    },
+    {
+      "criterion": 4,
+      "method": "Run the three checks Athena runs on the result, from the repository root over the producer's working tree, in the same order and with the same flags: fmt, then clippy over all targets with `--locked`, then the full workspace test suite with `--locked`. Each is one whole command; the three are joined only so one demonstration covers the criterion, and the verifier may also run them one at a time. The full suite includes the new tests from steps 4 and 5, the rewritten test at tests/drain.rs:6315, the existing retry, lifecycle, disk and state tests listed in dependents, and the xtask policy tests.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three exit 0: fmt reports no diff, clippy reports no warning, and every test passes, including the tests of criteria 2 and 3.",
+      "fails_without": "Not a behavior of new logic but of the whole tree: `cargo test --locked` fails on a tree with only the steward.rs change and no update to the old test at tests/drain.rs:6315, which asserts the `web` job is left dispatched and unlisted; it fails on the unchanged tree because the new tests of steps 4 and 5 assert recovery of the `web` job. `cargo fmt --all --check` fails if the new code is not formatted, and clippy with `-D warnings` fails on an unused item or a lint in the new code (for example an unused import left by the filter removal).",
+      "seam": "Production entry points are the three check commands themselves (`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`), the same commands Athena runs as its fmt, clippy and test checks. Preconditions: run from the repository root; the workspace builds offline from `Cargo.lock` (`--locked`). There is no fake or double: the fixture is the working tree after steps 1-6, and the tests it exercises build their own fixtures in their own files. The seam exists today (the commands and the existing suite); the new tests it must run are added in steps 4 and 5, and step 7 runs the commands."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff. CHANGELOG.md has a new item under [Unreleased] / Changed (the section starts at CHANGELOG.md:8, with `### Changed` at :15). The drain.rs module bullet 'An interrupted job is retried' no longer says 'on a drained channel only'; it says recovery covers every channel and names the registry and the job lock as the liveness signal.",
+      "command": "git diff CHANGELOG.md crates/athena-cli/src/drain.rs",
+      "observes": "The CHANGELOG item names the failure class untracked-long-run-killed-by-container-reclaim, the root cause, the fix in `interrupted_work`, `Athena::alive` and the queue build, the limit (recovered at the next drain; no detached worker), 0% newly refused readings, and the tests. The drain.rs doc states that interrupted-job recovery covers every channel.",
+      "fails_without": "Without the change the CHANGELOG has no entry for it and drain.rs:141-147 still says an interrupted job is retried on a drained channel only."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "38a987e57a26d4d6eb421b262fb7315058e747bda09c2fa8e95bf35c5ce87665"
+}

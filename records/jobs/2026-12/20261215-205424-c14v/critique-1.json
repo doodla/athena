@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261215-205424-c14v",
+  "round": 1,
+  "at": "2026-12-16T09:52:41.160261454Z",
+  "invocation_seq": 4,
+  "agent_verdict": "reject",
+  "final_verdict": "reject",
+  "findings": [
+    {
+      "severity": "blocker",
+      "summary": "The channel filter the plan removes excludes nothing in practice, so the fix prevents none of the recorded failures",
+      "evidence": "I read the code. All production requests are on `cli` or `steward`: reading.rs:971 (`ask`) and :996 (`ask --later`) write channel \"cli\", and steward.rs:700 writes REQUEST_CHANNEL \"steward\". A Grep of non-test crates/ for `channel:` literals finds no other value; status.rs:2201/3049, store.rs:971, evidence_labels.rs:568, main.rs:1328 and hestia.rs:5213 all sit in test modules. DRAINED_CHANNELS = [\"steward\", \"cli\"] (steward.rs:342). The `web` channel exists only through the test helper `request_on` (tests/drain.rs:6321). On real records, interrupted_work already lists every dispatched job that has no registry entry. The plan's own example (\"a job started from any other channel (for example `web`)\") names a source that does not exist. Fix: Send this back for a new reading. The new reading should find where the three occurrences really stopped being recovered. Candidates from the code: (a) nothing relaunches the drain after a reclaim; (b) the drain notes leftover in-flight rows but \"acts on none (recovery is later work)\" (drain.rs:156-157); (c) the stage that started the long run lacked the fact that a timed background command or a reclaimable container kills the run. That fact could go in system facts or the brief, which the request prefers. The new criteria should fail on real records and not on a made-up channel.",
+      "location": "Reading root cause; plan Approach (1), Decision 1, Criterion 1–3 demonstrations",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The demonstrations of 'fails without the change' rest on a made-up channel, so they do not show the cause is fixed",
+      "evidence": "Criterion 2's test builds jobs on `web` and `slack`, and criterion 3's test uses `request_on(&athena, \"web\", ...)`. Nothing in production creates either channel (see the blocker). These tests fail on the old code only because their fixtures use channels that never occur. Removing the filter changes no observable behavior for any job Athena writes. This breaks the request's acceptance line \"A test fails without the change and passes with it, for the cause\". Fix: Base the tests on a fixture that matches a real occurrence: a `cli` or `steward` job orphaned in the way the three introspections describe (for example a drain killed mid-pass with an in-flight row and a dispatched job). Each test must fail on today's code.",
+      "location": "Demonstrations for Criteria 2 and 3; plan step 5",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The only real behavior change narrows recovery and is presented as making it wider",
+      "evidence": "On real records the channel change does nothing, so the only effective change is `alive` = registry entry or held job lock (state.rs:159). That makes the drain list fewer jobs, not more. The guard against a live job between stages may be worth having, since run/mod.rs:475 holds the lock across dispatch. But it is a separate fix to a separate hazard (a duplicate retry of a live job), not a fix for orphaned runs. The CHANGELOG entry the plan proposes would tell readers that orphan recovery was widened, which is false. Fix: If the lock-probe guard is kept, describe it as its own change. Give it its own test: today, a lock-held job with no registry entry is retried; after the change, it is not. Do not count it as the root-cause fix.",
+      "location": "Plan Decision 2 / Athena::alive (status.rs:1096)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The lock probe on every queue build can make a concurrent `go` of the same dispatched job fail as already running",
+      "evidence": "state.rs:157-158 documents that while the probe holds its shared lock, a `try_lock_job` on the same job is refused. drain_concurrent (drain.rs:3283) rebuilds the queue while workers run, so one probe and one lock attempt can overlap. The plan says the drain tolerates this but cites no code path that retries after the refusal. Fix: If `alive` is kept, name the code that handles a 'job is already running' refusal during a concurrent drain, or confirm that a worker never locks a job that interrupted_work can list.",
+      "location": "Plan Decision 2 / dependents entry for job_lock_held",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": "The request asks for a fix to the failure class untracked-long-run-killed-by-container-reclaim. The three occurrences are jobs and drains killed with their launcher, and nobody resumed them. The reading puts the root cause in the DRAINED_CHANNELS filter of steward::interrupted_work, but no production code writes a request on any channel other than `cli` or `steward`. `ask` and `ask --later` write channel \"cli\" (reading.rs:971 and :996). The steward writes REQUEST_CHANNEL \"steward\" (steward.rs:700). Every other `channel:` literal in crates/ is test code. DRAINED_CHANNELS is exactly [steward, cli] (steward.rs:342), so the filter excludes no job Athena creates. Removing it recovers no real orphan and would not have prevented any of the three occurrences. Criteria 1–3 depend on this premise and can only be shown with a made-up `web` channel.",
+  "summary": "I recommend rejecting this plan and sending the request back for a new reading. The plan is internally consistent: the files, functions and line numbers it cites exist (steward.rs:474-507, :342; drain.rs:4811-4819, :141-147; status.rs:1096; state.rs:159; run/mod.rs:475). But the premise it builds on is false. The DRAINED_CHANNELS filter in steward::interrupted_work excludes no job Athena creates. Every production request is on `cli` (reading.rs:971 and :996) or `steward` (steward.rs:700), and DRAINED_CHANNELS is exactly those two channels. Removing the filter recovers no real orphan and would not have prevented any of the three recorded occurrences. The tests can only fail on the old code by using a `web` or `slack` channel that exists only in test fixtures. The one change with real effect, the job-lock probe in `Athena::alive`, makes the drain retry fewer jobs; that is a separate safety fix, not the root cause. Because the reading's own criteria 1–2 require this misdiagnosed change, the planner cannot repair it inside this reading. A new reading should place the cause where the recorded failures arose. Candidates: nothing relaunches a killed drain; in-flight rows are noted but not acted on (drain.rs:156-157); or the launching stage lacked the fact that a timed or reclaimable launcher kills the run."
+}
