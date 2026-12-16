@@ -1,0 +1,151 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-121040-dkjm",
+  "n": 1,
+  "at": "2026-12-16T15:53:21.817809626Z",
+  "invocation_seq": 1,
+  "base_commit": "a561c798d01789879096991d1470a6c244627d9b",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Show the enclosing function of each caller in the planner's callers list",
+  "summary": "The planner's brief already lists call sites by file and line for functions in the deliverables (planner.rs, planning.rs), but a site gives no enclosing function, so a mode path like `[parallel] max_concurrency` -> `drain_concurrent` -> landing is not visible. I read the root cause as that missing information. The fix is to compute each call site's enclosing function and show it, with no refusal rule. Jobs 20261030-013555-f5qm, 20261031-030119-tw3v and 20261103-075205-wbtm are the evidence, not work to redo.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "The fix gives the planner the missing information in its brief instead of adding a refusal."
+    },
+    {
+      "id": "tested",
+      "how": "New tests in athena-core and athena-context; fmt, clippy and test criterion."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the real deliverable_facts and planner_brief on fixtures."
+    },
+    {
+      "id": "small",
+      "how": "One focused extension of the existing callers list."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the planner agent (and the critic, who reads its plan) should see every existing path into a changed function without having to find it by Grep; the judge is the planner brief output.",
+    "Code survey: I read crates/athena-context/src/briefs/planner.rs (CallSite, FunctionCallers, CallerList, DeliverableFact, planner_brief, callers_section, OPEN_QUESTION_RULE, CODE_CLAIMS_RULE, EXITS_RULE), crates/athena-core/src/run/planning.rs (SourceScan, scan_source, Athena::deliverable_facts, callers_of) and the briefs.rs tests with_callers and callers tests. Entry point: Athena::deliverable_facts builds the facts and planner_brief renders them. No record or data file is added, so check_record_file and AnyRecord are not involved. The property is measured directly by parsing a fixture snapshot and rendering the brief.",
+    "Existing code: this change extends crates/athena-core/src/run/planning.rs (the call scan and callers_of), crates/athena-context/src/briefs/planner.rs (CallSite and callers_section) and the test in crates/athena-core/src/run/tests.rs near line 1598, which checks that the real planner call carries the callers. It does not add a new mechanism.",
+    "Prior fixes kept as landed: the callers list, CODE_CLAIMS_RULE and EXITS_RULE already answer the first-level cause for later jobs. What is still missing is the enclosing function of each call site, which names the mode path (for example drain_concurrent reached from main.rs for max_concurrency).",
+    "Prior jobs 20261030-013555-f5qm, 20261031-030119-tw3v and 20261103-075205-wbtm: none has a candidate or changed files, so no work is kept or dropped. Their findings are about their own plans (drain.rs and landing.rs queue design, xtask decision briefs). They no longer apply as requests, and this job does not redo them.",
+    "Environment: none. Only the repository checkout is read and changed; there is no CI, push or records-branch access.",
+    "Field meaning: CallSite gains one new field, `in_function: Option<String>`, with no reused field. The source is the enclosing fn name from the syn visitor.",
+    "No refusal rule is added. Nothing refuses more readings; the share of newly refused readings is expected to be 0%.",
+    "Term: 'mode' means a config-driven or CLI-driven path that reaches a function, such as `[parallel] max_concurrency`; it is not a code construct."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Root cause named and fixed where it originates: Athena::deliverable_facts in crates/athena-core/src/run/planning.rs records, for each call site, the enclosing function. Check with a new test in crates/athena-core/src/run/ that builds a fixture snapshot where a deliverable function `land` is called by `drain_concurrent` in another file, and asserts the site carries in_function `drain_concurrent`. Run `cargo test -p athena-core`. The test fails without the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The rendered planner brief shows the enclosing function next to each call site (`path:line in fn`). A test in crates/athena-context/src/briefs.rs calls planner_brief and asserts that exact text. Run `cargo test -p athena-context`. A call site with no enclosing function still renders as before.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A job-independent test shows the whole class is covered. Two different fixture deliverables, each with a caller reached through a different wrapper function, both show the wrapper name, so the fix is not specific to landing or drain. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The doc comments on CallSite and the changed functions state the root cause: the planner saw call sites without the function containing them, so mode paths were skipped. Check by Grep in crates/athena-context/src/briefs/planner.rs and crates/athena-core/src/run/planning.rs.",
+      "kind": "content"
+    },
+    {
+      "text": "No refusal or admission rule is added. Check with git diff that crates/athena-core/src/admission.rs is unchanged. The expected share of newly refused readings is 0%.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an entry that names the planner brief's callers list and the enclosing-function information.",
+      "kind": "content"
+    },
+    {
+      "text": "fmt, clippy and test pass: `cargo fmt --check`, `cargo clippy`, `cargo test`, or Athena's recorded checks on the same tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-context/src/briefs/planner.rs",
+      "action": "modify",
+      "p": 0.92
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Redoing the earlier jobs' own work: the async-drain landing queue (crates/athena-cli/src/drain.rs, crates/athena-core/src/gh/landing.rs, docs/design/async-drain.md, crates/athena-cli/tests/drain.rs) and the xtask decision briefs (xtask/src/site.rs, xtask/src/decisions.rs, docs/conventions/owner-style.md)",
+    "Any refusal, admission or critic-gating rule for plans",
+    "Changes to athena.toml, defaults.toml, .github/workflows or prompt files under crates/*/prompts",
+    "Callers of non-Rust files or trait dispatch, which stay approximate"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.4,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2100.0,
+        "p90": 4600.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6837060702875399,
+      "p_user_intervenes": 0.07114285714285713,
+      "cost_usd": {
+        "p10": 0.5582334999999999,
+        "p50": 1.5860458000000002,
+        "p90": 6.8991098
+      },
+      "wall_time_s": {
+        "p10": 609.4441323281271,
+        "p50": 2252.202379020929,
+        "p90": 4759.179634677584
+      }
+    }
+  },
+  "departures": "None beyond the reference forecast; the change is small and well bounded, but it touches the planning pipeline.",
+  "urgent_reason": "Planning rounds failed at the round cap in 9 jobs for this class, so it cuts failed attempts and retries.",
+  "hard_reason": "It changes what the planning stage is shown (the run pipeline's planner brief and the caller computation in run/planning.rs), so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
