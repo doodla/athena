@@ -36,7 +36,8 @@
 //! the content verified on the merged tree, and a landing whose fingerprint differs is refused. What makes a
 //! job stale is unchanged.
 
-use crate::gh::verification_id;
+use crate::gh::{GitRemote, Remote, cutover_job_for, verification_id, work_branch};
+use crate::pr::{PushRequest, check_push};
 use crate::store::Records;
 use crate::verify::Verified;
 use crate::{Athena, Ui};
@@ -44,10 +45,11 @@ use anyhow::{Context, Result, bail};
 use athena_data::history::LandingKind;
 use athena_data::records::AnyRecord;
 use athena_data::{JobId, RecordId};
+use athena_gate::attribution::{CutoverState, cutover_state};
 use athena_gate::invariant::classify_pre_merge;
-use athena_git::Git;
 use athena_git::attrs::{classification_changes, fingerprint};
-use std::collections::BTreeSet;
+use athena_git::{Git, OWN_REMOTE};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What landing on the current tip would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,10 +253,118 @@ pub fn resync_tip(
     merged: &str,
     sign: bool,
 ) -> Result<Option<String>> {
+    Ok(resync_tip_keeping(git, head, landed, merged, &BTreeMap::new(), sign)?.map(|r| r.tip))
+}
+
+/// A work branch on the remote that holds a commit the rebuild replays: the branch and the commit it holds
+/// now. The head may differ from the replayed commit when an earlier attempt of the rebuild already pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub branch: String,
+    pub head: String,
+}
+
+/// One push the rebuild needs: `commit` goes to `branch`, which holds `expected` now. It is always a plain
+/// push: `expected` is an ancestor of `commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    pub branch: String,
+    pub commit: String,
+    pub expected: String,
+}
+
+/// The result of [`resync_tip_keeping`]: the new tip of the local branch and the pushes to make before the
+/// branch moves there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebuilt {
+    pub tip: String,
+    pub pushes: Vec<Push>,
+}
+
+/// [`resync_tip`] that also keeps the commits already pushed to a work branch.
+///
+/// Root cause this ends: the head of a work branch on the remote was not an input to the rebuild, and the
+/// push was treated as the last step. A later job whose landing commit `X` was pushed (an open pull request
+/// stacked on the merged one) was replayed to a new commit `X'` that has no link to `X`, so the next push to
+/// its branch was not a fast-forward and the landing was refused.
+///
+/// `published` maps a commit of `landed..head` (first-parent chain) to the work branch that holds it. For
+/// such a commit `X` whose branch still holds exactly `X`, the rebuild first adds a keep commit `K` (the tree
+/// of the tip so far, parents: that tip and `X`) and then replays `X` on `K`. The result `X'` has `X` as an
+/// ancestor, so `X'` is a fast-forward of the branch: it is returned as a [`Push`], and nothing is pushed
+/// here. `K` holds no change of its own, so the gate reads it as a records-only commit. When the branch
+/// already holds a descendant of `merged` whose tree is what the replay gives (an earlier attempt pushed it),
+/// that commit is adopted and nothing is pushed. With an empty map the result is that of [`resync_tip`].
+///
+/// `None` when `merged` is already part of `head`, or when `landed` is not on `head`.
+pub fn resync_tip_keeping(
+    git: &Git,
+    head: &str,
+    landed: &str,
+    merged: &str,
+    published: &BTreeMap<String, Published>,
+    sign: bool,
+) -> Result<Option<Rebuilt>> {
     if git.is_ancestor(merged, head)? || !git.is_ancestor(landed, head)? {
         return Ok(None);
     }
-    Ok(Some(git.replay(merged, landed, head, sign)?))
+    let mut tip = merged.to_string();
+    let mut from = landed.to_string();
+    let mut pushes = Vec::new();
+    if !published.is_empty() {
+        let chain = git.run([
+            "rev-list",
+            "--reverse",
+            "--first-parent",
+            &format!("{landed}..{head}"),
+        ])?;
+        for commit in chain.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Some(found) = published.get(commit) else {
+                continue;
+            };
+            let prev = git.parents(commit)?.into_iter().next().with_context(|| {
+                format!("commit {commit} has no parent, so it cannot be replayed")
+            })?;
+            let before = git.replay(&tip, &from, &prev, sign)?;
+            let trial = git.replay(&before, &prev, commit, sign)?;
+            let adopted = found.head != commit
+                && git.is_ancestor(merged, &found.head).unwrap_or(false)
+                && git
+                    .tree_of(&found.head)
+                    .is_ok_and(|tree| git.tree_of(&trial).is_ok_and(|want| tree == want));
+            tip = if adopted {
+                found.head.clone()
+            } else if found.head == commit && trial != before {
+                let keep = git.commit_tree(
+                    &git.tree_of(&before)?,
+                    &[&before, commit],
+                    &keep_message(commit),
+                    sign,
+                )?;
+                let replayed = git.replay(&keep, &prev, commit, sign)?;
+                pushes.push(Push {
+                    branch: found.branch.clone(),
+                    commit: replayed.clone(),
+                    expected: commit.to_string(),
+                });
+                replayed
+            } else {
+                trial
+            };
+            from = commit.to_string();
+        }
+    }
+    let tip = git.replay(&tip, &from, head, sign)?;
+    Ok(Some(Rebuilt { tip, pushes }))
+}
+
+/// The message of a keep commit: it holds no change and no `Athena-` trailer.
+fn keep_message(commit: &str) -> String {
+    format!(
+        "Keep the pushed commit {commit}\n\nThe host merged the pull request without the commits of \
+         this branch. This commit holds no change; it keeps the pushed head of a later job's work \
+         branch in the history, so that the next push of that branch is a fast-forward.\n"
+    )
 }
 
 /// One commit of a pull request, classified by what it contains (§5.3 of
@@ -337,20 +447,141 @@ impl Athena {
     /// Moves the current branch onto the commit the host made for a merged pull request (see [`resync_tip`]).
     /// Local edits in the checkout are kept; if one is in the way of the move, the branch stays as it was and
     /// the error says so.
+    ///
+    /// This form pushes nothing and keeps no pushed head; see [`Athena::rebuild_after_merge`].
     pub fn resync_onto_merge(&self, landed: &str, merged: &str, ui: &dyn Ui) -> Result<()> {
-        let _lock = self.state.lock_repository()?;
-        let head = self.head()?;
+        self.rebuild(None, "", landed, merged, ui)
+    }
+
+    /// [`Athena::resync_onto_merge`] for the job `job` whose pull request the host merged, with the work
+    /// branches on the repository's own origin as an input.
+    ///
+    /// Root cause this ends: the remote head of a work branch was not an input to the rebuild, and the push
+    /// was treated as the last step, so the local branch moved before anything was pushed and diverged from a
+    /// branch already pushed (an open pull request stacked on the merged one). Now, when the gate's own
+    /// cutover state is shown (see `published_heads`) the heads of those branches are read first, the rebuild
+    /// keeps each (see [`resync_tip_keeping`]), the work branches are pushed as plain fast-forwards, and only
+    /// then does the local branch move. A repository without an origin, or one whose cutover is not shown,
+    /// is rebuilt as before and nothing is pushed.
+    ///
+    /// A refused push leaves the local branch where it was. The pull request stays merged, and `athena land
+    /// <job>` runs the rebuild again; pushes already made are adopted, not repeated.
+    pub fn rebuild_after_merge(
+        &self,
+        job: &str,
+        landed: &str,
+        merged: &str,
+        ui: &dyn Ui,
+    ) -> Result<()> {
+        if self.git.own_origin_url(OWN_REMOTE).is_err() {
+            return self.rebuild(None, job, landed, merged, ui);
+        }
+        let remote = GitRemote {
+            git: &self.git,
+            name: OWN_REMOTE,
+        };
+        self.rebuild(Some(&remote), job, landed, merged, ui)
+    }
+
+    /// The rebuild. With no `remote`, or nothing published, it is one locked step: replay and move. Otherwise
+    /// the order is: read the heads (no lock), plan (under the lock, local objects only), push (no lock, so a
+    /// slow push never blocks another command), then move the branch under the lock again, only if the head
+    /// is still what was planned from.
+    fn rebuild(
+        &self,
+        remote: Option<&dyn Remote>,
+        job: &str,
+        landed: &str,
+        merged: &str,
+        ui: &dyn Ui,
+    ) -> Result<()> {
+        let read_at = self.head()?;
+        let published = match remote {
+            Some(remote) => self.published_heads(remote, &read_at, landed, merged, ui),
+            None => BTreeMap::new(),
+        };
         let sign = self.git.signs_commits()?;
-        let Some(tip) = resync_tip(&self.git, &head, landed, merged, sign).with_context(|| {
-            format!(
-                "could not rebuild the branch on the merged commit {merged}; the branch is unchanged \
-                 (it still holds {head})"
-            )
-        })?
-        else {
+        let (head, rebuilt) = {
+            let _lock = self.state.lock_repository()?;
+            let head = self.head()?;
+            if !published.is_empty() && head != read_at {
+                bail!(
+                    "the pull request is merged and stays merged, but the branch moved while the work \
+                     branches were read (it held {read_at}, now {head}); nothing was pushed and the \
+                     branch is unchanged. Run `athena land {job}` to run the rebuild again"
+                );
+            }
+            let rebuilt = resync_tip_keeping(&self.git, &head, landed, merged, &published, sign)
+                .with_context(|| {
+                    format!(
+                        "could not rebuild the branch on the merged commit {merged}; the branch is \
+                         unchanged (it still holds {head})"
+                    )
+                })?;
+            if published.is_empty() {
+                let Some(rebuilt) = rebuilt else {
+                    return Ok(());
+                };
+                return self.move_branch(&head, &rebuilt.tip, merged, false, ui);
+            }
+            (head, rebuilt)
+        };
+        let Some(Rebuilt { tip, pushes }) = rebuilt else {
             return Ok(());
         };
-        match self.git.reset_keep(&tip)? {
+        let remote = remote.expect("a published head is read only through a remote");
+        for push in &pushes {
+            let refused = |problem: String| {
+                anyhow::anyhow!(
+                    "the pull request is merged and stays merged, but {} on origin was not updated \
+                     ({problem}); the local branch is unchanged (it still holds {head}). Run `athena \
+                     land {job}` to run the rebuild again",
+                    push.branch
+                )
+            };
+            check_push(
+                &self.git,
+                &PushRequest {
+                    allowed_branch: &push.branch,
+                    branch: &push.branch,
+                    local_head: &push.commit,
+                    remote_head: Some(&push.expected),
+                },
+            )
+            .map_err(|problem| refused(problem.to_string()))?;
+            remote
+                .push(&push.branch, &push.commit)
+                .map_err(|problem| refused(format!("{problem:#}")))?;
+            ui.line(&format!(
+                "{} now holds {}, a fast-forward of the commit it held ({})",
+                push.branch,
+                &push.commit[..push.commit.len().min(12)],
+                &push.expected[..push.expected.len().min(12)]
+            ));
+        }
+        let _lock = self.state.lock_repository()?;
+        let now = self.head()?;
+        if now != head {
+            bail!(
+                "the pull request is merged and stays merged and the work branches are updated, but \
+                 the branch moved during the push (it held {head}, now {now}) and is unchanged. Run \
+                 `athena land {job}` to run the rebuild again"
+            );
+        }
+        let after_push = !pushes.is_empty();
+        self.move_branch(&head, &tip, merged, after_push, ui)
+    }
+
+    /// Moves the branch and the work tree to `tip`, keeping local edits.
+    fn move_branch(
+        &self,
+        head: &str,
+        tip: &str,
+        merged: &str,
+        after_push: bool,
+        ui: &dyn Ui,
+    ) -> Result<()> {
+        match self.git.reset_keep(tip)? {
             Ok(()) => {
                 ui.line(&format!(
                     "the branch was rebuilt on the merged commit {}; it held {} before",
@@ -359,12 +590,96 @@ impl Athena {
                 ));
                 Ok(())
             }
-            Err(stderr) => bail!(
-                "could not move the branch onto the merged commit: {}. The branch is unchanged; move \
-                 the local edits aside and run the command again",
-                stderr.trim()
-            ),
+            Err(stderr) => {
+                let note = if after_push {
+                    "; the work branches were already updated, and running the command again adopts them"
+                } else {
+                    ""
+                };
+                bail!(
+                    "could not move the branch onto the merged commit: {}. The branch is unchanged; move \
+                     the local edits aside and run the command again{note}",
+                    stderr.trim()
+                )
+            }
         }
+    }
+
+    /// The work branches on origin that hold a commit the rebuild replays, keyed by that commit.
+    ///
+    /// Only the commits of `landed..head` that the gate reads as a job landing (`classify_pre_merge`) are
+    /// looked at, so the merged job's own landing and branch are never read or touched. Nothing is kept
+    /// unless the gate's own cutover state is shown: `[history] cutover_job` is read at `head`,
+    /// [`athena_gate::attribution::cutover_state`] must be `Shown` and its `c0` an ancestor of `head`. A
+    /// config that names a cutover job while the import is not on the records branch keeps nothing: the
+    /// old rules still apply then. A read that fails is shown as one line and that branch keeps nothing.
+    fn published_heads(
+        &self,
+        remote: &dyn Remote,
+        head: &str,
+        landed: &str,
+        merged: &str,
+        ui: &dyn Ui,
+    ) -> BTreeMap<String, Published> {
+        let mut found = BTreeMap::new();
+        let git = &self.git;
+        if !matches!(git.is_ancestor(merged, head), Ok(false))
+            || !matches!(git.is_ancestor(landed, head), Ok(true))
+        {
+            return found;
+        }
+        let Some(cutover) = cutover_job_for(git, head) else {
+            return found;
+        };
+        match cutover_state(git, &cutover) {
+            Ok(CutoverState::Shown { c0 }) if git.is_ancestor(&c0, head).unwrap_or(false) => {}
+            Ok(_) => return found,
+            Err(problem) => {
+                ui.line(&format!(
+                    "no pushed work branch is kept: the cutover state could not be read ({problem:#})"
+                ));
+                return found;
+            }
+        }
+        let chain = match git.run([
+            "rev-list",
+            "--reverse",
+            "--first-parent",
+            &format!("{landed}..{head}"),
+        ]) {
+            Ok(chain) => chain,
+            Err(problem) => {
+                ui.line(&format!(
+                    "no pushed work branch is kept: the commits could not be listed ({problem})"
+                ));
+                return found;
+            }
+        };
+        for commit in chain.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Ok(Ok(covered)) = classify_pre_merge(git, commit) else {
+                continue;
+            };
+            let (LandingKind::JobLanding, Some(job)) = (covered.kind, covered.job) else {
+                continue;
+            };
+            let branch = work_branch(&job);
+            let read = || -> Result<Option<String>> {
+                let Some(head) = remote.remote_head(&branch)? else {
+                    return Ok(None);
+                };
+                Ok(git.ensure_commit(OWN_REMOTE, &head)?.then_some(head))
+            };
+            match read() {
+                Ok(Some(head)) => {
+                    found.insert(commit.to_string(), Published { branch, head });
+                }
+                Ok(None) => {}
+                Err(problem) => ui.line(&format!(
+                    "{branch} is not kept: its head on origin could not be read ({problem:#})"
+                )),
+            }
+        }
+        found
     }
 }
 
@@ -673,6 +988,146 @@ mod tests {
         let err = resync_tip(&git, &head, &landed, &squash, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"), "{err}");
         assert_eq!(git.head().unwrap().unwrap(), head);
+    }
+
+    /// A branch `start > A > X (job B, pushed) > hand edit`, and the host's squash of A onto `start`.
+    /// Returns (git, landed A, X, head, squash).
+    fn stacked_branch() -> (tempfile::TempDir, Git, String, String, String, String) {
+        let (dir, git) = repo();
+        let root = dir.path();
+        let start = git.head().unwrap().unwrap();
+        let landed = commit_message(&git, root, "a.txt", "A\n", "Job A\n\nAthena-Job: ja\n");
+        let pushed = commit_message(&git, root, "b.txt", "B\n", "Job B\n\nAthena-Job: jb\n");
+        let head = commit_message(&git, root, "notes.txt", "hand\n", "Hand edit\n");
+        let squash = git
+            .commit_tree(
+                &git.tree_of(&landed).unwrap(),
+                &[&start],
+                "Job A (#1)\n",
+                false,
+            )
+            .unwrap();
+        (dir, git, landed, pushed, head, squash)
+    }
+
+    fn published_at(head: &str) -> BTreeMap<String, Published> {
+        BTreeMap::from([(
+            head.to_string(),
+            Published {
+                branch: "athena/jb".into(),
+                head: head.to_string(),
+            },
+        )])
+    }
+
+    #[test]
+    fn keeping_with_nothing_published_is_the_plain_resync() {
+        let (_dir, git, landed, pushed, head, squash) = stacked_branch();
+        let plain = resync_tip(&git, &head, &landed, &squash, false)
+            .unwrap()
+            .expect("the branch must move");
+        let kept = resync_tip_keeping(&git, &head, &landed, &squash, &BTreeMap::new(), false)
+            .unwrap()
+            .expect("the branch must move");
+        assert_eq!(kept.tip, plain);
+        assert!(kept.pushes.is_empty());
+        // A published commit that is not on the replayed chain changes nothing either.
+        let elsewhere = published_at(&landed);
+        let kept = resync_tip_keeping(&git, &head, &landed, &squash, &elsewhere, false)
+            .unwrap()
+            .expect("the branch must move");
+        assert_eq!(
+            git.tree_of(&kept.tip).unwrap(),
+            git.tree_of(&plain).unwrap()
+        );
+        assert!(kept.pushes.is_empty());
+        assert!(!git.is_ancestor(&pushed, &kept.tip).unwrap());
+        // Nothing to do when the merge is already part of the head.
+        assert_eq!(
+            resync_tip_keeping(&git, &plain, &landed, &squash, &BTreeMap::new(), false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_published_landing_becomes_the_second_parent_of_a_keep_commit_and_only_it_is_pushed() {
+        let (_dir, git, landed, pushed, head, squash) = stacked_branch();
+        let plain = resync_tip(&git, &head, &landed, &squash, false)
+            .unwrap()
+            .unwrap();
+        let kept = resync_tip_keeping(&git, &head, &landed, &squash, &published_at(&pushed), false)
+            .unwrap()
+            .expect("the branch must move");
+        // The same content as the plain rebuild.
+        assert_eq!(
+            git.tree_of(&kept.tip).unwrap(),
+            git.tree_of(&plain).unwrap()
+        );
+        // One push: the replayed landing, a fast-forward of the commit that was pushed.
+        assert_eq!(kept.pushes.len(), 1, "{kept:?}");
+        let push = &kept.pushes[0];
+        assert_eq!(
+            (push.branch.as_str(), push.expected.as_str()),
+            ("athena/jb", pushed.as_str())
+        );
+        assert!(git.is_ancestor(&pushed, &push.commit).unwrap());
+        assert!(git.is_ancestor(&squash, &push.commit).unwrap());
+        assert!(git.is_ancestor(&push.commit, &kept.tip).unwrap());
+        // The commit after the landing is not published.
+        assert!(!git.is_ancestor(&head, &push.commit).unwrap());
+        let published = git
+            .run(["log", "--format=%s", &format!("{squash}..{}", push.commit)])
+            .unwrap();
+        assert!(!published.contains("Hand edit"), "{published}");
+        // One merge, the keep commit: the first parent's tree, the pushed commit as the second parent.
+        let merges = git
+            .run(["rev-list", "--merges", &format!("{squash}..{}", kept.tip)])
+            .unwrap();
+        let keep = merges.trim();
+        assert_eq!(merges.lines().count(), 1, "{merges}");
+        assert_eq!(
+            git.parents(keep).unwrap(),
+            [squash.clone(), pushed.clone()],
+            "the keep commit joins the merged commit and the pushed commit"
+        );
+        assert_eq!(git.tree_of(keep).unwrap(), git.tree_of(&squash).unwrap());
+        assert!(!git.message(keep).unwrap().contains("Athena-"));
+        assert_eq!(git.parents(&push.commit).unwrap(), [keep.to_string()]);
+        // Without the keep, the pushed commit is no ancestor of the rebuilt branch.
+        assert!(!git.is_ancestor(&pushed, &plain).unwrap());
+    }
+
+    #[test]
+    fn a_head_pushed_by_an_earlier_attempt_is_reused_not_pushed_again() {
+        let (_dir, git, landed, pushed, head, squash) = stacked_branch();
+        let first =
+            resync_tip_keeping(&git, &head, &landed, &squash, &published_at(&pushed), false)
+                .unwrap()
+                .unwrap();
+        let pushed_before = first.pushes[0].commit.clone();
+        // The branch holds what the first attempt pushed, and the local branch never moved.
+        let mut after = published_at(&pushed);
+        after.get_mut(&pushed).unwrap().head = pushed_before.clone();
+        let second = resync_tip_keeping(&git, &head, &landed, &squash, &after, false)
+            .unwrap()
+            .unwrap();
+        assert!(second.pushes.is_empty(), "{second:?}");
+        assert!(git.is_ancestor(&pushed_before, &second.tip).unwrap());
+        assert!(git.is_ancestor(&pushed, &second.tip).unwrap());
+        assert_eq!(
+            git.tree_of(&second.tip).unwrap(),
+            git.tree_of(&first.tip).unwrap()
+        );
+        // A head of that branch that holds other content is not adopted: the replay is made as without a keep.
+        let other = git
+            .commit_tree(&git.tree_of(&landed).unwrap(), &[&squash], "other\n", false)
+            .unwrap();
+        after.get_mut(&pushed).unwrap().head = other.clone();
+        let third = resync_tip_keeping(&git, &head, &landed, &squash, &after, false)
+            .unwrap()
+            .unwrap();
+        assert!(third.pushes.is_empty());
+        assert!(!git.is_ancestor(&other, &third.tip).unwrap());
     }
 
     #[test]

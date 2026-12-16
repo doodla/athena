@@ -364,6 +364,57 @@ fn a_squash_merge_with_no_trailers_lands() {
 }
 
 #[test]
+fn a_keep_merge_with_the_first_parents_tree_is_accepted() {
+    // After the host squashes a pull request, the rebuild of the local branch keeps a landing commit that
+    // was already pushed: a commit with the tree of its first parent (the merged commit) and the pushed
+    // landing as its second parent. It holds no change, so the gate reads it as records only.
+    let (dir, git) = owner_repo();
+    let base = git.head().unwrap().unwrap();
+    stage_landing(dir.path(), &git, &base, &HONEST);
+    let landing = commit(&git, "Change a\n");
+    // The host's squash of an earlier pull request, which holds none of this landing's change.
+    let squash = git
+        .commit_tree(
+            &git.tree_of(&base).unwrap(),
+            &[&base],
+            "An earlier job (#1)\n",
+            false,
+        )
+        .unwrap();
+    let keep = git
+        .commit_tree(
+            &git.tree_of(&squash).unwrap(),
+            &[&squash, &landing],
+            "Keep the pushed commit\n",
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        git.parents(&keep).unwrap(),
+        [squash.clone(), landing.clone()]
+    );
+    assert_eq!(judge(&git, &keep), vec![]);
+    let covered = invariant::classify_pre_merge(&git, &keep)
+        .unwrap()
+        .expect("the keep commit is covered");
+    assert_eq!(covered.kind, athena_data::history::LandingKind::RecordsOnly);
+    assert_eq!(covered.job, None);
+    let landed = invariant::classify_pre_merge(&git, &landing)
+        .unwrap()
+        .expect("the landing is covered");
+    assert_eq!(landed.kind, athena_data::history::LandingKind::JobLanding);
+    assert_eq!(landed.job, Some(job_id()));
+    // The commit that replays the landing on the keep commit is a job landing again, on a single parent.
+    let replayed = git.replay(&keep, &base, &landing, false).unwrap();
+    assert_eq!(git.parents(&replayed).unwrap(), [keep]);
+    assert_eq!(judge(&git, &replayed), vec![]);
+    let again = invariant::classify_pre_merge(&git, &replayed)
+        .unwrap()
+        .expect("the replayed landing is covered");
+    assert_eq!(again.kind, athena_data::history::LandingKind::JobLanding);
+}
+
+#[test]
 fn a_squash_whose_message_is_built_from_the_landed_commit_passes_the_history_check() {
     let (dir, git) = owner_repo();
     let base = git.head().unwrap().unwrap();

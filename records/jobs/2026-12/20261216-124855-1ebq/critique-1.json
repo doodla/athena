@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-124855-1ebq",
+  "round": 1,
+  "at": "2026-12-16T12:59:09.127518973Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "blocker",
+      "summary": "It keeps the merged job's own branch head, which Athena never pushes again; the branches the rebuild actually breaks are left divergent",
+      "evidence": "After a merge, B's link is Landed. land_pr then loads the stored link (landing.rs:184-191) and never calls publish/check_push for athena/<B> again, so the 'next push' of athena/<B> that the plan makes a fast-forward never happens. Stacked jobs are supported: record_bases (pr.rs:198-218) records Open links whose head is an ancestor, and close_carried_prs (landing.rs:364-378) says 'a stack replayed under new hashes' is left open. In a stack, C's landing H_C sits on H_B and is already pushed to athena/<C>. resync_tip replays H_C as H_C' onto M (land.rs:257). With the plan the local branch becomes M→K0(M,H_B)→…→H_C'. H_C is still not an ancestor of H_C', so `athena land C` is still refused, by check_push NotFastForward (landing.rs:561-569) or by the head-mismatch refusal (landing.rs:209-237). The plan changes nothing for the branch that diverges. Fix: Re-derive which work branch's next push is rejected. For each job whose landing commit lies in landed..head and that has a link or an early head on origin, the rebuild must keep that branch's remote head as an ancestor of its replayed commit, or the replay must be built so those heads stay ancestors. Then show the fast-forward with the real land_pr publish/check_push path for that later job. If the planner really means the merged job's own branch, it must name the production push of athena/<B> that follows the rebuild, cited by file:line.",
+      "location": "Plan Approach steps 1-2; Decision 1; land.rs resync_tip_keeping / rebuild_with_remote",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The criterion-1 demonstration proves a push that production never makes",
+      "evidence": "The test asserts 'a plain GitRemote.push of the rebuilt tip is then a fast-forward (the bare branch equals the tip)' on athena/<B>. Decision 1 rejects exactly this push ('Push the whole rebuilt tip to athena/<job>… would publish later jobs' … commits'), and no production code pushes to a Landed job's branch. The test passes whatever happens to the branches that later pushes actually use. Fix: Assert the push that follows in production: after the rebuild, run land_pr (or publish with check_push) for a stacked later job whose landing commit was pushed before the merge, and assert it is accepted as a fast-forward. It must fail when the ancestor logic is reverted.",
+      "location": "Demonstrations, Criterion 1",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "No realistic stacked-branch fixture and no commit-shape table for a landing plan",
+      "evidence": "CutoverWorld holds only H (job B), a records-only R and M. It has no later job landed on top of H whose landing was pushed to its own work branch, which is the drain shape with `[parallel] max_concurrency = 2` that the plan itself lists as a dependent. The plan describes K0 in prose only, with no table of commit shapes (local branch, each remote work branch, next pull request range, before and after). Fix: Add a commit-shape table covering the local branch, origin/main, athena/<B>, athena/<C> and the next pull request range, before and after the rebuild. Build the fixture with at least one stacked later job (with pushed landing and stored link) plus records commits, and run the next landing against it.",
+      "location": "Steps 6-7; Demonstrations; Dependents",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The keep puts the merged job's landing commit back into every later pull request's range, and the plan never tests the stacked case",
+      "evidence": "rev-list M..head (pr_check.rs:48-55, land.rs:297) now includes H_B through K0's second parent. So every later pull request's classified commits and landing intent include job B's landing again, and the host shows B's commit in C's pull request. The plan argues this away by reading attribution.rs and records.rs:188-191, but its only check_pr_head test has no later job's landing after K0. That test never shows that rfind of the last JobLanding (pr_check.rs:114-117) picks C's commit and not H_B, given that rev-list orders by date and not by topology. Fix: In the stacked fixture, assert check_pr_head and pr_commits on a later job's pull request: offences are empty, the last JobLanding is that job's, and the landing intent built from it is accepted. Or choose a design that does not re-add the merged landing to later ranges.",
+      "location": "Risks item 1; Dependents 'the next pull request's commit list'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The refused-push test fails the push through a double, not through a real git rejection",
+      "evidence": "`Refusing` returns an error from push. A deterministic real rejection is available: in the bare origin, create a lock file `refs/heads/athena/<B>.lock` (or move the ref between the read and the push through a wrapper that only advances the bare ref). Either makes GitRemote::push fail inside git. Fix: Prefer a real rejection from the bare origin, keeping the double only as a fallback, so the ordering is shown against real git behaviour.",
+      "location": "Demonstrations, Criterion 2; Decision 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The lock is held across a network push in the drain",
+      "evidence": "tip_after_rebuild (run/mod.rs:423) waits on lock_repository. The plan claims the push is small because M and P are already on the remote, but an https push still costs a round trip and credential negotiation, and a hung push blocks every dispatch. Fix: Bound the push, for example with a timeout, or push outside the lock with a re-check of the head before reset_keep, and say which in the exit table.",
+      "location": "Risks item 3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan targets the wrong branch, so I recommend revising it. It keeps the merged job's own pushed head (athena/<B>) as a second parent of a keep commit K0 and pushes K0 there. But Athena never pushes athena/<B> again once the link is Landed: land_pr only publishes when it has no link, landing.rs:184-191. The branches the rebuild actually breaks belong to later jobs stacked on B. Stacked pull requests are a supported shape (record_bases in pr.rs:198-218, close_carried_prs in landing.rs:364-378). When B merges, the rebuild replays C's already-pushed landing commit H_C as H_C'. athena/<C> still holds H_C, which is not an ancestor of H_C', so C's next push is still refused, either as NotFastForward at landing.rs:561-569 or as a head mismatch at landing.rs:209-237. The criterion-1 test hides this: it pushes the rebuilt tip to athena/<B>, a push production never makes and that the plan itself rejects in decision 1. Its fixture has no stacked later job. As a landing plan it also lacks a commit-shape table. The plan does several things well: the gate claims hold (invariant.rs:128-131, history.rs:142-166, check_pr_head allows several JobLandings), it gates the keep on the cutover state, it pushes before moving the branch, it keeps the wrapper signatures, and its error text is good."
+}

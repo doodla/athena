@@ -963,6 +963,11 @@ impl Athena {
     /// What follows a pull request's merge, in this order: the local branch is moved onto the merged commit,
     /// the Pages deploy is watched, and the code-health check runs (`crate::code_health`). The merge is done
     /// and stays done: a failed Pages watch or code-health check is shown, never returned as an error.
+    ///
+    /// The move is [`Athena::rebuild_after_merge`]: the work branches already pushed for the later jobs it
+    /// replays are inputs to it, and the local branch moves only after those pushes succeed, so the next
+    /// push of such a branch is a fast-forward. A refused push is an error that says the merge is done and
+    /// that `athena land <job>` runs the rebuild again.
     pub(crate) fn after_merge(
         &self,
         report: &PrReport,
@@ -977,7 +982,7 @@ impl Athena {
         // A merge the host made without the branch's commits (a squash or a rebase) leaves the local branch
         // beside main; bring it onto the merged commit so the next pull request opens clean.
         if let (Some(landed), Some(merged)) = (landed, &report.link.merged_commit) {
-            self.resync_onto_merge(landed, merged, ui)?;
+            self.rebuild_after_merge(&report.link.job, landed, merged, ui)?;
         }
         if let Some(merged) = &report.link.merged_commit
             && let Err(problem) = watch_pages(pages, merged, pages_poll, ui)
@@ -1361,5 +1366,714 @@ mod rebase_tests {
             other => panic!("expected Unchecked, got {other:?}"),
         }
         assert_eq!(w.work.head().unwrap().unwrap(), job);
+    }
+}
+
+/// The rebuild after a merge keeps the head a later job already pushed (`Athena::rebuild_after_merge`).
+///
+/// The world is a work repository with a bare origin, a cutover job landed through the real records sink,
+/// and on top of it job B (merged by the host) and job C (published, its pull request open), a records-only
+/// commit and an intervention: `c0 > H_B > X > R > I`. Only the host is faked; git, the records branch and the
+/// landing flow are real. The jobs are built with test helpers, not through `ask` and `go`, so their commits
+/// can differ from what the writers make; the writers' own output is rebuilt by the cutover fixture's tests.
+#[cfg(test)]
+mod keep_tests {
+    use super::*;
+    use crate::Quiet;
+    use crate::gh::{LandingRecords, MergeMethod};
+    use crate::land::fixtures::{self, File, plain};
+    use crate::pr_check::check_pr_head;
+    use crate::test_support::{FakeHost, land_through_pr, make_athena};
+    use athena_agent::fake::FakeTurn;
+    use athena_data::history::LandingKind;
+    use athena_data::records::{
+        AnyRecord, Build, Criterion, CriterionKind, DefaultApplied, Deliverable, DeliverableAction,
+        DriverInfo, Forecast, Forecasts, Invocation, InvocationCaps, InvocationContext,
+        InvocationOutcome, ModelUsage, OutcomeState, Quantiles, Reading, Role, Tokens,
+        Verification,
+    };
+    use athena_data::{Quantity, RecordId, Unit};
+    use athena_gate::attribution::{CutoverState, cutover_state};
+    use athena_git::attrs::fingerprint;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const CUTOVER_JOB: &str = "20261024-114107-7z2t";
+    const JOB_B: &str = "20261024-115923-02gf";
+    const JOB_C: &str = "20261024-121000-0c0c";
+
+    fn id(text: &str) -> JobId {
+        JobId::parse(text).unwrap()
+    }
+
+    fn ts(text: &str) -> jiff::Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn file(record: AnyRecord) -> File {
+        (record.canonical_path(), record.to_json())
+    }
+
+    /// The reading of `job`, recorded at `at`.
+    fn reading(job: &JobId, at: &str) -> File {
+        let forecast = Forecast {
+            p_reading_accepted: 0.8,
+            p_verification_passes: 0.8,
+            p_user_intervenes: 0.15,
+            cost_usd: Quantiles::new(0.2, 0.45, 1.1).unwrap(),
+            wall_time_s: Quantiles::new(120.0, 240.0, 540.0).unwrap(),
+        };
+        file(AnyRecord::Reading(Box::new(Reading {
+            job: job.clone(),
+            n: 1,
+            at: ts(at),
+            invocation_seq: 1,
+            base_commit: "0".repeat(40),
+            config_sha256: "a".repeat(64),
+            defaults_sha256: "b".repeat(64),
+            defaults_version: 1,
+            title: "Change a file".into(),
+            summary: "Change a file.".into(),
+            class_of_work: "code".into(),
+            capability: Some("change".into()),
+            decline_reason: None,
+            producer_model: "m".into(),
+            verifier_model: "v".into(),
+            defaults_applied: vec![DefaultApplied {
+                id: "tested".into(),
+                how: "a test".into(),
+            }],
+            assumptions: vec![],
+            question: None,
+            acceptance_criteria: vec![Criterion {
+                text: "the file changes".into(),
+                kind: CriterionKind::Content,
+            }],
+            deliverables: vec![Deliverable {
+                path: "a.txt".into(),
+                action: DeliverableAction::Modify,
+                p: 0.95,
+            }],
+            out_of_scope: vec![],
+            forecasts: Forecasts {
+                reader: forecast.clone(),
+                reference: forecast,
+            },
+            departures: None,
+            urgent_reason: None,
+            hard_reason: None,
+            producer_effort: None,
+        })))
+    }
+
+    fn dispatch(job: &JobId, at: &str) -> File {
+        let text = format!(
+            "{{\"schema\":\"athena.job/1\",\"id\":\"{job}\",\"kind\":\"request\",\"title\":\"t\",\"class_of_work\":\"code\",\"capability\":\"change\",\"accepted_reading\":1,\"accepted_by\":\"user\",\"owner\":{{\"role\":\"producer\",\"capability\":null,\"model\":null,\"note\":null}},\"verifier_model\":\"v\",\"caps\":null,\"base_commit\":null,\"config_sha256\":null,\"defaults_sha256\":null,\"athena\":null,\"driver\":null,\"brief_sha256\":null,\"dispatched_at\":\"{at}\",\"request_path\":null,\"request_sha256\":null,\"cost\":null,\"tokens\":null,\"note\":null}}"
+        );
+        file(serde_json::from_str::<AnyRecord>(&text).unwrap())
+    }
+
+    fn invocation(job: &JobId, seq: u32, role: Role, start: &str) -> File {
+        let tokens = |v: f64| Quantity::measured(v, Unit::Tokens, "result.usage");
+        file(AnyRecord::Invocation(Box::new(Invocation {
+            job: job.clone(),
+            seq,
+            role,
+            driver: DriverInfo {
+                name: "claude-code".into(),
+                version: "2.1.299".into(),
+            },
+            athena: Build {
+                version: "0.1.0".into(),
+                source_commit: "0".repeat(40),
+                dirty: false,
+            },
+            model: "m".into(),
+            effort: None,
+            context: InvocationContext {
+                components: vec![],
+                prompt_sha256: "0".repeat(64),
+                prompt_tokens: Quantity::estimated(Some(1.0), Unit::Tokens, "estimate", None, None)
+                    .unwrap(),
+                host_baseline: Quantity::estimated(Some(600.0), Unit::Tokens, "E3", None, None)
+                    .unwrap(),
+                tools: vec![],
+            },
+            caps: InvocationCaps {
+                max_budget_usd: 3.0,
+                timeout_s: 1800,
+            },
+            started_at: ts(start),
+            ended_at: ts("2026-10-24T13:00:00Z"),
+            wall_time: Quantity::measured(60.0, Unit::Seconds, "athena clock"),
+            tokens: Tokens {
+                input: tokens(10.0),
+                output: tokens(20.0),
+                cache_read: tokens(30.0),
+                cache_write: tokens(40.0),
+            },
+            models_used: BTreeMap::from([(
+                "m".to_string(),
+                ModelUsage {
+                    input: 10,
+                    output: 20,
+                    cache_read: 30,
+                    cache_write: 40,
+                    cost_usd: 0.1,
+                },
+            )]),
+            cost: Quantity::reported(0.1, Unit::Usd, "Claude Code total_cost_usd"),
+            outcome: InvocationOutcome::Success,
+            detail: None,
+            turns: Some(3),
+            commands_run: vec![],
+            policy_denials: vec![],
+            reading_attempt: None,
+        })))
+    }
+
+    fn verification(job: &JobId, fingerprint: &str) -> File {
+        file(AnyRecord::Verification(Box::new(Verification {
+            job: job.clone(),
+            candidate_commit: "c".repeat(40),
+            verified_fingerprint: fingerprint.to_string(),
+            tool_config_from_base: vec![],
+            checks: vec![],
+            check_cleanup: vec![],
+            verifier_invocation: None,
+            criteria: vec![],
+            findings: vec![],
+            request_reading_mismatch: None,
+            agent_verdict: Some(Verdict::Pass),
+            final_verdict: Verdict::Pass,
+            reasons: vec![],
+            inputs: vec![],
+            summary: None,
+        })))
+    }
+
+    /// The landing commit of `job` on the current branch: its reading, dispatch, producer invocation, closing
+    /// records (the verification holds the real fingerprint of the commit's content, amended in) and a change
+    /// to `path`. Returns the commit and the verified fingerprint.
+    fn job_landing(git: &Git, job: &JobId, path: &str) -> (String, String) {
+        let parent = git.head().unwrap().unwrap();
+        let mut files = vec![
+            reading(job, "2026-10-24T11:30:00Z"),
+            dispatch(job, "2026-10-24T12:00:00Z"),
+            invocation(job, 2, Role::Producer, "2026-10-24T12:30:00Z"),
+            fixtures::candidate(job),
+            fixtures::outcome(job, OutcomeState::Landed, false),
+            verification(job, &"f".repeat(64)),
+            plain(path, &format!("{path} by job {job}\n")),
+        ];
+        let first = fixtures::commit(git, &files, "Landing");
+        let real = fingerprint(git, &first, &parent).unwrap();
+        files[5] = verification(job, &real);
+        for (path, text) in &files {
+            std::fs::write(git.dir().join(path), text).unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-q", "--amend", "-m", &format!("Landing {job}")])
+            .unwrap();
+        let sha = git.head().unwrap().unwrap();
+        assert_eq!(fingerprint(git, &sha, &parent).unwrap(), real);
+        (sha, real)
+    }
+
+    /// [`land_through_pr`] without the merge: the branch is pushed, the pull request opened and its link
+    /// stored, and nothing else happens. The pull request stays open.
+    fn publish_only(
+        git: &Git,
+        state_root: &Path,
+        job: &JobId,
+        landed: &str,
+        base: &str,
+        verified: &str,
+    ) {
+        let state = StateDir::new(state_root.to_path_buf());
+        let branch = work_branch(job);
+        let squash = squash_text_for(git, base, landed).unwrap();
+        let remote = GitRemote {
+            git,
+            name: "origin",
+        };
+        let content = GitContent {
+            git,
+            rules_commit: base,
+            remote: "origin",
+        };
+        let host = FakeHost::new(git);
+        let nap = |_: Duration| {};
+        let report = land_pr(&LandPr {
+            state: &state,
+            job,
+            branch: &branch,
+            commit: landed,
+            verified_fingerprint: verified,
+            pr: PrDraft {
+                title: &squash.title,
+                body: &squash.body,
+                head: &branch,
+            },
+            squash: &squash,
+            host_name: "github.com",
+            repository: "example/project",
+            merge_via_rest: false,
+            poll: Poll {
+                attempts: 1,
+                delay: Duration::ZERO,
+                sleep: &nap,
+            },
+            ancestry: git,
+            remote: &remote,
+            host: &host,
+            content: &content,
+            records: None,
+        })
+        .unwrap();
+        assert_eq!(report.link.state, LinkState::Open);
+    }
+
+    /// Whether the cutover import is on the records branch when job B is merged.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Import {
+        Shown,
+        /// The configuration names the cutover job and its landing record exists, but the import does not.
+        Missing,
+    }
+
+    struct World {
+        _bare_dir: tempfile::TempDir,
+        bare: Git,
+        _work_dir: tempfile::TempDir,
+        git: Git,
+        state_dir: tempfile::TempDir,
+        athena: crate::Athena,
+        /// `C0`: the commit the host made for the cutover job, the base of everything below.
+        c0: String,
+        /// Job B's landing commit, the one the host squashed.
+        h_b: String,
+        /// Job C's landing commit, pushed as `athena/<C>` with its pull request open.
+        x: String,
+        /// The verified content of job C.
+        fp_c: String,
+        /// The records-only and the intervention commit after `x`.
+        r: String,
+        i: String,
+        /// The commit the host made for job B's pull request, on origin's main.
+        merged: String,
+    }
+
+    impl World {
+        fn new(import: Import) -> World {
+            let bare_dir = tempfile::tempdir().unwrap();
+            let bare = Git::isolated(bare_dir.path());
+            bare.run(["init", "-q", "--bare", "-b", "main"]).unwrap();
+            let work_dir = tempfile::tempdir().unwrap();
+            let git = Git::isolated(work_dir.path());
+            git.run(["init", "-q", "-b", "main"]).unwrap();
+            git.run(["remote", "add", "origin", bare_dir.path().to_str().unwrap()])
+                .unwrap();
+            fixtures::commit(&git, &[plain("a.txt", "a\n")], "start");
+            git.run(["push", "-q", "origin", "main"]).unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
+            let athena = make_athena(
+                &git,
+                &state_dir.path().join("repo"),
+                Vec::new(),
+                Box::new(|_| FakeTurn::output(serde_json::json!({}))),
+            );
+
+            // The cutover job: its pull request's squash is C0, its landing record is on the records
+            // branch, and `athena.toml` at C0 names it.
+            let base = git.head().unwrap().unwrap();
+            let config = athena_gate::BUILTIN_CONFIG
+                .lines()
+                .map(|l| {
+                    if l.starts_with("cutover_job = ") {
+                        format!("cutover_job = \"{CUTOVER_JOB}\"")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            git.run(["checkout", "-q", "--detach", &base]).unwrap();
+            let mut files = fixtures::landed(&id(CUTOVER_JOB));
+            files.push(plain("pr7.txt", "pr7.txt"));
+            files.push(plain("athena.toml", &config));
+            let head = fixtures::commit(&git, &files, "Pull request 7");
+            git.run(["checkout", "-q", "main"]).unwrap();
+            let sink = GitLandingRecords::for_remote(&git, "origin").unwrap();
+            let intent = sink.intent(7, &head, &base).unwrap();
+            let c0 = git
+                .commit_tree(&git.tree_of(&head).unwrap(), &[&base], "Squash", false)
+                .unwrap();
+            git.run(["update-ref", "refs/heads/main", &c0]).unwrap();
+            git.run(["reset", "-q", "--hard", "main"]).unwrap();
+            git.run(["push", "-q", "origin", "main"]).unwrap();
+            sink.landing(&LandingFacts {
+                intent,
+                expected_base: base,
+                pr_number: 7,
+                head,
+                host_commit: c0.clone(),
+                merge_method: MergeMethod::Squash,
+            })
+            .unwrap();
+            if import == Import::Shown {
+                sink.cutover(&c0).unwrap();
+            }
+
+            // Jobs B and C, then a records-only commit and an intervention.
+            let (h_b, _) = job_landing(&git, &id(JOB_B), "b.txt");
+            let (x, fp_c) = job_landing(&git, &id(JOB_C), "c.txt");
+            let r = fixtures::commit(
+                &git,
+                &[plain(
+                    "records/introspections/2026-10/20261024-140000-bbbb.json",
+                    "{}\n",
+                )],
+                "Records",
+            );
+            let intervention = RecordId::parse("20261024-141000-abcd").unwrap();
+            let i = fixtures::commit(
+                &git,
+                &[
+                    plain("hand.txt", "by hand\n"),
+                    plain(
+                        &format!(
+                            "records/interventions/{}/{intervention}.json",
+                            intervention.month()
+                        ),
+                        "{}\n",
+                    ),
+                ],
+                "Intervention",
+            );
+            let state_root = state_dir.path().join("repo");
+            // Job C is published, its pull request stays open. Job B is merged by the host.
+            publish_only(&git, &state_root, &id(JOB_C), &x, &c0, &fp_c);
+            let merged = match import {
+                Import::Shown => {
+                    let fp_b = fingerprint(&git, &h_b, &c0).unwrap();
+                    let report =
+                        land_through_pr(&git, &state_root, &id(JOB_B), &h_b, &c0, &fp_b).unwrap();
+                    assert_eq!(report.link.state, LinkState::Landed);
+                    report.link.merged_commit.unwrap()
+                }
+                // A merge through the landing flow would write the missing import (the cutover hook runs
+                // after the landing record), so the host's squash is made by hand here.
+                Import::Missing => {
+                    let squash = git
+                        .commit_tree(&git.tree_of(&h_b).unwrap(), &[&c0], "Job B (#1)", false)
+                        .unwrap();
+                    git.run(["push", "-q", "origin", &format!("{squash}:refs/heads/main")])
+                        .unwrap();
+                    squash
+                }
+            };
+            World {
+                _bare_dir: bare_dir,
+                bare,
+                _work_dir: work_dir,
+                git,
+                state_dir,
+                athena,
+                c0,
+                h_b,
+                x,
+                fp_c,
+                r,
+                i,
+                merged,
+            }
+        }
+
+        fn state_root(&self) -> std::path::PathBuf {
+            self.state_dir.path().join("repo")
+        }
+
+        fn head(&self) -> String {
+            self.git.head().unwrap().unwrap()
+        }
+
+        fn branch_c(&self) -> String {
+            work_branch(&id(JOB_C))
+        }
+
+        /// What a work branch holds on the bare origin.
+        fn on_origin(&self, branch: &str) -> Option<String> {
+            self.bare
+                .rev_parse(&format!("refs/heads/{branch}"))
+                .unwrap()
+        }
+
+        fn rebuild(&self) -> Result<()> {
+            self.athena
+                .rebuild_after_merge(JOB_B, &self.h_b, &self.merged, &Quiet)
+        }
+
+        /// The tree the plain rebuild (no keep) gives the current head.
+        fn plain_tree(&self) -> String {
+            let tip =
+                crate::land::resync_tip(&self.git, &self.head(), &self.h_b, &self.merged, false)
+                    .unwrap()
+                    .unwrap();
+            self.git.tree_of(&tip).unwrap()
+        }
+
+        /// The commits with two parents in `merged..head`.
+        fn merges_after_merge(&self) -> usize {
+            self.git
+                .run([
+                    "rev-list",
+                    "--merges",
+                    &format!("{}..{}", self.merged, self.head()),
+                ])
+                .unwrap()
+                .lines()
+                .count()
+        }
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_pushed_head_of_a_stacked_job_so_its_next_landing_is_a_fast_forward() {
+        let w = World::new(Import::Shown);
+        assert!(matches!(
+            cutover_state(&w.git, CUTOVER_JOB).unwrap(),
+            CutoverState::Shown { .. }
+        ));
+        let before = w.head();
+        assert_eq!(before, w.i);
+        // The host's squash of job B sits on C0 and does not descend from B's landing commit.
+        assert_eq!(
+            w.git.parents(&w.merged).unwrap(),
+            std::slice::from_ref(&w.c0)
+        );
+        assert!(!w.git.is_ancestor(&w.merged, &before).unwrap());
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(w.x.as_str()));
+        assert_eq!(
+            w.on_origin(&work_branch(&id(JOB_B))).as_deref(),
+            Some(w.h_b.as_str())
+        );
+
+        w.rebuild().unwrap();
+
+        let head = w.head();
+        let pushed = w.on_origin(&w.branch_c()).expect("athena/<C> is on origin");
+        assert_ne!(pushed, w.x, "the branch holds the replayed landing now");
+        // The pushed head, the merge and the old head of the branch are all in the local history.
+        assert!(w.git.is_ancestor(&w.merged, &head).unwrap());
+        assert!(w.git.is_ancestor(&w.x, &head).unwrap());
+        assert!(w.git.is_ancestor(&pushed, &head).unwrap());
+        // The push was a fast-forward, and the guard of the next push agrees.
+        assert!(w.git.is_ancestor(&w.x, &pushed).unwrap());
+        let branch = w.branch_c();
+        check_push(
+            &w.git,
+            &PushRequest {
+                allowed_branch: &branch,
+                branch: &branch,
+                local_head: &pushed,
+                remote_head: Some(&w.x),
+            },
+        )
+        .unwrap();
+        // The content is what the plain rebuild gives, and only the landing was published.
+        assert_eq!(w.git.tree_of(&head).unwrap(), {
+            // The rebuild moved the branch, so compute the plain tree from the old head.
+            let tip = crate::land::resync_tip(&w.git, &before, &w.h_b, &w.merged, false)
+                .unwrap()
+                .unwrap();
+            w.git.tree_of(&tip).unwrap()
+        });
+        assert!(
+            !w.bare.commit_exists(&head).unwrap(),
+            "R' and I' stay local"
+        );
+        assert!(!w.bare.commit_exists(&w.r).unwrap());
+        assert!(!w.bare.commit_exists(&w.i).unwrap());
+        assert_eq!(
+            w.on_origin(&work_branch(&id(JOB_B))).as_deref(),
+            Some(w.h_b.as_str()),
+            "the merged job's own branch is not touched"
+        );
+        assert_eq!(
+            w.bare.rev_parse("refs/heads/main").unwrap().as_deref(),
+            Some(w.merged.as_str())
+        );
+        // The landed commit of job C is found from the records and is the pushed head.
+        assert_eq!(
+            landed_commit_for(&w.git, &head, &id(JOB_C), &w.fp_c).unwrap(),
+            pushed
+        );
+        // The next pull request, cut from the merged commit, passes the CI head check with no offence.
+        let report = check_pr_head(&w.git, &w.merged, &pushed).unwrap();
+        assert!(report.passed(), "{:?}", report.offences);
+        let kinds: Vec<_> = report
+            .commits
+            .iter()
+            .map(|c| (c.kind, c.job.as_ref().map(|j| j.as_str().to_string())))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (LandingKind::JobLanding, Some(JOB_B.to_string())),
+                (LandingKind::JobLanding, Some(JOB_C.to_string())),
+                (LandingKind::RecordsOnly, None),
+                (LandingKind::JobLanding, Some(JOB_C.to_string())),
+            ]
+        );
+        // And the real landing flow takes it: the pushed head is the landing commit, so the head check of
+        // `land_pr` passes, the intent and the landing record are written for that range, and the host merges.
+        let report = land_through_pr(
+            &w.git,
+            &w.state_root(),
+            &id(JOB_C),
+            &pushed,
+            &w.merged,
+            &w.fp_c,
+        )
+        .unwrap();
+        assert_eq!(report.link.state, LinkState::Landed);
+        assert!(report.link.merged_commit.is_some());
+    }
+
+    #[test]
+    fn a_rejected_push_leaves_the_branch_where_it_was_and_the_next_attempt_succeeds() {
+        let w = World::new(Import::Shown);
+        let before = w.head();
+        // The origin refuses the push: git cannot take the ref's lock.
+        let lock = w
+            ._bare_dir
+            .path()
+            .join("refs/heads")
+            .join(format!("{}.lock", w.branch_c()));
+        assert!(lock.parent().unwrap().is_dir());
+        std::fs::write(&lock, "").unwrap();
+
+        let err = w.rebuild().unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("merged"), "{text}");
+        assert!(text.contains(&w.branch_c()), "{text}");
+        assert!(text.contains(&format!("athena land {JOB_B}")), "{text}");
+        assert_eq!(w.head(), before, "the branch did not move");
+        assert_eq!(
+            w.git.run(["status", "--porcelain"]).unwrap().trim(),
+            "",
+            "the working tree is as it was"
+        );
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(w.x.as_str()));
+        assert_eq!(
+            w.bare.rev_parse("refs/heads/main").unwrap().as_deref(),
+            Some(w.merged.as_str())
+        );
+
+        std::fs::remove_file(&lock).unwrap();
+        w.rebuild().unwrap();
+        let head = w.head();
+        let pushed = w.on_origin(&w.branch_c()).unwrap();
+        assert_ne!(pushed, w.x);
+        assert!(w.git.is_ancestor(&w.x, &pushed).unwrap());
+        assert!(w.git.is_ancestor(&pushed, &head).unwrap());
+        assert!(w.git.is_ancestor(&w.merged, &head).unwrap());
+        // A second run of the rebuild finds the branch already on the merged commit and does nothing.
+        w.rebuild().unwrap();
+        assert_eq!(w.head(), head);
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(pushed.as_str()));
+    }
+
+    #[test]
+    fn a_push_made_before_the_branch_moved_is_adopted_by_the_next_attempt() {
+        let w = World::new(Import::Shown);
+        let before = w.head();
+        // A first attempt pushed the replayed landing, then the branch could not be moved.
+        let published = BTreeMap::from([(
+            w.x.clone(),
+            crate::land::Published {
+                branch: w.branch_c(),
+                head: w.x.clone(),
+            },
+        )]);
+        let first =
+            crate::land::resync_tip_keeping(&w.git, &before, &w.h_b, &w.merged, &published, false)
+                .unwrap()
+                .unwrap();
+        w.git
+            .run([
+                "push",
+                "-q",
+                "origin",
+                &format!("{}:refs/heads/{}", first.pushes[0].commit, w.branch_c()),
+            ])
+            .unwrap();
+        let pushed = w.on_origin(&w.branch_c()).unwrap();
+        assert_ne!(pushed, w.x);
+
+        w.rebuild().unwrap();
+        assert_eq!(
+            w.on_origin(&w.branch_c()).as_deref(),
+            Some(pushed.as_str()),
+            "nothing is pushed again"
+        );
+        assert!(w.git.is_ancestor(&pushed, &w.head()).unwrap());
+        assert!(w.git.is_ancestor(&w.x, &w.head()).unwrap());
+    }
+
+    #[test]
+    fn a_repository_with_no_origin_is_rebuilt_locally_and_pushes_nothing() {
+        let w = World::new(Import::Shown);
+        let planned = w.plain_tree();
+        w.git.run(["remote", "remove", "origin"]).unwrap();
+        // Only the missing origin skips the remote work: the cutover is still shown.
+        assert!(matches!(
+            cutover_state(&w.git, CUTOVER_JOB).unwrap(),
+            CutoverState::Shown { .. }
+        ));
+        assert!(cutover_job_for(&w.git, &w.head()).is_some());
+
+        w.rebuild().unwrap();
+
+        let head = w.head();
+        assert_eq!(w.git.tree_of(&head).unwrap(), planned);
+        assert_eq!(w.merges_after_merge(), 0);
+        assert!(w.git.is_ancestor(&w.merged, &head).unwrap());
+        assert!(!w.git.is_ancestor(&w.h_b, &head).unwrap());
+        assert!(!w.git.is_ancestor(&w.x, &head).unwrap());
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(w.x.as_str()));
+        assert_eq!(
+            w.on_origin(&work_branch(&id(JOB_B))).as_deref(),
+            Some(w.h_b.as_str())
+        );
+        assert_eq!(
+            w.bare.rev_parse("refs/heads/main").unwrap().as_deref(),
+            Some(w.merged.as_str())
+        );
+    }
+
+    #[test]
+    fn a_config_naming_a_cutover_job_without_a_shown_manifest_keeps_and_pushes_nothing() {
+        let w = World::new(Import::Missing);
+        // The configuration names the cutover job and the landing record exists; the import does not.
+        assert_eq!(
+            cutover_job_for(&w.git, &w.head()).as_deref(),
+            Some(CUTOVER_JOB)
+        );
+        assert!(matches!(
+            cutover_state(&w.git, CUTOVER_JOB).unwrap(),
+            CutoverState::Pending { .. }
+        ));
+        let planned = w.plain_tree();
+
+        w.rebuild().unwrap();
+
+        let head = w.head();
+        assert_eq!(w.git.tree_of(&head).unwrap(), planned);
+        assert_eq!(w.merges_after_merge(), 0);
+        assert!(!w.git.is_ancestor(&w.x, &head).unwrap());
+        assert!(w.git.is_ancestor(&w.merged, &head).unwrap());
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(w.x.as_str()));
     }
 }
