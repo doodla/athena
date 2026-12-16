@@ -506,6 +506,65 @@ pub fn interrupted_work(records: &Records, running: &dyn Fn(&str) -> bool) -> Ve
     found.into_iter().map(|(_, work)| work).collect()
 }
 
+/// What the drain does with one job a leftover in-flight row names ([`leftover_row_outcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftoverRow {
+    /// The job has no record at the commit the drain reads.
+    NoRecord,
+    /// The job is not dispatched (its state is named), so it is not interrupted.
+    NotInterrupted(String),
+    /// A process still works on the job (a registry process or a held job lock): left alone.
+    Live,
+    /// A later request already retries the job (the newest such job is named): not retried again.
+    AlreadyRetried(String),
+    /// The job's request is on a channel the drain does not work (named).
+    OtherChannel(String),
+    /// The job is interrupted: [`interrupted_work`] lists it, and the drain retries it.
+    Retry,
+}
+
+/// What the drain does with the job a leftover in-flight row names. It is built on the same tests as
+/// [`interrupted_work`] (state dispatched, no process working on it, no later request that retries it, a
+/// request on one of [`DRAINED_CHANNELS`]), so a note made from it cannot disagree with the jobs the drain
+/// lists: [`LeftoverRow::Retry`] is returned exactly when `interrupted_work` lists the job. `worked_on` says
+/// whether a live process works on a job. It only reads.
+pub fn leftover_row_outcome(
+    records: &Records,
+    job: &str,
+    worked_on: &dyn Fn(&str) -> bool,
+) -> LeftoverRow {
+    let Some(record) = records.jobs.get(job) else {
+        return LeftoverRow::NoRecord;
+    };
+    let state = record.state();
+    if state != JobState::Dispatched {
+        return LeftoverRow::NotInterrupted(state.name().to_string());
+    }
+    if worked_on(job) {
+        return LeftoverRow::Live;
+    }
+    let retried_by = records
+        .jobs
+        .values()
+        .filter(|j| {
+            j.request
+                .as_ref()
+                .and_then(|r| crate::reading::retried_job(records, &r.text))
+                .is_some_and(|id| id.as_str() == job)
+        })
+        .map(|j| j.id().as_str().to_string())
+        .max();
+    if let Some(new) = retried_by {
+        return LeftoverRow::AlreadyRetried(new);
+    }
+    match &record.request {
+        Some(request) if DRAINED_CHANNELS.contains(&request.channel.as_str()) => LeftoverRow::Retry,
+        Some(request) => LeftoverRow::OtherChannel(request.channel.clone()),
+        // `interrupted_work` lists only a job with a request, so a job without one is not retried.
+        None => LeftoverRow::OtherChannel("none (the job has no request record)".into()),
+    }
+}
+
 /// The jobs that a work decision records as approved and that are still in state proposed: read, waiting for
 /// `go`. A job that has run or been closed is not listed. Oldest decision first.
 pub fn approved_work(records: &Records) -> Vec<QueuedWork> {
@@ -2523,6 +2582,121 @@ mod tests {
             ["20261101-120000-aaaa", "20261101-120000-bbbb"],
             "the open steward-channel requests; not the cli one, not the closed one"
         );
+    }
+
+    /// Adds a request job on `channel` with `text`: dispatched (it has a job record), or closed.
+    fn add_request_job(records: &mut Records, id: &str, channel: &str, text: &str, closed: bool) {
+        let job = JobId::parse(id).unwrap();
+        let at: Timestamp = "2026-11-01T12:00:00Z".parse().unwrap();
+        let AnyRecord::Job(record) = crate::status::records_worktree_tests::job_record(id, "c")
+        else {
+            unreachable!("job_record builds a job record");
+        };
+        let outcome = closed.then(|| athena_data::records::Outcome {
+            job: job.clone(),
+            state: OutcomeState::Abandoned,
+            reason: "closed".into(),
+            at,
+            totals: None,
+            branch: None,
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        });
+        records.jobs.insert(
+            id.to_string(),
+            crate::store::JobRecords {
+                id: Some(job.clone()),
+                request: Some(Request {
+                    job,
+                    text: text.into(),
+                    received_at: at,
+                    channel: channel.into(),
+                }),
+                job: Some(*record),
+                outcome,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn leftover_row_outcome_says_what_the_drain_does_with_each_job_and_agrees_with_interrupted_work()
+     {
+        const LIVE: &str = "20261101-120000-aaa1";
+        const GONE: &str = "20261101-120001-aaa2";
+        const STEWARD: &str = "20261101-120002-aaa3";
+        const RETRIED: &str = "20261101-120003-aaa4";
+        const CLOSED: &str = "20261101-120004-aaa5";
+        const WEB: &str = "20261101-120005-aaa6";
+        const MISSING: &str = "20261101-120006-aaa7";
+        const RETRY_OF_RETRIED: &str = "20261101-120007-aaa8";
+        let mut records = Records::default();
+        add_request_job(&mut records, LIVE, USER_QUEUE_CHANNEL, "Do live.", false);
+        add_request_job(&mut records, GONE, USER_QUEUE_CHANNEL, "Do gone.", false);
+        add_request_job(&mut records, STEWARD, REQUEST_CHANNEL, "Do steward.", false);
+        add_request_job(
+            &mut records,
+            RETRIED,
+            USER_QUEUE_CHANNEL,
+            "Do retried.",
+            false,
+        );
+        add_request_job(&mut records, CLOSED, USER_QUEUE_CHANNEL, "Do closed.", true);
+        add_request_job(&mut records, WEB, "web", "Do web.", false);
+        add_request_job(
+            &mut records,
+            RETRY_OF_RETRIED,
+            USER_QUEUE_CHANNEL,
+            &format!("try again on {RETRIED}"),
+            true,
+        );
+        let worked_on = |job: &str| job == LIVE;
+        let outcome = |job: &str| leftover_row_outcome(&records, job, &worked_on);
+        assert_eq!(outcome(LIVE), LeftoverRow::Live);
+        assert_eq!(outcome(GONE), LeftoverRow::Retry);
+        assert_eq!(outcome(STEWARD), LeftoverRow::Retry);
+        assert_eq!(
+            outcome(RETRIED),
+            LeftoverRow::AlreadyRetried(RETRY_OF_RETRIED.into())
+        );
+        assert_eq!(
+            outcome(CLOSED),
+            LeftoverRow::NotInterrupted("abandoned".into())
+        );
+        assert_eq!(outcome(WEB), LeftoverRow::OtherChannel("web".into()));
+        assert_eq!(outcome(MISSING), LeftoverRow::NoRecord);
+
+        // Retry is exactly what `interrupted_work` lists.
+        let listed: Vec<String> = interrupted_work(&records, &worked_on)
+            .iter()
+            .map(|w| w.job.as_str().to_string())
+            .collect();
+        for job in [LIVE, GONE, STEWARD, RETRIED, CLOSED, WEB, MISSING] {
+            assert_eq!(
+                outcome(job) == LeftoverRow::Retry,
+                listed.contains(&job.to_string()),
+                "{job}: {listed:?}"
+            );
+        }
+        // The channel filter is the one the drain has always had.
+        assert_eq!(DRAINED_CHANNELS, ["steward", "cli"]);
+    }
+
+    #[test]
+    fn a_dispatched_job_whose_process_is_alive_is_not_listed_as_interrupted() {
+        const JOB: &str = "20261101-120000-aaa1";
+        let mut records = Records::default();
+        add_request_job(&mut records, JOB, USER_QUEUE_CHANNEL, "Do it.", false);
+        let ids = |running: bool| -> Vec<String> {
+            interrupted_work(&records, &|_| running)
+                .iter()
+                .map(|w| w.job.as_str().to_string())
+                .collect()
+        };
+        assert_eq!(ids(false), [JOB]);
+        assert!(ids(true).is_empty());
     }
 
     #[test]

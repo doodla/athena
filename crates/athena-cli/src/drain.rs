@@ -142,7 +142,9 @@
 //!   working on it (a machine restart killed it) is listed as work like a queued request, on a drained
 //!   channel only ([`athena_core::steward::interrupted_work`]). Its first attempt is `athena retry`, which
 //!   reads the request again as a new job; that job is then run. The interrupted job is left as it is, but a
-//!   job that a retry already names is not listed again. A job whose process is still running is never listed.
+//!   job that a retry already names is not listed again. A job whose process is still running is never
+//!   listed: a process counts as working on the job when the registry has it or the job lock is held
+//!   ([`athena_core::Athena::worked_on`]).
 //!   A job held for low disk space after its candidate was built (see "Low disk holds a job") is listed the
 //!   same way, so the next pass resumes it with no one running `athena retry`.
 //! - **The in-flight table.** The real steps keep a local file, `in-flight.json` in the state directory, with
@@ -153,10 +155,27 @@
 //!   (`StateDir::work_dir`), not the kept work of a timed out job. A rejected or failed job's row waits for
 //!   its retry: the retry's reading moves the row to the new job and keeps its stage, and the retry's
 //!   producer then sets it to producer again. The row is removed when the item's work ends, and after a
-//!   landing. The drain reads the file at its start and notes any row left by an earlier run
-//!   ([`Report::notes`]); it acts on none (recovery is later work). A missing file is empty. A file that
-//!   cannot be read is moved aside to `in-flight.json.corrupt`, noted, and the drain goes on. A write that
-//!   fails is a warning line, never a job failure.
+//!   landing. The drain reads the file at its start and states what it does with each row left by an earlier
+//!   run ([`Report::notes`], [`Steps::in_flight`], decided by [`athena_core::steward::leftover_row_outcome`] on
+//!   the same tests as the interrupted-job listing): a row of an interrupted job says "this drain retries it
+//!   as a new job"; every other row is left in the table with the reason (a process still works on the job,
+//!   the job has no record or is not interrupted, a retry already exists and is named, or the request is on a
+//!   channel the drain does not work). When the retry is read, a second note names the recovery ("job J was
+//!   at stage S; retried as job X", [`Steps::recovered`]), so a killed drain's leftovers are explained and
+//!   retried once, never twice. A missing file is empty. A file that cannot be read is moved aside to
+//!   `in-flight.json.corrupt`, noted, and the drain goes on. A write that fails is a warning line, never a
+//!   job failure. The row type and file name live in `athena_core::state` so `athena status` reads the same
+//!   rows: an interrupted job's status line names the stage its row holds and why the job is interrupted.
+//! - **Root cause of the unexplained leftovers.** A job run's lifetime is tied to the process that launched
+//!   it: when that drain is killed (for example when its container is reclaimed) the jobs it had dispatched
+//!   stay dispatched and its rows stay in the table. The drain relaunched afterwards already retried the
+//!   interrupted jobs, but it only noted the rows ("not acted on") and never said which row led to which
+//!   retry or why a job was left, and `athena status` showed "interrupted" with no stage or reason. Whether
+//!   a process works on a job was judged by the registry alone, so a live job between two agent calls (no
+//!   registry process, job lock held) looked dead and a second drain would have retried it. The drain and
+//!   status now ask [`athena_core::Athena::worked_on`] (a registry process, or a held job lock). The channel
+//!   filter of the interrupted-job listing (`DRAINED_CHANNELS`: the steward's and `ask --later`'s requests)
+//!   is unchanged.
 //! - **A pull request waiting on checks is not a failure.** The landing waits while any check run on the pull
 //!   request head is queued or in progress, and a poll that turns green merges in the same locked step: the
 //!   one land call polls the checks and merges as soon as they are green (including after a merge the host
@@ -769,10 +788,17 @@ pub trait Steps {
         }
     }
     /// What an earlier run left in the in-flight table, one line per leftover row, and a line when the file
-    /// could not be read. Asked once, at the start of a drain. The drain only notes these lines. The default
-    /// has no table.
+    /// could not be read. Asked once, at the start of a drain. Each row's line states what the drain does with
+    /// it (retries the interrupted job, or leaves the row alone and why); the drain notes the lines. The
+    /// default has no table.
     fn in_flight(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// Told after the retry of the interrupted job `old` was read as the new job `new`: the line to note that
+    /// says which stage `old` was in and that `new` took over, or None when `old` left no row. The default
+    /// has no table, so it says nothing.
+    fn recovered(&self, _old: &str, _new: &str) -> Option<String> {
+        None
     }
     /// Told once when the work on an item ends, with the last job the item had (a retry is a new job), so the
     /// table row of a job that did not land can be removed. The default does nothing.
@@ -880,17 +906,9 @@ fn rebase_needs_recheck(candidate: &[String], touched: &[String]) -> bool {
     !stale_paths(candidate, touched).is_empty() || touched.iter().any(manifest)
 }
 
-/// The file name of the in-flight table in the state directory.
-pub const IN_FLIGHT_FILE: &str = "in-flight.json";
-
-/// One row of the in-flight table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InFlightRow {
-    pub job: String,
-    pub stage: Stage,
-    /// The producer's live work tree, `StateDir::work_dir` of the job.
-    pub worktree: PathBuf,
-}
+/// The file name of the in-flight table and one row of it. They live in `athena_core::state`, so `athena
+/// status` reads the same row shape the drain writes.
+pub use athena_core::state::{IN_FLIGHT_FILE, InFlightRow};
 
 /// What reading the table found.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1766,7 +1784,16 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 error: None,
                 held: false,
             },
-            Source::Read => self.steps.read(from),
+            Source::Read => {
+                let read = self.steps.read(from);
+                // An interrupted job is retried as a new job: say which job took over and from which stage.
+                if let (ReadOf::Retry(old), Some(new)) = (from, &read.job)
+                    && let Some(line) = self.steps.recovered(old, new)
+                {
+                    self.note(line);
+                }
+                read
+            }
         };
         let runnable = matches!(
             (&read.job, &read.error, read.runnable),
@@ -3348,7 +3375,8 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
     for line in steps.review_passes() {
         d.ui.line(&line);
     }
-    // What an earlier run left in the in-flight table is reported and left alone: recovery is later work.
+    // What an earlier run left in the in-flight table is stated row by row: the interrupted job is retried by
+    // the queue below, and every other row is left alone with the reason.
     for line in steps.in_flight() {
         d.note(line);
     }
@@ -4808,9 +4836,11 @@ impl Steps for RealSteps<'_> {
         items.extend(queued);
         // A job a restart interrupted is worked by retrying it. The registry is cleaned first, so a job whose
         // process is gone counts as interrupted.
+        // A process counts as working on a job when the registry has it or it holds the job lock: a job
+        // between two agent calls has no registry process but its run holds the lock.
         self.athena.state.registry().reap();
         items.extend(
-            steward::interrupted_work(&records, &|j| self.athena.running(j))
+            steward::interrupted_work(&records, &|j| self.athena.worked_on(j))
                 .into_iter()
                 .map(|w| Item {
                     interrupted: true,
@@ -5066,13 +5096,41 @@ impl Steps for RealSteps<'_> {
     }
 
     fn in_flight(&self) -> Vec<String> {
+        use steward::LeftoverRow;
         let found = self.table().read();
+        // The records are read once for every row. When they cannot be read the rows are left alone: a
+        // bookkeeping note never fails the drain.
+        let records = self.records();
         let mut lines: Vec<String> = found
             .rows
             .iter()
             .map(|r| {
+                let recovery = match &records {
+                    Err(e) => format!(
+                        "left alone: the records could not be read to decide ({})",
+                        one_line(&format!("{e:#}"))
+                    ),
+                    Ok(records) => match steward::leftover_row_outcome(records, &r.job, &|j| {
+                        self.athena.worked_on(j)
+                    }) {
+                        LeftoverRow::Live => {
+                            "left alone: a process still works on it".to_string()
+                        }
+                        LeftoverRow::Retry => "its process is gone; this drain retries it as a new job, named when the retry is read (budget and job limit permitting)".to_string(),
+                        LeftoverRow::NoRecord => "left alone: the job has no record".to_string(),
+                        LeftoverRow::NotInterrupted(state) => {
+                            format!("left alone: the job is {state}, not interrupted")
+                        }
+                        LeftoverRow::AlreadyRetried(new) => {
+                            format!("left alone: it was already retried as job {new}")
+                        }
+                        LeftoverRow::OtherChannel(channel) => format!(
+                            "left alone: its request is on channel {channel}, which the drain does not work"
+                        ),
+                    },
+                };
                 format!(
-                    "the in-flight table holds a row left by an earlier run: job {} was at stage {} in {}; it is not acted on",
+                    "the in-flight table holds a row left by an earlier run: job {} was at stage {} in {}; {recovery}",
                     r.job,
                     r.stage.as_str(),
                     r.worktree.display()
@@ -5083,6 +5141,19 @@ impl Steps for RealSteps<'_> {
             format!("the in-flight table was not read and the drain goes on without it: {why}")
         }));
         lines
+    }
+
+    fn recovered(&self, old: &str, new: &str) -> Option<String> {
+        let row = self
+            .table()
+            .read()
+            .rows
+            .into_iter()
+            .find(|r| r.job == new)?;
+        Some(format!(
+            "job {old} was at stage {}; retried as job {new}",
+            row.stage.as_str()
+        ))
     }
 
     fn item_over(&self, job: &str) {

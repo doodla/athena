@@ -1097,9 +1097,21 @@ impl Athena {
         self.state.registry().entries().iter().any(|e| e.job == job)
     }
 
+    /// Whether a live process works on `job`: a process of the registry, or a process that holds the job
+    /// lock. A job between two agent calls (in its checks, say) has no registry process but its run holds
+    /// the lock, so the registry alone would show it as interrupted and a second drain would retry it.
+    /// [`Athena::running`] stays registry-only: `go` takes the job lock and then asks `running`, and it
+    /// must not see its own lock as another process.
+    pub fn worked_on(&self, job: &str) -> bool {
+        self.running(job)
+            || athena_data::JobId::parse(job)
+                .map(|id| self.state.job_lock_held(&id))
+                .unwrap_or(false)
+    }
+
     fn state_name(&self, job: &JobRecords) -> String {
         match job.state() {
-            JobState::Dispatched if self.running(job.id().as_str()) => "running".into(),
+            JobState::Dispatched if self.worked_on(job.id().as_str()) => "running".into(),
             JobState::Dispatched => "interrupted".into(),
             other => other.name().into(),
         }
@@ -1183,11 +1195,19 @@ impl Athena {
                         let follow_up = crate::reading::retry_follow_up(
                             records,
                             new,
-                            self.running(new),
+                            self.worked_on(new),
                         );
                         next.push(format!("retried as {new} ({state})   # {follow_up} · or: athena close {id} --why \"...\" (commits what the interrupted job left)"));
                     }
-                    None => next.push(format!("athena retry {id}   # reads it again to resume · or: athena close {id} --why \"...\" (commits what the interrupted job left)")),
+                    None => {
+                        let stage = athena_data::JobId::parse(id)
+                            .ok()
+                            .and_then(|job| self.state.in_flight_stage(&job))
+                            .map_or("stage unknown, no in-flight row".to_string(), |s| {
+                                format!("stage {}", s.as_str())
+                            });
+                        next.push(format!("athena retry {id}   # interrupted at {stage}: its process is gone (no registry process, no job lock held) · reads it again to resume · or: athena close {id} --why \"...\" (commits what the interrupted job left)"));
+                    }
                 },
                 "blocked" => next.push(format!("athena go {id}   # after resolving local edits; or: athena close {id} --why \"...\"")),
                 _ => {}
@@ -2031,6 +2051,97 @@ pub(crate) mod records_worktree_tests {
             view.invalid_records.is_empty(),
             "{:?}",
             view.invalid_records
+        );
+    }
+
+    /// The state and the next lines status gives the one dispatched job `TREE_JOB`.
+    fn state_and_next_of_tree_job(athena: &Athena) -> (String, Vec<String>, StatusView) {
+        let view = athena.status().unwrap();
+        let line = view
+            .open
+            .iter()
+            .find(|l| l.id == TREE_JOB)
+            .expect("the dispatched job is listed as open");
+        let state = line.state.clone();
+        let next = view.next.clone();
+        (state, next, view)
+    }
+
+    fn write_in_flight_row(athena: &Athena, stage: crate::state::Stage) {
+        let id = JobId::parse(TREE_JOB).unwrap();
+        let rows = vec![crate::state::InFlightRow {
+            job: TREE_JOB.to_string(),
+            stage,
+            worktree: athena.state.work_dir(&id),
+        }];
+        std::fs::write(
+            athena.state.root().join(crate::state::IN_FLIGHT_FILE),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn status_says_which_stage_an_interrupted_job_was_in_and_why_it_is_interrupted() {
+        let (_dir, _state, athena) = crate::code_health::tests::set_up();
+        commit_in_tree(&athena, &[job_record(TREE_JOB, "c")]);
+        write_in_flight_row(&athena, crate::state::Stage::Verifier);
+
+        let (state, next, _) = state_and_next_of_tree_job(&athena);
+        assert_eq!(state, "interrupted");
+        let line = next
+            .iter()
+            .find(|l| l.starts_with(&format!("athena retry {TREE_JOB}")))
+            .unwrap_or_else(|| panic!("no retry line in {next:?}"));
+        assert!(line.contains("interrupted at stage verifier"), "{line}");
+        assert!(line.contains("its process is gone"), "{line}");
+    }
+
+    #[test]
+    fn status_says_the_stage_is_unknown_when_an_interrupted_job_has_no_row() {
+        let (_dir, _state, athena) = crate::code_health::tests::set_up();
+        commit_in_tree(&athena, &[job_record(TREE_JOB, "c")]);
+
+        let (state, next, _) = state_and_next_of_tree_job(&athena);
+        assert_eq!(state, "interrupted");
+        let line = next
+            .iter()
+            .find(|l| l.starts_with(&format!("athena retry {TREE_JOB}")))
+            .unwrap_or_else(|| panic!("no retry line in {next:?}"));
+        assert!(line.contains("stage unknown"), "{line}");
+        assert!(line.contains("its process is gone"), "{line}");
+    }
+
+    #[test]
+    fn status_shows_a_job_whose_lock_a_live_process_holds_as_running_with_no_interrupted_text() {
+        let (_dir, _state, athena) = crate::code_health::tests::set_up();
+        commit_in_tree(&athena, &[job_record(TREE_JOB, "c")]);
+        write_in_flight_row(&athena, crate::state::Stage::Verifier);
+        let id = JobId::parse(TREE_JOB).unwrap();
+        let held = athena
+            .state
+            .try_lock_job(&id)
+            .unwrap()
+            .expect("the lock is free");
+
+        let (state, next, view) = state_and_next_of_tree_job(&athena);
+        assert_eq!(state, "running");
+        assert_eq!(view.jobs_by_state.get("running"), Some(&1));
+        assert_eq!(view.jobs_by_state.get("interrupted"), None);
+        assert!(
+            next.iter().all(|l| !l.contains(TREE_JOB)
+                && !l.contains("verifier")
+                && !l.contains("process is gone")),
+            "{next:?}"
+        );
+
+        // The probe is not the lock: once the holder lets go, the job reads as interrupted again.
+        drop(held);
+        let (state, next, _) = state_and_next_of_tree_job(&athena);
+        assert_eq!(state, "interrupted");
+        assert!(
+            next.iter().any(|l| l.contains("stage verifier")),
+            "{next:?}"
         );
     }
 
