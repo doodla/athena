@@ -11,21 +11,29 @@ use athena_data::records::{
 };
 use std::fmt::Write;
 
-/// One place that calls a function: a file, a line, and whether it is test code.
+/// One place that calls a function: a file, a line, the function that contains the call, and whether it is
+/// test code.
 ///
 /// Root cause of the type family (`CallSite`, `FunctionCallers`, `CallerList`): the planner brief gave no
 /// computed list of existing callers or exits for the functions in the deliverable files, only prose, so
 /// plans skipped adjacent paths such as `[parallel] max_concurrency` into landing (jobs
 /// 20261030-013555-f5qm, 20261031-030119-tw3v, 20261103-075205-wbtm and 20261115-202532-6mng). The planner has
 /// Read, Grep and Glob only and stopped at the first paths it found. Athena now computes the list from the
-/// base commit and shows it. This is information, not a refusal: a name search has false hits, so no check
-/// refuses a plan for omitting a caller.
+/// base commit and shows it. A site first came as `path:line` alone: the planner saw call sites without the
+/// enclosing function, so a mode path (a config or command-line setting that reaches the function through
+/// a wrapper such as `drain_concurrent`) stayed hidden, and each site now also names its enclosing function.
+/// This is information, not a refusal: a name search has false hits, so no check refuses a plan for
+/// omitting a caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSite {
     pub path: String,
     pub line: u32,
     /// The call is in test code (a `#[test]` fn, a `#[cfg(test)]` item, or a file that only holds tests).
     pub test: bool,
+    /// The innermost function that contains the call (the enclosing function), by its bare name; `None`
+    /// for a call outside any function, such as in a `const` or a `static`. Root cause: without it the
+    /// planner saw call sites and not the function containing them, so mode paths were skipped.
+    pub in_function: Option<String>,
 }
 
 /// One function declared in a deliverable and where else it is called (see [`CallSite`] for the root cause).
@@ -250,7 +258,9 @@ fn capped(names: &[String]) -> String {
     text
 }
 
-/// The callers of one Rust deliverable's functions, indented under its line (see [`CallSite`]).
+/// The callers of one Rust deliverable's functions, indented under its line (see [`CallSite`]). Each site
+/// reads `path:line in function`, so the planner sees the enclosing function of each call and can follow a
+/// mode path to it; a site outside any function reads `path:line`.
 fn callers_section(out: &mut String, list: &CallerList) {
     let _ = writeln!(
         out,
@@ -272,9 +282,13 @@ fn callers_section(out: &mut String, list: &CallerList) {
                 .iter()
                 .map(|s| {
                     format!(
-                        "{}:{}{}",
+                        "{}:{}{}{}",
                         s.path,
                         s.line,
+                        s.in_function
+                            .as_ref()
+                            .map(|name| format!(" in {name}"))
+                            .unwrap_or_default(),
                         if s.test { " (test)" } else { "" }
                     )
                 })
