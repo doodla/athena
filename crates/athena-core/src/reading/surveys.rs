@@ -113,14 +113,10 @@ pub fn check_criteria_evidence(reading: &Reading) -> Result<()> {
     )
 }
 
-/// The `Code survey:` assumptions of a reading: those whose trimmed text starts with that label, in any case.
-pub(super) fn code_surveys(reading: &Reading) -> Vec<&str> {
-    reading
-        .assumptions
-        .iter()
-        .map(|a| a.trim())
-        .filter(|a| a.to_lowercase().starts_with("code survey:"))
-        .collect()
+/// The assumptions of a reading, trimmed, whatever their wording. `Code survey:` is the usual label, but the
+/// label is not required: [`check_code_survey`] reads an assumption by what it names, not by how it starts.
+pub(super) fn survey_assumptions(reading: &Reading) -> Vec<&str> {
+    reading.assumptions.iter().map(|a| a.trim()).collect()
 }
 
 /// Whether `text` names a path under `crates/`: `crates/` followed by a letter or digit.
@@ -175,7 +171,8 @@ pub(super) fn names_record_evidence(survey: &str) -> bool {
 }
 
 /// Refuses a reading that changes code or tests with a behavior criterion and carries no code survey: an
-/// assumption that starts `Code survey:` and names a `crates/` path. A reading that also adds a record or data
+/// assumption that names a `crates/` path. The usual wording is `Code survey: crates/...`, but the label is not
+/// required and a missing label is never a reason to refuse. A reading that also adds a record or data
 /// file under `crates/` (or changes a `records.rs`) must have a survey that names `check_record_file`,
 /// `AnyRecord`, or a round-trip test.
 ///
@@ -191,26 +188,29 @@ pub(super) fn names_record_evidence(survey: &str) -> bool {
 /// at least one criterion is a behavior criterion. A docs reading, a decline, a question and a reading with
 /// only content criteria need no survey.
 ///
-/// This check refuses more readings; the higher refusal rate is intended. A replay of accepted readings
-/// (`replay`) holds a job that newly refuses more than 10% unless the job's criteria declare a share, as
-/// "expected N% of newly refused readings", and give a reason when it is above 25%.
+/// Decision D195 relaxed this check: it used to refuse a reading whose survey did not start with the
+/// `Code survey:` label, which refused work for wording and not for a missing survey. It now refuses fewer
+/// readings, and every reading it accepted before it still accepts. The job that relaxed it declared 0% of
+/// newly refused readings, which the replay of accepted readings (`replay`) measures at verification. What
+/// stays refused is the content gap: no assumption names a `crates/` path, or a new record file has no
+/// named evidence.
 ///
 /// The error names the missing survey or the missing evidence and tells the reader what to write.
 pub fn check_code_survey(reading: &Reading) -> Result<()> {
     if !changes_code_with_behavior_criterion(reading) {
         return Ok(());
     }
-    let surveys: Vec<&str> = code_surveys(reading)
+    let surveys: Vec<&str> = survey_assumptions(reading)
         .into_iter()
         .filter(|s| names_crates_path(s))
         .collect();
     if surveys.is_empty() {
         bail!(
-            "the reading was refused because it changes {} with a behavior criterion but has no `Code survey:` \
-             assumption that names a crates/ path; the criteria were designed from a general idea of the feature \
-             and not from the code. Read the code, then add an assumption that starts `Code survey:` and names \
-             the crates/ paths you read: the entry point and the order of resolution and probing, what the \
-             records validation allow-list accepts, and how the property is measured directly",
+            "the reading was refused because it changes {} with a behavior criterion but no assumption names a \
+             crates/ path, so the criteria look designed from a general idea of the feature and not from the \
+             code. Read the code, then add an assumption (usually `Code survey:`, but any wording counts) that \
+             names the crates/ paths you read: the entry point and the order of resolution and probing, what \
+             the records validation allow-list accepts, and how the property is measured directly",
             reading.class_of_work
         );
     }
@@ -222,8 +222,8 @@ pub fn check_code_survey(reading: &Reading) -> Result<()> {
         .collect();
     if !new_records.is_empty() && !surveys.iter().any(|s| names_record_evidence(s)) {
         bail!(
-            "the reading was refused because it adds or changes a record or data file ({}) but its `Code survey:` \
-             assumption does not name what accepts it; name `check_record_file`, `AnyRecord` or a round-trip test \
+            "the reading was refused because it adds or changes a record or data file ({}) but no assumption \
+             that names a crates/ path (the `Code survey:` line) names what accepts it; name `check_record_file`, `AnyRecord` or a round-trip test \
              by its function name or path, as read in the records validation, not the word allow-list alone",
             new_records.join(", ")
         );
