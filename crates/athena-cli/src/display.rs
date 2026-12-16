@@ -348,6 +348,19 @@ pub fn duration(seconds: f64) -> String {
     }
 }
 
+/// The notice printed before a command runs a whole job: what it will do, for roughly how long, and how to
+/// check on it. `wall_time` is the reading's forecast, dispatch to the final verdict.
+pub fn run_notice(job: &str, pid: u32, wall_time: &Quantiles) -> String {
+    format!(
+        "athena runs the whole job {job} here, in this process, in the foreground, until it ends.\n\
+         Estimate (from the reading's forecast, and it can run longer): {} typical, {} at the slow end, from dispatch to the final verdict.\n\
+         Process id (pid {pid}). To check on it: `athena status` lists the job as `running` (`interrupted` if the process died), or run `kill -0 {pid}`.\n\
+         A caller that stops a foreground command at a time limit also stops the job; `athena retry {job}` resumes it. To keep a job past such a limit, run `athena go {job}` under `nohup` or `setsid`.",
+        duration(wall_time.p50()),
+        duration(wall_time.p90()),
+    )
+}
+
 fn cost_quantiles(q: &Quantiles) -> String {
     format!("{} (80%: {}–{})", usd(q.p50()), usd(q.p10()), usd(q.p90()))
 }
@@ -2070,6 +2083,25 @@ pub fn drain_restart(outcome: &crate::drain::RestartOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_run_notice_says_what_runs_for_how_long_and_how_to_check() {
+        let q = Quantiles::new(1.0, 5.0, 60.0).unwrap();
+        let text = run_notice("20261010-153012-k7q2", 4242, &q);
+        for needle in [
+            "runs the whole job 20261010-153012-k7q2 here, in this process, in the foreground",
+            "Estimate",
+            "5s typical",
+            "1m at the slow end",
+            "pid 4242",
+            "athena status",
+            "kill -0 4242",
+            "athena retry 20261010-153012-k7q2",
+            "nohup",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+    }
 
     #[test]
     fn forecast_headline_lines_start_with_the_forecasts_label_and_show_each_class() {
