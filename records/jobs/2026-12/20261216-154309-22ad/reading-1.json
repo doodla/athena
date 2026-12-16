@@ -1,0 +1,153 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-154309-22ad",
+  "n": 1,
+  "at": "2026-12-16T22:29:51.028494404Z",
+  "invocation_seq": 2,
+  "base_commit": "678f4aa5d94dee63969aa38a7b2f5709f2794e64",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Give landing the push permission and pushed heads before it rebuilds",
+  "summary": "Root cause: landing lacked two inputs, whether the credential can write the work branch and what origin holds, and treated the push as the last step. `rebuild_after_merge` already reads origin heads and pushes before it moves the local branch; this job adds the missing permission input, so a 403 is found before the merge and the local branch never diverges. It also covers the earlier jobs 20261215-072127-qat6, 20261109-152932-vcpz and 20261216-034340-6mrx.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test criteria."
+    },
+    {
+      "id": "root-cause",
+      "how": "The cause is named in a decision and fixed in the landing path."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Behavior criteria run cargo test and show the effect: the merge is not attempted and the branch is unchanged."
+    },
+    {
+      "id": "mechanism",
+      "how": "The check runs in code, before the merge."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena, who today merges by hand after a landing push gets a 403 and the local branch has diverged from origin; the checker is the verifier running cargo tests.",
+    "Code survey: read crates/athena-core/src/land.rs (rebuild_after_merge, rebuild, resync_tip_keeping, check_push, published_heads) and grep of crates/athena-core/src/gh/ (landing.rs land_pr; early.rs push_ci_branch). rebuild_after_merge already reads origin heads, pushes first and moves the local branch last; no code probes write permission before the merge (grep for 403, preflight and can_push finds only tests in gh/tests.rs). No record or data file is added, so check_record_file, AnyRecord and the round-trip test are unaffected. Behavior is measured directly by tests that drive rebuild_after_merge and land_pr against a fake Remote (see crates/athena-core/src/test_support.rs) and a local bare origin.",
+    "Environment: the landing runs on the maintainer's machine as the Athena process, using the credential Athena already has for origin. Its existing reach is read of origin work-branch heads, push (write) of work branches, and merging the pull request through the GitHub API. The new probe adds no write beyond what landing already does. It uses a non-destructive check, such as a dry-run push or a read of the branch permission. It reaches only the working branch and the CI branch named for the job, and it never touches records/. Tests use a fake Remote and a local bare repository and make no network call. With no origin the probe is skipped and the rebuild runs as before with nothing pushed. With a non-GitHub origin the probe is skipped, because there is no pull request, and any push refusal is reported by the existing refused() message with the local branch unchanged. With a GitHub origin the probe runs before the merge and a refusal holds the landing with a permission message.",
+    "Information gap: the stage lacked the push permission of the credential and the remote heads. Heads were fixed by the earlier landing change, which D-entries record. This job gives landing the permission fact, as a pre-merge input rather than a refusal rule. A hold applies only when the probe shows the credential cannot write, a case where more information cannot help.",
+    "Job 20261215-072127-qat6 was a design doc (docs/design/restart-tolerance.md) on restart tolerance. It landed with pass; its four minor findings concern that doc's line counts and citations and are unrelated to landing. They are not addressed here, and its five changed files (CHANGELOG.md, docs/decision-links.toml, docs/decisions.md, docs/design/async-drain.md, docs/design/restart-tolerance.md) are kept as they landed. Of these, only CHANGELOG.md and docs/decisions.md are appended to here.",
+    "Job 20261109-152932-vcpz added the producer report to the failed-job introspection event. It landed with pass. Its findings (stale docs/design/defaults-loop.md section 3.3, a reworded doc comment, and config needed when building the event) do not touch landing and are not addressed here. Its changes to crates/athena-core/src/introspect.rs and CHANGELOG.md are kept; introspect.rs is not changed again.",
+    "Job 20261216-034340-6mrx relaxed check_code_survey and check_defined_terms. It landed with pass. Its changes to reading.rs, reading/surveys.rs, reading/terms.rs, tests/refusal_corpus.rs, docs/decisions.md and CHANGELOG.md are kept and not modified. Its minor findings about the loose term definition and a long error line are out of scope.",
+    "No refusal rule that rejects readings is added. The only new hold is in landing, and it applies when the probe shows the credential cannot write. The share of past accepted readings it would refuse is 0%, because it does not look at readings.",
+    "Term ladder is not used by this request, so no structural term needs defining."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new appended entry in docs/decisions.md, with a Provenance bullet, names the root cause: landing did not know whether the credential could write the working branch, and treated the push as the last step. CHANGELOG.md has a matching entry. No existing entry of docs/decisions.md is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff to crates/athena-core/src/land.rs and crates/athena-core/src/gh/landing.rs adds a check, run before the pull request is merged, that the credential can write the working branch. A refusal returns a message that names the branch and says permission is missing. The check uses no destructive write.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`. A new test drives landing with a fake Remote that answers 403 and shows the merge is not attempted, the local branch head is unchanged, and the message names the permission. The test fails when the new check is reverted (the verifier can confirm with git diff and a revert run). A second test shows a fast-forward push refused after the merge leaves the local branch on its old head, and `athena land <job>` then rebuilds with the pushes already made adopted.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`. A test with no origin and a test with a non-GitHub origin show landing proceeds as before: the probe is skipped and nothing is pushed. A test with a writable GitHub-style origin shows the probe passes and the landing completes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --locked` (or the Athena-recorded passes of fmt, clippy and test on the same final tree); all pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "No prompt file, athena.toml, defaults.toml or workflow file is changed, and no file under records/ is changed.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Retrying or redoing the jobs named in the six introspections",
+    "Any refusal rule on readings, and any change to the reader, planner, critic or verifier prompts",
+    "athena.toml, defaults.toml, .github/workflows and files under records/",
+    "Existing entries of docs/decisions.md",
+    "Files changed by jobs 20261215-072127-qat6, 20261109-152932-vcpz and 20261216-034340-6mrx, which stay as they landed (docs/design/restart-tolerance.md, docs/design/async-drain.md, docs/decision-links.toml, crates/athena-core/src/introspect.rs, reading.rs, reading/surveys.rs, reading/terms.rs, tests/refusal_corpus.rs)",
+    "Changing granted permissions or credentials on the host"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.685214626391097,
+      "p_user_intervenes": 0.07357954545454545,
+      "cost_usd": {
+        "p10": 0.5584043807667856,
+        "p50": 1.5921611000000002,
+        "p90": 6.924777242098869
+      },
+      "wall_time_s": {
+        "p10": 610.0936702576984,
+        "p50": 2257.026559339585,
+        "p90": 4816.09847854806
+      }
+    }
+  },
+  "departures": "Slightly higher cost and time than the reference because landing code and its tests are large and a cold build is needed.",
+  "hard_reason": "It changes landing: a new pre-merge push-permission check can hold a landing, and a mistake there is costly.",
+  "producer_effort": "high"
+}
