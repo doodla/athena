@@ -1595,6 +1595,97 @@ mod produce_and_verify_order_tests {
         );
     }
 
+    /// The enclosing function of each call site is computed from the base commit: `land` is called from
+    /// `drain_concurrent` in another file, so the mode path (a setting that reaches `land` through a
+    /// wrapper) is named, not only the file and line. Without it the planner saw call sites and not the
+    /// function containing them.
+    #[test]
+    fn deliverable_callers_name_the_enclosing_function() {
+        let repo = repo();
+        commit_file(&repo, "crates/x/src/landing.rs", "pub fn land() {}\n");
+        commit_file(
+            &repo,
+            "crates/x/src/drain.rs",
+            "pub fn drain_concurrent() {\n    crate::landing::land();\n}\n",
+        );
+        commit_file(
+            &repo,
+            "crates/x/tests/it.rs",
+            "#[test] fn it() { x::landing::land(); }\n",
+        );
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let paths = vec!["crates/x/src/landing.rs".to_string()];
+        let facts = athena.deliverable_facts("HEAD", &paths).unwrap();
+        let list = facts[0].callers.as_ref().expect("a list for landing.rs");
+        let land = list
+            .functions
+            .iter()
+            .find(|f| f.function == "land")
+            .unwrap();
+        let sites: Vec<(&str, bool, Option<&str>)> = land
+            .sites
+            .iter()
+            .map(|s| (s.path.as_str(), s.test, s.in_function.as_deref()))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                ("crates/x/src/drain.rs", false, Some("drain_concurrent")),
+                ("crates/x/tests/it.rs", true, Some("it")),
+            ]
+        );
+    }
+
+    /// The enclosing function is found for any deliverable, not for landing or drain alone: two unrelated
+    /// deliverables in different crates, reached through a free function, a method, a macro argument and a
+    /// module-level static (which has no enclosing function).
+    #[test]
+    fn enclosing_function_is_shown_for_each_wrapper_kind() {
+        let repo = repo();
+        commit_file(&repo, "crates/x/src/billing.rs", "pub fn charge() {}\n");
+        commit_file(
+            &repo,
+            "crates/x/src/retry.rs",
+            "pub fn retry_charge() {\n    crate::billing::charge();\n}\n",
+        );
+        commit_file(&repo, "crates/y/src/store.rs", "pub fn save() {}\n");
+        commit_file(
+            &repo,
+            "crates/y/src/writer.rs",
+            "pub struct Writer;\nimpl Writer {\n    pub fn flush(&self) {\n        crate::store::save();\n    }\n}\n\
+             pub fn checked() {\n    assert_eq!(crate::store::save(), ());\n}\n\
+             pub static LATE: () = crate::store::save();\n",
+        );
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let paths: Vec<String> = ["crates/x/src/billing.rs", "crates/y/src/store.rs"]
+            .map(String::from)
+            .to_vec();
+        let facts = athena.deliverable_facts("HEAD", &paths).unwrap();
+        let wrappers = |fact: &DeliverableFact, function: &str| -> Vec<Option<String>> {
+            fact.callers
+                .as_ref()
+                .unwrap()
+                .functions
+                .iter()
+                .find(|f| f.function == function)
+                .unwrap()
+                .sites
+                .iter()
+                .map(|s| s.in_function.clone())
+                .collect()
+        };
+        assert_eq!(
+            wrappers(&facts[0], "charge"),
+            [Some("retry_charge".to_string())]
+        );
+        assert_eq!(
+            wrappers(&facts[1], "save"),
+            [Some("flush".to_string()), Some("checked".to_string()), None]
+        );
+    }
+
     /// The real planner call carries the callers: the first prompt names both call sites and says a
     /// deliverable has no callers. The job then stops in planning when the planner times out.
     #[test]
@@ -1645,7 +1736,10 @@ mod produce_and_verify_order_tests {
         let first = prompts.first().expect("a planner call");
         assert!(first.contains("crates/x/src/a.rs:2"), "{first}");
         assert!(first.contains("crates/x/src/b.rs:3"), "{first}");
-        assert!(first.contains("crates/x/tests/it.rs:1 (test)"), "{first}");
+        assert!(
+            first.contains("crates/x/tests/it.rs:1 in it (test)"),
+            "{first}"
+        );
         assert!(
             first.contains("No callers found: `quiet_one` (line 1), `quiet_two` (line 2)"),
             "{first}"

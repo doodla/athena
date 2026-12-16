@@ -10,23 +10,53 @@ const CALL_SITES_SHOWN: usize = 4;
 /// How many blobs one `cat-file --batch` call reads, so that only a few megabytes of source are held at once.
 const BLOB_CHUNK: usize = 200;
 
+/// One call found by name in a source file.
+#[derive(Debug)]
+struct Call {
+    name: String,
+    line: u32,
+    /// The call is in test code.
+    test: bool,
+    /// The innermost function that contains the call; `None` outside any function.
+    in_function: Option<String>,
+}
+
+/// One call site of a function in the snapshot's index: the file and the call's details.
+struct Site {
+    path: String,
+    line: u32,
+    test: bool,
+    in_function: Option<String>,
+}
+
 /// What one Rust source file declares and calls, found by parsing it. Root cause of the scan: the planner
-/// brief gave no computed callers of the functions in the deliverable files, only prose (see
+/// brief gave no computed callers of the functions in the deliverable files, only prose, and then call
+/// sites without the enclosing function, so mode paths were skipped (see
 /// `athena_context::briefs::CallSite`).
 #[derive(Default)]
 struct SourceScan {
     /// Functions declared outside test code: name and the line of the name.
     functions: Vec<(String, u32)>,
-    /// Calls by name: name, line, and whether the call is in test code.
-    calls: Vec<(String, u32, bool)>,
+    /// Calls by name, each with its line, whether it is in test code and its enclosing function. Root
+    /// cause: the planner saw call sites without the enclosing function that contains them (for example
+    /// `drain_concurrent`, reached by `[parallel] max_concurrency`), so mode paths were skipped; the scan
+    /// now records it.
+    calls: Vec<Call>,
     /// How many enclosing test items the visitor is inside.
     in_test: usize,
+    /// The names of the functions the visitor is inside, outermost first.
+    fns: Vec<String>,
 }
 
 impl SourceScan {
     fn note_call(&mut self, name: &syn::Ident) {
         let line = name.span().start().line as u32;
-        self.calls.push((name.to_string(), line, self.in_test > 0));
+        self.calls.push(Call {
+            name: name.to_string(),
+            line,
+            test: self.in_test > 0,
+            in_function: self.fns.last().cloned(),
+        });
     }
 
     fn note_fn(&mut self, attrs: &[syn::Attribute], sig: &syn::Signature) {
@@ -82,7 +112,9 @@ impl<'ast> Visit<'ast> for SourceScan {
         self.note_fn(&f.attrs, &f.sig);
         let test = crate::code_health::is_test_fn(&f.attrs);
         self.in_test += usize::from(test);
+        self.fns.push(f.sig.ident.to_string());
         syn::visit::visit_item_fn(self, f);
+        self.fns.pop();
         self.in_test -= usize::from(test);
     }
 
@@ -90,7 +122,9 @@ impl<'ast> Visit<'ast> for SourceScan {
         self.note_fn(&f.attrs, &f.sig);
         let test = crate::code_health::is_test_fn(&f.attrs);
         self.in_test += usize::from(test);
+        self.fns.push(f.sig.ident.to_string());
         syn::visit::visit_impl_item_fn(self, f);
+        self.fns.pop();
         self.in_test -= usize::from(test);
     }
 
@@ -98,7 +132,9 @@ impl<'ast> Visit<'ast> for SourceScan {
         self.note_fn(&f.attrs, &f.sig);
         let test = crate::code_health::is_test_fn(&f.attrs);
         self.in_test += usize::from(test);
+        self.fns.push(f.sig.ident.to_string());
         syn::visit::visit_trait_item_fn(self, f);
+        self.fns.pop();
         self.in_test -= usize::from(test);
     }
 
@@ -138,7 +174,10 @@ impl Athena {
     /// deliverable files, only prose, so plans skipped adjacent paths such as `[parallel] max_concurrency`
     /// into landing. The list is a textual name search (parsed, so strings and comments do not count) and
     /// approximate; the brief says so. It reads git only, so nothing is written and jobs planning side by
-    /// side do not interact. A job with no existing Rust deliverable reads no blob.
+    /// side do not interact. A job with no existing Rust deliverable reads no blob. Each call site carries
+    /// its enclosing function: a site shown as `path:line` alone hid the mode path that reaches the
+    /// function (the planner saw call sites without the function containing them), and the planner stopped
+    /// at the first path it found. This is information in the brief, not a refusal.
     pub(super) fn deliverable_facts(
         &self,
         treeish: &str,
@@ -183,15 +222,18 @@ impl Athena {
             .values()
             .flat_map(|s| s.functions.iter().map(|(n, _)| n.as_str()))
             .collect();
-        // name -> (path, line, in test code) over every Rust file, the deliverables included.
-        let mut index: BTreeMap<String, Vec<(String, u32, bool)>> = BTreeMap::new();
+        // name -> call sites (path, line, in test code, enclosing function) over every Rust file, the
+        // deliverables included.
+        let mut index: BTreeMap<String, Vec<Site>> = BTreeMap::new();
         let mut keep = |path: &str, scan: &SourceScan| {
-            for (name, line, test) in &scan.calls {
-                if wanted.contains(name.as_str()) {
-                    index
-                        .entry(name.clone())
-                        .or_default()
-                        .push((path.to_string(), *line, *test));
+            for call in &scan.calls {
+                if wanted.contains(call.name.as_str()) {
+                    index.entry(call.name.clone()).or_default().push(Site {
+                        path: path.to_string(),
+                        line: call.line,
+                        test: call.test,
+                        in_function: call.in_function.clone(),
+                    });
                 }
             }
         };
@@ -232,11 +274,13 @@ impl Athena {
 
 /// The functions `scan` declares in `path`, merged by name under the first declaration, with the call sites
 /// found in `index`: other files first (production before test, at most [`CALL_SITES_SHOWN`] shown), and a
-/// count of the sites in the file itself. Most-called-elsewhere functions come first.
+/// count of the sites in the file itself. Most-called-elsewhere functions come first. Each shown site keeps
+/// its enclosing function (the root cause of the skipped mode paths: the planner saw call sites without
+/// the function that contains them).
 fn callers_of(
     path: &str,
     scan: &SourceScan,
-    index: &BTreeMap<String, Vec<(String, u32, bool)>>,
+    index: &BTreeMap<String, Vec<Site>>,
 ) -> Vec<FunctionCallers> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -245,14 +289,15 @@ fn callers_of(
             continue;
         }
         let all = index.get(name).map(Vec::as_slice).unwrap_or_default();
-        let same_file = all.iter().filter(|(p, _, _)| p == path).count();
+        let same_file = all.iter().filter(|s| s.path == path).count();
         let mut elsewhere: Vec<CallSite> = all
             .iter()
-            .filter(|(p, _, _)| p != path)
-            .map(|(p, l, test)| CallSite {
-                path: p.clone(),
-                line: *l,
-                test: *test || !crate::code_health::is_measured(p),
+            .filter(|s| s.path != path)
+            .map(|s| CallSite {
+                path: s.path.clone(),
+                line: s.line,
+                test: s.test || !crate::code_health::is_measured(&s.path),
+                in_function: s.in_function.clone(),
             })
             .collect();
         elsewhere.sort_by(|a, b| (a.test, &a.path, a.line).cmp(&(b.test, &b.path, b.line)));
@@ -1006,9 +1051,37 @@ mod caller_scan_tests {
     fn calls_of(scan: &SourceScan, name: &str) -> Vec<(u32, bool)> {
         scan.calls
             .iter()
-            .filter(|(n, _, _)| n == name)
-            .map(|(_, l, t)| (*l, *t))
+            .filter(|c| c.name == name)
+            .map(|c| (c.line, c.test))
             .collect()
+    }
+
+    fn enclosing_of(scan: &SourceScan, name: &str) -> Vec<Option<String>> {
+        scan.calls
+            .iter()
+            .filter(|c| c.name == name)
+            .map(|c| c.in_function.clone())
+            .collect()
+    }
+
+    #[test]
+    fn enclosing_function_nesting() {
+        let text = "fn outer() {\n    let c = || target();\n    fn inner() {\n        target();\n    }\n    assert_eq!(target(), 1);\n}\n\
+                    impl W {\n    fn flush(&self) {\n        target();\n    }\n}\nstatic X: u32 = target();\n";
+        let scan = scan_source(text).unwrap();
+        let some = |n: &str| Some(n.to_string());
+        // Line order: closure in `outer`, nested fn `inner`, macro argument in `outer`, method `flush`,
+        // module-level static.
+        assert_eq!(
+            enclosing_of(&scan, "target"),
+            [
+                some("outer"),
+                some("inner"),
+                some("outer"),
+                some("flush"),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -1071,16 +1144,22 @@ mod caller_scan_tests {
     #[test]
     fn duplicate_names_merge_under_the_first_declaration_and_sites_are_capped_and_ordered() {
         let scan = scan_source("fn new() {}\nfn new() {}\nfn zero() {}\n").unwrap();
-        let mut index: BTreeMap<String, Vec<(String, u32, bool)>> = BTreeMap::new();
-        let mut sites = vec![
-            ("tests/it.rs".to_string(), 1, true),
-            ("src/b.rs".to_string(), 9, false),
-            ("src/a.rs".to_string(), 5, false),
-            ("src/a.rs".to_string(), 2, false),
-            ("src/c.rs".to_string(), 3, false),
-            ("src/self.rs".to_string(), 8, false),
+        let mut index: BTreeMap<String, Vec<Site>> = BTreeMap::new();
+        let site = |path: &str, line: u32, test: bool| Site {
+            path: path.to_string(),
+            line,
+            test,
+            in_function: None,
+        };
+        let sites = vec![
+            site("tests/it.rs", 1, true),
+            site("src/b.rs", 9, false),
+            site("src/a.rs", 5, false),
+            site("src/a.rs", 2, false),
+            site("src/c.rs", 3, false),
+            site("src/self.rs", 8, false),
+            site("src/d.rs", 4, true),
         ];
-        sites.push(("src/d.rs".to_string(), 4, true));
         index.insert("new".into(), sites);
         let list = callers_of("src/self.rs", &scan, &index);
         assert_eq!(list.len(), 2, "the two `new` merge");

@@ -1,0 +1,142 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261216-121040-dkjm",
+  "base_commit": "981b46fb28480c2c98bcc5c04939d084551a6372",
+  "base_fingerprint": "sha256:f5ff8aaf3957119852c217bb0d5083a49bc88b5c4cf584f6ed8cb6d127dea2a1",
+  "previous_job": "20261216-124855-1ebq",
+  "candidate_commit": "5ca56ad1e90cf006be59d937ffb4aa44f624f8b8",
+  "candidate_tree": "f0f541e8e5234e7103c96ef232e7a0ce0ecee3c9",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 549368
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 250085
+    },
+    {
+      "path": "crates/athena-context/src/briefs/planner.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 28340
+    },
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 47234
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 535340
+    }
+  ],
+  "fingerprint": "sha256:6f35c1cdb1f423ea331bb739a512d6b763ae4b3dd19f4fe7b704ebe902526b07",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: the planner brief's callers list gave each call site as `path:line` alone, so the planner saw call sites without the function that contains them. A mode path such as `[parallel] max_concurrency` -> `drain_concurrent` -> landing stayed hidden, and plans stopped at the first path found. Fix at the origin: the source scan in `planning.rs` keeps a stack of enclosing fn names. `deliverable_facts` carries it into the index and `callers_of` into a new `CallSite::in_function`. `callers_section` renders `path:line in fn`, then ` (test)`. A site outside any fn (a const or static) renders as before. No refusal or admission rule is added; `admission.rs` is untouched, so the share of newly refused readings is 0%. New tests cover the `land`/`drain_concurrent` case, two unrelated deliverables through different wrapper kinds, closure/nested-fn attribution, and the rendered brief text. CHANGELOG has an entry.",
+    "files": [
+      "crates/athena-core/src/run/planning.rs",
+      "crates/athena-context/src/briefs/planner.rs",
+      "crates/athena-context/src/briefs.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p athena-core enclosing_function",
+        "result": "pass",
+        "note": "3 passed"
+      },
+      {
+        "command": "cargo test -p athena-context",
+        "result": "pass",
+        "note": "170 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib -q",
+        "result": "pass",
+        "note": "1614 passed, 1 ignored"
+      },
+      {
+        "command": "cargo test -p athena-core --test refusal_corpus -q",
+        "result": "pass",
+        "note": "26 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "Root cause named and fixed where it originates: Athena::deliverable_facts in crates/athena-core/src/run/planning.rs records, for each call site, the enclosing function. Check with a new test in crates/athena-core/src/run/ that builds a fixture snapshot where a deliverable function `land` is called by `drain_concurrent` in another file, and asserts the site carries in_function `drain_concurrent`. Run `cargo test -p athena-core`. The test fails without the change.",
+        "status": "met",
+        "evidence": "Ran `cargo test -p athena-core enclosing_function`: `run::tests::...::deliverable_callers_name_the_enclosing_function` ok (land called from drain_concurrent in drain.rs gives Some(\"drain_concurrent\"); the tests/it.rs site gives Some(\"it\"), test=true). The test reads the new `CallSite.in_function` field, so it does not compile without the change. `cargo test -p athena-core --lib -q`: 1614 passed, 0 failed, 1 ignored."
+      },
+      {
+        "criterion": "The rendered planner brief shows the enclosing function next to each call site (`path:line in fn`). A test in crates/athena-context/src/briefs.rs calls planner_brief and asserts that exact text. Run `cargo test -p athena-context`. A call site with no enclosing function still renders as before.",
+        "status": "met",
+        "evidence": "Ran `cargo test -p athena-context`: 170 passed, including the new `a_planner_brief_shows_the_enclosing_function_of_each_call_site`. It asserts `crates/b/src/y.rs:20 in drain_concurrent, crates/c/src/z.rs:7, crates/b/tests/it.rs:9 in it (test)` and that the None site has no ` in `. The existing `a_planner_brief_lists_the_callers_of_each_deliverable` passes unchanged."
+      },
+      {
+        "criterion": "A job-independent test shows the whole class is covered. Two different fixture deliverables, each with a caller reached through a different wrapper function, both show the wrapper name, so the fix is not specific to landing or drain. Run `cargo test -p athena-core`.",
+        "status": "met",
+        "evidence": "Ran `cargo test -p athena-core enclosing_function`: `enclosing_function_is_shown_for_each_wrapper_kind` ok (billing.rs `charge` via `retry_charge`; store.rs `save` via method `flush`, macro-argument fn `checked` and a module-level static giving None) and `caller_scan_tests::enclosing_function_nesting` ok (closure to outer, nested fn to inner, macro arg to outer, method to flush, static to None)."
+      },
+      {
+        "criterion": "The doc comments on CallSite and the changed functions state the root cause: the planner saw call sites without the function containing them, so mode paths were skipped. Check by Grep in crates/athena-context/src/briefs/planner.rs and crates/athena-core/src/run/planning.rs.",
+        "status": "met",
+        "evidence": "Doc comments with the root cause and the phrase `enclosing function` were added to `CallSite` and `CallSite::in_function` and to `callers_section` in planner.rs. In planning.rs they are on `SourceScan`, `SourceScan::calls`, `Athena::deliverable_facts` and `callers_of`. Check with `git diff -- crates/athena-core/src/run/planning.rs crates/athena-context/src/briefs/planner.rs` or Grep `enclosing function`."
+      },
+      {
+        "criterion": "No refusal or admission rule is added. Check with git diff that crates/athena-core/src/admission.rs is unchanged. The expected share of newly refused readings is 0%.",
+        "status": "met",
+        "evidence": "`git status --short` lists only CHANGELOG.md, briefs.rs, planner.rs, planning.rs and run/tests.rs; admission.rs is not among them. No rule or refusal text was added. `cargo test -p athena-core --test refusal_corpus`: 26 passed. Declared share of newly refused readings: 0%."
+      },
+      {
+        "criterion": "CHANGELOG.md has an entry that names the planner brief's callers list and the enclosing-function information.",
+        "status": "met",
+        "evidence": "New first bullet under `## [Unreleased]` / `### Added` in CHANGELOG.md: \"The planner brief's callers list now shows the enclosing function of each call site, as `path:line in fn`\", with the failure class, job ids, root cause, fix, limits, 0% newly refused and tests. The refusal_corpus and the athena-core lib tests (which read CHANGELOG.md) pass."
+      },
+      {
+        "criterion": "fmt, clippy and test pass: `cargo fmt --check`, `cargo clippy`, `cargo test`, or Athena's recorded checks on the same tree.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I also ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean), `cargo test -p athena-context`, `cargo test -p athena-core --lib -q` (1614 passed), `cargo test -p athena-core --test refusal_corpus` and `cargo test -p xtask --test policy` (22 passed). I did not run the whole-workspace `cargo test`."
+      }
+    ],
+    "open_issues": [
+      "One earlier combined run `cargo test -p athena-core --lib --test refusal_corpus` exited 101 with truncated output; I could not see which test failed. Re-runs of the lib tests (1614 passed) and of refusal_corpus (26 passed) were clean, so it may be a timing flake under load.",
+      "Only 4 call sites per function are shown (unchanged), so a wrapper behind four earlier sites stays hidden. The CHANGELOG entry states this limit."
+    ],
+    "mistakes": [
+      "My first run of `cargo test -p athena-core --lib --test refusal_corpus` exited 101, but the output was truncated and I did not see which test failed. A second run of the lib tests passed (1614 passed, 0 failed) and refusal_corpus passed alone, so I could not reproduce a failure."
+    ],
+    "learnings": [
+      "The producer's Bash allows only cargo, git, chmod, ls, mv and rm. Here-documents, sed, tail, grep and rg are denied, so edits go through the Edit tool.",
+      "CallSite struct literals exist only in planning.rs `callers_of` and the briefs.rs `site()` helper, so adding a field touched two places.",
+      "`deliverable_callers_reach_the_planner_prompt` in tests.rs reads the rendered call-site text of the real planner call and had to change to `in it (test)`."
+    ],
+    "desires": [
+      "A way to read test output without grep or tail: a long cargo test log was truncated and hid one failure line."
+    ]
+  }
+}
