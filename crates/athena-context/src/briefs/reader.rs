@@ -284,7 +284,7 @@ pub const READING_RULES_HEADING: &str = "# Reading rules";
 /// Each rule a reading must pass, one short line each. A line gives the check that enforces it; a reading
 /// that breaks a checked rule is refused and read again once, with the refusal as a correction. A line
 /// ending `(prose only)` has no check and causes no refusal.
-pub const READING_RULES: [&str; 14] = [
+pub const READING_RULES: [&str; 15] = [
     "Previous result: a retry or follow-up names each earlier job, how its result is addressed, deliverables, out_of_scope, and each changed file kept or excluded (`check_prior_result_and_scope`).",
     "Criteria evidence: each criterion rests on a command, Grep or file the verifier can check, not the producer's report (`check_criteria_evidence`).",
     "Governance files: when the request names one or a deliverable implies it, list it and name it in a criterion, or in out_of_scope (`check_governance_coverage`).",
@@ -307,6 +307,12 @@ pub const READING_RULES: [&str; 14] = [
     // 20261015-152305-6h8k). Code cannot judge whether a criterion exercises the real path, so this is
     // information only.
     "Behavior: for a loop (drain, queue), protection or rendered output, a criterion names the real path run end to end, its effect (item landed, record written) and a check that fails without it (prose only).",
+    // Root cause: the reader was never told that a delivery verb (publish, deploy, share, release) means a
+    // state the user can observe, so the request of job 20261014-082328-g6vy ("Publish a first explainer
+    // page") was read as "a page file exists" and was refused only after the producer had worked (the same
+    // class: jobs 20261014-174815-7bf8 and 20261017-173508-0wtc). Both checks named here already exist; this
+    // line is information the reader gets up front, not a new refusal.
+    "Delivery: publish, deploy, share, release mean a state users observe, e.g. a reachable URL; a behavior criterion names it (`check_outcome_state`); a deploy to a URL lists its .github/workflows file, named in a criterion (`check_governance_coverage`).",
 ];
 
 /// The heading of the section that states the rules that judge a criterion once it is written.

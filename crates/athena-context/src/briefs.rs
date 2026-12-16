@@ -4609,7 +4609,8 @@ mod tests {
         );
     }
 
-    /// The size of the reader's reading rules section before the field-meaning rule line was added.
+    /// The size of the reader's reading rules section before the field-meaning, behavior and delivery rule
+    /// lines were added.
     const READING_RULES_BASELINE_BYTES: usize = 3045;
 
     /// The size of the planner brief's Report section with empty inputs before the real-records rule was
@@ -4702,7 +4703,14 @@ mod tests {
         assert_eq!(lines.len(), READING_RULES.len(), "{section}");
         for (line, rule) in lines.iter().zip(READING_RULES) {
             assert_eq!(*line, format!("- {rule}"));
-            assert!(line.len() <= 220, "a rule line is too long: {line}");
+            // The delivery rule names a verb list, a state, two checks and a workflow path, so it has 260
+            // bytes; every other rule keeps 220.
+            let limit = if line.starts_with("- Delivery:") {
+                260
+            } else {
+                220
+            };
+            assert!(line.len() <= limit, "a rule line is too long: {line}");
         }
         // Each reading check in athena-core has its rule.
         for check in [
@@ -4715,11 +4723,12 @@ mod tests {
             "check_defined_terms",
             "check_scope_limit",
             "check_records_measure",
+            "check_outcome_state",
             "build_reading",
         ] {
             assert!(section.contains(check), "no rule for {check}:\n{section}");
         }
-        assert_eq!(READING_RULES.len(), 14);
+        assert_eq!(READING_RULES.len(), 15);
         // Exactly one line states the real-records rule: a records-computed measure, real records, an
         // expected range and an independent source.
         let records_lines: Vec<&&str> = lines
@@ -4770,13 +4779,14 @@ mod tests {
                     && l.contains("`check_design_existing_code`")),
             "no rule line names Existing code: and its check:\n{section}"
         );
-        // The section adds little to the brief: thirteen rule lines and the code survey guide paragraph. The
+        // The section adds little to the brief: fifteen rule lines and the code survey guide paragraph. The
         // section was about 2540 bytes with eight rules, measured 2718 with the ninth and 3045 with the
-        // twelfth. The thirteenth (the field-meaning rule) adds its own line and nothing else, so the section
-        // grows by that line and its newline over the 3045 bytes measured before it. The bound below is this
-        // section's own limit of 3300 bytes, not the reader's prompt budget set: `BudgetSet` in `lib.rs`
-        // composes only the contract, frames, defaults and catalog, so the brief text sits outside it.
-        assert!(section.len() < 3600, "{} bytes", section.len());
+        // twelfth. The thirteenth (the field-meaning rule), the fourteenth (behavior) and the fifteenth
+        // (delivery) each add their own line and nothing else, so the section grows by those lines and their
+        // newlines over the 3045 bytes measured before them. The bound below is this section's own limit of
+        // 3900 bytes, not the reader's prompt budget set: `BudgetSet` in `lib.rs` composes only the contract,
+        // frames, defaults and catalog, so the brief text sits outside it.
+        assert!(section.len() < 3900, "{} bytes", section.len());
         let field_line = lines
             .iter()
             .find(|l| l.contains("`Field meaning:`"))
@@ -4785,13 +4795,24 @@ mod tests {
             .iter()
             .find(|l| l.starts_with("- Behavior:"))
             .expect("a rule line for behavior criteria");
+        let delivery_line = lines
+            .iter()
+            .find(|l| l.starts_with("- Delivery:"))
+            .expect("a rule line for delivery requests");
         assert!(
             section.len()
-                <= READING_RULES_BASELINE_BYTES + field_line.len() + 1 + behavior_line.len() + 1,
-            "the reading rules section grew past its baseline and the field-meaning and behavior lines: {} > {READING_RULES_BASELINE_BYTES} + {} + {} + 2 bytes",
+                <= READING_RULES_BASELINE_BYTES
+                    + field_line.len()
+                    + 1
+                    + behavior_line.len()
+                    + 1
+                    + delivery_line.len()
+                    + 1,
+            "the reading rules section grew past its baseline and the field-meaning, behavior and delivery lines: {} > {READING_RULES_BASELINE_BYTES} + {} + {} + {} + 3 bytes",
             section.len(),
             field_line.len(),
-            behavior_line.len()
+            behavior_line.len(),
+            delivery_line.len()
         );
         // The field-meaning rule is prose only and generic: it names no check and no field from the jobs
         // that showed the gap.
@@ -4836,6 +4857,41 @@ mod tests {
         // Information only: no check function is named, so no reading is refused for it.
         assert!(line.ends_with("(prose only)."), "{line}");
         assert!(!line.contains("check_"), "{line}");
+    }
+
+    #[test]
+    fn the_reader_brief_tells_the_reader_a_delivery_request_means_an_observable_state() {
+        // The request of job 20261014-082328-g6vy, which was read as "a page file exists".
+        let request = "Publish a first explainer page on how firstmate handles work.";
+        let mut inputs = reader_inputs(&reading());
+        inputs.request = request.into();
+        let brief = reader_brief(&inputs);
+        assert!(brief.contains(request), "{brief}");
+        let (_, section) = brief.split_once(READING_RULES_HEADING).unwrap();
+        let section = section.split("\n# ").next().unwrap();
+        let line = section
+            .lines()
+            .find(|l| l.starts_with("- ") && l.contains("`check_outcome_state`"))
+            .expect("no rendered rule line gives the delivery-outcome rule");
+        assert!(READING_RULES.iter().any(|r| *line == format!("- {r}")));
+        for phrase in [
+            "Delivery:",
+            "publish",
+            "deploy",
+            "share",
+            "release",
+            "state users observe",
+            "reachable URL",
+            "behavior criterion",
+            "`check_outcome_state`",
+            ".github/workflows",
+            "named in a criterion",
+            "`check_governance_coverage`",
+        ] {
+            assert!(line.contains(phrase), "{phrase} missing: {line}");
+        }
+        // It is information with the checks that already exist; it is not a prose-only line.
+        assert!(!line.ends_with("(prose only)."), "{line}");
     }
 
     #[test]
@@ -5158,8 +5214,8 @@ mod tests {
             "{changelog}"
         );
         assert!(changelog.contains("Scope limit rule above"), "{changelog}");
-        // One line was added, the behavior rule: the list holds fourteen rules.
-        assert_eq!(READING_RULES.len(), 14);
+        // One line was added, the delivery rule: the list holds fifteen rules.
+        assert_eq!(READING_RULES.len(), 15);
         assert!(
             section.lines().all(|line| !line.starts_with("# ")),
             "{section}"
