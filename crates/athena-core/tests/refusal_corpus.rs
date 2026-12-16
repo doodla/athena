@@ -31,6 +31,13 @@
 //! reading restates the name in a `Term Hermes:` assumption, and requests that only quote it or carry it in a
 //! path, an identifier or Athena-generated text, which are accepted.
 //!
+//! Wording of a survey or a definition (`check_code_survey`, `check_defined_terms`): the `Code survey:` and
+//! `Term ladder:` labels are the usual forms and are still accepted, but neither is required. A reading is
+//! refused only when no assumption names a `crates/` path, or no assumption names the term with three other
+//! words. The cases named `...-without-a-term-label-is-accepted`, `...-unlabelled-crates-path-is-accepted` and
+//! the matching refusals pin both sides, and `relaxed_checks_accept_unlabelled_wording_through_check_reading_text`
+//! and `relaxed_checks_keep_the_real_invariants` run them through the public entry points.
+//!
 //! What the mechanism covers, and what it does not:
 //! - Every `check_*` step in `refusing_check` must have a case in which that check refuses
 //!   (`every_acceptance_check_has_a_refusing_corpus_case`), so a new reading check cannot land without a case.
@@ -49,7 +56,9 @@
 
 use anyhow::Error;
 use athena_context::briefs::EarlierAttempt;
-use athena_core::reading::{refusing_check, request_text_acceptance};
+use athena_core::reading::{
+    ReadingCheck, check_reading_text, refusing_check, request_text_acceptance,
+};
 use athena_core::store::{JobRecords, JobState, Records};
 use athena_data::records::{
     Criterion, CriterionKind, Deliverable, DeliverableAction, Forecast, Forecasts,
@@ -87,7 +96,7 @@ struct Case {
 
 /// The input forms the corpus must hold. A form no case carries fails `corpus_covers_the_listed_input_forms`;
 /// a case tag outside this list fails it too, so a typo cannot hide a gap.
-const INPUT_FORMS: [&str; 77] = [
+const INPUT_FORMS: [&str; 79] = [
     "dash-bullet",
     "star-bullet",
     "number-dot-parts",
@@ -103,6 +112,7 @@ const INPUT_FORMS: [&str; 77] = [
     "brand-word-or-env-var",
     "producer-report-evidence",
     "code-survey",
+    "code-survey-without-label",
     "design-existing-code",
     "boundary-word",
     "delivery-verb-first",
@@ -128,6 +138,7 @@ const INPUT_FORMS: [&str; 77] = [
     "structural-term-generated-approval",
     "ambiguous-name-plain-prose",
     "ambiguous-name-defined",
+    "term-definition-without-label",
     "ambiguous-name-quoted-or-generated",
     "ci-cache-criterion",
     "ci-result-reuse-criterion",
@@ -1781,6 +1792,43 @@ fn defined_terms_cases() -> Vec<Case> {
             .into(),
     ];
     out.push(c);
+    // The label is not required: a sentence that names the term and says what it means defines it.
+    const RELAXED_TERM: &str = "job 20261216-010126-w2f3, the term check no longer needs its label; the request is job 20261014-174815-7bf8's, verbatim";
+    let mut c = case(
+        "structural-term-defined-without-a-term-label-is-accepted",
+        RELAXED_TERM,
+        &["structural-term-defined", "term-definition-without-label"],
+        REQUEST_7BF8,
+        0,
+        Expected::Accept,
+    );
+    c.reading.assumptions = vec![
+        "The ladder here means the ordered levels of requirements, from the owner's goals down to the code"
+            .into(),
+    ];
+    out.push(c);
+    // A one-word meaning does not define it, with or without the label.
+    let mut c = case(
+        "structural-term-one-word-meaning-is-refused",
+        RELAXED_TERM,
+        &["structural-term-plain-prose"],
+        REQUEST_7BF8,
+        0,
+        Expected::Refuse(refuse),
+    );
+    c.reading.assumptions = vec!["Term ladder: levels".into()];
+    out.push(c);
+    // A labelled meaning that repeats the term still defines it, as before.
+    let mut c = case(
+        "structural-term-labelled-meaning-that-repeats-the-term-is-accepted",
+        RELAXED_TERM,
+        &["structural-term-defined"],
+        REQUEST_7BF8,
+        0,
+        Expected::Accept,
+    );
+    c.reading.assumptions = vec!["Term ladder: the ladder rung".into()];
+    out.push(c);
 
     // A root-cause request built by the real generator: the words are in earlier introspections' lines, in a
     // parenthesised list and in quotes only, so the reading needs no Term line.
@@ -1949,6 +1997,18 @@ fn ambiguous_name_cases() -> Vec<Case> {
         Expected::Accept,
     );
     c.reading.assumptions = vec![HERMES_DEFINED.into()];
+    out.push(c);
+    // The `Term` label is not required: a sentence that names the name and says what it means is a definition.
+    let mut c = case(
+        "ambiguous-name-hermes-defined-without-a-term-label-is-accepted",
+        "job 20261216-010126-w2f3, the term check no longer needs its label; the request is job 20261017-173508-0wtc's, verbatim",
+        &["ambiguous-name-defined", "term-definition-without-label"],
+        REQUEST_0WTC,
+        0,
+        Expected::Accept,
+    );
+    c.reading.assumptions =
+        vec!["Hermes here is the studied self-improving agent, not part of Athena".into()];
     out.push(c);
 
     // Other uses in plain prose are refused: a possessive, a bullet, a lowercase spelling.
@@ -2334,6 +2394,57 @@ fn reading_check_cases() -> Vec<Case> {
     c.reading.assumptions = vec![
         "Code survey: read crates/athena-core/src/reading.rs, the gate every reading passes".into(),
     ];
+    out.push(c);
+
+    // The `Code survey:` label is not required: any assumption that names a crates/ path is a survey. A label
+    // with no path is not. These shapes are rebuilt from the brief of job 20261216-010126-w2f3.
+    const RELAXED: &str = "job 20261216-010126-w2f3, the survey check no longer needs its label; rebuilt from the job brief";
+    let code_case = |id: &'static str, assumptions: &[&str], expected: Expected| {
+        let mut c = case(
+            id,
+            RELAXED,
+            &["dash-bullet", "code-survey", "code-survey-without-label"],
+            &code_request,
+            1,
+            expected,
+        );
+        c.reading.class_of_work = "code".into();
+        c.reading.acceptance_criteria[0].kind = CriterionKind::Behavior;
+        c.reading.assumptions = assumptions.iter().map(|a| a.to_string()).collect();
+        c
+    };
+    out.push(code_case(
+        "code-reading-with-an-unlabelled-crates-path-is-accepted",
+        &["Read crates/athena-core/src/reading.rs, the gate every reading passes"],
+        Expected::Accept,
+    ));
+    out.push(code_case(
+        "code-reading-with-a-label-and-no-crates-path-is-refused",
+        &["Code survey: I read the reading rules and the gate every reading passes"],
+        Expected::Refuse("check_code_survey"),
+    ));
+    let mut c = code_case(
+        "code-reading-new-record-file-with-evidence-in-another-assumption-is-accepted",
+        &[
+            "Read crates/athena-core/src/reading.rs, where the records are validated",
+            "The records validation accepts a new file through check_record_file",
+        ],
+        Expected::Accept,
+    );
+    c.reading.deliverables = vec![deliverable(
+        "crates/athena-data/src/example.json",
+        DeliverableAction::Create,
+    )];
+    out.push(c);
+    let mut c = code_case(
+        "code-reading-new-record-file-without-evidence-is-refused",
+        &["Read crates/athena-core/src/reading.rs, where the records are validated"],
+        Expected::Refuse("check_code_survey"),
+    );
+    c.reading.deliverables = vec![deliverable(
+        "crates/athena-data/src/example.json",
+        DeliverableAction::Create,
+    )];
     out.push(c);
 
     // A code reading with a rule on commit classification, the history check or the attribution check needs a
@@ -3095,6 +3206,85 @@ fn corpus_cases_get_the_expected_outcome() {
     }
     let mismatches = mismatches(&cases);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The case with this id.
+fn case_by_id(id: &str) -> Case {
+    cases()
+        .into_iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("no corpus case {id}"))
+}
+
+#[test]
+fn relaxed_checks_accept_unlabelled_wording_through_check_reading_text() {
+    // A code reading with a behavior criterion and no `Code survey:` assumption, and a reading with a
+    // structural term or an ambiguous name and no `Term` label, are accepted by the public entry point.
+    for id in [
+        "code-reading-with-an-unlabelled-crates-path-is-accepted",
+        "code-reading-new-record-file-with-evidence-in-another-assumption-is-accepted",
+        "structural-term-defined-without-a-term-label-is-accepted",
+        "ambiguous-name-hermes-defined-without-a-term-label-is-accepted",
+    ] {
+        let c = case_by_id(id);
+        assert!(
+            c.reading
+                .assumptions
+                .iter()
+                .all(|a| !a.starts_with("Code survey:") && !a.starts_with("Term ")),
+            "{id} carries a label"
+        );
+        assert_eq!(
+            check_reading_text(&c.reading, &c.request),
+            ReadingCheck::Accept,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn relaxed_checks_keep_the_real_invariants() {
+    // The two checks that were not relaxed still refuse the case that names them.
+    for (id, check) in [
+        (
+            "retry-complaint-reading-omits-the-job",
+            "check_prior_result_and_scope",
+        ),
+        (
+            "follow-up-on-a-job-the-reading-ignores",
+            "check_prior_result_and_scope",
+        ),
+        (
+            "request-names-a-governance-file-the-reading-ignores",
+            "check_governance_coverage",
+        ),
+        (
+            "delivery-request-naming-a-workflow-fails-governance-first",
+            "check_governance_coverage",
+        ),
+        // The relaxed checks keep their floor: no path, no mention, a one-word meaning.
+        ("code-reading-without-a-survey", "check_code_survey"),
+        (
+            "code-reading-with-a-label-and-no-crates-path-is-refused",
+            "check_code_survey",
+        ),
+        (
+            "code-reading-new-record-file-without-evidence-is-refused",
+            "check_code_survey",
+        ),
+        (
+            "structural-term-ladder-undefined-in-7bf8-request",
+            "check_defined_terms",
+        ),
+        (
+            "structural-term-one-word-meaning-is-refused",
+            "check_defined_terms",
+        ),
+    ] {
+        let c = case_by_id(id);
+        let (name, _) = run(&c).unwrap_or_else(|| panic!("{id} is accepted"));
+        assert_eq!(name, check, "{id}");
+    }
 }
 
 #[test]

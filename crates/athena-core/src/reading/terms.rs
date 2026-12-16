@@ -176,8 +176,12 @@ pub(super) fn without_example_lists(line: &str) -> String {
 /// identifier (it holds `/`, `_` or `::`).
 pub(super) fn plain_line(line: &str) -> String {
     let unquoted = without_quoted_spans(line);
-    without_example_lists(&unquoted)
-        .split_whitespace()
+    without_path_tokens(&without_example_lists(&unquoted))
+}
+
+/// `text` without the tokens that are a path or an identifier (they hold `/`, `_` or `::`).
+pub(super) fn without_path_tokens(text: &str) -> String {
+    text.split_whitespace()
         .filter(|token| !(token.contains('/') || token.contains('_') || token.contains("::")))
         .collect::<Vec<_>>()
         .join(" ")
@@ -222,9 +226,10 @@ pub(super) fn named_term(word: &str) -> Option<&'static str> {
         })
 }
 
-/// The terms the reading defines: an assumption that starts `Term <word>:` and gives at least three words of
-/// meaning after the colon, as the reader writes a `Code survey:` line.
-pub(super) fn defined_terms(reading: &Reading) -> BTreeSet<&'static str> {
+/// The terms the reading defines in the labelled form: an assumption that starts `Term <word>:` and gives at
+/// least three words of meaning after the colon. The label rule is kept as it was, so every labelled
+/// definition accepted before is accepted now.
+fn labelled_terms(reading: &Reading) -> BTreeSet<&'static str> {
     reading
         .assumptions
         .iter()
@@ -236,6 +241,49 @@ pub(super) fn defined_terms(reading: &Reading) -> BTreeSet<&'static str> {
                 .flatten()
         })
         .collect()
+}
+
+/// Whether an assumption is a `Term <word>:` line, whatever its meaning. Such a line defines only the term it
+/// names, by the label rule, so the any-wording rule leaves it out.
+fn is_term_line(assumption: &str) -> bool {
+    let lower = assumption.trim().to_lowercase().replace('\u{2019}', "'");
+    lower
+        .strip_prefix("term ")
+        .is_some_and(|rest| rest.contains(':'))
+}
+
+/// The terms the reading defines in any wording: an assumption that is not a `Term <word>:` line, names the term
+/// as a whole word and has at least three other words. Path-like tokens are dropped first, so a path that holds
+/// the term is not a mention. The word `term` or `terms` and further forms of the same term do not count as
+/// other words.
+fn worded_terms(reading: &Reading) -> BTreeSet<&'static str> {
+    let mut defined = BTreeSet::new();
+    for assumption in reading.assumptions.iter().filter(|a| !is_term_line(a)) {
+        let words = request_words(&without_path_tokens(assumption));
+        for word in &words {
+            let Some(term) = named_term(&word.text) else {
+                continue;
+            };
+            let others = words
+                .iter()
+                .filter(|w| {
+                    named_term(&w.text) != Some(term) && w.text != "term" && w.text != "terms"
+                })
+                .count();
+            if others >= 3 {
+                defined.insert(term);
+            }
+        }
+    }
+    defined
+}
+
+/// The terms the reading defines: the labelled definitions ([`labelled_terms`]) and the any-wording ones
+/// ([`worded_terms`]).
+pub(super) fn defined_terms(reading: &Reading) -> BTreeSet<&'static str> {
+    let mut defined = labelled_terms(reading);
+    defined.extend(worded_terms(reading));
+    defined
 }
 
 /// Refuses a reading that does not define a structural term (`ladder`, `rung`, `tier` or `layer`) or an
@@ -256,19 +304,20 @@ pub(super) fn defined_terms(reading: &Reading) -> BTreeSet<&'static str> {
 /// generators wrote or copied (the earlier introspections a root-cause request carries, and the rung line,
 /// proposal line and `## Source` onward of an approved-work request, each skipped only when the generator's own
 /// sentence is present). A term is defined by an assumption that starts `Term ladder:` or `Term Hermes:` (the
-/// plural and `'s` forms of a structural word are accepted) with at least three words of meaning; the line may
-/// cite the file that defines it. For an ambiguous name the error asks the line to say which recorded sense
-/// applies and to cite `docs/ontology.toml`. The error names the terms and the repair. Limits: quoted
-/// mentions, terms outside the list (milestone, glossary, and every ontology term not in the ambiguous-name
-/// list) and the sense of an ambiguous name are not covered: the check forces a restatement of the name but
-/// cannot verify that the restatement matches the recorded senses, so a line that names one of two senses
-/// passes. This check refuses more readings; the higher refusal rate is intended. The declared share, expected
-/// 2% of newly refused readings, is an estimate and not a measurement, over hand-written requests; the share
-/// the loop replay measures is recorded in the job's replay record at verification. Terms the repository
-/// defines (ladder, rung) are refused until the reading restates them with a `Term ladder:` line, and so are
-/// plain technical uses of tier (priority tiers) and layer (a caching layer). A proposed request read before
-/// this check whose plain prose uses a term is held until a person runs `athena go`:
-/// [`crate::steward::queued_work`] re-checks its stored reading and leaves it out of the queue.
+/// plural and `'s` forms of a structural word are accepted) with at least three words of meaning, or, in any
+/// wording, by an assumption that names the term as a whole word with at least three other words; the label is
+/// not required, and the line may cite the file that defines it. For an ambiguous name the error asks the line
+/// to say which recorded sense applies and to cite `docs/ontology.toml`. The error names the terms and the
+/// repair. This check now refuses fewer readings than it did: it no longer refuses for wording, and it refuses
+/// only a reading that never mentions the term, with three other words, in an assumption. It cannot tell a
+/// definition from another sentence that names the term, and a `Term rung:` line defines only rung. Limits:
+/// quoted mentions, terms outside the list (milestone, glossary, and every ontology term not in the
+/// ambiguous-name list) and the sense of an ambiguous name are not covered: the check forces a restatement of
+/// the name but cannot verify that the restatement matches the recorded senses, so a line that names one of
+/// two senses passes. Terms the repository defines (ladder, rung) are refused until the reading names them
+/// again with a meaning, and so are plain technical uses of tier (priority tiers) and layer (a caching layer).
+/// A proposed request read before this check whose plain prose uses a term is held until a person runs
+/// `athena go`: [`crate::steward::queued_work`] re-checks its stored reading and leaves it out of the queue.
 pub fn check_defined_terms(reading: &Reading, request: &str) -> Result<()> {
     if reading.capability.is_none() || reading.question.is_some() || reading.deliverables.is_empty()
     {
@@ -291,8 +340,9 @@ pub fn check_defined_terms(reading: &Reading, request: &str) -> Result<()> {
         "the reading was refused because the request uses {} as a structural term or an ambiguous name but the \
          reading does not define {}, so the work would be built on a guess at what it means. Repair: add an \
          assumption that starts `Term {first}:` (one per term) saying what the term means in this job, in at \
-         least three words, and cite the file that defines it if there is one; for an ambiguous name say which \
-         of its recorded senses applies and cite docs/ontology.toml; a quoted or cited mention needs no \
+         least three words, or any assumption, in any wording, that names the term and says what it means in \
+         at least three other words; cite the file that defines it if there is one; for an ambiguous name say \
+         which of its recorded senses applies and cite docs/ontology.toml; a quoted or cited mention needs no \
          definition",
         undefined.join(" and "),
         if undefined.len() == 1 { "it" } else { "them" }

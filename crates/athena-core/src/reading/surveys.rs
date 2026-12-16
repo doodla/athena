@@ -113,13 +113,14 @@ pub fn check_criteria_evidence(reading: &Reading) -> Result<()> {
     )
 }
 
-/// The `Code survey:` assumptions of a reading: those whose trimmed text starts with that label, in any case.
-pub(super) fn code_surveys(reading: &Reading) -> Vec<&str> {
+/// The assumptions of a reading that name a path under `crates/`, trimmed, in any wording: a `Code survey:`
+/// label is not needed.
+pub(super) fn crate_path_assumptions(reading: &Reading) -> Vec<&str> {
     reading
         .assumptions
         .iter()
         .map(|a| a.trim())
-        .filter(|a| a.to_lowercase().starts_with("code survey:"))
+        .filter(|a| names_crates_path(a))
         .collect()
 }
 
@@ -174,10 +175,11 @@ pub(super) fn names_record_evidence(survey: &str) -> bool {
         })
 }
 
-/// Refuses a reading that changes code or tests with a behavior criterion and carries no code survey: an
-/// assumption that starts `Code survey:` and names a `crates/` path. A reading that also adds a record or data
-/// file under `crates/` (or changes a `records.rs`) must have a survey that names `check_record_file`,
-/// `AnyRecord`, or a round-trip test.
+/// Refuses a reading that changes code or tests with a behavior criterion and carries no code survey: no
+/// assumption, in any wording, that names a `crates/` path. A `Code survey:` label is the usual form and is
+/// still accepted, but it is not required. A reading that also adds a record or data file under `crates/` (or
+/// changes a `records.rs`) must have an assumption that names `check_record_file`, `AnyRecord`, or a round-trip
+/// test.
 ///
 /// Root cause this check removes: the reading stage designs storage, override and test seams from a general
 /// idea of the feature, without surveying what the records validation accepts or where resolution and probing
@@ -191,26 +193,24 @@ pub(super) fn names_record_evidence(survey: &str) -> bool {
 /// at least one criterion is a behavior criterion. A docs reading, a decline, a question and a reading with
 /// only content criteria need no survey.
 ///
-/// This check refuses more readings; the higher refusal rate is intended. A replay of accepted readings
-/// (`replay`) holds a job that newly refuses more than 10% unless the job's criteria declare a share, as
-/// "expected N% of newly refused readings", and give a reason when it is above 25%.
+/// This check now refuses fewer readings: it no longer refuses a reading for lacking the `Code survey:` label,
+/// and it declares no share of newly refused readings. What is left is a floor, not a proof: it refuses only a
+/// reading with no assumption that names a `crates/` path (or, for a record or data file, none that names the
+/// evidence). It cannot tell a survey from another sentence that names a `crates/` path.
 ///
 /// The error names the missing survey or the missing evidence and tells the reader what to write.
 pub fn check_code_survey(reading: &Reading) -> Result<()> {
     if !changes_code_with_behavior_criterion(reading) {
         return Ok(());
     }
-    let surveys: Vec<&str> = code_surveys(reading)
-        .into_iter()
-        .filter(|s| names_crates_path(s))
-        .collect();
-    if surveys.is_empty() {
+    if crate_path_assumptions(reading).is_empty() {
         bail!(
-            "the reading was refused because it changes {} with a behavior criterion but has no `Code survey:` \
-             assumption that names a crates/ path; the criteria were designed from a general idea of the feature \
-             and not from the code. Read the code, then add an assumption that starts `Code survey:` and names \
-             the crates/ paths you read: the entry point and the order of resolution and probing, what the \
-             records validation allow-list accepts, and how the property is measured directly",
+            "the reading was refused because it changes {} with a behavior criterion but no assumption names a \
+             crates/ path; the criteria were designed from a general idea of the feature and not from the code. \
+             Read the code, then add an assumption (`Code survey:` is the usual form, but any wording that names \
+             the crates/ paths you read is accepted) that names them: the entry point and the order of resolution \
+             and probing, what the records validation allow-list accepts, and how the property is measured \
+             directly",
             reading.class_of_work
         );
     }
@@ -220,10 +220,10 @@ pub fn check_code_survey(reading: &Reading) -> Result<()> {
         .filter(|d| is_record_or_data_deliverable(d))
         .map(|d| d.path.as_str())
         .collect();
-    if !new_records.is_empty() && !surveys.iter().any(|s| names_record_evidence(s)) {
+    if !new_records.is_empty() && !reading.assumptions.iter().any(|a| names_record_evidence(a)) {
         bail!(
-            "the reading was refused because it adds or changes a record or data file ({}) but its `Code survey:` \
-             assumption does not name what accepts it; name `check_record_file`, `AnyRecord` or a round-trip test \
+            "the reading was refused because it adds or changes a record or data file ({}) but no assumption \
+             names what accepts it; in any assumption name `check_record_file`, `AnyRecord` or a round-trip test \
              by its function name or path, as read in the records validation, not the word allow-list alone",
             new_records.join(", ")
         );
