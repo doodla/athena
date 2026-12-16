@@ -2,7 +2,8 @@
 //!
 //! It holds what lives on one machine while work runs: snapshots, live copies of records not yet
 //! committed, partial usage of running invocations, the process-group registry, locks, the kill switch,
-//! and per-job build directories. Once a job's records are committed, nothing here matters.
+//! per-job build directories, and the log of each detached worker (`workers/<job>.log`). Once a job's records
+//! are committed, nothing here matters.
 
 use anyhow::{Context, Result};
 use athena_agent::procs::Registry;
@@ -32,6 +33,12 @@ impl Stage {
         }
     }
 }
+
+/// The line a detached worker writes first to its log, then its pid and session: `athena worker: pid P, session S`.
+pub const WORKER_START: &str = "athena worker: pid ";
+
+/// The line a detached worker writes last to its log, then its exit code: `athena worker: ended, exit code N`.
+pub const WORKER_END: &str = "athena worker: ended, exit code ";
 
 /// The file name of the in-flight table in the state directory.
 pub const IN_FLIGHT_FILE: &str = "in-flight.json";
@@ -179,6 +186,63 @@ impl StateDir {
             file.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         )
+    }
+
+    /// The log of the detached worker that runs `job`: `<root>/workers/<job>.log`. The command that starts the
+    /// worker opens it for append and the worker writes to it; [`worker_note`](StateDir::worker_note) reads
+    /// it. It lies outside the job's own directory, which closing removes, so it outlives the job's run.
+    pub fn worker_log(&self, job: &JobId) -> PathBuf {
+        self.root.join("workers").join(format!("{job}.log"))
+    }
+
+    /// What a detached worker says when it ended without dispatching `job`, for a status line: `worker ended,
+    /// exit code N: error: <last error line> (log PATH)`. It is `Some` only when the last worker marker in the
+    /// log is the end line ([`WORKER_END`]). No log, an unreadable log, a start line last (a worker that is
+    /// running, or was killed) and a log without a marker all give `None`. It reads the last 64 KiB and never
+    /// fails, so a status listing cannot fail because of a log.
+    pub fn worker_note(&self, job: &JobId) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        const TAIL: u64 = 64 * 1024;
+        let path = self.worker_log(job);
+        let mut file = File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let cut = len > TAIL;
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines();
+        if cut {
+            // The cut can fall inside a line: drop that fragment.
+            lines.next();
+        }
+        let lines: Vec<&str> = lines.collect();
+        let marker = |line: &&str| line.starts_with(WORKER_START) || line.starts_with(WORKER_END);
+        let last = lines.iter().rposition(marker)?;
+        let code: String = lines[last]
+            .strip_prefix(WORKER_END)?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if code.is_empty() {
+            return None;
+        }
+        let begin = lines[..last]
+            .iter()
+            .rposition(|line| line.starts_with(WORKER_START))
+            .unwrap_or(0);
+        let error = lines[begin..last]
+            .iter()
+            .rev()
+            .find(|line| line.starts_with("error: "));
+        let error = error.map_or(String::new(), |line| {
+            let short: String = line.chars().take(160).collect();
+            format!(": {short}")
+        });
+        Some(format!(
+            "worker ended, exit code {code}{error} (log {})",
+            path.display()
+        ))
     }
 
     /// The stage the in-flight table last recorded for `job`, for a status line. It only reads: a missing
@@ -643,6 +707,103 @@ mod tests {
 
     fn blocks(path: &Path) -> u64 {
         std::fs::symlink_metadata(path).unwrap().blocks() * 512
+    }
+
+    fn write_log(state: &StateDir, text: &str) {
+        let path = state.worker_log(&job());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn worker_note_is_none_without_a_log_or_marker_and_while_a_worker_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().to_path_buf());
+        assert_eq!(state.worker_note(&job()), None, "no log");
+        write_log(&state, "");
+        assert_eq!(state.worker_note(&job()), None, "empty log");
+        write_log(&state, "some text\nerror: not a marker\n");
+        assert_eq!(state.worker_note(&job()), None, "no marker");
+        write_log(&state, "athena worker: pid 7, session 7\nerror: x\n");
+        assert_eq!(state.worker_note(&job()), None, "start line last");
+    }
+
+    #[test]
+    fn worker_note_reports_the_exit_code_the_last_error_and_the_log_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().to_path_buf());
+        write_log(
+            &state,
+            "athena worker: pid 7, session 7\nerror: first\nprogress\nerror: second\nathena worker: ended, exit code 1\n",
+        );
+        let note = state.worker_note(&job()).unwrap();
+        assert!(
+            note.starts_with("worker ended, exit code 1: error: second (log "),
+            "{note}"
+        );
+        assert!(note.contains("workers/20261023-181804-j42y.log"), "{note}");
+        write_log(
+            &state,
+            "athena worker: pid 7, session 7\nathena worker: ended, exit code 0\n",
+        );
+        let note = state.worker_note(&job()).unwrap();
+        assert!(
+            note.starts_with("worker ended, exit code 0 (log "),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn worker_note_ignores_an_error_of_an_earlier_run_and_a_newer_start_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().to_path_buf());
+        write_log(
+            &state,
+            "athena worker: pid 7, session 7\nerror: old\nathena worker: ended, exit code 1\nathena worker: pid 9, session 9\nathena worker: ended, exit code 2\n",
+        );
+        let note = state.worker_note(&job()).unwrap();
+        assert!(
+            note.starts_with("worker ended, exit code 2 (log "),
+            "{note}"
+        );
+        write_log(
+            &state,
+            "athena worker: pid 7, session 7\nathena worker: ended, exit code 1\nathena worker: pid 9, session 9\n",
+        );
+        assert_eq!(state.worker_note(&job()), None, "a newer start line");
+    }
+
+    #[test]
+    fn worker_note_cuts_a_long_error_and_reads_only_the_tail_of_a_large_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().to_path_buf());
+        let long = format!("error: {}", "x".repeat(400));
+        write_log(
+            &state,
+            &format!(
+                "athena worker: pid 7, session 7\n{long}\nathena worker: ended, exit code 1\n"
+            ),
+        );
+        let note = state.worker_note(&job()).unwrap();
+        let shown = note
+            .strip_prefix("worker ended, exit code 1: ")
+            .unwrap()
+            .split(" (log ")
+            .next()
+            .unwrap();
+        assert_eq!(shown.chars().count(), 160, "{note}");
+        let filler = "padding line\n".repeat(10_000);
+        write_log(
+            &state,
+            &format!(
+                "athena worker: pid 7, session 7\n{filler}athena worker: ended, exit code 3\n"
+            ),
+        );
+        let note = state.worker_note(&job()).unwrap();
+        assert!(
+            note.starts_with("worker ended, exit code 3 (log "),
+            "{note}"
+        );
     }
 
     #[test]

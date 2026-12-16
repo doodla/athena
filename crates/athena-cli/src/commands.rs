@@ -2,6 +2,7 @@
 //! command and calls these; each returns the exit code.
 
 use super::*;
+use std::path::Path;
 
 pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> Result<u8> {
     let athena = open(true)?;
@@ -680,4 +681,242 @@ pub(crate) fn start() -> Result<u8> {
         }
     );
     Ok(0)
+}
+
+/// The variable that marks a detached job worker: `user` or `flag`, the `AcceptedBy` the starting command
+/// recorded. `main` reads it only for the `go` subcommand, so a stray copy in a child's environment changes
+/// no other command.
+pub(crate) const WORKER_ENV: &str = "ATHENA_JOB_WORKER";
+
+static FOREGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WORKER: std::sync::OnceLock<AcceptedBy> = std::sync::OnceLock::new();
+
+/// Records the global `--foreground` flag, once, after the command line is parsed.
+pub(crate) fn set_foreground(on: bool) {
+    FOREGROUND.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the caller asked for the job to run in this process (`--foreground`).
+pub(crate) fn foreground() -> bool {
+    FOREGROUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Marks this process as a detached job worker that carries `accepted_by`.
+pub(crate) fn set_worker(accepted_by: AcceptedBy) {
+    let _ = WORKER.set(accepted_by);
+}
+
+/// The `AcceptedBy` of the starting command when this process is a detached job worker, else `None`.
+pub(crate) fn worker() -> Option<AcceptedBy> {
+    WORKER.get().copied()
+}
+
+/// The `AcceptedBy` a worker marker value names; any other value is no marker.
+pub(crate) fn parse_worker(value: &str) -> Option<AcceptedBy> {
+    match value {
+        "user" => Some(AcceptedBy::User),
+        "flag" => Some(AcceptedBy::Flag),
+        _ => None,
+    }
+}
+
+/// The marker value that carries `accepted_by` to a worker.
+fn worker_value(accepted_by: AcceptedBy) -> &'static str {
+    match accepted_by {
+        AcceptedBy::User => "user",
+        AcceptedBy::Flag => "flag",
+    }
+}
+
+/// The worker marker in this process's environment, if it parses.
+pub(crate) fn worker_marker() -> Option<AcceptedBy> {
+    std::env::var(WORKER_ENV)
+        .ok()
+        .and_then(|value| parse_worker(&value))
+}
+
+/// Whether a command that runs a proposed job hands it to a detached worker instead of running it here.
+/// It does unless the caller asked for the foreground, wants one `--json` value (which holds the final
+/// state, and a detached start has none), is itself a worker (which must not detach again), or runs under the
+/// nested marker without a persistent scratch directory (every process gets its own throwaway copy of the
+/// state, so a second process would not see the job).
+pub(crate) fn detach_wanted(
+    foreground: bool,
+    json: bool,
+    in_worker: bool,
+    nested: bool,
+    scratch_dir_set: bool,
+) -> bool {
+    !foreground && !json && !in_worker && (!nested || scratch_dir_set)
+}
+
+/// The binary a worker is started from. On Linux that is the running image (`/proc/self/exe`): the path
+/// `current_exe` reports ends in ` (deleted)` when a rebuild replaced the file during a long read, and cannot
+/// be run. Elsewhere it is `athena_bin` if it exists, else the installed binary.
+pub(crate) fn worker_binary(
+    athena_bin: &Path,
+    is_linux: bool,
+    athena_bin_exists: bool,
+    installed: &Path,
+) -> PathBuf {
+    if is_linux {
+        PathBuf::from("/proc/self/exe")
+    } else if athena_bin_exists {
+        athena_bin.to_path_buf()
+    } else {
+        installed.to_path_buf()
+    }
+}
+
+/// The name the worker shows as its own (`argv[0]`): the file name of `athena_bin`, without the
+/// ` (deleted)` that Linux adds to a replaced file.
+pub(crate) fn worker_arg0(athena_bin: &Path) -> String {
+    let name = athena_bin.file_name().map_or_else(
+        || "athena".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    name.strip_suffix(" (deleted)").unwrap_or(&name).to_string()
+}
+
+/// Makes this process the leader of a new session, so a hangup or a signal sent to the caller's session or
+/// process group does not reach it.
+pub(crate) fn become_session_leader() -> Result<u32> {
+    let pid = rustix::process::setsid().map_err(|e| anyhow::anyhow!("setsid failed: {e}"))?;
+    Ok(pid.as_raw_nonzero().get() as u32)
+}
+
+/// The session id of this process.
+pub(crate) fn session_id() -> Option<u32> {
+    rustix::process::getsid(None)
+        .ok()
+        .map(|pid| pid.as_raw_nonzero().get() as u32)
+}
+
+/// Starts `binary` with `args` in `cwd` as a detached job worker and returns its pid. The worker has no
+/// input; its output is appended to `log`; it carries `accepted_by` in [`WORKER_ENV`]. It is not made a
+/// group leader here: it calls `setsid` itself first thing, which a group leader cannot. This returns only
+/// once `getsid(pid) == pid`, so no signal to the caller's group can still reach the worker. A child that
+/// ends first, or no session within ten seconds, is killed and reaped and gives an error, with nothing
+/// dispatched.
+pub(crate) fn spawn_worker(
+    binary: &Path,
+    arg0: &str,
+    args: &[String],
+    cwd: &Path,
+    log: &Path,
+    accepted_by: AcceptedBy,
+) -> Result<u32> {
+    use anyhow::Context;
+    use std::os::unix::process::CommandExt;
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .with_context(|| format!("opening {}", log.display()))?;
+    let err = out.try_clone()?;
+    let mut child = std::process::Command::new(binary)
+        .arg0(arg0)
+        .args(args)
+        .current_dir(cwd)
+        .env(WORKER_ENV, worker_value(accepted_by))
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "starting the worker from {} (run with --foreground to run the job here)",
+                binary.display()
+            )
+        })?;
+    let pid = child.id();
+    let target = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let failure = loop {
+        if let Some(status) = child.try_wait()? {
+            break format!("the worker ended at once ({status})");
+        }
+        match target.map(|t| rustix::process::getsid(Some(t))) {
+            Some(Ok(sid)) if sid.as_raw_nonzero().get() as u32 == pid => return Ok(pid),
+            // Another session's leader cannot be asked on some systems; the worker is then past its setsid.
+            Some(Err(rustix::io::Errno::PERM)) => return Ok(pid),
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            break "the worker did not start its own session within 10 seconds".to_string();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!(
+        "{failure}; see {} (run with --foreground to run the job here)",
+        log.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detach_wanted_table() {
+        // (foreground, json, in_worker, nested, scratch_dir_set) -> detach
+        let cases = [
+            ((false, false, false, false, false), true),
+            ((true, false, false, false, false), false),
+            ((false, true, false, false, false), false),
+            ((false, false, true, false, false), false),
+            ((false, false, false, true, false), false),
+            ((false, false, false, true, true), true),
+            ((false, false, false, false, true), true),
+            ((true, false, false, true, true), false),
+            ((false, true, false, true, true), false),
+            ((false, false, true, true, true), false),
+        ];
+        for ((foreground, json, in_worker, nested, scratch), want) in cases {
+            assert_eq!(
+                detach_wanted(foreground, json, in_worker, nested, scratch),
+                want,
+                "foreground {foreground}, json {json}, in_worker {in_worker}, nested {nested}, scratch {scratch}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_marker_parses_user_and_flag_and_ignores_other_values() {
+        assert_eq!(parse_worker("user"), Some(AcceptedBy::User));
+        assert_eq!(parse_worker("flag"), Some(AcceptedBy::Flag));
+        for other in ["", "1", "true", "User", "yes", "user "] {
+            assert_eq!(parse_worker(other), None, "{other:?}");
+        }
+        for accepted_by in [AcceptedBy::User, AcceptedBy::Flag] {
+            assert_eq!(parse_worker(worker_value(accepted_by)), Some(accepted_by));
+        }
+    }
+
+    #[test]
+    fn worker_binary_prefers_proc_self_exe_on_linux_and_falls_back_elsewhere() {
+        let bin = Path::new("/opt/athena (deleted)");
+        let installed = Path::new("/home/x/bin/athena");
+        assert_eq!(
+            worker_binary(bin, true, false, installed),
+            PathBuf::from("/proc/self/exe")
+        );
+        assert_eq!(
+            worker_binary(bin, false, true, installed),
+            PathBuf::from(bin)
+        );
+        assert_eq!(
+            worker_binary(bin, false, false, installed),
+            PathBuf::from(installed)
+        );
+        assert_eq!(worker_arg0(bin), "athena");
+        assert_eq!(worker_arg0(Path::new("/x/athena")), "athena");
+    }
 }
