@@ -1,0 +1,48 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261216-054159-6nfs",
+  "at": "2026-12-16T05:41:59.247938867Z",
+  "trigger": "intervention",
+  "job": "20261216-034340-6mrx",
+  "intervention": "20261216-054150-a588",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "For the fifth landing in a row, the landing push to the person running Athena/next5 was refused with HTTP 403. The person running Athena pushed the landed commit by hand and reran setup.sh to rebuild. They then restarted the drain detached with its log, because the drain refused to start on a stale build.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": false,
+  "earlier_cases": [
+    "20261215-205351-b1xx",
+    "20261215-153708-4ptf"
+  ],
+  "decisions_matched": [],
+  "cause": "The landing treats its push as a last step with no recovery. It does not check beforehand that the credential can write to the working branch. It keeps no pending-push state and does not retry. It does not treat repeated 403s as a permission or grant problem. The 403 has now happened five times in a row and each was fixed by hand, so Athena's behavior never changed. After a refused push, the local branch and the installed build are left out of step with the remote. The drain's stale-build guard then refuses to start until the person running Athena rebuilds and restarts it.",
+  "other_causes": [
+    "The recorded landing is marked done even though only the local clone has the commit.",
+    "Setup and rebuild must be rerun by hand after a landing that changes Athena's own code, and the drain does not do this itself when the push fails.",
+    "The drain was restarted by hand as a detached process, so Athena does not track it."
+  ],
+  "open_hypotheses": [
+    "The 403 may come from an expired or missing write grant for the person running Athena/next5. The fields given do not show the credential or the host's response body.",
+    "The event does not say whether the local branch diverged this time, as in the two earlier cases of this class."
+  ],
+  "contradictions": [
+    "The event says the drain refused to start on a stale build. The earlier cases in this class instead stopped on a diverged branch or a pre-push hook refusal."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Make the landing push recoverable, in four parts. (1) Before landing, preflight that the credential can write to the working branch, and stop with a clear permission message if it cannot. (2) Rebuild the local branch only after the push succeeds. (3) Record the landing as pending-push until the push succeeds, and retry it. (4) After a refused push, or a landing that changes Athena's own code, rebuild and restart the drain itself, so the stale-build guard is not hit. Treat repeated 403s as a grant problem and surface it to the person running Athena.",
+  "proposed_request": "Make the landing push to the working branch safe to fail. Before a landing, check that the credential can push to the working branch. If it cannot, stop and say it is a permission problem, and do not mark the job landed. Rebuild the local branch on the merged commit only after the push succeeds. If a push is refused, keep the landing as pending-push, retry it, and show it in athena status. After a landing that changes Athena's own code, rebuild the installed binary and restart the drain so the stale-build guard does not stop it. Acceptance: (a) a test with a fake remote that refuses the push (403) shows the landing recorded as pending-push and the local branch not rebuilt; (b) a test shows the pending push lands once the remote accepts it; (c) a test shows that a repeated 403 gives a permission message to the person running Athena; (d) a test shows the drain continues after a self-landing with no stale-build refusal; (e) add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.139852,
+    "input_tokens": 2,
+    "output_tokens": 1370
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [
+    "20261215-093214-tntj",
+    "20261215-050305-e5fm"
+  ],
+  "from_jev": false
+}
