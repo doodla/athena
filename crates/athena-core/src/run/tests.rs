@@ -9413,6 +9413,45 @@ echo '--> src/x.rs:120:9' >&2"#
     }
 
     #[test]
+    fn baseline_reused_from_the_landed_candidates_run_when_the_base_is_a_keep_merge() {
+        // A landing resync ends the branch in a commit that keeps the pushed history and changes no file.
+        // The base of the next job is that commit, and its landing is the squash under it.
+        let run = ci_reuse_run_with(Some(GITHUB), MARKS_BASELINE_OUTSIDE, |git| {
+            let side = git
+                .commit_tree(
+                    &git.tree_of(&git.head().unwrap().unwrap()).unwrap(),
+                    &[],
+                    "pushed history",
+                    false,
+                )
+                .unwrap();
+            let squash = commit_landed_squash(git, &[PREVIOUS_JOB], None, false);
+            let keep = git.keep_ancestor(&squash, &side, false).unwrap();
+            assert_ne!(keep, squash);
+            git.run(["reset", "-q", "--hard", &keep]).unwrap();
+            CiReplies::new(CiReply::Green).only_for(
+                PREVIOUS_CANDIDATE,
+                &crate::gh::ci_branch(&JobId::parse(PREVIOUS_JOB).unwrap()),
+            )
+        });
+        let baseline = &run.baseline;
+        assert_eq!(
+            baseline.reused_from.as_deref(),
+            Some(CI_RUN_ADDRESS),
+            "{:#?}",
+            run.lines
+        );
+        assert_baseline_checks(baseline);
+        assert!(!run.baseline_ran, "the baseline checks ran locally");
+        let reads = run.baseline_reads();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert!(
+            reads[0].contains(&format!("head_sha={PREVIOUS_CANDIDATE}")),
+            "{reads:?}"
+        );
+    }
+
+    #[test]
     fn baseline_reused_from_the_default_branch_run_runs_nothing_locally() {
         let mut content = String::new();
         let run = ci_reuse_run_with(Some(GITHUB), MARKS_BASELINE_OUTSIDE, |git| {

@@ -1,0 +1,280 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261213-143714-p3ma",
+  "round": 1,
+  "at": "2026-12-16T05:51:49.893005138Z",
+  "invocation_seq": 3,
+  "approach": "Root cause: the commands that run a job (`approve-work --yes`, `retry --yes`, `ask --yes`, `accept-proposal --yes`, `go`) all end in `go_and_report` (crates/athena-cli/src/main.rs:946; reached from `commands::go` commands.rs:300-304, `show_proposal` main.rs:1015-1048 and `prompt_loop` main.rs:1006-1008). It calls `athena.go`, which runs the whole job (planner, producer, checks, verifier, landing) in the calling process. Nothing is printed first, so a person or agent who started a command named like an approval cannot tell that it holds a foreground call for minutes. A caller that kills the process at a time limit leaves the job `interrupted` (run/mod.rs:524-526). Fix at that shared entry: before `athena.go`, `go_and_report` calls a new `pre_run_notice(athena, job)`. It reads records at head, resolves the job, and only for a `Proposed` job whose latest reading has a capability (the one state in which `go_job` dispatches a whole job, run/mod.rs:488-496) builds the text with a new pure `display::run_notice(job, pid, &Quantiles)`. It prints that text to stderr with `eprintln!`, the channel main.rs:594-601 reserves for progress so `--json` stdout stays clean. The notice says: this command runs the whole job in this process, in the foreground, until it ends; an estimate (the reading's `forecasts.reader.wall_time_s` p50 and p90, \"dispatch to the final verdict\" per records.rs:959, labelled an estimate that can run longer); the process id; the liveness checks (`athena status` lists the job as `running`, or `interrupted` if the process died, status.rs:1100-1105 and 1157-1162; `kill -0 <pid>`); and that a caller which stops a foreground command at a time limit also stops the job (`athena retry <job>` resumes it; run `athena go <job>` under `nohup` or `setsid` to keep it past such a limit). The peek is best effort: any failure gives no notice. No exit, error or refusal is added. The new test target needs a line in xtask/shard-timings.txt (mirror rule `TimingUnits`, mirrors.rs:119 and 1064-1067; ci_shards.rs:411-421), which round 1 missed and which would fail `cargo test --locked`.",
+  "decisions": [
+    {
+      "choice": "Print the notice in `go_and_report`, the one function every job-running command shares, from a read-only peek at records before `athena.go`.",
+      "reason": "The fault starts where a run begins with no statement of what it will do. Every present and future caller of `go_and_report` (commands.rs:303, main.rs:1007, main.rs:1027) gets the notice, and `drain` (drain.rs:4909 calls `athena.go` directly) is untouched. The peek is needed because `go_job` (run/mod.rs:479-502) only reads a Queued job and only retries the landing of a Blocked one; printing unconditionally would claim a whole-job run that does not happen. Declined, Dispatched and Closed jobs only bail (run/mod.rs:503-528), so they get no notice either.",
+      "rejected": [
+        {
+          "option": "Print in each command (`commands::go`, `show_proposal`, approve-work, retry)",
+          "why": "That fixes the instance; a new command that runs a job would repeat the failure."
+        },
+        {
+          "option": "Print from a `StageSink` when `Stage::Producer` is entered (run/producer.rs)",
+          "why": "Planner and critic run before that stage, so the notice would come after minutes of silent work, and the sink has no access to the reading's forecast."
+        },
+        {
+          "option": "Print inside core `go_job` through `ui.line`",
+          "why": "`drain` also calls `athena.go` (drain.rs:4909), so its output would change; the accepted reading and the deliverables fix the change at `go_and_report`, in crates/athena-cli."
+        },
+        {
+          "option": "Detach by default, require `--run`, or refuse a foreground start",
+          "why": "Out of scope. Athena cannot see a caller's time limit, so a refusal could not work. Giving the information is preferred, so no refusal rule is added and no refusal-rate figure applies (0% of past readings are refused; no parser, stem list, stop list or reading check changes, so no refusal_corpus case maps to this change)."
+        }
+      ]
+    },
+    {
+      "choice": "Take the estimate from the job's latest reading: `reading.forecasts.reader.wall_time_s` p50 and p90, formatted with the existing `display::duration` (display.rs:336).",
+      "reason": "Documented meaning: `Totals.wall_time_execution` is \"From dispatch to the final verdict: what `wall_time_s` forecasts\" (records.rs:959), and `display::finished` already prints the same field after the run as `predicted` (display.rs:962-968). It is the only duration known before the run, it is always present (`Forecast.wall_time_s` is a non-optional `Quantiles`, records.rs:346, with 0 < p10 <= p50 <= p90 enforced at records.rs:303), and `check_reading_size` keeps p50 under the producer and verifier timeouts (reading.rs:383-402). The field's meaning matches the need, so no new field is added.",
+      "rejected": [
+        {
+          "option": "Omit the estimate",
+          "why": "The failing reports named the missing duration as part of the cause."
+        },
+        {
+          "option": "Compute a new estimate from past jobs",
+          "why": "A new measure from records would need a records demonstration; the reading's forecast already exists."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow `go_and_report` and the new helper `pre_run_notice`, one line each (see reason).",
+      "reason": "success: `athena.go` returns Finished, handled at main.rs:961-977 as before; exit code `finished_code` (main.rs:932-934, 0 landed else 2); the job is closed by core and read next by `athena status`; the notice was printed first.\nreread: `GoResult::Reread` (main.rs:948-960) unchanged, returns Ok(2) or `prompt_loop`; a notice can precede it only when a configuration change forces a new reading inside `dispatch` (run/mod.rs:100-111); rare, listed under risks.\nfail: `athena.go` returns Err, propagated by `?` at main.rs:947, unchanged. Producer sites in `go_job`: refuse_if_stopped (run/mod.rs:468), head/load/resolve (470-472), job lock (475-477), Declined (503-508), running (510-511), disk or slot hold (513-521), interrupted (524-526), closed (528), plus dispatch refusals such as the low-disk text asserted at binary.rs:177-181. Only 468, 475-477 and the dispatch refusals can follow a notice (the job was Proposed); the others see a non-Proposed job and print none. The job state after an error is what it was before.\nerror in the new peek: `athena.head()`, `Records::load`, `resolve` or a missing job or reading each give `None` from `pre_run_notice`; nothing is printed and `go` then raises the same error itself; the helper returns `Option`, never a `Result`, and `go_and_report` gains no `?`, `return` or `bail!`.\nhold: a disk or slot hold surfaces as an Err from `go` (run/mod.rs:513-521) for a Dispatched job, so no notice; a Proposed job refused by the disk guard prints the notice then the error, as for fail.\ninterrupt: a time limit or SIGTERM kills the process after the notice; the job stays Dispatched with no registry entry, which `athena status` shows as `interrupted` (status.rs:1103) and `athena retry` resumes (run/mod.rs:524-526; reading.rs:1290-1304); nothing new is written.",
+      "rejected": []
+    },
+    {
+      "choice": "Test seam: run the built `athena` binary under the existing nested marker (`ATHENA_NESTED` plus a persistent `ATHENA_SCRATCH_DIR`), which makes `wiring::open` use `FakeAgentDriver::deterministic()` in a scratch copy of the working tree (wiring.rs:180-201, nested.rs:23-94). Fixtures: `Fixture::new()` (common/mod.rs:127); a seeded steward work item copied from work_decisions.rs:26-79; a failed job built in process with `fx.athena(Scenario { edits: vec![], ..Scenario::default() }.script())` then `athena.go` (retry.rs:1044-1058, common/mod.rs:179), whose records are committed to the fixture so the nested copy sees them.",
+      "reason": "It drives the production entry point with no model call, as `nested_ask_and_go` does (binary.rs:195-239). The notice logic is not in the double: the fake only supplies the reading (forecast p50 5s, p90 60s, fake.rs:320) and the agents. The deterministic reader already handles retry briefs (fake.rs:239-291), so a nested `retry` of a failed job reads and runs. `retry` needs a job in a rejected, failed, timed out, stale or interrupted state (reading.rs:1320), hence the in-process failed job.",
+      "rejected": [
+        {
+          "option": "Unit-test only `display::run_notice`",
+          "why": "It would pass even if `go_and_report` never called it; the unit test stays only as a secondary check of the wording."
+        },
+        {
+          "option": "Put the new tests into an existing test target such as tests/drain.rs to avoid a new timings line",
+          "why": "The accepted reading lists tests/run_notice.rs as a deliverable, and drain.rs is a 427 KB file about drain; a separate target plus one timings line is the documented way (decisions.md D158)."
+        }
+      ]
+    },
+    {
+      "choice": "Add `athena-cli --test run_notice <seconds>` to xtask/shard-timings.txt.",
+      "reason": "Every `crates/*/tests/*.rs` unit must have a line there: rule `TimingUnits` (crates/athena-core/src/mirrors.rs:105-119, 1064-1067, run by `cargo test -p athena-cli --test mirrors`) and `checked_in_timings_cover_every_workspace_test_unit` (xtask/tests/ci_shards.rs:411-421). Without it `cargo test --locked` fails. Past commits that added a test file changed this file too (HISTORY.txt lines 245-368). The file is not governance (admission.rs:36-68), so it only widens the listed scope by a data line; the value is an estimate, as the file's header says.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Add `pre_run_notice(athena, job) -> Option<String>` (peek at records: head, `Records::load`, `resolve`, Proposed state and a capability reading) and call it at the top of `go_and_report` before `athena.go`, printing with `eprintln!`. Add the `athena_core::store::{JobState, Records}` import.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Add the pure `run_notice(job, pid, &Quantiles) -> String` text builder using `duration`, and a unit test of its wording in the existing tests module.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/run_notice.rs",
+      "action": "create",
+      "purpose": "Binary tests under the nested marker: notice on stderr before the run for approve-work --yes, retry --yes, go and ask --yes; --json stdout stays one JSON value; no notice and the same error for an unknown or already-closed job.",
+      "governance": false,
+      "exists": false
+    },
+    {
+      "path": "xtask/shard-timings.txt",
+      "action": "modify",
+      "purpose": "Add the line `athena-cli --test run_notice 25.00` (an estimate) between the `review` and `slot_exec` lines, which the TimingUnits mirror rule and ci_shards.rs:411-421 require for a new test target.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an entry under [Unreleased] / Added naming the root cause, the fix point, the stderr-only choice, what is not done, the limits and the tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read `Quantiles` accessors (crates/athena-data/src/records.rs:298-319) and `display::duration` (display.rs:336). Add `pub fn run_notice(job: &str, pid: u32, wall_time: &Quantiles) -> String` to display.rs: a few plain lines covering (1) `athena` runs the whole job here, in this process, in the foreground, until it ends; (2) the estimate, with p50 and p90 from the reading's forecast through `duration`, labelled an estimate that can run longer, covering dispatch to the final verdict; (3) the pid; (4) liveness: `athena status` lists the job as `running` (`interrupted` if the process died) and `kill -0 <pid>`; (5) a caller that stops a foreground command at a time limit also stops the job, `athena retry <job>` resumes an interrupted job, and `athena go <job>` under `nohup` or `setsid` keeps a job past such a limit. Use no person or machine names. Add a unit test in the existing tests module of display.rs asserting each of those substrings and `5s` and `1m` for Quantiles 1, 5, 60.",
+    "In main.rs add the import `use athena_core::store::{JobState, Records};` and `fn pre_run_notice(athena: &Athena, job: &str) -> Option<String>`: `athena.head().ok()?`, `Records::load(&athena.git, &head).ok()?`, `records.resolve(job).ok()?`, `records.jobs.get(id.as_str())?`, `latest_reading()?`; return Some only when `record.state() == JobState::Proposed` and the reading has `capability.is_some()` (the dispatch condition at run/mod.rs:488-490), building the text from `std::process::id()` and `&reading.forecasts.reader.wall_time_s`. The helper returns Option only, with no `Result`, `bail!` or `return Err`.",
+    "At the top of `go_and_report` (main.rs:946), before `athena.go`, add `if let Some(text) = pre_run_notice(athena, job) { eprintln!(\"{text}\"); }` and change nothing else in the function; do not touch drain.rs, commands.rs, core or any other command.",
+    "Create crates/athena-cli/tests/run_notice.rs (`mod common; use common::*;`). Add a helper running `CARGO_BIN_EXE_athena` with `current_dir(fx.root())`, `ATHENA_NESTED`, a persistent `ATHENA_SCRATCH_DIR`, `env_remove(\"CI\")` and null stdin. Add fixtures: the seeded work item (copy `commit`, `work_item`, `seeded` from work_decisions.rs:26-79); a failed job (retry.rs:1044-1058: `fx.athena(Scenario { edits: vec![], ..Scenario::default() }.script())`, ask, go, assert Failed); and the nested `ask` then `go` flow (binary.rs:195-239). Write tests for approve-work --yes, retry --yes, go and ask --yes asserting the notice text, `5s`, `1m`, a pid, `athena status` and `kill -0` on stderr, positioned before the first `candidate ` line. Write the `--json` tests (go --json, approve-work --yes --json): stdout parses as one JSON value with `job` and `state`, holds no notice text, and stderr holds it. Write the negative test: `go` on an unknown id and on the landed job gives a non-zero exit, the core's existing error text, and no notice.",
+    "Add `athena-cli --test run_notice 25.00` to xtask/shard-timings.txt between the `review` and `slot_exec` lines.",
+    "Add the CHANGELOG.md bullet under `## [Unreleased]` / `### Added` (CHANGELOG.md:8-12) in the style of the neighbouring entries: request, root cause, fix point (`go_and_report`, the shared run entry), what is printed and that it goes to stderr, what is not done (no detach, no `--run`, no refusal; 0% of past readings newly refused), limits (an estimate from the reading's forecast; no detection of a caller's time limit; a config-forced reread can print a notice then reread), and the tests including the timings line.",
+    "Run `cargo fmt --all`, then `cargo test -p athena-cli --test run_notice`, `cargo test -p athena-cli --lib`, `cargo test -p athena-cli --test binary`, `cargo test -p athena-cli --test mirrors`, `cargo test -p xtask --test ci_shards`, `cargo test -p xtask --test policy`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Edit tests/drain.rs only if a failing assertion there needs it."
+  ],
+  "risks": [
+    {
+      "risk": "A nested `retry` or `approve-work` cannot be built in the fixture (the failed job or the work item is not visible in the scratch copy, or the fake reading is refused).",
+      "mitigation": "The scratch copy is a one-commit copy of the working-tree files, committed and uncommitted (nested.rs:23-94), so records written into `fx.root()` and committed are copied. The fixtures follow retry.rs:1044-1058 and work_decisions.rs:26-79, both of which commit their records to the fixture. The deterministic reader handles retry briefs (fake.rs:239-291). The producer runs `cargo test -p athena-cli --test run_notice` after step 3 and, if the nested step refuses, reads the printed error and adjusts the fixture; the assertion on the notice is not weakened."
+    },
+    {
+      "risk": "A notice is printed and the job is then only reread, because a configuration change forced a new reading inside `dispatch` (run/mod.rs:100-111), or refused by the kill switch, the job lock or the disk guard (run/mod.rs:468, 475-477; binary.rs:177-181).",
+      "mitigation": "These cases are rare and the error or reading text follows at once on the same stream. The notice describes what the command does when nothing stops it, and the helper prints only for a Proposed job with a capability. The limit is stated in the CHANGELOG entry."
+    },
+    {
+      "risk": "The forecast is wrong, so the stated time misleads.",
+      "mitigation": "The text labels the figure an estimate from the reading's forecast, gives p90 beside p50, and says the run can take longer. The p50 is bounded by `check_reading_size` (reading.rs:383-402)."
+    },
+    {
+      "risk": "The extra `Records::load` before `go` costs time on a large records branch.",
+      "mitigation": "It is one read at head, the same read `go_job` makes at run/mod.rs:470-472; its cost is small next to a job run, and a failed peek prints no notice. It takes no lock."
+    },
+    {
+      "risk": "The new test target is missed by the shard timings or the boundary scan, so `cargo test --locked` fails in xtask or athena-cli tests.",
+      "mitigation": "Step 4 adds the timings line and step 6 runs `cargo test -p athena-cli --test mirrors`, `cargo test -p xtask --test ci_shards` and `cargo test -p xtask --test policy` before the full run."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "go_and_report prints a pre-run notice to stderr",
+      "dependent": "crates/athena-cli/src/commands.rs:300-304 (`commands::go`) calls `go_and_report` with AcceptedBy::User",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test run_notice (the ask-then-go case and the go --json case)",
+      "reason": null
+    },
+    {
+      "name": "go_and_report prints a pre-run notice to stderr",
+      "dependent": "crates/athena-cli/src/main.rs:1015-1048 (`show_proposal` with `--yes`), reached from commands.rs:22 (ask), commands.rs:33 (retry), main.rs:1070-1074 (accept-proposal) and main.rs:1076-1080 (approve-work)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test run_notice (approve-work, retry and ask --yes cases; accept-proposal shares `show_proposal`)",
+      "reason": null
+    },
+    {
+      "name": "go_and_report prints a pre-run notice to stderr",
+      "dependent": "crates/athena-cli/src/main.rs:982-1011 (`prompt_loop`, Enter at the prompt) calls `go_and_report` with AcceptedBy::User",
+      "kind": "code",
+      "test": null,
+      "reason": "It shares the changed function and gets the same stderr notice; the prompt and reading text go to stdout, so the interactive display is unchanged. It needs a terminal on stdin and stdout (main.rs:951, 1040), so no test drives it."
+    },
+    {
+      "name": "go_and_report prints a pre-run notice to stderr",
+      "dependent": "crates/athena-cli/src/drain.rs:4909 (`self.athena.go(job, AcceptedBy::Flag, self.ui)`), the only other non-test caller of `Athena::go`",
+      "kind": "code",
+      "test": null,
+      "reason": "The drain never calls `go_and_report`, and core `go` is unchanged, so a drain's output is the same; a drain is itself tracked by `drain-status` (display.rs:1995)."
+    },
+    {
+      "name": "extra stderr lines from `go`",
+      "dependent": "crates/athena-cli/tests/binary.rs:149-239 (nested `go`, exit codes, low-disk refusal), which read stderr",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test binary (assertions use `contains` and exit codes; stdout is unchanged)",
+      "reason": null
+    },
+    {
+      "name": "stdout JSON shape of the job-running commands",
+      "dependent": "Scripts and agents that parse stdout of `go --json`, `ask --yes --json`, `retry --yes --json` and `approve-work --yes --json` (main.rs:961-977)",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli --test run_notice (the --json cases parse stdout as one JSON value)",
+      "reason": null
+    },
+    {
+      "name": "liveness command named in the notice",
+      "dependent": "crates/athena-core/src/status.rs:1096-1105 and 1122-1165 (`running`, `state_name`, `scan_jobs`), which back the liveness command `athena status` named in the notice, and run/mod.rs:509-527",
+      "kind": "code",
+      "test": null,
+      "reason": "The notice only names `athena status` and `kill -0 <pid>`; both exist and read the registry and records; nothing in them changes."
+    },
+    {
+      "name": "records read before `go`",
+      "dependent": "crates/athena-core/src/store.rs:56-155 (`JobState`, `latest_reading`, `state`) and store.rs:558 (`resolve`), read by the new peek via `Records::load`",
+      "kind": "code",
+      "test": null,
+      "reason": "The peek is read-only: it takes no lock, writes no record and makes no commit. `go_job` takes the job lock after its own load (run/mod.rs:470-478), so the peek cannot hold it. Its errors are swallowed."
+    },
+    {
+      "name": "a line for the new test unit `athena-cli --test run_notice`",
+      "dependent": "xtask/shard-timings.txt, read by rule `TimingUnits` (crates/athena-core/src/mirrors.rs:105-119, 1064-1067), by xtask/tests/ci_shards.rs:411-421 and by the splitter xtask/src/shard.rs:155-182",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test mirrors and cargo test -p xtask --test ci_shards (both fail without the line, pass with it)",
+      "reason": null
+    },
+    {
+      "name": "wording of the notice and the new files",
+      "dependent": "Boundary scan over tracked files, `boundary_words()` in xtask/tests/policy.rs, which reads the new notice text, the test file and the CHANGELOG entry",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test policy (the notice names no person or machine, only `athena`, `nohup`, `setsid`, `kill -0`)",
+      "reason": null
+    },
+    {
+      "name": "prompt token budgets",
+      "dependent": "docs/system-facts.md budget lines and the always-loaded prompt sets (crates/athena-context/prompts/*.md), checked by `system_facts_budgets_match_computed` (crates/athena-cli/tests/budgets.rs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No prompt, brief or system-facts file changes, so every `budget` line is unaffected."
+    },
+    {
+      "name": "refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the reading checks",
+      "kind": "rule",
+      "test": null,
+      "reason": "No parser, stem list, stop list or reading check changes and no refusal is added, so no corpus case maps to the change."
+    },
+    {
+      "name": "tests that assert the stderr of job-running commands",
+      "dependent": "crates/athena-cli/tests/drain.rs (a listed deliverable) and other tests that run `go`, `retry` or `approve-work`",
+      "kind": "code",
+      "test": null,
+      "reason": "A search of tests/ found binary runs in drain.rs only for `drain --help`, `priority --help`, `hold --help` and the `athena_cli_run` helper (drain.rs:2540-2584, 8519-8533, 8633, 11060), none of which call `go_and_report`; in-process tests call `Athena::go`, which is unchanged. No edit to drain.rs is planned; it is changed only if the final `cargo test -p athena-cli` run shows a failing assertion."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The only call of the notice is at the top of `go_and_report` (main.rs:946), before `athena.go`; `commands::go`, `show_proposal`, `prompt_loop` and the approve-work, retry and ask arms contain no notice code. The CHANGELOG entry states the cause in its own sentence: job-running commands start a whole job with no pre-run statement of what happens or how long it takes.",
+      "command": "git diff -- crates/athena-cli/src/main.rs CHANGELOG.md",
+      "observes": "One call site in `go_and_report`, no per-command printing, and an entry in CHANGELOG.md that names the root cause and the shared fix point.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "New tests in crates/athena-cli/tests/run_notice.rs (`mod common; use common::*;`). A helper runs `CARGO_BIN_EXE_athena` with `current_dir(fx.root())`, `ATHENA_NESTED`, a persistent `ATHENA_SCRATCH_DIR` (tempdir), `env_remove(\"CI\")` and null stdin. Cases: (a) `approve-work <ITEM> --yes` on the seeded work item; (b) `retry <failed job> --yes` on the in-process failed job; (c) `ask <request>` then `go <job>`; (d) `ask <request> --yes`. Each asserts on stderr: the whole-job-in-this-process wording, `estimate` with `5s` and `1m` (the fake reading's p50 and p90 through `display::duration`), `pid ` followed by digits, `athena status` and `kill -0`; and that the notice's position is before the first later progress line `candidate ` (candidate.rs:208) in the same stderr, so it comes before the job starts. A negative case runs `go` on an unknown id and on the already-landed job: stderr has no notice and the core's existing error text (`already closed`) still appears with a non-zero exit.",
+      "command": "cargo test -p athena-cli --test run_notice",
+      "observes": "Each of the four runs shows the notice on stderr ahead of the run's progress lines, with the exit code the command had before; the negative runs show no notice and the same errors.",
+      "fails_without": "On the base tree `go_and_report` prints nothing before `athena.go`, so stderr lacks the whole-job text, the estimate, the pid and the `athena status` liveness command, and every notice assertion fails (the failure message prints the stderr).",
+      "seam": "Production entry point: the `athena` binary's `run` (main.rs:1050) into `commands::go`, `show_proposal` and `go_and_report` (main.rs:946). Preconditions: the job is Proposed with a capability reading, the kill switch is off. Fixture: `Fixture::new()` (common/mod.rs:127, exists), the seeded work item copied from work_decisions.rs:26-79, and a failed job built as in retry.rs:1044-1058 (all exist; step 3 copies them into run_notice.rs). Injection: env `ATHENA_NESTED` and `ATHENA_SCRATCH_DIR` select `FakeAgentDriver::deterministic()` in a scratch copy (wiring.rs:180-201, nested.rs:23-94; exists). Step 3 adds only the test file; step 2 adds the notice itself."
+    },
+    {
+      "criterion": 3,
+      "method": "In run_notice.rs, run `go <job> --json` (after a nested `ask`) and `approve-work <ITEM> --yes --json` through the same nested setup. Parse stdout with `serde_json::from_str` as one JSON value, check it holds the keys `job` and `state` that `go_and_report` prints (main.rs:963-972), assert stdout contains neither `estimate` nor the pid text, and assert stderr contains the notice.",
+      "command": "cargo test -p athena-cli --test run_notice",
+      "observes": "Stdout is exactly one valid JSON value with no notice text, and stderr holds the notice.",
+      "fails_without": "If the notice were printed with `println!`, `serde_json::from_str` of stdout would fail on both runs; if it were skipped on the `--json` path, or absent as on the base tree, the stderr assertion would fail.",
+      "seam": "Same binary, fixture and nested-driver injection as criterion 2 (exists: wiring.rs:180-201, nested.rs:23-94, common/mod.rs:127); the test file is added in step 3. Entry point: `go_and_report` with `json = true` (main.rs:946-972)."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff of `go_and_report` and `pre_run_notice`: the helper returns `Option<String>` (its `?` and `.ok()` apply to Option and swallow errors), the function body of `go_and_report` gains one `if let Some(text)` statement and no `?`, `return`, `bail!` or `Err`, and `athena.go` is still reached on every path. Then run `cargo test -p athena-cli --test binary` (the nested `go`, exit code and low-disk refusal tests at binary.rs:149-239 keep their outcomes) and the negative run_notice case of criterion 2.",
+      "command": "git diff -- crates/athena-cli/src/main.rs",
+      "observes": "No new `bail!`, `Err`, `return` or condition on the foreground start in the diff; the existing refusals and exit codes are unchanged and the unknown-job and closed-job runs print no notice.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff: a new bullet under `## [Unreleased]` / `### Added` (CHANGELOG.md:8-12) in the style of the neighbouring bullets. It names the request, the root cause, the fix point `go_and_report`, what is printed and that it goes to stderr, the limits (an estimate from the reading's forecast; no detection of a caller's time limit; a config-forced reread can print a notice then reread), that no refusal rule, detach or `--run` flag is added (0% of past readings newly refused), the timings line, and the tests.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "The entry is present, names the root cause, and states the stderr-only choice and the absence of a refusal rule.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run three separate whole commands on the final tree: `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked` (the argv of the `fmt`, `clippy` and `test` checks in athena.toml:94-109). The test run includes `athena-cli --test run_notice`, the `display` unit test of the notice wording, `athena-cli --test mirrors` (timings rule) and `xtask --test ci_shards`.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0; the run lists `run_notice` among the athena-cli test targets with every test passing.",
+      "fails_without": "On the base tree with the new test files but without the change, `cargo test --locked` fails: the run_notice binary tests find no notice on stderr and the display unit test calls `display::run_notice`, which does not exist. With the change but without the `athena-cli --test run_notice` line in xtask/shard-timings.txt, `cargo test --locked` fails in `checked_in_timings_cover_every_workspace_test_unit` (ci_shards.rs:411-421) and in the mirrors test. An unformatted file fails `cargo fmt --all --check`; an unused import (for example `Records` or `JobState` left unused) or a needless borrow fails clippy under `-D warnings`.",
+      "seam": "Production entry points are the three check commands themselves, the same argv Athena runs as checks (athena.toml:94-109; exists). No fake is involved in the commands; the tests they run use the nested-binary seam of criterion 2 (exists: wiring.rs:180-201, nested.rs:23-94). No step adds a seam; step 3 adds the test file and step 4 the timings line."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "cf2155d58f95a39962bc95c1ec9c1bbe0f599099225f02ffcd4e501392f15461"
+}

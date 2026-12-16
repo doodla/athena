@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261213-143714-p3ma",
+  "round": 1,
+  "at": "2026-12-16T05:53:58.026137887Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "xtask/shard-timings.txt is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, xtask/shard-timings.txt",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The notice informs only within the call that a time limit will kill; nothing changes at the point where the command is chosen.",
+      "evidence": "main.rs:46-52 (Retry help), 127-130 (ApproveWork help: 'Enter runs it'), 237 (Go help) say nothing about a whole job running in the foreground or its length. The plan's notice is printed by the same process the caller's time limit stops, so it helps the next action (resume, nohup), not the choice to start. Fix: Also add one sentence to the help of approve-work, retry, accept-proposal (their --yes) and go saying the command runs the whole job in this process until it ends and pointing to nohup/setsid; or state in CHANGELOG limits that the notice arrives after the call starts.",
+      "location": "Approach / Decision 1",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "With --yes, a reader model call runs before the notice, so a time limit can kill the call with no notice printed.",
+      "evidence": "main.rs:1076-1079 and commands.rs:22/33 call approve_work/retry/ask (which run the reader) before show_proposal reaches go_and_report at main.rs:1027. Fix: Either print a short notice at the start of these commands when --yes is given, or list this gap in the CHANGELOG limits.",
+      "location": "Risks / CHANGELOG step 6",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`go` on a Blocked job retries landing, which can wait up to 10 minutes for CI in the foreground, and gets no notice.",
+      "evidence": "run/mod.rs:483-487 (Blocked -> retry_landing); system facts: land waits up to 10 minutes for early CI. pre_run_notice returns None for non-Proposed jobs. Fix: Add a landing-specific notice for Blocked jobs, or name this case in the CHANGELOG limits.",
+      "location": "Decision 1 / Step 2",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A retry that resumes from a kept candidate does not run the whole job, so the 'whole job' wording and the dispatch-to-verdict estimate can overstate it.",
+      "evidence": "reading.rs:1321-1334: a resumable job 'resumes from it with no new planner or producer run'. Fix: Word the notice as 'runs the job to its end' and the estimate as an upper guide, or mention resumption in the limits.",
+      "location": "Step 1 notice wording",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'before the first candidate line' position check needs a defined fallback for runs that print no candidate line.",
+      "evidence": "candidate.rs:208 prints the line only once a candidate is built; a run refused earlier prints none. Fix: Assert that the notice comes before the job's first progress line after the reading, or require that a candidate line exists and fail with a clear message if it does not.",
+      "location": "Demonstration criterion 2",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The negative test should match the core's exact error strings so a changed message is caught.",
+      "evidence": "run/mod.rs:528 'job {id} is already closed ({})'; store.rs:558 resolve error for an unknown id. Fix: Assert the full 'already closed (landed)' text and the resolve error text verbatim.",
+      "location": "Step 4 negative test",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan fixes the missing pre-run statement at the one shared entry point, `go_and_report` (main.rs:946). That function is reached from `commands::go` (commands.rs:303), `show_proposal` (main.rs:1027; used by ask, retry, approve-work and accept-proposal) and `prompt_loop` (main.rs:1007). Before calling `athena.go` it looks at the records and prints a notice only for a Proposed job whose reading has a capability. That matches the one state in which `go_job` runs a whole job (run/mod.rs:488-496). The notice goes to stderr, the same channel as progress lines (main.rs:594-601), so `--json` output stays clean. No refusal is added. I checked by reading the code (nothing was run): the functions and fields the plan uses exist and are public (`Athena::head` lib.rs:273, `Athena.git` lib.rs:230, `Records::load`/`resolve`/`state`/`latest_reading` in store.rs, `forecasts.reader.wall_time_s` in records.rs:346/368/466). The fake reading's p50 of 5s and p90 of 60s (athena-agent fake.rs:320) come out as '5s' and '1m' through `display::duration`. The nested scratch copy is reused across commands and copies the working-tree files (nested.rs:23-94), and Athena's record commits fast-forward the working tree (commits.rs:226), so the in-process failed-job fixture will be visible to a nested `retry`. The timings line follows the existing format. I found no other binary-level reader of these commands' stderr beyond binary.rs, which uses `contains`. Remaining points are minor: the notice cannot reach the caller before the call starts (help text is unchanged); the reading step runs silently first with --yes; a Blocked job's landing retry, also long, gets no notice; a resumed retry is overstated as a whole job; and two test assertions could be tighter."
+}

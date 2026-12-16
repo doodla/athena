@@ -1,0 +1,47 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261216-010055-st70",
+  "at": "2026-12-16T01:00:55.741094159Z",
+  "trigger": "intervention",
+  "job": "20261216-001632-kp02",
+  "intervention": "20261216-010042-dpzj",
+  "class_of_work": "other",
+  "category": "fixed-environment",
+  "what_happened": "The cloud container restarted at 01:00Z and killed the retried arbitrary-checks job (20261216-001632-kp02) after its plan had been approved. This was the second restart in 80 minutes. The person running Athena retried the job detached and set the queue run to follow. The event lists no criteria, findings or checks.",
+  "failure_class": "20261016-161510-5rpp",
+  "new_class": false,
+  "earlier_cases": [
+    "20261215-234428-b7jc",
+    "20261215-071011-ysdb",
+    "20261215-011111-n8cw",
+    "20261214-172943-7kn0",
+    "20261214-124757-vj9s"
+  ],
+  "decisions_matched": [],
+  "cause": "Athena treats the container as durable and has no custody model for running work. The drain and its in-flight job are not tracked, checkpointed or supervised. Nothing detects that the process died with the container, and nothing resumes the interrupted stage (here, work after the approved plan) or restarts the drain. A person has to notice the death and relaunch it. This is at least the sixth recorded restart kill in about three days, and no protection was added after the earlier ones. Retrying \"detached\" does not change this, because a detached process still dies with the container.",
+  "other_causes": [
+    "A restart right after a retry means the retried job loses its progress again, and the approved plan is not kept as a resumable checkpoint.",
+    "Restarts are frequent enough (two in 80 minutes) that every retry has a high chance of being killed again, and nothing backs off or warns."
+  ],
+  "open_hypotheses": [
+    "The input does not say what caused the container restarts (reclaim, memory or disk pressure, or the platform), so whether Athena's own load contributes cannot be confirmed.",
+    "The input does not say whether the approved plan survived the kill and can be reused, so the cost of re-running the retry is unknown."
+  ],
+  "contradictions": [
+    "The retry was launched detached, which suggests it was meant to survive, but the container restart killed it anyway, so detaching does not protect against a container restart."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Give Athena a custody model for running work. Record the drain and each in-flight job with a heartbeat and a stage checkpoint, including the approved plan. On start, or from a scheduled supervisor outside the job process, detect a drain or job that died without a verdict. Then resume from the last checkpoint with the remaining budget and priority carried over, and restart the drain. Until then, the the person running Athena relaunch is the only path. This would prevent the whole class of restart kills that need a hand relaunch.",
+  "proposed_request": "Make Athena survive container restarts. (1) Record each running drain and job in the state directory with a heartbeat, the current stage, and the approved plan once it exists. (2) Add a startup and periodic supervisor step that finds a drain or job whose process is gone and which has no verdict, and marks it interrupted with the reason \"container restart\". (3) Resume the interrupted job from its last checkpoint, without re-planning when an approved plan exists. Keep its original priority and the remaining daily budget, and restart the drain. (4) Show the resume mode and expected cost in `athena status` before it runs. Acceptance: with a drain killed mid-job, in a test that simulates a restart, the next supervisor run resumes that job and the queue with no the person running Athena command; an approved plan is reused rather than re-bought; and the job's priority and the remaining budget are unchanged. Add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1331604,
+    "input_tokens": 2,
+    "output_tokens": 1369
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

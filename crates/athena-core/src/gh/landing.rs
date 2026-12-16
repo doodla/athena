@@ -216,7 +216,8 @@ pub fn land_pr(job: &LandPr) -> Result<PrReport> {
         // head, and the pull request opened early is kept. Any other head is judged below as before.
         let head = match early.as_deref() {
             Some(early_head) if head == early_head && head != job.commit => {
-                warnings.push(replace_early(job, early_head)?);
+                warnings
+                    .push(replace_early(job, early_head).map_err(|e| push_refused(e, job.branch))?);
                 job.commit.to_string()
             }
             _ => head,
@@ -545,6 +546,27 @@ fn refusal_text(
     text
 }
 
+/// Adds to a push error what it means when the host refused the credential (a 403, `Forbidden`, or
+/// `Permission to <repo> denied`): the credential cannot write to `branch`, nothing was pushed, this call
+/// opened no pull request and the local branch was not changed, so write access has to be granted before the
+/// landing is run again. The host's own text stays in the error chain. Any other error is returned as it
+/// was; no push that went through before is refused now.
+pub(crate) fn push_refused(err: anyhow::Error, branch: &str) -> anyhow::Error {
+    let text = format!("{err:#}").to_lowercase();
+    let refused = text.contains("error: 403")
+        || text.contains("forbidden")
+        || (text.contains("permission") && text.contains("denied"));
+    if !refused {
+        return err;
+    }
+    err.context(format!(
+        "the credential cannot write to branch `{branch}`: the host refused the push. Nothing was \
+         pushed, this call opened no pull request, and the local branch was not changed. Grant the \
+         credential write access to the repository (and to delete its CI branch), then run \
+         `athena land --pr` again"
+    ))
+}
+
 fn publish(job: &LandPr, early: Option<&str>) -> Result<(PrLink, Option<String>)> {
     let allowed = work_branch(job.job);
     let commit = job.commit.to_string();
@@ -554,7 +576,7 @@ fn publish(job: &LandPr, early: Option<&str>) -> Result<(PrLink, Option<String>)
         // An early push reached the branch but its pull request was not opened: replace that head.
         (Some(early_head), Some(head)) if head == early_head && head != commit => {
             let base = job.host.default_branch()?;
-            note = Some(replace_early(job, early_head)?);
+            note = Some(replace_early(job, early_head).map_err(|e| push_refused(e, job.branch))?);
             base
         }
         _ => {
@@ -568,7 +590,9 @@ fn publish(job: &LandPr, early: Option<&str>) -> Result<(PrLink, Option<String>)
                 },
             )?;
             let base = job.host.default_branch()?;
-            job.remote.push(job.branch, &commit)?;
+            job.remote
+                .push(job.branch, &commit)
+                .map_err(|e| push_refused(e, job.branch))?;
             base
         }
     };
@@ -975,7 +999,8 @@ impl Athena {
             return Ok(());
         }
         // A merge the host made without the branch's commits (a squash or a rebase) leaves the local branch
-        // beside main; bring it onto the merged commit so the next pull request opens clean.
+        // beside main; bring it onto the merged commit so the next pull request opens clean. The resync keeps
+        // the commit the remote already holds for the branch in its history, so a plain push still works.
         if let (Some(landed), Some(merged)) = (landed, &report.link.merged_commit) {
             self.resync_onto_merge(landed, merged, ui)?;
         }
