@@ -74,7 +74,7 @@ use athena_agent::fake::{FakeAgentDriver, Script};
 use athena_data::JobId;
 use athena_data::records::{AcceptedBy, Build, OutcomeState};
 use athena_git::{CommitText, Git};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -189,6 +189,7 @@ pub struct FakeHost<'a> {
     /// The work repository, whose object store makes the squash and pushes it.
     pub git: &'a Git,
     merged: RefCell<Option<String>>,
+    merges: Cell<u32>,
 }
 
 impl<'a> FakeHost<'a> {
@@ -196,7 +197,13 @@ impl<'a> FakeHost<'a> {
         FakeHost {
             git,
             merged: RefCell::new(None),
+            merges: Cell::new(0),
         }
+    }
+
+    /// How many times the landing asked this host to merge.
+    pub fn merge_calls(&self) -> u32 {
+        self.merges.get()
     }
 }
 
@@ -222,6 +229,7 @@ impl PrHost for FakeHost<'_> {
     /// The squash: the head's tree on top of the remote `main`, with the title and body given, pushed to
     /// `main` of the remote.
     fn merge(&self, _: u64, head: &str, text: &CommitText) -> Result<MergeMethod> {
+        self.merges.set(self.merges.get() + 1);
         let base = self
             .git
             .fetch_remote_branch("origin", "main")?

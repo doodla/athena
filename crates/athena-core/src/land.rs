@@ -464,6 +464,10 @@ impl Athena {
     /// then does the local branch move. A repository without an origin, or one whose cutover is not shown,
     /// is rebuilt as before and nothing is pushed.
     ///
+    /// Whether the credential can write those branches at all is the other input, and it is read before the
+    /// merge, by [`Athena::check_work_pushes`]: a refusal there stops the landing with the pull request still
+    /// open, so the branch never has to be left behind a merge.
+    ///
     /// A refused push leaves the local branch where it was. The pull request stays merged, and `athena land
     /// <job>` runs the rebuild again; pushes already made are adopted, not repeated.
     pub fn rebuild_after_merge(
@@ -531,11 +535,21 @@ impl Athena {
         };
         let remote = remote.expect("a published head is read only through a remote");
         for push in &pushes {
-            let refused = |problem: String| {
+            let refused = |problem: String, from_remote: bool| {
+                // The credential's refusal is named as such, so the person reading it knows to fix the
+                // permission before running the command again.
+                let permission = if from_remote && is_permission_refusal(&problem) {
+                    format!(
+                        "; the credential cannot write {}: write permission is missing",
+                        push.branch
+                    )
+                } else {
+                    String::new()
+                };
                 anyhow::anyhow!(
                     "the pull request is merged and stays merged, but {} on origin was not updated \
-                     ({problem}); the local branch is unchanged (it still holds {head}). Run `athena \
-                     land {job}` to run the rebuild again",
+                     ({problem}{permission}); the local branch is unchanged (it still holds {head}). \
+                     Run `athena land {job}` to run the rebuild again",
                     push.branch
                 )
             };
@@ -548,10 +562,10 @@ impl Athena {
                     remote_head: Some(&push.expected),
                 },
             )
-            .map_err(|problem| refused(problem.to_string()))?;
+            .map_err(|problem| refused(problem.to_string(), false))?;
             remote
                 .push(&push.branch, &push.commit)
-                .map_err(|problem| refused(format!("{problem:#}")))?;
+                .map_err(|problem| refused(format!("{problem:#}"), true))?;
             ui.line(&format!(
                 "{} now holds {}, a fast-forward of the commit it held ({})",
                 push.branch,
@@ -621,11 +635,25 @@ impl Athena {
         merged: &str,
         ui: &dyn Ui,
     ) -> BTreeMap<String, Published> {
+        if !matches!(self.git.is_ancestor(merged, head), Ok(false)) {
+            return BTreeMap::new();
+        }
+        self.stacked_heads(remote, head, landed, ui)
+    }
+
+    /// The part of [`Athena::published_heads`] that needs no merged commit: the work branches on origin of the
+    /// later jobs that land on `landed..head`. It is what the rebuild will push, and what
+    /// [`Athena::check_work_pushes`] probes before the merge, so the two cannot name different branches.
+    fn stacked_heads(
+        &self,
+        remote: &dyn Remote,
+        head: &str,
+        landed: &str,
+        ui: &dyn Ui,
+    ) -> BTreeMap<String, Published> {
         let mut found = BTreeMap::new();
         let git = &self.git;
-        if !matches!(git.is_ancestor(merged, head), Ok(false))
-            || !matches!(git.is_ancestor(landed, head), Ok(true))
-        {
+        if !matches!(git.is_ancestor(landed, head), Ok(true)) {
             return found;
         }
         let Some(cutover) = cutover_job_for(git, head) else {
@@ -681,6 +709,124 @@ impl Athena {
         }
         found
     }
+
+    /// Reads, before the pull request is merged, whether the credential git pushes with can write to origin.
+    ///
+    /// Root cause this ends: landing did not know whether the credential could write the work branches, and
+    /// treated the push as the last step, so a refusal was found only after the host had merged. For each
+    /// work branch the rebuild will push (see `stacked_heads`) this runs `git push --dry-run` of the commit
+    /// the branch already holds on origin. That is an up-to-date no-op that writes no ref and sends no object,
+    /// yet it asks receive-pack the same question a real push asks. A permission-shaped refusal (see
+    /// [`is_permission_refusal`]) is an error naming the branch, and the caller stops before the merge. Any
+    /// other failure is a warning in the returned list: it says nothing about permission, and the real push
+    /// reports its own error.
+    ///
+    /// It shows credential-level write access at this moment. It does not show a branch rule, the `workflow`
+    /// scope, a non-fast-forward or a lock; those still reach the rebuild's refused push. Nothing is written
+    /// to origin, and a repository without an origin has nothing to check.
+    pub(crate) fn check_work_pushes(
+        &self,
+        job: &str,
+        landed: &str,
+        ui: &dyn Ui,
+    ) -> Result<Vec<String>> {
+        if self.git.own_origin_url(OWN_REMOTE).is_err() {
+            return Ok(Vec::new());
+        }
+        let remote = GitRemote {
+            git: &self.git,
+            name: OWN_REMOTE,
+        };
+        let head = self.head()?;
+        let mut warnings = Vec::new();
+        for published in self.stacked_heads(&remote, &head, landed, ui).values() {
+            match dry_run_push(&self.git, &published.branch, &published.head) {
+                Probe::Allowed => {}
+                Probe::Refused(said) => bail!(
+                    "the credential cannot write {} on origin: write permission is missing. The pull \
+                     request was not merged and the local branch is unchanged. Git said: {}. Give the \
+                     credential write access to the repository, then run `athena land {job}` again",
+                    published.branch,
+                    first_lines(&said)
+                ),
+                Probe::Unknown(why) => warnings.push(format!(
+                    "write permission on {} could not be checked ({why}); the landing goes on and the \
+                     push reports its own error",
+                    published.branch
+                )),
+            }
+        }
+        Ok(warnings)
+    }
+}
+
+/// What a dry-run push said about the credential.
+enum Probe {
+    /// Git accepted the push as it would send it.
+    Allowed,
+    /// Git's own refusal, which is shaped like a missing permission.
+    Refused(String),
+    /// A failure that says nothing about permission, or git did not run.
+    Unknown(String),
+}
+
+/// `git push --dry-run` of `commit` to `branch` on origin. The guard of OLY-B-BND-01 runs first, as for every
+/// push. With `commit` the head origin already holds, the push is an up-to-date no-op that writes nothing.
+fn dry_run_push(git: &Git, branch: &str, commit: &str) -> Probe {
+    if let Err(problem) = git.own_origin_url(OWN_REMOTE) {
+        return Probe::Unknown(problem.to_string());
+    }
+    let spec = format!("{commit}:refs/heads/{branch}");
+    match git.exit(["push", "--dry-run", OWN_REMOTE, &spec], None, &[]) {
+        Ok(exit) if exit.code == Some(0) => Probe::Allowed,
+        Ok(exit) if is_permission_refusal(&exit.stderr) => Probe::Refused(exit.stderr),
+        Ok(exit) => Probe::Unknown(format!(
+            "git exited {}: {}",
+            exit.code
+                .map_or_else(|| "without a status".to_string(), |c| c.to_string()),
+            first_lines(&exit.stderr)
+        )),
+        Err(problem) => Probe::Unknown(problem.to_string()),
+    }
+}
+
+/// The first three non-empty lines of git's text, on one line.
+fn first_lines(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    lines.join(" / ")
+}
+
+/// Whether git's push error `text` says the credential may not write: an HTTP 403 or 401, or one of the
+/// phrases a host uses for it. The numbers must stand alone (not next to a letter or digit), so a commit id
+/// or a job id holding `403` never matches. The wording is the host's documented one, not measured here.
+pub(crate) fn is_permission_refusal(text: &str) -> bool {
+    const PHRASES: [&str; 7] = [
+        "forbidden",
+        "unauthorized",
+        "permission denied",
+        "permission to ",
+        "write access to repository not granted",
+        "authentication failed",
+        "invalid username or password",
+    ];
+    let lower = text.to_ascii_lowercase();
+    if PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    ["403", "401"].iter().any(|code| {
+        lower.match_indices(code).any(|(at, _)| {
+            let before = at.checked_sub(1).map(|i| bytes[i]);
+            let after = bytes.get(at + code.len()).copied();
+            !before.is_some_and(|b| b.is_ascii_alphanumeric())
+                && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+        })
+    })
 }
 
 /// The first commit after `base` on the way to `head` that changed governed content, with its subject.

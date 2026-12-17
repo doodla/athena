@@ -177,7 +177,15 @@ pub struct PrReport {
 /// `merge_requested` set and a warning, and it is not an error. The same refusal with the checks settled stays
 /// an error. The client logs each such refusal with the pending mark on the merge call's own entry, so the
 /// watcher does not read it as a refused merge method.
-pub fn land_pr(job: &LandPr) -> Result<PrReport> {
+///
+/// `before_merge` runs once, while the pull request is open and its head is the job's commit, before the
+/// checks are waited for and before the host is asked to merge. An error from it stops the landing there, with
+/// nothing merged; the strings it returns are added to the report's warnings. `Athena::land_pr` passes the
+/// check that the credential can write the work branches the rebuild will push.
+pub fn land_pr_checked(
+    job: &LandPr,
+    before_merge: &dyn Fn() -> Result<Vec<String>>,
+) -> Result<PrReport> {
     // The commit an early push left on the branch at verification start, if any.
     let early = load_early(job.state, job.job)?;
     let mut warnings = Vec::new();
@@ -237,6 +245,9 @@ pub fn land_pr(job: &LandPr) -> Result<PrReport> {
         }
     }
     if link.state == LinkState::Open {
+        // Permission is read here, so a refusal stops the landing before anything is asked of the host: a
+        // push refused after the merge would leave the merged pull request and the local branch apart.
+        warnings.extend(before_merge()?);
         let waited = wait_for_checks(job, &link.head)?;
         let seen = waited.checks;
         reruns = waited.reruns;
@@ -359,6 +370,11 @@ pub fn land_pr(job: &LandPr) -> Result<PrReport> {
         failing_test,
         warnings,
     })
+}
+
+/// [`land_pr_checked`] with nothing checked before the merge.
+pub fn land_pr(job: &LandPr) -> Result<PrReport> {
+    land_pr_checked(job, &|| Ok(Vec::new()))
 }
 
 /// After `link`'s pull request merged, closes each earlier pull request it carries.
@@ -900,28 +916,31 @@ impl Athena {
         let landed_id = landed.as_ref().ok().cloned();
         let attempt = || -> Result<PrReport> {
             match landed {
-                Ok(landed) => land_pr(&LandPr {
-                    state: &self.state,
-                    job: &id,
-                    branch: &branch,
-                    commit: &landed,
-                    verified_fingerprint: &verification.verified_fingerprint,
-                    pr: PrDraft {
-                        title: &title,
-                        body: &body,
-                        head: &branch,
+                Ok(landed) => land_pr_checked(
+                    &LandPr {
+                        state: &self.state,
+                        job: &id,
+                        branch: &branch,
+                        commit: &landed,
+                        verified_fingerprint: &verification.verified_fingerprint,
+                        pr: PrDraft {
+                            title: &title,
+                            body: &body,
+                            head: &branch,
+                        },
+                        squash: &squash_text_for(&self.git, &head, &landed)?,
+                        host_name: &host_name,
+                        repository: &repository,
+                        merge_via_rest: config.landing.merge_via_rest,
+                        poll,
+                        ancestry: &self.git,
+                        remote: &remote,
+                        host: &client,
+                        content: &content,
+                        records: Some(&sink),
                     },
-                    squash: &squash_text_for(&self.git, &head, &landed)?,
-                    host_name: &host_name,
-                    repository: &repository,
-                    merge_via_rest: config.landing.merge_via_rest,
-                    poll,
-                    ancestry: &self.git,
-                    remote: &remote,
-                    host: &client,
-                    content: &content,
-                    records: Some(&sink),
-                }),
+                    &|| self.check_work_pushes(id.as_str(), &landed, ui),
+                ),
                 // The landed commit is not on this branch. If the job's pull request already exists, the
                 // host may have merged it, and that confirms the landing without the local commit.
                 Err(not_landed) => match confirm_existing_merge(
@@ -1634,6 +1653,74 @@ mod keep_tests {
         assert_eq!(report.link.state, LinkState::Open);
     }
 
+    /// [`land_through_pr`] with `before_merge` as the check, as `Athena::land_pr` passes one: the real records
+    /// sink and a [`FakeHost`] that merges. Returns the result and how many times the host was asked to merge.
+    fn land_checked(
+        git: &Git,
+        state_root: &Path,
+        job: &JobId,
+        landed: &str,
+        base: &str,
+        verified: &str,
+        before_merge: &dyn Fn() -> Result<Vec<String>>,
+    ) -> (Result<PrReport>, u32) {
+        let state = StateDir::new(state_root.to_path_buf());
+        let branch = work_branch(job);
+        let squash = squash_text_for(git, base, landed).unwrap();
+        let remote = GitRemote {
+            git,
+            name: "origin",
+        };
+        let content = GitContent {
+            git,
+            rules_commit: base,
+            remote: "origin",
+        };
+        let sink = GitLandingRecords::for_remote(git, "origin").unwrap();
+        let host = FakeHost::new(git);
+        let nap = |_: Duration| {};
+        let result = land_pr_checked(
+            &LandPr {
+                state: &state,
+                job,
+                branch: &branch,
+                commit: landed,
+                verified_fingerprint: verified,
+                pr: PrDraft {
+                    title: &squash.title,
+                    body: &squash.body,
+                    head: &branch,
+                },
+                squash: &squash,
+                host_name: "github.com",
+                repository: "example/project",
+                merge_via_rest: true,
+                poll: Poll {
+                    attempts: 1,
+                    delay: Duration::ZERO,
+                    sleep: &nap,
+                },
+                ancestry: git,
+                remote: &remote,
+                host: &host,
+                content: &content,
+                records: Some(&sink),
+            },
+            before_merge,
+        );
+        (result, host.merge_calls())
+    }
+
+    /// A UI that keeps what it is told.
+    #[derive(Default)]
+    struct Said(std::cell::RefCell<Vec<String>>);
+
+    impl Ui for Said {
+        fn line(&self, text: &str) {
+            self.0.borrow_mut().push(text.to_string());
+        }
+    }
+
     /// Whether the cutover import is on the records branch when job B is merged.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Import {
@@ -1660,12 +1747,25 @@ mod keep_tests {
         /// The records-only and the intervention commit after `x`.
         r: String,
         i: String,
-        /// The commit the host made for job B's pull request, on origin's main.
+        /// The verified content of job B.
+        fp_b: String,
+        /// The commit the host made for job B's pull request, on origin's main. Empty when job B is
+        /// published and not merged (see [`World::unmerged`]).
         merged: String,
     }
 
     impl World {
+        /// The world with job B merged by the host.
         fn new(import: Import) -> World {
+            World::build(import, true)
+        }
+
+        /// The world before job B's merge: job B and job C are published with their pull requests open.
+        fn unmerged() -> World {
+            World::build(Import::Shown, false)
+        }
+
+        fn build(import: Import, merge_b: bool) -> World {
             let bare_dir = tempfile::tempdir().unwrap();
             let bare = Git::isolated(bare_dir.path());
             bare.run(["init", "-q", "--bare", "-b", "main"]).unwrap();
@@ -1755,9 +1855,13 @@ mod keep_tests {
             let state_root = state_dir.path().join("repo");
             // Job C is published, its pull request stays open. Job B is merged by the host.
             publish_only(&git, &state_root, &id(JOB_C), &x, &c0, &fp_c);
+            let fp_b = fingerprint(&git, &h_b, &c0).unwrap();
             let merged = match import {
+                _ if !merge_b => {
+                    publish_only(&git, &state_root, &id(JOB_B), &h_b, &c0, &fp_b);
+                    String::new()
+                }
                 Import::Shown => {
-                    let fp_b = fingerprint(&git, &h_b, &c0).unwrap();
                     let report =
                         land_through_pr(&git, &state_root, &id(JOB_B), &h_b, &c0, &fp_b).unwrap();
                     assert_eq!(report.link.state, LinkState::Landed);
@@ -1787,6 +1891,7 @@ mod keep_tests {
                 fp_c,
                 r,
                 i,
+                fp_b,
                 merged,
             }
         }
@@ -1810,9 +1915,72 @@ mod keep_tests {
                 .unwrap()
         }
 
+        /// The rebuild after job B's merge, for a world in which the host merged it.
         fn rebuild(&self) -> Result<()> {
+            assert!(!self.merged.is_empty(), "this world has no merged commit");
+            self.rebuild_onto(&self.merged)
+        }
+
+        /// The rebuild onto `merged`, the commit the host made (a landing report holds it).
+        fn rebuild_onto(&self, merged: &str) -> Result<()> {
             self.athena
-                .rebuild_after_merge(JOB_B, &self.h_b, &self.merged, &Quiet)
+                .rebuild_after_merge(JOB_B, &self.h_b, merged, &Quiet)
+        }
+
+        /// What every ref of the bare origin holds, as one text.
+        fn origin_refs(&self) -> String {
+            self.bare
+                .run(["for-each-ref", "--format=%(refname) %(objectname)"])
+                .unwrap()
+        }
+
+        /// Installs `body` as origin's receive-pack program, as a script that first appends a line to the
+        /// marker file. Returns the marker's path; its line count is how many times git reached receive-pack.
+        fn stand_in(&self, dir: &Path, body: &str) -> std::path::PathBuf {
+            let marker = dir.join("marker");
+            let script = dir.join("receive-pack");
+            let text = format!("#!/bin/sh\necho called >> '{}'\n{body}\n", marker.display());
+            athena_testkit::write_executable(&script, text);
+            self.git
+                .run([
+                    "config",
+                    "remote.origin.receivepack",
+                    script.to_str().unwrap(),
+                ])
+                .unwrap();
+            marker
+        }
+
+        /// A receive-pack that refuses every push the way a host refuses a credential without write access.
+        fn deny_pushes(&self, dir: &Path) -> std::path::PathBuf {
+            self.stand_in(
+                dir,
+                "echo 'remote: Permission to origin denied (HTTP 403)' >&2\nexit 1",
+            )
+        }
+
+        /// A receive-pack whose first call fails with a network error and whose later calls are git's own.
+        fn fail_first_push(&self, dir: &Path) -> std::path::PathBuf {
+            let first = dir.join("first-done");
+            self.stand_in(
+                dir,
+                &format!(
+                    "if [ ! -e '{0}' ]; then\n  : > '{0}'\n  echo 'fatal: unable to connect to the host' >&2\n  exit 1\nfi\nexec git receive-pack \"$@\"",
+                    first.display()
+                ),
+            )
+        }
+
+        /// Origin's own receive-pack again.
+        fn allow_pushes(&self) {
+            self.git
+                .run(["config", "--unset", "remote.origin.receivepack"])
+                .unwrap();
+        }
+
+        /// The marker's line count; no file is no call.
+        fn calls(marker: &Path) -> usize {
+            std::fs::read_to_string(marker).map_or(0, |text| text.lines().count())
         }
 
         /// The tree the plain rebuild (no keep) gives the current head.
@@ -2075,5 +2243,237 @@ mod keep_tests {
         assert!(!w.git.is_ancestor(&w.x, &head).unwrap());
         assert!(w.git.is_ancestor(&w.merged, &head).unwrap());
         assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(w.x.as_str()));
+    }
+
+    /// Lands job B on `w` with `athena`'s real check of the work branches as the step before the merge.
+    fn land_b(w: &World, ui: &Said) -> (Result<PrReport>, u32) {
+        land_checked(
+            &w.git,
+            &w.state_root(),
+            &id(JOB_B),
+            &w.h_b,
+            &w.c0,
+            &w.fp_b,
+            &|| w.athena.check_work_pushes(JOB_B, &w.h_b, ui),
+        )
+    }
+
+    #[test]
+    fn a_credential_that_cannot_write_a_stacked_branch_holds_the_landing_before_the_merge() {
+        let w = World::unmerged();
+        let before = w.head();
+        let refs = w.origin_refs();
+
+        // The same dry run, as the same user, is accepted while the credential can write.
+        let said = Said::default();
+        let allowed = w.athena.check_work_pushes(JOB_B, &w.h_b, &said).unwrap();
+        assert!(allowed.is_empty(), "{allowed:?}");
+        assert!(said.0.borrow().is_empty(), "{:?}", said.0.borrow());
+        assert_eq!(w.origin_refs(), refs, "the dry run wrote nothing");
+
+        // Now origin refuses every push with a 403.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = w.deny_pushes(dir.path());
+        let ui = Said::default();
+        let (result, merges) = land_b(&w, &ui);
+
+        let text = format!("{:#}", result.unwrap_err());
+        assert!(text.contains(&w.branch_c()), "{text}");
+        assert!(text.contains("write permission is missing"), "{text}");
+        assert!(text.contains(&format!("athena land {JOB_B}")), "{text}");
+        assert!(text.contains("not merged"), "{text}");
+        assert_eq!(merges, 0, "the host was never asked to merge");
+        assert_eq!(
+            World::calls(&marker),
+            1,
+            "one dry run, for the stacked branch"
+        );
+        assert_eq!(w.head(), before, "the local branch did not move");
+        assert_eq!(w.git.run(["status", "--porcelain"]).unwrap().trim(), "");
+        assert_eq!(w.origin_refs(), refs, "nothing was written to origin");
+        let link = crate::pr::load_link(&StateDir::new(w.state_root()), &id(JOB_B))
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.state, LinkState::Open);
+        assert_eq!(link.merged_commit, None);
+
+        // Once the credential can write, the same landing goes through and the rebuild moves the branch.
+        w.allow_pushes();
+        let (result, merges) = land_b(&w, &ui);
+        let report = result.unwrap();
+        assert_eq!(report.link.state, LinkState::Landed);
+        assert_eq!(merges, 1);
+        let merged = report.link.merged_commit.unwrap();
+        w.rebuild_onto(&merged).unwrap();
+        assert!(w.git.is_ancestor(&merged, &w.head()).unwrap());
+        assert!(w.git.is_ancestor(&w.x, &w.head()).unwrap());
+    }
+
+    #[test]
+    fn a_permission_refused_push_after_the_merge_leaves_the_branch_and_the_next_run_succeeds() {
+        let w = World::new(Import::Shown);
+        let before = w.head();
+        let refs = w.origin_refs();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = w.deny_pushes(dir.path());
+
+        // The rebuild `athena land <job>` runs after a merge.
+        let err = w.rebuild().unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("merged and stays merged"), "{text}");
+        assert!(text.contains(&w.branch_c()), "{text}");
+        assert!(text.contains("write permission is missing"), "{text}");
+        assert!(text.contains(&format!("athena land {JOB_B}")), "{text}");
+        assert_eq!(World::calls(&marker), 1, "the push reached receive-pack");
+        assert_eq!(w.head(), before, "the local branch stays on its old head");
+        assert_eq!(w.git.run(["status", "--porcelain"]).unwrap().trim(), "");
+        assert_eq!(w.origin_refs(), refs);
+
+        // With write access back, the same command rebuilds.
+        w.allow_pushes();
+        w.rebuild().unwrap();
+        let head = w.head();
+        let pushed = w.on_origin(&w.branch_c()).unwrap();
+        assert_ne!(pushed, w.x);
+        assert!(w.git.is_ancestor(&w.x, &pushed).unwrap(), "a fast-forward");
+        assert!(w.git.is_ancestor(&pushed, &head).unwrap());
+        assert!(w.git.is_ancestor(&w.merged, &head).unwrap());
+    }
+
+    #[test]
+    fn a_push_already_made_is_adopted_while_pushing_is_refused() {
+        // A guard of the rebuild that exists before this check: pushes made by an earlier attempt are
+        // adopted, so a rerun needs no write access when nothing is left to push.
+        let w = World::new(Import::Shown);
+        let published = BTreeMap::from([(
+            w.x.clone(),
+            crate::land::Published {
+                branch: w.branch_c(),
+                head: w.x.clone(),
+            },
+        )]);
+        let first = crate::land::resync_tip_keeping(
+            &w.git,
+            &w.head(),
+            &w.h_b,
+            &w.merged,
+            &published,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        w.git
+            .run([
+                "push",
+                "-q",
+                "origin",
+                &format!("{}:refs/heads/{}", first.pushes[0].commit, w.branch_c()),
+            ])
+            .unwrap();
+        let pushed = w.on_origin(&w.branch_c()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = w.deny_pushes(dir.path());
+
+        w.rebuild().unwrap();
+
+        assert_eq!(World::calls(&marker), 0, "nothing was pushed again");
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(pushed.as_str()));
+        assert!(w.git.is_ancestor(&pushed, &w.head()).unwrap());
+        assert!(w.git.is_ancestor(&w.merged, &w.head()).unwrap());
+    }
+
+    #[test]
+    fn a_writable_origin_passes_the_work_push_check_and_the_landing_completes() {
+        let w = World::unmerged();
+        let refs = w.origin_refs();
+        let ui = Said::default();
+
+        let (result, merges) = land_b(&w, &ui);
+
+        let report = result.unwrap();
+        assert_eq!(report.link.state, LinkState::Landed);
+        assert_eq!(merges, 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(ui.0.borrow().is_empty(), "{:?}", ui.0.borrow());
+        let merged = report.link.merged_commit.unwrap();
+        // The merge moved main and the records branch; the work branches are as they were.
+        assert_ne!(w.origin_refs(), refs);
+        assert_eq!(w.on_origin(&w.branch_c()).as_deref(), Some(w.x.as_str()));
+        assert_eq!(
+            w.on_origin(&work_branch(&id(JOB_B))).as_deref(),
+            Some(w.h_b.as_str())
+        );
+        w.rebuild_onto(&merged).unwrap();
+        assert!(w.git.is_ancestor(&merged, &w.head()).unwrap());
+    }
+
+    #[test]
+    fn a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on() {
+        let w = World::unmerged();
+        let dir = tempfile::tempdir().unwrap();
+        // The first call to receive-pack, the dry run, fails with a network error; later calls are git's own.
+        let marker = w.fail_first_push(dir.path());
+        let ui = Said::default();
+
+        let (result, merges) = land_b(&w, &ui);
+
+        let report = result.unwrap();
+        assert_eq!(report.link.state, LinkState::Landed);
+        assert_eq!(merges, 1);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warning = &report.warnings[0];
+        assert!(warning.contains(&w.branch_c()), "{warning}");
+        assert!(warning.contains("could not be checked"), "{warning}");
+        assert!(
+            World::calls(&marker) >= 2,
+            "the probe, then the host's pushes"
+        );
+    }
+
+    #[test]
+    fn a_repository_with_no_origin_checks_nothing() {
+        let w = World::unmerged();
+        w.git.run(["remote", "remove", "origin"]).unwrap();
+        let refs = w.origin_refs();
+        let ui = Said::default();
+
+        let warnings = w.athena.check_work_pushes(JOB_B, &w.h_b, &ui).unwrap();
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(ui.0.borrow().is_empty(), "{:?}", ui.0.borrow());
+        assert_eq!(w.origin_refs(), refs);
+    }
+
+    #[test]
+    fn gits_own_error_for_a_missing_receive_pack_is_not_a_permission_refusal() {
+        let w = World::unmerged();
+        w.git
+            .run([
+                "config",
+                "remote.origin.receivepack",
+                "/nonexistent/receive-pack",
+            ])
+            .unwrap();
+        let spec = format!("{}:refs/heads/{}", w.x, w.branch_c());
+        let exit = w
+            .git
+            .exit(["push", "--dry-run", "origin", &spec], None, &[])
+            .unwrap();
+        assert_ne!(exit.code, Some(0));
+        assert!(!exit.stderr.trim().is_empty());
+        assert!(
+            !crate::land::is_permission_refusal(&exit.stderr),
+            "{}",
+            exit.stderr
+        );
+        // So the check lets the landing go on, with a warning.
+        let ui = Said::default();
+        let warnings = w.athena.check_work_pushes(JOB_B, &w.h_b, &ui).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("could not be checked"),
+            "{}",
+            warnings[0]
+        );
     }
 }
