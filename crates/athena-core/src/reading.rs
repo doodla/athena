@@ -734,10 +734,12 @@ impl Athena {
                     .into_iter()
                     .map(|entry| entry.path)
                     .collect();
+                // The check also sees the corrections recorded on this retry job; the brief does not.
+                let checked = attempt.map(|a| with_retry_corrections(a, records, job));
                 match refusing_check(
                     &reading,
                     &request.text,
-                    attempt,
+                    checked.as_ref(),
                     &referenced_jobs,
                     Some(&repo_files),
                 ) {
@@ -1272,7 +1274,10 @@ impl Athena {
     /// producer run seeded from the conflicted merge, or starts from the base when it cannot be merged. The
     /// reading is seeded from that job's
     /// introspection record when it has one. The request recorded is "try again on <job id>", so a later
-    /// retry of this job finds the original; nothing is run. The flag says whether the introspection
+    /// retry of this job finds the original; nothing is run. The seed's proposed request is a prevention
+    /// to add on top of the original request, which stays the goal and deliverables, not a replacement for
+    /// it: a reading that drops an outcome of the original request is refused unless a user correction drops
+    /// it (`check_original_request_kept`). The flag says whether the introspection
     /// record seeded the reading (false: the plain "try again on" behavior). An interrupted job that already
     /// has a retry standing for it (see [`retries_by_job`]) is refused, naming that retry; a retry closed
     /// without running does not count.
@@ -1414,6 +1419,18 @@ impl Athena {
             })));
             files.push(NewFile::record(&AnyRecord::Intervention(intervention)));
             intervention_id = Some(id);
+        } else if let Some((correction, intervention)) =
+            readingless_correction(&records, &job, &request.text, &line)
+        {
+            // A retry job with no stored reading (both reads refused): the line is recorded as a
+            // correction of reading 0, so a later read finds the drop it states.
+            intervention_id = Some(intervention.id.clone());
+            files.push(NewFile::record(&AnyRecord::Correction(correction)));
+            files.push(NewFile::record(&AnyRecord::Intervention(intervention)));
+        } else if retried_job(&records, &request.text).is_some() {
+            ui.line(
+                "note       this correction could not be recorded (the job has no reading and already holds one such line); it is used for this read only",
+            );
         }
         // Earlier readings, each followed by the line that answered or corrected it.
         let mut corrections: BTreeMap<u32, String> = job
@@ -1431,8 +1448,12 @@ impl Athena {
             .collect();
         let seq = job.next_seq();
         let spent = job.spent_usd();
-        let attempt =
+        let mut attempt =
             earlier_attempt_with(&records, &request.text, &redactor, &|j| self.running(j))?;
+        // The line just given is not in the records loaded above yet; the reading check must see it.
+        if let Some(a) = attempt.as_mut() {
+            a.retry_corrections.push(line.clone());
+        }
         let (reading, invocations, error) = self.read_for(
             &jc,
             &records,
@@ -1617,6 +1638,152 @@ mod tests {
             queue_subject("Priority: urgent"),
             "Queue a request: Priority: urgent"
         );
+    }
+
+    /// A job with this request, closed with `state` and `reason`, whose one critique does or does not store
+    /// a misread explanation.
+    fn closed_job(
+        id: &str,
+        request: &str,
+        state: OutcomeState,
+        reason: &str,
+        mismatch: bool,
+    ) -> JobRecords {
+        let job = JobId::parse(id).unwrap();
+        JobRecords {
+            id: Some(job.clone()),
+            request: Some(Request {
+                job: job.clone(),
+                text: request.into(),
+                received_at: jiff::Timestamp::UNIX_EPOCH,
+                channel: "cli".into(),
+            }),
+            critiques: vec![athena_data::records::Critique {
+                job: job.clone(),
+                round: 1,
+                at: jiff::Timestamp::UNIX_EPOCH,
+                invocation_seq: Some(3),
+                agent_verdict: Some(athena_data::records::CritiqueVerdict::Accept),
+                final_verdict: athena_data::records::CritiqueVerdict::Accept,
+                findings: Vec::new(),
+                request_reading_mismatch: mismatch.then(|| "It reads a refactor".into()),
+                summary: None,
+            }],
+            outcome: Some(athena_data::records::Outcome {
+                job,
+                state,
+                reason: reason.into(),
+                at: jiff::Timestamp::UNIX_EPOCH,
+                totals: None,
+                branch: None,
+                base_commit: None,
+                candidate_commit: None,
+                after_blocked: false,
+                through_commit: None,
+            }),
+            ..JobRecords::default()
+        }
+    }
+
+    fn records_of_jobs(jobs: Vec<JobRecords>) -> Records {
+        let mut records = Records::default();
+        for job in jobs {
+            records.jobs.insert(job.id().as_str().to_string(), job);
+        }
+        records
+    }
+
+    const MISREAD_A: &str = "20261101-000000-aaaa";
+    const MISREAD_B: &str = "20261101-000100-bbbb";
+    const MISREAD_C: &str = "20261101-000200-cccc";
+
+    fn misread_stop() -> String {
+        format!(
+            "{} the critic judged that the reading misread the request: x (round 1 of 3).",
+            athena_data::records::PLANNING_STOPPED_PREFIX
+        )
+    }
+
+    #[test]
+    fn a_job_stopped_as_a_misread_is_read_from_stored_fields_not_from_text() {
+        let stop = misread_stop();
+        let failed =
+            |mismatch| closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, mismatch);
+        assert!(stopped_as_misread(&failed(true)));
+        // A critique with no stored explanation is no misread, whatever the reason says.
+        assert!(!stopped_as_misread(&failed(false)));
+        // A failed job with a stored explanation whose reason is not a planning stop is not one either.
+        let other = closed_job(
+            MISREAD_A,
+            "do it",
+            OutcomeState::Failed,
+            "environment: low disk",
+            true,
+        );
+        assert!(!stopped_as_misread(&other));
+        // A rejected job is not one.
+        let rejected = closed_job(MISREAD_A, "do it", OutcomeState::Rejected, &stop, true);
+        assert!(!stopped_as_misread(&rejected));
+    }
+
+    #[test]
+    fn the_one_reread_limit_is_read_from_the_retry_chain() {
+        let stop = misread_stop();
+        let first = closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, true);
+        let again = closed_job(
+            MISREAD_B,
+            &format!("try again on {MISREAD_A}"),
+            OutcomeState::Failed,
+            &stop,
+            true,
+        );
+        let records = records_of_jobs(vec![first, again]);
+        // The first job is not a retry: nothing earlier was a misread, so it may be read again.
+        assert_eq!(earlier_misread(&records, &records.jobs[MISREAD_A]), None);
+        // The reread has the misread job in its chain, so it is not read a third time.
+        let found = earlier_misread(&records, &records.jobs[MISREAD_B]);
+        assert_eq!(found.as_ref().map(JobId::as_str), Some(MISREAD_A));
+    }
+
+    #[test]
+    fn a_retry_of_a_job_that_was_not_a_misread_has_no_earlier_misread() {
+        let stop = misread_stop();
+        // The earlier job failed in planning with accept critiques only.
+        let first = closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, false);
+        let again = closed_job(
+            MISREAD_B,
+            &format!("try again on {MISREAD_A}"),
+            OutcomeState::Failed,
+            &stop,
+            true,
+        );
+        let records = records_of_jobs(vec![first, again]);
+        assert_eq!(earlier_misread(&records, &records.jobs[MISREAD_B]), None);
+    }
+
+    #[test]
+    fn the_successor_of_a_misread_job_is_its_standing_retry() {
+        let stop = misread_stop();
+        let first = closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, true);
+        let again = closed_job(
+            MISREAD_B,
+            &format!("try again on {MISREAD_A}"),
+            OutcomeState::Failed,
+            "other",
+            false,
+        );
+        let unrelated = closed_job(MISREAD_C, "else", OutcomeState::Failed, "other", false);
+        let records = records_of_jobs(vec![first, again, unrelated]);
+        assert_eq!(
+            misread_successor(&records, MISREAD_A)
+                .as_ref()
+                .map(JobId::as_str),
+            Some(MISREAD_B)
+        );
+        // The retry is not itself a misread, and an unrelated job has no successor.
+        assert_eq!(misread_successor(&records, MISREAD_B), None);
+        assert_eq!(misread_successor(&records, MISREAD_C), None);
+        assert_eq!(misread_successor(&records, "no-such-job"), None);
     }
 
     #[test]
@@ -4666,6 +4833,380 @@ mod tests {
             "20261027-054209-z7sj",
             "check_prior_result_and_scope",
             "prior_result_section",
+        ] {
+            assert!(changelog.contains(phrase), "CHANGELOG.md lacks {phrase:?}");
+        }
+    }
+
+    const SKILLS_OUTCOME: &str = "[content] skills/review.md describes the review steps";
+    const FORMAT_OUTCOME: &str = "[behavior] cargo fmt --check passes";
+
+    /// A retry whose proposal is narrower than the original request, shaped like job 20261108-041939-fqaz:
+    /// the original request asked for skills work and for formatting, and the proposal covers formatting only.
+    fn narrowed_attempt() -> EarlierAttempt {
+        let mut attempt = prior();
+        attempt.request = "add skills/review.md and keep the formatting clean".into();
+        attempt.original_outcomes = vec![SKILLS_OUTCOME.into(), FORMAT_OUTCOME.into()];
+        attempt.reading_criteria = attempt.original_outcomes.clone();
+        attempt.introspection = Some(RetryCause {
+            proposed_request: "Run cargo fmt before handing in the change.".into(),
+            ..Default::default()
+        });
+        attempt
+    }
+
+    /// A complete reading of a retry whose acceptance criteria are `criteria` (all of kind content).
+    fn retry_reading_with(criteria: &[&str]) -> Reading {
+        let mut reading = scoped_reading(
+            &format!("Retry {PRIOR_JOB}: fix what its verification found."),
+            &["src/greeting.rs"],
+            &["the changelog"],
+        );
+        reading.acceptance_criteria = criteria
+            .iter()
+            .map(|text| Criterion {
+                text: (*text).into(),
+                kind: CriterionKind::Content,
+            })
+            .collect();
+        reading
+    }
+
+    const FORMAT_ONLY: &str = "cargo fmt --check passes on the final tree";
+    const SKILLS_TOO: &str = "skills/review.md describes the review steps one by one";
+
+    fn kept(reading: &Reading, attempt: &EarlierAttempt) -> Result<()> {
+        check_original_request_kept(reading, Some(attempt))
+    }
+
+    #[test]
+    fn original_outcome_a_reading_covering_only_the_narrow_proposal_is_refused() {
+        let attempt = narrowed_attempt();
+        let narrow = retry_reading_with(&[FORMAT_ONLY]);
+        let error = kept(&narrow, &attempt).unwrap_err().to_string();
+        assert!(error.contains("skills/review.md describes the review steps"));
+        assert!(!error.contains("cargo fmt --check passes\""), "{error}");
+        assert!(error.contains("prevention to add"), "{error}");
+        assert!(error.contains(PRIOR_JOB), "{error}");
+        // The step is part of the gate, and no earlier check refuses this complete reading first.
+        let request = format!("try again on {PRIOR_JOB}");
+        let (rule, _) = refusing_check(&narrow, &request, Some(&attempt), &[], None).unwrap();
+        assert_eq!(rule, "check_original_request_kept");
+        // A reading that covers both outcomes passes the check.
+        kept(&retry_reading_with(&[FORMAT_ONLY, SKILLS_TOO]), &attempt).unwrap();
+    }
+
+    #[test]
+    fn original_outcome_every_dropped_outcome_is_named_and_a_reworded_one_is_kept() {
+        let mut attempt = narrowed_attempt();
+        attempt
+            .original_outcomes
+            .push("[content] CHANGELOG.md records the change".into());
+        let error = kept(&retry_reading_with(&[FORMAT_ONLY]), &attempt)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("skills/review.md describes"), "{error}");
+        assert!(error.contains("CHANGELOG.md records the change"), "{error}");
+        // Stems and word order do not matter: "describe the review steps in skills/review.md" is the same outcome.
+        let reworded = retry_reading_with(&[
+            FORMAT_ONLY,
+            "describe the review step in skills/review.md",
+            "the CHANGELOG.md record of the change",
+        ]);
+        kept(&reworded, &attempt).unwrap();
+    }
+
+    #[test]
+    fn original_outcome_listed_as_out_of_scope_or_summarised_is_still_dropped() {
+        let attempt = narrowed_attempt();
+        let mut reading = retry_reading_with(&[FORMAT_ONLY]);
+        reading.out_of_scope = vec!["skills/review.md describes the review steps: dropped".into()];
+        reading.summary = format!(
+            "Retry {PRIOR_JOB}: its skill work is dropped and not retried here; skills/review.md describes the review steps elsewhere."
+        );
+        reading.assumptions = vec!["skills/review.md describes the review steps".into()];
+        reading.deliverables.clear();
+        assert!(kept(&reading, &attempt).is_err());
+    }
+
+    #[test]
+    fn original_outcome_a_correction_drops_it_only_with_an_unnegated_drop_cue() {
+        let narrow = retry_reading_with(&[FORMAT_ONLY]);
+        let with = |line: &str, retry: bool| {
+            let mut attempt = narrowed_attempt();
+            let lines = vec![line.to_string()];
+            if retry {
+                attempt.retry_corrections = lines;
+            } else {
+                attempt.corrections = lines;
+            }
+            kept(&narrow, &attempt).is_ok()
+        };
+        // The user drops the work: through the retried jobs' corrections, or the retry job's own.
+        assert!(with(
+            "Drop the skills review work, only fix formatting.",
+            false
+        ));
+        assert!(with(
+            "Drop the skills review work, only fix formatting.",
+            true
+        ));
+        assert!(with("skip the review steps in skills/review.md", true));
+        // Constraints and negated drops are not drops.
+        assert!(!with(
+            "Only touch skills/review.md; do not change README.",
+            false
+        ));
+        assert!(!with(
+            "Ignore the clippy warnings in skills/review.md.",
+            true
+        ));
+        assert!(!with(
+            "Do not drop skills/review.md, it describes the review steps.",
+            true
+        ));
+        assert!(!with(
+            "Never skip the review steps of skills/review.md",
+            true
+        ));
+        // The drop must name the outcome: a short line that shares fewer than half of its terms is not enough.
+        assert!(!with("Drop the skills work.", true));
+        // A correction that mentions the outcome with no cue is not a drop.
+        assert!(!with(
+            "skills/review.md describes the review steps, keep them",
+            false
+        ));
+        // A file name alone does not keep or drop an outcome: only half of its terms do.
+        let mut attempt = narrowed_attempt();
+        attempt.original_outcomes = vec!["[content] README.md has a Usage section".into()];
+        let greeting = retry_reading_with(&["README.md ends with a greeting line"]);
+        assert!(kept(&greeting, &attempt).is_err());
+        attempt.corrections = vec!["Drop the README.md usage section.".into()];
+        kept(&greeting, &attempt).unwrap();
+    }
+
+    #[test]
+    fn original_outcome_check_passes_what_is_not_a_retry_reading() {
+        let narrow = retry_reading_with(&[FORMAT_ONLY]);
+        // No earlier attempt, or an attempt with no carried outcome (a follow-up or a misread job).
+        check_original_request_kept(&narrow, None).unwrap();
+        let mut bare = narrowed_attempt();
+        bare.original_outcomes.clear();
+        kept(&narrow, &bare).unwrap();
+        // A reading that declines the request or asks a question has no criteria yet.
+        let mut question = narrow.clone();
+        question.question = Some("Which skills?".into());
+        kept(&question, &narrowed_attempt()).unwrap();
+        let mut declined = narrow;
+        declined.capability = None;
+        kept(&declined, &narrowed_attempt()).unwrap();
+        // A follow-up on a job is judged by the prior-result check alone, never by this one.
+        let followed = narrowed_attempt();
+        let request = format!("Follow up on job {PRIOR_JOB}");
+        let reading = retry_reading_with(&[FORMAT_ONLY]);
+        let refused = refusing_check(&reading, &request, None, &[followed], None);
+        assert!(refused.is_none_or(|(rule, _)| rule != "check_original_request_kept"));
+    }
+
+    const ROOT_JOB: &str = "20261101-100000-aaaa";
+    const MIDDLE_JOB: &str = "20261101-110000-bbbb";
+    const RETRY_JOB: &str = "20261101-120000-cccc";
+
+    /// A rejected job with `request` and a stored reading with these criteria.
+    fn rejected_with_reading(id: &str, request: &str, criteria: &[&str]) -> JobRecords {
+        let mut job = closed_job(
+            id,
+            request,
+            OutcomeState::Rejected,
+            "unmet criterion",
+            false,
+        );
+        let mut reading = retry_reading_with(criteria);
+        reading.job = job.id().clone();
+        job.readings.push(reading);
+        job
+    }
+
+    fn correction_on(job: &str, n: u32, text: &str) -> Correction {
+        Correction {
+            job: JobId::parse(job).unwrap(),
+            n,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            kind: CorrectionKind::Correction,
+            text: text.into(),
+            intervention: RecordId::parse("20261101-130000-1abc").unwrap(),
+        }
+    }
+
+    fn carried(records: &Records, request: &str) -> EarlierAttempt {
+        let redactor = Redactor::new(&athena_gate::builtin_config()).unwrap();
+        earlier_attempt(records, request, &redactor)
+            .unwrap()
+            .expect("a retry request")
+    }
+
+    #[test]
+    fn original_outcome_a_job_stopped_as_a_misread_binds_nobody() {
+        let stop = misread_stop();
+        let mut misread = closed_job(ROOT_JOB, "do it", OutcomeState::Failed, &stop, true);
+        misread
+            .readings
+            .push(retry_reading_with(&[SKILLS_TOO, FORMAT_ONLY]));
+        let records = records_of_jobs(vec![misread]);
+        let attempt = carried(&records, &format!("try again on {ROOT_JOB}"));
+        assert!(attempt.original_outcomes.is_empty());
+        kept(&retry_reading_with(&["something else entirely"]), &attempt).unwrap();
+        // The same job that was not a misread binds the retry to its criteria.
+        let mut plain = records.clone();
+        plain.jobs.insert(
+            ROOT_JOB.into(),
+            rejected_with_reading(ROOT_JOB, "do it", &[SKILLS_TOO, FORMAT_ONLY]),
+        );
+        let attempt = carried(&plain, &format!("try again on {ROOT_JOB}"));
+        assert_eq!(attempt.original_outcomes.len(), 2);
+        assert!(kept(&retry_reading_with(&["something else entirely"]), &attempt).is_err());
+    }
+
+    #[test]
+    fn original_outcome_a_retry_of_a_narrowed_retry_keeps_the_chain_roots_outcomes() {
+        let root = rejected_with_reading(
+            ROOT_JOB,
+            "add skills and format",
+            &[SKILLS_TOO, FORMAT_ONLY],
+        );
+        let mut middle = rejected_with_reading(
+            MIDDLE_JOB,
+            &format!("try again on {ROOT_JOB}"),
+            &[FORMAT_ONLY],
+        );
+        let mut records = records_of_jobs(vec![root, middle.clone()]);
+        let request = format!("try again on {MIDDLE_JOB}");
+        let attempt = carried(&records, &request);
+        // The retried job's own reading lists formatting only; the root's skills outcome is carried too.
+        assert_eq!(
+            attempt.reading_criteria,
+            [format!("[content] {FORMAT_ONLY}")]
+        );
+        assert!(
+            attempt
+                .original_outcomes
+                .iter()
+                .any(|o| o.contains("skills/review.md"))
+        );
+        let narrow = retry_reading_with(&[FORMAT_ONLY]);
+        assert!(kept(&narrow, &attempt).is_err());
+        kept(&retry_reading_with(&[FORMAT_ONLY, SKILLS_TOO]), &attempt).unwrap();
+        // The user dropped the skills work on the middle job: that correction is carried and exempts it.
+        middle
+            .corrections
+            .push(correction_on(MIDDLE_JOB, 1, "drop the skills review work"));
+        records.jobs.insert(MIDDLE_JOB.into(), middle);
+        kept(&narrow, &carried(&records, &request)).unwrap();
+    }
+
+    #[test]
+    fn original_outcome_a_correction_recorded_on_the_retry_job_is_read_by_the_check() {
+        let root = rejected_with_reading(
+            ROOT_JOB,
+            "add skills and format",
+            &[SKILLS_TOO, FORMAT_ONLY],
+        );
+        let mut retry = closed_job(
+            RETRY_JOB,
+            &format!("try again on {ROOT_JOB}"),
+            OutcomeState::Dropped,
+            "no reading",
+            false,
+        );
+        let mut records = records_of_jobs(vec![root, retry.clone()]);
+        let attempt = carried(&records, &format!("try again on {ROOT_JOB}"));
+        let retry_id = JobId::parse(RETRY_JOB).unwrap();
+        let narrow = retry_reading_with(&[FORMAT_ONLY]);
+        let unchanged = with_retry_corrections(&attempt, &records, &retry_id);
+        assert!(kept(&narrow, &unchanged).is_err());
+        // The line recorded as a correction of reading 0 exempts the dropped outcome.
+        retry.corrections.push(correction_on(
+            RETRY_JOB,
+            0,
+            "Drop the skills review steps work.",
+        ));
+        records.jobs.insert(RETRY_JOB.into(), retry);
+        let checked = with_retry_corrections(&attempt, &records, &retry_id);
+        assert_eq!(
+            checked.retry_corrections,
+            ["Drop the skills review steps work."]
+        );
+        assert!(
+            attempt.retry_corrections.is_empty(),
+            "the brief's attempt is not changed"
+        );
+        kept(&narrow, &checked).unwrap();
+    }
+
+    #[test]
+    fn original_outcome_a_line_given_to_a_retry_with_no_reading_is_recorded_as_reading_zero() {
+        let root = rejected_with_reading(ROOT_JOB, "add skills and format", &[SKILLS_TOO]);
+        let mut retry = closed_job(
+            RETRY_JOB,
+            &format!("try again on {ROOT_JOB}"),
+            OutcomeState::Dropped,
+            "no reading",
+            false,
+        );
+        let records = records_of_jobs(vec![root, retry.clone()]);
+        let request = format!("try again on {ROOT_JOB}");
+        let (correction, intervention) =
+            readingless_correction(&records, &retry, &request, "drop the skills work").unwrap();
+        assert_eq!(correction.n, 0);
+        assert_eq!(correction.text, "drop the skills work");
+        assert_eq!(correction.intervention, intervention.id);
+        assert_eq!(intervention.class_of_work, "feature");
+        assert_eq!(
+            intervention.job.as_ref().map(JobId::as_str),
+            Some(RETRY_JOB)
+        );
+        // Not a retry request, or the retried job's class is unknown: nothing is recorded.
+        assert!(readingless_correction(&records, &retry, "add a thing", "x").is_none());
+        let unknown = format!("try again on {RETRY_JOB}");
+        assert!(readingless_correction(&records, &retry, &unknown, "x").is_none());
+        // A second line would collide with the first: the records are append-only.
+        retry.corrections.push(correction_on(RETRY_JOB, 0, "first"));
+        assert!(readingless_correction(&records, &retry, &request, "second").is_none());
+    }
+
+    #[test]
+    fn original_request_refusal_is_declared_intended() {
+        let criterion = Criterion {
+            text: "The change refuses more readings and the higher refusal rate is intended: expected 5% of \
+                   newly refused readings, because only retry readings that drop an original outcome are affected."
+                .into(),
+            kind: CriterionKind::Content,
+        };
+        assert_eq!(replay_declaration(&[criterion], &[]).share, Some(5));
+        let doc = reading_source()
+            .split("pub fn check_original_request_kept")
+            .next()
+            .unwrap()
+            .rsplit("\n\n")
+            .next()
+            .unwrap()
+            .replace("\n/// ", " ");
+        for phrase in [
+            "This check refuses more readings; the higher refusal rate is intended",
+            "expected 5% of newly refused readings",
+            "The replay passes no earlier attempts",
+        ] {
+            assert!(doc.contains(phrase), "the doc comment lacks {phrase:?}");
+        }
+        let changelog = include_str!("../../../CHANGELOG.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "check_original_request_kept",
+            "higher refusal rate is intended",
+            "expected 5% of newly refused readings",
+            "prevention to add on top of the original request",
         ] {
             assert!(changelog.contains(phrase), "CHANGELOG.md lacks {phrase:?}");
         }

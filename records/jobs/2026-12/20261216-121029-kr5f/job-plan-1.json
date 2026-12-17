@@ -1,0 +1,391 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-121029-kr5f",
+  "round": 1,
+  "at": "2026-12-17T13:27:04.548005143Z",
+  "invocation_seq": 2,
+  "approach": "When the critic says the reading misread the request, `end_round` no longer ends the job on its own. It returns a new `RoundEnd::Misread` that carries the unchanged stop text and the explanation. `plan_round` passes this up as `Planned::Misread`. `dispatch` (run/mod.rs) then re-reads once, only if a stated set of conditions holds (decision 1). If any condition fails, the job stops with the same text as today plus a reason suffix.\n\nThe re-read reuses `read_for` and `read_once` in reading.rs. `read_for` becomes a thin wrapper over a new `read_for_with` that takes the critic's explanation. The explanation reaches the reader through a new per-job `ReaderInputs.plan_misread` field and section in `briefs/reader.rs`, so no shipped prompt file grows.\n\npin.rs gets one private `read_again` helper shared by `reread_after_configuration_change` and the new misread path.\n\nThe first pass's records (planner, critic, reader invocations, plan, critique, reading n+1) are committed by a new `commit_reread` in close.rs. `dispatch` then calls itself with the new reading, the same recursion the configuration-change path uses at mod.rs:1165. That rewrites job.json and the producer brief for reading n+1, and runs a fresh planning pass whose round numbers continue after the first pass.\n\nThe one-reread limit is enforced in code. It holds when the job already holds a critique with `request_reading_mismatch` set, so no new record field is needed.\n\nThe landing gate would refuse such a job today, because its reading would follow planner and critic runs (athena-gate invariant.rs:767-777 and jobs.rs:548). The plan therefore also lets the gate accept planning invocations that precede the accepted reading, but only when a misread critique record is in the job. The gate crate gets tests for this.\n\nNo refusal or matching rule is added or changed. The new reading goes through the unchanged `refusing_check` at reading.rs:737, so the refusal-corpus input-form mapping does not apply.",
+  "decisions": [
+    {
+      "choice": "Enforce the single reread in dispatch, and only when every condition holds: (a) accepted_by == AcceptedBy::Flag; (b) the job holds no critique with request_reading_mismatch from an earlier pass (the first-pass critique is committed before the recursion); (c) the misread round < [job_plan] max_rounds; (d) the job's reading count < [budget] max_readings; (e) `preflight(Dispatch{planned:true})` passes at spent + reader_usd. Otherwise stop with the unchanged text plus a suffix.",
+      "reason": "(a) is the existing reread rule at mod.rs:1148, where only a Flag caller with an unchanged scope continues without a person. The live athena.toml has mode=\"hard\", max_rounds=5, max_readings=5, reader_usd=2.00. (b) uses records that already exist (Critique.request_reading_mismatch, athena-data records/plan.rs:171), so there is no new field. (e) matches the check the recursive dispatch runs at mod.rs:1204, so the recursion cannot fail there after the first pass is committed. Existing tests that use AcceptedBy::User (run/tests.rs:2254, job_plan.rs:637) keep stopping exactly as today.",
+      "rejected": [
+        {
+          "option": "Add a reread counter field to the job or critique record",
+          "why": "The brief says to prefer no new record field. A new field also needs check_record_file, AnyRecord and a round-trip test, and the derived rule is enough."
+        },
+        {
+          "option": "Let an AcceptedBy::User run continue into the reread",
+          "why": "The existing rule (mod.rs:1148) sends every reread of a user-accepted job back to the user. A dispatched job cannot be handed back, so stopping is the safe reading of that rule."
+        },
+        {
+          "option": "Restart round numbers at 1 for the new reading",
+          "why": "Plan and critique records are keyed by round (`job-plan-<round>.json`, athena-data records/plan.rs:94), so a restart would overwrite the first pass's records. `ReserveStage::Planner{round}` (reading.rs:143-145) also counts remaining rounds from the round number. Continuing the numbering keeps the money reserve exact."
+        }
+      ]
+    },
+    {
+      "choice": "Do the re-read inside the dispatched job, and make the second dispatch by calling `dispatch` again with the reloaded records and the new reading, as the configuration-change path does at mod.rs:1154-1172. Before that, commit the first pass's records in one records-only commit (`commit_reread` in close.rs, modelled on `commit_hold` at close.rs:216).",
+      "reason": "Everything in `dispatch` that depends on the reading (the producer brief, the Job record's accepted_reading, brief_sha256, allowed_paths, ctx.reading, the verifier and scoring) is rebuilt by the same code. No second pipeline is needed. `ctx.spent` and `next_seq` read job.invocations (mod.rs:1679-1690), so after the reload they count the first pass and the reread reader. The second pass seeds `plan_round` only when the job has no plans, so a retry's kept-plan seed is not applied twice. In mode=hard the second dispatch also plans whenever a misread critique is already on the job, so a non-hard new reading is still planned.",
+      "rejected": [
+        {
+          "option": "Swap `reading` and `accepted` inside the current dispatch and keep going",
+          "why": "The prediction commit, job.json (accepted_reading=n, brief_sha256) and brief-producer.md would stay those of the old reading, and the gate checks brief_sha256 (athena-gate jobs.rs:489-511)."
+        },
+        {
+          "option": "Close the job as today and let the drain retry as a new job",
+          "why": "The brief and criterion 1 require the same job to reach the producer. The drain attempts counter (drain.rs) would also count the stopped job as a failed attempt."
+        }
+      ]
+    },
+    {
+      "choice": "Relax the landing gate narrowly. In `prediction_problem` (invariant.rs:754) and `dispatch_order_problem` (jobs.rs:535), a Planner or Critic invocation whose seq is below the accepted reading's invocation_seq is ignored, but only when JobFiles holds a Critique with request_reading_mismatch whose invocation_seq is also below it. `JobFiles::load` collects `AnyRecord::Critique` for this.",
+      "reason": "After a reread the accepted reading n+1 is recorded after the first pass's planner and critic runs. Today prediction_problem refuses that (`reading.invocation_seq >= inv.seq`, invariant.rs:771), and dispatch_order_problem refuses invocations that started before the second dispatched_at (jobs.rs:548). Without this relaxation every reread job would fail to land. Producer and verifier invocations stay strictly ordered, and an unexplained planner run before the reading is still refused.",
+      "rejected": [
+        {
+          "option": "Leave the gate alone",
+          "why": "The reread job would run but could never land. The gate doc (invariant.rs:12-14) requires the reading to precede the dispatch and the work."
+        },
+        {
+          "option": "Exempt every Planner or Critic invocation from the order rules",
+          "why": "Too weak. The exemption should apply only when the records show a misread verdict."
+        }
+      ]
+    },
+    {
+      "choice": "The reader gets the correction through a new `ReaderInputs.plan_misread: Option<String>`, rendered as its own section in `briefs/reader.rs` (framed as quoted data from the plan critic, not as a user reply or a rule refusal). The reread's reader invocation is a first read (`reading_attempt.attempt == 1`).",
+      "reason": "The existing `refusal` slot would label the text a broken reading rule and mark the invocation `attempt == 2`, which `read_ends` (reading.rs:1530-1548) and status.rs:219-238 group with the previous read. The `history` correction is rendered as 'The user replied ... take precedence' (reader.rs:645-654), which is wrong for a critic's text. The new section lives in the per-job brief, outside the BudgetSet prompt sets (docs/system-facts.md, 'Prompt sets and budgets'), so no shipped prompt file changes.",
+      "rejected": [
+        {
+          "option": "Reuse `refusal`",
+          "why": "Wrong wording, and the attempt-2 accounting would be corrupted."
+        },
+        {
+          "option": "Reuse `history`",
+          "why": "It would present the critic's text as a user's reply that outranks the reading."
+        },
+        {
+          "option": "Edit critic.md or reader.md",
+          "why": "Out of scope. The system-facts budgets are tight: reader 1998 of 2000."
+        }
+      ]
+    },
+    {
+      "choice": "A misread in the last planning round (round >= max_rounds) is not re-read. It stops as today and the suffix says no planning round was left.",
+      "reason": "The new pass would have no round to plan in. Continuing the numbering means rounds are shared between the readings, which the decision notes in job-planning.md.",
+      "rejected": [
+        {
+          "option": "Give the new reading a fresh full set of rounds",
+          "why": "It needs a round offset in `last_round`, the stop text and ReserveStage, and a plan-record path scheme change."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed planning stage. 1) Accepted (planning.rs RoundEnd::Accepted, mod.rs:1463): unchanged; the producer runs and nothing else reads new state. 2) Ordinary stop (reject, last-round revise, a planner or critic failure, an invalid plan, a budget stop): stop_planning at planning.rs:385 then close_dispatched (mod.rs:1466), a Failed outcome with the PLANNING_STOPPED_PREFIX reason read by retry.rs, status and introspection, unchanged. 3) Misread, not eligible: a new `stop_misread` in mod.rs calls stop_planning with the unchanged text plus a suffix and then close_dispatched. State: Failed, verification_passed None. The next readers are retry.rs:743 and the introspection and status code, which match the prefix and the substring. 4) Misread, eligible, but the reader errors (check_budget bail or the reader could not run, reading.rs:599, 696): the closing gets no new invocation, and stop_misread appends 're-read failed: {e}'. If `refuse_if_stopped` is set (the kill switch), the Err is propagated instead, so the job stays dispatched as an interrupt (the same as a planner kill at planning.rs:547). 5) Reader ran but gave no usable reading (Failed or Refused): its invocations go into closing.new_invocations, so spend and the score count them. Stop with the suffix 're-read once; the new reading was refused: ...'. 6) Reread gave a reading of another scope (`same_scope` false, reading.rs:79): the invocations and the reading record go into the closing and the job stops with 'a person must accept the new reading'. The job is Failed and a retry reads it fresh. 7) Same scope: `commit_reread` commits plans, critiques, invocations and reading n+1, with no outcome, so the job is Dispatched, then dispatch recurses. A crash between the two leaves a Dispatched job that `recover_interrupted` (manage.rs:240) closes from the live records. Inside the recursion every exit is 1-6 again, and exit 3 now fires on the critique from (b). Holds (disk, build slot) are Err from `go`, handled by go_job's Dispatched branch (mod.rs:519-533). 8) `commit_reread` fails: Err propagates, nothing is half-written, and the job is interrupted.",
+      "reason": "The brief requires one line per exit for a changed stage. These are all the exits: success, fail, error, hold and interrupt each appear above.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "purpose": "Add RoundEnd::Misread and a Planned result type for `plan_round` (Accepted, Stopped, Misread{stop_text, explanation}). `end_round` returns Misread instead of stopping. `plan_round` takes a first_round, so rounds continue after the first pass. Update the doc comments.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "`dispatch` handles Planned::Misread: eligibility checks, `stop_misread`, the reread via pin.rs, scope check, `commit_reread`, and the recursive dispatch with the reloaded records. It seeds `plan_round` only for a job with no plans and plans whenever a misread critique is on the job.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "purpose": "Extract `read_again` from `reread_after_configuration_change` (the shared reader call, with an optional critic explanation), and add the misread entry that returns the reading and invocations without committing.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "purpose": "Add `commit_reread`, a records-only commit of the first pass (the same shape as `commit_hold`) that includes the reread's reader invocation and the new reading record.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `read_for_with` and a `misread: Option<&str>` argument on `read_once`; `read_for` delegates with None. Pass the field into `ReaderInputs`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "purpose": "Add `ReaderInputs.plan_misread` and its section in the reader brief, framed as quoted critic data that the reader checks against the request. No shipped prompt file changes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/terms.rs",
+      "action": "modify",
+      "purpose": "Set `plan_misread: None` in the ReaderInputs literal at line 362.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Set `plan_misread: None` in the test literal at line 4616 and add a test of the new section.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/jobs.rs",
+      "action": "modify",
+      "purpose": "`JobFiles` collects critiques. Add a helper that names a superseded planning invocation. Use it in `dispatch_order_problem`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/invariant.rs",
+      "action": "modify",
+      "purpose": "`prediction_problem` skips a superseded planning invocation; update the header and doc text.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/landing_tests.rs",
+      "action": "modify",
+      "purpose": "Add the two gate tests: accepted with a misread critique, refused without one.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the tests for criteria 1, 2, 3 and 5, the User-caller, scope-change, last-round and budget stops, and a `critique_with_verdict` helper.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "action": "modify",
+      "purpose": "Add the end-to-end test on real records and the gate checks.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One Unreleased entry that states only what the diff does.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append one decision with a Provenance bullet that cites proposal 20261108-220029-48yj; edit no existing entry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "purpose": "Add a short note on the one reread after a misread verdict and on rounds shared by both readings.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read the files listed above again, plus the tests near run/tests.rs:1316-1420 and 3208. In reader.rs add `plan_misread: Option<String>` to `ReaderInputs` and a section (heading, a sentence that the plan critic judged the previous reading a misread of the request, the quoted explanation, 'read the request again and return a reading that fixes it'). Set `plan_misread: None` at reading.rs:622, terms.rs:362 and briefs.rs:4616, and add a briefs.rs test for the new section.",
+    "In reading.rs rename the body of `read_for` to `read_for_with(..., misread: Option<&str>)` and give `read_once` the argument. Both calls inside it pass `misread` through. Make `read_for` call it with None. Keep `attempt_number = if refusal.is_some() {2} else {1}` unchanged.",
+    "In pin.rs extract the shared `read_again(jc, records, job, misread, ui)` that runs `earlier_attempt`, builds `history` from job.readings and corrections as `correct()` does (reading.rs:1419-1431), and calls `read_for_with`. Return (reading, invocations, error). `reread_after_configuration_change` calls it with None and then commits as before. Add `reread_after_misread` returning the same, with the max_readings bail turned into an Err the caller turns into a stop.",
+    "In planning.rs: add `RoundEnd::Misread { stop_text: String, explanation: String }` and a `Planned` enum (Accepted(String), Stopped, Misread{stop_text, explanation, round}). In `end_round` build the stop text through the same helper as `stop` and return Misread in the `request_misread` branch. `plan_round` takes `first_round: u32` and loops `first_round..=cfg.max_rounds`; round 1 stays the only round that uses `resumed_from`. Rewrite the doc comments on `plan_round` and `end_round`. Leave stop_planning unchanged.",
+    "In close.rs add `commit_reread(&self, ctx, closing: Closing, extra: Vec<NewFile>) -> Result<()>`, which calls `push_closing_records`, appends the reading and invocation files and commits them, with the subject 'Read again: the critic judged the reading a misread' and the Athena-Job trailer. Make `push_closing_records` `pub(super)` if it needs to be used from mod.rs.",
+    "In mod.rs add the dispatch handling. On Planned::Misread compute `eligible` (decision 1). Build `stop_misread(ctx, closing, text, suffix)` using `stop_planning`. If eligible, call `reread_after_misread` with the critic's explanation, with seq = ctx.next_seq(&closing) and spent = ctx.spent(&closing). On Err, propagate it if the kill switch is set (`refuse_if_stopped`) and otherwise stop with 're-read failed'. Push the invocations to closing.new_invocations. With no usable reading, stop with the refusal text. With a reading whose `same_scope` is false, add the reading file to closing.files and stop. Otherwise call `commit_reread`, reload the head, records and job as at mod.rs:1154-1160, and `return self.dispatch(...)` with the new reading. At the top of the planning branch, seed `plan_round` only when `job.plans.is_empty()`, pass first_round = last plan round + 1, and let `planned` also be true when a misread critique is on the job.",
+    "In athena-gate jobs.rs make `JobFiles` collect `AnyRecord::Critique` and add `superseded_planning(files, inv, reading_seq)` (Planner or Critic, seq below the reading's invocation_seq, and a critique with request_reading_mismatch whose invocation_seq is below it). Use it in `dispatch_order_problem` (skipping the dispatched_at check) and in `prediction_problem` in invariant.rs. Update the module and function doc comments.",
+    "Add the gate tests in landing_tests.rs: a landed job with a first-pass planner and critic, a misread critique, and reading 2 passes both functions. The same records without the critique, or with a producer invocation before the reading, are refused with the existing messages. Keep the existing late-reading cases (landing_tests.rs:672, 1237) passing.",
+    "Write the run/tests.rs tests (criteria 1, 2, 3, 5): the reread, the second misread (with the 'already re-read once' text), reject and last-round revise with Flag, a User caller, max_readings reached, a misread in the last round, a changed-scope reread, a refused reread and a reader failure. Add `critique_with_verdict` if needed. Each asserts the Reader call count and the end state.",
+    "Write the end-to-end test in job_plan.rs (criterion 8), which uses real committed records and calls `JobFiles::load`, `prediction_problem` and `dispatch_order_problem`.",
+    "Update CHANGELOG.md (an Unreleased entry), append the decision to docs/decisions.md (read the last decision number first; add a Provenance bullet citing 20261108-220029-48yj and the root cause: the stop in `end_round` ended the whole job on a verdict the reader could act on), and add the short note to docs/design/job-planning.md. Run fmt, clippy and the full test suite."
+  ],
+  "risks": [
+    {
+      "risk": "The landing gate refuses a reread job, because the accepted reading follows the first pass's planner and critic runs (invariant.rs:767-777; jobs.rs:548). The brief's deliverable list does not name athena-gate.",
+      "mitigation": "A narrow relaxation (decision 3), tied to a stored misread critique, with gate unit tests and a real-records end-to-end check of both gate functions. The list of deliverables is Athena's own estimate, and this is the least invasive way to make the feature land. The gate crate's tests and athena-core's pr_check tests run in `cargo test --locked`."
+    },
+    {
+      "risk": "Mid-job re-dispatch rewrites job.json and brief-producer.md, so a crash or error between the reread commit and the second prediction commit leaves a Dispatched job with a reading n+1 and old job.json.",
+      "mitigation": "Eligibility and budget are checked before the reread commit (decision 1 (e)), so only a disk or slot hold or a crash can interrupt. Both are the same states as an interrupt in any planning round. `go_job` reports it and `athena retry` reads again (mod.rs:519-537)."
+    },
+    {
+      "risk": "Spend: the reread adds one reader call (capped at reader_usd 2.00) and a second planning pass, up to the remaining rounds.",
+      "mitigation": "The reread is limited to one per job in code. The same `preflight` rules apply to the second pass (planning.rs:494, 717, mod.rs:1204). The pre-check in decision 1 (e) stops a job that cannot afford it before any money is spent."
+    },
+    {
+      "risk": "A person-accepted run (AcceptedBy::User) still stops on a misread, so interactive users do not gain from the change.",
+      "mitigation": "This follows the existing rule at mod.rs:1148. The stop suffix says the run was not re-read because a person must accept any new reading."
+    },
+    {
+      "risk": "Changing the stop for a Flag caller changes the drain's retry accounting for jobs that were failing at planning.",
+      "mitigation": "Such jobs now fail only after two misreads. drain.rs reads only the closed outcome (Failed) and its reason prefix, which are unchanged; this is reasoned from the code and is not asserted by a drain test, so the producer should run the drain tests (`cargo test --locked -p athena-cli --test drain`) as part of cargo test."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "plan_round return type and the RoundEnd::Misread arm",
+      "dependent": "crates/athena-core/src/run/mod.rs:1463-1467 (`dispatch`, the only caller of `plan_round`, listed at planning.rs:407 and mod.rs:1464)",
+      "kind": "code",
+      "test": "a_misread_verdict_re_reads_the_request_once_and_plans_again and a_second_misread_stops_the_job_after_one_reread (run/tests.rs); the existing planning tests (tests.rs:1316-2400) use the Accepted and Stopped exits and pass unchanged",
+      "reason": null
+    },
+    {
+      "name": "Stop text 'the critic judged that the reading misread the request: {how} (round N of M). {summary} Findings: ...'",
+      "dependent": "crates/athena-core/src/run/tests.rs:2254-2296 and crates/athena-cli/tests/job_plan.rs:637-656 (existing misread-stop assertions)",
+      "kind": "code",
+      "test": null,
+      "reason": "These tests use AcceptedBy::User through finished_job (tests.rs:3208) and `go(..., AcceptedBy::User)`. The decision-1 rule (a) keeps that path stopping with the same text. The suffix is appended after the findings, and the tests use `contains`."
+    },
+    {
+      "name": "Critique.request_reading_mismatch and the planning-stopped reason",
+      "dependent": "crates/athena-core/src/reading/retry.rs:743 (a retry's earlier-attempt text quotes the stopped job's critique 'the reading misread the request: {how}'); crates/athena-core/src/reading.rs:2473 (test using PLANNING_STOPPED_PREFIX); crates/athena-cli/src/display.rs:1984 and crates/athena-core/src/status.rs:143 (the trace and status of request_reading_mismatch)",
+      "kind": "code",
+      "test": "The existing display.rs:2298-2303 tests, and the second-misread test, which asserts both stored critiques.",
+      "reason": "They read stored critiques by round and the reason prefix. The reason prefix and the stored field are unchanged. A job that re-read and then landed keeps its round-1 misread critique, which these readers show as a plain per-round note (display.rs:1984), and retry.rs reads critiques of failed jobs only."
+    },
+    {
+      "name": "prediction_problem and dispatch_order_problem ('the prediction precedes the work' and 'invocations start after dispatch')",
+      "dependent": "crates/athena-gate/src/invariant.rs:638 (landing check) and crates/athena-gate/src/jobs.rs:514 (`dispatch_order_problem` at the job-record check) and crates/athena-core/src/pr_check.rs:161 (`landing_problem` calls `prediction_problem`)",
+      "kind": "rule",
+      "test": "New gate tests in crates/athena-gate/src/landing_tests.rs (a superseded planning pass is accepted only with a misread critique; the same records without the critique are refused with the existing messages; the late-reading cases at landing_tests.rs:672 and 1237 still refuse); the pr_check.rs tests run through the same function; the CLI end-to-end test on real records.",
+      "reason": null
+    },
+    {
+      "name": "Prediction trailer for a job whose accepted reading was added mid-dispatch",
+      "dependent": "crates/athena-core/src/run/close.rs:39-41 (`introducing_commit` of reading-{n}.json for the Athena-Prediction trailer); athena-gate invariant.rs:21-22 (the landing check ignores that trailer)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The trailer will name the commit that added reading-(n+1).json, which is the reread commit. The landing check ignores the trailer (the invariant.rs header says 'Athena-Prediction is ignored'), and that commit is an ancestor of the closing commit, as for a configuration-change reread (mod.rs:1140)."
+    },
+    {
+      "name": "Job.accepted_reading, brief_sha256, dispatched_at after a second dispatch",
+      "dependent": "crates/athena-core/src/run/close.rs:479, manage.rs:173, athena-score/src/lib.rs:412, reading/replay.rs:148, status.rs:1468, display.rs:1903 (each reads Job.accepted_reading)",
+      "kind": "code",
+      "test": "a_misread_job_is_read_again_and_lands (job_plan.rs) asserts accepted_reading == 2, and the landing gate runs on it.",
+      "reason": "All of them read the final job.json, which the second dispatch rewrites with n+1, the new brief hash and the new dispatched_at, so they see one consistent accepted reading. The gate checks brief-hash and config-hash agreement against that reading (jobs.rs:460-511), which holds because both come from the second dispatch."
+    },
+    {
+      "name": "The configuration-change reread",
+      "dependent": "crates/athena-core/src/run/pin.rs:149-201 (`reread_after_configuration_change`), called at mod.rs:1140",
+      "kind": "code",
+      "test": "The existing tests at run/tests.rs:3050, 3100, 3160 and 3187 and run_pin_tests.rs:2308-2327 run unchanged. The function keeps its signature and calls the shared `read_again`.",
+      "reason": null
+    },
+    {
+      "name": "read_for and read_once signatures",
+      "dependent": "All callers of `read_for` (reading.rs:539 and ask, correct at 1436, read_unread, pin.rs:167)",
+      "kind": "code",
+      "test": "The existing reader-refusal tests in run_pin_tests.rs:2007-2073 (reading_attempts) and reading.rs tests.",
+      "reason": "`read_for` keeps its signature and calls `read_for_with(..., None)`. The new `read_once` argument is passed as None from every old path, so briefs and `reading_attempt` numbering are the same as before."
+    },
+    {
+      "name": "ReaderInputs.plan_misread (new field)",
+      "dependent": "crates/athena-core/src/reading.rs:622, crates/athena-core/src/reading/terms.rs:362, crates/athena-context/src/briefs.rs:4616 (struct-literal construction of ReaderInputs)",
+      "kind": "code",
+      "test": "The three sites set `plan_misread: None`. The existing reader-brief tests in briefs.rs, and a new briefs.rs test that the section appears with the quoted text only when set, are run by cargo test. The budgets test (system_facts_budgets_match_computed) is unaffected because the reader brief is outside the BudgetSet prompt sets (docs/system-facts.md, 'Prompt sets and budgets').",
+      "reason": null
+    },
+    {
+      "name": "Rounds shared across both readings, reader cap, readings cap",
+      "dependent": "athena.toml [job_plan] mode=\"hard\", max_rounds=5; [budget] max_readings=5, reader_usd=2.00, job_usd=50.00 (athena.toml:44-48, 219-226)",
+      "kind": "host_setting",
+      "test": "The criterion 2 test covers the max_rounds and max_readings stops.",
+      "reason": "The new code reads these existing keys only (max_rounds in `plan_round`, max_readings in the eligibility check, reader_usd in `check_budget` and the preflight). No key is added or changed. With mode=\"hard\" the second dispatch plans whenever a misread critique is on the job, so a non-hard new reading is still planned."
+    },
+    {
+      "name": "The reread runs inside one `go`; Dispatched state between the two commits",
+      "dependent": "crates/athena-cli/src/drain.rs (Flag caller `run_job` and its attempts rule; also `[parallel] max_concurrency` through `go_with_stages`, drain.rs:5168) and crates/athena-core/src/run/mod.rs:442-540 `go_job` (Dispatched state)",
+      "kind": "code",
+      "test": "a_misread_job_is_read_again_and_lands for the normal path. An interrupt between the two commits is the same state as an interrupt during any planning round, covered by the existing recover tests in manage.rs.",
+      "reason": "The drain passes AcceptedBy::Flag and gets one GoResult as before. Concurrency is unchanged: the job lock taken in go_job (mod.rs:485) is held for the whole recursion, and the build-folder slot is taken after planning (mod.rs:1487) as before. A crash between the commits leaves a Dispatched job, which go_job reports as interrupted (mod.rs:519-537) and `recover_interrupted` closes."
+    },
+    {
+      "name": "Reader invocation records of the reread",
+      "dependent": "crates/athena-core/src/reading.rs:1530-1548 `read_ends`, status.rs:219-238 (reading_attempt statistics)",
+      "kind": "code",
+      "test": "The criterion 5 test checks the recorded `reading_attempt` of the reread invocation.",
+      "reason": "The reread's first reader call is `attempt: 1` with no refusal (it is a fresh read, not a refused one), so `read_ends` counts it as a new read; only an internal rule-refusal retry makes `attempt: 2`."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A unit test in crates/athena-core/src/run/tests.rs, `a_misread_verdict_re_reads_the_request_once_and_plans_again`. It uses the repo_with_planning(3) fixture, `athena_with` and `planning_script` (tests.rs:1316). The critic queue is [misread=true with the reason 'It reads the request as a refactor', accept]. The planner queue is [good_plan()]. It calls `athena.go(job, AcceptedBy::Flag, &Quiet)`, which reaches `Athena::dispatch`.",
+      "command": "cargo test --locked -p athena-core a_misread_verdict_re_reads_the_request_once",
+      "observes": "Finished.state == Landed, and the reason does not contain 'the critic judged that the reading misread'. The recorded roles are [Reader, Planner, Critic, Reader, Planner, Critic, Producer, Verifier]. The second Reader prompt contains 'It reads the request as a refactor' inside the new plan-misread section. The first prompt does not. Plan and critique records exist for rounds 1 and 2, and the loaded job.json has accepted_reading == 2 with a reading-2.json beside reading-1.json.",
+      "fails_without": "Without the change the first misread ends the job as Failed with the misread reason, there is only one Reader call, and no Producer call.",
+      "seam": "Production entry point: `Athena::go` -> `dispatch` -> `plan_round`. Fixture: `athena_with(repo, state, PASSES, plenty_of_space, planning_script(...))` and the `Script` closure of the fake driver, injected as the driver. It exists today (tests.rs:192, 1316, 3208). The new test only adds a critique queue entry, using `critique_with_misread` (tests.rs:2187). The critic's accept, the misread verdict and the reader's reread run through the real end_round, dispatch, read_for_with and the gate-free records code. The double supplies only the model answers."
+    },
+    {
+      "criterion": 2,
+      "method": "A second test in run/tests.rs, `a_second_misread_stops_the_job_after_one_reread`. The critic queue is [misread, misread], and the script repeats its last answer. It uses AcceptedBy::Flag.",
+      "command": "cargo test --locked -p athena-core a_second_misread_stops_the_job_after_one_reread",
+      "observes": "Finished.state == Failed. The reason contains 'the critic judged that the reading misread the request: ' followed by the second critique's explanation, and the text 'the reading was already re-read once'. Exactly 2 Reader, 2 Planner and 2 Critic calls and 0 Producer calls. The stored critiques are rounds 1 and 2, both with request_reading_mismatch set. The test also builds a case where max_readings is reached, and a case that misreads in round max_rounds (planning.rs round >= max_rounds). Each stops with 1 Reader call and its own suffix.",
+      "fails_without": "If the limit were missing, the second misread would trigger a third read, so Reader calls would be 3 or the job would loop. If the reread were missing, there would be 1 Reader call.",
+      "seam": "Entry point: `Athena::go` -> `dispatch` -> `plan_round` -> `end_round`. The fixture is the same planning_script and athena_with as criterion 1, and it exists today. The limit under test is the production predicate in dispatch that reads job.critiques from the reloaded records, so the double does not decide it."
+    },
+    {
+      "criterion": 3,
+      "method": "A test in run/tests.rs, `an_ordinary_reject_or_a_last_round_revise_stops_with_no_reread`, and the same in crates/athena-cli/tests/job_plan.rs (the existing a_reject_a_misread... test at line 637 stays with AcceptedBy::User and shows that run path is unchanged). The run/tests.rs cases use AcceptedBy::Flag: a critic `reject`; and `revise` in every round up to max_rounds (3 in repo_with_planning(3)).",
+      "command": "cargo test --locked -p athena-core an_ordinary_reject_or_a_last_round_revise_stops_with_no_reread",
+      "observes": "Each case ends Failed with 'the critic rejected the plan' or the PLANNING_CAP_REASON text, with exactly 1 Reader call and no 'already re-read' text. A third case, a misread by an AcceptedBy::User run, also shows 1 Reader call and the unchanged misread text.",
+      "fails_without": "A change that re-read on any non-accept verdict, rather than only on request_misread, would show 2 Reader calls in the reject case.",
+      "seam": "The same entry point and fixture as criterion 1. The scripts exist today (tests.rs:1316 and `critique_with_misread`). A `critique_with_verdict` helper is a small test-only addition in tests.rs (step 11)."
+    },
+    {
+      "criterion": 4,
+      "method": "Review the diff of the two functions, and run the test that exercises the Misread branch. `end_round` (planning.rs:834-884) now returns RoundEnd::Misread in the request_misread branch instead of calling `stop`, and the doc comments of `plan_round` (planning.rs:393-406) and `end_round` (830-832) are rewritten.",
+      "command": "git diff -- crates/athena-core/src/run/planning.rs",
+      "observes": "The diff has no `return stop(format!(\"the critic judged that the reading misread the request` in `end_round`. A `RoundEnd::Misread { stop_text, explanation }` arm appears, and the stop text is built by one shared `stop` helper that still yields the identical string. The doc comments that say a misread stops the job are updated. The test from criterion 1 passes.",
+      "fails_without": "The criterion 1 test fails if the branch still returns RoundEnd::Stopped.",
+      "seam": "The diff itself, plus the `cargo test` run of criterion 1. No double is involved."
+    },
+    {
+      "criterion": 5,
+      "method": "Review the diff and the test. The reread calls `read_for_with` (reading.rs), which `read_for` also calls, and `read_again` in pin.rs, which `reread_after_configuration_change` also calls. No new reader invocation function is added. The new reading goes through `refusing_check` (reading.rs:737) with the usual acceptance rules. The criterion 1 test covers that path. A further assertion refuses a reread whose reading is invalid, via a script whose second reader answer breaks a reading rule.",
+      "command": "git diff --stat",
+      "observes": "The diff touches `read_for` and `read_once` by adding a parameter and one call path, and adds no function that builds a reader AgentInvocation. The existing config-change reread tests (run/tests.rs:3050-3191) still pass: `cargo test --locked -p athena-core run::tests::` The refused reread test shows the job stopping with 'the new reading was refused'.",
+      "fails_without": "A second reader implementation, or no `refusing_check`, would leave the refused-reread test with a Landed or a different result.",
+      "seam": "Entry point `dispatch` -> `read_for_with` -> `read_once`. The fixture is a scripted reader that returns a deliverable-less reading the existing rules refuse. Such readers exist in tests.rs (the refusal tests near reading.rs:6900). The step 11 test uses the existing `athena_with` script."
+    },
+    {
+      "criterion": 6,
+      "method": "Review the diff of CHANGELOG.md and docs/decisions.md and check that nothing under records/ changed.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "CHANGELOG.md has a new Unreleased entry that describes only: the one re-read after a misread verdict, the correction in the reader's per-job input, the continued round numbers, the gate relaxation and the tests. docs/decisions.md ends with one new appended decision, the next number after the last existing one, with a Provenance bullet that cites proposal 20261108-220029-48yj. The diff shows only added lines in decisions.md. `git status` lists no path under records/.",
+      "fails_without": "Not a behavior criterion."
+    },
+    {
+      "criterion": 7,
+      "method": "Run the recorded checks on the final tree. This includes the prompt budget tests (`system_facts_budgets_match_computed`, athena-cli/tests/budgets.rs), the gate tests and the refusal corpus (`cargo test -p athena-core --test refusal_corpus`, unchanged because no refusal rule changes; I did not run it).",
+      "command": "cargo test --locked",
+      "observes": "cargo fmt --all --check, cargo clippy --all-targets --locked -- -D warnings and cargo test --locked all exit 0. `git diff --stat -- crates/athena-context/prompts` is empty, so no shipped prompt file grew, and the budgets test passes with its lines unchanged.",
+      "fails_without": "A grown prompt file or a changed budget line fails budgets.rs.",
+      "seam": "The real checks. The athena-gate tests include the two new cases `a_landed_job_with_a_superseded_planning_pass_passes_the_prediction_rules` and `planning_before_the_accepted_reading_without_a_misread_critique_is_refused` (step 9). The crates that call the changed gate functions, athena-core (pr_check.rs:161) and athena-gate, run in the same cargo test."
+    },
+    {
+      "criterion": 8,
+      "method": "The tests from criteria 1 and 2 assert the outcome text, and an end-to-end test in crates/athena-cli/tests/job_plan.rs, `a_misread_job_is_read_again_and_lands`, runs on real committed records. Scenario: critiques [misread, accept] and `AcceptedBy::Flag`. After the run it loads `athena_gate::jobs::JobFiles::load` for the job and calls `prediction_problem(&files, &job, 2)` and `dispatch_order_problem`.",
+      "command": "cargo test --locked -p athena-cli --test job_plan a_misread_job_is_read_again_and_lands",
+      "observes": "The job lands with a plan. job.json names accepted_reading 2, reading-2.json exists, and both gate functions return no problem. The first misread leaves no stop reason on the final outcome. In the second-misread test the stop text appears only after round 2 and contains 'already re-read once'. `athena status`'s trace (display.rs:1984) shows the misread note on critique 1.",
+      "fails_without": "Without the gate relaxation, `prediction_problem` returns 'reading-2.json ... does not precede ...' for the first-pass planner, and the test fails. Without the reread, the job stays Failed after round 1.",
+      "seam": "Entry point `Athena::go` with the CLI test's `Fixture`/`Scenario` (job_plan.rs: `planned_config`, `Scenario::script`, `critique_of(\"accept\", &[], Some(...))` at job_plan.rs:462). The fixture exists. Its reader answers are scripted, and the test adds one reader answer. The gate functions run unmocked on the committed tree."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "e109bc3d74d30c1264761c7c887fc0aa118bd9f107271975b3979a9d1da453bc"
+}

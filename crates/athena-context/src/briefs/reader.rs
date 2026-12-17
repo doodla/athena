@@ -74,10 +74,19 @@ pub struct EarlierAttempt {
     /// The measured checks of the job's verification, one line each (`name: passed|failed (...)`), with no
     /// output text; empty when the job was not verified.
     pub checks: Vec<String>,
+    /// The acceptance criteria of the original request that a retry keeps, each as `[kind] text`: those of
+    /// the retried job's final reading and of the first job of its retry chain, each left out when that job
+    /// was stopped as a misread. Empty for a job that is not retried. The brief prints only the entries
+    /// `reading_criteria` does not already list.
+    pub original_outcomes: Vec<String>,
+    /// The texts of the corrections recorded on the retry job itself and the line the user just gave it. Used
+    /// by the reading check only; never printed.
+    pub retry_corrections: Vec<String>,
 }
 
 /// The cause, prevention, proposed next request and earlier cases of a retry that came from an
-/// introspection record.
+/// introspection record. The proposed request is a prevention to add on top of the original request, which
+/// stays the goal and deliverables; it is never the retry's whole scope.
 fn retry_cause_section(out: &mut String, cause: &RetryCause) {
     let _ = writeln!(
         out,
@@ -89,7 +98,7 @@ fn retry_cause_section(out: &mut String, cause: &RetryCause) {
     }
     let _ = writeln!(
         out,
-        "\nCause:\n\n{}\n\nPrevention:\n\n{}\n\nProposed next request, the starting point for this retry:\n\n{}\n",
+        "\nCause:\n\n{}\n\nPrevention:\n\n{}\n\nProposed next request, a prevention to add on top of the original request (the earlier job's request above stays the goal and deliverables), not a replacement for it:\n\n{}\n",
         quote(&cause.cause),
         quote(&cause.prevention),
         quote(&cause.proposed_request)
@@ -532,6 +541,25 @@ fn earlier_attempt_section(out: &mut String, inputs: &ReaderInputs) {
             attempt.job,
             quote(&attempt.request)
         );
+        let _ = writeln!(
+            out,
+            "That request is this retry's goal and deliverables, and each acceptance criterion it set stays unless a user correction below drops it. Anything else written here about the earlier attempt is added to it, never a replacement for it.\n"
+        );
+        let unlisted: Vec<&String> = attempt
+            .original_outcomes
+            .iter()
+            .filter(|o| !attempt.reading_criteria.contains(o))
+            .collect();
+        if !unlisted.is_empty() {
+            let _ = writeln!(
+                out,
+                "Acceptance criteria of the original request that the earlier job's own reading no longer lists (this retry keeps each one unless a user correction drops it):\n"
+            );
+            for outcome in unlisted {
+                let _ = writeln!(out, "{}", quote(outcome));
+            }
+            out.push('\n');
+        }
         if let Some(summary) = &attempt.reading_summary {
             let _ = writeln!(
                 out,

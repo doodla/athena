@@ -77,13 +77,103 @@ pub fn earlier_attempt_with(
         texts.append(&mut attempt.corrections);
         attempt.corrections = texts;
     }
+    attempt.original_outcomes = original_outcomes(job, &earlier, redactor)?;
     attempt.introspection = retry_cause(records, job, redactor)?;
     Ok(Some(attempt))
 }
 
+/// The acceptance criteria of the original request that a retry of `job` keeps, each as `[kind] text`: those
+/// of `job`'s final reading and, when `job` was itself a retry, those of the first job of its chain (the last
+/// of `earlier`, whose request the retry carries). A job stopped as a misread is left out: its reading
+/// misread the request, so its criteria must not bind the re-read. Redacted in one pass and without
+/// duplicates.
+fn original_outcomes(
+    job: &JobRecords,
+    earlier: &[&JobRecords],
+    redactor: &Redactor,
+) -> Result<Vec<String>> {
+    let mut sources = vec![job];
+    if let Some(root) = earlier.last() {
+        sources.push(*root);
+    }
+    let mut texts: Vec<String> = sources
+        .into_iter()
+        .filter(|j| !stopped_as_misread(j))
+        .filter_map(|j| j.latest_reading())
+        .flat_map(|r| &r.acceptance_criteria)
+        .map(|c| {
+            let kind = match c.kind {
+                CriterionKind::Content => "content",
+                CriterionKind::Behavior => "behavior",
+            };
+            format!("[{kind}] {}", c.text)
+        })
+        .collect();
+    redactor.redact_all(&mut texts)?;
+    let mut seen = BTreeSet::new();
+    texts.retain(|t| seen.insert(t.clone()));
+    Ok(texts)
+}
+
+/// `attempt` with the texts of the corrections recorded on the job `job` itself (the retry being read), so
+/// the reading check finds a user's drop that was recorded on the retry job. The brief is built from the
+/// attempt without them.
+pub(super) fn with_retry_corrections(
+    attempt: &EarlierAttempt,
+    records: &Records,
+    job: &JobId,
+) -> EarlierAttempt {
+    let mut checked = attempt.clone();
+    if let Some(own) = records.jobs.get(job.as_str()) {
+        checked
+            .retry_corrections
+            .extend(own.corrections.iter().map(|c| c.text.clone()));
+    }
+    checked
+}
+
+/// The Correction (reading 0) and Intervention that record `line`, a user's correction given to a retry job
+/// ("try again on <job>") that has no stored reading yet. `None` when the request is not a retry, the retried
+/// job has no known class, or the job already holds a Correction for reading 0 (records are append-only, so a
+/// second line cannot be stored; it is used for that read only).
+pub(super) fn readingless_correction(
+    records: &Records,
+    job: &JobRecords,
+    request_text: &str,
+    line: &str,
+) -> Option<(Correction, Intervention)> {
+    let retried = retried_job(records, request_text)?;
+    let class = records.jobs.get(retried.as_str())?.class()?.to_string();
+    if job.corrections.iter().any(|c| c.n == 0) {
+        return None;
+    }
+    let id = RecordId::generate(crate::now());
+    let correction = Correction {
+        job: job.id().clone(),
+        n: 0,
+        at: crate::now(),
+        kind: CorrectionKind::Correction,
+        text: line.to_string(),
+        intervention: id.clone(),
+    };
+    let intervention = Intervention {
+        id,
+        at: crate::now(),
+        what: format!("Corrected the retry of job {retried} before it had a reading: {line}"),
+        why: "The reading of the retry did not match what the user meant.".into(),
+        class_of_work: class,
+        category: InterventionCategory::CorrectedOutput,
+        job: Some(job.id().clone()),
+        source: InterventionSource::Observed,
+        with_staged_changes: false,
+    };
+    Some((correction, intervention))
+}
+
 /// The job's own introspection of its rejection or failure that can seed a retry: the latest recorded
 /// one with a proposed request. A proposal to relax or remove a gate never seeds a retry: it is for the
-/// review Hestia queues, and a producer must not be invited to weaken the check it is judged by.
+/// review Hestia queues, and a producer must not be invited to weaken the check it is judged by. Its
+/// proposed request is a prevention to add on top of the original request, not a replacement for it.
 pub(crate) fn retry_introspection<'a>(
     records: &'a Records,
     job: &JobRecords,
@@ -107,7 +197,8 @@ pub(super) const CASE_WHAT_CHARS: usize = 160;
 
 /// The cause, prevention, proposed request and earlier cases from `job`'s introspection record, redacted;
 /// `None` when the job has no such record. Earlier cases are the ids the record stored; classes are not
-/// matched again.
+/// matched again. The carried proposed request is labelled a prevention to add on top of the original
+/// request, which stays the retry's goal and deliverables; it is not a replacement for it.
 pub(super) fn retry_cause(
     records: &Records,
     job: &JobRecords,
@@ -613,6 +704,48 @@ pub(super) fn earlier_jobs<'a>(records: &'a Records, job: &'a JobRecords) -> Vec
     chain
 }
 
+/// Whether `job` was stopped in planning by the critic's judgement that its reading misread the request.
+///
+/// Read from stored fields, not from the reason text beyond its prefix: the job's outcome is `failed` with
+/// the planning-stopped reason, and one of its critiques stores `request_reading_mismatch`, which is stored
+/// only for a real misread (the critic's boolean decides) and the misread verdict ends the job at once, so
+/// the field is set on the critique that stopped it.
+pub fn stopped_as_misread(job: &JobRecords) -> bool {
+    job.outcome.as_ref().is_some_and(|o| {
+        o.state == OutcomeState::Failed
+            && o.reason
+                .starts_with(athena_data::records::PLANNING_STOPPED_PREFIX)
+    }) && job
+        .critiques
+        .iter()
+        .any(|c| c.request_reading_mismatch.is_some())
+}
+
+/// The first job `job` is a retry of, nearest first, that was itself stopped as a misread; `None` when no
+/// job of its retry chain was. This is how the one-reread limit is read from records: the reread of a
+/// misread is a retry job, so its chain holds the misread job.
+pub fn earlier_misread(records: &Records, job: &JobRecords) -> Option<JobId> {
+    earlier_jobs(records, job)
+        .into_iter()
+        .find(|j| stopped_as_misread(j))
+        .map(|j| j.id().clone())
+}
+
+/// The job that stands as the retry of `job` when `job` was stopped as a misread (see [`retries_by_job`]);
+/// `None` when it was not, or has no retry.
+pub fn misread_successor(records: &Records, job: &str) -> Option<JobId> {
+    let id = records.resolve(job).ok()?;
+    if !records
+        .jobs
+        .get(id.as_str())
+        .is_some_and(stopped_as_misread)
+    {
+        return None;
+    }
+    let next = retries_by_job(records).get(id.as_str())?.clone();
+    records.resolve(&next).ok()
+}
+
 /// The most bytes of one failed check's output that are carried; the end of the output is kept.
 pub(super) const CARRIED_CHECK_OUTPUT_BYTES: usize = 1024;
 
@@ -835,5 +968,7 @@ pub(super) fn carry(job: &JobRecords, redactor: &Redactor) -> Result<Option<Earl
         changed_files_omitted: work.changed_files_omitted,
         approach: work.approach,
         checks: work.checks,
+        original_outcomes: Vec::new(),
+        retry_corrections: Vec::new(),
     }))
 }

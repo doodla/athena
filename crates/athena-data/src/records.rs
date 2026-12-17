@@ -505,7 +505,7 @@ impl Reading {
 #[serde(deny_unknown_fields)]
 pub struct Correction {
     pub job: JobId,
-    /// The reading this line corrects.
+    /// The reading this line corrects; 0 when the line was given before any reading was stored.
     pub n: u32,
     pub at: Timestamp,
     pub kind: CorrectionKind,

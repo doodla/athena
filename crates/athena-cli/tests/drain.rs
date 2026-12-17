@@ -108,6 +108,9 @@ struct Stub {
     /// Which queued items are Athena's own improvement requests (the Steward's and Hestia's), and how many
     /// distinct jobs record the cause each addresses; none when not set.
     improvement: Improvement,
+    /// Runs that end on another job, as a job the plan critic stopped as a misread does: running the first
+    /// job reads the request again as the second, and that job is the one that lands or fails.
+    reread_as: Vec<(&'static str, &'static str)>,
 }
 
 impl Stub {
@@ -267,6 +270,11 @@ impl Steps for Stub {
                 .run_reason
                 .map_or_else(|| format!("ended {}", outcome.as_str()), String::from),
             cost: self.run_cost.unwrap_or(0.5),
+            job: self
+                .reread_as
+                .iter()
+                .find(|(from, _)| *from == job)
+                .map(|(_, to)| to.to_string()),
             ..Run::default()
         }
     }
@@ -1838,6 +1846,46 @@ fn a_timed_out_run_is_retried_to_resume_from_its_kept_work() {
 }
 
 #[test]
+fn a_job_that_was_read_again_after_a_misread_is_the_job_that_lands() {
+    // Running `a` reads its request again as `a2` (the plan critic judged `a` a misread); `a` is closed
+    // failed and cannot land, so the drain lands the job the run ended on.
+    let stub = Stub {
+        items: vec!["a"],
+        reread_as: vec![("a", "a2")],
+        outcomes: passing(),
+        ratings: RefCell::new(vec![5]),
+        ..Stub::default()
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert_eq!(log[..3], ["read a", "run a", "land a2"], "{log:?}");
+    assert!(!log.contains(&"land a".to_string()), "{log:?}");
+    assert_eq!(report.jobs[0].outcome, "passed");
+    assert_eq!(report.jobs[0].job, "a2");
+    assert_eq!(report.landed, 1);
+}
+
+#[test]
+fn a_job_read_again_after_a_misread_that_fails_is_the_base_of_the_next_retry() {
+    let stub = Stub {
+        items: vec!["a"],
+        reread_as: vec![("a", "a2")],
+        outcomes: RefCell::new(vec![OutcomeState::Failed, OutcomeState::Landed]),
+        ratings: RefCell::new(vec![5]),
+        ..Stub::default()
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert_eq!(
+        log[..4],
+        ["read a", "run a", "reread a2", "run a2-retry"],
+        "the retry is of the job that failed, not of the stopped one: {log:?}"
+    );
+    assert_eq!(report.jobs[0].job, "a2");
+    assert_eq!(report.landed, 1);
+}
+
+#[test]
 fn a_run_with_no_outcome_is_run_again_and_never_retried() {
     // `athena retry` takes only a rejected or failed job; a job with no outcome is still proposed.
     let stub = Stub {
@@ -1895,6 +1943,7 @@ fn a_run_that_needs_accepting_leaves_the_item_queued_without_a_failure() {
                 cost: 0.1,
                 needs_accepting: job == "a",
                 held: false,
+                job: None,
             }
         }
         fn land(&self, job: &str) -> Landing {

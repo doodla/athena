@@ -1,0 +1,185 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-121029-kr5f",
+  "n": 1,
+  "at": "2026-12-17T13:20:03.986551388Z",
+  "invocation_seq": 1,
+  "base_commit": "828e78f65488c26454120c70be677938b39d02f5",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Re-read the request when the plan critic judges a misread",
+  "summary": "When the plan critic says the reading misread the request, Athena no longer stops the job: it re-reads the request once, giving the reader the critic's explanation as a correction, then plans again from the new reading. A second misread verdict stops the job as today. Audience: Sri and whoever runs the drain, who lose whole jobs to this stop (six so far).",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Tests added for the reread and the second-misread stop; cargo test and clippy must pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run dispatch with a fake critic and count reader calls and end state."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fixed at the stop in end_round, where a misread verdict ends the job, not for one job."
+    },
+    {
+      "id": "mechanism",
+      "how": "The one-reread limit is enforced in code and tested."
+    },
+    {
+      "id": "designed",
+      "how": "Design is in job-planning.md and the proposal; the decision is recorded in a new appended decision."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: crates/athena-core/src/run/planning.rs (plan_round loop at ~407-450, end_round at ~834-880, where request_misread now returns RoundEnd::Stopped), crates/athena-core/src/run/mod.rs (plan_round call at ~1464, reread_after_configuration_change use at ~1140), crates/athena-core/src/run/pin.rs (reread_after_configuration_change at 149, the existing reread path to reuse), crates/athena-data/src/records/plan.rs and crates/athena-context/src/outputs.rs (request_reading_mismatch, misread_explanation). The planner reads the real entry point, Athena::dispatch -> plan_round. Records validation: if a record field is added (for example a reread count), the planner must name check_record_file, AnyRecord or the round-trip test that covers it. Prefer no new record field. The behavior is measured directly by running dispatch with the fake critic and counting reader invocations and the job's end state.",
+    "Existing code: crates/athena-core/src/run/pin.rs and crates/athena-core/src/run/planning.rs. The change reuses and extends the existing reread path and RoundEnd handling. It adds no second reader pipeline, and no new files under crates/.",
+    "Reading of the proposal: 'rereading' means one new reader call whose brief includes the critic's request_reading_mismatch text as a correction, followed by a fresh planning pass (round count restarts or continues, as the planner decides and documents). The reread is limited to one per job. A second misread, or a reading the refusal checks reject again, stops the job with the existing message.",
+    "The new reading goes through the same acceptance and refusal checks as any reading. If the reread changes the deliverables or scope, the existing rule for a changed reading applies (a person accepts it when the owner rules require that); the planner reads that rule and follows it, and does not invent a bypass.",
+    "Environment: none. No CI workflow, push, PR or records-branch read is involved.",
+    "Governance files: none changes. athena.toml, defaults.toml and workflows stay untouched. Prompt budgets are tight (reader 2 tokens left, critic 98), so the reread correction is passed in the reader's per-job input, not by growing a shipped prompt file.",
+    "Not a refusal rule: it is not a new reading-refusal check, so no replay percent applies. It does change a stop rule, so it is a hard job.",
+    "Related incidents (records 20261108-202036-khkh, 20261108-140502-2pkq, 20261103-135735-32k5, jobs 20261027-054248-rjf1, 20261103-135304-bwqp, 20261107-031917-r96w, 20261107-110049-k8c2, 20261027-044511-q59y, 20261027-202603-9dpf) are evidence only. Their own requests are not retried here. docs/design/job-planning.md is read for the planning design and is not edited beyond a short note on the reread."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A test in crates/athena-core/src/run/tests.rs drives Athena::dispatch with a fake critic that returns request_misread on the first plan round and accepts afterwards. It asserts that the job is not failed with 'the critic judged that the reading misread the request', that the reader was invoked a second time with the critic's explanation in its brief, and that the job reaches the producer. Run with cargo test; the test fails on the code before the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test in the same file has the fake critic return request_misread on both the first plan and the reread plan. It asserts that the job stops exactly as today, with the misread message, after only one reread (the reader invoked twice in total). Run with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows that an ordinary critic reject or revise-in-last-round still stops the job with no reread, so the reread is limited to the misread verdict. Run with cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff to crates/athena-core/src/run/planning.rs (end_round and plan_round) shows the request_misread branch no longer returns RoundEnd::Stopped on the first misread. The doc comments on plan_round and end_round that say a misread stops the job are updated to match.",
+      "kind": "content"
+    },
+    {
+      "text": "The reread reuses the existing reading path (crates/athena-core/src/run/pin.rs reread or the reader invocation used by dispatch), so the diff has no second reader implementation. The new reading passes the usual acceptance gate.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an entry that states only what the diff does. A new appended decision with a Provenance bullet, citing proposal 20261108-220029-48yj, is added to docs/decisions.md. No existing decision entry is edited, and nothing under records/ changes.",
+      "kind": "content"
+    },
+    {
+      "text": "Athena's recorded fmt, clippy and test checks pass on the final tree. This includes the prompt budget tests, which show that no shipped prompt file grew.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Outcome for the reader: a job whose first reading was judged a misread now ends with a second reading and a plan. Its stop reason appears only after the second misread, and the status or stop message says the reading was already re-read once. The change shows this in the stop text and in the test assertions.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-agent/src/fake.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-context/src/outputs.rs",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Changing the critic prompt or any shipped prompt file (token budgets are nearly full)",
+    "Changing athena.toml, defaults.toml or workflows",
+    "Adding or tightening any reading refusal check",
+    "Retrying the cited failed jobs (rjf1, bwqp, r96w, k8c2, q59y, 9dpf) or their features",
+    "Editing or removing records/ or existing decisions",
+    "Changing how rounds, revise or reject verdicts end a job other than the misread verdict"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.9,
+        "p50": 2.6,
+        "p90": 8.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 6000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6871069182389937,
+      "p_user_intervenes": 0.07988748241912798,
+      "cost_usd": {
+        "p10": 0.5587107798739641,
+        "p50": 1.6161060052264795,
+        "p90": 7.198801428602267
+      },
+      "wall_time_s": {
+        "p10": 611.1488324073313,
+        "p50": 2266.4200456469994,
+        "p90": 4939.743357098463
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the change touches the run pipeline, needs fake-agent tests across the reader and critic, and is a hard job with a planner and critic.",
+  "urgent_reason": "It cuts planning stops, which lose a whole job's planning spend and force retries (six jobs lost this way).",
+  "hard_reason": "It changes the run pipeline: how planning ends and how a job is read and planned, including a stop rule (end_round in run/planning.rs).",
+  "producer_effort": "high"
+}

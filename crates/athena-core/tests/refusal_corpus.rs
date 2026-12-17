@@ -93,7 +93,8 @@ struct Case {
 
 /// The input forms the corpus must hold. A form no case carries fails `corpus_covers_the_listed_input_forms`;
 /// a case tag outside this list fails it too, so a typo cannot hide a gap.
-const INPUT_FORMS: [&str; 77] = [
+const INPUT_FORMS: [&str; 78] = [
+    "try-again-on-job",
     "dash-bullet",
     "star-bullet",
     "number-dot-parts",
@@ -2340,7 +2341,85 @@ fn request_citing_cases() -> Vec<Case> {
     )];
     c.reading.out_of_scope = vec!["The reader and verifier prompts are not changed".into()];
     out.push(c);
+    out.extend(try_again_on_cases());
     out
+}
+
+/// Retries of the form "try again on <job>" whose introspection proposed less than the original request: the
+/// original request asked for skills work and for a greeting line, the proposal covers the greeting only.
+/// Rebuilt from the shape of job 20261108-041939-fqaz, whose retry kept the formatting fix and dropped the
+/// skills work. The reading must keep both outcomes unless a user correction drops one.
+fn try_again_on_cases() -> Vec<Case> {
+    const SKILLS: &str = "The skills review work is listed in the roadmap";
+    const GREETING: &str = "The guide ends with a greeting line";
+    let build = |id: &'static str, corrections: &[&str], criteria: &[&str], expected: Expected| {
+        let request = format!("try again on {RETRIED_JOB}");
+        let mut c = case(
+            id,
+            "job 20261108-041939-fqaz, a retry narrower than its original request; rebuilt from the job brief",
+            &["try-again-on-job"],
+            &request,
+            0,
+            expected,
+        );
+        let mut attempt = earlier(
+            RETRIED_JOB,
+            "Add the skills review work and a greeting line",
+        );
+        attempt.original_outcomes = vec![
+            format!("[content] {SKILLS}"),
+            format!("[content] {GREETING}"),
+        ];
+        attempt.corrections = corrections.iter().map(|s| s.to_string()).collect();
+        c.attempt = Some(attempt);
+        c.reading.summary = format!("Retry of job {RETRIED_JOB}: the greeting line is added.");
+        c.reading.deliverables = vec![deliverable(
+            "crates/athena-core/src/reading.rs",
+            DeliverableAction::Modify,
+        )];
+        c.reading.out_of_scope = vec!["The reader and verifier prompts are not changed".into()];
+        c.reading.acceptance_criteria = criteria
+            .iter()
+            .map(|text| Criterion {
+                text: (*text).into(),
+                kind: CriterionKind::Content,
+            })
+            .collect();
+        c
+    };
+    let refuse = Expected::Refuse("check_original_request_kept");
+    vec![
+        build(
+            "try-again-on-reading-drops-an-original-outcome",
+            &[],
+            &[GREETING],
+            refuse.clone(),
+        ),
+        build(
+            "try-again-on-reading-keeps-every-original-outcome",
+            &[],
+            &[GREETING, SKILLS],
+            Expected::Accept,
+        ),
+        build(
+            "try-again-on-outcome-dropped-by-a-correction",
+            &["Drop the skills review work, only fix formatting."],
+            &[GREETING],
+            Expected::Accept,
+        ),
+        build(
+            "try-again-on-constraint-correction-is-not-a-drop",
+            &["Only touch skills/review.md; do not change README."],
+            &[GREETING],
+            refuse.clone(),
+        ),
+        build(
+            "try-again-on-ignore-correction-is-not-a-drop",
+            &["Ignore the clippy warnings in skills/review.md."],
+            &[GREETING],
+            refuse,
+        ),
+    ]
 }
 
 /// Cases for the checks on the reading's own text, criteria, survey and paths.

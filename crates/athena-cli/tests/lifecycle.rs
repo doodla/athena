@@ -2659,6 +2659,8 @@ fn a_producer_that_deletes_a_conflicted_file_passes_the_marker_check() {
     second.reading = reading(
         &[("README.md", "delete")],
         &[
+            // The retry keeps the original request's criterion; the marker check is what the test is about.
+            ("content", "README.md ends with a greeting line"),
             ("content", "README.md is gone"),
             ("behavior", "the tests still pass"),
         ],
