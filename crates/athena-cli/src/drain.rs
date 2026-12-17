@@ -564,6 +564,10 @@ pub struct Run {
     /// the whole path still to run (`budget short`). The job is not retried in this run and is not counted as
     /// a failure; a later drain runs the same job once space or a build slot is free or the budget is raised.
     pub held: bool,
+    /// The job the run ended on, when it is not the job given: a job the plan critic stopped as a misread
+    /// is read again as a retry job in the same run, and that job is the one to land or to retry. None
+    /// means the job given.
+    pub job: Option<String>,
 }
 
 /// The paths whose change can change the explainer page: the studies it is written from (`studies/`, the
@@ -1894,6 +1898,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         // A job interrupted since the last sweep gives up its build directory before the next one builds.
         self.steps.reclaim_interrupted();
         let run = self.steps.run(&job);
+        // A job stopped as a misread is read again as a retry job inside the run: that job is the one that
+        // landed or failed, so it is the one landed or retried from here.
+        let job = run.job.clone().unwrap_or(job);
+        line.job = job.clone();
         {
             let mut st = self.st();
             st.budget.release(self.caps.run);
@@ -5166,7 +5174,28 @@ impl Steps for RealSteps<'_> {
         let result = self
             .athena
             .go_with_stages(job, AcceptedBy::Flag, self.ui, &sink);
-        let cost = (self.job_cost(job) - before).max(0.0);
+        let mut cost = (self.job_cost(job) - before).max(0.0);
+        // A job the plan critic stopped as a misread is read again as a retry job inside `go`: that job's
+        // result is what `go` returns, or, when it returns an error, the job it made is found from the records.
+        let made = |successor: &str| -> Option<String> {
+            (successor != job).then(|| successor.to_string())
+        };
+        let successor = match &result {
+            Ok(athena_core::run::GoResult::Finished(f)) => made(f.job.as_str()),
+            Ok(athena_core::run::GoResult::Reread(p)) => made(p.job.as_str()),
+            Err(_) => self.records().ok().and_then(|records| {
+                athena_core::reading::misread_successor(&records, job)
+                    .and_then(|j| made(j.as_str()))
+            }),
+        };
+        if let Some(next) = &successor {
+            cost += self.job_cost(next);
+        }
+        let made_from = successor.as_ref().map_or(String::new(), |next| {
+            format!(
+                " (job {next} was made from job {job} by reading the request again after a misread verdict)"
+            )
+        });
         match result {
             Ok(athena_core::run::GoResult::Finished(f)) => Run {
                 outcome: Some(f.state),
@@ -5174,18 +5203,31 @@ impl Steps for RealSteps<'_> {
                 cost,
                 needs_accepting: false,
                 held: false,
+                job: successor,
             },
             Ok(athena_core::run::GoResult::Reread(p)) => Run {
                 outcome: None,
-                reason: format!(
-                    "the request was read again after a configuration change and the new reading's scope differs from the earlier one{}; the reading needs accepting (`athena go {job}`)",
-                    p.reader_error
-                        .as_ref()
-                        .map_or(String::new(), |e| format!(" ({e})"))
-                ),
+                reason: if successor.is_some() {
+                    format!(
+                        "the plan critic judged that the reading misread the request, and the request was read again once as job {}{}; the new reading is not run until it is accepted (`athena go {}`)",
+                        p.job,
+                        p.reader_error
+                            .as_ref()
+                            .map_or(String::new(), |e| format!(" ({e})")),
+                        p.job
+                    )
+                } else {
+                    format!(
+                        "the request was read again after a configuration change and the new reading's scope differs from the earlier one{}; the reading needs accepting (`athena go {job}`)",
+                        p.reader_error
+                            .as_ref()
+                            .map_or(String::new(), |e| format!(" ({e})"))
+                    )
+                },
                 cost,
                 needs_accepting: true,
                 held: false,
+                job: successor,
             },
             Err(error) => {
                 let short = error
@@ -5193,10 +5235,11 @@ impl Steps for RealSteps<'_> {
                     .is_some();
                 Run {
                     outcome: None,
+                    // The note goes at the end: the drain tests the start of a reason for a hold.
                     reason: if short {
-                        format!("{BUDGET_SHORT}: {error:#}")
+                        format!("{BUDGET_SHORT}: {error:#}{made_from}")
                     } else {
-                        format!("{error:#}")
+                        format!("{error:#}{made_from}")
                     },
                     cost,
                     needs_accepting: false,
@@ -5205,6 +5248,7 @@ impl Steps for RealSteps<'_> {
                         || error
                             .downcast_ref::<athena_core::disk::SlotWait>()
                             .is_some(),
+                    job: successor,
                 }
             }
         }

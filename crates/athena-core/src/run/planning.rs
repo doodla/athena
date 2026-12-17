@@ -401,9 +401,11 @@ impl Athena {
     /// limit multiplied by [`PLANNER_ESCALATED_TIMEOUT_FACTOR`]; any other call keeps `planner_timeout_s`.
     /// A critic's revise sends the planner a revision brief that quotes the previous plan and every
     /// finding. On accept, the invocations, plans and critiques go into `closing` and the rendered
-    /// producer section is returned. Reject, a reading the critic judged a misread, revise in the last
-    /// round, or a failure of either agent stops the job: it is failed in `closing` and `None` is
-    /// returned.
+    /// producer section is returned in [`Planned::Accepted`]. Reject, revise in the last round, or a
+    /// failure of either agent stops the job: it is failed in `closing` and [`Planned::Stopped`] is returned.
+    /// A reading the critic judged a misread does not stop the job here: the plan and critique are filed in
+    /// `closing` and [`Planned::Misread`] carries the stop text, so that `dispatch` closes the job and the run
+    /// reads the request again once (`Athena::read_again_after_misread`).
     pub(super) fn plan_round(
         &self,
         ctx: &RunContext<'_>,
@@ -411,7 +413,7 @@ impl Athena {
         checks: &[CheckView],
         closing: &mut Closing,
         seed: Option<PlanRevision>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Planned> {
         let cfg = ctx
             .jc
             .config
@@ -440,8 +442,9 @@ impl Athena {
                     attempt,
                     revision.take(),
                 )? {
-                    RoundEnd::Accepted(section) => return Ok(Some(section)),
-                    RoundEnd::Stopped => return Ok(None),
+                    RoundEnd::Accepted(section) => return Ok(Planned::Accepted(section)),
+                    RoundEnd::Stopped => return Ok(Planned::Stopped),
+                    RoundEnd::Misread { stop_text } => return Ok(Planned::Misread { stop_text }),
                     RoundEnd::Revise(next) => {
                         revision = Some(*next);
                         break;
@@ -829,7 +832,9 @@ impl Athena {
 
     /// Files a round's plan and critique and decides what follows. Athena decides the verdict as
     /// `verify::judge` does: the plan is accepted only when the critic accepts and neither source holds a
-    /// blocker or major finding. Reject, a misread reading, or revise in the last round stops the job.
+    /// blocker or major finding. Reject or revise in the last round stops the job. A misread reading does
+    /// not stop it here: the round returns [`RoundEnd::Misread`] with the stop text, and the caller decides
+    /// whether the job is closed with that text (it is, by `dispatch`) and whether the request is read again.
     #[allow(clippy::too_many_arguments)]
     fn end_round(
         &self,
@@ -853,22 +858,23 @@ impl Athena {
         let summary = critique.summary.clone().unwrap_or_default();
         closing.plans.push(plan.clone());
         closing.critiques.push(critique);
-        let mut stop = |why: String| -> Result<RoundEnd> {
-            self.stop_planning(
-                ctx,
-                closing,
-                &format!(
-                    "{why} (round {round} of {max_rounds}). {summary} Findings: {}",
-                    findings_line(&findings)
-                ),
-            );
-            Ok(RoundEnd::Stopped)
+        let text = |why: &str| -> String {
+            format!(
+                "{why} (round {round} of {max_rounds}). {summary} Findings: {}",
+                findings_line(&findings)
+            )
         };
         if request_misread {
-            return stop(format!(
-                "the critic judged that the reading misread the request: {how}"
-            ));
+            return Ok(RoundEnd::Misread {
+                stop_text: text(&format!(
+                    "the critic judged that the reading misread the request: {how}"
+                )),
+            });
         }
+        let mut stop = |why: String| -> Result<RoundEnd> {
+            self.stop_planning(ctx, closing, &text(&why));
+            Ok(RoundEnd::Stopped)
+        };
         match verdict {
             CritiqueVerdict::Accept => Ok(RoundEnd::Accepted(section)),
             CritiqueVerdict::Reject => stop("the critic rejected the plan".into()),
@@ -944,6 +950,20 @@ enum RoundEnd {
     Mechanical(Box<PlanRevision>),
     /// The job failed in planning; `closing` holds the failure.
     Stopped,
+    /// The critic judged that the reading misread the request. The plan and critique are filed in `closing`,
+    /// but the job is not yet failed: the caller closes it with `stop_text`.
+    Misread { stop_text: String },
+}
+
+/// How job planning ended; see [`Athena::plan_round`].
+pub(super) enum Planned {
+    /// The accepted plan, as the producer's section.
+    Accepted(String),
+    /// The job failed in planning; `closing` holds the failure.
+    Stopped,
+    /// The critic judged that the reading misread the request; `stop_text` is the reason to close the job
+    /// with. `closing` holds the plan and critique but no failure.
+    Misread { stop_text: String },
 }
 
 /// Findings on one line each, joined by `; `, for a failure reason.

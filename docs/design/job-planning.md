@@ -112,7 +112,21 @@ demonstration would fail without the behavior, that a new `athena.toml` field sh
 that the work fits one producer run, and, as its own question, what else the change breaks: it searches the
 repository for the readers of each changed thing and checks the plan's dependents list against the result. It returns accept, revise or reject, findings (severity, location,
 evidence, fix), and whether the reading misread the request. Athena decides the verdict as `verify::judge` does:
-accept only when neither source has a blocker or major finding. Reject, or a misread reading, stops the job.
+accept only when neither source has a blocker or major finding. Reject stops the job. A misread reading closes
+the job as failed too, but the request is then read again once (D202): a misread is a fault of the reading, which
+the reader can act on, and not of the plan.
+
+**A misread reading is read again once (built, D202).** The job is closed as failed with the same text as before.
+The records are append-only, and a dispatched job's `job.json` and brief are written once, so the same job cannot
+be dispatched a second time. The reread is therefore a retry job ("try again on" the first), made by `Athena::retry`
+after the first job's closing commit and hooks, in `go_with_stages`: it goes through the ordinary reader path and
+refusal checks, and the critic's explanation reaches the reader through the retry brief's earlier-attempt section.
+A flag caller whose new reading has the same scope plans and runs the new job; any other case, and a reading that
+the refusal checks refuse twice, is handed back as `GoResult::Reread`. The limit of one reread is read from the
+retry chain (a job whose chain holds a job stopped as a misread is not read again), and a second misread stops with
+the text "The reading was already re-read once". In the drain, the run names the job it ended on, so that job is
+landed or retried; a handed-back reread is a proposed job that the drain's work list runs on its next pass, as it
+runs any retry reading.
 
 **Rounds and cost (design).** At most three rounds (two revisions). Only a critic's review counts as a round:
 the mechanical revisions above call no critic and use none, so a job whose first plans break Athena's own

@@ -18,7 +18,9 @@
 //!   `.git`; output redirection is confined the same way. The one exception is the job's evidence snapshot
 //!   (`Policy::evidence`): a directory outside the snapshot that the producer and verifier may read and
 //!   never write;
-//! - roles without write access (reader, verifier, steward) may not write at all.
+//! - roles without write access (reader, verifier, steward) may not write at all;
+//! - a Bash call that sets `run_in_background` to true is denied, because the output file of a background
+//!   run lies outside the working directory and cannot be read back.
 //!
 //! The file tools are confined the same way. A denial wins even where a permission rule would allow the
 //! call (E4), and it says why and what to do instead.
@@ -142,13 +144,21 @@ pub fn evaluate(policy: &Policy, tool: &str, input: &Value, cwd: Option<&Path>) 
             }
             Decision::NoObjection
         }
-        "Bash" => match input.get("command").and_then(Value::as_str) {
-            Some(command) => match check_bash(policy, &root, &cwd, command) {
-                Ok(()) => Decision::NoObjection,
-                Err(reason) => deny(reason),
-            },
-            None => deny("a Bash call without a command"),
-        },
+        "Bash" => {
+            if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                return deny(
+                    "run the command in the foreground: a background run writes its output file \
+                     outside the working directory, where it cannot be read back",
+                );
+            }
+            match input.get("command").and_then(Value::as_str) {
+                Some(command) => match check_bash(policy, &root, &cwd, command) {
+                    Ok(()) => Decision::NoObjection,
+                    Err(reason) => deny(reason),
+                },
+                None => deny("a Bash call without a command"),
+            }
+        }
         // Claude Code returns `--json-schema` output through this tool; it has no effect outside the
         // conversation, and denying it would leave the role without its structured output.
         STRUCTURED_OUTPUT_TOOL => Decision::NoObjection,
@@ -1051,6 +1061,58 @@ mod tests {
             "cargo test > /dev/null",
         ] {
             assert_eq!(bash(&p, command), Decision::NoObjection, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_background_bash_call_is_denied_with_the_foreground_message() {
+        // A background run's output file lies outside the working directory, so the agent cannot read it.
+        let dir = snapshot();
+        for role in [Role::Producer, Role::Verifier] {
+            let p = policy(role, dir.path());
+            let denied = evaluate(
+                &p,
+                "Bash",
+                &json!({"command": "cargo test", "run_in_background": true}),
+                None,
+            );
+            let Decision::Deny(reason) = &denied else {
+                panic!("a background call was not denied: {denied:?}");
+            };
+            assert!(reason.contains("foreground"), "{reason}");
+            assert!(reason.contains("outside the working directory"), "{reason}");
+            let output = denied.hook_output().expect("a deny has output");
+            assert!(
+                output.contains("Athena policy: run the command in the foreground"),
+                "{output}"
+            );
+            for input in [
+                json!({"command": "cargo test", "run_in_background": false}),
+                json!({"command": "cargo test", "run_in_background": null}),
+                json!({"command": "cargo test"}),
+            ] {
+                assert_eq!(
+                    evaluate(&p, "Bash", &input, None),
+                    Decision::NoObjection,
+                    "{input}"
+                );
+            }
+            let Decision::Deny(reason) =
+                evaluate(&p, "Bash", &json!({"run_in_background": true}), None)
+            else {
+                panic!("a background call without a command was not denied");
+            };
+            assert!(reason.contains("foreground"), "{reason}");
+            // Other tools are untouched by the key.
+            assert_eq!(
+                evaluate(
+                    &p,
+                    "Read",
+                    &json!({"file_path": "src/lib.rs", "run_in_background": true}),
+                    None
+                ),
+                Decision::NoObjection
+            );
         }
     }
 
