@@ -635,8 +635,9 @@ fn when_every_round_says_revise_the_job_fails_in_planning_with_nothing_built_and
 
 #[test]
 fn a_reject_a_misread_reading_or_a_revise_in_the_last_round_stops_the_job() {
-    // (the critic's turns, the round the job stops in, a phrase of the reason)
-    let cases: [(Vec<Value>, usize, &str); 3] = [
+    // (the critic's turns, the round the job stops in, a phrase of the reason, how many jobs plan: a misread
+    // verdict reads the request again once, so the job that stops is the reread, after a second planning)
+    let cases: [(Vec<Value>, usize, &str, usize); 3] = [
         (
             vec![critique_of(
                 "reject",
@@ -645,15 +646,17 @@ fn a_reject_a_misread_reading_or_a_revise_in_the_last_round_stops_the_job() {
             )],
             1,
             "the critic rejected the plan",
+            1,
         ),
         (
-            vec![critique_of(
-                "accept",
-                &[],
-                Some("It reads the request as a refactor"),
-            )],
+            // The critic misreads in both passes: the job and its one reread.
+            vec![
+                critique_of("accept", &[], Some("It reads the request as a refactor")),
+                critique_of("accept", &[], Some("It reads the request as a refactor")),
+            ],
             1,
             "misread the request: It reads the request as a refactor",
+            2,
         ),
         (
             vec![
@@ -662,9 +665,10 @@ fn a_reject_a_misread_reading_or_a_revise_in_the_last_round_stops_the_job() {
             ],
             2,
             "still needed revising in the last round",
+            1,
         ),
     ];
-    for (critiques, rounds, phrase) in cases {
+    for (critiques, rounds, phrase, jobs) in cases {
         let config = format!(
             "{}\n[job_plan]\nenabled = true\nmax_rounds = {}\n",
             test_config(),
@@ -679,15 +683,168 @@ fn a_reject_a_misread_reading_or_a_revise_in_the_last_round_stops_the_job() {
         let proposal = athena.ask("tidy the readme", &Lines::default()).unwrap();
         let f = finished(
             athena
-                .go(proposal.job.as_str(), AcceptedBy::User, &Lines::default())
+                .go(proposal.job.as_str(), AcceptedBy::Flag, &Lines::default())
                 .unwrap(),
         );
         assert_eq!(f.state, OutcomeState::Failed, "{phrase}");
         assert!(f.reason.contains(phrase), "{}", f.reason);
-        assert_eq!(count(&calls, Role::Planner), rounds, "{phrase}");
-        assert_eq!(count(&calls, Role::Critic), rounds, "{phrase}");
+        // The stop text says the reading was already re-read only when the job that stopped is the reread.
+        assert_eq!(
+            f.reason.contains("already re-read once"),
+            jobs == 2,
+            "{}",
+            f.reason
+        );
+        assert_eq!(f.job == proposal.job, jobs == 1, "{phrase}");
+        assert_eq!(count(&calls, Role::Planner), rounds * jobs, "{phrase}");
+        assert_eq!(count(&calls, Role::Critic), rounds * jobs, "{phrase}");
         assert_eq!(count(&calls, Role::Producer), 0, "{phrase}");
     }
+}
+
+/// A scripted fixture whose critic misreads the first plan and accepts the second.
+fn misread_then_accept() -> Scenario {
+    let mut scenario = Scenario::default();
+    scenario.plans = vec![good_plan(); 2];
+    scenario.critiques = vec![
+        critique_of("accept", &[], Some("It reads the request as a refactor")),
+        critique_of("accept", &[], None),
+    ];
+    scenario
+}
+
+#[test]
+fn a_misread_job_is_read_again_and_its_linked_job_lands() {
+    let fx = Fixture::with_config(&planned_config());
+    let scenario = misread_then_accept();
+    let calls = scenario.invocations.clone();
+    let athena = fx.athena(scenario.script());
+    let proposal = athena.ask("tidy the readme", &Lines::default()).unwrap();
+    let f = finished(
+        athena
+            .go(proposal.job.as_str(), AcceptedBy::Flag, &Lines::default())
+            .unwrap(),
+    );
+    // The first job closed as it always did, and the request was read again as a retry job that ran.
+    assert_ne!(f.job, proposal.job);
+    assert_eq!(f.state, OutcomeState::Landed, "{}", f.reason);
+    assert!(count(&calls, Role::Producer) >= 1);
+
+    let records = athena_core::store::Records::load(&athena.git, &fx.head()).unwrap();
+    let first = &records.jobs[proposal.job.as_str()];
+    let outcome = first.outcome.as_ref().expect("the first job is closed");
+    assert_eq!(outcome.state, OutcomeState::Failed);
+    assert!(
+        outcome
+            .reason
+            .contains("misread the request: It reads the request as a refactor"),
+        "{}",
+        outcome.reason
+    );
+    assert!(!outcome.reason.contains("already re-read"));
+    assert!(first.critiques[0].request_reading_mismatch.is_some());
+    let again = &records.jobs[f.job.as_str()];
+    assert_eq!(
+        again.request.as_ref().unwrap().text,
+        format!("try again on {}", proposal.job)
+    );
+    assert_eq!(again.plans.len(), 1);
+    assert_eq!(again.critiques.len(), 1);
+    // Every commit went through the records gate, and history still passes its append-only rule.
+    assert!(athena.check_history().unwrap().violations.is_empty());
+}
+
+#[test]
+fn real_steps_follow_a_misread_job_to_its_linked_job() {
+    use athena_cli::drain::Steps;
+    // The drain lands and retries the job `go` finished, which is the reread, not the job that stopped.
+    let fx = Fixture::with_config(&planned_config());
+    let athena = fx.athena(misread_then_accept().script());
+    let proposal = athena.ask("tidy the readme", &Lines::default()).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = athena_cli::drain::RealSteps {
+        athena: &athena,
+        ui: &lines,
+        page: &StubPage,
+        lander: &lander,
+    };
+    let run = steps.run(proposal.job.as_str());
+    let linked = run.job.clone().expect("the run ended on the reread");
+    assert_ne!(linked, proposal.job.as_str());
+    assert_eq!(run.outcome, Some(OutcomeState::Landed), "{}", run.reason);
+    let records = athena_core::store::Records::load(&athena.git, &fx.head()).unwrap();
+    let again = &records.jobs[linked.as_str()];
+    assert_eq!(
+        again.request.as_ref().unwrap().text,
+        format!("try again on {}", proposal.job)
+    );
+    assert!(
+        run.cost > again.spent_usd(),
+        "the cost counts the first job's run and the reread's whole spend: {} vs {}",
+        run.cost,
+        again.spent_usd()
+    );
+}
+
+#[test]
+fn real_steps_find_the_linked_job_when_it_cannot_start() {
+    use athena_cli::drain::Steps;
+    use std::sync::OnceLock;
+    let fx = Fixture::with_config(&planned_config());
+    let inner = misread_then_accept().script();
+    let stop: Arc<OnceLock<std::path::PathBuf>> = Arc::default();
+    let switch = stop.clone();
+    let readings = Arc::new(Mutex::new(0usize));
+    let athena = fx.athena(Box::new(move |spec| {
+        if spec.role == Role::Reader
+            && !spec
+                .system_prompt
+                .starts_with("You write one introspection")
+        {
+            let mut seen = readings.lock().unwrap();
+            *seen += 1;
+            // The kill switch goes on as the reread is read: the reread exists, and its run is refused.
+            if *seen == 2 {
+                let path = switch.get().expect("the path is set");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "stop").unwrap();
+            }
+        }
+        inner(spec)
+    }));
+    stop.set(athena.state.registry().stop_file().to_path_buf())
+        .unwrap();
+    let proposal = athena.ask("tidy the readme", &Lines::default()).unwrap();
+    let lander = RecordingLander::default();
+    let lines = Lines::default();
+    let steps = athena_cli::drain::RealSteps {
+        athena: &athena,
+        ui: &lines,
+        page: &StubPage,
+        lander: &lander,
+    };
+    let run = steps.run(proposal.job.as_str());
+    let linked = run
+        .job
+        .clone()
+        .expect("the reread is found from the records");
+    assert_ne!(linked, proposal.job.as_str());
+    assert_eq!(run.outcome, None);
+    assert!(run.reason.contains("kill switch"), "{}", run.reason);
+    assert!(
+        run.reason.ends_with(&format!(
+            "(job {linked} was made from job {} by reading the request again after a misread verdict)",
+            proposal.job
+        )),
+        "{}",
+        run.reason
+    );
+    let records = athena_core::store::Records::load(&athena.git, &fx.head()).unwrap();
+    assert!(
+        run.cost >= records.jobs[linked.as_str()].spent_usd(),
+        "the cost includes the reread's reader spend"
+    );
 }
 
 #[test]

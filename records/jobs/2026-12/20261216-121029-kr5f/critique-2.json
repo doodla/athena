@@ -1,0 +1,83 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121029-kr5f",
+  "round": 2,
+  "at": "2026-12-17T13:43:39.227491212Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/retry.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/retry.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Introspection is a Reader call, so the planned Reader counts and the 'second Reader prompt' assertion are wrong, and the fails_without counts for criteria 2 and 3 cannot tell the bug from correct code.",
+      "evidence": "introspect.rs:2074-2084 builds the introspection AgentInvocation with role Role::Reader through the same driver. run/tests.rs:3133 says: 'The second reader call is the new reading; any later one is the introspection of a failed job.' `planning_script` records every call's role (tests.rs:1323-1327), and `prompts_of` filters on role only (tests.rs:1420-1426). The plan runs J1's introspect_job inside dispatch before `retry(J1)`, so: in criterion 1, Reader calls are J1 read, J1 introspection, J2 read (3, not 2), and the second Reader prompt is the introspection prompt, which quotes J1's outcome reason with the misread text (event_of_job, introspect.rs:1665-1669). In criterion 2, correct code gives about 4 Reader calls (J2's failure is also introspected in go_with_stages), while the plan's fails_without says a missing limit would show 3. In criterion 3's Flag reject and revise cases, correct code gives 2 Reader calls (read plus introspection), the same count the fails_without attributes to a wrong re-read. Role has no Introspector variant (athena-data records.rs:21-32). Fix: Tell introspection calls apart from reading calls, for example by the introspection SYSTEM_PROMPT or by assigning readings per job from the loaded records (J1.readings, J2.readings). Base the discrimination on records: the number of request jobs, each job's reading count, and J2's request 'try again on J1'. Restate every count and fails_without for criteria 1-3 and the hook-count dependent with introspection included, and assert J2's reading prompt (picked by job id or brief marker) contains the explanation.",
+      "location": "Demonstrations for criteria 1, 2 and 3; Dependents 'Job-closing hooks' ('counts the Introspector calls'); Decision 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "When retry fails (exit 6), J1's closing hooks run twice: once inside dispatch and again in go_with_stages for the returned J1 Finished.",
+      "evidence": "go_with_stages (mod.rs:455-467) runs introspect_job, note_finished and watch_line on any returned Finished that is Rejected or Failed. In exit 6, dispatch has already called after_finished for J1 and then returns J1's Finished, so the hooks run again for J1. That means a second introspection model call and a double steward count. Fix: Return a marker, for example a field on Finished or a separate GoResult arm, saying the hooks already ran, and have go_with_stages skip them. Add a test of exit 6 that asserts one introspection for J1.",
+      "location": "Decision 6 exit 6; Decision 4; Dependents 'Job-closing hooks' ('A job's hooks run once')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A changed-scope J2 handed back with Reread is not held for a person in the drain: the steward will list it as read and the next drain runs it.",
+      "evidence": "steward.rs:362-372 `reread_changed_scope` needs at least two readings in the same job ([.., previous, latest]) made under different settings. J2 has a single reading, so it returns false, and QueuedWork.read is true for a Proposed job with a passing reading (steward.rs:350-354). The plan's claim that 'the steward does not list a reread whose scope changed as read' does not hold for J2. Fix: Either state that the drain will run J2 on its next pass (as today's drain retry runs any retry reading), or make the hand-back real, for example by extending reread_changed_scope to a retry whose reading's scope differs from the retried job's reading, with a test.",
+      "location": "Dependents 'A Proposed J2 left by the Reread outcome'; Risk 'A reread whose scope changed ... returns Reread'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Exit 8 says a disk, slot or budget hold leaves J2 Dispatched with a hold file; these holds come before the prediction commit, and as Errs they carry no successor job id to the drain.",
+      "evidence": "dispatch_disk_gate, start_hold and preflight(Dispatch) run at mod.rs:1179-1204, before anything is committed ('A hold is an error from go; no state changed'). So J2 stays Proposed (with a hold file for disk and slot holds, none for a budget stop). The drain's Err arm (drain.rs:5190-5209) builds Run with cost job_cost(J1)-before and cannot set Run.job, so the item note names J1 and J2's reader spend is missed. Fix: Correct exit 8. Decide how the drain learns the successor and its cost on an Err (for example, compute the cost over the job's retry chain, or have read_again_after_misread report J2 before go_job(J2) can fail). Cover it with a drain stub case.",
+      "location": "Decision 6 exit 8; Decision 5 / Step 6 (Run.job and cost)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Criterion 2's second case, making retry fail with max_readings or 'another limit', has no working mechanism.",
+      "evidence": "retry makes a new job judged on its own spend from 0 (reading.rs:1317-1320), and the plan itself says J2 has 'its own max_readings count'. A config under which J1 passed preflight(Dispatch) will almost always pass the Admission preflight at spend 0. The 'paused line' alternative needs watch_line to pause after one failure. Fix: Name a concrete, existing way to make retry fail in the test, for example writing a line pause before go, or a kill switch set from the Script, and assert J1's Finished with one reading job.",
+      "location": "Demonstration for criterion 2 (second case)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "J1's job lock is held while J2 dispatches, and other_jobs_in_flight counts held locks, so J2 may be start-held by J1 when max_concurrency > 1.",
+      "evidence": "go_job holds `_job_lock` for J1 for the whole call (mod.rs:485), and dispatch(J2) runs inside it. state.rs:262-268 counts an id as in flight when its lock is held and its work_dir or produce_dir exists; start_hold (disk.rs:901-924) then may hold J2. The plan says only 'J1's lock is held but J1 is closed'. Fix: Check whether J1's work or produce dir exists after a planning stop. If it can, release or clean it before go_job(J2), and add the [parallel] path to the tests.",
+      "location": "Dependents '`Run.job` ... A concurrent run is unchanged'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Athena's three out-of-deliverables findings (retry.rs, drain.rs, tests/drain.rs) are files the design needs; weighed as minor.",
+      "evidence": "earlier_jobs is pub(super) in reading, and the drain lands `job` from run_job (drain.rs:1904-1908), so without Run.job it would land J1. Fix: Keep them, and name them in the change description as needed scope additions.",
+      "location": "Files: crates/athena-core/src/reading/retry.rs, crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 settles the round-1 findings. Blocker 9: the re-read is now a linked retry job made by the existing `Athena::retry` (reading.rs:1279-1338), so no records file is rewritten. `retry` accepts a job closed Failed (retry.rs:38-53) and takes no lock on it. Major 10: the gate changes are dropped and the append-only rule is listed as a dependent with a test. Minor 11: User callers now get the re-read handed back through `GoResult::Reread`. The other design claims I checked hold: `plan_round` is called only from dispatch (mod.rs:1463-1467), `carry` quotes the misread explanation and the outcome reason (retry.rs:741-745, 775-779), and the drain's `Run` is `Default` (drain.rs:552-567). One new major problem is in the demonstrations. Introspection runs as a `Role::Reader` call through the same scripted driver (introspect.rs:2081; run/tests.rs:3133 says so). The plan moves J1's introspection hook in front of J2's reading. So the planned Reader counts (2 in criterion 1, exactly 2 in criterion 2, exactly 1 in criterion 3) and the \"second Reader prompt\" assertion are wrong. The \"fails without\" signals in criteria 2 and 3 match what correct code produces, so the tests fail on correct code and cannot tell it from the bug. Minor problems: (1) the hooks run twice for J1 in the retry-failure exit; (2) the plan wrongly claims the steward will not mark a handed-back J2 as read; (3) the hold exits are misdescribed; (4) the criterion 2 \"retry fails\" case uses a limit that cannot make retry fail; (5) a possible start hold caused by J1's lock, which the plan does not check. Athena's three out-of-deliverables findings are needed for the drain to land the right job, so I weighed them as minor."
+}

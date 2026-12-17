@@ -1,0 +1,409 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-121029-kr5f",
+  "round": 3,
+  "at": "2026-12-17T13:53:44.584739795Z",
+  "invocation_seq": 6,
+  "approach": "Round 2's linked-retry design stays, because a dispatched job's job.json and brief-producer.md are written once in the prediction commit (mod.rs:1384-1396) and the gate refuses any records path whose diff status is not `A` (content.rs:44-62). Round 3 moves the re-read out of `dispatch` and into `go_with_stages`, after the first job J1 has closed and its hooks have run. This answers findings 5 and 9 from the code: J1's job lock is released when `go_job` returns (the lock is a local, mod.rs:485), and the hooks (`introspect_job`, `note_finished`, `watch_line`, mod.rs:456-467) run once and stay where they are, so no `after_finished` helper and no `Finished` marker field is needed. The changes: (1) `end_round` returns a new `RoundEnd::Misread { stop_text }` instead of stopping, and `plan_round` returns `Planned::{Accepted, Stopped, Misread}`. (2) `dispatch` closes J1 as failed with that text exactly as today, through `stop_planning` and `close_dispatched`, adding the suffix 'The reading was already re-read once: job X read this request again after a misread verdict.' only when `earlier_misread` finds a misread earlier in the retry chain. (3) After the hooks, `go_with_stages` calls a new `Athena::read_again_after_misread` in run/pin.rs. For a Failed job that was stopped by a misread critique (a stored-field check) and has no earlier misread in its chain, it calls the existing `Athena::retry(J1)`, which makes J2 ('try again on J1') and reads it through the existing path (`ask`, `first_reading`, `read_for`, the usual refusal checks). It then follows the rule at mod.rs:1143-1150. A Flag caller whose new reading has the same scope continues with `go_with_stages(J2)`, which plans and runs J2. Any other case returns `GoResult::Reread(J2's proposal)`. A failed `retry` returns J1's `Finished` with a ui line. (4) The critic's explanation reaches the reader through the existing 'Earlier attempt' section, because `carry` quotes J1's outcome reason (retry.rs:765-780; reader.rs:531, 588). No reader brief or prompt file changes, and no athena-gate change. (5) The drain must land and retry the job `go` finished, so `Run` gets `job: Option<String>`, set by the real `Steps::run`. It follows a successor on every arm, including an Err after J2 exists, through a new `misread_successor` helper. Scope additions beyond the reading's deliverables, named here per finding 10: reading/retry.rs (`earlier_jobs` is `pub(super)` to `reading`, retry.rs:588, so the three helpers must sit beside it), and crates/athena-cli/src/drain.rs plus crates/athena-cli/tests/drain.rs (the drain lands the `job` it ran, drain.rs:1904-1908, so without `Run.job` it would land J1, which is closed Failed).",
+  "decisions": [
+    {
+      "choice": "Make the re-read a linked retry job J2 created by the existing `Athena::retry`, started from `go_with_stages` after J1's closing commit and hooks. Do not run it inside `dispatch`.",
+      "reason": "Settles findings 5 and 9 from code. (a) Records are append-only (content.rs:46-61, gate on every Athena commit at commits.rs:202-213), and `dispatch` always rewrites job.json and brief-producer.md (mod.rs:1384-1396), so one job cannot be dispatched twice; a retry job writes only new files and is how Athena already re-runs work (reading.rs:1279-1338). (b) `go_job` is called only from `go_with_stages` (mod.rs:455; grep of `.go_job(` found no other caller), so the re-read there is reached by `go`, the drain's `Steps::run` and the CLI alike. (c) Hooks run exactly once per finished job: J1's hooks run in `go_with_stages` for J1 and then the recursion `go_with_stages(J2)` runs J2's. No marker is needed even when `retry` fails (the J1 `Finished` is returned after its one hook run). (d) J1's lock `_job_lock` (mod.rs:485) is dropped when `go_job` returns, before J2's `go_job` takes J2's own lock. J1 also never makes `<job>/work` or `<job>/target/produce` (state.rs:120, 359; only the producer makes them via `job_worktree`, state.rs:273; planning snapshots are `<job>/plan-N`, planning.rs:489, 713), so `other_jobs_in_flight` (state.rs:262-268), which needs the lock held and one of those dirs, never counts J1 and `start_hold` (disk.rs:901-915) cannot hold J2 on J1's account. (e) J1 closes with exactly today's text and records, so every reader of a planning stop sees the same record. Reread depth is bounded: J2 has J1 in its chain, so `earlier_misread` is Some and J2 is never re-read.",
+      "rejected": [
+        {
+          "option": "Round 2: re-read inside `dispatch` with a shared `after_finished` helper",
+          "why": "Needs a `hooks_ran` marker on `Finished` and edits at the three `Finished` literals in close.rs (156, 443, 575) to stop J1's hooks running twice when `retry` fails (finding 5), and it holds J1's lock while J2 dispatches (finding 9)."
+        },
+        {
+          "option": "Second dispatch of the same job, with a gate relaxation (round 1)",
+          "why": "The second prediction commit would modify job.json and brief-producer.md, which `Rule::AppendOnly` refuses."
+        },
+        {
+          "option": "Per-dispatch records (job-2.json, brief-producer-2.md)",
+          "why": "Needs a new record schema, `check_record_file`, `AnyRecord` and a round-trip test, and changes every reader of `Job.accepted_reading` (close.rs:479, manage.rs:173, reading/replay.rs:148, status.rs:1468, display.rs:1903, the gate's jobs.rs:460-511). The brief says prefer no new record field."
+        },
+        {
+          "option": "Plan and re-read before any prediction commit",
+          "why": "Planner and critic invocations must start after the job's dispatched_at (dispatch_order_problem, jobs.rs:535-554), and crash recovery relies on the job being dispatched while it plans."
+        }
+      ]
+    },
+    {
+      "choice": "The critic's explanation reaches the reader through the existing retry brief. No `ReaderInputs` field, no `read_for_with`, no change to athena-context or athena-gate.",
+      "reason": "J2's request is 'try again on J1'. `earlier_attempt_with` (retry.rs:22-82) accepts a Failed job with an outcome (retry.rs:38-62), and `carry` pushes `outcome: {reason}` for a failed job (retry.rs:765-780). J1's reason holds 'the critic judged that the reading misread the request: {how}' (planning.rs:868-870). The reader brief prints it under 'What the job recorded' (reader.rs:588), after '# Earlier attempt' (reader.rs:531). `carry` adds the critique line only for a non-Accept verdict (retry.rs:736-746), and a misread critique can carry verdict Accept, so the outcome reason is the carrier; the test asserts it. This reuses the reader path (criterion 5) and leaves every prompt file and budget alone (reader at 1998 of 2000 tokens, system-facts.md). `planning_resume_seed` returns None for a misread stop (retry.rs:525-551), so J2 plans afresh.",
+      "rejected": [
+        {
+          "option": "New `ReaderInputs.plan_misread` field and brief section",
+          "why": "Not needed since the text already reaches the brief; it would touch reader.rs, briefs.rs, reading.rs and terms.rs against a full reader budget."
+        }
+      ]
+    },
+    {
+      "choice": "Eligibility is decided by stored fields and the retry chain, never by parsing reason text. New public helpers in reading/retry.rs: `stopped_as_misread(job)`, `earlier_misread(records, job)` and `misread_successor(records, job)`. `go_with_stages` re-reads only when `earlier_misread` is None and `stopped_as_misread` holds for the finished job.",
+      "reason": "`stopped_as_misread` = the job's outcome state is Failed, its reason starts with `PLANNING_STOPPED_PREFIX` (the constant `planning_resume_seed` uses at retry.rs:538), and some critique of the job has `request_reading_mismatch` set. That field is documented at planning.rs:806 as 'Stored only for a real misread: the boolean decides, and the text only explains it'; the critic's misread verdict ends the job at once (planning.rs:867-871), so the field is set exactly on the critique that stopped the job, which is what the check needs. A cheap prefilter (`finished.state == Failed` and the reason starts with the prefix) avoids a records load for every other failure. `earlier_misread` walks `earlier_jobs` (retry.rs:588, bounded by MAX_RETRY_DEPTH 16, retry.rs:583) and returns the first earlier job with `stopped_as_misread`. The one-reread limit is therefore enforced from records with no new field. `misread_successor` = `retries_by_job(records)` (retry.rs:246, public) filtered to a job that is `stopped_as_misread`; the drain uses it. The same-scope rule is quoted from reading.rs:76-78: 'the same capability, the same class of work, and the same deliverables (path and action)'. It matches what the requirement needs, which is to reuse the existing changed-reading rule at mod.rs:1143-1150 and add no bypass.",
+      "rejected": [
+        {
+          "option": "Add a reread counter field to the job or critique record",
+          "why": "Needs `check_record_file`, `AnyRecord` and a round-trip test; the brief says prefer no new field."
+        },
+        {
+          "option": "Detect the misread from the outcome text",
+          "why": "Text matching is what earlier critics rejected; the stored boolean-backed field is exact."
+        }
+      ]
+    },
+    {
+      "choice": "After `retry(J1)` the caller rule is the existing one (mod.rs:1143-1150): a Flag caller whose J2 reading has no reader error and `same_scope` goes on with `go_with_stages(J2, Flag)`. Any other case (a User caller, a changed scope, a reader error) returns `GoResult::Reread(J2's proposal)`. The drain consequence is stated plainly (finding 6): a handed-back J2 is not held for a person by the steward, and the next drain pass runs it.",
+      "reason": "J2 is made by `ask` on channel 'cli' (reading.rs:972, 997), which is in `DRAINED_CHANNELS` (steward.rs:342). `reread_changed_scope` (steward.rs:362-372) needs two readings in one job made under different settings, and J2 has one reading, so it returns false. `queued_work` (steward.rs:408-446) therefore lists J2 as read work, and the drain runs it with Flag, as it runs any retry reading today (`ReadOf::Retry`, drain.rs:5107, then `run`). So for the drain, 'handed back' means the item ends this run as 'needs accepting' and J2 is run on a later pass. For an interactive User caller the hand-back is real: `go_and_report` prompts (main.rs:1081-1093). Extending `reread_changed_scope` to retry jobs would change the work list for every retry, which is wider than this change, so it is raised as a User question and not done.",
+      "rejected": [
+        {
+          "option": "Keep User callers out of the re-read",
+          "why": "The existing rule hands a User caller's reread back for acceptance, so following it gives interactive runs the benefit with no new question."
+        },
+        {
+          "option": "Extend `reread_changed_scope` so a retry whose scope differs from the retried job is held for a person",
+          "why": "Changes `queued_work` for all retries; not requested and larger than one run."
+        }
+      ]
+    },
+    {
+      "choice": "The drain lands and retries the job `go` finished. Add `Run.job: Option<String>` (default None). The real `Steps::run` (drain.rs:5158-5211) sets it on every arm: `Finished.job` or `Proposal.job` when it is not the job given, and for an Err arm `misread_successor(records, job)`. It adds the successor's whole spend to `cost`. `run_job` (drain.rs:1896-1970) rebinds `job` from `run.job` after `self.steps.run(&job)` for `RunStep::Passed` and `RunStep::Failed`, and for the needs-accepting reason. The Err reason gets ' (job J2 was made from J1 by reading the request again after a misread verdict)' appended, not prepended, because `run_job` tests `reason.starts_with(BUDGET_SHORT)` (drain.rs:1924, 1929).",
+      "reason": "Settles finding 7 from code. Disk and slot holds (mod.rs:1179-1191) and the `Dispatch` preflight (mod.rs:1204) run before anything is committed, so for J2 they leave J2 Proposed (with a hold file for disk and slot holds; none for a budget stop), not Dispatched. They are Errs from `go`, which carry no job id, so `Run.job` must come from the records lookup. `go_with_stages(J1)` has closed J1 and made J2 by then, so `misread_successor(records, J1)` returns J2. A pre-existing retry of J1 cannot exist, since a retry is made only for a closed job and J1 was Proposed when `go` started. `RunStep::Failed{job,..}` already sets `*last_job = job` when `read` is true (drain.rs:2222-2224), so a failed J2 becomes the base of the drain's next retry and `item_over(last_job)` (drain.rs:5323) clears J2's in-flight row; J1 never enters a stage (stages.enter is called only for Producer, Checks, Verifier, Landing: producer.rs:349, mod.rs:2191, verification.rs:196, mod.rs:494), so J1 has no row. `Held` and `NeedsAccepting` end the item and J2 (Proposed, in `queued_work`) is picked up by the next drain pass. Cost: `job_cost(job)` (drain.rs:4785) reads `spent_usd()` per job, and J2 starts at 0 (reading.rs:1317), so adding `job_cost(J2)` counts J2's reader spend even when `go_job(J2)` then fails. The drain's `failures` counter (drain.rs:2243) counts one `run_job` for J1 and J2 together. The scope guard counts them as two attempts on one line (`group_lines` joins a retry to its request's line; `HOLD_ATTEMPTS` = 2, scope_guard.rs:80, 1068-1090), so a J2 that fails again holds the line: the same number of jobs as today (a misread job plus one retry).",
+      "rejected": [
+        {
+          "option": "Make `Steps::land` resolve a successor from records",
+          "why": "Hidden coupling; the drain should be told which job finished, as it is told which job a retry made (`Read.job`, drain.rs:538-541)."
+        },
+        {
+          "option": "Return J1's `Finished` and make the drain not count a misread stop",
+          "why": "Criterion 1 needs `go` itself to carry on to the producer."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stage (the planning misread exit and the step after a job closes), one line per exit. 1) Plan accepted: unchanged, `Planned::Accepted` goes on to the producer (mod.rs:1463-1468). 2) Ordinary stop (reject, revise in the last round, planner or critic failure, invalid plan or critique, budget stop at `Run`): `Planned::Stopped` or the existing `stop_planning` sites (planning.rs:385, 788, 816, mod.rs:1471), then `close_dispatched`; J1 is closed Failed with the PLANNING_STOPPED_PREFIX reason; `go_with_stages` runs the hooks; `read_again_after_misread` sees `stopped_as_misread` false and returns J1's `Finished`; the next readers are retry.rs:529-551, introspect.rs, status.rs:143-149 and the drain's retry flag (drain.rs:1961-1966), all unchanged. 3) Misread with an earlier misread in the chain: `dispatch` stops with the suffix and `close_dispatched` closes the job Failed; the hooks run; `earlier_misread` is Some so `read_again_after_misread` returns that `Finished`; the drain retries a Failed job as today. 4) First misread, `retry(J1)` returns Err (kill switch via `ask`, reading.rs:953; paused line, reading.rs:1285; `BudgetShort` at Admission, reading.rs:1320; commit failure): a ui line says why and `go` returns J1's `Finished` (Failed, text unchanged, no suffix); the hooks already ran once; no J2 exists because `retry` makes its records in one commit; the drain handles it as a failed job today. 5) First misread, `retry` Ok but J2's reading is unusable (reader error, refused twice by `read_for`, reading.rs:518-522, or no capability), or the scope changed, or the caller is User: `go` returns `GoResult::Reread(J2's proposal)`; J2 stays Proposed; readers are main.rs:1081-1093 and, for the drain, `Run.needs_accepting` with `Run.job` = J2 and `ItemEnd::NeedsAccepting` (drain.rs:1910-1921), after which the next pass lists J2 (decision 4). 6) First misread, Flag and same scope: `go_with_stages(J2, Flag)`, whose exits are the ordinary ones: a `Finished` for J2 (Landed: the drain lands `run.job`; Rejected or Failed: the drain retries J2, whose chain holds a misread, so no further re-read; a second misread ends as exit 3); an Err (kill switch at mod.rs:478, disk or slot hold at mod.rs:1179-1191, `BudgetShort` at mod.rs:1204) leaves J2 Proposed and `go` returns Err, and the drain's Err arm finds J2 through `misread_successor` (decision 5); an interrupt after dispatch leaves J2 Dispatched for `recover_interrupted`. 7) Crash between J1's closing commit and `retry`: J1 stays closed Failed with no J2, as today; the drain's own retry makes a job later. No exit leaves a half-written record: J1's closing commit is complete before J2 starts, and J2's `ask` is one commit.",
+      "reason": "The brief requires one line per exit for a changed stage; every line above names the handler, the state left and the next reader.",
+      "rejected": []
+    },
+    {
+      "choice": "Make no athena-gate change and add no refusal or matching rule; keep the reading's out-of-scope list intact.",
+      "reason": "J1 and J2 are ordinary jobs whose records only add files, so `prediction_problem` (invariant.rs:754), `dispatch_order_problem` (jobs.rs:535-554) and the brief and config hash checks (jobs.rs:460-511) see each job as they see any retry job. The new helpers read a stored field and a retry link; they parse no text, keep no stem list and add no reading check. The new reading goes through the unchanged `refusing_check` inside `read_once`. So `refusal_corpus` has no new input form and is not a demonstration.",
+      "rejected": [
+        {
+          "option": "Let the gate accept planning invocations that precede the accepted reading",
+          "why": "Needed only for a second dispatch of one job, which round 1 wrongly assumed."
+        }
+      ]
+    },
+    {
+      "choice": "The tests tell reading calls from introspection calls by the invocation, not by role alone (finding 4).",
+      "reason": "`introspection_spec` builds its invocation with `Role::Reader` (introspect.rs:2074-2084) and the fake driver cannot tell it from a reading by role; `planning_script` records only (role, user prompt) (tests.rs:1316-1327) and `prompts_of` filters on role (tests.rs:1420-1426), and run/tests.rs:3133 says 'any later [reader call] is the introspection of a failed job'. The new tests wrap `planning_script` in a recording Script (the pattern at tests.rs:1379-1387) that stores, per call, `spec.role`, `spec.job`, whether `spec.system_prompt` starts with 'You write one introspection' (introspect.rs:1240) and `spec.user_prompt`. Counts are asserted separately for readings (Reader, not introspection) and introspections, and checked against records: the number of request jobs, each job's `readings.len()` and `critiques.len()`, J2's request text, and each call's `spec.job`. The recorder only records; every verdict comes from production code.",
+      "rejected": [
+        {
+          "option": "Count Reader calls only by role",
+          "why": "Mixes introspection with reading; the round-2 counts were wrong because of it."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "purpose": "Add `RoundEnd::Misread { stop_text }` and the `Planned` result of `plan_round`. `end_round` returns Misread on a misread verdict, with the same stop text as today, instead of stopping the job. Rewrite the doc comments on `plan_round` and `end_round`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "`dispatch` matches `Planned`: on Misread it stops the job with the text (plus the 'already re-read once' suffix when `earlier_misread` finds one) and closes J1 as today. `go_with_stages` calls `read_again_after_misread` for a Failed result after the hooks.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "purpose": "Add `read_again_after_misread`: the eligibility check, `Athena::retry(J1)`, the Flag and `same_scope` rule of mod.rs:1143-1150, then `go_with_stages(J2)` or `GoResult::Reread`; update the module doc.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "purpose": "Scope addition (outside the reading's deliverables): add `stopped_as_misread`, `earlier_misread` and `misread_successor` beside the private `earlier_jobs` (`pub(super)` to `reading`), re-exported by `pub use retry::*`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Tests for criteria 1, 2, 3 and 5, the User caller, the `retry`-failure case, the in-flight case and the recorder wrapper; change the two existing misread-stop tests (tests.rs:2254, 2280) to the Flag, two-misread form.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Scope addition (outside the reading's deliverables): add `Run.job`; the real `Steps::run` sets it on every arm (including Err, through `misread_successor`) and adds the successor's spend; `run_job` uses it for `RunStep::Passed` and `RunStep::Failed` and the needs-accepting reason.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Scope addition (outside the reading's deliverables): the Stub drain tests (`land a2`, a failed a2 as the retry base) and `job: None` in the one `Run` literal that lists every field (line 1892).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "action": "modify",
+      "purpose": "End-to-end test on real committed records with the landing helper and `check_history`, the `RealSteps::run` test for the Ok and Err arms, and the misread case of the existing test at line 637 changed to the Flag, two-misread form.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One Unreleased entry that states only what the diff does.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append one decision with a Provenance bullet citing proposal 20261108-220029-48yj and the root cause; edit no existing entry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "purpose": "A short note: a misread verdict re-reads the request once as a linked retry job, why the same job cannot be dispatched twice (append-only), and that the drain runs a handed-back J2 on its next pass.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read mod.rs:442-540 and 1110-1173 and 1440-1493, planning.rs:385-457 and 830-947, pin.rs:144-201, reading/retry.rs:225-268 and 525-614, drain.rs:553-567, 1896-1970, 2121-2264 and 5095-5211, and tests.rs:1311-1347, 2187-2296 and 3208 again before editing.",
+    "In planning.rs add `RoundEnd::Misread { stop_text: String }` and `pub(super) enum Planned { Accepted(String), Stopped, Misread { stop_text: String } }`. In `end_round`, build the stop text with the same format as the `stop` closure and return Misread in the `request_misread` branch (the plan and critique are already pushed to `closing`; do not call `stop_planning`). Change `plan_round` to return `Result<Planned>`. Rewrite the doc comments on `plan_round` and `end_round` (criterion 4).",
+    "In reading/retry.rs add `pub fn stopped_as_misread(job: &JobRecords) -> bool` (outcome Failed, reason starts with PLANNING_STOPPED_PREFIX, some critique has `request_reading_mismatch` set), `pub fn earlier_misread(records, job) -> Option<JobId>` (first job of `earlier_jobs` that is `stopped_as_misread`) and `pub fn misread_successor(records, job) -> Option<JobId>` (`retries_by_job` entry of a `stopped_as_misread` job). Add unit tests next to the chain tests: a chain whose earlier job holds a misread critique, a chain with only accept critiques, a job that is not a retry, a Failed job with a mismatch critique but a non-planning reason, and the successor lookup.",
+    "In mod.rs `dispatch`, match `plan_round`'s `Planned`. For Misread, compute `earlier_misread(records, job)`: with Some(prev) call `stop_planning` with the text plus ' The reading was already re-read once: job {prev} read this request again after a misread verdict.'; with None use the text unchanged. Then `close_dispatched` as for any stop. In `go_with_stages`, after the three hooks, return `self.read_again_after_misread(finished.clone(), accepted_by, ui, stages)` when the finished state is Failed.",
+    "In pin.rs add `read_again_after_misread(&self, stopped: Box<Finished>, accepted_by, ui, stages) -> Result<GoResult>`. Prefilter: the reason starts with PLANNING_STOPPED_PREFIX. Load records at HEAD; return `GoResult::Finished(stopped)` unless `stopped_as_misread` holds and `earlier_misread` is None. Print one ui line, then call `self.retry(stopped.job, ui)`; on Err print a 'not read again: {e:#}' line and return `GoResult::Finished(stopped)`. Apply the rule of mod.rs:1143-1150: Flag, no `reader_error`, and `same_scope(&stopped.reading, new)` go on with `self.go_with_stages(J2, accepted_by, ui, stages)`, otherwise return `GoResult::Reread(Box::new(proposal))`. Update the module doc of pin.rs.",
+    "In drain.rs add `Run.job: Option<String>` with its doc comment. In the real `Steps::run` set it on every arm: from `Finished.job` or `Proposal.job` when it differs from the job given; on Err from `misread_successor` over `self.records()`. Add `job_cost` of the successor to `cost`, and for Err and Reread append the 'was made from' text to the reason (append, not prepend). In `run_job`, rebind `job` from `run.job` after `self.steps.run(&job)`, use it for `RunStep::Passed` and `RunStep::Failed`, set `line.job`, and name it in the needs-accepting reason. Fix every `Run {` literal that lists all fields (tests/drain.rs:1892 and any in src).",
+    "In run/tests.rs add the recording wrapper (role, `spec.job`, introspection flag by the system-prompt prefix 'You write one introspection', prompt) and the tests of criteria 1, 2, 3 (a to e) and 5, each asserting reading calls, introspection calls and request jobs from the recorder and the loaded records, as in the demonstrations. Change `a_true_request_misread_stops_planning` and the no-reason variant to a Flag caller with the critic misreading in both passes and assert the 'already re-read once' text.",
+    "In tests/drain.rs add the Stub tests (`land a2`; a Failed a2 is the next retry base) and `job: None` to the full literal. In job_plan.rs add `a_misread_job_is_read_again_and_its_linked_job_lands` (real committed records, landing helper, `check_history`) and `real_steps_follow_a_misread_job_to_its_linked_job` (Ok arm and the Err arm with the stop file written when the Script serves J2's reading call), and change the misread case of the test at line 637 to the Flag, two-misread form.",
+    "Update CHANGELOG.md (Unreleased, stating the handed-back J2 behavior for the drain), append the decision to docs/decisions.md after reading the last number (Provenance bullet citing proposal 20261108-220029-48yj and the root cause), and add the short note to docs/design/job-planning.md. Name fake.rs and outputs.rs in `unchanged_planned_files` with the reason. Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`."
+  ],
+  "risks": [
+    {
+      "risk": "The expected deliverables crates/athena-agent/src/fake.rs and crates/athena-context/src/outputs.rs stay unchanged, and `unchanged_planned_files` (run/mod.rs:1797-1820) flags a listed path that is not changed.",
+      "mitigation": "The producer names both paths in its report's `unchanged_planned_files` with the reason (the explanation reaches the reader through the retry brief; the fake driver's `Script` is enough), which excuses them (mod.rs:1812-1817)."
+    },
+    {
+      "risk": "A re-read whose scope changed is returned as `Reread`, yet the drain's next pass runs J2 with no person (steward.rs:362-372).",
+      "mitigation": "This equals today's drain, which runs any retry reading. It is shown in the run report with J2's id, J2 is never lost (Proposed and in `queued_work`), and it is raised as a User question."
+    },
+    {
+      "risk": "The drain change touches a core flow (`Run.job`, cost, landing, retry base, in-flight row).",
+      "mitigation": "`Run` is `Default`, so stubs ending `..Run::default()` compile unchanged and the one full literal is updated. The Stub and real-steps tests (criterion 8 (c), (d)) show the landing target and the cost; `cargo test --locked` runs them."
+    },
+    {
+      "risk": "J1's introspection now runs before J2 reads, adding a model call per misread (about $0.13 in the recorded misread cases, an estimate from the cited introspection records), and its record can seed J2's reader brief.",
+      "mitigation": "The hook never blocks `go` (introspect.rs:1468-1469), its cost is not charged to a job, and keeping it preserves the failure record of every misread. The cause text is redacted by `retry_cause` (retry.rs:111-)."
+    },
+    {
+      "risk": "A line whose first job was a misread stop and whose second job fails for another reason is held after two failed attempts (scope_guard.rs:80, 1088-1090), so the drain makes no third job.",
+      "mitigation": "This equals today's count (a misread job plus one retry), and the hold lifts as today when the owner acts."
+    },
+    {
+      "risk": "If `retry(J1)` fails after J1 closed, J1 stays a plain stopped job.",
+      "mitigation": "That is today's behavior, and the drain's own retry makes a job later. `retry` makes its records in one commit, so a failure leaves no half-made J2. Criterion 3 test (d) covers it."
+    },
+    {
+      "risk": "`go_with_stages` recursion could loop.",
+      "mitigation": "J2 has J1 in its chain, so `earlier_misread(J2)` is Some and no third job is made; depth is at most 2 and bounded by MAX_RETRY_DEPTH (retry.rs:583). The criterion 2 test asserts exactly 2 request jobs."
+    },
+    {
+      "risk": "The decisions log has a structure check (`mirrors`, producer.rs:263-266) and CHANGELOG.md is required (`changelog_required`).",
+      "mitigation": "The producer reads the last decision number first and appends in the existing form; the CHANGELOG entry goes in Unreleased."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`plan_round` return type, `RoundEnd::Misread`, `Planned`",
+      "dependent": "crates/athena-core/src/run/mod.rs:1463-1467 (`dispatch`, the only caller of `plan_round`, planning.rs:407); the planning tests at tests.rs:1316-2400",
+      "kind": "code",
+      "test": "a_misread_verdict_reads_the_request_again_and_carries_on, a_second_misread_stops_the_job_after_one_reread, an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time (run/tests.rs); the existing planning tests use the Accepted and Stopped exits and pass unchanged",
+      "reason": null
+    },
+    {
+      "name": "The misread stop's result for a User caller and its stop text",
+      "dependent": "crates/athena-core/src/run/tests.rs:2254-2296 (`a_true_request_misread_stops_planning` and the no-reason variant, through `finished_job` at tests.rs:3208, AcceptedBy::User); crates/athena-cli/tests/job_plan.rs:637-666 (the misread case of `a_reject_a_misread_reading_or_a_revise_in_the_last_round_stops_the_job`)",
+      "kind": "code",
+      "test": "These existing assertions change on purpose: a User caller's misread now returns `GoResult::Reread`, so `finished()` would panic. The producer changes the two run/tests.rs tests and the job_plan.rs misread case to a Flag caller with the critic misreading in both passes (the stop text, stored critique and no-Producer assertions then hold on J2, with the new 'already re-read once' assertion); the reject and last-round revise cases at job_plan.rs stay. The User case is covered by the criterion 3 test (c).",
+      "reason": null
+    },
+    {
+      "name": "The reason prefix PLANNING_STOPPED_PREFIX and the stored `request_reading_mismatch` on J1",
+      "dependent": "crates/athena-core/src/reading/retry.rs:765-780 (`carry` quotes the outcome reason) and 736-746 (critique line), retry.rs:525-557 (`planning_resume_seed`), crates/athena-core/src/introspect.rs:1651-1663 (`event_of_job`), crates/athena-core/src/status.rs:143-149, crates/athena-core/src/status/planning.rs:43, crates/athena-cli/src/display.rs:1983-1984",
+      "kind": "code",
+      "test": "The criterion 1 and 8 tests assert J1's stored reason and critique. J1's closing is what a misread stop writes today (same `stop_planning`, same `close_dispatched`, same text); `planning_resume_seed` returns None for it (retry.rs:539-544), so J2 plans afresh; status and display show J1 as a stopped job and J2 as its retry.",
+      "reason": null
+    },
+    {
+      "name": "The result of `go` for a misread job: `Finished` may name another job, or `Reread` another job's proposal",
+      "dependent": "crates/athena-cli/src/main.rs:1080-1111 (`go_and_report`), main.rs:1225 (`run`); crates/athena-cli/src/drain.rs:5098 (`read` of a queued job) and 5168 (`run`); crates/athena-core/src/test_support.rs:507, 530; the User-caller tests in run_pin_tests.rs (273-2328) and run/mod.rs:3147-3245",
+      "kind": "code",
+      "test": "a_misread_job_is_read_again_and_its_linked_job_lands (job_plan.rs); the criterion 3 User test",
+      "reason": "`go_and_report` prints `f.job` and the code from `f.state` and handles `Reread(p)` by `p.job` (prompt or `follow_up`), so it needs no change. `read` (drain.rs:5098) calls `go` only for a Queued job, whose `go_job` arm is `read_queued` and never reaches planning. The other callers use fixtures with an accepting critic, so they never misread, and their behavior is unchanged."
+    },
+    {
+      "name": "`Run.job`: the job the drain lands, retries and costs",
+      "dependent": "crates/athena-cli/src/drain.rs:1896-1970 (`run_job`), 2121-2264 (`attempts`, including `*last_job = job` at 2222-2224 and landing of `passed` at 2229-2241), 5158-5211 (`Steps::run`), 5323 (`item_over`), 1053-1066 (`TableSink::enter`); the `[parallel] max_concurrency` path (athena.toml:205) through `go_with_stages` at drain.rs:5168; every `Run {` literal in crates/athena-cli/tests/drain.rs (1892-1898 lists every field, the rest end with `..Run::default()`)",
+      "kind": "code",
+      "test": "The Stub tests in tests/drain.rs (`land a2`, not `land a`; failed a2 is the next retry base), and `real_steps_follow_a_misread_job_to_its_linked_job` in job_plan.rs for the Ok and Err arms with real records. Existing drain tests run unchanged because `job` defaults to None. A concurrent worker calls `go_with_stages` once per item; J2 takes its own lock in `go_job` after J1's lock is dropped (mod.rs:485), and J1 has no work or build dir, so `start_hold` cannot hold J2 (criterion 3 test (e)).",
+      "reason": null
+    },
+    {
+      "name": "The line hold: two attempts that did not land",
+      "dependent": "crates/athena-core/src/scope_guard.rs:80 (`HOLD_ATTEMPTS` = 2), 177 (`group_lines`), 1068-1090 (`line_holds`), 1176-1260 (`watch_line`), 999-1007 (`line_pause`); crates/athena-cli/src/drain.rs:2147-2155 and 2253-2262 (`held_reason`)",
+      "kind": "rule",
+      "test": "The criterion 2 test (two Failed jobs on one line) and the existing scope-guard tests, unchanged",
+      "reason": "J2's request 'try again on J1' joins J1's line like every retry. J1 (Failed) is one attempt that did not land; J2 is the second only if it also fails, and a J2 that lands leaves the line unheld. The job count equals today's misread job plus the drain's one retry. `go` and `retry` do not ask for the hold (scope_guard.rs:1067), only the drain does. `watch_line` runs for J1 before `retry`, so a pause it writes makes `retry` refuse (reading.rs:1285, exit 4 of the exit table)."
+    },
+    {
+      "name": "The append-only rule for records/",
+      "dependent": "crates/athena-gate/src/content.rs:44-62 (`Rule::AppendOnly`) and crates/athena-core/src/commits.rs:202-213 (the gate on every Athena commit)",
+      "kind": "rule",
+      "test": "The criterion 1 and 2 tests run J1's closing, J2's `ask` commit and J2's whole run through the real `commit_records`, which fails on any violation; the job_plan.rs end-to-end test asserts `check_history` is clean.",
+      "reason": null
+    },
+    {
+      "name": "Landing checks of the prediction, the dispatch order and the brief hash",
+      "dependent": "crates/athena-gate/src/invariant.rs:754 (`prediction_problem`), crates/athena-gate/src/jobs.rs:460-554 (brief hash, config hash, `dispatch_order_problem`), crates/athena-core/src/pr_check.rs:161",
+      "kind": "rule",
+      "test": "a_misread_job_is_read_again_and_its_linked_job_lands lands J2 through the existing landing helper (job_plan.rs:173) and runs `check_history`.",
+      "reason": "J1 and J2 each have their own reading before their own dispatch commit and their own invocations after their own dispatched_at, as any retry job does. No gate file changes."
+    },
+    {
+      "name": "Job-closing hooks",
+      "dependent": "crates/athena-core/src/run/mod.rs:455-467 (`go_with_stages`: `introspect_job` at introspect.rs:1470, `note_finished` at steward.rs:101, `watch_line` at scope_guard.rs:1176)",
+      "kind": "code",
+      "test": "Criterion 1 test: 1 introspection call (J1), none for J2. Criterion 3 test (d): 1 introspection call when `retry` fails. Criterion 2 test: 2 introspection calls, one per Failed job.",
+      "reason": "The hooks stay in `go_with_stages` and run once for each job `go_with_stages` finishes: J1's before the re-read, J2's inside the recursion. `note_finished` returns early for a Failed job (steward.rs:107), so J1's closing counts nothing, and J2's outcome is counted once. `event_of_job` has no dedupe, which is why the hooks must not run twice; the design makes that impossible without a marker."
+    },
+    {
+      "name": "`Athena::retry` and the reader path, reused unchanged",
+      "dependent": "crates/athena-core/src/reading.rs:1279-1338 (`retry`), 1204-1267 (`first_reading`), 518-522 (`read_for`'s one corrected re-read) and callers of `read_for`",
+      "kind": "code",
+      "test": "The existing retry tests in reading.rs and run_pin_tests.rs:2007-2073 run unchanged; the criterion 5 test covers the refused and scope-changed re-read.",
+      "reason": "No signature or behavior changes. The new caller passes a job closed Failed with an outcome, which `earlier_attempt_with` accepts (retry.rs:38-62). The reader still runs `earlier_attempt`, `read_for` and `refusing_check` as for any retry."
+    },
+    {
+      "name": "The configuration-change re-read",
+      "dependent": "crates/athena-core/src/run/pin.rs:149-201 (`reread_after_configuration_change`, called at mod.rs:1140) and its tests (run/tests.rs:3050, 3100, 3160, 3187; run_pin_tests.rs:2308-2327)",
+      "kind": "code",
+      "test": "The existing tests listed, unchanged.",
+      "reason": "Not edited. `read_again_after_misread` is added beside it and applies the same rule (Flag caller and `same_scope`) but shares no code with it."
+    },
+    {
+      "name": "Planning rounds, reader cap, job cap, readings cap, concurrency and in-flight limit",
+      "dependent": "athena.toml [job_plan] enabled = true, mode = \"hard\", max_rounds = 5 (athena.toml:220-226); [budget] reader_usd = 2.00, job_usd = 50.00, max_readings = 5 (athena.toml:44-48); [parallel] max_concurrency = 2 (athena.toml:205); [drain.pipeline] max_in_flight (config.rs:112, read by `start_hold`, disk.rs:908-911)",
+      "kind": "host_setting",
+      "test": "Criterion 3 tests (d) and (e).",
+      "reason": "No key is added or changed. J2 is a new job with its own spend from 0 (reading.rs:1317), its own `max_readings` count and its own planning rounds, so round numbers and the readings cap are not shared with J1. The extra spend is one reader call (cap reader_usd), one introspection call and a second planning pass, each bounded by the existing `preflight` calls in `retry` (reading.rs:1320) and `dispatch` (mod.rs:1204). `max_in_flight` is checked in the criterion 3 test (e)."
+    },
+    {
+      "name": "A Proposed J2 left by the `Reread` outcome",
+      "dependent": "crates/athena-core/src/steward.rs:342, 362-372, 408-446 (`DRAINED_CHANNELS`, `reread_changed_scope`, `queued_work`) and crates/athena-cli/src/drain.rs:4985-5002 (the drain's work list); reading.rs:972, 997 (`ask` uses channel 'cli')",
+      "kind": "code",
+      "test": "The criterion 3 test (c) asserts J2 is Proposed with 1 reading; the drain Stub test shows `needs_accepting` ends the item without a failure count.",
+      "reason": "Correction of round 2's claim (finding 6): `reread_changed_scope` returns false for J2 (one reading), so `queued_work` lists J2 as read work and the next drain pass runs it with Flag, as the drain runs any retry reading today. No new bypass is created, because the drain's own retry already ran such a reading with no person. The interactive User path is a real hand-back (main.rs:1081-1093). Stated in the CHANGELOG entry and the decision."
+    },
+    {
+      "name": "Reading refusal checks and `refusing_check`",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs (corpus guard for refusal rules)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No refusal or matching rule is added or changed (decision 7). J2's reading goes through the unchanged `refusing_check` inside `read_once`; `stopped_as_misread` and `earlier_misread` match a stored field and a retry link, with no text parsing or stem list. No input form needs a corpus case, so the corpus test is not a demonstration."
+    },
+    {
+      "name": "Expected deliverables that stay unchanged",
+      "dependent": "crates/athena-agent/src/fake.rs (listed in the brief's expected deliverables) and crates/athena-context/src/outputs.rs (`misread_explanation`, outputs.rs:260, read by planning.rs:808, verification.rs:444, verify.rs:632)",
+      "kind": "code",
+      "test": null,
+      "reason": "The fake `Script` is enough to drive the tests, and the explanation already reaches the reader through the retry brief, so neither file needs an edit. `misread_explanation` is read unchanged by its three callers."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A unit test in crates/athena-core/src/run/tests.rs. `repo_with_planning(3)`, `athena_with(&repo, &state, PASSES, plenty_of_space, recorder(planning_script(vec![good_plan()], vec![critique_with_misread(true, json!(\"It reads the request as a refactor\")), critique_with_misread(false, json!(null))], calls)))`. The caller is `AcceptedBy::Flag`: `athena.ask(\"describe the demo\")` then `athena.go(job, AcceptedBy::Flag, &Quiet)`. The recorder is the test-local wrapper of decision 8.",
+      "command": "cargo test --locked -p athena-core a_misread_verdict_reads_the_request_again_and_carries_on",
+      "observes": "`go` returns `GoResult::Finished(f)` with `f.job` not equal to J1 (the job asked for), `f.state == OutcomeState::Landed` (as at tests.rs:2240) and no 'misread' in `f.reason`. Records at HEAD: exactly 2 request jobs. J1 is closed Failed with a reason that starts with PLANNING_STOPPED_PREFIX, contains 'the critic judged that the reading misread the request: It reads the request as a refactor' and does not contain 'already re-read'. J1 has 1 reading and 1 critique whose `request_reading_mismatch` is Some. J2's request text is `try again on <J1>`, and J2 has 1 reading, 1 plan and 1 accepting critique. Recorded calls: 2 reading calls (Reader, not introspection), one with `spec.job` J1 and one with J2; exactly 1 introspection call (J1; none for J2, which landed); 2 Planner; 2 Critic; at least 1 Producer, all for J2 and none for J1. J2's reading prompt contains 'It reads the request as a refactor' and J1's reading prompt does not (the introspection prompt also quotes it, so it is excluded by the system-prompt test). Every commit went through the real `commit_records` and so through the gate.",
+      "fails_without": "Without the change `go` returns J1's `Finished` with state Failed and the misread text. There is 1 reading call, 1 Planner call, 0 Producer calls and 1 request job, so the assertions on a second job, on Landed and on the Producer call fail.",
+      "seam": "Production entry point `Athena::go` -> `go_with_stages` -> `go_job` -> `dispatch` -> `plan_round` -> `end_round`, then (new) `read_again_after_misread` -> `Athena::retry` -> `ask` -> `read_for`, then `go_with_stages(J2)`. Guards: caller Flag, `[job_plan]` enabled by `repo_with_planning(3)`, `earlier_misread` None, `retry` and the `Admission` preflight pass, J2's reading has a capability and the same scope. Fixture: the fake driver `Script` from `planning_script` injected through `athena_with`; both exist today (tests.rs:192, 1316-1347), as does `critique_with_misread` (tests.rs:2187). The only new test code is the recording wrapper (step 8). Eligibility, the retry, the re-read and the second run are production code, and the Script supplies model answers only."
+    },
+    {
+      "criterion": 2,
+      "method": "Second test in run/tests.rs. The same fixture, but the critic queue is `[critique_with_misread(true, json!(\"It reads the request as a refactor\"))]`. The last answer of a queue repeats (tests.rs:1335), so J1 and J2 both misread. The caller is Flag.",
+      "command": "cargo test --locked -p athena-core a_second_misread_stops_the_job_after_one_reread",
+      "observes": "`go` returns `Finished` for J2 (the second request job) with state Failed. Its reason contains 'the critic judged that the reading misread the request: It reads the request as a refactor' and 'already re-read once', and names J1. J1's reason has no suffix. Recorded calls: exactly 2 reading calls (J1 and J2), exactly 2 introspection calls (J1 and J2, because both are Failed), 2 Planner, 2 Critic, 0 Producer, 0 Verifier. Records: exactly 2 request jobs and no third; each has 1 critique with `request_reading_mismatch` Some.",
+      "fails_without": "Without the one-reread limit J2's misread would read a third time: there would be 3 reading calls and a third request job J3. Without the re-read there would be 1 reading call and 1 request job. Both counts differ from the asserted 2.",
+      "seam": "Same entry point and fixture as criterion 1 (exist today). The limit is production `earlier_misread` reading J2's stored request 'try again on J1' and J1's stored critique from the records `go_job` loads at HEAD (mod.rs:481); no double decides it."
+    },
+    {
+      "criterion": 3,
+      "method": "Tests in run/tests.rs, each with the recorder and a Flag caller. (a) The critic returns a `reject` verdict with a blocker finding (the form at job_plan.rs:462-488), `request_misread` false. (b) The critic returns `revising_critique()` (tests.rs:1295) in every round up to `max_rounds` = 3. (c) `a_misread_for_a_user_caller_hands_the_new_reading_back`: critic `[misread]`, caller `AcceptedBy::User`. (d) `a_misread_when_the_retry_cannot_start_returns_the_stopped_job_once` (finding 8): the Script writes the file `athena.state.registry().stop_file()` (procs.rs:364; `stopped()` is `exists()`, procs.rs:369) when it serves the introspection call; its path reaches the closure through an `Arc<OnceLock<PathBuf>>` set after `athena_with`. `retry` then fails at `ask` -> `refuse_if_stopped` (reading.rs:953). (e) `a_misread_reread_is_not_held_by_the_job_that_stopped`: the same as criterion 1 with `[drain.pipeline] max_in_flight = 2` appended through `repo_with_config` (the form is at config.rs:1466-1478; `start_hold` reads it, disk.rs:908-911).",
+      "command": "cargo test --locked -p athena-core an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time",
+      "observes": "(a) and (b): `go` returns Finished with state Failed ('the critic rejected the plan' / the PLANNING_CAP_REASON text, no 'already re-read'), exactly 1 reading call, 1 introspection call, 1 request job; for (b) 3 Planner and 3 Critic calls. (c): `GoResult::Reread(p)` with p.job not J1; J1 closed Failed with the misread text; 2 reading calls, 1 introspection call, 1 Planner call, 0 Producer calls; J2 Proposed with 1 reading. (d): `go` returns J1's `Finished` (Failed, misread text, no suffix); 1 reading call; exactly 1 introspection call, so J1's hooks ran once and not twice; 1 request job; the ui lines include the 'not read again' line. (e): J2 lands, `athena.state.work_dir(J1)` and `produce_dir(J1)` do not exist, and `other_jobs_in_flight` of J2 is empty.",
+      "fails_without": "A change that re-read on any Failed planning stop (not only a misread) would give 2 reading calls and 2 request jobs in (a) and (b). A re-read that skipped the User rule would not return `Reread` in (c). Running J1's hooks again in the `retry`-failed path would give 2 introspection calls in (d).",
+      "seam": "`Athena::go` with the same fixture (exists). The stop kinds are decided by production `end_round` (planning.rs:867-883). The kill switch is the real `Registry` stop file. In (c) the User path is the existing caller rule at mod.rs:1148. No production seam is added."
+    },
+    {
+      "criterion": 4,
+      "method": "Review the diff of `end_round`, `plan_round` and `RoundEnd` (planning.rs:407-457, 830-884, 936-947), then run the criterion 1 and 2 tests.",
+      "command": "git diff -- crates/athena-core/src/run/planning.rs",
+      "observes": "The `request_misread` branch of `end_round` returns `RoundEnd::Misread { stop_text }`, built by the same formatting as the `stop` closure (why, round, summary, findings), and no longer calls `stop_planning` or returns `RoundEnd::Stopped`; the plan and critique are still pushed to `closing` first. `plan_round` returns `Planned::{Accepted, Stopped, Misread}`. The doc comments at planning.rs:404-406 and 830-832 that say a misread stops the job now say `end_round` reports it and `dispatch` closes the job and `go_with_stages` re-reads once.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Review `git diff --stat` and the diff of pin.rs, mod.rs and retry.rs, plus a test in run/tests.rs. A Script wraps `planning_script` (pattern at tests.rs:1379-1394 and run_pin_tests.rs:2184-2191). Variant A: on J2's reading calls it sets `reading[\"deliverables\"][0][\"path\"] = json!(\"docs/missing.md\")` (a modify of a missing file, which the reading check refuses on the first read; run_pin_tests.rs:2187), on both J2 reads, so `read_for` refuses twice. Variant B: on J2's reading calls it sets the path to a file the test committed with `commit_file` (as at tests.rs:1754-1767), so the reading is accepted but `same_scope` is false.",
+      "command": "cargo test --locked -p athena-core a_reread_the_refusal_checks_reject_or_whose_scope_changed_is_handed_back",
+      "observes": "`read_again_after_misread` calls `Athena::retry` (-> `ask` -> `first_reading` -> `read_for` -> `read_once` -> `refusing_check`) and builds no reader invocation of its own; `git diff --stat` shows no new reader function. Variant A: `go` returns `GoResult::Reread` with `reader_error` Some, J2 Proposed with no accepted reading, 3 reading calls in all (J1, and J2 twice) and 0 Planner calls for J2. Variant B: `GoResult::Reread` with a reading, J2 Proposed, 1 Planner call in all.",
+      "fails_without": "A second reader implementation that skipped `refusing_check`, or a re-read that ignored `same_scope` for a Flag caller, would let J2 run: the test would see a Planner call for J2 and a `Finished` result.",
+      "seam": "Entry point `go` -> `go_with_stages` -> `read_again_after_misread`. The mutating Script is injected through `athena_with` as in the existing tests; the per-call counter and J2 detection (`spec.job` differs from J1) are in the test. No production seam is added."
+    },
+    {
+      "criterion": 6,
+      "method": "Review the diff, then run `git status`.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "CHANGELOG.md has one Unreleased entry that states only what the diff does: a planning-critic misread verdict re-reads the request once, as a retry job made by `Athena::retry`; the one-reread limit read from the retry chain; the stop text after the second misread says the reading was already re-read once; the drain lands the job `go` finished; the tests. docs/decisions.md gains one decision numbered after the last, with a Provenance bullet citing proposal 20261108-220029-48yj and the root cause (a misread verdict ended the whole job although the reader could act on it, where the stop is decided in `end_round`); the diff shows only added lines. `git status` lists no path under records/. The repository's decisions-log check (`mirrors`, producer.rs:263-266) and `changelog_required` run in `cargo test`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run the recorded checks on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The suite includes the budget tests (`system_facts_budgets_match_computed`, athena-cli/tests/budgets.rs), the drain, scope-guard and gate tests, and the callers of the changed functions in athena-core and athena-cli in one invocation.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0. No file under crates/athena-context/prompts or crates/athena-context/src changes, so the budget lines in docs/system-facts.md stay as they are.",
+      "fails_without": "A grown prompt file or changed budget line fails `system_facts_budgets_match_computed`; a missed `Run {` literal that lists every field (tests/drain.rs:1892-1898) or an unhandled `Planned` variant fails the build.",
+      "seam": "The recorded checks themselves: `cargo test --locked` compiles every `Run {` literal and every match on `Planned` and `RoundEnd` (exhaustive), and runs the existing planning tests (tests.rs:1316-2400)."
+    },
+    {
+      "criterion": 8,
+      "method": "Four tests. (a) The criterion 2 test asserts the stop text appears only after the second misread, with 'already re-read once'. (b) In crates/athena-cli/tests/job_plan.rs, `a_misread_job_is_read_again_and_its_linked_job_lands`: `planned_config()` (job_plan.rs:28), critic answers `[critique_of(\"accept\", &[], Some(\"It reads the request as a refactor\")), an accepting critique]`, a Flag caller. After `go` it reads J1's and J2's records from HEAD (`read_record`, `critique_at`, job_plan.rs:478-488), lands J2 through the existing landing helper (job_plan.rs:173 builds `RealSteps`), and asserts `athena.check_history()` has no violations as at job_plan.rs:633. (c) In the same file, `real_steps_follow_a_misread_job_to_its_linked_job` drives `Steps::run(J1)` of the real `RealSteps` with the same fixture: Ok case (J2 lands), and Err case (the Script writes the stop file when it serves J2's reading call, so `go_job(J2)` fails at mod.rs:478). (d) In crates/athena-cli/tests/drain.rs, a Stub whose `run(\"a\")` returns `Run { outcome: Some(Landed), job: Some(\"a2\".into()), ..Run::default() }`; a second Stub case returns `Failed` with `job: Some(\"a2\")`.",
+      "command": "cargo test --locked -p athena-cli --test job_plan a_misread_job_is_read_again_and_its_linked_job_lands",
+      "observes": "(b) J1 is closed Failed with the misread text; J1's critique 1 carries the explanation, which display.rs:1983-1984 shows as the misread note; J2 is a retry of J1 (`retried_job`), has its own plan and critique, and lands; history checks pass, which shows the append-only rule holds. (c) Ok case: `Run.job == Some(J2)`, `outcome == Some(Landed)`, `cost` at least the sum of both jobs' spend; Err case: `Run.job == Some(J2)` found by `misread_successor`, `cost` includes J2's reader spend, `outcome` None, and the reason ends with the 'was made from' suffix. (d) The drain log shows `land a2` and not `land a`; in the Failed case the next read is `ReadOf::Retry(\"a2\")`. (a) and (b) show the stop reason appears only after the second misread and says so.",
+      "fails_without": "Without the change `go` returns J1's stop on the first misread. Without `Run.job` the Stub test would log `land a`, and with real records J1 is closed Failed and cannot land, so the item would be lost. Without `misread_successor` the Err case would report cost and job for J1 only.",
+      "seam": "Entry point `Athena::go` and `RealSteps::run` with the CLI fixture's scripted fake driver (`Scenario::script`, `critique_of`; read at job_plan.rs:462-488; exists), and the drain `Stub` with `Steps::run` (exists, tests/drain.rs:218-271). The step that adds `Run.job` also updates the literal at tests/drain.rs:1892-1898."
+    }
+  ],
+  "open_questions": [
+    "User: Criteria 1 and 8 say 'the job' is not failed and reaches the producer. Records are append-only (content.rs:46), so one dispatched job cannot be dispatched twice. The plan closes the first job as failed with its unchanged misread text and carries on in a linked retry job inside the same `go` call, and `go` returns that job's result. Is a linked job acceptable for 'the job'? The plan goes ahead on this reading.",
+    "User: When the re-read changes the scope (or the reader cannot give an accepted reading), a Flag caller gets `Reread` and the drain ends the item as 'needs accepting'; the next drain pass then runs that job anyway, because a retry job on channel 'cli' with one reading is listed as ready work (steward.rs:362-372, 408-446). Should a changed-scope re-read of a retry be held for a person, which means extending `reread_changed_scope` to retries and changing the work list for every retry? The plan does not do this and says so in the CHANGELOG."
+  ],
+  "producer_section_sha256": "20f2ac47330f2a3ee99cc43fa2f7fbb1f2a688af127901d29ae7535dc5985eb8"
+}

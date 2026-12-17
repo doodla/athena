@@ -1,0 +1,90 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121029-kr5f",
+  "round": 1,
+  "at": "2026-12-17T13:28:47.442810833Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/close.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/close.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-context/src/briefs/reader.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-context/src/briefs/reader.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/terms.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/terms.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-context/src/briefs.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-context/src/briefs.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/jobs.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/jobs.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/invariant.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/invariant.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/landing_tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/landing_tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "blocker",
+      "summary": "The second dispatch rewrites job.json and brief-producer.md under records/. The append-only gate refuses that commit, so no re-read job can ever reach the producer.",
+      "evidence": "`dispatch` always commits `NewFile::record(&AnyRecord::Job(..))` and `{id.dir()}/brief-producer.md` (mod.rs:1384-1396). `JobId::dir()` is `records/jobs/<month>/<id>` (athena-data id.rs:159-163). `build_commit_in` runs `gate(...)` on every Athena commit and bails on any violation (commits.rs:202-212). content.rs:46-61 reports any records path whose diff status is not 'A' as `Rule::AppendOnly` ('was modified'). After the first pass these files already exist, so the second prediction commit modifies them and is refused. The plan's precedent (the configuration-change recursion at mod.rs:1131-1173) runs before the first prediction commit at mod.rs:1388, so it never rewrites them. No existing path dispatches a job twice: `go_job` bails for JobState::Dispatched (mod.rs:519-537). The dependents list does not name the append-only rule, and the gate relaxation in Decision 3 assumes a second job.json that cannot be written. Fix: Redesign the hand-off from the first pass to the second. Option (a): close the current job with a distinct planning outcome that records the misread critique, then, in the same `go`, create and dispatch a linked new job. The new job carries the same request and the critic's correction, and the drain must count both as one attempt. The plan must then say how criterion 1's 'the job reaches the producer' is met and how drain.rs counts attempts. Option (b): store per-dispatch records under new file names (for example job-2.json and brief-producer-2.md), with the schema, `check_record_file`, AnyRecord, a round-trip test, and every reader of job.json that the plan lists (close.rs:479, manage.rs:173, the score crate, status, display, and the gate's jobs.rs:460-511). Option (c): do the re-read before any prediction commit is made. Whichever option is chosen, add the append-only rule (content.rs) to dependents. Add a demonstration that runs on real committed records through the gated `commit_records` path. The job_plan.rs end-to-end test can do this if it asserts the commit succeeds. If the same job id truly cannot be kept, raise a `User:` open question about criterion 1's wording rather than guessing.",
+      "location": "Plan Approach and Decision 2 (recursive `self.dispatch` after `commit_reread`); crates/athena-core/src/run/mod.rs:1384-1396; crates/athena-gate/src/content.rs:44-61; crates/athena-core/src/commits.rs:199-213",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The gate relaxation and the dependents for the second dispatch are built on the rewritten job.json, which cannot exist. They must be redone for whichever design replaces the recursion.",
+      "evidence": "`prediction_problem` reads `files.job.dispatched_at` and the accepted reading (invariant.rs:754-778). `dispatch_order_problem` compares invocation start times against a single `dispatched_at` (jobs.rs:542-554). Both are relaxed on the assumption that job.json carries the second dispatched_at and accepted_reading n+1, and the planned test `a_misread_job_is_read_again_and_lands` asserts `accepted_reading == 2` on that rewritten job.json. Under option (a) of the blocker fix no gate change may be needed at all. Under option (b) the gate must read a different record. Fix: After choosing the new hand-off, list again which gate rules read the records it writes (prediction_problem, dispatch_order_problem, the brief-hash and config-hash checks at jobs.rs:460-511, and the append-only rule). Give each a test or a reason, and keep only the gate changes the new design actually needs.",
+      "location": "Decision 3 and Steps 7-8 (gate relaxation in prediction_problem and dispatch_order_problem); Dependents entry 'Job.accepted_reading, brief_sha256, dispatched_at after a second dispatch'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Refusing any re-read for a user-accepted run goes further than the reading's assumption, which only requires a person to accept a changed scope.",
+      "evidence": "The reading says: 'If the reread changes the deliverables or scope, the existing rule for a changed reading applies (a person accepts it when the owner rules require that)'. The existing rule at mod.rs:1148 hands a User caller's re-read back as `GoResult::Reread`; it does not stop the job. The plan instead stops every User run on the first misread with no re-read, so an interactive `athena go` gains nothing from the change. Fix: Either re-read for a User caller as well and hand the new reading back for acceptance (close the dispatched job and return the proposal, or propose the linked job), or keep the exclusion and add a `User:` open question asking whether interactive runs should be included.",
+      "location": "Decision 1(a) and Risk 'A person-accepted run (AcceptedBy::User) still stops on a misread'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The reading matches the request: re-read once after the critic judges a misread, plan again, and stop on a second misread. Most of what the plan names exists as described. I read `plan_round` and `end_round` (planning.rs:407-457 and 834-884), `dispatch` and its configuration-change recursion (mod.rs:1110-1173), the prediction commit (mod.rs:1339-1396), `go_job` (mod.rs:471-540), and the gate functions `prediction_problem` (invariant.rs:754-780) and `dispatch_order_problem` (jobs.rs:535-585). The plan also handles the planning-time gate ordering, the round numbering and the reader-input slot with care. But the core mechanism cannot work. The plan calls `dispatch` again on a job that has already been dispatched, and that second call makes a second prediction commit that rewrites records/jobs/<id>/job.json and brief-producer.md. Athena gates its own commits (commits.rs:202-212), and the content gate refuses any change to an existing record that is not an add (content.rs:46-61, \"records are append-only\"). Today no code path dispatches a job twice: `go_job` refuses a Dispatched job (mod.rs:519-537). The configuration-change recursion the plan copies runs before the first prediction commit (mod.rs:1131-1173, versus the commit at 1388), so it is not a precedent. Every success path in the plan (criteria 1 and 8) would fail with \"the gate refused Athena's own commit\". The plan's dependents list does not name the append-only rule as a reader of these writes. The design needs reworking before code is written."
+}
