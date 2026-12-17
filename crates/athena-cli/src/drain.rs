@@ -264,6 +264,15 @@
 //!   the job proposed or blocked, which `athena retry` refuses, so the second attempt runs the same reading
 //!   again. After a run that passed but did not land, it lands again. Two failures stop the loop, naming the
 //!   item.
+//! - **A stale job is carried once.** A job that was verified and then closed `stale` (governed content
+//!   changed on the branch before it could land) is read again with `athena retry` when
+//!   [`Steps::stale_changes`] says its kept candidate can be merged onto the tip: the retry merges it, checks
+//!   it and verifies it again on the merged tree, with no producer run unless the merge conflicts, and lands
+//!   it by the same rule as any job. The drain notes whether the governed files that changed on the branch
+//!   overlap the job's files (the rule of [`stale_paths`]); the retry is the same either way. It uses the
+//!   item's second attempt, and a stale attempt is not counted toward the line's hold on its way to that
+//!   retry. A second stale outcome ends the item as failed. Without `stale_changes` (the default) a stale job
+//!   is not read again, as before.
 //! - **A configuration change.** A reading stays valid across a change that does not bear on it (for
 //!   example `[parallel] max_concurrency`; see `athena_core::run::GoResult::Reread`). When a relevant change
 //!   makes `athena go` read the job again, drain accepts the new reading if its scope (capability, class
@@ -329,7 +338,7 @@
 use athena_core::audience::{LivePage, Page, Target};
 use athena_core::disk::StopCause;
 use athena_core::gh::{Checks, GhCli, PrReport};
-use athena_core::land::Dispatched;
+use athena_core::land::{Dispatched, StaleChanges};
 use athena_core::plan::{JobEnd, Plan, PlanEntry, Refusal, shared_path};
 use athena_core::pr::LinkState;
 use athena_core::state::{Stage, StageSink};
@@ -809,6 +818,13 @@ pub trait Steps {
     /// that wiring's matter (it holds the job), not this method's.
     fn rebase(&self, _job: &str) -> Rebased {
         Rebased::Unchanged
+    }
+    /// For `job`, a verified job that went stale: the files its kept candidate changed and the governed files
+    /// the branch changed since its base ([`StaleChanges`]), when a retry can merge that candidate onto the
+    /// tip. `None` (the default) means the drain does not retry a stale job: it ends as it always did, as
+    /// failed after its second attempt. The real steps ask `Athena::stale_changes`.
+    fn stale_changes(&self, _job: &str) -> Option<StaleChanges> {
+        None
     }
     /// Runs the checks of `job` again after a rebase that touched what its candidate changed. Asked before
     /// [`Steps::land`], and again on the landing retry while the last answer was a failure. It reports what it
@@ -1606,6 +1622,10 @@ enum RunStep {
         job: String,
         retry: bool,
         read: bool,
+        /// The job was verified and went stale: governed content changed on the branch before it could land.
+        /// It is read again (carried onto the new tip) when [`Steps::stale_changes`] says its candidate can be
+        /// merged; see [`Drain::carry_stale`].
+        stale: bool,
     },
     /// The job was read again with a different scope and waits for a person to accept it. It is not a
     /// failure and not tried again.
@@ -1861,6 +1881,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     job: item.job.clone(),
                     retry: false,
                     read: false,
+                    stale: false,
                 };
             }
         };
@@ -1944,6 +1965,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         )
                     ),
                     read: true,
+                    stale: other == Some(OutcomeState::Stale),
                 }
             }
         }
@@ -2108,6 +2130,9 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         let mut failures = 0;
         // Reads that gave no reading. One is read again; a second skips the item.
         let mut unread = 0;
+        // Set when the attempt just made was verified and went stale and is carried onto the new tip. That
+        // attempt is verified work, not a bad one, so it does not count toward the hold of the next read.
+        let mut carrying = false;
         loop {
             if passed.is_none() {
                 // A job boundary: the previous attempt, if any, is over and the next has not started.
@@ -2122,7 +2147,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 // A line with two attempts that did not land is held, not retried. This is checked only here,
                 // while no job of this item has passed: once one has, the loop skips this block, so the
                 // item's own landing retry is never refused.
-                if let Some(reason) = self.held_reason(item) {
+                // The one carry of a stale job skips only this check, once.
+                if !std::mem::take(&mut carrying)
+                    && let Some(reason) = self.held_reason(item)
+                {
                     return ItemEnd::Awaiting(reason);
                 }
                 // A request whose last two reads were refused by the same rule is not read a third time,
@@ -2174,16 +2202,23 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         job,
                         retry: again,
                         read,
+                        stale,
                     } => {
                         // A structural pass whose file is under every limit was closed by `go`, not run:
                         // that is a retirement, not a failed attempt, and it is not read again.
                         if let Some(reason) = self.retired_reason(item, last_job) {
                             return ItemEnd::Retired(reason);
                         }
-                        // Only a rejected or failed job is read again (`athena retry`); a job that ended
-                        // any other way is still proposed or blocked, so its next attempt runs it.
+                        // A verified job that went stale is carried once: read again as a retry, which
+                        // merges its kept candidate onto the new tip and checks and verifies it there. It is
+                        // asked only while an attempt is left, so a second stale outcome ends the item.
+                        let carry = stale && failures + 1 < ATTEMPTS && self.carry_stale(&job);
+                        carrying = carry;
+                        // Only a rejected or failed job (or a stale one that is carried, above) is read again
+                        // (`athena retry`); a job that ended any other way is still proposed or blocked, so
+                        // its next attempt runs it.
                         // An interrupted job whose retry could not be read is still interrupted.
-                        retry = again || (item.interrupted && !read);
+                        retry = again || carry || (item.interrupted && !read);
                         if read {
                             *last_job = job;
                             item.read = true;
@@ -2235,6 +2270,37 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             .into_iter()
             .next()
             .map(|(_, reason)| reason)
+    }
+
+    /// Decides whether the verified job `job`, which went stale, is carried: `true` when
+    /// [`Steps::stale_changes`] says its kept candidate can be merged onto the new tip, so the next attempt
+    /// reads it again as a retry (`athena retry`). The drain notes what the changed files mean for that retry,
+    /// by the rule of [`stale_paths`]. Disjoint: a clean merge is expected, with no producer run. Overlapping:
+    /// the shared paths are named, and git's merge decides whether a producer runs. Unknown scope: the
+    /// candidate changed only the shared append-only files, so no path can be called disjoint or overlapping.
+    /// Either way what lands has been checked and verified on the merged tree, so the verdict decides only what
+    /// the note promises. `false` leaves the attempt to end as a failed one.
+    fn carry_stale(&self, job: &str) -> bool {
+        let Some(changes) = self.steps.stale_changes(job) else {
+            return false;
+        };
+        let overlapping = stale_paths(&changes.candidate, &changes.main);
+        let text = if group_paths(&changes.candidate).is_empty() {
+            format!(
+                "{job} went stale: governed files changed on the branch, and its candidate changes only shared files, so its scope is unknown; carrying it onto the new tip with one retry, checked and verified again there"
+            )
+        } else if overlapping.is_empty() {
+            format!(
+                "{job} went stale: no governed file changed on the branch overlaps its files; carrying its candidate onto the new tip with one retry, checked and verified again there (a clean merge needs no producer run)"
+            )
+        } else {
+            format!(
+                "{job} went stale: {} changed on the branch and overlap its files; one retry carries its candidate onto the new tip, where git's merge decides whether a producer runs, and what lands is checked and verified again there",
+                overlapping.join(", ")
+            )
+        };
+        self.note(text);
+        true
     }
 
     /// The reason `item` is set aside as needing rewording, if it is: asked for its own job and for the job it
@@ -4986,6 +5052,11 @@ impl Steps for RealSteps<'_> {
         }
     }
 
+    /// An error (records that cannot be read, a git failure) is no carry: the item ends as it did before.
+    fn stale_changes(&self, job: &str) -> Option<StaleChanges> {
+        self.athena.stale_changes(job).ok().flatten()
+    }
+
     fn reclaim_interrupted(&self) {
         self.athena.state.registry().reap();
         self.athena.reclaim_interrupted(self.ui);
@@ -6668,6 +6739,330 @@ mod tests {
 }
 
 /// The in-flight table file: what a missing, a good and a bad file give, and how rows change.
+/// The drain's choice for a verified job that went stale: the scripted steps answer what a run, a read and
+/// `stale_changes` would, and the overlap rule ([`stale_paths`]), the attempts and the hold are the real code.
+/// The core half (that a retry merges the kept candidate and lands it after its own checks and verifier) is
+/// tested apart, in `athena_core::run`'s `stale_carry_tests`; no test here joins the two.
+#[cfg(test)]
+mod stale_carry_tests {
+    use super::*;
+    use athena_core::Quiet;
+    use std::cell::{Cell, RefCell};
+
+    /// Steps with one queued item `j1`. Its reads give `job-a` and, for a retry, `job-b`; its runs give the
+    /// canned outcomes in order; it logs the calls that matter.
+    struct Scripted {
+        calls: RefCell<Vec<String>>,
+        outcomes: RefCell<VecDeque<OutcomeState>>,
+        stale: Option<StaleChanges>,
+        /// Answers `held` for the item once a run has been made: the line has an attempt that did not land.
+        held_after_a_run: bool,
+        ran: Cell<bool>,
+    }
+
+    impl Scripted {
+        fn new(outcomes: &[OutcomeState], stale: Option<(&[&str], &[&str])>) -> Scripted {
+            let own = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect();
+            Scripted {
+                calls: RefCell::new(Vec::new()),
+                outcomes: RefCell::new(outcomes.iter().copied().collect()),
+                stale: stale.map(|(candidate, main)| StaleChanges {
+                    candidate: own(candidate),
+                    main: own(main),
+                }),
+                held_after_a_run: false,
+                ran: Cell::new(false),
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+
+        fn count(&self, prefix: &str) -> usize {
+            self.calls
+                .borrow()
+                .iter()
+                .filter(|c| c.starts_with(prefix))
+                .count()
+        }
+    }
+
+    impl Steps for Scripted {
+        fn caps(&self) -> anyhow::Result<Caps> {
+            Ok(Caps {
+                read: 0.5,
+                run: 1.0,
+                rate: 0.5,
+            })
+        }
+        fn queue(&self) -> anyhow::Result<QueueView> {
+            Ok(QueueView {
+                items: vec![Item::queued("j1", "t")],
+                ..QueueView::default()
+            })
+        }
+        fn approve(&self, _: &str) -> Approval {
+            Approval::default()
+        }
+        fn previous_rating(&self) -> Option<u8> {
+            None
+        }
+        fn read(&self, what: ReadOf<'_>) -> Read {
+            self.calls.borrow_mut().push(format!("read {what:?}"));
+            let job = match what {
+                ReadOf::Queued(_) => "job-a",
+                ReadOf::Retry(_) => "job-b",
+            };
+            Read {
+                job: Some(job.into()),
+                cost: 0.1,
+                runnable: true,
+                error: None,
+                held: false,
+            }
+        }
+        fn run(&self, job: &str) -> Run {
+            self.calls.borrow_mut().push(format!("run {job}"));
+            self.ran.set(true);
+            Run {
+                outcome: self.outcomes.borrow_mut().pop_front(),
+                cost: 0.1,
+                ..Run::default()
+            }
+        }
+        fn land(&self, job: &str) -> Landing {
+            self.calls.borrow_mut().push(format!("land {job}"));
+            Landing::Landed {
+                changed: vec!["src/a.rs".into()],
+            }
+        }
+        fn stale_changes(&self, job: &str) -> Option<StaleChanges> {
+            self.calls.borrow_mut().push(format!("stale_changes {job}"));
+            self.stale.clone()
+        }
+        fn held(&self, jobs: &[String]) -> Vec<(String, String)> {
+            if self.held_after_a_run && self.ran.get() {
+                jobs.iter()
+                    .map(|j| (j.clone(), "two attempts did not land".to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        fn check_page(&self) -> Check {
+            Check::pass("scripted")
+        }
+        fn check_cap(&self) -> f64 {
+            0.5
+        }
+        fn rate(&self) -> Rate {
+            Rate {
+                rating: Some(3),
+                cost: 0.0,
+                error: None,
+            }
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            budget_usd: 20.0,
+            target_rating: 4,
+            max_jobs: 10,
+        }
+    }
+
+    fn outcomes_of(report: &Report) -> Vec<&str> {
+        report.jobs.iter().map(|j| j.outcome.as_str()).collect()
+    }
+
+    #[test]
+    fn a_stale_job_on_disjoint_landings_is_carried_and_lands() {
+        // The job changed src/a.rs; the branch changed src/b.rs: nothing overlaps.
+        let steps = Scripted::new(
+            &[OutcomeState::Stale, OutcomeState::Landed],
+            Some((&["src/a.rs"], &["src/b.rs"])),
+        );
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(
+            steps.log(),
+            [
+                "read Queued(\"j1\")",
+                "run job-a",
+                "stale_changes job-a",
+                "read Retry(\"job-a\")",
+                "run job-b",
+                "land job-b",
+            ]
+        );
+        assert_eq!(outcomes_of(&report), ["stale", "passed"]);
+        assert_eq!(report.landed, 1);
+        let notes: Vec<&String> = report
+            .notes
+            .iter()
+            .filter(|n| n.starts_with("job-a went stale"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", report.notes);
+        assert!(
+            notes[0].contains("no governed file changed on the branch overlaps its files")
+                && notes[0].contains("carrying its candidate onto the new tip"),
+            "{}",
+            notes[0]
+        );
+    }
+
+    #[test]
+    fn a_stale_job_whose_paths_overlap_the_branch_gets_exactly_one_retry_and_lands_nothing() {
+        // The branch changed src/a.rs, which the job changed too (and docs/x.md, which it did not touch).
+        // The retry is stale again, so the item ends: no third attempt, nothing landed. The hold answers
+        // yes once a run was made, so the carry also shows that it skips that check once.
+        let mut steps = Scripted::new(
+            &[OutcomeState::Stale, OutcomeState::Stale],
+            Some((&["src/a.rs"], &["src/a.rs", "docs/x.md"])),
+        );
+        steps.held_after_a_run = true;
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(
+            steps.log(),
+            [
+                "read Queued(\"j1\")",
+                "run job-a",
+                "stale_changes job-a",
+                "read Retry(\"job-a\")",
+                "run job-b",
+            ]
+        );
+        assert_eq!(steps.count("read Retry"), 1, "exactly one retry");
+        assert_eq!(steps.count("stale_changes"), 1, "the second stale ends it");
+        assert_eq!(steps.count("land"), 0, "nothing landed");
+        assert_eq!(outcomes_of(&report), ["stale", "stale"]);
+        assert_eq!(report.landed, 0);
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.starts_with("job-a went stale"))
+            .unwrap_or_else(|| panic!("{:?}", report.notes));
+        assert!(
+            note.contains("src/a.rs changed on the branch and overlap its files")
+                && !note.contains("docs/x.md")
+                && note.contains("git's merge decides whether a producer runs"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_held_line_still_gets_the_one_carry_and_a_second_failure_ends_the_item() {
+        let mut steps = Scripted::new(
+            &[OutcomeState::Stale, OutcomeState::Failed],
+            Some((&["src/a.rs"], &["src/b.rs"])),
+        );
+        steps.held_after_a_run = true;
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        // The hold would have ended the item before its retry read had the carry not skipped that check once.
+        assert_eq!(steps.count("read Retry"), 1, "{:?}", steps.log());
+        assert_eq!(steps.count("run"), 2);
+        assert_eq!(steps.count("land"), 0);
+        assert_eq!(outcomes_of(&report), ["stale", "failed"]);
+        // The second failure is judged by the hold as before: the item is passed over as awaiting.
+        assert_eq!(report.queued.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_job_with_nothing_to_carry_keeps_todays_second_attempt() {
+        let steps = Scripted::new(&[OutcomeState::Stale, OutcomeState::Stale], None);
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(
+            steps.log(),
+            [
+                "read Queued(\"j1\")",
+                "run job-a",
+                "stale_changes job-a",
+                "run job-a",
+            ],
+            "one read, two runs of the same job, no retry read"
+        );
+        assert_eq!(outcomes_of(&report), ["stale", "stale"]);
+        assert!(
+            !report.notes.iter().any(|n| n.contains("went stale")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_drain_that_never_sees_a_stale_job_asks_for_no_stale_changes_and_logs_as_before() {
+        let steps = Scripted::new(
+            &[OutcomeState::Failed, OutcomeState::Landed],
+            Some((&["src/a.rs"], &["src/b.rs"])),
+        );
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(
+            steps.log(),
+            [
+                "read Queued(\"j1\")",
+                "run job-a",
+                "read Retry(\"job-a\")",
+                "run job-b",
+                "land job-b",
+            ]
+        );
+        assert_eq!(steps.count("stale_changes"), 0);
+        assert_eq!(outcomes_of(&report), ["failed", "passed"]);
+        assert!(!report.notes.iter().any(|n| n.contains("went stale")));
+    }
+
+    #[test]
+    fn a_candidate_of_only_shared_files_is_noted_as_scope_unknown() {
+        // Only shared append-only files: no path can be called overlapping or disjoint, so the note says so
+        // and does not name src/b.rs as an overlap.
+        let steps = Scripted::new(
+            &[OutcomeState::Stale, OutcomeState::Landed],
+            Some((&["CHANGELOG.md", "docs/decisions.md"], &["src/b.rs"])),
+        );
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(steps.count("read Retry"), 1);
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.starts_with("job-a went stale"))
+            .unwrap_or_else(|| panic!("{:?}", report.notes));
+        assert!(
+            note.contains("its scope is unknown") && !note.contains("src/b.rs"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn real_steps_report_no_stale_changes_for_a_job_that_is_not_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = athena_git::Git::at(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "noreply@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git.run(["config", key, value]).unwrap();
+        }
+        std::fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-q", "-m", "Start"]).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_core::test_support::make_athena(
+            &git,
+            state.path(),
+            Vec::new(),
+            Box::new(|_| unreachable!("nothing is read or run")),
+        );
+        let steps = RealSteps::live(&athena, &Quiet);
+        // A job id no record names, and a job id that is no id at all: neither is stale.
+        assert!(steps.stale_changes("20261216-100000-abcd").is_none());
+        assert!(steps.stale_changes("not-a-job").is_none());
+    }
+}
+
 #[cfg(test)]
 mod in_flight_tests {
     use super::*;
