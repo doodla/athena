@@ -439,8 +439,9 @@ fn names_flat(text: &str, name: &str) -> bool {
 /// refuses a reading. A term is shown when its name or an alias is a whole word of the request; a request
 /// that uses no defined term gets no section, and a repository with no ontology gets none either.
 ///
-/// The limit: the section shows the terms the repository's ontology defines. `publish` and `ladder` are not
-/// among them; the Delivery and Terms lines of the reading rules cover those words.
+/// The limit: the section shows the terms the repository's ontology defines. The delivery verbs publish,
+/// deploy, share and release are defined by the ontology term `publish`; `ladder` and the other structural
+/// terms are not ontology terms, so the Terms line of the reading rules covers them.
 fn glossary_section(out: &mut String, inputs: &ReaderInputs) {
     let request = flat_lower(&inputs.request);
     let used: Vec<&GlossaryTerm> = inputs
