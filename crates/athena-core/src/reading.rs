@@ -621,6 +621,7 @@ impl Athena {
         )?;
         let prompt = reader_brief(&ReaderInputs {
             request: request.text.clone(),
+            glossary: repository_glossary(&snapshot_dir),
             earlier_attempt: attempt.cloned(),
             referenced_jobs: referenced_jobs.clone(),
             history: history.to_vec(),
@@ -1604,6 +1605,7 @@ fn queue_subject(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use athena_context::briefs::GLOSSARY_HEADING;
     use athena_data::records::{ChangeEntry, ChangeStatus, ProducerReport};
 
     #[test]
@@ -10092,5 +10094,157 @@ mod tests {
         ] {
             assert!(doc.contains(needle), "{needle}");
         }
+    }
+
+    /// The briefs the reader receives when `request` is asked in a temporary repository that holds the real
+    /// athena.toml and defaults.toml (filtered as `config(false)` of `run_pin_tests.rs` filters it) and the
+    /// `extra_files`. The script gives the reader no reading, so the read ends as a reader failure after one
+    /// brief; the result of `ask` is not looked at.
+    fn reader_briefs_for(request: &str, extra_files: &[(&str, &str)]) -> Vec<String> {
+        use athena_agent::fake::FakeTurn;
+        use std::sync::{Arc, Mutex};
+        let repo = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let git = athena_git::Git::at(repo.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "noreply@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git.run(["config", key, value]).unwrap();
+        }
+        let mut in_job_plan = false;
+        let config: String = include_str!("../../../athena.toml")
+            .split_inclusive('\n')
+            .filter(|line| {
+                let key = line.trim_start();
+                if key.starts_with('[') {
+                    in_job_plan = key.trim_end() == "[job_plan]";
+                }
+                !(in_job_plan
+                    || key.starts_with("repo_url")
+                    || key.starts_with("repo_ref")
+                    || key.starts_with("cutover_job"))
+            })
+            .collect();
+        let mut files = vec![
+            ("athena.toml", config.as_str()),
+            ("defaults.toml", include_str!("../../../defaults.toml")),
+            ("README.md", "# Demo\n"),
+        ];
+        files.extend_from_slice(extra_files);
+        for (path, text) in files {
+            let at = repo.path().join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run([
+            "commit",
+            "-q",
+            "-m",
+            "Start a demo repository\n\nAthena-Job: bootstrap",
+        ])
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let athena = crate::test_support::make_athena(
+            &git,
+            state.path(),
+            vec![],
+            Box::new(move |spec| {
+                if spec.role == athena_data::records::Role::Reader {
+                    recorder.lock().unwrap().push(spec.user_prompt.clone());
+                }
+                FakeTurn {
+                    structured: None,
+                    ..FakeTurn::output(serde_json::Value::Null)
+                }
+            }),
+        );
+        let _ = athena.ask(request, &crate::Quiet);
+        seen.lock().unwrap().clone()
+    }
+
+    const REAL_ONTOLOGY: &str = include_str!("../../../docs/ontology.toml");
+
+    #[test]
+    fn the_reader_brief_for_a_hermes_request_shows_both_senses_of_hermes() {
+        // The wording of job 20261017-173508-0wtc, whose reading took Hermes for one thing.
+        let briefs = reader_briefs_for(
+            "Should Athena keep an ontology? The study keeps its own concept model, so firstmate, Hermes Agent and Athena are compared in the same terms.",
+            &[("docs/ontology.toml", REAL_ONTOLOGY)],
+        );
+        assert_eq!(briefs.len(), 1, "the reader ran once: {briefs:?}");
+        let brief = &briefs[0];
+        assert!(brief.contains(GLOSSARY_HEADING), "{brief}");
+        assert!(
+            brief.contains("Hermes Agent, a single self-improving agent"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("the Orchestration god in the Olympus Pantheon"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("(sources: BRIEF.md, docs/design/roadmap.md)"),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn the_reader_brief_for_a_term_of_the_repositorys_own_ontology_shows_its_definition() {
+        let ontology = "[[term]]\nname = \"publish\"\ndefinition = \"\"\"\nA page is published when it loads at its URL,\nnot when its file exists.\"\"\"\nsources = [\"README.md\"]\n";
+        let briefs = reader_briefs_for(
+            "Publish a first explainer page",
+            &[("docs/ontology.toml", ontology)],
+        );
+        assert_eq!(briefs.len(), 1, "the reader ran once: {briefs:?}");
+        assert!(briefs[0].contains(GLOSSARY_HEADING), "{}", briefs[0]);
+        assert!(
+            briefs[0].contains(
+                "- publish: A page is published when it loads at its URL, not when its file exists. (sources: README.md)"
+            ),
+            "{}",
+            briefs[0]
+        );
+    }
+
+    #[test]
+    fn the_reader_brief_for_a_request_with_no_defined_term_has_no_glossary() {
+        let briefs = reader_briefs_for(
+            "Fix the typo in README.md",
+            &[("docs/ontology.toml", REAL_ONTOLOGY)],
+        );
+        assert_eq!(briefs.len(), 1, "the reader ran once: {briefs:?}");
+        assert!(!briefs[0].contains(GLOSSARY_HEADING), "{}", briefs[0]);
+    }
+
+    #[test]
+    fn the_reader_brief_for_a_missing_or_invalid_ontology_has_no_glossary_and_the_read_goes_on() {
+        for files in [
+            &[][..],
+            &[("docs/ontology.toml", "not toml [")][..],
+            &[("docs/ontology.toml", "[about]\nrule = \"r\"\n")][..],
+        ] {
+            let briefs = reader_briefs_for("Ask about Hermes and the job", files);
+            assert_eq!(briefs.len(), 1, "{files:?}: {briefs:?}");
+            assert!(!briefs[0].contains(GLOSSARY_HEADING), "{files:?}");
+            assert!(briefs[0].contains("# Request (verbatim)"), "{files:?}");
+        }
+    }
+
+    #[test]
+    fn the_repository_glossary_is_empty_for_a_missing_or_invalid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(repository_glossary(dir.path()).is_empty());
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/ontology.toml"), "not toml [").unwrap();
+        assert!(repository_glossary(dir.path()).is_empty());
+        std::fs::write(dir.path().join("docs/ontology.toml"), REAL_ONTOLOGY).unwrap();
+        let glossary = repository_glossary(dir.path());
+        assert!(glossary.iter().any(|t| t.name == "Hermes"), "{glossary:?}");
     }
 }

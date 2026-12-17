@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-222743-daqz",
+  "round": 1,
+  "at": "2026-12-17T04:12:41.294317814Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/mirrors.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/mirrors.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents list leaves out the many tests that read CHANGELOG.md, including tests that assert phrases must be absent.",
+      "evidence": "The plan edits CHANGELOG.md but lists no dependent for it. Grep shows include_str!(\"../../../CHANGELOG.md\") in refusal_corpus.rs (lines 1444, 1523, 1556, 2103, 3399, 3446) and in reading.rs (lines 4656, 5434, 5879, 6222, 7304, 8042, 8068/8083, 8737, 9872). Three tests assert `!changelog.contains(\"3 of the 3 cited jobs\")` (refusal_corpus.rs:1454, 1535, 2123), and one asserts `!changelog.contains(\"20261017-173508-0wtc by no check\")` (2124). Other tests pick the first Unreleased item that contains a key phrase (`.find(|i| i.contains(...))`, for example reading.rs:5899, 6241, 8102) and then assert that item's needles. A new entry at the top of `### Added` that repeats such a phrase would hijack that lookup. The planned entry cites all three jobs and says what the glossary covers, so wording like \"covers 3 of the 3 cited jobs\" is a realistic failure. Fix: Add a dependent for the CHANGELOG.md content, naming these tests: the refusal_corpus changelog tests, including ambiguous_name_changelog_and_decision, and the reading.rs Unreleased-item tests. Constrain Step 7's wording: do not write \"3 of the 3 cited jobs\" or \"<job> by no check\", and do not repeat another entry's key phrase (\"readings are not checked against the outcome the user observes\" together with a share, or `reading::check_defined_terms` together with \"expected 2% of newly refused readings\"). Name `cargo test -p athena-core --test refusal_corpus ambiguous_name_changelog` and `cargo test -p athena-core changelog` in Step 8.",
+      "location": "Dependents (no CHANGELOG.md entry); Step 7; crates/athena-core/tests/refusal_corpus.rs:1454, 1535, 2123-2124; crates/athena-core/src/reading.rs:5879-5900, 6222-6241, 7304-7323, 8083-8106",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Job 20261014-174815-7bf8 (ladder) still gets no information up front, though the accepted reading names ladder as an example of the cause.",
+      "evidence": "The reading's root cause says the reader \"cannot check a term like publish, ladder or Hermes\". The plan adds publish, relies on Hermes being present, and leaves ladder out (Decision 5). That instance is still caught only by the after-the-fact refusal in check_defined_terms (STRUCTURAL_TERMS, terms.rs:7). The criteria are still met, because the tests cover the cause across two jobs (Hermes and publish). Fix: Either show structural terms in the same section (for example, a line such as `ladder: a structural word; the reading must define what it ranks`, taken from STRUCTURAL_TERMS through ReaderInputs, which is information and not a new rule), or keep the limit and state in the CHANGELOG entry and the reader.rs doc comment that 7bf8's class instance gets no definition up front.",
+      "location": "Decision 5 and Risks (ladder not added)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The fixture removes only `cutover_job` from the real athena.toml, while the precedent it cites also removes repo_url, repo_ref and [job_plan].",
+      "evidence": "run_pin_tests.rs:85-97 filters `[job_plan]`, `repo_url`, `repo_ref` and `cutover_job`. The real athena.toml has repo_url at line 115, repo_ref at 116, cutover_job at 163 and [job_plan] at 219. With `make_athena(..., vec![], ...)` these are probably inert for `ask`, but the plan has not checked that. Fix: Reuse the same filter as run_pin_tests.rs `config(false)` (copy or share it), or state why the study repo_url and [job_plan] cannot affect `ask` before the reader runs. Keep the loud one-brief assertion.",
+      "location": "Step 5 / Criterion 3 test seam (reader_briefs_for fixture)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The mirrors registry module would depend on a brief type from athena-context.",
+      "evidence": "mirrors.rs is the mirror-registry module (parse_ontology serves the content walk). Returning a brief-layer type from it couples the registry to the reader brief. Fix: Optionally return plain tuples or a core-local struct from mirrors.rs, and map them to GlossaryTerm in terms.rs::repository_glossary.",
+      "location": "Step 3 (mirrors.rs ontology_glossary returns athena_context::briefs::GlossaryTerm)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan fits the request and the accepted reading. It gives the reader stage the missing information: a section of the brief, generated by code, listing each docs/ontology.toml term the request uses, with its definition and sources. It adds no refusal rule, so the 0% newly-refused share holds. I checked its claims against the snapshot and they hold:\n- reader_brief is at reader.rs:383, and the request heading is `# Request (verbatim)`.\n- ReaderInputs has only two struct literals (reading.rs:622 and briefs.rs:4566).\n- read_once runs from reading.rs:584 to 778, 195 lines, and builds the brief after Snapshot::create.\n- parse_ontology and its private helpers are at mirrors.rs:848-909. terms.rs has no loader, so the mirrors.rs sibling function is the honest way to keep one parser.\n- UNGATED_TERMS is a `#[cfg(test)]` array of 6 entries, checked by the partition test at reading.rs:8341.\n- The ONTOLOGY_TOOL fixture has no definition.\n- The fake reader's `section` stops at the next `#` line, so the new heading does not break it.\n- read_for retries only after a Refused error, so the criterion-3 test records exactly one brief.\n- The BRIEF.md hits for publish/published (lines 27, 45, 82, 144, 197, 198) contain no identifying line.\n- The planned sense markers hold under claim_problems.\n\nOne major gap: the dependents list leaves out CHANGELOG.md, which the plan edits. Many tests read it, and three of them assert phrases the new entry must NOT contain. An entry that cites all three jobs could plausibly contain one. The other findings are minor: the 7bf8/ladder instance gets no up-front information, and the criterion-3 fixture strips less of athena.toml than the precedent it cites. Verdict: revise."
+}

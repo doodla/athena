@@ -1,0 +1,174 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261216-222743-daqz",
+  "n": 1,
+  "at": "2026-12-17T03:56:48.43169591Z",
+  "invocation_seq": 1,
+  "base_commit": "b03e12e80030f479a9e3965b8fd7bda6d8475508",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Show the reader the ontology terms and outcome rule in its brief",
+  "summary": "Root cause: the reader turns request wording into a reading without being shown the project's defined terms (docs/ontology.toml) next to the request, so it cannot check a term like publish, ladder or Hermes against the outcome the user will see. The change feeds the ontology terms, each with its definition and source, into the reader brief as information, adds no refusal rule, and tests that a request using a defined term gets that term's definition in the brief. It addresses jobs 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "The criteria check that the brief shows the reader the defined term's definition when the request uses it. They do not check that a section exists."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix gives the reader stage the missing information in its brief, and no refusal rule is added."
+    },
+    {
+      "id": "tested",
+      "how": "A failing-without-change unit test plus fmt, clippy and test criteria."
+    },
+    {
+      "id": "small",
+      "how": "One focused change to the reader brief and its input loading."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: I read crates/athena-context/src/briefs/reader.rs (reader_brief builds the sections in order: request, refusal, earlier attempt, referenced jobs, prior result, earlier readings, reference and rules, verifier can run, headroom). It already has the Delivery rule line, so the delivery-verb part of the class is covered by `check_outcome_state` in crates/athena-core/src/reading/outcome.rs. `check_defined_terms` in crates/athena-core/src/reading/terms.rs already refuses undefined structural terms and ambiguous ontology names. I also grepped crates/athena-core/tests/refusal_corpus.rs, which holds the replay cases for the 3 cited jobs. The ontology file is docs/ontology.toml, validated by crates/athena-cli/tests/ontology.rs. I did not read the code that builds ReaderInputs in athena-core, so the producer must find it. The change adds no record or data file under crates/, so there is no record-file or AnyRecord work.",
+    "Existing code: crates/athena-context/src/briefs/reader.rs (reader_brief, the rule list with the Delivery line), crates/athena-core/src/reading/terms.rs (loads and uses ontology terms), docs/ontology.toml, crates/athena-core/tests/refusal_corpus.rs. The change extends the reader brief and reuses the ontology loading in terms.rs without duplicating it.",
+    "Goal and audience: the reader role, which must write a reading that matches the outcome the user will see. The people who judge it are the verifier and Sri. The gap is that the reader is told the rules but not the glossary terms its request uses. Introspection 20261017-174855-d7s1 proposed loading the glossary into every reading step.",
+    "Term ladder: no ladder is built here. The word appears only in the quoted failing requests and is not used as a term of this change.",
+    "Environment: none. There is no CI workflow, push or PR, and no history read. The change is local code and tests only, run by cargo.",
+    "Job 20261014-082328-g6vy: its candidate was refused because .github/workflows/pages.yml is a governance file the reading did not list. The admission and outcome checks that now cover that are kept unchanged. Its candidate files (pages.yml, .gitignore, CHANGELOG.md, README.md, explainer-site.md, requirements-map.md, xtask/src/main.rs, xtask/src/site.rs, xtask/tests/policy.rs) are dropped, because the request is the root-cause fix and not the explainer page.",
+    "Job 20261014-174815-7bf8: it landed and passed. Its findings were minor and are unrelated to this cause. Its files are kept as landed and none are touched here, and they are excluded in out_of_scope.",
+    "Job 20261017-173508-0wtc: its major finding (the Hermes term defined only Hermes Agent, against BRIEF.md:597) was a wrong definition in docs/ontology.toml. It no longer applies to this change if the ontology on the current branch already defines both senses. The producer must check that and, if it does not, fix it. Its changed files (CHANGELOG.md, crates/athena-cli/tests/ontology.rs, docs/decisions.md, docs/ontology.toml) are kept as they are, and CHANGELOG.md is touched only to add this job's entry.",
+    "Refusal share: this change adds no refusal rule, so the share of past accepted readings newly refused is 0%.",
+    "Prompt headroom: the reader prompt file has 2 tokens left. The ontology section is therefore generated into the brief by code and does not edit crates/athena-context/prompts/reader.md."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-context/src/briefs/reader.rs (or a module under briefs/) adds a section to reader_brief that prints each docs/ontology.toml term whose name appears in the request, with its definition and source. The diff shows no new refusal check, and crates/athena-core/src/reading/ has no new check_* function.",
+      "kind": "content"
+    },
+    {
+      "text": "A new unit test in crates/athena-context runs reader_brief with a request that uses a defined term (for example 'Publish a first explainer page') and asserts that the brief holds that term's definition. A second assertion shows a request with no defined term gets no glossary section. Check by running `cargo test -p athena-context`. The test fails when the section is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test on the Hermes request shape of job 20261017-173508-0wtc asserts the brief shows both senses of Hermes (Hermes Agent and the Olympus orchestration god), so the brief gives the reader the information whose absence caused the misread. Check by running `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The code that builds ReaderInputs in crates/athena-core loads docs/ontology.toml through the existing loader in crates/athena-core/src/reading/terms.rs, with no second parser. A missing file leaves the glossary section empty and does not fail the run.",
+      "kind": "content"
+    },
+    {
+      "text": "The CHANGELOG.md diff adds one entry that names the root cause: the reader was never shown the defined terms next to the request, so it could not check wording against the observable outcome. It cites jobs 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc, and states that expected 0% of newly refused readings follow, because no refusal rule is added.",
+      "kind": "content"
+    },
+    {
+      "text": "Check the replay corpus is unchanged in outcome by running `cargo test -p athena-core --test refusal_corpus`. It passes, which shows no past accepted reading is newly refused.",
+      "kind": "behavior"
+    },
+    {
+      "text": "fmt, clippy and test pass: `cargo fmt --check`, `cargo clippy` and `cargo test`, or Athena's recorded passing checks on the same final tree (D115).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-context/src/lib.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/reading/terms.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/run/producer.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/ontology.toml",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 1.0
+    }
+  ],
+  "out_of_scope": [
+    "Any new refusal rule or tightening of check_outcome_state, check_defined_terms or check_governance_coverage",
+    "The explainer page and Pages workflow of job 20261014-082328-g6vy: .github/workflows/pages.yml, xtask/src/main.rs, xtask/src/site.rs, xtask/tests/policy.rs, .gitignore, README.md, docs/design/explainer-site.md. Its candidate is dropped.",
+    "The steward, roles and ladder work of job 20261014-174815-7bf8, already landed. Its crates/athena-cli, crates/athena-data, steward.rs, store.rs and commits.rs files are untouched.",
+    "Edits to docs/decisions.md or anything under records/. A decision, if one is needed, goes in a new appended entry with a Provenance bullet.",
+    "Changes to athena.toml, defaults.toml, workflows, toolchain or lint configuration",
+    "Edits to crates/athena-context/prompts/*.md, because the reader prompt has 2 tokens of headroom"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2200.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6846275752773375,
+      "p_user_intervenes": 0.07478753541076487,
+      "cost_usd": {
+        "p10": 0.5584898407647841,
+        "p50": 1.6078945,
+        "p90": 7.0793302882680536
+      },
+      "wall_time_s": {
+        "p10": 610.4559344804687,
+        "p50": 2261.1315941862704,
+        "p90": 4834.2476808812735
+      }
+    }
+  },
+  "departures": "Slightly higher than the reference median. The change touches the reader brief and its input wiring across two crates, and the reading is hard, so a planner and critic are likely to run.",
+  "urgent_reason": "It cuts failed or rejected attempts: the same misread class has already sunk 3 jobs.",
+  "hard_reason": "It changes how a job is read: the reader brief and the inputs the run pipeline gives the reader. A mistake there is costly and hard to see.",
+  "producer_effort": "high"
+}
