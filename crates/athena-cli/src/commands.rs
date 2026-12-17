@@ -339,9 +339,31 @@ pub(crate) fn land(job: String, json: bool) -> Result<u8> {
     Ok(land_pr_code(&report))
 }
 
+/// `athena drain`. Root cause of a drain that a time limit or a reclaimed container ended: the drain, Athena's
+/// longest run, ran its whole loop in the process that launched it, so it lived exactly as long as that
+/// process. It now starts a detached worker in its own session (the way a command that runs a job does,
+/// [`detach_wanted`]) and returns at once; `--foreground`, `--json` and a worker itself run it in this process.
 pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: bool) -> Result<u8> {
     let athena = open(true)?;
     let build = format!("athena {}", wiring::version_string(&athena.build));
+    let in_worker = drain_worker();
+    if detach_wanted(
+        foreground(),
+        json,
+        in_worker,
+        athena_agent::nested_marker().is_some(),
+        scratch_dir_set(),
+    ) {
+        let limits = drain::Limits {
+            budget_usd: budget,
+            target_rating: rating_threshold,
+            max_jobs: job_limit,
+        };
+        return start_drain_worker(&athena, &build, &limits);
+    }
+    if !in_worker {
+        eprintln!("{}", display::drain_foreground_notice(std::process::id()));
+    }
     // One drain per state directory: this refuses a build older than the landed code and a second
     // live drain, and clears a stop left by an earlier run (unless this is the same drain carrying on
     // after its own rebuild). The pid file is removed when the run ends.
@@ -376,7 +398,7 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
                         max_concurrency,
                     )
                 },
-                &|left| reexec(&drain::reexec_args(&left, json)),
+                &|left| reexec(&drain_reexec_args(&left, json)),
             )
         },
     )?;
@@ -386,6 +408,74 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
         print!("{}", display::drain(&report));
     }
     Ok(if report.target_met() { 0 } else { 2 })
+}
+
+/// The arguments a drain that rebuilt itself runs the new binary with: [`drain::reexec_args`] and
+/// `--foreground`. The new image has the same pid and owns the pid file, so it must stay in this process; a
+/// detaching start would be refused by its own live pid file.
+pub(crate) fn drain_reexec_args(left: &drain::Limits, json: bool) -> Vec<String> {
+    let mut args = drain::reexec_args(left, json);
+    args.push("--foreground".to_string());
+    args
+}
+
+/// Hands the drain to a detached worker (`athena drain` in its own session, its output in `drain.log` in the
+/// state directory) and returns once the worker owns the pid file: the drain then no longer depends on the
+/// process, the time limit or the container that started it. The two refusals the drain makes first are made
+/// here too, so they still show at once with exit 1. A worker that ends before the pid file shows it, with a
+/// normal end (code 0 or 2: an empty queue, say), is a drain that finished at once, and this exits 0.
+fn start_drain_worker(athena: &Athena, build: &str, limits: &drain::Limits) -> Result<u8> {
+    let root = athena.state.root();
+    drain::refuse_start(root, &drain::RealProcs, &|| athena.stale_build())?;
+    let log = drain::log_file(root);
+    // This drain's lines start here: an older run's lines for a reused pid are not read as its own.
+    let offset = drain::log_len(&log);
+    let binary = worker_binary(
+        &athena.athena_bin,
+        cfg!(target_os = "linux"),
+        athena.athena_bin.exists(),
+        &wiring::installed_binary(),
+    );
+    let cwd = std::env::current_dir()?;
+    let pid = wiring::spawn_worker(
+        &binary,
+        &worker_arg0(&athena.athena_bin),
+        &drain::reexec_args(limits, false),
+        &cwd,
+        &log,
+        (drain::WORKER_ENV, "1"),
+    )?;
+    let waiting = drain::StopWait {
+        poll: std::time::Duration::from_millis(50),
+        ..drain::StopWait::new(None)
+    };
+    let started = format!("worker pid {pid} · drain · log {}", log.display());
+    match drain::wait_for_start(root, &drain::RealProcs, pid, &waiting) {
+        Ok(_) => {
+            eprintln!("{}", display::drain_notice(pid, &log, build));
+            println!("{started}");
+            Ok(0)
+        }
+        Err(drain::NotStarted::Exited) => {
+            let text = drain::log_since(&log, offset);
+            let tail = drain::last_lines(&text, 10);
+            if matches!(drain::worker_end_code(&text, pid), Some(0 | 2)) {
+                eprintln!("{tail}");
+                println!("{started}");
+                Ok(0)
+            } else {
+                anyhow::bail!(
+                    "the drain worker (pid {pid}) ended before it took the pid file, so no drain is running; its output in {}:\n{tail}",
+                    log.display()
+                )
+            }
+        }
+        Err(drain::NotStarted::TooSlow(waited)) => anyhow::bail!(
+            "the drain worker (pid {pid}) is running but has not taken the pid file within {}s; see {} (`athena drain-status` shows it if it does)",
+            waited.as_secs(),
+            log.display()
+        ),
+    }
 }
 
 pub(crate) fn plan(budget: f64, json: bool) -> Result<u8> {
@@ -721,11 +811,38 @@ pub(crate) fn parse_worker(value: &str) -> Option<AcceptedBy> {
 }
 
 /// The marker value that carries `accepted_by` to a worker.
-fn worker_value(accepted_by: AcceptedBy) -> &'static str {
+pub(crate) fn worker_value(accepted_by: AcceptedBy) -> &'static str {
     match accepted_by {
         AcceptedBy::User => "user",
         AcceptedBy::Flag => "flag",
     }
+}
+
+static DRAIN_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a drain worker marker value marks a worker: only `1` does, so any other value is no marker.
+pub(crate) fn drain_worker_marker(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Marks this process as a detached drain worker.
+pub(crate) fn set_drain_worker() {
+    DRAIN_WORKER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process is a detached drain worker (see [`drain::WORKER_ENV`]).
+pub(crate) fn drain_worker() -> bool {
+    DRAIN_WORKER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The drain worker marker in this process's environment.
+pub(crate) fn drain_worker_env() -> bool {
+    drain_worker_marker(std::env::var(drain::WORKER_ENV).ok().as_deref())
+}
+
+/// Whether `ATHENA_SCRATCH_DIR` names a persistent scratch directory, which lets a nested run detach.
+pub(crate) fn scratch_dir_set() -> bool {
+    std::env::var_os("ATHENA_SCRATCH_DIR").is_some_and(|v| !v.is_empty())
 }
 
 /// The worker marker in this process's environment, if it parses.
@@ -792,74 +909,6 @@ pub(crate) fn session_id() -> Option<u32> {
         .map(|pid| pid.as_raw_nonzero().get() as u32)
 }
 
-/// Starts `binary` with `args` in `cwd` as a detached job worker and returns its pid. The worker has no
-/// input; its output is appended to `log`; it carries `accepted_by` in [`WORKER_ENV`]. It is not made a
-/// group leader here: it calls `setsid` itself first thing, which a group leader cannot. This returns only
-/// once `getsid(pid) == pid`, so no signal to the caller's group can still reach the worker. A child that
-/// ends first, or no session within ten seconds, is killed and reaped and gives an error, with nothing
-/// dispatched.
-pub(crate) fn spawn_worker(
-    binary: &Path,
-    arg0: &str,
-    args: &[String],
-    cwd: &Path,
-    log: &Path,
-    accepted_by: AcceptedBy,
-) -> Result<u32> {
-    use anyhow::Context;
-    use std::os::unix::process::CommandExt;
-    if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .with_context(|| format!("opening {}", log.display()))?;
-    let err = out.try_clone()?;
-    let mut child = std::process::Command::new(binary)
-        .arg0(arg0)
-        .args(args)
-        .current_dir(cwd)
-        .env(WORKER_ENV, worker_value(accepted_by))
-        .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "starting the worker from {} (run with --foreground to run the job here)",
-                binary.display()
-            )
-        })?;
-    let pid = child.id();
-    let target = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let failure = loop {
-        if let Some(status) = child.try_wait()? {
-            break format!("the worker ended at once ({status})");
-        }
-        match target.map(|t| rustix::process::getsid(Some(t))) {
-            Some(Ok(sid)) if sid.as_raw_nonzero().get() as u32 == pid => return Ok(pid),
-            // Another session's leader cannot be asked on some systems; the worker is then past its setsid.
-            Some(Err(rustix::io::Errno::PERM)) => return Ok(pid),
-            _ => {}
-        }
-        if std::time::Instant::now() >= deadline {
-            break "the worker did not start its own session within 10 seconds".to_string();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    anyhow::bail!(
-        "{failure}; see {} (run with --foreground to run the job here)",
-        log.display()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,6 +934,65 @@ mod tests {
                 want,
                 "foreground {foreground}, json {json}, in_worker {in_worker}, nested {nested}, scratch {scratch}"
             );
+        }
+    }
+
+    #[test]
+    fn drain_detach_inputs() {
+        // The inputs `drain` gives `detach_wanted`: (foreground, json, in_worker, nested, scratch) -> detach.
+        let cases = [
+            // A plain drain starts a detached worker, and so does a nested one with a scratch directory.
+            ((false, false, false, false, false), true),
+            ((false, false, false, true, true), true),
+            // `--foreground`, `--json`, a worker itself and a nested run without a scratch directory
+            // run the drain in this process.
+            ((true, false, false, false, false), false),
+            ((false, true, false, false, false), false),
+            ((false, false, true, false, false), false),
+            ((false, false, false, true, false), false),
+            ((true, true, true, true, true), false),
+        ];
+        for ((foreground, json, in_worker, nested, scratch), want) in cases {
+            assert_eq!(
+                detach_wanted(foreground, json, in_worker, nested, scratch),
+                want,
+                "foreground {foreground}, json {json}, in_worker {in_worker}, nested {nested}, scratch {scratch}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_worker_marker_reads_only_the_value_one() {
+        assert!(drain_worker_marker(Some("1")));
+        for other in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("user"),
+            Some("flag"),
+            Some("1 "),
+        ] {
+            assert!(!drain_worker_marker(other), "{other:?}");
+        }
+        // A job worker marker is not a drain worker marker, and the other way round.
+        assert_ne!(drain::WORKER_ENV, WORKER_ENV);
+        assert_eq!(parse_worker("1"), None);
+    }
+
+    #[test]
+    fn drain_reexec_args_keep_the_run_in_process() {
+        let limits = drain::Limits {
+            budget_usd: 3.5,
+            target_rating: 4,
+            max_jobs: 9,
+        };
+        for json in [false, true] {
+            let args = drain_reexec_args(&limits, json);
+            assert_eq!(args[0], "drain");
+            assert_eq!(args.last().map(String::as_str), Some("--foreground"));
+            assert_eq!(&args[..args.len() - 1], drain::reexec_args(&limits, json));
+            assert_eq!(args.iter().any(|a| a == "--json"), json);
         }
     }
 
