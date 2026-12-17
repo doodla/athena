@@ -6092,3 +6092,70 @@ should replace those estimates with its figures.
 - **Reversal cost:** Low; restore the bail in `install_pre_push`.
 - **Provenance:** Root cause: the bail in `install_pre_push` made setup exit non-zero. Read: `install_hooks`,
   `install_pre_push` and their tests in `xtask/src/main.rs`. Ran: `cargo test -p xtask`.
+
+## D200 · `athena drain` runs in a detached worker in its own session
+
+- **Case:** Eight introspections in seven jobs (among them jobs 20261026-100656-h9wq, 20261214-225903-mtq2,
+  20261108-164918-yakx, 20261215-194647-t3ht and 20261216-175442-e2w8; failure class
+  untracked-long-run-killed-by-container-reclaim) record a long run ended because the process that started it ended:
+  a background command with a time limit, or a container that was reclaimed. D197 detached every command that runs
+  a job and left the drain, Athena's longest run, in the launching process. Root cause: `commands::drain` ran the
+  whole drain loop in the process that was launched, so the drain's lifetime was that process's; the introspections
+  proposed a custody record, a heartbeat and a supervisor, but the pid file, `drain_state` and `interrupted_work`
+  already tell a live drain from a dead one and resume its work, so what was missing was a drain that does not die
+  with its caller.
+- **Decision:** `commands::drain` decides with the `detach_wanted` rule of D197. When it detaches, `start_drain_worker`
+  refuses a stale build or a live drain (`drain::refuse_start`, the texts of `drain::guarded` through two shared
+  helpers), then starts `athena drain` through `wiring::spawn_worker` (moved from `commands.rs`; the worker calls
+  `setsid` first and the command returns only once `getsid(worker) == worker`): no input, output appended to
+  `drain.log` in the state directory, marker `ATHENA_DRAIN_WORKER=1`, read by `main` only for `drain` and only when it
+  equals `1`, so a stray copy or the job marker changes no other command. It then waits for the pid file to name the
+  worker (`drain::wait_for_start`, taken out of `restart`), prints `worker pid N · drain · log PATH` on stdout and
+  `display::drain_notice` on stderr, and exits 0. `--foreground` (now documented for the drain), `--json`, a worker
+  itself and a nested run without `ATHENA_SCRATCH_DIR` run the drain in the calling process, with a notice that a
+  time limit or a reclaimed container ends it. A drain that rebuilds itself carries on with `drain_reexec_args`, which
+  adds `--foreground` to `drain::reexec_args`, so the new image, which has the same pid and owns the pid file, stays in
+  process; `announce_worker` makes no session when the process already leads one. `drain-restart` starts its drain
+  through the same `wiring::spawn_worker`, so the restarted drain also leads its own session, and `spawn_detached` is
+  removed. Exits of the detaching command: (a) the worker owns the pid file: exit 0 with the worker line; (b) a stale
+  build or a live drain: error, exit 1, nothing spawned, no file written; (c) the worker cannot start (exec failure,
+  ended before its session, no session in 10 s): error, exit 1, the child killed and reaped, the log named; (d) the
+  worker ended before the pid file showed it, with end line 0 or 2 read from the log since the start offset (an empty
+  queue): exit 0 with the log tail; (e) it ended with 1 or with no end line: error with the log tail, exit 1; (f) alive
+  but no pid file within 60 s: error naming the log, the worker is not killed. A worker killed afterwards (container
+  reclaim) leaves a dead pid file; the next `athena drain` replaces it and `interrupted_work` resumes the dispatched
+  jobs. The parent's exit code is 0 for a started drain; the drain's own code is the end line in `drain.log`. The
+  share of past accepted readings newly refused is 0%: no admission, reading or gate rule changes, and no refusal
+  rule is added (a drain cannot see its caller's time limit).
+- **Alternatives:**
+  - (a) A `--detach` flag on the drain: opt-in has the weakness of the `nohup` advice that D197 found did not
+    prevent the failure.
+  - (b) A custody record, heartbeat or supervisor service, as the introspections proposed: out of scope; the pid file
+    with its start marker and `interrupted_work` already detect and resume.
+  - (c) A refusal of a drain started under a time limit: the drain cannot see the limit.
+  - (d) Reuse `ATHENA_JOB_WORKER` for the drain: it is documented as read only for `go` and carries who accepted the
+    job; the drain has its own variable.
+  - (e) `drain-restart` keeps `spawn_detached` and appends `--foreground`: the restarted drain would stay in the
+    caller's session, the gap D197 named, and the same failure would stay open for restarted drains.
+  - (f) Take the pid file in the parent and hand it to the worker: the file names the drain's own pid and start
+    marker, so handing it over would break stale and recycled detection.
+- **Tradeoff:** A session is not a container: a reclaimed container still ends the worker, and the next drain
+  recovers as it did for a killed in-process drain. `--json` callers and nested runs without a scratch directory keep
+  the old exposure. The start waits up to 60 s for the pid file, which looks like a hang when the host is very slow.
+  The parent exits 0 once the drain started, so a caller that read the drain's own exit code (0 target met, 2 other
+  stop) must read the end line in `drain.log` or run with `--foreground`. A restarted drain no longer has the reaping
+  thread of `spawn_detached`, so one that exits at once stays a zombie until the restart command ends, which the start
+  marker ignores. Unix only.
+- **Reversal cost:** Low; make `detach_wanted` return false for the drain and it runs in its own process again. The
+  `drain.log` files stay in the state directory, and `--foreground` stays accepted.
+- **Provenance:** Root cause: the drain loop ran inside the launching command's process, so its lifetime was the
+  caller's. Read: `crates/athena-cli/src/commands.rs` (`drain`, `detach_wanted`, the former `spawn_worker`),
+  `crates/athena-cli/src/main.rs` (the worker marker block, `announce_worker`, `start_worker`, `go_and_report`),
+  `crates/athena-cli/src/drain.rs` (`guarded`, `PidGuard::acquire`, `restart`, `RealLifecycle::spawn`,
+  `reexec_args`), `crates/athena-cli/src/wiring.rs` (`spawn_detached`) and `crates/athena-core/src/steward.rs`
+  (`interrupted_work`). Ran: `cargo test -p athena-cli --test detach` (the drain starts a session-leader worker and
+  returns; it stays alive with its pid file after its launcher's process group is killed, and ends on the stop file;
+  `--foreground`, `--json` and the worker marker run in process; a second drain is refused), `cargo test -p athena-cli`
+  and `cargo test -p xtask --test policy`. The new detach tests fail with the detach switched off in `commands::drain`.
+  Not measured: how many of the eight kinds of kill a session survives on a real reclaimed container, and how long a
+  start takes on a loaded host.

@@ -4046,9 +4046,43 @@ pub fn pid_file(state_root: &Path) -> PathBuf {
     state_root.join("drain.pid")
 }
 
-/// Where a drain started by `athena drain-restart` writes what it prints.
+/// Where a drain started as a detached worker (`athena drain`, `athena drain-restart`) writes what it prints.
 pub fn log_file(state_root: &Path) -> PathBuf {
     state_root.join("drain.log")
+}
+
+/// The variable that marks a detached drain worker. `main` reads it only for the `drain` subcommand, and only
+/// when it equals `1`, so a stray copy in a child's environment changes no other command. It is separate from
+/// the job worker's marker, which carries who accepted the job.
+pub const WORKER_ENV: &str = "ATHENA_DRAIN_WORKER";
+
+/// How many bytes `drain.log` holds now (0 when there is no log). A drain started now owns what is written
+/// after this offset, so an older run's lines for a reused pid are not read as its own.
+pub fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map_or(0, |meta| meta.len())
+}
+
+/// What `log` holds past byte `offset`, or empty when it cannot be read.
+pub fn log_since(log: &Path, offset: u64) -> String {
+    let Ok(bytes) = std::fs::read(log) else {
+        return String::new();
+    };
+    let from = usize::try_from(offset).map_or(bytes.len(), |o| o.min(bytes.len()));
+    String::from_utf8_lossy(&bytes[from..]).into_owned()
+}
+
+/// The exit code in the end line ([`athena_core::state::WORKER_END`]) that the worker with `pid` wrote, from
+/// log text: the last end line after the last start line of that pid. `None` when that worker has no start
+/// line or has not written an end line (it is still running, or was killed).
+pub fn worker_end_code(text: &str, pid: u32) -> Option<u8> {
+    let start = format!("{}{pid},", athena_core::state::WORKER_START);
+    let lines: Vec<&str> = text.lines().collect();
+    let begin = lines.iter().rposition(|line| line.starts_with(&start))?;
+    lines[begin..]
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix(athena_core::state::WORKER_END))
+        .and_then(|code| code.trim().parse().ok())
 }
 
 /// What `drain.pid` holds: who the drain is, and when and as which build it started.
@@ -4267,16 +4301,7 @@ impl PidGuard {
                             format!("cannot write {}: {e}", pid_file(state_root).display())
                         });
                 }
-                DrainState::Running(old) => {
-                    return Err(format!(
-                        "a drain is already running (pid {}, {}, started {}); it is named in {}. Run \
-                         `athena drain-status` to see it, or `athena drain-stop --wait` to stop it first",
-                        old.pid,
-                        old.build,
-                        old.at,
-                        pid_file(state_root).display()
-                    ));
-                }
+                DrainState::Running(old) => return Err(already_running(&old, state_root)),
                 DrainState::NotRunning(_) => {
                     // Remove it only if it is still the file judged stale.
                     if std::fs::read_to_string(pid_file(state_root)).ok() == before {
@@ -4305,6 +4330,43 @@ impl Drop for PidGuard {
     }
 }
 
+/// The refusal for a build older than the landed code; `line` is the stale-build line.
+fn stale_refusal(line: &str) -> String {
+    format!("refusing to start the drain, so nothing was dispatched: {line}")
+}
+
+/// The refusal for a second drain; `old` is the live one the pid file names.
+fn already_running(old: &PidRecord, state_root: &Path) -> String {
+    format!(
+        "a drain is already running (pid {}, {}, started {}); it is named in {}. Run \
+         `athena drain-status` to see it, or `athena drain-stop --wait` to stop it first",
+        old.pid,
+        old.build,
+        old.at,
+        pid_file(state_root).display()
+    )
+}
+
+/// The two refusals a drain makes before it runs, made by the process that is about to start a drain worker:
+/// a build older than the landed code, and a live drain. Nothing is written. The start is still decided by
+/// [`guarded`] in the worker, which takes the pid file; this only lets the starting command refuse at once
+/// and exit 1 instead of reporting a worker that would be refused. It is called only by a process that is not
+/// itself a drain, so a pid file that names a live process always names a second drain (the carry-on of a
+/// drain after its own rebuild is [`PidGuard::acquire`]'s case and never reaches here).
+pub fn refuse_start(
+    state_root: &Path,
+    procs: &dyn Procs,
+    stale: &dyn Fn() -> Option<String>,
+) -> anyhow::Result<()> {
+    if let Some(line) = stale() {
+        anyhow::bail!(stale_refusal(&line));
+    }
+    if let DrainState::Running(old) = drain_state(state_root, procs) {
+        anyhow::bail!(already_running(&old, state_root));
+    }
+    Ok(())
+}
+
 /// Runs a drain (`run`) as the one drain of this state directory. It refuses, and runs nothing, when `stale`
 /// says the running build is older than the landed code (a drain on an old build lacks fixes that have
 /// landed). It then takes the pid file (a second live drain is refused) and, unless this is a drain carrying on
@@ -4319,7 +4381,7 @@ pub fn guarded<T>(
     run: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(line) = stale() {
-        anyhow::bail!("refusing to start the drain, so nothing was dispatched: {line}");
+        anyhow::bail!(stale_refusal(&line));
     }
     let (guard, carried_over) = PidGuard::acquire(state_root, procs, std::process::id(), build)
         .map_err(anyhow::Error::msg)?;
@@ -4509,45 +4571,72 @@ pub fn restart(
     let spawned = life
         .spawn()
         .map_err(|e| anyhow!("could not start the drain, so no drain is running: {e}"))?;
+    match wait_for_start(root, procs, spawned.pid, waiting) {
+        Ok(new) => Ok(RestartOutcome::Started(RestartReport {
+            old,
+            new,
+            log: spawned.log,
+        })),
+        Err(NotStarted::Exited) => anyhow::bail!(
+            "the new drain (pid {}) exited before it took the pid file, so no drain is running; its output in {}:\n{}",
+            spawned.pid,
+            spawned.log.display(),
+            tail_lines(&spawned.log, 10)
+        ),
+        Err(NotStarted::TooSlow(waited)) => anyhow::bail!(
+            "the new drain (pid {}) is running but has not taken the pid file within {}s; see {}:\n{}",
+            spawned.pid,
+            waited.as_secs(),
+            spawned.log.display(),
+            tail_lines(&spawned.log, 10)
+        ),
+    }
+}
+
+/// Why a drain worker did not show itself in the pid file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotStarted {
+    /// The process ended before the pid file named it.
+    Exited,
+    /// The process is alive but the pid file did not name it within the wait.
+    TooSlow(Duration),
+}
+
+/// Waits until the pid file names process `pid` as a live drain (and returns its record), the process ends
+/// first, or `waiting.start` runs out. It looks every `waiting.poll`.
+pub fn wait_for_start(
+    state_root: &Path,
+    procs: &dyn Procs,
+    pid: u32,
+    waiting: &StopWait,
+) -> Result<PidRecord, NotStarted> {
     let began = std::time::Instant::now();
     loop {
-        if let DrainState::Running(new) = drain_state(root, procs)
-            && new.pid == spawned.pid
+        if let DrainState::Running(new) = drain_state(state_root, procs)
+            && new.pid == pid
         {
-            return Ok(RestartOutcome::Started(RestartReport {
-                old,
-                new,
-                log: spawned.log,
-            }));
+            return Ok(new);
         }
-        if procs.start_marker(spawned.pid).is_none() {
-            anyhow::bail!(
-                "the new drain (pid {}) exited before it took the pid file, so no drain is running; its output in {}:\n{}",
-                spawned.pid,
-                spawned.log.display(),
-                tail_lines(&spawned.log, 10)
-            );
+        if procs.start_marker(pid).is_none() {
+            return Err(NotStarted::Exited);
         }
         if began.elapsed() >= waiting.start {
-            anyhow::bail!(
-                "the new drain (pid {}) is running but has not taken the pid file within {}s; see {}:\n{}",
-                spawned.pid,
-                waiting.start.as_secs(),
-                spawned.log.display(),
-                tail_lines(&spawned.log, 10)
-            );
+            return Err(NotStarted::TooSlow(waiting.start));
         }
         std::thread::sleep(waiting.poll);
     }
 }
 
+/// The last `count` lines of `text`.
+pub fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
 /// The last `count` lines of a text file, or a note that it cannot be read.
 fn tail_lines(file: &Path, count: usize) -> String {
     match std::fs::read_to_string(file) {
-        Ok(text) => {
-            let lines: Vec<&str> = text.lines().collect();
-            lines[lines.len().saturating_sub(count)..].join("\n")
-        }
+        Ok(text) => last_lines(&text, count),
         Err(e) => format!("(cannot read {}: {e})", file.display()),
     }
 }
@@ -4597,15 +4686,19 @@ impl Lifecycle for RealLifecycle<'_> {
 
     fn spawn(&self) -> Result<Spawned, String> {
         let log = log_file(self.state_root());
-        let pid = crate::wiring::spawn_detached(
+        // A worker like the one `athena drain` starts: in its own session, marked as a drain worker, so the
+        // restarted drain also outlives the command that restarted it.
+        let pid = crate::wiring::spawn_worker(
             &crate::wiring::installed_binary(),
+            "athena",
             &reexec_args(&self.limits, self.json),
             self.athena.git.dir(),
             &log,
+            (WORKER_ENV, "1"),
         )
         .map_err(|e| {
             format!(
-                "could not run {}: {e}",
+                "could not run {}: {e:#}",
                 crate::wiring::installed_binary().display()
             )
         })?;
@@ -6495,6 +6588,152 @@ mod tests {
         let mut stop_seen = true;
         run(root, &mut || stop_seen = stop_file(root).exists()).unwrap();
         assert!(!stop_seen);
+    }
+
+    #[test]
+    fn refuse_start_refuses_a_stale_build_and_any_live_drain_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let own = std::process::id();
+        let never = || None;
+
+        // A missing, unreadable, dead and recycled file are no drain.
+        refuse_start(root, &RealProcs, &never).unwrap();
+        std::fs::write(pid_file(root), "not a record").unwrap();
+        refuse_start(root, &RealProcs, &never).unwrap();
+        let mut dead = sleeper("athena drain");
+        let gone = record_of(dead.id(), BUILD);
+        dead.0.kill().unwrap();
+        dead.0.wait().unwrap();
+        write_record(root, &gone).unwrap();
+        refuse_start(root, &RealProcs, &never).unwrap();
+        let live = sleeper("athena drain");
+        let mut recycled = record_of(live.id(), BUILD);
+        recycled.started = "a different start".into();
+        write_record(root, &recycled).unwrap();
+        refuse_start(root, &RealProcs, &never).unwrap();
+
+        // A live drain, another process, is refused with the text the drain itself gives.
+        let first = record_of(live.id(), BUILD);
+        write_record(root, &first).unwrap();
+        let error = refuse_start(root, &RealProcs, &never).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("a drain is already running (pid {}", live.id())),
+            "{error}"
+        );
+        let own_text = already_running(&first, root);
+        assert_eq!(error.to_string(), own_text, "one text for both refusals");
+
+        // A file that names this very process is also refused: the starting command is never the drain.
+        write_record(root, &record_of(own, BUILD)).unwrap();
+        let error = refuse_start(root, &RealProcs, &never).unwrap_err();
+        assert!(
+            error.to_string().contains("a drain is already running"),
+            "{error}"
+        );
+        // The drain itself still takes that file over (its own rebuild).
+        guarded(root, &RealProcs, BUILD, &|| None, || Ok(())).unwrap();
+
+        // A stale build is refused first, with the drain's own text, and nothing is written.
+        std::fs::remove_file(pid_file(root)).ok();
+        let stale = || Some("older than the landed code".to_string());
+        let error = refuse_start(root, &RealProcs, &stale).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "refusing to start the drain, so nothing was dispatched: older than the landed code"
+        );
+        assert!(!pid_file(root).exists() && !stop_file(root).exists());
+        let guarded_error = guarded(root, &RealProcs, BUILD, &stale, || Ok(())).unwrap_err();
+        assert_eq!(guarded_error.to_string(), error.to_string());
+    }
+
+    #[test]
+    fn worker_end_code_reads_the_last_end_line_of_the_workers_own_run() {
+        let start = |pid: u32| format!("{}{pid}, session {pid}", athena_core::state::WORKER_START);
+        let end = |code: u8| format!("{}{code}", athena_core::state::WORKER_END);
+        // No start line for the pid, or no end line after it.
+        assert_eq!(worker_end_code("", 7), None);
+        assert_eq!(worker_end_code(&format!("{}\n", end(0)), 7), None);
+        assert_eq!(worker_end_code(&format!("{}\nreport\n", start(7)), 7), None);
+        // The pid's own end line.
+        assert_eq!(
+            worker_end_code(&format!("{}\nreport\n{}\n", start(7), end(2)), 7),
+            Some(2)
+        );
+        // Another pid's lines are not read.
+        let text = format!("{}\n{}\n{}\n", start(7), end(1), start(8));
+        assert_eq!(worker_end_code(&text, 8), None);
+        assert_eq!(worker_end_code(&text, 7), Some(1));
+        // A reused pid: the last run of the pid counts; an older run's end line does not.
+        let text = format!("{}\n{}\n{}\nreport\n", start(7), end(1), start(7));
+        assert_eq!(worker_end_code(&text, 7), None);
+        let text = format!("{}\n{}\n{}\n{}\n", start(7), end(1), start(7), end(0));
+        assert_eq!(worker_end_code(&text, 7), Some(0));
+        // Pids that share a prefix are told apart.
+        assert_eq!(
+            worker_end_code(&format!("{}\n{}\n", start(70), end(0)), 7),
+            None
+        );
+    }
+
+    #[test]
+    fn log_since_cuts_off_what_an_earlier_run_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("drain.log");
+        assert_eq!((log_len(&log), log_since(&log, 0)), (0, String::new()));
+        let old = "old run\nathena worker: ended, exit code 1\n";
+        std::fs::write(&log, old).unwrap();
+        let offset = log_len(&log);
+        assert_eq!(offset, old.len() as u64);
+        assert_eq!(log_since(&log, offset), "");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut file, b"new run\n").unwrap();
+        assert_eq!(log_since(&log, offset), "new run\n");
+        assert!(log_since(&log, 0).starts_with("old run"));
+        assert_eq!(
+            log_since(&log, 10_000),
+            "",
+            "an offset past the end is empty"
+        );
+        assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc");
+    }
+
+    #[test]
+    fn wait_for_start_sees_the_pid_file_the_exit_and_the_slow_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Running: the file names the live process.
+        let live = sleeper("athena drain");
+        let record = record_of(live.id(), BUILD);
+        write_record(root, &record).unwrap();
+        assert_eq!(
+            wait_for_start(root, &RealProcs, live.id(), &quick(None)),
+            Ok(record)
+        );
+
+        // Too slow: alive, but the file names no one.
+        std::fs::remove_file(pid_file(root)).unwrap();
+        let short = StopWait {
+            start: Duration::from_millis(100),
+            ..quick(None)
+        };
+        assert_eq!(
+            wait_for_start(root, &RealProcs, live.id(), &short),
+            Err(NotStarted::TooSlow(Duration::from_millis(100)))
+        );
+
+        // Exited: the process is gone and the file names no one.
+        let mut gone = sleeper("athena drain");
+        let pid = gone.id();
+        gone.0.kill().unwrap();
+        gone.0.wait().unwrap();
+        assert_eq!(
+            wait_for_start(root, &RealProcs, pid, &quick(None)),
+            Err(NotStarted::Exited)
+        );
     }
 
     /// The `Lifecycle` of the restart tests: it logs each step to a file that the old drain's script also

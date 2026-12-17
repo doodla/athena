@@ -377,6 +377,27 @@ pub fn foreground_notice(job: &str, pid: u32, wall_time: &Quantiles) -> String {
     )
 }
 
+/// The notice printed when `athena drain` hands the drain to a detached worker and returns: what runs, in which
+/// build, where its output goes, how to check on it and stop it, and how to run it in this process instead.
+/// `worker_pid` is the worker, a session leader that outlives the command.
+pub fn drain_notice(worker_pid: u32, log: &Path, build: &str) -> String {
+    format!(
+        "athena runs the drain in a detached worker (pid {worker_pid}, its own session, {build}), so the drain outlives this command and whatever launched it.\n\
+         The worker's output, with the drain's report when it ends, goes to {}. To check on it: `athena drain-status` (exit 0 while it runs, 2 when it does not). To stop it at the next job boundary: `athena drain-stop --wait`.\n\
+         If the worker dies (the container is reclaimed, say), the next `athena drain` replaces its pid file and resumes the jobs it left interrupted. To wait for the drain here instead, use `athena drain --foreground`.",
+        log.display(),
+    )
+}
+
+/// The notice printed before `athena drain` runs the drain in its own process (`--foreground`, `--json`, or a
+/// nested run without a scratch directory): the caller's time limit ends it.
+pub fn drain_foreground_notice(pid: u32) -> String {
+    format!(
+        "athena runs the drain here, in this process (pid {pid}), in the foreground, until it ends.\n\
+         A caller that stops a foreground command at a time limit, or a container that is reclaimed, also ends the drain; the next `athena drain` resumes the jobs it left interrupted. Run without `--foreground` or `--json` to start a detached worker that outlives the caller."
+    )
+}
+
 fn cost_quantiles(q: &Quantiles) -> String {
     format!("{} (80%: {}–{})", usd(q.p50()), usd(q.p10()), usd(q.p90()))
 }
@@ -2090,7 +2111,7 @@ pub fn drain_restart(outcome: &crate::drain::RestartOutcome) -> String {
             );
             let _ = writeln!(
                 out,
-                "it runs in the background, in its own process group, and logs to {}; `athena drain-status` shows whether it is alive",
+                "it runs in the background, in its own session, and logs to {}; `athena drain-status` shows whether it is alive",
                 report.log.display()
             );
             out
@@ -2148,6 +2169,54 @@ mod tests {
             assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
         }
         assert!(!text.contains("nohup"), "{text}");
+    }
+
+    #[test]
+    fn the_drain_notice_says_it_runs_in_a_detached_worker_with_its_log_and_the_foreground_way() {
+        let log = Path::new("/state/drain.log");
+        let text = drain_notice(4242, log, "athena 0.1.0 (commit abc123)");
+        for needle in [
+            "runs the drain in a detached worker",
+            "pid 4242",
+            "its own session",
+            "athena 0.1.0 (commit abc123)",
+            "/state/drain.log",
+            "`athena drain-status`",
+            "`athena drain-stop --wait`",
+            "resumes the jobs it left interrupted",
+            "`athena drain --foreground`",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+        for banned in ["nohup", "setsid"] {
+            assert!(!text.contains(banned), "{banned:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_drain_foreground_notice_names_the_caution_and_the_drain_restart_line_names_the_session()
+    {
+        let text = drain_foreground_notice(4242);
+        for needle in [
+            "runs the drain here, in this process (pid 4242)",
+            "time limit",
+            "Run without `--foreground` or `--json`",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+        let started = crate::drain::RestartOutcome::Started(crate::drain::RestartReport {
+            old: None,
+            new: crate::drain::PidRecord {
+                pid: 7,
+                started: "1".into(),
+                build: "athena 0.1.0".into(),
+                at: "2026-12-17T00:00:00Z".into(),
+            },
+            log: "/state/drain.log".into(),
+        });
+        let line = drain_restart(&started);
+        assert!(line.contains("in its own session"), "{line}");
+        assert!(!line.contains("process group"), "{line}");
     }
 
     #[test]

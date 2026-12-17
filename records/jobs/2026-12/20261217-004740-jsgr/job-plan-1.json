@@ -1,0 +1,330 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261217-004740-jsgr",
+  "round": 1,
+  "at": "2026-12-17T07:42:26.504880063Z",
+  "invocation_seq": 2,
+  "approach": "Root cause: `athena drain`, the longest run Athena has, still runs its whole loop inside the process that launched it (`commands::drain`, crates/athena-cli/src/commands.rs:342-389), so a time-limited background command or a reclaimed container kills it. D197 detached the job commands (`go_and_report`, main.rs:1041-1063, via `detach_wanted` commands.rs:743 and `spawn_worker` commands.rs:801) but left the drain in-process. D197 rejected detaching inside `Athena::go`, and kept `spawn_detached` for `drain-restart` (`RealLifecycle::spawn`, drain.rs:4598). The fix is where the drain is started. `athena drain` now hands itself to a detached worker. The worker is `athena drain …` in its own session, its output appended to `drain.log` (`drain::log_file`, drain.rs:4050), marked by a new env var `ATHENA_DRAIN_WORKER`. The command returns at once with the pid and log. It first refuses a stale build or a live drain, as `guarded` does (drain.rs:4321, :4270), then waits until the worker owns `drain.pid` (the wait loop `restart` already has, drain.rs:4513-4541, extracted). `--foreground`, `--json`, a worker itself, and nested-without-scratch keep the in-process drain through the same `detach_wanted` table (commands.rs:743). The detach helper (`spawn_worker`) moves to wiring.rs, which the lib can reach. `drain-restart` then starts its drain with it too, so the restarted drain is also a session leader and cannot re-detach. A drain that re-execs after a rebuild passes `--foreground`, so it stays in its process, which owns `drain.pid`. A killed worker is recovered as today: the next drain replaces the dead pid file (drain.rs:4280-4285) and `interrupted_work` (steward.rs:474) resumes dispatched jobs. No refusal, admission or reading rule changes, so no refused-reading share applies and no refusal_corpus case is needed. No heartbeat or custody record is added.",
+  "decisions": [
+    {
+      "choice": "Detach `athena drain` by default in `commands::drain`, using the existing `detach_wanted` table with a new drain marker; `--foreground`, `--json`, a worker and nested-without-scratch run in-process.",
+      "reason": "The fault starts where the drain is launched. All eight sightings are a long run tied to its launcher. `go` and the other job commands already detach (D197), so the drain is the one long run left. Reusing `detach_wanted` keeps one rule for 'when does a run detach'. Opting out with `--foreground` is documented in the help and the notice.",
+      "rejected": [
+        {
+          "option": "A `--detach` opt-in flag on drain",
+          "why": "Opt-in repeats the old `nohup` advice that D197 found did not prevent the failure."
+        },
+        {
+          "option": "A custody record, heartbeat or supervisor service (the introspections' proposal)",
+          "why": "Out of scope. `drain.pid` with `drain_state` (drain.rs:4175) already tells a live drain from a dead one, and `interrupted_work` (steward.rs:474) already resumes the work."
+        },
+        {
+          "option": "A refusal rule that rejects a drain started under a time limit",
+          "why": "A drain cannot see its caller's limit. Giving the drain its own session prevents the failure without refusing anything."
+        },
+        {
+          "option": "Reuse ATHENA_JOB_WORKER (commands.rs:689) for the drain",
+          "why": "It is documented as a marker read only for `go` (user or flag, the AcceptedBy). The drain needs its own variable so a stray copy changes no other command."
+        }
+      ]
+    },
+    {
+      "choice": "Move `spawn_worker` from commands.rs to wiring.rs, with the marker passed as an (env name, value) pair; delete `wiring::spawn_detached`; `RealLifecycle::spawn` (drain.rs:4598) uses the moved function with the drain marker.",
+      "reason": "commands.rs is a binary-only module (main.rs:8) and drain.rs is in the lib, so `RealLifecycle` could not call it. The only caller of `spawn_detached` is drain.rs:4600. Without this, `athena drain-restart` would run `athena drain`, which now detaches again and exits, and the restart would report that the new drain exited before it took the pid file.",
+      "rejected": [
+        {
+          "option": "Have drain-restart append `--foreground` to the args and keep `spawn_detached`",
+          "why": "It leaves the restarted drain in a process group, not a session, so the same class stays open for the restarted drain. D197 itself noted that gap."
+        },
+        {
+          "option": "Duplicate `spawn_worker` in the lib",
+          "why": "Two copies of the setsid handshake would drift."
+        }
+      ]
+    },
+    {
+      "choice": "The re-exec after a rebuild (`reexec` callers, commands.rs:379) passes `--foreground` by building the args in a small `drain_reexec_args` helper in commands.rs. `drain::reexec_args` (drain.rs:618) stays untouched.",
+      "reason": "A foreground drain that rebuilds is re-exec'd with the same pid and still owns `drain.pid`. Without `--foreground` the new image would try to detach and be refused as a live drain (its own pid). tests/drain.rs:2160 pins `reexec_args` exactly, and tests/drain.rs is not a deliverable, so the helper adds the flag outside it.",
+      "rejected": [
+        {
+          "option": "Add `--foreground` inside `drain::reexec_args`",
+          "why": "It breaks the exact-args test at tests/drain.rs:2160 and `RealLifecycle::spawn`, which wants the marker, not the flag."
+        }
+      ]
+    },
+    {
+      "choice": "`announce_worker` (main.rs:686) calls `setsid` only when the process is not already its own session leader. The drain marker is read only for `Command::Drain` (main.rs:658 gains a Drain arm).",
+      "reason": "A re-exec'd worker keeps its session, so a second `setsid` would fail with EPERM and print an error line. Reading the marker only for Drain keeps the 'stray copy' property tested at detach.rs:713.",
+      "rejected": [
+        {
+          "option": "Ignore the setsid error silently",
+          "why": "It hides a real failure on first start."
+        }
+      ]
+    },
+    {
+      "choice": "Extract `drain::refuse_start` (stale build, live drain) and `drain::wait_for_start` from `guarded` and `restart`. The worker still takes the pid file in `guarded`, which stays the authority. If the worker ends before the parent sees it Running, the parent reads the log. A normal end line (exit 0 or 2) after its own start line counts as an at-once finish and the parent still exits 0 with the worker line. Any other end is an error with the log tail.",
+      "reason": "An empty-queue drain can end in milliseconds, so 'exited before it took the pid file' (drain.rs:4523-4530) would be a false error. The wait loop is shared with `restart`, whose tests (drain.rs:6631, :6642, :6698, :6732) must keep passing unchanged.",
+      "rejected": [
+        {
+          "option": "Return at once after spawn without waiting for the pid file",
+          "why": "A refused or failed worker (kill switch, a second drain racing the check) would be reported as started."
+        },
+        {
+          "option": "Parent takes the pid file and hands it over",
+          "why": "The pid file names the drain's own pid and start marker (`PidGuard::acquire`, drain.rs:4231). Handing it over would break the stale and recycled detection."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the new stage, one line each. (a) Success: the parent returns 0 when the worker is Running, prints the worker line on stdout and the notice on stderr (commands.rs, new `start_drain_worker`); it leaves `drain.pid` and `drain.log`, read by `drain-status` and `drain-stop` (commands.rs:406-433). The worker exits 0 or 2 from `report.target_met()` (commands.rs:388) and main.rs:678 writes the WORKER_END line. (b) Refused before spawn (stale build or live drain): `drain::refuse_start` returns Err, so main.rs:673 prints `error:` and exits 1; nothing is spawned and no file is written. (c) Spawn error (`spawn_worker` bail, 10 s without a session or an at-once exit): Err, exit 1, the child is killed and reaped, the log is named. (d) Worker ends before the pid file, normal end line (0 or 2): the parent prints the worker line and the log tail and exits 0. (e) Worker ends before the pid file with code 1 or no end line (kill switch, error): Err with the log tail, exit 1; `guarded` has dropped the pid file. (f) Hold: no new hold; budget, usage-limit and other stop reasons stay inside the worker's report in the log, which `drain::drain` handles unchanged. (g) Interrupt (container reclaimed or worker killed): `drain.pid` goes stale (`NotRunning::Dead`, drain.rs:4146), the next `athena drain` replaces it (drain.rs:4280) and `interrupted_work` (steward.rs:474) resumes dispatched jobs; `drain-status` exits 2. (h) The launcher dies after spawn: no effect on the worker, which is the point.",
+      "reason": "Exit table required for a changed core flow. Each exit names its handler, the state it leaves and the code that reads it next.",
+      "rejected": [
+        {
+          "option": "Make the parent's exit code mirror the drain's 0-or-2",
+          "why": "The parent returns before the drain ends. The drain's own exit code is the end line in `drain.log`, as `go` workers already report through `workers/<job>.log` (state.rs:194-232)."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/wiring.rs",
+      "action": "modify",
+      "purpose": "Add `spawn_worker` (moved from commands.rs; the marker is an (env name, value) pair; same setsid handshake and errors) and its unit test with `/bin/true`. Remove `spawn_detached` and update the comments that name it.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `pub const WORKER_ENV = \"ATHENA_DRAIN_WORKER\"`, `refuse_start` (stale line and live-drain refusal, with `guarded` calling it), `wait_for_start` (extracted from `restart`, 50 ms poll option), and `worker_end_code(log, pid)`. `RealLifecycle::spawn` now calls `wiring::spawn_worker` with the drain marker. Add unit tests with fake `Procs`. `reexec_args` is unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "`drain` decides with `detach_wanted` and, when detaching, calls the new `start_drain_worker`. This refuses a stale build or live drain, spawns the worker with the drain marker, waits for the pid file and prints the worker line and notice. Add `drain_worker_marker`, `set_drain_worker`, `drain_worker`, `drain_reexec_args` (appends `--foreground`), and make `worker_value` pub(crate). Remove `spawn_worker` and add the unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "The marker block (658) also marks a Drain worker; `announce_worker` skips `setsid` when already a session leader; `start_worker` calls `wiring::spawn_worker` with the job marker; `--foreground` doc names `drain`; the `Drain` doc and `after_help` say the drain runs in a detached worker, its log `drain.log`, and `--foreground` or `--json` to run it here (keeping `{ceiling}`); `reexec` unchanged. Add the help unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Add `drain_notice(pid, log, build)` (detached worker, its own session, log path, `drain-status`, `drain-stop --wait`, `--foreground`) and `drain_foreground_notice` for the in-process run, each with a unit test; update the `drain_restart` text to say the drain runs in its own session.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "modify",
+      "purpose": "Add the four tests: detached start, survival after the launcher's group is killed, in-process opt-outs and a stray marker, and refusal of a second live drain. Add a `drain_worker_line` helper.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Append one bullet at the end of [Unreleased] `### Changed`: `athena drain` runs in a detached worker (the root cause, the fix, `--foreground`/`--json`, `drain-restart` also detached). No existing line is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append `## D200 · athena drain runs in a detached worker in its own session` after D199, in the D197 shape. Case: the eight sightings and the root cause. Decision: the exit table. Alternatives: a, b, c above. Tradeoff: a container reclaim and `--json` callers still end the drain; the exit code of a detached start is 0. Reversal cost: make `detach_wanted` false for drain. Provenance bullet: the root cause, the files read, the tests run, what was not measured. D197 stands for the job commands.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "wiring.rs: move `spawn_worker` here from commands.rs, replacing `accepted_by: AcceptedBy` with `marker: (&str, &str)` and keeping the body and error texts. Delete `spawn_detached`. Add a unit test that `spawn_worker` with `/bin/true` returns the 'ended at once' error.",
+    "drain.rs: add `WORKER_ENV`. Extract `refuse_start(state_root, procs, stale)` from `guarded`, keeping the 'refusing to start the drain, so nothing was dispatched: …' and 'a drain is already running (pid …)' texts, and have `guarded` call it first. Extract `wait_for_start(root, procs, &Spawned, &StopWait) -> Result<PidRecord>` from the loop at drain.rs:4513-4541 and call it from `restart`. Add `worker_end_code(log, pid) -> Option<u8>` (the last WORKER_END line after the `WORKER_START{pid},` line). Point `RealLifecycle::spawn` at `wiring::spawn_worker` with `(WORKER_ENV, \"1\")` and arg0 `athena`. Add unit tests for `refuse_start` and `worker_end_code`; leave the restart tests as they are.",
+    "commands.rs: delete `spawn_worker`; make `worker_value` pub(crate); add the drain marker statics and functions; add `drain_reexec_args` and use it at the `reexec` call; add `start_drain_worker` (`refuse_start`, `worker_binary` as `start_worker` does, `current_dir` as cwd, `spawn_worker` with `drain::log_file`, `wait_for_start` with a 50 ms poll; on error use `worker_end_code` to print the log tail and return 0 for a normal end, otherwise bail with the tail; print the worker line on stdout and `display::drain_notice` on stderr). In `drain`, call `detach_wanted(foreground(), json, drain_worker(), nested_marker().is_some(), ATHENA_SCRATCH_DIR set)` before the existing code and print `drain_foreground_notice` when running in-process and not as a worker. Add the unit tests.",
+    "main.rs: add the Drain arm to the marker block at 658 (set the drain-worker flag, `announce_worker`, `in_worker`); make `announce_worker` skip `setsid` when `session_id() == Some(process::id())`; change `start_worker` to pass `(commands::WORKER_ENV, commands::worker_value(accepted_by))` to `wiring::spawn_worker`; update the `--foreground` doc and the `Drain` doc and `after_help` (keep the `{ceiling}` text and `drain-status`); add the help unit test.",
+    "display.rs: add `drain_notice` and `drain_foreground_notice` with unit tests; change the `drain_restart` line to say its own session. Avoid any word the boundary scan bans.",
+    "detach.rs: add `drain_worker_line`, `drain_pid` helpers and the four tests described in the demonstrations. Use `nested_command` with the scratch dir, `ask --later` to queue items, `athena_cli::drain::{drain_state, write_record, PidRecord, RealProcs, Stop, log_file}` for state, and the `Workers` guard for cleanup.",
+    "CHANGELOG.md: append the bullet under [Unreleased] `### Changed`. docs/decisions.md: append D200 after D199 with the Provenance bullet. Do not touch existing entries.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`; fix any failure, especially tests/drain.rs help and restart tests, main.rs changelog test and detach.rs."
+  ],
+  "risks": [
+    {
+      "risk": "A nested drain under the fake driver may behave differently from what the tests assume. For example, landing through `PrLander` has no remote in the scratch repo, so queued items may end blocked or not landed. The survival test could then depend on how long those items take.",
+      "mitigation": "The survival test asserts only the lifetime property: no early disappearance without an end line, a normal exit code of 0 or 2, and a log with the report. It asserts no landing result. It also asserts a live `drain_state` before the kill. The empty-queue test has no such dependency. The producer runs `cargo test -p athena-cli --test detach` and adjusts the queue size if the drain ends before the launcher is killed. The survival check holds even then, because the end-line check does not need the drain to still be running."
+    },
+    {
+      "risk": "`drain-restart`'s new start is a session leader started through `spawn_worker`; the old reaping thread of `spawn_detached` is gone, so an early-exiting child stays a zombie until the restart command exits.",
+      "mitigation": "`start_marker` ignores zombies (drain.rs:4101-4107), so `wait_for_start` still reports 'exited before it took the pid file', and the command ends right after. A restart test with the stub `Lifecycle` is unchanged."
+    },
+    {
+      "risk": "`--json` callers and nested-without-scratch runs keep the old exposure (the drain stays tied to the caller).",
+      "mitigation": "Documented in the help, the in-process notice and D200's Tradeoff, as D197 did for `go`. The notice tells the caller to drop `--json` to get a detached worker."
+    },
+    {
+      "risk": "The new env var is inherited by the drain worker's children.",
+      "mitigation": "It is read only for `Command::Drain` (main.rs), tested by a stray-marker test. A nested `athena drain` under a worker would run in-process, which is harmless."
+    },
+    {
+      "risk": "Existing doc and README prose that says the drain runs in the foreground is stale.",
+      "mitigation": "A repo search found `athena drain` mentioned in README.md, BRIEF.md and docs/design/*.md only as command names. The README text the tests read (main.rs:1754-1773) stays true, so none is a deliverable. The CHANGELOG and D200 carry the change."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "commands::drain behavior (detaches by default)",
+      "dependent": "crates/athena-cli/src/main.rs:1210-1215 (`Command::Drain` dispatch into `commands::drain`)",
+      "kind": "code",
+      "test": "detach.rs: drain_starts_a_detached_session_leader_worker_and_returns, a_drain_survives_the_death_of_its_launcher, foreground_json_and_the_worker_marker_run_the_drain_in_process",
+      "reason": null
+    },
+    {
+      "name": "wiring::spawn_detached removed; spawn_worker moved to wiring.rs",
+      "dependent": "crates/athena-cli/src/drain.rs:4598 `RealLifecycle::spawn` (used by `drain-restart`, commands.rs:435)",
+      "kind": "code",
+      "test": "drain.rs restart tests at 6631, 6642, 6698, 6732 (stub `Lifecycle`, unchanged) plus a new wiring.rs test of `spawn_worker` with `/bin/true`. The spawned args are `drain::reexec_args` with the drain marker, so the restarted drain runs in-process in its own session.",
+      "reason": null
+    },
+    {
+      "name": "spawn_worker signature (marker pair instead of AcceptedBy)",
+      "dependent": "crates/athena-cli/src/main.rs:1025 `start_worker` (only caller of `commands::spawn_worker`)",
+      "kind": "code",
+      "test": "detach.rs existing tests every_run_command_starts_a_detached_session_leader_worker_and_returns and a_job_survives_the_death_of_its_launcher, which still pass the `ATHENA_JOB_WORKER` marker through the new pair.",
+      "reason": null
+    },
+    {
+      "name": "drain re-exec arguments after a rebuild",
+      "dependent": "crates/athena-cli/src/commands.rs:379 `reexec` closure and tests/drain.rs:2160-2172 (`drain::reexec_args` exact args)",
+      "kind": "code",
+      "test": "commands.rs unit test drain_reexec_args_keep_the_run_in_process",
+      "reason": "`drain::reexec_args` is not changed, so tests/drain.rs:2160 and the `follow_restart` tests keep their input. Only the call at commands.rs:379 appends `--foreground`."
+    },
+    {
+      "name": "the one-drain pid file and its 'already running' refusal",
+      "dependent": "crates/athena-cli/src/drain.rs:4231 `PidGuard::acquire` and `guarded` (4314), read by drain-status (commands.rs:422), drain-stop (406) and restart",
+      "kind": "code",
+      "test": "drain.rs unit tests for `refuse_start`, plus existing pid-file tests (drain.rs:6255, :6298, :6375-6496) and detach.rs a_second_drain_is_refused_while_one_is_live",
+      "reason": "The worker still takes the pid file in `guarded`, unchanged. `refuse_start` reuses the message text and only reads state. A pid file naming a worker is the same `PidRecord` as before."
+    },
+    {
+      "name": "worker marker handling (`ATHENA_JOB_WORKER` for Go only; new `ATHENA_DRAIN_WORKER` for Drain only)",
+      "dependent": "crates/athena-cli/src/main.rs:658-666 worker marker block, `announce_worker` (686), and the WORKER_END write (678)",
+      "kind": "code",
+      "test": "detach.rs: the_worker_marker_is_ignored_outside_go (existing, 713) and the new stray-marker assertions in foreground_json_and_the_worker_marker_run_the_drain_in_process",
+      "reason": null
+    },
+    {
+      "name": "worker log lines now also appear in drain.log",
+      "dependent": "crates/athena-core/src/state.rs:194-232 `worker_note` and `athena status` (WORKER_START and WORKER_END lines)",
+      "kind": "code",
+      "test": null,
+      "reason": "`worker_note` reads only `workers/<job>.log` for a proposed job (state.rs:194); `drain.log` is read only by `restart`'s `tail_lines` (drain.rs:4545) and by the new parent's log tail. `athena status` never opens it."
+    },
+    {
+      "name": "recovery of a drain or job killed anyway (container reclaim)",
+      "dependent": "crates/athena-core/src/steward.rs:474 `interrupted_work` and drain.rs:4280 stale pid replacement",
+      "kind": "code",
+      "test": "existing tests/drain.rs drain_lists_and_retries_an_interrupted_job_and_leaves_one_on_another_channel_alone (6327); pid-file tests at drain.rs:6298",
+      "reason": "Unchanged and not edited. A killed worker leaves a dead pid file and dispatched jobs, exactly as a killed in-process drain did. The next `athena drain` replaces the stale pid file and resumes interrupted work."
+    },
+    {
+      "name": "`athena drain --help` after_help text and the `{ceiling}` placeholder",
+      "dependent": "crates/athena-cli/tests/drain.rs:2539, 2570, 8830, 11241 and main.rs:1628, 1657 (help text of `athena drain`)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli (drain_help_documents_the_flags_and_lists_every_stop_reason, drain_help_follows_the_ceiling_it_is_built_from)",
+      "reason": "The new text is added to the `Drain` doc and `after_help` without touching the existing flag names, stop labels, 'drain-status' or the `at most {ceiling})` placeholder those tests assert."
+    },
+    {
+      "name": "the documented meaning of `--foreground`",
+      "dependent": "main.rs:28-31 global `--foreground` doc: 'Run a job in this process and wait for it …'",
+      "kind": "code",
+      "test": "detach.rs foreground test for the drain",
+      "reason": "The flag already means 'run in this process and wait for it, not in a detached worker'. That is what the drain needs, so it is reused; its doc comment is extended to name `drain`."
+    },
+    {
+      "name": "CHANGELOG [Unreleased] needles and README stopping section",
+      "dependent": "main.rs:1730 the_changelog_and_readme_describe_the_drain_lifecycle_commands, README.md 'Stopping a drain' (read by include_str at main.rs:1754)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --bin athena",
+      "reason": "The plan only appends a bullet to CHANGELOG.md and does not edit README.md, so every needle that test reads is still present."
+    },
+    {
+      "name": "the decision log and its structure checks",
+      "dependent": "docs/decisions.md readers: tests/ontology.rs:100, tests/backtest.rs:116-185 and the mirror registry (D158, D162), the decision-links `[[governs]]` table (D156, only D08 paths)",
+      "kind": "rule",
+      "test": "cargo test --locked (includes the xtask policy and cli ontology and backtest tests)",
+      "reason": "D200 is appended in the D197 shape, with no link edit; D156 governs only snapshot.rs and candidate.rs, which are not touched. Banned-word and personal-data scans (xtask/tests/policy.rs boundary_words) get no new banned text."
+    },
+    {
+      "name": "nested marker and scratch behavior in `detach_wanted`",
+      "dependent": "tests/binary.rs nested_ask_and_go and tests/run_notice.rs (nested runs of the other commands)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test binary --test run_notice",
+      "reason": "`detach_wanted` is not edited and no existing test runs `athena drain` as a binary except the help tests."
+    },
+    {
+      "name": "what ends a launcher's process",
+      "dependent": "Host setting: the host's time limit on a background command and container reclaim (system facts name no setting; not edited)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The worker survives the end of its caller (hangup, SIGKILL of the caller's group, a timed-out command) because it is a session leader. It does not survive the reclaim of the container itself. That case is covered by the recovery path above and stated in the decision's Tradeoff."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff and the new decision entry.",
+      "command": "git diff -- crates/athena-cli/src/commands.rs crates/athena-cli/src/main.rs docs/decisions.md",
+      "observes": "The detach decision is in `commands::drain` and main.rs, where the drain is started; the new decision's Case names the root cause as a long drain run as a process tied to its launcher's lifetime, and nothing is special-cased for one job.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Integration tests that run the built binary: `drain_starts_a_detached_session_leader_worker_and_returns` (empty queue) and `a_drain_survives_the_death_of_its_launcher` (three `ask --later` requests queued, then `sh -c '\"$0\" drain --budget 5 > out; exec sleep 600'` in its own process group, the group killed with SIGKILL once the output names the worker). The tests assert the following. The command exits 0 and prints `worker pid N`. The first log line is the start line with `session == pid != the test's session`. `drain::drain_state(scratch/state, RealProcs)` (the function behind `drain-status`) names pid N while the worker runs. After the launcher group is killed, the worker never disappears without writing its end line. The end line has exit code 0 or 2 and the log holds the report text (`Stop::QueueEmpty.label()` in the empty case). `drain.pid` is gone at the end. A `Workers` drop guard kills the worker on failure.",
+      "command": "cargo test -p athena-cli --test detach",
+      "observes": "Both new tests pass, and the existing tests in detach.rs still pass.",
+      "fails_without": "Before the change the drain runs in the launcher: stdout has no `worker pid` line, so `drain_worker_line` panics. In the survival test the launcher's SIGKILL kills the drain with it, so no end line is written and the worker-gone-without-end-line assertion fails.",
+      "seam": "Production entry point: `athena drain` through `commands::drain` -> `start_drain_worker` -> `wiring::spawn_worker` -> `drain::guarded` in the worker. The fixture is `Fixture::new()` plus `nested_command` under `ATHENA_NESTED` with a persistent `ATHENA_SCRATCH_DIR` (fake agents, real detach, real pid file; exists, detach.rs:104). The test reads drain state through the public lib function `athena_cli::drain::drain_state` (drain.rs:4175), since `drain-status` under the nested marker opens the real state (wiring.rs:180 requires `writes`). The `Workers` guard exists, detach.rs:245. The new helper `drain_worker_line` parsing `worker pid N · drain · log L` is added by the test step."
+    },
+    {
+      "criterion": 3,
+      "method": "Unit and binary tests. In commands.rs tests: a table `drain_detach_table` over `detach_wanted` for the drain (foreground, json, worker and nested without scratch run in-process; plain and nested with scratch detach), `drain_worker_marker_only_for_the_drain_value`, and `drain_reexec_args_keep_the_run_in_process` (`--foreground` present, `drain` first). In drain.rs tests: `refuse_start` with a fake `Procs` returns the 'a drain is already running' error for a live pid file and Ok for missing, dead or recycled ones; a stale line is refused with 'refusing to start the drain, so nothing was dispatched'. In wiring.rs tests: `spawn_worker` with `/bin/true` fails with 'ended at once'. In detach.rs: `foreground_json_and_the_worker_marker_run_the_drain_in_process` (`--foreground` and `--json` print no worker line and create no drain.log; `--json` stdout is one JSON value; `ATHENA_DRAIN_WORKER=1` runs in-process with the start and end lines on stderr; a stray marker on `ask --yes` is ignored) and `a_second_drain_is_refused_while_one_is_live` (the test writes a `drain.pid` naming its own live pid with `drain::write_record`; `athena drain --budget 1` and `--foreground` both exit 1 with 'a drain is already running' and spawn nothing).",
+      "command": "cargo test -p athena-cli",
+      "observes": "All new tests and every existing test in the crate pass, including the restart tests at drain.rs:6631-6732 and `reexec_args` at tests/drain.rs:2160.",
+      "fails_without": "If `--foreground` or `--json` detached, the in-process assertions see a `worker pid` line. If the second-drain check were missing, the live-pid-file test would see a spawned worker or exit 0. If the re-exec lacked `--foreground`, the helper test fails.",
+      "seam": "`detach_wanted` (exists, commands.rs:743), `drain::PidGuard::acquire` and `drain_state` with the fake `Procs` pattern already used at drain.rs:6255 and :6298 (exists), `drain::write_record` (exists, drain.rs:4197), the nested fixture (exists). New seams added by plan steps: `drain::refuse_start`, `drain::wait_for_start`, `commands::drain_reexec_args`. The logic under test is production code; no double carries it."
+    },
+    {
+      "criterion": 4,
+      "method": "A unit test in main.rs tests, `drain_help_says_the_drain_runs_in_a_detached_worker`, renders `cli_command()` help for `drain` and asserts it contains 'detached worker', 'drain.log' and '--foreground', and still contains 'at most {ceiling})' as the template. A display.rs unit test, `the_drain_notice_names_the_worker_log_and_the_foreground_way`, asserts `drain_notice(pid, log, build)` says 'in a detached worker', the pid, the log path, `athena drain-status`, `athena drain-stop --wait` and `--foreground`. The detach.rs test also asserts the stderr notice appears once.",
+      "command": "cargo test -p athena-cli --bin athena",
+      "observes": "The help and notice tests pass, along with the existing `drain_help_follows_the_ceiling_it_is_built_from` (main.rs:1628) and `the_new_commands_are_in_the_help_and_the_code_does_no_text_matching` (main.rs:1657).",
+      "fails_without": "Without the help and notice edits the needles 'detached worker' and 'drain.log' are missing from the drain help and no `drain_notice` exists.",
+      "seam": "`cli_command()` (exists, main.rs:622) and the new pure `display::drain_notice`, added by the display step. No fake."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff of both files; the check is that every changed line in CHANGELOG.md and docs/decisions.md is an addition.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "CHANGELOG.md gains one new bullet at the end of the `[Unreleased]` `### Changed` block. docs/decisions.md gains `## D200 · …` after D199, with Case, Decision, Alternatives, Tradeoff, Reversal cost and Provenance bullets, the Provenance bullet naming the root cause. No existing line is modified or removed. The changelog test at main.rs:1730 still finds its needles, because nothing is removed.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run Athena's three recorded checks on the final tree.",
+      "command": "cargo fmt --all --check",
+      "observes": "fmt reports no diff. The same step runs `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, both clean and passing, including the policy tests (banned words, budgets, decision-log structure).",
+      "fails_without": "A clippy lint, an unformatted file or any failing test fails the matching check.",
+      "seam": "The three cargo checks exist today. New code uses no `unsafe` (the workspace denies it, Cargo.toml:59) and calls `rustix` as `spawn_worker` already does."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "5232dcac89b2a5a36fa5d3c3b7d635b67c22521188b08bffdd1f4ff6436fc681"
+}

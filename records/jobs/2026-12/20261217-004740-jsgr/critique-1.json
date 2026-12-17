@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261217-004740-jsgr",
+  "round": 1,
+  "at": "2026-12-17T07:45:27.776576243Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "`refuse_start` called first in `guarded` would refuse a drain's own re-exec after a rebuild",
+      "evidence": "`guarded` (drain.rs:4314-4336) calls `PidGuard::acquire(..., std::process::id(), ...)`. `acquire` handles a pid file that names the caller's own pid as the drain carrying on after its own rebuild: `DrainState::Running(old) if old.pid == pid` takes the file over (drain.rs:4263-4269). The planned `refuse_start` has no pid parameter, and its unit tests list only 'Ok for missing, dead or recycled'. So when `guarded` calls it first, a re-exec'd drain sees `Running(own pid)` and stops with 'a drain is already running'. That breaks the rebuild carry-over in both the foreground and the detached worker. The existing test `the_pid_file_is_written_at_start_removed_on_exit_and_a_second_live_start_is_refused` step (3) (drain.rs:6462-6467) would fail. Decision 3 even says a re-exec 'would be refused as a live drain (its own pid)' and treats that as the reason to add `--foreground`. It does not see that the same refusal now sits inside `guarded` itself. Fix: Give `refuse_start` the caller's pid and treat `Running(old)` with `old.pid == pid` as allowed. Or leave `guarded` as it is and call `refuse_start` only from the detaching parent, where the parent's own pid never matches. Add a `refuse_start` unit case for a pid file that names the caller, and list drain.rs:6462 under the pid-file dependent.",
+      "location": "Plan step 2 / Decision 5: `refuse_start(state_root, procs, stale)` called first by `guarded`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The survival test can pass without showing that the worker outlived the kill",
+      "evidence": "The plan asserts a live `drain_state` before the kill, and after the kill only that an end line appears eventually. With three fake-driver items, the drain can finish before the launcher's group is killed. In that case the 'live before kill' assertion is racy. If it is dropped, as the Risks bullet allows ('the survival check holds even then'), an end line written before the kill passes the test without showing survival. On the old code the test fails only because the `worker pid` line is missing, not because the drain died. The criterion asks to show the worker 'is still alive' after the caller is killed. Fix: Make survival the asserted fact. Right after `kill_process_group` returns, read the log and the worker's start marker. Require that no end line was present at kill time and that `RealProcs.start_marker(pid)` is still `Some`, then wait for the end line. If the drain ends too early for that, queue more items rather than weakening the assertion.",
+      "location": "Demonstrations, criterion 2: `a_drain_survives_the_death_of_its_launcher`; Risks, first bullet",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The new tests do not clear the inherited ATHENA_DRAIN_WORKER marker",
+      "evidence": "`nested_command` (detach.rs:104-114) and the existing launcher (detach.rs:392) call `.env_remove(\"ATHENA_JOB_WORKER\")`, so an inherited marker cannot turn a test's run into a worker. The plan adds `ATHENA_DRAIN_WORKER`, which every child of a detached drain inherits, but does not say the tests remove it. A `cargo test` started anywhere under a drain worker's process tree would run the new detach tests in-process and fail them. Fix: Add `.env_remove(\"ATHENA_DRAIN_WORKER\")` to `nested_command` and to the new launcher command, matching the existing handling of `ATHENA_JOB_WORKER`.",
+      "location": "Plan step 6 (detach.rs helpers) and the launcher in the survival test",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The moved spawn_worker's error text still talks about 'the job'",
+      "evidence": "`spawn_worker`'s errors say '(run with --foreground to run the job here)' (commands.rs:831, :858). A drain or drain-restart start that fails would then talk about 'the job'. Fix: Pass the noun, or word the hint generically, e.g. 'run with --foreground to run it in this process'.",
+      "location": "Plan step 1: `spawn_worker` moved 'keeping the body and error texts'",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "worker_end_code can match an older run's line in the appended drain.log",
+      "evidence": "`drain.log` is appended to by every detached drain and every drain-restart (`spawn_worker` opens it with append). If a worker dies before writing its start line, an older run's `WORKER_START{pid},` line with a reused pid could be matched. Fix: Read only the part of the log past the byte length recorded before the spawn.",
+      "location": "Plan step 2: `worker_end_code(log, pid)`",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan's diagnosis and design hold up against the code, but one major defect needs a revision. What checks out: `commands::drain` (commands.rs:342-389) runs the whole drain loop in the caller's process. `go_and_report` (main.rs:1041-1063) already detaches through `detach_wanted` (commands.rs:743) and `spawn_worker` (commands.rs:801). `spawn_worker` is in the binary-only `commands` module (main.rs:8), while `drain.rs` and `wiring.rs` are in the lib (lib.rs:7,12). `spawn_detached` makes only a process group, and drain.rs:4600 is its one caller. The re-exec keeps its pid, and `PidGuard::acquire` takes the pid file over when it names that same pid (drain.rs:4263). Moving `spawn_worker` into wiring.rs, adding a separate `ATHENA_DRAIN_WORKER` marker, appending `--foreground` to the re-exec arguments and skipping `setsid` when already a session leader all fit the code. The exit table covers the races of an early-ending worker, and the plan does not misread the request. The major defect is in the new `refuse_start`. As specified it takes no pid, and `guarded` calls it first. A drain that re-execs after a rebuild still owns `drain.pid`, so it would refuse its own carry-over: it would see a live drain under its own pid and stop. The existing test at drain.rs:6462-6467 fails if this ships as written. The minor findings: the survival test does not show that the worker outlived the kill; the new tests do not clear the new marker from their environment; and two smaller points about wording and log parsing."
+}

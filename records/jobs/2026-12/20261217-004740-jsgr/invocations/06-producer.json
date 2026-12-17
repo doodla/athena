@@ -1,0 +1,177 @@
+{
+  "schema": "athena.invocation/1",
+  "job": "20261217-004740-jsgr",
+  "seq": 6,
+  "role": "producer",
+  "driver": {
+    "name": "claude-code",
+    "version": "2.1.302"
+  },
+  "athena": {
+    "version": "0.1.0",
+    "source_commit": "a072829926b69ce0dd2064f117f4602677d58be9",
+    "dirty": false
+  },
+  "model": "claude-sonnet-5-5",
+  "effort": "high",
+  "context": {
+    "components": [
+      {
+        "id": "contract",
+        "version": 1,
+        "sha256": "ed0c8650b7c02faf87a3a8405df594ccb0ffa0f37c61899e9c5af34e4bd3b2b7",
+        "tokens": {
+          "value": 310.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "frame.producer",
+        "version": 1,
+        "sha256": "832c260ef20bf3ba745b44e9f3b4e3e00179c81bac63794e3a0b7c66e2feeb72",
+        "tokens": {
+          "value": 368.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "capability.change.producer",
+        "version": 1,
+        "sha256": "4a12bfe886af9dd934e360f76ba67a205fc05957a6ba7b427f297a82bc981486",
+        "tokens": {
+          "value": 366.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      }
+    ],
+    "prompt_sha256": "0d3756c5e87a982c841cb493432d77a726840588252b879a64580db7c81c3860",
+    "prompt_tokens": {
+      "value": 1043.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "ceil(bytes/3.0), prose tripwire"
+    },
+    "host_baseline": {
+      "value": 1070.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "measured once with the pinned host and a role's structured-output tool (athena.toml [agents]); not measured per invocation"
+    },
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Edit",
+      "Write",
+      "Bash"
+    ]
+  },
+  "caps": {
+    "max_budget_usd": 10.0,
+    "timeout_s": 86400
+  },
+  "started_at": "2026-12-17T08:16:29.994388781Z",
+  "ended_at": "2026-12-17T08:49:21.167496488Z",
+  "wall_time": {
+    "value": 1971.173108301,
+    "unit": "seconds",
+    "provenance": "measured",
+    "basis": "athena monotonic clock"
+  },
+  "tokens": {
+    "input": {
+      "value": 138.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "output": {
+      "value": 59176.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_read": {
+      "value": 7457170.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_write": {
+      "value": 189103.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    }
+  },
+  "models_used": {
+    "claude-sonnet-5-5": {
+      "input": 138,
+      "output": 59176,
+      "cache_read": 7457170,
+      "cache_write": 189103,
+      "cost_usd": 2.0941649999999994
+    }
+  },
+  "cost": {
+    "value": 2.0941649999999994,
+    "unit": "usd",
+    "provenance": "reported",
+    "basis": "Claude Code total_cost_usd, at list price"
+  },
+  "outcome": "success",
+  "detail": "self-check passed; redacted report: {\"summary\":\"Root cause: `athena drain`, Athena's longest run, ran its whole loop inside the process that launched it (`commands::drain`). A time-limited background command, a hangup or a reclaimed container therefore ended it. D197 had detached the job commands (`go`, `ask --yes` and so on) but left the drain in the launcher.\\n\\nFix, where the drain is started:\\n- `commands::drain` now asks the same `detach_wanted` rule the job commands use. `athena drain` starts a worker through `start_drain_worker` and `wiring::spawn_worker`.\\n- The worker runs `athena drain` in its own session (it calls `setsid` first), is marked `ATHENA_DRAIN_WORKER=1` (read by `main` only for `drain`, and only when it equals `1`), and appends its output to `drain.log`.\\n- The command returns 0 once the worker holds `drain.pid`. It prints `worker pid N · drain · log L` on stdout and `display::drain_notice` on stderr.\\n- `drain::refuse_start` refuses a stale build or a live drain before anything is spawned, using the same texts as `guarded`. `guarded` and `acquire` keep their behaviour; they only call two shared text helpers.\\n- A worker that ends before the pid file shows it, with an end line of 0 or 2 read from the log since the spawn offset (an empty queue, say), counts as a drain that finished at once. Any other early end is an error with the log tail.\\n- `--foreground`, `--json`, a worker itself and a nested run without `ATHENA_SCRATCH_DIR` still run in-process, with a notice.\\n- A drain that rebuilds itself re-execs with `--foreground` (`drain_reexec_args`), so the new image keeps its pid file. `announce_worker` skips `setsid` when the process already leads its session.\\n- `drain-restart` now starts its drain through the same moved `wiring::spawn_worker`, so the restarted drain also leads its own session. `spawn_detached` is removed.\\n- `spawn_worker` now checks the session before `try_wait`, so a worker that finished at once still counts as started. Its error hints are generic: `run with --foreground to run it in this process`.\\n\\nNo refusal rule, custody record, heartbeat or supervisor was added (0% of past accepted readings newly refused). A worker killed anyway leaves a dead pid file; the next drain replaces it and `interrupted_work` resumes the jobs.\\n\\nDocs: CHANGELOG bullet, appended decision D200 with a Provenance bullet, two README sentences, and the `--help` text.\",\"files\":[\"crates/athena-cli/src/commands.rs\",\"crates/athena-cli/src/main.rs\",\"crates/athena-cli/src/display.rs\",\"crates/athena-cli/src/drain.rs\",\"crates/athena-cli/src/wiring.rs\",\"crates/athena-cli/tests/detach.rs\",\"CHANGELOG.md\",\"docs/decisions.md\",\"README.md\"],\"checks_run\":[{\"command\":\"cargo fmt --all --check\",\"result\":\"pass\",\"note\":\"no diff after cargo fmt --all\"},{\"command\":\"cargo clippy --all-targets --locked -- -D warnings\",\"result\":\"pass\",\"note\":\"clean\"},{\"command\":\"cargo test -p athena-cli --test detach\",\"result\":\"pass\",\"note\":\"14 passed, 4 new drain tests; with the detach switched off in commands::drain, 3 of the 4 new drain tests fail\"},{\"command\":\"cargo test -p athena-cli --quiet\",\"result\":\"pass\",\"note\":\"all test binaries pass\"},{\"command\":\"cargo test --locked --workspace --exclude athena-cli --quiet\",\"result\":\"pass\",\"note\":\"all other crates pass\"},{\"command\":\"cargo test -p xtask --test policy --quiet\",\"result\":\"pass\",\"note\":\"22 passed, boundary-word scan ok\"},{\"command\":\"cargo test -p athena-cli --test mirrors --quiet\",\"result\":\"pass\",\"note\":\"4 passed\"}],\"criteria_check\":[{\"criterion\":\"The change description names the root cause (a long drain run as a process tied to its launcher's lifetime) and the fix sits in crates/athena-cli/src/commands.rs and main.rs where `drain` is started, not in one job's handling.\",\"status\":\"met\",\"evidence\":\"Read: `git diff -- crates/athena-cli/src/commands.rs crates/athena-cli/src/main.rs docs/decisions.md CHANGELOG.md`. The `commands::drain` doc comment names the root cause. The detach decision sits in `commands::drain` and `start_drain_worker`. The marker block in `main.rs` gains a `Command::Drain` arm. The CHANGELOG bullet and D200 (Case and Provenance) both state that the drain ran its whole loop in the launching process, so its lifetime was that process's.\"},{\"criterion\":\"A new test in crates/athena-cli/tests/detach.rs runs the built binary with `drain` under the nested marker with a scratch dir, kills the caller's process group or lets the caller exit, and shows the drain worker (own session, pid in `drain-status`) is still alive and writes its log; run `cargo test -p athena-cli --test detach`. The test fails on the code before the change (drain runs in-process and dies with the caller).\",\"status\":\"met\",\"evidence\":\"Ran `cargo test -p athena-cli --test detach`: 14 passed, including the new `drain_starts_a_detached_session_leader_worker_and_returns`, `a_drain_survives_the_death_of_its_launcher`, `foreground_json_and_the_worker_marker_run_the_drain_in_process` and `a_second_drain_is_refused_while_one_is_live`. The survival test queues 8 requests and starts the drain from a launcher in its own process group. It then asserts the worker leads its own session, in another group, with `drain_state` Running(pid). After it SIGKILLs the launcher's group it asserts no end line in `drain.log`, `RealProcs.start_marker(pid)` is Some, and `drain_state` is still Running(pid). Only then does it write the stop file and wait for the end line. For the before-change check I temporarily set `if false && detach_wanted(..)` in `commands::drain` and ran `cargo test -p athena-cli --test detach drain`. Three of the four drain tests failed: `a_drain_survives_the_death_of_its_launcher` with 'no worker pid line', `drain_starts_a_detached_session_leader_worker_and_returns` with exit 2 instead of 0, and `foreground_json_and_the_worker_marker_run_the_drain_in_process` with exit 2 on the stray-marker case. `a_second_drain_is_refused_while_one_is_live` still passed, as expected because it pins unchanged behaviour. I then restored the code and re-ran the file green.\"},{\"criterion\":\"A unit test of detach_wanted/the drain start path shows `--foreground`, `--json` and a worker itself still run the drain in-process, and a second `athena drain` while one is live is still refused; run `cargo test -p athena-cli`.\",\"status\":\"met\",\"evidence\":\"Ran `cargo test -p athena-cli --quiet`: every test binary passed (lib 168, bin 25, detach 14, drain 236, and the rest). New unit tests passed: commands `drain_detach_inputs`, `drain_worker_marker_reads_only_the_value_one` and `drain_reexec_args_keep_the_run_in_process`; drain.rs `refuse_start_refuses_a_stale_build_and_any_live_drain_and_writes_nothing` (including a pid file naming this very process, with `guarded` still taking it over), `worker_end_code_...`, `log_since_...` and `wait_for_start_...`; wiring `a_worker_that_never_makes_its_session_is_an_error_...`. In detach.rs, `foreground_json_and_the_worker_marker_run_the_drain_in_process` covers the in-process cases and `a_second_drain_is_refused_while_one_is_live` shows both a plain and a `--foreground` second drain exit 1 with 'a drain is already running'. Existing tests also pass: restart tests, the pid-file own-pid takeover, `reexec_args` at tests/drain.rs, the drain help tests, and `cargo test -p athena-cli --test mirrors`.\"},{\"criterion\":\"`athena drain --help` text in crates/athena-cli/src/main.rs and the notice in crates/athena-cli/src/display.rs say the drain runs in a detached worker, its log path, and how to run it in the foreground.\",\"status\":\"met\",\"evidence\":\"`main.rs`: the `Drain` doc and `after_help` gain a 'Detached worker' paragraph naming `drain.log`, `athena drain --foreground` and `--json`, and the global `--foreground` doc names `drain`. Test `drain_help_says_the_drain_runs_in_a_detached_worker` passes. `display.rs`: `drain_notice(pid, log, build)` prints the log path, `athena drain-status`, `athena drain-stop --wait` and `athena drain --foreground`. Its tests `the_drain_notice_says_it_runs_in_a_detached_worker_with_its_log_and_the_foreground_way` and `the_drain_foreground_notice_names_the_caution_and_the_drain_restart_line_names_the_session` pass. The detach.rs test also asserts the stderr notice appears once with the pid, log path and flags. The existing `drain_help_follows_the_ceiling_it_is_built_from` still passes.\"},{\"criterion\":\"CHANGELOG.md has an entry for the change and docs/decisions.md gets a new appended decision with a Provenance bullet; no existing entry is edited.\",\"status\":\"met\",\"evidence\":\"`git diff -- CHANGELOG.md docs/decisions.md README.md`: CHANGELOG.md gains one new bullet at the top of the first `### Changed` block under [Unreleased]. docs/decisions.md gains `## D200 · athena drain runs in a detached worker in its own session` after D199, with Case, Decision, Alternatives, Tradeoff, Reversal cost and Provenance. Both files are pure additions. README.md also gains one added sentence and one reworded clause, 'not its own session' to 'its own session'; this is a small edit outside the criterion's two files. `cargo test -p athena-cli --test mirrors`, `cargo test -p xtask --test policy` (22 passed) and the bin changelog test pass.\"},{\"criterion\":\"cargo fmt --check, cargo clippy and cargo test pass (Athena's recorded checks on the final tree).\",\"status\":\"met\",\"evidence\":\"left to Athena's checks. For reference I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean), `cargo test -p athena-cli` and `cargo test --locked --workspace --exclude athena-cli` (all passed), plus `cargo test -p xtask --test policy` and `cargo test -p athena-cli --test mirrors`.\"}],\"open_issues\":[\"README.md is outside the brief's deliverable list. I edited it (two small sentences) because its 'not its own session' line would have become false; no test depends on it. Revert it if it is judged out of scope.\",\"The survival test's margin (drain still alive after the kill) depends on the drain taking longer than a few hundred milliseconds. I measured about 6 s for 8 items in this environment, a measurement on one run and not a guarantee on a faster host. The assertion message says to queue more items instead of weakening the assertions.\"],\"mistakes\":[\"My first draft of the detached-drain notice said 'run the drain in this process', which tripped my own test's no-'in this process' assertion (the detached notice must not use the foreground wording). I reworded it to 'To wait for the drain here instead'.\",\"I first wrote the survival test with four queued items, then raised it to eight to widen the margin between the worker start and the after-kill assertions.\"],\"learnings\":[\"commands.rs is binary-only, while drain.rs's RealLifecycle is in the lib, so a shared spawn_worker had to live in wiring.rs.\",\"`drain::guarded` takes over a pid file that names its own pid (a drain re-exec'd after a rebuild keeps its pid), so a pre-check for a live drain must run only in the detaching parent.\",\"A nested drain of 8 `ask --later` items with fake agents takes about 6 s, which is long enough for the kill-and-check sequence in the survival test.\",\"The nested fixture has no origin remote, so every drained item ends 'not landed', and the empty-queue drain exits 2.\",\"The producer role may not run grep, head, tail or cat, and the hook rejects `$?` and `;` chaining.\"],\"desires\":[\"Allowing `grep`, `tail` and `head` for the producer would have saved tool calls; the policy hook forced the Grep/Read tools.\",\"A way to run a test against the base commit without touching git state, to show 'fails without the change' directly. I used a temporary `if false &&` edit, then restored it.\"]}",
+  "turns": 111,
+  "commands_run": [
+    "git status --short",
+    "cargo build -p athena-cli --all-targets --message-format short 2>&1",
+    "git diff --stat -- crates/athena-cli/tests/detach.rs",
+    "cargo fmt --all && cargo test -p athena-cli --test detach 2>&1",
+    "cargo test -p athena-cli --test detach 2>&1",
+    "cargo test -p athena-cli --test detach drain 2>&1",
+    "cargo fmt --all && cargo clippy --all-targets --locked -- -D warnings 2>&1",
+    "cargo test -p athena-cli --quiet 2>&1",
+    "cargo test -p athena-cli refuse_start worker_end_code log_since wait_for_start detached_worker drain_detach drain_reexec drain_worker_marker 2>&1",
+    "cargo test -p athena-cli --lib --bins -- refuse_start worker_end_code log_since wait_for_start detached_worker drain_detach drain_reexec drain_worker_marker a_worker_that_never",
+    "cargo test -p xtask --test policy --quiet 2>&1",
+    "cargo test -p athena-cli --test mirrors --quiet 2>&1",
+    "cargo fmt --all --check",
+    "cargo test --locked --workspace --exclude athena-cli --quiet 2>&1"
+  ],
+  "policy_denials": [
+    {
+      "tool": "Bash",
+      "detail": "git status --short | head; wc -l crates/athena-cli/src/{commands,main,drain,wiring,display}.rs crates/athena-cli/tests/detach.rs; sed -n 330,460p crates/athena-cli/src/commands.rs"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cat crates/athena-cli/src/wiring.rs | sed -n 60,140p; grep -n \"spawn_detached\" -r crates | head"
+    },
+    {
+      "tool": "Bash",
+      "detail": "grep -n \"^pub(crate) fn spawn_worker\\|^/// Starts \\`binary\\` with\\|^#\\[cfg(test)\\]\" crates/athena-cli/src/commands.rs"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo build -p athena-cli --all-targets 2>&1 | tail -40"
+    },
+    {
+      "tool": "Bash",
+      "detail": "git diff -- crates/athena-cli/tests/detach.rs | head -5; ls crates/athena-cli/tests | head -50"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo test -p athena-cli 2>&1 | grep -E \"^test result|FAILED|failed|panicked|Running\" "
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo test -p athena-cli > /tmp/athena-cli-test.out 2>&1; echo exit $?"
+    }
+  ]
+}

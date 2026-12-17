@@ -36,6 +36,28 @@ mod tests {
         let unique: std::collections::BTreeSet<&&str> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len(), "duplicate ids: {ids:?}");
     }
+
+    #[test]
+    fn a_worker_that_never_makes_its_session_is_an_error_naming_the_log_and_the_foreground_way() {
+        let dir = std::env::temp_dir().join(format!("athena-spawn-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("logs/worker.log");
+        let error = spawn_worker(
+            Path::new("/bin/true"),
+            "true",
+            &[],
+            &std::env::temp_dir(),
+            &log,
+            ("ATHENA_TEST_MARKER", "1"),
+        )
+        .expect_err("a child that never calls setsid is not a started worker");
+        let text = format!("{error:#}");
+        assert!(text.contains("ended at once"), "{text}");
+        assert!(text.contains(&log.display().to_string()), "{text}");
+        assert!(text.contains("--foreground"), "{text}");
+        assert!(log.exists(), "the log is created before the start");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// How long `athena land --pr` waits for a pull request's checks: thirty looks, twenty seconds apart.
@@ -64,43 +86,74 @@ pub fn installed_binary() -> PathBuf {
     athena_data::paths::athena_home().join("bin/athena")
 }
 
-/// Starts `binary` with `args` in `cwd` in the background and returns its pid. It has no input; its output is
-/// appended to `log`; it runs in its own process group (not its own session), so a signal sent to the caller's
-/// group does not reach it. Nothing waits for it to start: the caller checks that it did.
-pub fn spawn_detached(
+/// Starts `binary` with `args` in `cwd` as a detached worker and returns its pid. The worker has no input; its
+/// output is appended to `log`; it carries `marker` (an environment variable name and value) that tells it it
+/// is a worker. It is not made a group leader here: it calls `setsid` itself first thing, which a group leader
+/// cannot. This returns only once `getsid(pid) == pid`, so no signal to the caller's group can still reach the
+/// worker. A child that ends first, or makes no session within ten seconds, is killed and reaped and gives an
+/// error. This is how `athena go`, `athena drain` and `athena drain-restart` start a run that must outlive the
+/// process, the time limit or the container that launched it.
+pub fn spawn_worker(
     binary: &Path,
+    arg0: &str,
     args: &[String],
     cwd: &Path,
     log: &Path,
-) -> std::io::Result<u32> {
+    marker: (&str, &str),
+) -> Result<u32> {
+    use std::os::unix::process::CommandExt;
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log)?;
+        .open(log)
+        .with_context(|| format!("opening {}", log.display()))?;
     let err = out.try_clone()?;
-    let mut command = std::process::Command::new(binary);
-    command
+    let mut child = std::process::Command::new(binary)
+        .arg0(arg0)
         .args(args)
         .current_dir(cwd)
+        .env(marker.0, marker.1)
         .stdin(std::process::Stdio::null())
         .stdout(out)
-        .stderr(err);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn()?;
+        .stderr(err)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "starting the worker from {} (run with --foreground to run it in this process)",
+                binary.display()
+            )
+        })?;
     let pid = child.id();
-    // Reap the child if it ends while this process is still running, so it is never left as a zombie that
-    // looks alive. When this process ends first, the child carries on on its own.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(pid)
+    let target = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let failure = loop {
+        // The session is asked first: a worker that made its session and then ended at once (an empty
+        // queue) still started.
+        match target.map(|t| rustix::process::getsid(Some(t))) {
+            Some(Ok(sid)) if sid.as_raw_nonzero().get() as u32 == pid => return Ok(pid),
+            // Another session's leader cannot be asked on some systems; the worker is then past its setsid.
+            Some(Err(rustix::io::Errno::PERM)) => return Ok(pid),
+            _ => {}
+        }
+        if let Some(status) = child.try_wait()? {
+            break format!("the worker ended at once ({status})");
+        }
+        if std::time::Instant::now() >= deadline {
+            break "the worker did not start its own session within 10 seconds".to_string();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!(
+        "{failure}; see {} (run with --foreground to run it in this process)",
+        log.display()
+    )
 }
 
 /// The text `athena --version` shows after the name: the package version, the source commit, and a
