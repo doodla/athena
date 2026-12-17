@@ -23,6 +23,9 @@ pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> R
     show_proposal(&athena, proposal, yes, json)
 }
 
+/// `athena retry <job>`: reads "try again on <job>". The job's original request stays the goal and the
+/// deliverables of the retry. The introspection's proposed request, when the job has one, is a prevention to
+/// add on top of the original request, not a replacement for it; this command carries no proposal text itself.
 pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
     let athena = open(true)?;
     let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;

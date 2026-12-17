@@ -104,6 +104,196 @@ pub fn check_prior_result_and_scope(reading: &Reading, priors: &[&EarlierAttempt
     )
 }
 
+/// Refuses the reading of a retry ("try again on <job>") whose acceptance criteria drop an outcome of the
+/// original request, unless a recorded user correction drops it. The outcomes are the carried
+/// `original_outcomes` of the retried job: the acceptance criteria of its final reading and of the first job
+/// of its retry chain. A reading keeps an outcome when at least half of the outcome's terms ([`outcome_terms`]) occur
+/// in its own acceptance criteria taken together. Only criteria keep an outcome: the summary, assumptions,
+/// deliverables and `out_of_scope` list never do, because listing the earlier work as out of scope is how a
+/// reading drops it. A correction drops an outcome only when one of its sentences holds a drop cue ([`DROP_CUES`])
+/// that is not negated and at least half of the outcome's terms follow the cue in that sentence; the
+/// corrections are the ones given to the retried jobs (`corrections`) and to this retry job
+/// (`retry_corrections`). A reading with no earlier attempt or no carried outcome, one that declines the request
+/// and one that asks a question pass. The refusal names every dropped outcome.
+///
+/// Root cause this removes: the retry brief called the introspection's proposed request "the starting point for
+/// this retry", readers adopted it as the retry's whole scope, and no check compared the reading with the
+/// original request, so a retry whose proposal was narrower than the original request (jobs
+/// 20261108-041939-fqaz and 20261109-075131-e5cg) dropped part of the work without anyone saying so.
+///
+/// The match is text overlap only: no meaning is read, so a reworded criterion that shares fewer than half of
+/// the terms is refused, and a correction that says `drop` about a constraint on the same words can exempt.
+///
+/// This check refuses more readings; the higher refusal rate is intended: expected 5% of newly refused readings,
+/// because only retry readings that drop an original outcome without a user correction are affected. The replay
+/// passes no earlier attempts to the checks (see `check_reading_text`), so it cannot observe this check: the
+/// share is an expectation, not a measurement.
+pub fn check_original_request_kept(
+    reading: &Reading,
+    attempt: Option<&EarlierAttempt>,
+) -> Result<()> {
+    let Some(attempt) = attempt else {
+        return Ok(());
+    };
+    if attempt.original_outcomes.is_empty()
+        || reading.capability.is_none()
+        || reading.question.is_some()
+    {
+        return Ok(());
+    }
+    let kept: BTreeSet<String> = reading
+        .acceptance_criteria
+        .iter()
+        .flat_map(|c| outcome_terms(&c.text))
+        .collect();
+    let corrections: Vec<&str> = attempt
+        .corrections
+        .iter()
+        .chain(&attempt.retry_corrections)
+        .map(String::as_str)
+        .collect();
+    let dropped: Vec<&str> = attempt
+        .original_outcomes
+        .iter()
+        .map(|o| outcome_text(o))
+        .filter(|outcome| {
+            let wanted = outcome_terms(outcome);
+            let covered = wanted.iter().filter(|t| kept.contains(*t)).count();
+            covered < wanted.len().div_ceil(2)
+                && !corrections.iter().any(|c| correction_drops(c, &wanted))
+        })
+        .collect();
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = dropped
+        .iter()
+        .map(|o| format!("\"{}\"", o.chars().take(160).collect::<String>()))
+        .collect();
+    bail!(
+        "the reading was refused because its acceptance criteria drop an outcome of the original request of job {}: {}. \
+         The introspection's proposed request, when the brief has one, is a prevention to add on top of the original \
+         request, not a replacement for it. Add a criterion for each of these outcomes, or have the user correct the \
+         reading with a line that says `drop` and quotes the outcome",
+        attempt.job,
+        named.join("; ")
+    )
+}
+
+/// The words that drop an outcome in a user's correction. `ignore` and `forget` are not here: they state a
+/// constraint (ignore the warnings) as often as they drop work.
+const DROP_CUES: [&[&str]; 7] = [
+    &["drop"],
+    &["skip"],
+    &["leave", "out"],
+    &["leave", "it", "out"],
+    &["not", "needed"],
+    &["no", "longer"],
+    &["out", "of", "scope"],
+];
+
+/// Words of four letters or more that carry no outcome.
+const STOP_TERMS: [&str; 24] = [
+    "that", "this", "with", "from", "have", "each", "into", "when", "which", "will", "must",
+    "also", "than", "then", "they", "them", "does", "only", "what", "there", "their", "should",
+    "would", "every",
+];
+
+/// The terms of `text`: lowercase words of four or more letters or digits (a path gives its segments), minus
+/// [`STOP_TERMS`], each stemmed by dropping one trailing `s` (when the word has more than four letters and
+/// does not end in `ss`) and then one trailing `e` (when more than four letters remain).
+fn outcome_terms(text: &str) -> BTreeSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 && !STOP_TERMS.contains(w))
+        .map(|w| {
+            let mut word = w.to_string();
+            if word.len() > 4 && word.ends_with('s') && !word.ends_with("ss") {
+                word.pop();
+            }
+            if word.len() > 4 && word.ends_with('e') {
+                word.pop();
+            }
+            word
+        })
+        .collect()
+}
+
+/// An outcome as `[kind] text` without the kind.
+fn outcome_text(outcome: &str) -> &str {
+    match outcome.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((_, text)) => text,
+        None => outcome,
+    }
+}
+
+/// The sentences of `text`: it is cut at `;` and line breaks, and after `.`, `!` and `?` that are followed by
+/// white space or the end, so a file name such as `README.md` stays whole.
+fn correction_sentences(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = matches!(c, ';' | '\n')
+            || (matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|n| n.is_whitespace()));
+        if ends {
+            out.push(String::new());
+        } else {
+            out.last_mut().expect("never empty").push(c);
+        }
+    }
+    out
+}
+
+/// Whether the user's `correction` drops the outcome whose terms are `wanted`: one sentence holds a
+/// [`DROP_CUES`] cue that is not negated (the word before it is not `not`, `never` or `without`, and does
+/// not end in `n't`), and at least half of `wanted` occur after the cue in that sentence.
+fn correction_drops(correction: &str, wanted: &BTreeSet<String>) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    let need = wanted.len().div_ceil(2);
+    correction_sentences(correction).iter().any(|sentence| {
+        let words: Vec<String> = sentence
+            .to_lowercase()
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                    .to_string()
+            })
+            .collect();
+        (0..words.len()).any(|at| {
+            let Some(len) = cue_length(&words, at) else {
+                return false;
+            };
+            let negated = at > 0 && {
+                let before = words[at - 1].as_str();
+                matches!(before, "not" | "never" | "without") || before.ends_with("n't")
+            };
+            let after = outcome_terms(&words[at + len..].join(" "));
+            !negated && wanted.iter().filter(|t| after.contains(*t)).count() >= need
+        })
+    })
+}
+
+/// How many words the drop cue starting at `words[at]` takes; `None` when no cue starts there.
+fn cue_length(words: &[String], at: usize) -> Option<usize> {
+    let word = words[at].as_str();
+    if matches!(
+        word,
+        "drop" | "drops" | "dropped" | "dropping" | "skip" | "skips" | "skipped" | "skipping"
+    ) {
+        return Some(1);
+    }
+    DROP_CUES
+        .iter()
+        .filter(|cue| cue.len() > 1)
+        .find(|cue| {
+            words.len() >= at + cue.len()
+                && cue.iter().zip(&words[at..]).all(|(c, w)| *c == w.as_str())
+        })
+        .map(|cue| cue.len())
+}
+
 /// The most files of one earlier job that a refusal names.
 pub(super) const MAX_FILES_NAMED: usize = 5;
 
@@ -536,6 +726,7 @@ pub fn refusing_check(
         reading,
         &continued_jobs(request, attempt, referenced)
     ));
+    step!(check_original_request_kept(reading, attempt));
     step!(check_criteria_evidence(reading));
     step!(check_code_survey(reading));
     step!(check_history_fixture(reading));

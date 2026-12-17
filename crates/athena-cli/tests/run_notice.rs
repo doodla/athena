@@ -125,7 +125,14 @@ fn assert_notice(stderr: &str) {
 
 fn a_failed_job() -> (Fixture, String) {
     let fx = Fixture::new();
+    // The nested fake reader of the retry keeps the one criterion it always writes ("<file> contains the
+    // request"), so the original reading holds a criterion in the same words: a retry keeps what the original
+    // request asked for.
     let idle = Scenario {
+        reading: reading(
+            &[("README.md", "modify")],
+            &[("content", "The note contains the request")],
+        ),
         edits: vec![],
         ..Scenario::default()
     };

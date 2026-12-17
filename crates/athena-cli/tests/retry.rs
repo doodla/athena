@@ -326,9 +326,14 @@ fn a_retry_brief_carries_the_earlier_jobs_files_and_a_reading_that_ignores_them_
     let script: Script = Box::new(move |spec| {
         let mode = *picked.lock().unwrap();
         if spec.role == Role::Reader && mode > 0 {
+            // The retry adds the note and keeps both criteria of the original request.
             let mut r = reading(
                 &[("NOTES.md", "create")],
-                &[("content", "NOTES.md holds a note")],
+                &[
+                    ("content", "NOTES.md holds a note"),
+                    ("content", "README.md ends with a greeting line"),
+                    ("behavior", "the tests still pass"),
+                ],
             );
             r["summary"] = json!(format!("Retry {}: write the note.", job.lock().unwrap()));
             if mode == 2 {
@@ -570,6 +575,179 @@ fn a_job_with_no_introspection_falls_back_to_try_again_on() {
     assert!(brief.contains("> remove the readme"));
     assert!(!brief.contains("# Why it happened"));
     assert!(!brief.contains("Proposed next request"));
+    // The earlier job's request is the goal of every retry, seeded or not.
+    assert!(brief.contains("That request is this retry's goal and deliverables"));
+}
+
+const GREETING: &str = "README.md ends with a greeting line";
+const USAGE: &str = "README.md has a Usage section";
+
+/// Which reading the fake reader returns for a retry (a brief with an earlier attempt); the first read of a
+/// request always gets the scenario's full reading.
+#[derive(Clone, Copy, PartialEq)]
+enum Retry {
+    /// The scenario's own reading: both outcomes of the original request.
+    Full,
+    /// Only the greeting: what a reader that takes the introspection's proposal as the whole scope returns.
+    Narrow,
+    /// A reading on another topic.
+    Other,
+}
+
+/// A script whose first reading covers [`GREETING`] and [`USAGE`], and whose retry readings follow `mode`.
+fn narrowing_script(model: &Model, mode: &Arc<Mutex<Retry>>) -> Script {
+    let inner = Scenario {
+        reading: reading(
+            &[("README.md", "modify")],
+            &[("content", GREETING), ("content", USAGE)],
+        ),
+        edits: vec![("README.md".into(), None)],
+        ..Scenario::default()
+    }
+    .script();
+    let mode = mode.clone();
+    model.script(Box::new(move |spec| {
+        let retry = spec.user_prompt.contains("# Earlier attempt");
+        let criteria: &[(&str, &str)] = match *mode.lock().unwrap() {
+            Retry::Narrow => &[("content", GREETING)],
+            Retry::Other => &[("content", "The changelog lists the release")],
+            Retry::Full => &[],
+        };
+        if spec.role == Role::Reader && retry && !criteria.is_empty() {
+            let narrow = reading(&[("README.md", "modify")], criteria);
+            return FakeTurn::output(naming_earlier_jobs(narrow, &spec.user_prompt));
+        }
+        inner(spec)
+    }))
+}
+
+/// Runs the proposed job; it is rejected and its introspection proposes only the greeting.
+fn run_and_reject(model: &Model, athena: &Athena, job: &str) {
+    model.say_with(|p| {
+        answer(
+            p,
+            "The job removed README.md.",
+            "Nothing stops the deletion.",
+        )
+    });
+    match athena.go(job, AcceptedBy::User, &Lines::default()).unwrap() {
+        GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Rejected),
+        other => panic!("expected a finished job, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_retry_that_drops_an_original_outcome_is_refused_until_covered_or_corrected() {
+    let model = Model::default();
+    let mode = Arc::new(Mutex::new(Retry::Full));
+    let fx = Fixture::new();
+    let athena = fx.athena(narrowing_script(&model, &mode));
+    let first = athena
+        .ask(
+            "add a greeting and a usage section to the readme",
+            &Lines::default(),
+        )
+        .unwrap();
+    let first = first.job.to_string();
+    run_and_reject(&model, &athena, &first);
+
+    // The reader takes the proposal ("add a greeting ...") as the whole scope: both reads drop the usage section.
+    *mode.lock().unwrap() = Retry::Narrow;
+    let (proposal, seeded) = athena.retry(&first, &Lines::default()).unwrap();
+    assert!(seeded);
+    assert!(proposal.reading.is_none());
+    let error = proposal.reader_error.clone().unwrap();
+    assert!(error.contains(USAGE), "{error}");
+    assert!(error.contains("not a replacement"), "{error}");
+    assert!(!error.contains(&format!("\"{GREETING}\"")), "{error}");
+    // The brief labels the proposal a prevention to add, and the original request stays the goal.
+    let brief = model.last_brief();
+    assert!(
+        brief.contains("a prevention to add on top of the original request"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("the starting point for this retry"),
+        "{brief}"
+    );
+    assert!(brief.contains("That request is this retry's goal and deliverables"));
+    assert!(brief.contains("> add a greeting and a usage section to the readme"));
+    let retry_job = proposal.job.to_string();
+
+    // The user drops the usage section: the reading is accepted and the line is recorded as reading 0.
+    let line = "drop the README.md usage section";
+    let corrected = athena.correct(&retry_job, line, &Lines::default()).unwrap();
+    assert!(corrected.reading.is_some(), "{:?}", corrected.reader_error);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let job = &records.jobs[retry_job.as_str()];
+    let recorded = job
+        .corrections
+        .iter()
+        .find(|c| c.n == 0)
+        .expect("reading 0");
+    assert_eq!(recorded.text, line);
+    assert!(
+        records
+            .interventions
+            .iter()
+            .any(|i| i.id == recorded.intervention
+                && i.job.as_ref().map(|j| j.as_str()) == Some(retry_job.as_str())),
+        "{:?}",
+        records.interventions
+    );
+
+    // A later correction of the same job is accepted with the same narrow reading: the recorded line exempts it.
+    let again = athena
+        .correct(&retry_job, "use plain words", &Lines::default())
+        .unwrap();
+    assert!(again.reading.is_some(), "{:?}", again.reader_error);
+
+    // A retry whose reading covers both outcomes is accepted with no correction at all.
+    *mode.lock().unwrap() = Retry::Full;
+    let (both, _) = athena.retry(&first, &Lines::default()).unwrap();
+    assert!(both.reading.is_some(), "{:?}", both.reader_error);
+}
+
+#[test]
+fn a_retry_of_a_narrowed_retry_keeps_and_shows_the_original_outcomes() {
+    let model = Model::default();
+    let mode = Arc::new(Mutex::new(Retry::Full));
+    let fx = Fixture::new();
+    let athena = fx.athena(narrowing_script(&model, &mode));
+    let first = athena
+        .ask(
+            "add a greeting and a usage section to the readme",
+            &Lines::default(),
+        )
+        .unwrap()
+        .job
+        .to_string();
+    run_and_reject(&model, &athena, &first);
+    // The user narrowed the first retry on purpose: the usage section was dropped by a correction.
+    *mode.lock().unwrap() = Retry::Narrow;
+    let (refused, _) = athena.retry(&first, &Lines::default()).unwrap();
+    assert!(refused.reading.is_none());
+    let second = refused.job.to_string();
+    let line = "drop the README.md usage section";
+    let corrected = athena.correct(&second, line, &Lines::default()).unwrap();
+    assert!(corrected.reading.is_some(), "{:?}", corrected.reader_error);
+    run_and_reject(&model, &athena, &second);
+
+    // A retry of the narrowed retry: the brief lists the root's usage outcome that the retried job's own
+    // reading no longer lists, and the narrow reading is accepted through the recorded correction.
+    let (third, _) = athena.retry(&second, &Lines::default()).unwrap();
+    assert!(third.reading.is_some(), "{:?}", third.reader_error);
+    let brief = model.last_brief();
+    assert!(
+        brief.contains("the earlier job's own reading no longer lists"),
+        "{brief}"
+    );
+    assert!(brief.contains(&format!("> [content] {USAGE}")), "{brief}");
+    // A reading on another topic still drops the greeting and is refused.
+    *mode.lock().unwrap() = Retry::Other;
+    let (other, _) = athena.retry(&second, &Lines::default()).unwrap();
+    assert!(other.reading.is_none());
+    assert!(other.reader_error.unwrap().contains(GREETING));
 }
 
 // ---------------------------------------------------------------------------------------------------------

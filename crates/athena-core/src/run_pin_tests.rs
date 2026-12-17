@@ -1903,13 +1903,23 @@ fn a_retry_reading_resting_on_the_producers_report_comes_back_as_a_refusal_not_a
             panic!("expected the job to finish");
         };
         assert_eq!(finished.state, OutcomeState::Rejected);
-        // Now the reader reads the retry with `criterion`; the brief carries the earlier job.
+        // Now the reader reads the retry: it keeps the original criteria and adds `criterion`; the brief
+        // carries the earlier job. A retry that dropped the original criterion would be refused for that.
+        let keep_original = reader_writes(GREP_CRITERION, Arc::new(|_, _| {}));
+        let retry_reads: Tweak = Arc::new(move |spec, turn| {
+            keep_original(spec, turn);
+            if spec.role == Role::Reader && criterion != GREP_CRITERION {
+                let added = json!({ "text": criterion, "kind": "content" });
+                let criteria = &mut turn.structured.as_mut().unwrap()["acceptance_criteria"];
+                criteria.as_array_mut().unwrap().push(added);
+            }
+        });
         let athena = athena_with(
             &dir,
             &state,
             CountingPinner::new(FAKE_SHA),
             Arc::default(),
-            reader_writes(criterion, Arc::new(|_, _| {})),
+            retry_reads,
         );
         let (retry, _) = athena.retry(first.job.as_str(), &Quiet).unwrap();
         assert_eq!(retry.reading.is_some(), accepted, "{criterion}");
