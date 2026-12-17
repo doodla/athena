@@ -29,9 +29,9 @@ pub use planner::{
 pub use reader::{
     CHANGELOG_DEFAULT_PHRASE, CHANGELOG_PATH, CODE_SURVEY_GUIDE, CRITERIA_RULES_HEADING,
     DECISIONS_APPEND_ONLY_PHRASE, DEFAULT_WRITTEN_REASON, ENABLED_ROLES_HEADING, EarlierAttempt,
-    EarlierCase, PRIOR_RESULT_HEADING, READING_RULES, READING_RULES_HEADING,
-    RECORDS_APPEND_ONLY_PHRASE, REFUSAL_HEADING, ReaderInputs, RetryCause, VERDICT_RULE_LINES,
-    reader_brief,
+    EarlierCase, GLOSSARY_HEADING, GlossaryTerm, PRIOR_RESULT_HEADING, READING_RULES,
+    READING_RULES_HEADING, RECORDS_APPEND_ONLY_PHRASE, REFUSAL_HEADING, ReaderInputs, RetryCause,
+    VERDICT_RULE_LINES, reader_brief,
 };
 
 use boundary::{banned_words_section, mirror_check_section};
@@ -4565,6 +4565,7 @@ mod tests {
     fn reader_inputs(r: &Reading) -> ReaderInputs {
         ReaderInputs {
             request: "add a changelog".into(),
+            glossary: vec![],
             earlier_attempt: None,
             referenced_jobs: vec![],
             history: vec![(r.clone(), Some("call it CHANGES.md".into()))],
@@ -4579,6 +4580,112 @@ mod tests {
             refusal: None,
             enabled_roles: vec!["reader".into(), "producer".into(), "verifier".into()],
         }
+    }
+
+    fn glossary_term(name: &str, aliases: &[&str], definition: &str) -> GlossaryTerm {
+        GlossaryTerm {
+            name: name.into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            definition: definition.into(),
+            sources: vec!["BRIEF.md".into(), "D01".into()],
+        }
+    }
+
+    /// A definition longer than 300 characters, so a cut shows: the end of it is `LAST-WORDS-OF-THE-DEFINITION`.
+    fn long_publish_definition() -> String {
+        format!(
+            "To publish is to make a page reachable at its URL, so a reader who opens that address sees it; a file that exists in the \
+             repository is not published. {} LAST-WORDS-OF-THE-DEFINITION",
+            "The page is checked by loading the address. ".repeat(8)
+        )
+    }
+
+    fn glossary_inputs(request: &str) -> ReaderInputs {
+        let mut inputs = reader_inputs(&reading());
+        inputs.request = request.into();
+        inputs.glossary = vec![
+            glossary_term("publish", &["published"], &long_publish_definition()),
+            glossary_term("job", &[], "One unit of work."),
+            glossary_term("Athena", &[], "The strategy role."),
+            glossary_term(
+                "Hermes",
+                &[],
+                "Two things: (1) Hermes Agent. (2) the Orchestration god in the Olympus Pantheon.",
+            ),
+            glossary_term(
+                "product versus system",
+                &["Loop B"],
+                "The system is Olympus.",
+            ),
+        ];
+        inputs
+    }
+
+    #[test]
+    fn the_glossary_shows_the_definition_of_a_term_the_request_uses() {
+        let brief = reader_brief(&glossary_inputs("Publish a first explainer page"));
+        assert!(brief.contains(GLOSSARY_HEADING), "{brief}");
+        let definition = long_publish_definition();
+        let flat = definition.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(definition.chars().count() > 300);
+        assert!(brief.contains(&flat), "{brief}");
+        assert!(brief.contains("LAST-WORDS-OF-THE-DEFINITION (sources: BRIEF.md, D01)"));
+        assert!(brief.contains("- publish (also: published): "));
+        // The terms the request does not use are not shown.
+        assert!(!brief.contains("One unit of work."));
+        // The section follows the request and comes before the rest.
+        let at = brief.find(GLOSSARY_HEADING).unwrap();
+        assert!(brief.find("# Request (verbatim)").unwrap() < at);
+        assert!(at < brief.find(READING_RULES_HEADING).unwrap());
+    }
+
+    #[test]
+    fn the_glossary_section_is_absent_when_the_request_uses_no_defined_term() {
+        let with_glossary = reader_brief(&glossary_inputs("add a changelog"));
+        assert!(!with_glossary.contains(GLOSSARY_HEADING), "{with_glossary}");
+        let mut empty = glossary_inputs("add a changelog");
+        empty.glossary = vec![];
+        assert_eq!(with_glossary, reader_brief(&empty));
+    }
+
+    #[test]
+    fn the_glossary_shows_both_senses_of_a_term_with_two_meanings() {
+        let brief = reader_brief(&glossary_inputs(
+            "Should Athena keep an ontology? Hermes Agent and Athena are compared.",
+        ));
+        assert!(brief.contains("(1) Hermes Agent."), "{brief}");
+        assert!(
+            brief.contains("(2) the Orchestration god in the Olympus Pantheon."),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn the_glossary_matches_whole_words_aliases_and_phrases_only() {
+        let shown = |request: &str, line: &str| {
+            let brief = reader_brief(&glossary_inputs(request));
+            brief.contains(&format!("\n> - {line}"))
+        };
+        assert!(shown("This landed. Athena is meant.", "Athena: "));
+        assert!(shown("the jobs that ran", "job: "));
+        assert!(shown("Hermes's role", "Hermes: "));
+        assert!(shown("Hermes\u{2019}s role", "Hermes: "));
+        assert!(shown("Name it 'publish' in the file", "publish"));
+        assert!(shown("- publish the site", "publish"));
+        assert!(shown("1. Publish the site", "publish"));
+        assert!(shown("Is it published yet?", "publish (also: published)"));
+        assert!(shown(
+            "the product\nversus   system split",
+            "product versus system"
+        ));
+        assert!(shown("a Loop B fix", "product versus system"));
+        // Inside another word, or only a job id: no match.
+        assert!(!shown("see hermeshub", "Hermes"));
+        assert!(!shown("a jobless week", "job"));
+        assert!(!shown("publishing it", "publish"));
+        assert!(!shown("Loop Bx", "product versus system"));
+        let brief = reader_brief(&glossary_inputs("Try again on 20261017-173508-0wtc please"));
+        assert!(!brief.contains(GLOSSARY_HEADING), "{brief}");
     }
 
     fn enabled_roles_section(brief: &str) -> &str {
