@@ -34,6 +34,12 @@ pub struct CallSite {
     /// for a call outside any function, such as in a `const` or a `static`. Root cause: without it the
     /// planner saw call sites and not the function containing them, so mode paths were skipped.
     pub in_function: Option<String>,
+    /// The callers of the enclosing function, one level up, each with an empty list of its own. Root cause:
+    /// the brief showed first-level callers only, so a path such as `[parallel] max_concurrency` into
+    /// `drain_concurrent` into landing stayed hidden behind the wrapper. A name search: false hits possible.
+    pub reached_from: Vec<CallSite>,
+    /// How many callers of the enclosing function were cut from `reached_from`.
+    pub reached_from_more: usize,
 }
 
 /// One function declared in a deliverable and where else it is called (see [`CallSite`] for the root cause).
@@ -298,6 +304,38 @@ fn callers_section(out: &mut String, list: &CallerList) {
                 let _ = write!(sites, " (+{} more)", f.elsewhere - f.sites.len());
             }
             let _ = writeln!(out, "  - `{}` (line {}): {sites}", f.function, f.line);
+            for s in f.sites.iter().filter(|s| !s.reached_from.is_empty()) {
+                let mut line = format!(
+                    "    {}:{}{}:",
+                    s.path,
+                    s.line,
+                    s.in_function
+                        .as_ref()
+                        .map(|name| format!(" in {name}"))
+                        .unwrap_or_default()
+                );
+                let reached: Vec<String> = s
+                    .reached_from
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            " reached from {}:{}{}{}",
+                            r.path,
+                            r.line,
+                            r.in_function
+                                .as_ref()
+                                .map(|name| format!(" in {name}"))
+                                .unwrap_or_default(),
+                            if r.test { " (test)" } else { "" }
+                        )
+                    })
+                    .collect();
+                line.push_str(&reached.join(","));
+                if s.reached_from_more > 0 {
+                    let _ = write!(line, " (+{} more)", s.reached_from_more);
+                }
+                let _ = writeln!(out, "{line}");
+            }
         }
         if called.len() > CALLERS_SHOWN {
             let _ = writeln!(
