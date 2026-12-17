@@ -10,9 +10,9 @@ use crate::land::{Dispatched, Plan, plan};
 use crate::pin::{is_full_sha, mount};
 use crate::reading::{
     BinaryChecker, NO_HISTORY_REASON, Proposal, ReadingChecker, ReplayCheckers, ReplayRun,
-    ReserveStage, SCOPE_REASON_PREFIX, TreeRetrySeed, planning_resume_seed, replay, replay_cases,
-    replay_declaration_of, replay_limit_percent, resumable_job, retried_job, retry_findings,
-    same_scope, touches_reading_rules, tree_retry_seed,
+    ReserveStage, SCOPE_REASON_PREFIX, TreeRetrySeed, earlier_misread, planning_resume_seed,
+    replay, replay_cases, replay_declaration_of, replay_limit_percent, resumable_job, retried_job,
+    retry_findings, same_scope, stopped_as_misread, touches_reading_rules, tree_retry_seed,
 };
 use crate::scoring::{self, Happened, score, totals};
 use crate::state::{NoStages, ResumeMark, ResumeStage, Stage, StageSink};
@@ -464,6 +464,11 @@ impl Athena {
             self.note_finished(finished.state, ui);
             // The line watcher records a flag or a pause for the line; it never changes the result.
             self.watch_line(&finished.job, ui);
+            // A misread verdict is not the end of the request: it is read again once, as a retry job
+            // (`read_again_after_misread`), after this job's closing commit and hooks.
+            if finished.state == OutcomeState::Failed {
+                return self.read_again_after_misread(finished.clone(), accepted_by, ui, stages);
+            }
         }
         Ok(result)
     }
@@ -1460,10 +1465,27 @@ impl Athena {
                 findings: s.findings,
                 resumed_from: Some(s.job),
             });
-            let Some(section) =
-                self.plan_round(&ctx, &accepted, &check_views, &mut closing, seed)?
-            else {
-                return self.close_dispatched(&ctx, closing);
+            let section = match self.plan_round(
+                &ctx,
+                &accepted,
+                &check_views,
+                &mut closing,
+                seed,
+            )? {
+                planning::Planned::Accepted(section) => section,
+                planning::Planned::Stopped => return self.close_dispatched(&ctx, closing),
+                planning::Planned::Misread { stop_text } => {
+                    // The job closes as it always did on a misread. The run then reads the request again once
+                    // (`read_again_after_misread`); a job that is itself that reread says so in its stop text.
+                    let text = match earlier_misread(records, &job) {
+                        Some(prev) => format!(
+                            "{stop_text} The reading was already re-read once: job {prev} read this request again after a misread verdict."
+                        ),
+                        None => stop_text,
+                    };
+                    self.stop_planning(&ctx, &mut closing, &text);
+                    return self.close_dispatched(&ctx, closing);
+                }
             };
             producer_prompt = producer_prompt_with_plan(&producer_prompt, &section);
             let spent = ctx.spent(&closing);

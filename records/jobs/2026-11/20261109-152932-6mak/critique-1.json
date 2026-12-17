@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-152932-6mak",
+  "round": 1,
+  "at": "2026-12-17T16:23:48.881849761Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/tests/refusal_corpus.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/tests/refusal_corpus.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-context/src/briefs.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-context/src/briefs.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The automatic re-read after a misread verdict is a 'try again on' retry, and the new check would force it to keep the criteria of the misread reading.",
+      "evidence": "In pin.rs:188, `read_again_after_misread` calls `self.retry(stopped.job.as_str(), ui)`. That builds the 'try again on <job>' request and `carry(job)` puts the misread job's final-reading criteria into `reading_criteria` (retry.rs:826-855). The critic stopped that job because its reading misread the request (`stopped_as_misread`), so the correct re-read must drop or replace those criteria. The new step refuses that unless a user correction drops each one, and this path is automatic with no user correction. The re-read is refused, then refused again, and the one allowed re-read is wasted. Neither the plan's exits list nor its dependents mention this path. Fix: Skip `check_original_request_kept` when the retried job stopped as a misread, for example with a flag on `EarlierAttempt` set in `earlier_attempt_with` from `stopped_as_misread(job)`. Alternatively, take the outcomes from the last reading that was not judged a misread. Add a unit or corpus case where a misread job's retry drops its criteria and is accepted, and list `read_again_after_misread` (pin.rs:161) in the dependents with a test.",
+      "location": "Decision 1 / Decision 6 / Dependents; crates/athena-core/src/run/pin.rs:161-205, crates/athena-core/src/reading/retry.rs:622-641, crates/athena-core/src/run/mod.rs:1477-1487",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "After a retry reading is refused twice, `athena correct` drops the user's line, so the correction the plan relies on never reaches the check.",
+      "evidence": "When both reads are refused, `read_for` returns no reading and `first_reading` stores none (reading.rs:1242-1244). The job is then `Proposed` (store.rs:154-160), so `correct` is allowed. But it writes a Correction record only `if let Some(previous) = job.latest_reading()` (1374). It also builds `history` from `job.readings`, which is empty (1427-1431). The new line therefore appears neither in `records.jobs[job].corrections` nor in `history`, `retry_corrections` stays empty, and the narrow reading is refused again. The planned cli test (step 10) corrects only after the full reading was accepted, so it never exercises the real refused-then-correct path. Fix: Make `correct` carry the line when the job has no reading: record it with n = 0 and include it in `retry_corrections`, or pass it to `read_for` as a correction. Add a cli test step in which the reader returns the narrow reading twice (so the retry has no reading), then `correct` with 'drop the skills work' lets the narrow reading through. Otherwise, state in the refusal text and the CHANGELOG how the user can drop the outcome, and test that route.",
+      "location": "Decision 4 / Step 7 / Demonstration 4 (cli test); crates/athena-core/src/reading.rs:1242-1244, 1374-1431; crates/athena-core/src/store.rs:154-160",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Common words count as drop cues, and corrections that shaped the earlier job's final reading can exempt the outcomes that reading kept, so the observed failure can still pass.",
+      "evidence": "The cue list includes 'only', 'do not' and 'instead', which appear in most constraint corrections, for example 'only touch skills/x.md; do not change README'. `attempt.corrections` are the user's corrections to the retried job's own readings, and its chain's (retry.rs:64-79, 850). Each one came before the final reading whose criteria are the outcomes, so none can have dropped those criteria. A correction like the one above names the skill terms and holds 'only', so it would exempt the skill criterion. A job-fqaz-style formatting-only reading would then be accepted. Case (f) of demonstration 4 tests only a correction with no cue at all. Fix: Use explicit drop verbs only (drop, remove, skip, leave out, not needed, no longer), and require the cue in the same sentence as the outcome's terms. Count only corrections recorded after the retried job's final reading or on the retry job itself. Add a refusing case in which an earlier constraint correction with 'only' / 'do not' mentions the outcome.",
+      "location": "Decision 4 / Step 4 (drop cue list and correction sources)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A retry of a narrowed retry checks only the narrowed criteria, which is the observed failure repeated one step later.",
+      "evidence": "Both jobs in the request (20261108-041939-fqaz, 20261109-075131-e5cg) are narrowed retries. 'try again on' either of them carries only that job's own narrowed `reading_criteria`, while `attempt.request` is already the chain's original text. `earlier_jobs(records, job)` is already called in `earlier_attempt_with`. Fix: Also carry the final-reading criteria of `earlier.last()`, the original job, as outcomes, or record the gap as an explicit follow-up in the change description, not only in the CHANGELOG limits.",
+      "location": "Risks (retry of a retry); crates/athena-core/src/reading/retry.rs:63-79",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Some callers of `Athena::retry` and their tests are not named in the dependents list.",
+      "evidence": "`self.athena.retry` is called in production at crates/athena-cli/src/drain.rs:5115 (`ReadOf::Retry`), and in tests at crates/athena-core/src/scope_guard.rs:1938-2512, crates/athena-core/src/run/mod.rs:3188/3253, and crates/athena-cli/tests/job_plan.rs. None of these is listed. Fixtures whose retry reading differs from the original may now be refused. `cargo test --locked` covers them, but by name only partly. Fix: Add these callers to the dependents list. Add the drain read-of-retry path, and say how a refused retry read behaves there.",
+      "location": "Dependents (readings of retries in existing integration tests)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Other user-facing text still describes the retry as seeded by the proposed next request.",
+      "evidence": "README.md:81 says 'Try ... again from its introspection record (proposed next request, ...)'. main.rs:54 help text and README.md:66 describe the same seed. The plan relabels only doc comments in retry.rs, reading.rs and commands.rs. Fix: Relabel README.md and the `retry` help text in main.rs in the same way, or record why they are left as they are.",
+      "location": "Criterion 2 / Files; README.md:66, README.md:81, crates/athena-cli/src/main.rs:54",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. Its design is mostly sound: a separate `step!` keeps 'Follow up on' readings out of the new rule, the wording lives in reader.rs, and the corpus and declared-share tests follow existing patterns. I checked the files and lines it cites (checks.rs:33/521-553, retry.rs:84-111/857, reader.rs:40/81-96, reading.rs:737/1341/4776, refusal_corpus.rs:96/288/3292/3719) and they exist as described. Three major problems remain. (1) The automatic re-read after a misread verdict is itself a 'try again on' retry (pin.rs:161-205). Its carried criteria are those of the reading the critic judged a misread, so the new check would force the re-read to keep them, and no user correction is possible on that path. (2) The rescue path the plan depends on does not exist where it matters. When both reads of a retry are refused, no reading is stored. `athena correct` then writes no Correction record and passes the line nowhere (reading.rs:1374-1431), so the user's 'drop the skills work' is lost and the retry is refused again. The planned cli test only corrects after an accepted reading. (3) The drop-cue list includes common constraint words ('only', 'do not', 'instead'). It also checks `attempt.corrections`, which came before the retried job's final reading and shaped it. Together these let an ordinary earlier correction exempt the very outcome the job 20261108-041939-fqaz retry dropped. Minor points: a retry of a narrowed retry checks only the narrowed criteria; some retry callers and tests are missing from the dependents list; README and help text still describe the proposal as the seed."
+}

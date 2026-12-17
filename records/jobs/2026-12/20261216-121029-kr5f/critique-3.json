@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-121029-kr5f",
+  "round": 3,
+  "at": "2026-12-17T13:56:34.589646354Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/retry.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/retry.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The drain's 'needs accepting' text for a handed-back second job still says the request was read again 'after a configuration change' and points to `athena go {job}` with the first job's id, which is now closed.",
+      "evidence": "drain.rs:5178-5185 builds the Reread reason as 'the request was read again after a configuration change ... the reading needs accepting (`athena go {job}`)', with `job` being the first job. After the change that job is closed Failed, and `go_job` bails 'job {id} is already closed' (mod.rs:538). The plan only appends the 'was made from' suffix in Steps::run and names the second job in run_job's note; the misleading cause and the command hint stay. Fix: In Steps::run, build the Reread reason from `p.job` (the second job) with wording for the misread case when `p.job != job`, so the hint reads `athena go <J2>`. Assert it in the RealSteps test of criterion 8(c).",
+      "location": "Decision 5 / Step 6 (Reread arm of the real Steps::run); Decision 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A handed-back or held second job is picked up in the next wave of the same drain run, not on 'the next drain pass'.",
+      "evidence": "run_waves rebuilds the queue after each wave (drain.rs:3556-3561: `steps.queue()`, then `d.prepare`). batches_for filters only ids in `st.tried` (drain.rs:3535, 3550), which holds the item ids of earlier waves. The second job is a new id, on channel 'cli' and listed by queued_work (drain.rs:4990). So it is run with Flag in the next wave of the same run, and a second job held for disk or slot is retried there too. Fix: Correct the claim to 'the next wave of the same drain run' in the decision, risk, open question and CHANGELOG. If that is not wanted, add the second job's id to the drain's tried set when Run.job names it, and test it.",
+      "location": "Decision 4, Dependents 'A Proposed J2 left by the Reread outcome', Risk 2, Open question 2, Step 9 (CHANGELOG)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The three files outside the deliverables are needed by the design and are already declared as scope additions; weighed as minor.",
+      "evidence": "earlier_jobs is pub(super) (retry.rs:588). run_job returns the `job` it was given in RunStep::Passed and RunStep::Failed (drain.rs:1908, 1959-1960), so without Run.job the drain would land the closed first job. Fix: Keep them, and name them in the change description as scope additions, as the plan already does.",
+      "location": "Athena findings 1-3 (crates/athena-core/src/reading/retry.rs, crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A misread anywhere earlier in a retry chain blocks re-reads for every later retry in that chain, including a hand-made `athena retry` long afterwards.",
+      "evidence": "earlier_jobs walks back up to MAX_RETRY_DEPTH = 16 links (retry.rs:583-613). This matches the reading's 'one per job' only if 'job' means the whole line of work. Fix: State in the decision and the CHANGELOG that the limit is one re-read per retry chain, so a later misread with no re-read is not a surprise.",
+      "location": "Decision 3 (earlier_misread walks the whole retry chain)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves the one major finding from round 2. The new tests no longer count reader calls by role alone: a test-only wrapper records each call's role, spec.job and whether its system prompt starts with 'You write one introspection' (introspect.rs:1240; AgentInvocation has job and system_prompt, athena-agent lib.rs:56-64). The counts for criteria 1-3 and the hook dependent are restated with introspection included. Round 2's minor findings are addressed too. Moving the re-read into go_with_stages, after the existing hooks (mod.rs:455-468), keeps each job's hooks to one run, and the first job's lock (a local at mod.rs:485) is dropped before the second job starts. The exit table now correctly leaves a held second job Proposed, and the drain finds it through misread_successor over retries_by_job (retry.rs:246-268). I checked the claims the design rests on. end_round's misread branch is at planning.rs:867-871, with the critique stored first (854-855). request_reading_mismatch is set only for a real misread (planning.rs:806-811), and stop_planning adds the stop prefix (planning.rs:388). retry and ask are at reading.rs:1279-1338 and 951-975, with the kill-switch check at 953. The critic's explanation reaches the new reader through carry's outcome line (retry.rs:775-780). planning_resume_seed gives no seed for a misread (retry.rs:539-550). The same-scope rule is at mod.rs:1143-1150, and the drain's Steps::run arms are at drain.rs:5158-5211. The demonstrations drive Athena::go and the real RealSteps::run on committed records, and each would fail without the change. The existing misread-stop tests (tests.rs:2254-2296, job_plan.rs:637-666) are listed as dependents. Remaining findings are minor. The drain's Reread hint still says 'configuration change' and names the closed first job. A handed-back second job is picked up in the next wave of the same drain run, not on the next pass. Athena's three out-of-deliverables files are needed and declared. Verdict: accept."
+}

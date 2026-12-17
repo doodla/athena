@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-200532-jxq8",
+  "round": 1,
+  "at": "2026-12-17T19:49:46.384880067Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "docs/system-facts.md is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/system-facts.md",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The denial only covers the flag the model sets in the tool call. Background runs that Claude Code starts by itself are not covered, and the plan does not say so.",
+      "evidence": "The PreToolUse hook sees only the tool_input the model sends (hooks.rs:62-67). The plan claims the Bash flag is 'the only open path', but nothing in the snapshot shows whether Claude Code can move a running command to the background after BASH_DEFAULT_TIMEOUT_MS (set in env.rs:81-88) without a new tool call. env.rs already uses Claude Code environment switches as a second layer, for example CLAUDE_CODE_DISABLE_AUTO_MEMORY at env.rs:80. This is an assumption I could not check from the repository. Fix: Keep the scope as requested. In the CHANGELOG limits, say that the hook denies only a model-set run_in_background, and that background runs Claude Code starts by itself, if any, are not covered.",
+      "location": "Plan, Decision 1 and Risks; crates/athena-agent/src/env.rs:80-88",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The verifier headroom is used up exactly, so the 'verifier line stays 1264' claim depends on byte-level separator details.",
+      "evidence": "1241 tokens means 3721-3723 bytes. Adding 68 bytes gives 3789-3791 bytes, which is ⌈/3⌉ = 1263-1264. Any extra byte (a doubled blank line, or a compose separator the plan did not count) would make it 1265 and change the recorded verifier maximum. Step 4 and the Risks section already fall back to the budgets test's message, so the plan still works. Fix: In step 3, append exactly a blank line, the 66-byte line and one newline, with no trailing blank line. Keep step 4's rule: update both facts lines from the budgets test output if they differ.",
+      "location": "Plan, Decision 2 and Dependents (verifier set sizes)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan matches the request and the accepted reading. I checked its main claims in the snapshot (read, not run). evaluate() is at policy.rs:90, and its Bash arm (145-151) reads only `command` before calling check_bash, so the flag is never checked today. hooks.rs:62-67 passes tool_input to evaluate() unchanged. Every caller of athena_agent::policy::evaluate is in the dependents list: hooks.rs:67, admission.rs:227 and records_criteria.rs:523 (a Read call). The other `evaluate(` hits are different functions with the same name. The test helpers policy(), bash() and snapshot() exist at policy.rs:992-1035. `cargo test` is allowed by listed_git_and_cargo_commands_are_allowed, so the new Deny assertion would fail without the check. The budget reasoning is right. computed_rows takes the strict `>` maximum across capabilities (budgets.rs:59-60). Within ⌈bytes/3⌉, 68 extra bytes add at most 23 tokens, so the change verifier set rises from 1241 to at most 1264 and the recorded verifier line stays the same. The producer line must move, and step 4 reads the exact value from the test's failure message instead of guessing it. The new verifier line has a negator in one clause, and its other clause matches no VERDICT_RULES pattern (verify.rs:1380-1421), so the shipped-prompt conflict test still passes. The CHANGELOG checks in refusal_corpus.rs use contains, and the only negative checks are the two phrases the plan avoids. The edit to docs/system-facts.md outside the deliverables is already Athena's own minor finding, and a required test forces it. I found no blocker or major problem. Two minor points remain: the denial only covers the flag the model sets itself, and the CHANGELOG should state that limit."
+}

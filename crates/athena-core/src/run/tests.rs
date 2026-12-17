@@ -2250,38 +2250,149 @@ mod produce_and_verify_order_tests {
         }
     }
 
+    /// What the recording script saw of one invocation.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        role: Role,
+        job: String,
+        /// True for an introspection, which the fake driver cannot tell from a reading by role.
+        introspection: bool,
+        prompt: String,
+    }
+
+    type SeenCalls = Arc<Mutex<Vec<Seen>>>;
+
+    /// `inner` with every invocation recorded first. It only records; every answer comes from `inner`.
+    fn recording(inner: athena_agent::fake::Script, seen: SeenCalls) -> athena_agent::fake::Script {
+        Box::new(move |spec: &AgentInvocation| {
+            seen.lock().unwrap().push(Seen {
+                role: spec.role,
+                job: spec.job.clone(),
+                introspection: spec
+                    .system_prompt
+                    .starts_with("You write one introspection"),
+                prompt: spec.user_prompt.clone(),
+            });
+            inner(spec)
+        })
+    }
+
+    /// The calls of `role` that are not introspections (a reading is a `Reader` call that is not one).
+    fn of_role(seen: &[Seen], role: Role) -> Vec<&Seen> {
+        seen.iter()
+            .filter(|s| s.role == role && !s.introspection)
+            .collect()
+    }
+
+    fn introspections(seen: &[Seen]) -> Vec<&Seen> {
+        seen.iter().filter(|s| s.introspection).collect()
+    }
+
+    const MISREAD_HOW: &str = "It reads the request as a refactor";
+
+    /// `inner` where a reading of a retry names the job it retries in its summary, as the reading rules
+    /// require (`check_prior_result_and_scope`). The first reading call is the retried job's own.
+    fn naming_the_retried_job(inner: athena_agent::fake::Script) -> athena_agent::fake::Script {
+        let first: Mutex<Option<String>> = Mutex::new(None);
+        Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Reader
+                && !spec
+                    .system_prompt
+                    .starts_with("You write one introspection")
+                && let Some(reading) = turn.structured.as_mut()
+            {
+                let mut first = first.lock().unwrap();
+                match first.as_deref() {
+                    None => *first = Some(spec.job.clone()),
+                    Some(earlier) if earlier != spec.job => {
+                        reading["summary"] = json!(format!(
+                            "Describe the demo in README.md, as job {earlier} set out to; its result is addressed."
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            turn
+        })
+    }
+
+    /// An Athena over a planned repository whose critic answers from `critic`, with every call recorded.
+    fn recorded_planning(
+        repo: &tempfile::TempDir,
+        state: &tempfile::TempDir,
+        critic: Vec<serde_json::Value>,
+    ) -> (Athena, SeenCalls) {
+        let seen = SeenCalls::default();
+        let script = recording(
+            naming_the_retried_job(planning_script(vec![good_plan()], critic, Calls::default())),
+            seen.clone(),
+        );
+        let athena = athena_with(
+            repo,
+            state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        (athena, seen)
+    }
+
+    /// Asks, then goes with this caller; returns the first job and what `go` returned.
+    fn go_as(athena: &Athena, accepted_by: AcceptedBy, ui: &dyn Ui) -> (JobId, GoResult) {
+        let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+        let result = athena.go(proposal.job.as_str(), accepted_by, ui).unwrap();
+        (proposal.job, result)
+    }
+
+    fn finished_of(result: GoResult) -> Box<Finished> {
+        match result {
+            GoResult::Finished(f) => f,
+            other => panic!("expected the job to finish: {other:?}"),
+        }
+    }
+
+    /// Runs a job whose critic misreads in every pass, for a flag caller: the first job is stopped, the
+    /// request is read again once, and the second job is stopped too.
+    fn run_misread_twice(
+        reason: serde_json::Value,
+    ) -> (JobId, Box<Finished>, Vec<Seen>, crate::store::Records) {
+        let repo = repo_with_planning(3);
+        let state = tempfile::tempdir().unwrap();
+        let (athena, seen) =
+            recorded_planning(&repo, &state, vec![critique_with_misread(true, reason)]);
+        let (first, result) = go_as(&athena, AcceptedBy::Flag, &Quiet);
+        let finished = finished_of(result);
+        let seen = seen.lock().unwrap().clone();
+        (first, finished, seen, records_of(&athena))
+    }
+
     #[test]
     fn a_true_request_misread_stops_planning() {
-        let repo = repo_with_planning(3);
-        let (finished, calls, critiques) = run_planned_with_critiques(
-            &repo,
-            vec![critique_with_misread(
-                true,
-                json!("It reads the request as a refactor"),
-            )],
-        );
+        let (first, finished, seen, records) = run_misread_twice(json!(MISREAD_HOW));
         assert_eq!(finished.state, OutcomeState::Failed);
+        assert_ne!(finished.job, first, "the job that stopped is the reread");
         assert!(
-            finished.reason.contains(
-                "the critic judged that the reading misread the request: It reads the request as a refactor"
-            ),
+            finished.reason.contains(&format!(
+                "the critic judged that the reading misread the request: {MISREAD_HOW}"
+            )),
             "{}",
             finished.reason
         );
-        assert!(prompts_of(&calls, Role::Producer).is_empty());
+        assert!(of_role(&seen, Role::Producer).is_empty());
+        let critiques = &records.jobs[finished.job.as_str()].critiques;
         assert_eq!(critiques.len(), 1);
         assert_eq!(
             critiques[0].request_reading_mismatch.as_deref(),
-            Some("It reads the request as a refactor")
+            Some(MISREAD_HOW)
         );
     }
 
     #[test]
     fn a_true_request_misread_with_no_reason_stops_planning_with_a_fixed_explanation() {
-        let repo = repo_with_planning(3);
-        let (finished, _, critiques) =
-            run_planned_with_critiques(&repo, vec![critique_with_misread(true, json!(null))]);
+        let (first, finished, _, records) = run_misread_twice(json!(null));
         assert_eq!(finished.state, OutcomeState::Failed);
+        assert_ne!(finished.job, first);
         assert!(
             finished
                 .reason
@@ -2290,9 +2401,363 @@ mod produce_and_verify_order_tests {
             finished.reason
         );
         assert_eq!(
-            critiques[0].request_reading_mismatch.as_deref(),
+            records.jobs[finished.job.as_str()].critiques[0]
+                .request_reading_mismatch
+                .as_deref(),
             Some("no explanation given")
         );
+    }
+
+    /// A misread verdict does not end the request. The job is closed as it always was, the request is read
+    /// again with the critic's explanation in the reader's brief, and the new job plans and runs.
+    #[test]
+    fn a_misread_verdict_reads_the_request_again_and_carries_on() {
+        let repo = repo_with_planning(3);
+        let state = tempfile::tempdir().unwrap();
+        let (athena, seen) = recorded_planning(
+            &repo,
+            &state,
+            vec![
+                critique_with_misread(true, json!(MISREAD_HOW)),
+                critique_with_misread(false, json!(null)),
+            ],
+        );
+        let (first, result) = go_as(&athena, AcceptedBy::Flag, &Quiet);
+        let finished = finished_of(result);
+        assert_ne!(finished.job, first, "the reread runs as its own job");
+        assert_eq!(finished.state, OutcomeState::Landed, "{}", finished.reason);
+        assert!(!finished.reason.contains("misread"), "{}", finished.reason);
+
+        let records = records_of(&athena);
+        assert_eq!(records.jobs.len(), 2, "the first job and one reread");
+        let stopped = &records.jobs[first.as_str()];
+        let outcome = stopped.outcome.as_ref().unwrap();
+        assert_eq!(outcome.state, OutcomeState::Failed);
+        assert!(
+            outcome
+                .reason
+                .starts_with(athena_data::records::PLANNING_STOPPED_PREFIX),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            outcome.reason.contains(&format!(
+                "the critic judged that the reading misread the request: {MISREAD_HOW}"
+            )),
+            "{}",
+            outcome.reason
+        );
+        assert!(
+            !outcome.reason.contains("already re-read"),
+            "the first stop does not say it was re-read: {}",
+            outcome.reason
+        );
+        assert_eq!(stopped.readings.len(), 1);
+        assert_eq!(stopped.critiques.len(), 1);
+        assert!(stopped.critiques[0].request_reading_mismatch.is_some());
+        let again = &records.jobs[finished.job.as_str()];
+        assert_eq!(
+            again.request.as_ref().unwrap().text,
+            format!("try again on {first}")
+        );
+        assert_eq!(again.readings.len(), 1);
+        assert_eq!(again.plans.len(), 1);
+        assert_eq!(again.critiques.len(), 1);
+
+        let seen = seen.lock().unwrap().clone();
+        let readings = of_role(&seen, Role::Reader);
+        assert_eq!(readings.len(), 2, "the reader ran a second time");
+        assert_eq!(readings[0].job, first.as_str());
+        assert_eq!(readings[1].job, finished.job.as_str());
+        assert!(
+            readings[1].prompt.contains(MISREAD_HOW),
+            "the critic's explanation is in the reader's brief: {}",
+            readings[1].prompt
+        );
+        assert!(!readings[0].prompt.contains(MISREAD_HOW));
+        let notes = introspections(&seen);
+        assert_eq!(notes.len(), 1, "only the stopped job is introspected");
+        assert_eq!(notes[0].job, first.as_str());
+        assert_eq!(of_role(&seen, Role::Planner).len(), 2);
+        assert_eq!(of_role(&seen, Role::Critic).len(), 2);
+        let producers = of_role(&seen, Role::Producer);
+        assert!(!producers.is_empty(), "the reread reaches the producer");
+        assert!(producers.iter().all(|s| s.job == finished.job.as_str()));
+    }
+
+    /// A second misread stops the job after one reread, and the stop says so.
+    #[test]
+    fn a_second_misread_stops_the_job_after_one_reread() {
+        let (first, finished, seen, records) = run_misread_twice(json!(MISREAD_HOW));
+        assert_eq!(finished.state, OutcomeState::Failed);
+        assert!(
+            finished.reason.contains(&format!(
+                "the critic judged that the reading misread the request: {MISREAD_HOW}"
+            )),
+            "{}",
+            finished.reason
+        );
+        assert!(
+            finished.reason.contains("already re-read once"),
+            "{}",
+            finished.reason
+        );
+        assert!(
+            finished.reason.contains(first.as_str()),
+            "{}",
+            finished.reason
+        );
+        let stopped = records.jobs[first.as_str()].outcome.as_ref().unwrap();
+        assert!(
+            !stopped.reason.contains("already re-read"),
+            "{}",
+            stopped.reason
+        );
+        assert_eq!(records.jobs.len(), 2, "no third job");
+        assert_eq!(of_role(&seen, Role::Reader).len(), 2);
+        assert_eq!(
+            introspections(&seen).len(),
+            2,
+            "each failed job is introspected"
+        );
+        assert_eq!(of_role(&seen, Role::Planner).len(), 2);
+        assert_eq!(of_role(&seen, Role::Critic).len(), 2);
+        assert!(of_role(&seen, Role::Producer).is_empty());
+        assert!(of_role(&seen, Role::Verifier).is_empty());
+        for job in records.jobs.values() {
+            assert_eq!(job.critiques.len(), 1);
+            assert!(job.critiques[0].request_reading_mismatch.is_some());
+        }
+    }
+
+    /// Only the misread verdict reads the request again.
+    #[test]
+    fn an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time() {
+        let reject = json!({
+            "verdict": "reject",
+            "findings": [{
+                "severity": "blocker",
+                "summary": "The plan cannot work",
+                "location": "approach",
+                "evidence": "It changes the wrong file.",
+                "fix": "Start again."
+            }],
+            "request_misread": false,
+            "request_misread_reason": null,
+            "summary": "Rejected."
+        });
+        for (critic, why, planner_calls) in [
+            (vec![reject], "the critic rejected the plan", 1),
+            (
+                vec![revising_critique()],
+                athena_data::records::PLANNING_CAP_REASON,
+                3,
+            ),
+        ] {
+            let repo = repo_with_planning(3);
+            let state = tempfile::tempdir().unwrap();
+            let (athena, seen) = recorded_planning(&repo, &state, critic);
+            let (first, result) = go_as(&athena, AcceptedBy::Flag, &Quiet);
+            let finished = finished_of(result);
+            assert_eq!(finished.job, first);
+            assert_eq!(finished.state, OutcomeState::Failed);
+            assert!(finished.reason.contains(why), "{}", finished.reason);
+            assert!(!finished.reason.contains("already re-read"));
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(of_role(&seen, Role::Reader).len(), 1, "no second reading");
+            assert_eq!(introspections(&seen).len(), 1);
+            assert_eq!(of_role(&seen, Role::Planner).len(), planner_calls);
+            assert_eq!(of_role(&seen, Role::Critic).len(), planner_calls);
+            assert_eq!(records_of(&athena).jobs.len(), 1);
+        }
+    }
+
+    /// A user who runs `go` is shown the new reading before it runs.
+    #[test]
+    fn a_misread_for_a_user_caller_hands_the_new_reading_back() {
+        let repo = repo_with_planning(3);
+        let state = tempfile::tempdir().unwrap();
+        let (athena, seen) = recorded_planning(
+            &repo,
+            &state,
+            vec![critique_with_misread(true, json!(MISREAD_HOW))],
+        );
+        let (first, result) = go_as(&athena, AcceptedBy::User, &Quiet);
+        let GoResult::Reread(proposal) = result else {
+            panic!("expected the new reading to be handed back: {result:?}");
+        };
+        assert_ne!(proposal.job, first);
+        assert!(proposal.reading.is_some());
+        let records = records_of(&athena);
+        let stopped = records.jobs[first.as_str()].outcome.as_ref().unwrap();
+        assert_eq!(stopped.state, OutcomeState::Failed);
+        assert!(stopped.reason.contains(MISREAD_HOW), "{}", stopped.reason);
+        let again = &records.jobs[proposal.job.as_str()];
+        assert_eq!(again.state(), JobState::Proposed);
+        assert_eq!(again.readings.len(), 1);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(of_role(&seen, Role::Reader).len(), 2);
+        assert_eq!(introspections(&seen).len(), 1);
+        assert_eq!(of_role(&seen, Role::Planner).len(), 1);
+        assert!(of_role(&seen, Role::Producer).is_empty());
+    }
+
+    /// When the reread cannot start, the stopped job's result is returned and its closing steps ran once.
+    #[test]
+    fn a_misread_when_the_retry_cannot_start_returns_the_stopped_job_once() {
+        let repo = repo_with_planning(3);
+        let state = tempfile::tempdir().unwrap();
+        let seen = SeenCalls::default();
+        let stop: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
+        let inner = recording(
+            naming_the_retried_job(planning_script(
+                vec![good_plan()],
+                vec![critique_with_misread(true, json!(MISREAD_HOW))],
+                Calls::default(),
+            )),
+            seen.clone(),
+        );
+        let switch = stop.clone();
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            // The kill switch goes on while the stopped job is introspected, before the reread starts.
+            if spec
+                .system_prompt
+                .starts_with("You write one introspection")
+            {
+                let path = switch.get().expect("the path is set");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "stop").unwrap();
+            }
+            inner(spec)
+        });
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        stop.set(athena.state.registry().stop_file().to_path_buf())
+            .unwrap();
+        let ui = Lines::default();
+        let (first, result) = go_as(&athena, AcceptedBy::Flag, &ui);
+        let finished = finished_of(result);
+        assert_eq!(finished.job, first);
+        assert_eq!(finished.state, OutcomeState::Failed);
+        assert!(finished.reason.contains(MISREAD_HOW), "{}", finished.reason);
+        assert!(!finished.reason.contains("already re-read"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(of_role(&seen, Role::Reader).len(), 1);
+        assert_eq!(introspections(&seen).len(), 1, "the closing steps ran once");
+        assert_eq!(records_of(&athena).jobs.len(), 1);
+        let said = ui.0.lock().unwrap().join("\n");
+        assert!(said.contains("not read again"), "{said}");
+    }
+
+    /// The stopped job holds no build folder, so the reread is not held on its account.
+    #[test]
+    fn a_misread_reread_is_not_held_by_the_job_that_stopped() {
+        let repo = repo_with_config(
+            "\n[job_plan]\nenabled = true\nmode = \"all\"\nplanner_usd = 0.75\ncritic_usd = 0.75\n\
+             planner_timeout_s = 600\ncritic_timeout_s = 600\nmax_rounds = 3\n\
+             \n[drain.pipeline]\nmax_in_flight = 2\n",
+        );
+        let state = tempfile::tempdir().unwrap();
+        let (athena, _) = recorded_planning(
+            &repo,
+            &state,
+            vec![
+                critique_with_misread(true, json!(MISREAD_HOW)),
+                critique_with_misread(false, json!(null)),
+            ],
+        );
+        let (first, result) = go_as(&athena, AcceptedBy::Flag, &Quiet);
+        let finished = finished_of(result);
+        assert_eq!(finished.state, OutcomeState::Landed, "{}", finished.reason);
+        assert!(!athena.state.work_dir(&first).exists());
+        assert!(!athena.state.produce_dir(&first).exists());
+        assert!(athena.state.other_jobs_in_flight(&finished.job).is_empty());
+    }
+
+    /// A reread whose reading the refusal checks reject, or whose scope changed, is handed back and does
+    /// not run.
+    #[test]
+    fn a_reread_the_refusal_checks_reject_or_whose_scope_changed_is_handed_back() {
+        for refused in [true, false] {
+            let repo = repo_with_planning(3);
+            if !refused {
+                commit_file(&repo, "docs/other.md", "# Other\n");
+            }
+            let state = tempfile::tempdir().unwrap();
+            let seen = SeenCalls::default();
+            let inner = naming_the_retried_job(planning_script(
+                vec![good_plan()],
+                vec![critique_with_misread(true, json!(MISREAD_HOW))],
+                Calls::default(),
+            ));
+            let reads = Arc::new(Mutex::new(0usize));
+            let counted = reads.clone();
+            let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+                let mut turn = inner(spec);
+                let introspection = spec
+                    .system_prompt
+                    .starts_with("You write one introspection");
+                if spec.role == Role::Reader && !introspection {
+                    let n = {
+                        let mut reads = counted.lock().unwrap();
+                        *reads += 1;
+                        *reads
+                    };
+                    // The first reading is the stopped job's; every later one is the reread's.
+                    if n > 1
+                        && let Some(reading) = turn.structured.as_mut()
+                    {
+                        if refused {
+                            reading["deliverables"][0]["path"] = json!("docs/missing.md");
+                            reading["deliverables"][0]["action"] = json!("delete");
+                        } else {
+                            reading["deliverables"][0]["path"] = json!("docs/other.md");
+                        }
+                    }
+                }
+                turn
+            });
+            let athena = athena_with(
+                &repo,
+                &state,
+                PASSES,
+                crate::test_support::plenty_of_space,
+                recording(script, seen.clone()),
+            );
+            let (first, result) = go_as(&athena, AcceptedBy::Flag, &Quiet);
+            let GoResult::Reread(proposal) = result else {
+                panic!("expected the reread to be handed back: {result:?}");
+            };
+            assert_ne!(proposal.job, first);
+            let records = records_of(&athena);
+            let again = &records.jobs[proposal.job.as_str()];
+            assert_eq!(again.state(), JobState::Proposed);
+            let seen = seen.lock().unwrap().clone();
+            if refused {
+                assert!(proposal.reader_error.is_some());
+                assert!(again.readings.is_empty(), "no accepted reading");
+                assert_eq!(
+                    of_role(&seen, Role::Reader).len(),
+                    3,
+                    "the corrected read ran"
+                );
+            } else {
+                assert!(proposal.reader_error.is_none());
+                assert_eq!(again.readings.len(), 1);
+                assert_eq!(of_role(&seen, Role::Reader).len(), 2);
+            }
+            assert_eq!(
+                of_role(&seen, Role::Planner).len(),
+                1,
+                "the reread did not plan"
+            );
+            assert!(of_role(&seen, Role::Producer).is_empty());
+        }
     }
 
     /// `base_script` whose verifier answers with this misread flag and reason.
