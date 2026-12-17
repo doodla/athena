@@ -1637,6 +1637,65 @@ mod produce_and_verify_order_tests {
         );
     }
 
+    /// Root cause: the brief showed first-level callers only, capped at 4 sites, so the path from a wrapper's
+    /// caller (`start_drain` into `drain_concurrent` into `land`) was hidden, and two calls in one wrapper
+    /// took two of the four slots. Now one site stands for each distinct enclosing function and each shown
+    /// site lists the callers of its enclosing function.
+    #[test]
+    fn deliverable_callers_show_second_level_callers_and_one_site_per_function() {
+        let repo = repo();
+        commit_file(&repo, "crates/x/src/landing.rs", "pub fn land() {}\n");
+        commit_file(
+            &repo,
+            "crates/x/src/drain.rs",
+            "pub fn drain_concurrent() {\n    crate::landing::land();\n    crate::landing::land();\n}\n",
+        );
+        commit_file(
+            &repo,
+            "crates/x/src/run.rs",
+            "pub fn start_drain() {\n    crate::drain::drain_concurrent();\n}\n",
+        );
+        for i in 1..=4 {
+            commit_file(
+                &repo,
+                &format!("crates/x/src/m{i}.rs"),
+                &format!("pub fn user{i}() {{ crate::landing::land(); }}\n"),
+            );
+        }
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena(&repo, &state);
+        let paths = vec!["crates/x/src/landing.rs".to_string()];
+        let facts = athena.deliverable_facts("HEAD", &paths).unwrap();
+        let list = facts[0].callers.as_ref().expect("a list for landing.rs");
+        let land = list
+            .functions
+            .iter()
+            .find(|f| f.function == "land")
+            .unwrap();
+        assert_eq!(land.elsewhere, 6);
+        assert_eq!(land.sites.len(), 4);
+        let mut keys: Vec<(&str, Option<&str>)> = land
+            .sites
+            .iter()
+            .map(|s| (s.path.as_str(), s.in_function.as_deref()))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4, "one site per enclosing function: {keys:?}");
+        let drain = land
+            .sites
+            .iter()
+            .find(|s| s.in_function.as_deref() == Some("drain_concurrent"))
+            .expect("the wrapper's site");
+        assert_eq!(drain.reached_from.len(), 1);
+        assert_eq!(drain.reached_from[0].path, "crates/x/src/run.rs");
+        assert_eq!(
+            drain.reached_from[0].in_function.as_deref(),
+            Some("start_drain")
+        );
+        assert_eq!(drain.reached_from_more, 0);
+    }
+
     /// The enclosing function is found for any deliverable, not for landing or drain alone: two unrelated
     /// deliverables in different crates, reached through a free function, a method, a macro argument and a
     /// module-level static (which has no enclosing function).

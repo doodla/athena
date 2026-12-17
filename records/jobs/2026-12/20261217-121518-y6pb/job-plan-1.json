@@ -1,0 +1,256 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261217-121518-y6pb",
+  "round": 1,
+  "at": "2026-12-17T12:17:37.049803435Z",
+  "invocation_seq": 2,
+  "approach": "Extend the existing callers list; add no new record. (1) In `crates/athena-context/src/briefs/planner.rs`, `CallSite` (line 28) gains `reached_from: Vec<CallSite>` (callers of the site's enclosing function, one level, each with an empty list) and `reached_from_more: usize` (callers cut by the cap). `callers_section` (line 264) keeps the first line of each function unchanged, then prints one indented line per shown site that has second-level callers: `<path:line> in <fn>: reached from <path:line> in <fn>` for each, plus `(+N more)` when callers were cut. (2) In `crates/athena-core/src/run/planning.rs`, `callers_of` (line 280) keeps one site per distinct enclosing function before the cap of 4. A key is (path, enclosing function). A call outside any function (`in_function` None) is never merged, so the existing test at line 1145 stays valid. `deliverable_facts` (line 181) also builds a second index, name -> every call site in every scanned Rust file. A new helper `add_reached_from` looks up each shown non-test site's enclosing function name in that index and fills `reached_from`. It is capped at 3 distinct enclosing functions, production before test, and drops self-calls. The doc comments name the root cause and the false-hit caveat. (3) Add the two tests, update the test helpers for the new fields, and add a CHANGELOG entry. `planner.md` is untouched and no admission, critic or refusal rule changes.",
+  "decisions": [
+    {
+      "choice": "Add `reached_from` and `reached_from_more` fields to `CallSite`, one level only, and print them as extra lines under the function's line in `callers_section`.",
+      "reason": "The existing first line per function is pinned by tests (briefs.rs:2268 asserts the exact text `land_job (line 12): ... in drain_concurrent, ..., ... in it (test)\\n`). Putting the new text on following lines keeps it unchanged. A site with no second-level callers prints nothing extra, so a brief for data without them is byte-identical to today's. The planner can still follow deeper chains with Grep, and the brief says the list is a starting list.",
+      "rejected": [
+        {
+          "option": "Append the second-level callers inline to each site on the first line",
+          "why": "It breaks the pinned exact-line assertion at briefs.rs:2268 and makes one very long line."
+        },
+        {
+          "option": "Build a full call graph or a type-aware resolution",
+          "why": "Out of scope. A name search with documented false hits is accepted."
+        },
+        {
+          "option": "Add a new top-level struct or record for second-level data",
+          "why": "Not needed. Recursion through `CallSite` is enough. Records and AnyRecord stay unaffected."
+        }
+      ]
+    },
+    {
+      "choice": "Dedupe the shown sites by (path, enclosing function) when the function is known, before the cap of 4, so one site stands for each distinct enclosing function. `elsewhere` stays the total count of sites in other files, so `(+N more)` still counts sites.",
+      "reason": "Several calls in one wrapper (`drain_concurrent` calling `land` twice) take slots that hide other wrappers. The reading asks for one site per distinct enclosing function. A site with `in_function` None is kept as it is, because it names no function to be distinct, and the test at planning.rs:1145 (two None sites in `src/a.rs`) still passes. The existing tests at tests.rs:1531 and 1644 have distinct functions per site, so their expected lists do not change.",
+      "rejected": [
+        {
+          "option": "Dedupe by function name alone",
+          "why": "Same-named wrappers in different files would hide each other."
+        },
+        {
+          "option": "Raise the cap above 4",
+          "why": "It would not remove the duplicates and would grow the brief."
+        }
+      ]
+    },
+    {
+      "choice": "Compute second-level callers from a second in-memory index of every call in the scanned Rust files, built in the same single pass over the blobs that `deliverable_facts` already makes.",
+      "reason": "The first-level index keeps only calls to the deliverables' function names (planning.rs:228-238). The wrapper names are known only after that pass. Re-reading the blobs would double the `cat_blobs` cost. The scan already holds each file's `calls`, so keeping `(name, Site)` for all of them costs memory only. This is held briefly and dropped when `deliverable_facts` returns, and the work runs only when a Rust deliverable exists (planning.rs:201).",
+      "rejected": [
+        {
+          "option": "Re-read and re-parse every blob a second time",
+          "why": "Doubles git reads and parsing for no gain."
+        },
+        {
+          "option": "Skip second-level lookup for test sites",
+          "why": "Skip only the lookup, not the site: callers of a test function are noise, so `reached_from` stays empty for `test == true` sites, but the site is still shown."
+        }
+      ]
+    },
+    {
+      "choice": "The change is a pure addition to the information shown. It adds no refusal, admission or critic check.",
+      "reason": "Acceptance criterion 5 and the out-of-scope list. The earlier accepted reading and the CHANGELOG entry at line 14 for the enclosing-function change use the same approach: information only, expected 0% newly refused. No refusal or matching rule is added, so no refusal_corpus mapping applies.",
+      "rejected": [
+        {
+          "option": "Make the critic or Athena refuse a plan that omits a second-level caller",
+          "why": "Out of scope. Completeness of a name search cannot be judged without the repository."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow (`deliverable_facts` and the `planning_round` call at planning.rs:435). Success: facts returned with `reached_from` filled, read next by `planner_brief` at planning.rs:453 via `planner_brief` (planner.rs:176). Git error (`show_file`, `ls_tree`, `cat_blobs` `?`): returned as `Err` exactly as before, and the new code adds no new `?` or error site. File that does not parse: not scanned, listed under `unparsed`, as before. Hold or interrupt: none, because the function is synchronous and read-only.",
+      "reason": "- success: `deliverable_facts` returns `Ok(facts)` (planning.rs:271); `planning_round` passes them to `planner_brief` (planning.rs:435, 459).\n- fail/error: the existing `?` sites at planning.rs:188, 204, 215 and 246 are the only ones. The new helper is infallible, so the error class is unchanged.\n- hold: cannot happen; there is no waiting state.\n- interrupt: cannot happen inside this function; it reads git only and writes nothing. A job interrupt acts in `planning_round` as before.\n- no Rust deliverable: the early return at planning.rs:201 builds no second index, so the state left is unchanged.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-context/src/briefs/planner.rs",
+      "action": "modify",
+      "purpose": "`CallSite` gains `reached_from: Vec<CallSite>` and `reached_from_more: usize`, with doc comments. `callers_section` (line 264) prints the second-level lines `reached from path:line in function`, plus `(+N more)`, after the function's own line.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Update the test helpers `site` and `site_in` (lines 2169-2183) for the new fields. Add a `with_reached` helper and the new test `a_planner_brief_shows_second_level_callers`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "purpose": "`callers_of` keeps one site per distinct (path, enclosing function) before the cap of 4. `deliverable_facts` builds the all-calls index. A new `add_reached_from` fills `reached_from`, capped at 3 callers per site (a new `REACHED_FROM_SHOWN` const next to `CALL_SITES_SHOWN`). Doc comments name the root cause and the false-hit caveat.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the test `deliverable_callers_show_second_level_callers_and_one_site_per_function` after line 1638.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one bullet under `## [Unreleased]` / `### Added`: the request, root cause, fix, limits and tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-context/src/briefs/planner.rs, add `reached_from: Vec<CallSite>` and `reached_from_more: usize` to `CallSite`, with doc comments (root cause, one level only, false hits). Make `callers_section` print, after each function's existing line, one indented line per site that has `reached_from`: `    <path:line> in <fn>: reached from <path:line> in <fn>, reached from ...` plus `(+N more)`; a caller with no function reads `reached from path:line`, and a test caller adds ` (test)`. A shown site with no second-level callers prints nothing extra. Keep the existing first line byte-identical.",
+    "In crates/athena-core/src/run/planning.rs, add `const REACHED_FROM_SHOWN: usize = 3`. In `callers_of`, build the list of sites in other files and sort it as now. Then drop a later site when an earlier one has the same (path, Some(function)), keep None-function sites, and truncate to `CALL_SITES_SHOWN`. `elsewhere` stays the count of all sites in other files, taken before the dedupe. Set `reached_from: Vec::new()` and `reached_from_more: 0` on each new `CallSite`.",
+    "In `deliverable_facts`, extend the `keep` closure (planning.rs:228) to also push every call into a second map `all_calls: BTreeMap<String, Vec<Site>>`. After the facts are built, call a new `add_reached_from(&mut functions, &all_calls)` for each deliverable's function list. For each shown site with `test == false` and `in_function == Some(name)`, look up `all_calls[name]`, drop the site's own location and calls whose enclosing function is the same name, mark `test` like `callers_of` (`s.test || !is_measured(path)`), sort production before test by path and line, keep one per distinct (path, function), take 3 and set `reached_from_more` to the rest. Update the doc comments on the module scan, `deliverable_facts` and `callers_of` to state the root cause (first-level callers only, capped at 4, so `[parallel] max_concurrency` into `drain_concurrent` into landing was hidden) and that a name search can have false hits.",
+    "In crates/athena-core/src/run/tests.rs, add `deliverable_callers_show_second_level_callers_and_one_site_per_function` after the test at line 1603, with the fixture and assertions in demonstration 3.",
+    "In crates/athena-context/src/briefs.rs, add `reached_from: Vec::new(), reached_from_more: 0` to the `site` helper literal (line 2170). The `site_in` helper spreads `..site(..)`, so it needs no change. Add a `with_reached` helper and the new test `a_planner_brief_shows_second_level_callers` after line 2274.",
+    "Add one bullet to CHANGELOG.md under `## [Unreleased]` / `### Added`: request (retry of 20261216-175442-e2w8), the failure class and the 9-job count from the reading, the root cause, where the fix is, the limits, that no check is added so 0% of readings are newly refused, that no prompt file changed, and the tests. Do not edit crates/athena-context/prompts/planner.md.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-context`, `cargo test -p athena-core` and `cargo test --locked`. Fix any struct-literal compile error from the new fields."
+  ],
+  "risks": [
+    {
+      "risk": "The all-calls index adds memory in a large repository.",
+      "mitigation": "The index is built per call from files already parsed in the same pass, it is local to `deliverable_facts` and dropped on return, and it is built only when a Rust deliverable exists (planning.rs:201). Rough size is tens of thousands of small `Site` values (an estimate, not measured). If a later run shows it is too heavy, the index can be limited to names that are declared as functions in some scanned file."
+    },
+    {
+      "risk": "A common wrapper name (`new`, `head`) gives many false second-level hits and a longer brief.",
+      "mitigation": "Each shown site lists at most 3 callers, one per distinct enclosing function, production before test, with `(+N more)`. The brief already says the list is approximate and a starting list. Sites with a test enclosing function get no lookup."
+    },
+    {
+      "risk": "With more than 4 distinct enclosing functions, the wrapper that matters can still be cut.",
+      "mitigation": "The cap of 4 shown sites stays by design. Dedupe frees slots, and `(+N more)` still reports the remainder. The new test uses a wrapper that sorts first, and the CHANGELOG limits say a wrapper behind four distinct earlier functions can still be hidden. The planner is told to extend the list with Grep."
+    },
+    {
+      "risk": "Dedupe changes which sites existing tests expect.",
+      "mitigation": "Rerun the existing tests named in dependents. The dedupe applies only when `in_function` is Some. The new line is emitted only when `reached_from` is non-empty."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`CallSite` struct shape (new fields `reached_from` and `reached_from_more`)",
+      "dependent": "crates/athena-core/src/run/planning.rs:293-302 (`callers_of` builds `CallSite`) and :1148 (the test `Site`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core duplicate_names_merge_under_the_first_declaration",
+      "reason": "`callers_of` is updated to set both fields (empty and 0, then filled by `add_reached_from`). The test at planning.rs:1145 builds `Site` (a private struct, not `CallSite`), which does not change. That test calls `callers_of` with its existing signature, and its None-function sites are not merged, so its expected list stays valid."
+    },
+    {
+      "name": "`CallSite` struct literals in the briefs tests",
+      "dependent": "crates/athena-context/src/briefs.rs:2169-2193 (test helpers `site`, `site_in`, `function`) and the tests at 2205, 2252 and 2277",
+      "kind": "code",
+      "test": "cargo test -p athena-context a_planner_brief",
+      "reason": "The helpers get the two new fields so the literals compile. The old tests build sites with no second-level callers and print no extra lines, so their expected text (briefs.rs:2225-2248, 2268, 2296-2307) is unchanged."
+    },
+    {
+      "name": "`deliverable_facts` output (the callers data) and the planner brief text",
+      "dependent": "crates/athena-core/src/run/planning.rs:435 and :453-459 (`planning_round` calls `deliverable_facts`, then `planner_brief`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core deliverable_callers_reach_the_planner_prompt",
+      "reason": "`planning_round` is the only production caller (the facts list names no other). It passes the facts through unchanged. The planner brief text for a site with no second-level callers is byte-identical. The existing `deliverable_callers_reach_the_planner_prompt` (tests.rs:1692) still finds `crates/x/src/a.rs:2` and `crates/x/src/b.rs:3`."
+    },
+    {
+      "name": "Mode paths that reach planning (every job path through `plan_round`, `planning_round` and `deliverable_facts`)",
+      "dependent": "crates/athena-core/src/run/mod.rs:1464 (`dispatch` calls `plan_round`), including the parallel path `[parallel] max_concurrency` into `drain_concurrent` into landing",
+      "kind": "code",
+      "test": "cargo test -p athena-core deliverable_callers",
+      "reason": "Every job path (serial, concurrent drain, retry) reaches the planner brief only through `dispatch` -> `plan_round` -> `planning_round` (callers list for `plan_round` at planning.rs:343 shows only mod.rs:1464). `deliverable_facts` reads git only: `show_file`, `ls_tree` and `cat_blobs`. It reads no record or job state and writes nothing, so jobs planning side by side do not interact (planning.rs:176-177), and `max_concurrency` changes nothing here. The new second index is local to the call and dropped on return."
+    },
+    {
+      "name": "Public re-export of the callers types",
+      "dependent": "crates/athena-context/src/briefs.rs:26 (the `pub use` of `CallSite`, `CallerList`, `FunctionCallers`) and its callers: planning.rs:4 and the briefs tests",
+      "kind": "code",
+      "test": "cargo test -p athena-context",
+      "reason": "No new type is added, only fields on an existing re-exported struct. `briefs.rs` is a deliverable only for the test helpers and the new test. No other crate uses `CallSite` (the search found only athena-core and athena-context)."
+    },
+    {
+      "name": "Planner prompt token budget",
+      "dependent": "crates/athena-context/prompts/planner.md and the budget test `system_facts_budgets_match_computed` (crates/athena-cli/tests/budgets.rs; docs/system-facts.md lines for `budget planner: 1188 of 1200`)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "The prompt file is not edited. The brief and system facts sit outside the prompt sets (system-facts text: briefs sit outside these sets), so the computed sizes do not change."
+    },
+    {
+      "name": "Admission and critic checks on plans",
+      "dependent": "crates/athena-core/src/admission.rs (`open_questions_findings`) and the critic and planner brief rules (REFUSAL_CORPUS_RULE, OPEN_QUESTION_RULE, EXITS_RULE in planner.rs:114-161)",
+      "kind": "rule",
+      "test": "cargo test -p athena-context planner_prompt_and_brief_carry_the_refusal_corpus_rule",
+      "reason": "The plan adds no check and changes no rule text. The constants and `planner_brief`'s Report section are untouched, so no plan is refused that was accepted before."
+    },
+    {
+      "name": "The changelog entry about the enclosing function",
+      "dependent": "CHANGELOG.md `## [Unreleased]` / `### Added` (line 14's bullet describes the previous behavior: 'one level of enclosing function ... at most 4 call sites')",
+      "kind": "rule",
+      "test": null,
+      "reason": "Past entries are history and stay as they are. The new bullet states what changed since, and that line 14's limit of 'a wrapper behind four earlier sites stays hidden' is now reduced but not removed."
+    },
+    {
+      "name": "Records and data files",
+      "dependent": "records allow-list and `AnyRecord` (crates/athena-data)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No record, key or data file is added or changed. The new fields live in an in-memory brief struct, never stored. The `athena.toml` and `defaults.toml` host settings are not read or changed."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of planning.rs.",
+      "command": "git diff -- crates/athena-core/src/run/planning.rs",
+      "observes": "A doc comment on `deliverable_facts` or `callers_of` states the root cause: the planner brief showed only first-level callers, capped at 4 sites, so adjacent mode paths such as `[parallel] max_concurrency` into `drain_concurrent` into landing were hidden. It also states that a name search can have false hits.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff and the field list of `CallSite`.",
+      "command": "git diff -- crates/athena-context/src/briefs/planner.rs",
+      "observes": "`CallSite` has `reached_from` and `reached_from_more`, and `callers_section` prints each second-level caller as `reached from path:line in function`. Criterion 4's test exercises the printing.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "New test in crates/athena-core/src/run/tests.rs, next to `deliverable_callers_name_the_enclosing_function` (line 1603). It uses the existing helpers `repo()`, `commit_file`, `athena(&repo,&state)` and `athena.deliverable_facts(\"HEAD\", &paths)`. The fixture commits `crates/x/src/landing.rs` with `pub fn land() {}`, and `crates/x/src/drain.rs` with `pub fn drain_concurrent()` calling `land()` twice. It commits `crates/x/src/run.rs` with `pub fn start_drain() { drain_concurrent(); }`, and four more files `crates/x/src/m1.rs` to `m4.rs`, each with one function calling `land()`. That makes 6 direct sites in other files. The test asserts `elsewhere == 6`, `sites.len() == 4`, and no two shown sites share (path, in_function). It asserts the `drain_concurrent` site's `reached_from` holds (`crates/x/src/run.rs`, line 2 or 1, in_function `start_drain`). It asserts `sites` still sorts production before test.",
+      "command": "cargo test -p athena-core deliverable_callers_show_second_level_callers_and_one_site_per_function",
+      "observes": "The callers data holds the wrapper's caller and one site per distinct enclosing function, with more than 4 direct callers.",
+      "fails_without": "Without the change the test does not compile (`reached_from` is missing). With only the fields added and no dedupe, the assertion on one site per distinct enclosing function fails, because `drain_concurrent` shows twice. With no second-level lookup, the assertion on the wrapper's caller `start_drain` in `crates/x/src/run.rs` fails.",
+      "seam": "Production entry `Athena::deliverable_facts` (planning.rs:181), which is `pub(super)` and called by the existing tests in tests.rs. The fixture is a real temporary git repository from `repo()` and `commit_file` (both exist; used at tests.rs:1605-1619). The logic under test is real: the git index and `scan_source` are not faked. Guard: it needs an existing `.rs` deliverable (planning.rs:196-203). The seam exists today."
+    },
+    {
+      "criterion": 4,
+      "method": "New test in crates/athena-context/src/briefs.rs (tests module), next to `a_planner_brief_shows_the_enclosing_function_of_each_call_site` (line 2252). It builds a `CallerList` through the existing `with_callers`, `function` and `site_in` helpers. `land_job` has a site in `drain_concurrent` whose `reached_from` holds `site_in(\"crates/c/src/run.rs\", 7, false, \"start_drain\")` and a test-code caller, and `reached_from_more` is 2. It calls `planner_brief` and reads `deliverables_text`. It asserts the section contains `reached from crates/c/src/run.rs:7 in start_drain`, `(+2 more)`, and that the first line is still exactly the old one. It asserts a site with no second-level callers adds no `reached from` line, and that `reached from` is absent from the Report section.",
+      "command": "cargo test -p athena-context a_planner_brief_shows_second_level_callers",
+      "observes": "The rendered brief contains the second-level `reached from` line.",
+      "fails_without": "Without the change the test does not compile (`reached_from` is missing). With the field but no rendering, the `contains(\"reached from crates/c/src/run.rs:7 in start_drain\")` assertion fails.",
+      "seam": "Production entry `planner_brief` (planner.rs:176) with `PlannerInputs` built by the existing `planner_inputs(None)` and `with_callers` (briefs.rs:2158). The data is built directly as plain structs, so rendering is real and nothing is mocked. The `site` and `site_in` helpers get the two new fields (empty and 0) and a `with_reached` helper is added in step 5. The seam exists today."
+    },
+    {
+      "criterion": 5,
+      "method": "Show that no refusal or admission code is touched: `git diff --stat` lists only the five deliverables, and `git diff -- crates/athena-core/src/admission.rs crates/athena-core/src/reading.rs` is empty. The refusal corpus test is run only to show that nothing about refusals changed. I read the file name `crates/athena-core/tests/refusal_corpus.rs` from the brief and did not read its case ids, so I cite no case ids and no result.",
+      "command": "cargo test -p athena-core --test refusal_corpus",
+      "observes": "The diff has no new check. A plan or reading is refused for the same reasons as before, so the expected share of newly refused readings is 0%.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff stat and CHANGELOG.md.",
+      "command": "git diff --stat",
+      "observes": "CHANGELOG.md has a new bullet under `## [Unreleased]` / `### Added` (after line 14's bullet). It gives the request, root cause, fix location, limits (name search false hits; one extra level; at most 3 callers per shown site; at most 4 shown sites) and the tests. `crates/athena-context/prompts/planner.md` does not appear in the diff.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run Athena's three recorded checks, each as its own whole command: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`. Their recorded outcome on the final tree is the evidence.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three pass. The existing tests stay green: tests.rs:1531, 1603, 1644 and 1692; planning.rs:1145; briefs.rs:2205, 2252 and 2277.",
+      "fails_without": "Any formatting, lint or test failure, including a missed struct literal of `CallSite` (briefs.rs:2170 and 2179, planning.rs:296), fails the build.",
+      "seam": "The recorded checks Athena runs on the result; they exist today."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "40dd7786d4e4678e512d6a114a7a9bd2dc4d780520b28d3494e96314be9f3bfa"
+}

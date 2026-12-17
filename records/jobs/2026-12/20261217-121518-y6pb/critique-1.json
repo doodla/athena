@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261217-121518-y6pb",
+  "round": 1,
+  "at": "2026-12-17T12:18:52.324006115Z",
+  "invocation_seq": 3,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The new all-calls index records far more calls than the plan's estimate assumes, and each entry stores its own copy of the file path.",
+      "evidence": "`scan_source` records every method call (`visit_expr_method_call`), every path call and every identifier followed by a parenthesis inside a macro. That includes `Some(`, `Ok(`, `clone`, `map` and every `format!` argument. Putting all of these in a `BTreeMap<String, Vec<Site>>`, each `Site` with its own `path: String`, is likely to be well over 'tens of thousands' of entries in a repository this size. One example: crates/athena-cli/src/drain.rs alone is over 8,700 lines. This is an estimate; I did not measure it. Fix: Keep the single pass, but store each path once (for example a `Vec<String>` of paths, with a u32 index in each entry) and leave out names that are never declared as a function in any scanned file. Alternatively, apply the plan's own fallback (index only names declared as functions) now. Label the size as an estimate in the CHANGELOG limits.",
+      "location": "Plan Decision 3 / Risks (all-calls index); crates/athena-core/src/run/planning.rs:141-158",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan does not bound how much text the new lines add to the planner brief.",
+      "evidence": "`callers_section` shows up to `CALLERS_SHOWN` = 30 functions (planner.rs:78-79, 279). Each has up to 4 sites, and each site can now add a line with 3 callers and a `(+N more)`. That is up to 120 extra lines per Rust deliverable. A job with several large deliverables could add tens of kilobytes to the brief. The brief is outside the budgeted prompt sets, so no test would catch this growth. Fix: Bound the total: for example, print second-level lines only for the first few functions, or cap the number of `reached from` lines per deliverable and add a `(+N more second-level callers)` line. Add an assertion on that cap to the new briefs test.",
+      "location": "Plan step 1 / step 3 (callers_section output size)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "After the dedupe, `(+N more)` mixes two kinds of count: the shown entries are distinct functions, but the remainder still counts raw call sites.",
+      "evidence": "`callers_section` prints `(+{elsewhere - sites.len()} more)` (planner.rs:297-299). With `elsewhere` taken before the dedupe, the plan's own fixture (6 sites, 5 distinct functions, 4 shown) prints `(+2 more)`. Only one function is actually hidden; the other hidden site is a second call in `drain_concurrent`, which is already shown. A planner may go looking for two missing callers. Fix: Either compute the remainder as the number of distinct (path, function) keys not shown, or keep counting sites and change the wording to say so (for example `(+2 more sites)`). Assert the chosen number in the new core test.",
+      "location": "Plan Decision 2 (elsewhere count after dedupe)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The expected line of the wrapper's caller is given as 'line 2 or 1'.",
+      "evidence": "The fixture `pub fn start_drain() { drain_concurrent(); }` is written on one line, so the call is on line 1. A test that allows either line is weaker than needed. Fix: Assert the exact tuple (`crates/x/src/run.rs`, 1, false, Some(\"start_drain\")).",
+      "location": "Plan Demonstration 3",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The rejected alternative 'Skip second-level lookup for test sites' contradicts what the plan actually does.",
+      "evidence": "Its 'Why' text says `reached_from` stays empty for `test == true` sites. That is skipping the lookup for test sites, which step 3 also does ('For each shown site with `test == false`'). Fix: Reword the rejected alternative as 'drop test sites from the shown list', or move the test-site rule into the decision itself.",
+      "location": "Plan Decision 3, second 'Rejected' entry",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan matches the accepted reading, which is information only: it adds second-level callers and shows one site per distinct enclosing function, with no refusal rule. I read the snapshot to check its claims. `CallSite` is at planner.rs:28 and `callers_section` at planner.rs:264. `deliverable_facts` is at planning.rs:181; its `keep` closure, at 228-239, indexes only calls to the deliverables' own function names. `callers_of` is at planning.rs:280, and the test at planning.rs:1145 uses only sites with no enclosing function. The test helpers `site` and `site_in` are at briefs.rs:2169-2183; `site_in` spreads `..site(..)`. The exact first-line assertion is at briefs.rs:2268. The only `CallSite` struct literals are at planning.rs:296 and briefs.rs:2170 and 2179. `deliverable_facts` has one production caller, at planning.rs:435. The dependents list covers every reader my searches found. Both new tests go through real seams: `Athena::deliverable_facts` with a temporary git repository, and `planner_brief`. Both fail without the behaviour. The fixture's six direct sites (two in drain.rs, one each in m1 to m4) give 4 shown sites both before and after the dedupe. The test therefore depends on the assertions about distinct functions and `start_drain`, and the plan says so. In the real tree, `drain_concurrent` has a production caller at crates/athena-cli/src/commands.rs:390. Ordering production before test would show it, so the fix reaches the motivating path. I found no blocker or major problem. The findings below are about the size of the new index, how big the brief can grow, what the `(+N more)` count means after the dedupe, and a few small wording issues."
+}
