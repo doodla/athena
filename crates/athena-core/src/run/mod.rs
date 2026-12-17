@@ -209,6 +209,16 @@ struct ResumeSeed {
     merge: bool,
 }
 
+/// The candidate a stale job kept, with the commit of the branch that stands in for its base.
+struct StaleKept {
+    id: JobId,
+    candidate: Candidate,
+    /// The candidate's commit.
+    commit: String,
+    /// The recorded base, or the commit of the branch with its tree after a landing rebuild.
+    base: String,
+}
+
 /// What a retry of a stale job does with the candidate that job kept.
 enum StaleSeed {
     /// The candidate merges cleanly onto the branch tip: it is re-checked and re-verified there, with no
@@ -594,21 +604,17 @@ impl Athena {
         }))
     }
 
-    /// What a retry of a stale job does with its kept candidate. The request must be "try again on <job>" for
-    /// a job closed `stale`, with a candidate that has a commit and no violations; the candidate commit and
-    /// its base must still be in the repository, and the base must be an ancestor of `head` or have an
-    /// equal-tree commit on `head`'s branch (`land::equivalent_base`, the lookup `land::plan` makes). The
-    /// candidate is then merged onto `head` (a three-way merge from that base): a clean merge is
-    /// [`StaleSeed::Merge`], a conflict is [`StaleSeed::Conflict`] with git's conflicted tree as the seed.
-    /// Otherwise `None`: the retry starts from the base, as any retry does. The job's resume mark is not
-    /// used: a job that goes stale has none, so the candidate is read from the job's `candidate` record.
-    fn stale_seed(
+    /// The kept candidate of the stale job `request` retries, when a retry can merge it: the request must be
+    /// "try again on <job>" for a job closed `stale`, with a candidate that has a commit and no violations;
+    /// the candidate commit and its base must still be in the repository, and the base must be an ancestor
+    /// of `head` or have an equal-tree commit on `head`'s branch (`land::equivalent_base`, the lookup
+    /// `land::plan` makes). `StaleKept::base` is that commit. Otherwise `None`.
+    fn stale_kept(
         &self,
         records: &Records,
         request: &str,
-        redactor: &Redactor,
         head: &str,
-    ) -> Result<Option<StaleSeed>> {
+    ) -> Result<Option<StaleKept>> {
         let Some(id) = retried_job(records, request) else {
             return Ok(None);
         };
@@ -633,13 +639,66 @@ impl Athena {
         let Some(base) = crate::land::equivalent_base(&self.git, &base, head)? else {
             return Ok(None);
         };
+        Ok(Some(StaleKept {
+            id,
+            candidate: candidate.clone(),
+            commit,
+            base,
+        }))
+    }
+
+    /// The files a retry of the stale job `job` would carry, and the governed files the branch changed since
+    /// the job's base: `Some` exactly when a retry merges the job's kept candidate onto the tip (see
+    /// [`Athena::stale_seed`]), `None` when the job is not stale or has nothing to merge. Read-only. The
+    /// drain asks it to decide whether to retry a stale job and what to say about it; the retry itself is
+    /// `retry` and `go`, as by hand.
+    pub fn stale_changes(&self, job: &str) -> Result<Option<crate::land::StaleChanges>> {
+        let head = self.head()?;
+        let records = Records::load(&self.git, &head)?;
+        let Some(kept) = self.stale_kept(&records, &format!("try again on {job}"), &head)? else {
+            return Ok(None);
+        };
+        let candidate: BTreeSet<String> = kept
+            .candidate
+            .changes
+            .iter()
+            .map(|change| change.path.clone())
+            .collect();
+        let main = crate::land::governed_changes_since(&self.git, &kept.base, &head)?;
+        Ok(Some(crate::land::StaleChanges {
+            candidate: candidate.into_iter().collect(),
+            main,
+        }))
+    }
+
+    /// What a retry of a stale job does with its kept candidate (see [`Athena::stale_kept`] for when it has
+    /// one). The candidate is merged onto `head` (a three-way merge from that base): a clean merge is
+    /// [`StaleSeed::Merge`], a conflict is [`StaleSeed::Conflict`] with git's conflicted tree as the seed.
+    /// Otherwise `None`: the retry starts from the base, as any retry does. The job's resume mark is not
+    /// used: a job that goes stale has none, so the candidate is read from the job's `candidate` record.
+    fn stale_seed(
+        &self,
+        records: &Records,
+        request: &str,
+        redactor: &Redactor,
+        head: &str,
+    ) -> Result<Option<StaleSeed>> {
+        let Some(StaleKept {
+            id,
+            candidate,
+            commit,
+            base,
+        }) = self.stale_kept(records, request, head)?
+        else {
+            return Ok(None);
+        };
         match self.git.merge_tree_report(&base, head, &commit)? {
             MergeReport::Clean(_) => Ok(Some(StaleSeed::Merge(Box::new(ResumeSeed {
                 job: id,
                 mark: ResumeMark {
                     stage: ResumeStage::Checks,
                     base_commit: base,
-                    candidate: candidate.clone(),
+                    candidate,
                     check_runs: Vec::new(),
                     report_gaps: Vec::new(),
                     left_criteria: Vec::new(),
@@ -2702,6 +2761,514 @@ fn cost_text(record: &Invocation) -> String {
     match record.cost.value() {
         Some(v) => format!("${v:.2}"),
         None => format!("≤ ${:.2} (estimated)", record.cost.upper().unwrap_or(0.0)),
+    }
+}
+
+/// A stale job's carry through the real core: `Athena::stale_changes`, `retry` and `go` over a real git
+/// repository, with scripted agents. The drain's choice to ask for the carry is tested apart, in
+/// `athena_cli::drain`'s `stale_carry_tests`.
+///
+/// The file shapes are those recorded for two jobs that went stale from a sibling's landing (their
+/// `candidate.json` change lists and the change lists of the first sibling job named in their landing
+/// records): `DISJOINT` is the shape of job 20261108-110309-qbwe with its sibling 20261027-011638-5h3e, which
+/// share no file but the changelog, and `OVERLAPPING` is the shape of job 20261106-081018-0j4b with its sibling
+/// 20261106-104038-cnaa, which both changed `crates/athena-core/src/checks.rs`. The changelog and decision log
+/// files they also changed are left out, so the merge is not made harder than the files named here make it, and
+/// file contents, requests and agents are made up: this is the recorded shape of the files, not a replay of
+/// a real job.
+#[cfg(test)]
+mod stale_carry_tests {
+    use super::*;
+    use crate::capability::{CapabilityCard, CheckSpec, ToolGrant};
+    use crate::{Quiet, test_support};
+    use athena_agent::fake::{FakeTurn, Script};
+    use athena_agent::{AgentInvocation, Usage};
+    use athena_data::config::CheckKind;
+    use athena_git::Git;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+
+    const CRITERION: &str = "the files describe the status view";
+    const REQUEST: &str = "describe the status view";
+
+    /// The files a stale job changed, and the files the sibling landing changed while it was verified.
+    #[derive(Clone, Copy)]
+    struct Shape {
+        job: &'static [&'static str],
+        sibling: &'static [&'static str],
+    }
+
+    const DISJOINT: Shape = Shape {
+        job: &[
+            "crates/athena-cli/src/display.rs",
+            "crates/athena-cli/src/display/status_view.rs",
+            "crates/athena-core/src/status.rs",
+        ],
+        sibling: &[
+            "crates/athena-context/src/briefs.rs",
+            "docs/design/structure-pass.md",
+        ],
+    };
+
+    const OVERLAPPING: Shape = Shape {
+        job: &[
+            "crates/athena-core/src/checks.rs",
+            "crates/athena-core/src/gh/client.rs",
+            "crates/athena-core/src/gh/tests.rs",
+        ],
+        sibling: &[
+            "crates/athena-core/src/checks.rs",
+            "crates/athena-core/src/reading.rs",
+        ],
+    };
+
+    const BASE: &str = "// base\n";
+    const BY_JOB: &str = "// changed by the job\n";
+    const BY_SIBLING: &str = "// changed by the sibling\n";
+    /// What a producer makes of a file both sides changed.
+    const RESOLVED: &str = "// changed by the sibling\n// changed by the job\n";
+
+    /// A capability that edits files and runs one check that passes.
+    struct Docs;
+
+    impl Capability for Docs {
+        fn id(&self) -> &'static str {
+            "study"
+        }
+        fn card(&self) -> CapabilityCard {
+            CapabilityCard {
+                id: "study",
+                purpose: "describe a demo.",
+                when: "for a request to describe a demo.",
+                produces: "files describing the demo.",
+            }
+        }
+        fn producer_section(&self) -> athena_context::PromptAsset {
+            PRODUCER_FRAME
+        }
+        fn verifier_section(&self) -> athena_context::PromptAsset {
+            VERIFIER_FRAME
+        }
+        fn producer_grant(&self, _: &JobConfig) -> ToolGrant {
+            ToolGrant {
+                tools: vec!["Read".into()],
+                commands: BTreeMap::new(),
+                writes: true,
+                permission_mode: "acceptEdits".into(),
+            }
+        }
+        fn verifier_grant(&self, _: &JobConfig) -> ToolGrant {
+            ToolGrant {
+                tools: vec!["Read".into()],
+                commands: BTreeMap::new(),
+                writes: false,
+                permission_mode: "dontAsk".into(),
+            }
+        }
+        fn checks(&self, _: &JobConfig) -> Vec<CheckSpec> {
+            vec![CheckSpec {
+                name: "probe".into(),
+                run: vec!["true".into()],
+                kind: CheckKind::Command,
+                skip_when_only: None,
+            }]
+        }
+        fn env(&self, _: &JobConfig) -> BTreeMap<String, String> {
+            BTreeMap::new()
+        }
+        fn admit(&self, _: &ChangeList, _: &JobConfig) -> Vec<PolicyViolation> {
+            Vec::new()
+        }
+    }
+
+    /// A UI that keeps every line, in order.
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>);
+
+    impl Ui for Lines {
+        fn line(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_string());
+        }
+    }
+
+    /// What the scripted agents did: how often each role ran, the producer prompts, and the one commit a
+    /// sibling job's landing makes on the branch while the first job is verified.
+    #[derive(Default)]
+    struct Seen {
+        planner: AtomicUsize,
+        producer: AtomicUsize,
+        verifier: AtomicUsize,
+        producer_prompts: Mutex<Vec<String>>,
+        reader_prompts: Mutex<Vec<String>>,
+        /// Whether the sibling's commit is still to be made, at the next verifier turn.
+        sibling_waits: AtomicBool,
+    }
+
+    impl Seen {
+        fn runs(&self) -> (usize, usize, usize) {
+            let get = |c: &AtomicUsize| c.load(Ordering::SeqCst);
+            (get(&self.planner), get(&self.producer), get(&self.verifier))
+        }
+    }
+
+    /// The script: a reader, a producer that changes the shape's job files (the first time) or resolves the
+    /// conflict in the file both sides changed (the retry), and a verifier that passes. A verifier turn first
+    /// makes the sibling's commit, if one is waiting, as another job's landing would between this job's
+    /// dispatch and its landing.
+    fn script(seen: Arc<Seen>, repo: PathBuf, shape: Shape) -> Script {
+        let deliverables: Vec<serde_json::Value> = shape
+            .job
+            .iter()
+            .map(|path| json!({ "path": path, "action": "modify", "p": 0.9 }))
+            .collect();
+        Box::new(move |spec: &AgentInvocation| {
+            let mut turn = match spec.role {
+                Role::Reader => {
+                    seen.reader_prompts
+                        .lock()
+                        .unwrap()
+                        .push(spec.user_prompt.clone());
+                    let mut summary = "Describe the status view in its files.".to_string();
+                    // A reading of a retry names the job it retries, as a reader that read the request would.
+                    if let Some((_, after)) = spec.user_prompt.split_once("try again on ") {
+                        let earlier: String = after
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .collect();
+                        summary =
+                            format!("Describe the status view in its files, as job {earlier} did.");
+                    }
+                    FakeTurn::output(json!({
+                        "title": "Describe the status view",
+                        "summary": summary,
+                        "class_of_work": "docs",
+                        "capability": "study",
+                        "decline_reason": null,
+                        "producer_model": "claude-haiku-5-5",
+                        "defaults_applied": [{ "id": "strangers", "how": "plain words" }],
+                        "assumptions": [],
+                        "question": null,
+                        "acceptance_criteria": [{ "text": CRITERION, "kind": "content" }],
+                        "deliverables": deliverables,
+                        "out_of_scope": ["Other files"],
+                        "forecast": {
+                            "p_reading_accepted": 0.8,
+                            "p_verification_passes": 0.7,
+                            "p_user_intervenes": 0.1,
+                            "cost_usd": { "p10": 0.05, "p50": 0.2, "p90": 0.8 },
+                            "wall_time_s": { "p10": 5.0, "p50": 30.0, "p90": 300.0 },
+                            "departures": null
+                        }
+                    }))
+                }
+                Role::Producer => {
+                    let n = seen.producer.fetch_add(1, Ordering::SeqCst) + 1;
+                    seen.producer_prompts
+                        .lock()
+                        .unwrap()
+                        .push(spec.user_prompt.clone());
+                    let mut t = FakeTurn::output(json!({
+                        "summary": "Described the status view.",
+                        "files": shape.job,
+                        "checks_run": [],
+                        "criteria_check": [
+                            { "criterion": CRITERION, "status": "met", "evidence": "read it" }
+                        ],
+                        "open_issues": [], "mistakes": [], "learnings": [], "desires": []
+                    }));
+                    // The first producer changes every job file. A second one is seeded with git's merge and
+                    // resolves the files both sides changed.
+                    t.edits = if n == 1 {
+                        shape
+                            .job
+                            .iter()
+                            .map(|path| (path.to_string(), Some(BY_JOB.to_string())))
+                            .collect()
+                    } else {
+                        shape
+                            .job
+                            .iter()
+                            .filter(|path| shape.sibling.contains(path))
+                            .map(|path| (path.to_string(), Some(RESOLVED.to_string())))
+                            .collect()
+                    };
+                    t
+                }
+                Role::Verifier => {
+                    seen.verifier.fetch_add(1, Ordering::SeqCst);
+                    if seen.sibling_waits.swap(false, Ordering::SeqCst) {
+                        let git = Git::at(&repo);
+                        for path in shape.sibling {
+                            std::fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+                            std::fs::write(repo.join(path), BY_SIBLING).unwrap();
+                        }
+                        git.run(["add", "-A"]).unwrap();
+                        git.run([
+                            "commit",
+                            "-q",
+                            "-m",
+                            "Land the sibling job\n\nAthena-Job: bootstrap",
+                        ])
+                        .unwrap();
+                    }
+                    FakeTurn::output(json!({
+                        "verdict": "pass",
+                        "criteria": [
+                            { "criterion": CRITERION, "met": true, "evidence": "checked", "commands": [] }
+                        ],
+                        "findings": [],
+                        "request_misread": false,
+                        "request_misread_reason": null,
+                        "summary": "Checked."
+                    }))
+                }
+                Role::Planner | Role::Critic => {
+                    seen.planner.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("planning is off in this repository")
+                }
+                Role::Steward => FakeTurn::output(json!({ "items": [] })),
+                Role::Audience => FakeTurn::output(json!({ "rating": 3, "findings": [] })),
+                Role::Auditor => FakeTurn::output(json!({ "summary": "Fine.", "findings": [] })),
+            };
+            turn.cost_usd = 0.01;
+            turn.usage = Usage {
+                input: 1,
+                output: 1,
+                cache_read: 1,
+                cache_write: 1,
+            };
+            turn
+        })
+    }
+
+    /// A repository with Athena's own configuration (no planning round, no pinned repository), its defaults,
+    /// a README and the job files of `shape` as they stand before the job.
+    fn repo(shape: Shape) -> tempfile::TempDir {
+        let raw = include_str!("../../../../athena.toml");
+        let mut in_job_plan = false;
+        let config: String = raw
+            .split_inclusive('\n')
+            .filter(|line| {
+                let key = line.trim_start();
+                if key.starts_with('[') {
+                    in_job_plan = key.trim_end() == "[job_plan]";
+                }
+                !(in_job_plan
+                    || key.starts_with("repo_url")
+                    || key.starts_with("repo_ref")
+                    || key.starts_with("planner_revision_"))
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::at(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "noreply@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git.run(["config", key, value]).unwrap();
+        }
+        for (path, text) in [
+            ("athena.toml", config.as_str()),
+            ("defaults.toml", include_str!("../../../../defaults.toml")),
+            ("README.md", "# Demo\n"),
+        ] {
+            std::fs::write(dir.path().join(path), text).unwrap();
+        }
+        for path in shape.job {
+            std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(path), BASE).unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run([
+            "commit",
+            "-q",
+            "-m",
+            "Start a demo repository\n\nAthena-Job: bootstrap",
+        ])
+        .unwrap();
+        dir
+    }
+
+    /// An Athena over `repo`, with a sibling landing waiting to be made as the first job is verified.
+    fn athena_over(
+        repo: &tempfile::TempDir,
+        state: &tempfile::TempDir,
+        seen: &Arc<Seen>,
+        shape: Shape,
+    ) -> Athena {
+        seen.sibling_waits.store(true, Ordering::SeqCst);
+        test_support::make_athena(
+            &Git::at(repo.path()),
+            &state.path().join("repo"),
+            vec![Box::new(Docs)],
+            script(seen.clone(), repo.path().to_path_buf(), shape),
+        )
+    }
+
+    fn finished(result: GoResult) -> Finished {
+        match result {
+            GoResult::Finished(finished) => *finished,
+            GoResult::Reread(_) => panic!("expected the job to finish"),
+        }
+    }
+
+    fn at_head(athena: &Athena, path: &str) -> String {
+        let bytes = athena.git.show_file("HEAD", path).unwrap().unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn records_of(athena: &Athena) -> Records {
+        Records::load(&athena.git, &athena.head().unwrap()).unwrap()
+    }
+
+    /// The jobs of `records` that landed.
+    fn landed_jobs(records: &Records) -> Vec<String> {
+        records
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.state() == JobState::Closed(OutcomeState::Landed))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_job_that_goes_stale_on_a_disjoint_landing_is_carried_and_lands_with_no_producer_run() {
+        let repo = repo(DISJOINT);
+        let state = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Seen::default());
+        // A sibling job lands its two files while this job's three files are verified.
+        let athena = athena_over(&repo, &state, &seen, DISJOINT);
+        let first = athena.ask(REQUEST, &Quiet).unwrap().job;
+        let done = finished(athena.go(first.as_str(), AcceptedBy::User, &Quiet).unwrap());
+        assert_eq!(done.state, OutcomeState::Stale, "{}", done.reason);
+        assert!(
+            done.reason.contains("governed content changed"),
+            "{}",
+            done.reason
+        );
+        assert_eq!(seen.runs(), (0, 1, 1));
+        assert!(landed_jobs(&records_of(&athena)).is_empty());
+
+        // The job's files and the branch's governed changes since its base are disjoint.
+        let changes = athena
+            .stale_changes(first.as_str())
+            .unwrap()
+            .expect("a stale job with a kept candidate");
+        assert_eq!(changes.candidate, DISJOINT.job);
+        assert_eq!(changes.main, DISJOINT.sibling);
+
+        // The retry carries the candidate: no planner and no producer run, checks and verifier on the merge.
+        let (retry, _) = athena.retry(first.as_str(), &Quiet).unwrap();
+        assert_eq!(retry.reader_error, None);
+        let request = records_of(&athena).jobs[retry.job.as_str()]
+            .request
+            .as_ref()
+            .unwrap()
+            .text
+            .clone();
+        assert_eq!(request, format!("try again on {first}"));
+        let ui = Lines::default();
+        let done = finished(
+            athena
+                .go(retry.job.as_str(), AcceptedBy::User, &ui)
+                .unwrap(),
+        );
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        assert_eq!(seen.runs(), (0, 1, 2), "no new producer run");
+        let said = ui.0.lock().unwrap().clone();
+        for step in ["merge      ", "checks     "] {
+            assert!(
+                said.iter().any(|l| l.starts_with(step)),
+                "{step}: {said:#?}"
+            );
+        }
+        assert!(done.verification.is_some());
+        // The branch holds the sibling's files and the job's, and the retry is the landed job.
+        for path in DISJOINT.job {
+            assert_eq!(at_head(&athena, path), BY_JOB, "{path}");
+        }
+        for path in DISJOINT.sibling {
+            assert_eq!(at_head(&athena, path), BY_SIBLING, "{path}");
+        }
+        assert_eq!(landed_jobs(&records_of(&athena)), [retry.job.to_string()]);
+        // Nothing is stale any more: the first job is closed stale, and the retry is not a stale job.
+        assert!(athena.stale_changes(retry.job.as_str()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_job_that_goes_stale_on_an_overlapping_landing_gets_one_retry_with_its_request_kept_and_lands_nothing_before_it_is_verified()
+     {
+        let repo = repo(OVERLAPPING);
+        let state = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Seen::default());
+        // The sibling changes checks.rs, which this job changed too.
+        let athena = athena_over(&repo, &state, &seen, OVERLAPPING);
+        let first = athena.ask(REQUEST, &Quiet).unwrap().job;
+        let done = finished(athena.go(first.as_str(), AcceptedBy::User, &Quiet).unwrap());
+        assert_eq!(done.state, OutcomeState::Stale, "{}", done.reason);
+        let changes = athena
+            .stale_changes(first.as_str())
+            .unwrap()
+            .expect("a stale job with a kept candidate");
+        assert_eq!(changes.candidate, OVERLAPPING.job);
+        assert_eq!(changes.main, OVERLAPPING.sibling);
+        // Nothing landed: no job is landed, and the branch holds only the sibling's change to checks.rs.
+        assert!(landed_jobs(&records_of(&athena)).is_empty());
+        let checks = "crates/athena-core/src/checks.rs";
+        assert_eq!(at_head(&athena, checks), BY_SIBLING);
+        assert_eq!(
+            at_head(&athena, "crates/athena-core/src/gh/client.rs"),
+            BASE
+        );
+
+        // One retry, with the request kept: it names the job it retries, and its producer is seeded with
+        // the conflict and the original request.
+        let (retry, _) = athena.retry(first.as_str(), &Quiet).unwrap();
+        let records = records_of(&athena);
+        assert_eq!(records.request_jobs().len(), 2, "the job and its one retry");
+        assert_eq!(
+            records.jobs[retry.job.as_str()]
+                .request
+                .as_ref()
+                .unwrap()
+                .text,
+            format!("try again on {first}")
+        );
+        assert!(landed_jobs(&records).is_empty(), "the retry is not run yet");
+        let done = finished(
+            athena
+                .go(retry.job.as_str(), AcceptedBy::User, &Quiet)
+                .unwrap(),
+        );
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        assert_eq!(seen.runs(), (0, 2, 2), "the conflict started a producer");
+        // The retry's reader saw the original request, and its producer got the conflict and the goal.
+        let readers = seen.reader_prompts.lock().unwrap().clone();
+        assert!(
+            readers.last().unwrap().contains(REQUEST),
+            "{}",
+            readers.last().unwrap()
+        );
+        let prompts = seen.producer_prompts.lock().unwrap().clone();
+        assert!(
+            prompts[1].contains("candidate conflicts with the branch tip")
+                && prompts[1].contains("Describe the status view in its files")
+                && prompts[1].contains(&format!("> {checks}")),
+            "{}",
+            prompts[1]
+        );
+        // The retry landed after its own checks and verifier, on the merged tree.
+        assert_eq!(at_head(&athena, checks), RESOLVED);
+        assert_eq!(
+            at_head(&athena, "crates/athena-core/src/gh/client.rs"),
+            BY_JOB
+        );
+        assert_eq!(landed_jobs(&records_of(&athena)), [retry.job.to_string()]);
     }
 }
 

@@ -35,6 +35,10 @@
 //! job lands through this same rule, so the last line above still holds for it: its landed content must equal
 //! the content verified on the merged tree, and a landing whose fingerprint differs is refused. What makes a
 //! job stale is unchanged.
+//!
+//! `athena drain` makes the same retry by itself, once, for a stale job whose candidate can be merged
+//! (`Athena::stale_changes` is `Some`). [`governed_changes_since`] gives it the governed paths that moved on
+//! the branch since the job's base, so it can say whether they touch the job's own files.
 
 use crate::gh::{GitRemote, Remote, cutover_job_for, verification_id, work_branch};
 use crate::pr::{PushRequest, check_push};
@@ -47,7 +51,7 @@ use athena_data::records::AnyRecord;
 use athena_data::{JobId, RecordId};
 use athena_gate::attribution::{CutoverState, cutover_state};
 use athena_gate::invariant::classify_pre_merge;
-use athena_git::attrs::{classification_changes, fingerprint};
+use athena_git::attrs::{PathClass, classification_changes, classify, fingerprint};
 use athena_git::{Git, OWN_REMOTE};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -154,6 +158,33 @@ pub fn equivalent_base(git: &Git, base: &str, head: &str) -> Result<Option<Strin
     }
     git.commit_with_tree(head, base, &git.tree_of(base)?)
         .map_err(Into::into)
+}
+
+/// The files a stale job changed and the governed files the branch changed since the job's base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleChanges {
+    /// The paths of the job's kept candidate, as its change list records them.
+    pub candidate: Vec<String>,
+    /// The governed paths that changed on the branch between the job's (equivalent) base and the tip.
+    pub main: Vec<String>,
+}
+
+/// The governed paths that differ between `base` and `head`: the paths of `Git::diff_tree` whose class
+/// under `base`'s rules is [`PathClass::Governed`], the class the landing fingerprint covers (everything
+/// except `records/` and the owner's paths). The rules are `base`'s, as in [`plan`], so the two agree on
+/// what governed content is. Sorted, without repeats.
+pub fn governed_changes_since(git: &Git, base: &str, head: &str) -> Result<Vec<String>> {
+    let paths: Vec<String> = git
+        .diff_tree(base, head)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    let classes = classify(git, base, &paths)?;
+    let governed: BTreeSet<String> = paths
+        .into_iter()
+        .filter(|path| classes.get(path) == Some(&PathClass::Governed))
+        .collect();
+    Ok(governed.into_iter().collect())
 }
 
 /// Decides how `verified` lands on `head`, the tip of the checked-out branch. A job dispatched from a
@@ -1312,6 +1343,87 @@ mod tests {
             plan(&git, &pass(&p, &c, &f), &rewritten, &Dispatched::Unknown).unwrap(),
             Plan::Stale(_)
         ));
+    }
+
+    #[test]
+    fn governed_changes_since_keeps_only_governed_paths_of_a_realistic_branch() {
+        let (dir, git) = repo();
+        let root = dir.path();
+        let base = git.head().unwrap().unwrap();
+        // A sibling job's landing, a records-only commit, an intervention on the owner's file, and a hand
+        // edit of governed content: the branch a stale job sees. (No `athena/records` branch and no squash
+        // merge here, unlike a real repository.)
+        commit_message(
+            &git,
+            root,
+            "docs/sibling.md",
+            "sibling\n",
+            "Land the sibling\n\nAthena-Job: 20261216-100000-sibl",
+        );
+        commit_message(&git, root, "records/x.json", "{}\n", "Record a job");
+        commit_message(&git, root, "PRIVATE.md", "owner\n", "Owner's note");
+        let head = commit_message(&git, root, "a.txt", "by hand\n", "Edit by hand");
+        assert_eq!(
+            governed_changes_since(&git, &base, &head).unwrap(),
+            ["a.txt", "docs/sibling.md"]
+        );
+        // Nothing moved: nothing changed.
+        assert!(
+            governed_changes_since(&git, &head, &head)
+                .unwrap()
+                .is_empty()
+        );
+        // A branch with only records and owner changes holds no governed change at all.
+        let owner_only = {
+            let (dir, git) = repo();
+            let base = git.head().unwrap().unwrap();
+            commit_message(&git, dir.path(), "records/y.json", "{}\n", "Record a job");
+            let head = commit_message(&git, dir.path(), "PRIVATE.md", "owner\n", "Owner's note");
+            governed_changes_since(&git, &base, &head).unwrap()
+        };
+        assert!(owner_only.is_empty(), "{owner_only:?}");
+    }
+
+    #[test]
+    fn governed_changes_since_leaves_out_readonly_paths() {
+        let (dir, git) = repo();
+        let root = dir.path();
+        commit_message(
+            &git,
+            root,
+            ".gitattributes",
+            "/PRIVATE.md athena-exclude\n/OWNER.md athena-readonly\n",
+            "Declare an owner document",
+        );
+        let base = git.head().unwrap().unwrap();
+        commit_message(&git, root, "OWNER.md", "owner text\n", "Owner's document");
+        let head = commit_message(&git, root, "b.txt", "b\n", "A governed file");
+        assert_eq!(
+            governed_changes_since(&git, &base, &head).unwrap(),
+            ["b.txt"]
+        );
+    }
+
+    #[test]
+    fn governed_changes_since_follows_the_bases_rules() {
+        let (dir, git) = repo();
+        let root = dir.path();
+        let base = git.head().unwrap().unwrap();
+        // The branch later stops excluding PRIVATE.md and starts excluding b.txt, and edits both. Under the
+        // base's rules (as `plan` classifies) PRIVATE.md stays the owner's and b.txt stays governed.
+        commit_message(&git, root, "PRIVATE.md", "owner\n", "Owner's note");
+        commit_message(&git, root, "b.txt", "b\n", "A governed file");
+        let head = commit_message(
+            &git,
+            root,
+            ".gitattributes",
+            "/b.txt athena-exclude\n",
+            "Change the rules",
+        );
+        assert_eq!(
+            governed_changes_since(&git, &base, &head).unwrap(),
+            [".gitattributes", "b.txt"]
+        );
     }
 
     /// A job's base P sits on a landed commit L, with a later commit Q on top. The host squashes L into a

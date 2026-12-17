@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-203231-gkya",
+  "round": 2,
+  "at": "2026-12-17T01:11:02.687348996Z",
+  "invocation_seq": 8,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The core 'disjoint' and 'overlap' tests use README.md as the job's path, and the drain's own rule ignores that file, so the tests don't match the cases they are named for.",
+      "evidence": "SHARED_APPEND_ONLY (drain.rs:1083) contains README.md, and group_paths drops it. Disjoint core test: candidate [README.md], main [docs/sibling.md]. Here `mine` is empty, so stale_paths counts docs/sibling.md as a hit, and carry_stale's planned group_paths check would note 'scope unknown', not 'disjoint'. Overlap core test: candidate [README.md], main [README.md]. Both sides are filtered out and stale_paths returns [], so the drain would not call this an overlap either. The behavior is still right, because every case takes one retry. But the tests named for the disjoint and overlap cases build a third case, so a reader of the tests or of D198 gets a misleading picture. Fix: Use a path the rule doesn't ignore in the core fixture. For example, the producer edits docs/mine.md (or src/a.txt). The disjoint sibling adds docs/sibling.md, and the overlap sibling edits docs/mine.md in a way that conflicts. Then the core tests' stale_changes lists match the drain's disjoint and overlap verdicts. Alternatively, keep README.md and rename or describe the tests as the scope-unknown case.",
+      "location": "Plan Step 4; Demonstrations for criteria 1 and 2 (core tests); crates/athena-cli/src/drain.rs:1083, 1115-1125",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Whether criterion 2 is met depends on the user's answer to the open question.",
+      "evidence": "The plan reads 'nothing landed' as 'the stale attempt lands nothing; the retry lands only after its own re-verification'. This is the option round 1 offered, and the plan asks the user to confirm it. The plan's own risk entry says it must be revised if the user says no. Fix: No change is needed before producing. Keep the question visible so the user answers it before landing, and make sure D198 records the answer.",
+      "location": "Open question (User); Decision 3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. The round-1 major finding is resolved. The planner took option (b) as offered: overlapping and disjoint stale jobs get the same single retry. An open User question asks the user to accept the narrower meaning of 'nothing landed'. The core overlap test now checks with real code that nothing landed after the stale attempt and that the retry lands only after a seeded producer, real checks and the real verifier. Round 1's minor findings 2–7 are answered too: the criterion-3 wording, the full exit table, the stand-in shape stated in D198 and the CHANGELOG, a RealSteps wiring test, the base-failing proof named, and 'scope unknown' for shared-file candidates. I read the plan's key claims in the snapshot and they hold. drain.rs:1938-1946 retries only Rejected, Failed and TimedOut. attempts (2099-2229) sends a non-retry to ReadOf::Queued and ends the item at ATTEMPTS. stale_seed (run/mod.rs:605-669) already carries a stale candidate through merge_tree_report. retry.rs:45 accepts Stale and keeps the original request (63-79). scope_guard.rs:667 counts Stale as Verdict::Failed. stale_paths and group_paths are at drain.rs:1086 and 1115, rebase's default is at 810, RunStep::Failed is built at 1860 and 1938 and matched at 2173, D10 is at decisions.md:276 and D197 at 5934. The root cause is placed in the drain's retry set, which is where the fault starts, and the fix reuses the existing carry instead of building a second one. One fixture problem remains (minor): the core tests use README.md, a shared append-only file, as the job's own path. So under the drain's own rule the 'disjoint' test is really scope-unknown and the 'overlap' test has no overlap."
+}

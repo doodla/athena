@@ -1,0 +1,380 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-203231-gkya",
+  "round": 2,
+  "at": "2026-12-17T01:10:16.258174191Z",
+  "invocation_seq": 7,
+  "approach": "Revision (round 3). Every finding is answered below; the design is unchanged except where a finding asked for a change.\n\nCorrection to the brief's premise, read from code. Athena already has a path that carries a verified stale job onto a new base. `Athena::retry` (reading.rs:1278) accepts a stale job (reading/retry.rs:45). `go` then calls `stale_seed` (run/mod.rs:605-669, called at 1172) and `resume_candidate` (682-866). A clean `merge_tree_report` merges the kept candidate onto the tip, and checks and verifier re-run with no planner or producer. A conflict starts a producer seeded from the conflicted merge (run/mod.rs:649-667, 1176-1178, 1261-1269). The fault is in the drain: `run_job` sets `retry` only for Rejected, Failed and TimedOut (drain.rs:1938-1946), so a stale item's second attempt runs `go` on a closed job and the item ends Failed (drain.rs:2208-2226). A stale outcome also counts as `Verdict::Failed` (scope_guard.rs:667), so it feeds the two-attempt hold. This is not a 'No change:' case: the base still gives up on a verified stale job.\n\nChange: (1) land.rs gets `StaleChanges { candidate, main }` and `governed_changes_since(git, base, head)`, which keeps `Git::diff_tree` paths whose `attrs::classify` class under the base's rules is `PathClass::Governed`. (2) run/mod.rs extracts the preconditions of `stale_seed` (612-635) into a private helper and adds `Athena::stale_changes(job)`. (3) drain.rs adds `Steps::stale_changes` (default None, like `rebase` at 810), gives `RunStep::Failed` a `stale` flag, and in `attempts` retries a stale item once through `ReadOf::Retry` when `stale_changes` is Some and an attempt is left. `carry_stale` runs the existing `stale_paths` rule and notes whether the changed files are disjoint, overlapping, or of unknown scope. `land::plan`, its reason text, athena.toml, defaults.toml and records are untouched.\n\nAnswers to the findings.\nFinding 1 (major, overlap and 'nothing landed'): I chose the critic's option (b) and state it. The split the reading asks for (overlap: no no-producer merge) cannot be built inside the deliverables. The choice between a no-producer merge and a seeded producer is made by git inside `go` (run/mod.rs:1167-1180). The drain talks to core only through `athena.retry(job)` and `athena.go(job)` (drain.rs:4939-4948, 5004), and `go` takes no carry flag. A flag would need a new field on `Athena`, which is built by struct literal in non-deliverable files (run_pin_tests.rs:246, reconcile.rs:926, invocation.rs:363, test_support.rs:901). Changing `stale_seed` would also change the by-hand `athena retry` for every user. A queued-only retry does not help either: it would run the same `go` later (a 'cli' channel job is drained, steward.rs:338-342 and 408-446) and would add a new ItemEnd and a run_job mode. So the plan keeps one retry for both cases. Re-verification, not disjointness, is what makes landing safe, because the landing rule `fingerprint(tree) == verified` (land.rs:229-235) is untouched. The path rule therefore decides what the drain log promises to the maintainer: disjoint, a clean merge with no producer run is expected; overlapping, the shared paths are named and git's merge decides whether a producer runs; scope unknown, the same retry with a different sentence. The user must accept this reading of 'nothing landed' (see open questions). 'Nothing landed' is now shown by real code in the core overlap test: after the stale attempt there is no landing record and the branch tip is the sibling's commit; the retry then lands only after a seeded producer, real checks and the real verifier. The cli test's second outcome is canned and is not evidence for 'nothing landed'.\nFinding 2 (criterion 3 wording): criterion 3 is shown as 'identical unless a run returns Stale', and D198 lists the serial causes of Stale. Besides sibling landings these are: a hand commit of governed content during a run (land.rs:224-227); a branch switch (`Plan::OtherBranch` mapped to Stale, run/close.rs:278-294); a moved classification (land.rs:200-206); and a records replay conflict (land.rs:213-217). A one-job-at-a-time drain now carries these too when `stale_changes` is Some.\nFinding 3 (exit table): decision 5 now lists JobLimit, NeedsAccepting and Held, with the state each leaves.\nFinding 4 (stand-in shape): the core test doc comments, D198 and the CHANGELOG say the test shape is a made-up stand-in, because the seven evidence records are unreadable (0 matches over the working copy, HISTORY.txt included), so it is not a replay of a real job.\nFinding 5 (RealSteps wiring): `RealSteps::stale_changes` stays a three-line delegation. One more inline test builds `RealSteps::live` over `athena_core::test_support::make_athena` (the cli dev-dependency enables the `test-support` feature, crates/athena-cli/Cargo.toml:32; trailer_stop.rs:253 does the same) and asserts None for a job that is not stale.\nFinding 6 (criterion 1 base-failing proof): the demonstration says the cli test is the one that fails on the base by behavior; the core test proves the real no-producer carry on the merged tree and fails on the base only because `stale_changes` does not exist.\nFinding 7 (shared-file candidate): `carry_stale` checks `group_paths(&candidate)` (drain.rs:1086) and, when it is empty, says 'scope unknown' instead of 'overlapping'. A drain test covers it.",
+  "decisions": [
+    {
+      "choice": "Fix the drain's retry set and reuse the existing carry-over (`athena.retry`, `stale_seed`, `resume_candidate`); do not build a second re-apply-and-verify path.",
+      "reason": "The carry exists (run/mod.rs:605-669 and 682-866; land.rs:32-37; reading/retry.rs:45) and the drain already calls `athena.retry` for `ReadOf::Retry` (drain.rs:4948). The root cause is drain.rs:1938-1946, which leaves Stale out of the retry set, so the second attempt calls `go` on a closed job. This is also the smaller change, and it keeps the landing rule (land.rs:229-235) as the single gate.",
+      "rejected": [
+        {
+          "option": "Re-apply the candidate and re-run checks and verifier inside `land_or_block` when `plan` returns Stale",
+          "why": "`land_or_block` holds `lock_repository` (run/close.rs:257), so checks and a model call would block every other landing, and it would duplicate `resume_candidate`."
+        },
+        {
+          "option": "Retry every stale job whatever kept data it has",
+          "why": "When `equivalent_base` or the kept candidate is missing, `stale_seed` returns None (run/mod.rs:618-635) and the retry restarts from the base with a full producer run. The drain retries only when `stale_changes` is Some; otherwise it keeps today's behavior."
+        },
+        {
+          "option": "Serialize jobs by overlapping deliverables before they start, or use `admission::is_governance`",
+          "why": "Out of scope. The evidence jobs were already grouped by deliverables and still went stale."
+        }
+      ]
+    },
+    {
+      "choice": "Define 'governed content' only through `attrs::classify` and `PathClass::Governed`: `governed_changes_since(git, base, head)` is `diff_tree(base, head)` paths whose class under the base's rules is Governed, from the equivalent base `stale_seed` uses. Overlap uses the existing `stale_paths` (drain.rs:1115).",
+      "reason": "The landing fingerprint covers exactly this class (attrs.rs:135-139), and `plan` classifies against the base's rules the same way (land.rs:196-206). `stale_paths` is the rule `rebase_needs_recheck` (drain.rs:899) already reuses: equal path or directory containment, with CHANGELOG.md, docs/decisions.md and README.md ignored (drain.rs:1083). No path list is added and `is_governance` is not used. After a landing rebuild the base is not an ancestor, so `stale_changes` diffs from `land::equivalent_base` (land.rs:151), the same commit `stale_seed` merges from.",
+      "rejected": [
+        {
+          "option": "Copy plan.rs's private `disjoint`/`overlap`, or write a new governed-path list",
+          "why": "A third copy of the rule would drift, and the brief forbids a second governed-path list."
+        },
+        {
+          "option": "Read the head's rules for the classification",
+          "why": "`plan` uses the base's rules and refuses when classification moved (land.rs:200-206); using the same rules keeps the two in step."
+        }
+      ]
+    },
+    {
+      "choice": "One retry for disjoint, overlapping and unknown-scope stale jobs alike; the `stale_paths` verdict decides what the drain log says, and git's merge inside `go` decides whether a producer runs. 'Nothing landed' is read as 'the stale attempt lands nothing; only the retry lands, after its own checks and verifier'. The user is asked to accept this reading.",
+      "reason": "Answers finding 1. The reading's two branches would need `go` to know the drain's overlap verdict. The only channels are a new field on `Athena` (struct literals in run_pin_tests.rs:246, reconcile.rs:926, invocation.rs:363, test_support.rs:901, none a deliverable), or a change inside `stale_seed`, which `athena retry` also uses. Safety never depends on disjointness: a merged tree lands only after real checks and the real verifier, and `fingerprint(tree) == verified` (land.rs:229-235) holds. The retry keeps the original request: `earlier_attempt_with` (reading/retry.rs:63-79) carries the original request through a 'try again on' chain, and `ATTEMPTS = 2` (drain.rs:354) allows one retry. The disjoint/overlap rule is not decoration: the note it chooses is the maintainer's only forecast of whether a producer run will be spent, and the scope-unknown case (candidate of only shared files, `stale_paths` with empty `mine`, drain.rs:1115-1119) is told apart from a real overlap (finding 7).",
+      "rejected": [
+        {
+          "option": "(a) Make overlap skip the no-producer merge by passing a flag to `go`",
+          "why": "No existing channel carries it: a new `Athena` field touches four non-deliverable files, and moving the rule into `stale_seed` changes the hand `athena retry`."
+        },
+        {
+          "option": "Queue the retry in the overlap case and run it later",
+          "why": "The queued job is run by the same `go` and the same `stale_seed`, so it only defers the work, and it needs a new ItemEnd, report row and run_job mode."
+        },
+        {
+          "option": "Refuse to carry when paths overlap",
+          "why": "It gives up verified work for no safety gain, since the merged tree is verified anyway."
+        }
+      ]
+    },
+    {
+      "choice": "The retry is decided in `attempts` (drain.rs:2099), not in `run_job`. `RunStep::Failed` gains `stale: bool`. The arm calls `carry_stale` only when `failures + 1 < ATTEMPTS`; a local `carrying` flag, taken once at the hold check, skips only `held_reason` (drain.rs:2125) for the one carry.",
+      "reason": "A stale attempt is `Verdict::Failed` (scope_guard.rs:667) and counts toward `HOLD_ATTEMPTS = 2`, so a stale job that was itself a retry of a failed job would be held before its carry. A stale attempt is verified work, not a bad attempt. Deciding in `attempts` also avoids a 'carrying' note when no retry follows, because a second failure ends the item (drain.rs:2208-2209). Stop, pause and set-aside checks (2114-2133) still run.",
+      "rejected": [
+        {
+          "option": "Change `verdict_of` or `line_holds` so a stale attempt is not counted",
+          "why": "scope_guard.rs is not a deliverable and the change would reach the T1-T5 signals and pauses. A local one-attempt skip is narrower."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed flow (drain retry decision in `attempts`, `carry_stale`, `RealSteps::stale_changes`, core `Athena::stale_changes`), one line per exit. (1) Stale, `stale_changes` Some, `failures + 1 < ATTEMPTS`: `carry_stale` notes, `attempts` sets `retry = true`, `last_job` = the stale job, `carrying = true`; the next loop reads `ReadOf::Retry` (drain.rs:2134-2136, `RealSteps::read` 4948), `go` gives `StaleSeed::Merge`, checks and verifier re-run, `land_or_block` returns Landed, `RunStep::Passed` joins the landing queue (2172) and `land` ends `ItemEnd::Landed` (2196-2199). (2) Stale and `stale_changes` None (job not stale, no candidate or it has violations, objects missing, no `equivalent_base`, or an Err that `RealSteps` maps to None): `retry` stays false, exactly today's path, ending `ItemEnd::Failed` (2208-2226). (3) The retry's merge conflicts: `StaleSeed::Conflict` starts a seeded producer in the same retry job (run/mod.rs:1176-1178), which lands, is rejected or fails like any retry. (4) The retry is stale again: `failures` reaches 2 (2208), `carry_stale` is not asked, and the item ends `ItemEnd::Paused`, `Flagged`, `Awaiting` or `Failed` (2215-2226) with no third attempt. (5) `RunStep::Budget` (run_job 1761, 1871): `ItemEnd::Budget` (2144) then `pass_over` and `Stop::BudgetSpent` (2966-2972); the stale job stays closed with its kept candidate and a hand `athena retry <stale job>` still works. (6) `RunStep::JobLimit` (run_job 1755-1757; the retry is a job, drain.rs:363): `ItemEnd::JobLimit` (2145) then `Stop::JobLimit` (2973-2976); same state as (5). (7) `RunStep::NeedsAccepting` (run_job 1889-1900): `ItemEnd::NeedsAccepting` (2148, 2984); the retry job is read and still proposed, and `athena go <retry job>` runs it after acceptance; the stale job stays closed. (8) `RunStep::Held` (run_job 1835-1843 for a read held for budget; 1901-1927 for low disk, build slot or budget short): `ItemEnd::Held` (2149, 2991); the retry job exists when its read succeeded (proposed, with a stored reading, channel 'cli', so a later drain lists it as `read: true`, steward.rs:408-446), and does not exist when the read was held, in which case `athena retry <stale job>` works; the stale job stays closed. (9) A stop is asked for (2114-2116, or run_job 1766-1767): `ItemEnd::Stop`. (10) The line is paused or the request set aside (2119-2133): `ItemEnd::Paused` or `SetAside`; `Athena::retry` also refuses a paused line (reading.rs:1284-1286). (11) The retry's read gives no reading: `RunStep::Unread` (run_job 1857-1859; attempts 2150-2171) counts one and the next pass applies the hold check again (`carrying` was taken once); a second ends `ItemEnd::Skipped`. (12) The process dies during the retry: the retry job is dispatched with no process, and `steward::interrupted_work` (drain.rs:4842-4849) resumes it as an interrupted item. (13) `Athena::stale_changes` and `governed_changes_since` are read-only with no hold or interrupt exit; Ok(None) goes to (2) and an Err goes to (2) because `RealSteps` maps it to None.",
+      "reason": "Every exit of the changed decision and its callees is listed with its handler and the state it leaves. Only (1) is new behavior, and it reuses `ReadOf::Retry`; the rest are existing arms, now each named. Commit shapes on the branch are unchanged, because `land::plan` and `classify_commit` (land.rs:423) are untouched: the first attempt still writes its records-only stale outcome commit (run/close.rs:305-315), a sibling's job landing, a records-only commit and an intervention commit beside it are not changed by this plan, and the retry lands as an ordinary job landing. The only new reader of those shapes is `governed_changes_since`, which is read-only, and the land.rs test builds exactly that branch.",
+      "rejected": [
+        {
+          "option": "List only the success exit",
+          "why": "The brief and the critic ask for every exit of a changed core flow, including JobLimit, NeedsAccepting and Held."
+        }
+      ]
+    },
+    {
+      "choice": "Tests live only inside deliverable files. (a) land.rs `mod tests`: `governed_changes_since_*` on a real git repository. (b) A new inline `#[cfg(test)] mod stale_carry_tests` in run/mod.rs: real core, `Athena::stale_changes`, `retry` and `go` over a scripted `FakeAgentDriver`, built with `crate::test_support::make_athena` (test_support.rs:893). (c) A new inline `mod stale_carry_tests` in drain.rs: `drain::drain` over a scripted `Steps` double with canned answers, plus one test of `RealSteps::live` over `athena_core::test_support::make_athena`.",
+      "reason": "Criterion 7 says only the deliverables change, and the brief lists no test file. Inline modules add no test target, so xtask/shard-timings.txt needs no line (CHANGELOG.md:19 says a new target needs one). The core tests prove the real carry; the drain tests prove the drain's choice, with the real `stale_paths`, `ATTEMPTS` and hold logic. No test joins the real drain with a real stale job: the cost is stated in D198 and the CHANGELOG. The `RealSteps` test covers the wiring in part (Err and None map to None).",
+      "rejected": [
+        {
+          "option": "End-to-end tests in crates/athena-cli/tests/drain.rs",
+          "why": "It widens the change beyond the deliverables; criterion 7 forbids it."
+        },
+        {
+          "option": "Core tests in run/tests.rs",
+          "why": "Not a deliverable, and its helpers are private to a nested module."
+        },
+        {
+          "option": "A real `RealSteps` drain over a real stale job inline in drain.rs",
+          "why": "It needs the cli's Fixture and Scenario (tests/common/mod.rs, a separate test target), roughly 400 lines copied into the largest file."
+        }
+      ]
+    },
+    {
+      "choice": "athena-git/src/lib.rs is not changed, although the brief lists it. The producer's report names it in `unchanged_planned_files` with the reason.",
+      "reason": "`Git::diff_tree` (lib.rs:622) and `attrs::classify` give everything needed. A planned file left unchanged without a reason is sent back (run/mod.rs:1744-1761, producer.rs:484-490), so the reason goes in the report.",
+      "rejected": [
+        {
+          "option": "Add a `changed_paths` wrapper to lib.rs only to touch the file",
+          "why": "Dead weight; no behavior needs it."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "Add `pub struct StaleChanges { candidate, main }` and `pub fn governed_changes_since(git, base, head)` (diff_tree filtered to `PathClass::Governed` by `attrs::classify` under the base's rules, sorted and without repeats), with `governed_changes_since_*` unit tests in `mod tests`. Update the module doc at lines 32-37 to say the drain now runs the carry for a stale job whose candidate can be merged. `plan` and the stale reason text are untouched.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Extract the preconditions of `stale_seed` (612-635) into a private helper used by `stale_seed` and by the new `pub fn stale_changes(&self, job: &str) -> Result<Option<StaleChanges>>` (candidate paths from `candidate.changes`, main paths from `governed_changes_since(equivalent base, head)`). Add the inline `#[cfg(test)] mod stale_carry_tests` with the two real-core tests (disjoint carry; overlap retry with the request kept and nothing landed before verification).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Steps::stale_changes` (default None) and its `RealSteps` delegation (Err maps to None); add `stale: bool` to `RunStep::Failed`; add `Drain::carry_stale` (uses `stale_paths` and `group_paths`, notes disjoint, overlapping or scope unknown, returns true); in `attempts` retry when `stale && failures + 1 < ATTEMPTS && carry_stale(..)`, with a `carrying` flag that skips only `held_reason` once; update the doc comments at 96-108 and 2183-2185; add the inline `mod stale_carry_tests` with seven tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append entry D198 (Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance): 'Amends D10'; root cause from code; the rule; the limits (evidence count 'not measured', stand-in shape, serial causes of Stale, narrower meaning of 'nothing landed', no test joins the real drain with a real stale job). No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Append `[[link]] older = \"D10\" newer = \"D198\" status = \"amended\"` before the [[governs]] table, with a one-line comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/parallel-jobs.md",
+      "action": "modify",
+      "purpose": "Update section 3 (line 122), section 7 points 3 and 4 and 'Consequence for use' (365-385), and alternative E (549): the drain carries a stale job whose candidate can be merged, with checks and the verifier re-run; `athena retry` is the same path by hand; the overlap rule decides what the drain says.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one entry at the top of `### Changed` under `[Unreleased]` (line 17): request, root cause, fix, what is not done, limits (evidence count not measured; stand-in shape; the two halves tested apart), tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read land.rs `plan` (161-237) and its tests (807-), attrs.rs `classify` and `fingerprint` (46-164), run/mod.rs `stale_seed` (605-669), `resume_candidate` (682-866) and the dispatch seeds (1150-1180), drain.rs `run_job` (1739-1950), `attempts` (2099-2229), `stale_paths` (1115), `group_paths` (1086), `Steps` (687-850), `RealSteps` (4564-5049) and the `Stub` tests (5346-5412). Re-grep the working copy, HISTORY.txt included, for the seven evidence ids and gg00. Expect 0 matches, so the count is 'not measured'.",
+    "land.rs: add `StaleChanges` (public fields, `Debug, Clone, PartialEq, Eq`) and `governed_changes_since(git, base, head)`: `git.diff_tree(base, head)` paths, `attrs::classify(git, base, &paths)`, keep `PathClass::Governed`, sorted and deduplicated. Add tests `governed_changes_since_keeps_only_governed_paths_of_a_realistic_branch` (base; sibling job landing with an `Athena-Job` trailer; records-only commit; intervention commit on the excluded path; hand governed edit), `governed_changes_since_leaves_out_readonly_paths` and `governed_changes_since_follows_the_bases_rules`. Update the module doc at lines 32-37.",
+    "run/mod.rs: extract the checks of `stale_seed` (612-635) into a private helper returning the job id, candidate, commit and equivalent base; `stale_seed` uses it with unchanged behavior (the existing `stale_seed_*` tests guard this). Add `pub fn stale_changes(&self, job: &str) -> Result<Option<StaleChanges>>`: load records at `self.head()`, build the request `try again on <job>` or call the helper with the job id, take the candidate's paths from `candidate.changes` (`ChangeEntry.path`) and the main side from `governed_changes_since(equivalent base, head)`. An Err stays an Err in core; `RealSteps` maps it to None.",
+    "run/mod.rs: add `#[cfg(test)] mod stale_carry_tests` with the two core tests. Fixture: the repository of run/tests.rs:309-356 (athena.toml with the `[job_plan]` and repo pin lines dropped, defaults.toml, README.md), a minimal `Capability`, one script (reader, producer and verifier turns as run/tests.rs:225-287) over owned captures (`PathBuf`, `Arc<AtomicBool>`, invocation counters), and `crate::test_support::make_athena`. The Verifier arm commits `docs/sibling.md` (disjoint test) or a conflicting README edit (overlap test) once, before it returns its verdict. Both tests carry a doc comment saying the shape is a made-up stand-in, not a replay of an evidence job. Assert as in the demonstrations: states, `stale_changes` lists, request text, invocation counts, `merge` and `checks` UI lines, branch content, the producer prompt, and for the overlap test that nothing is landed after the stale attempt.",
+    "drain.rs: add `fn stale_changes(&self, _job: &str) -> Option<StaleChanges> { None }` to `Steps`, documented as: None means the drain does not retry a stale job. Implement it in `RealSteps` as `self.athena.stale_changes(job).ok().flatten()`. Import `athena_core::land::StaleChanges`.",
+    "drain.rs: add `stale: bool` to `RunStep::Failed`; the construction at 1860 gets false and the one at 1938 gets `other == Some(OutcomeState::Stale)`. Add `Drain::carry_stale(&self, job) -> bool`: ask `steps.stale_changes`, compute `stale_paths(&c.candidate, &c.main)` and `group_paths(&c.candidate).is_empty()`, and `self.note(...)`. Disjoint: no governed file changed on the branch overlaps the job's files, so its candidate is carried onto the new tip and verified there (a clean merge needs no producer run). Overlapping: names the paths; one retry, git's merge decides whether a producer runs, and what is produced is re-checked and re-verified before it lands. Scope unknown: the candidate changes only shared files; same retry. Return true when `stale_changes` is Some. In `attempts`: `let carry = stale && failures + 1 < ATTEMPTS && self.carry_stale(&job);` then `retry = again || carry || (item.interrupted && !read)`; a local `carrying`, set by `carry` and taken once at the `held_reason` check, skips only that check. Update the comments at 2183-2185 and the module doc near line 108.",
+    "drain.rs: add `#[cfg(test)] mod stale_carry_tests` with a scripted `Steps` (canned outcomes in order, a canned `stale_changes`, a `held` flag that switches on after the first run, a call log) and seven tests: `a_stale_job_on_disjoint_landings_is_carried_and_lands`; `a_stale_job_whose_paths_overlap_the_branch_gets_exactly_one_retry_and_lands_nothing` (run results [Stale, Stale]); `a_held_line_still_gets_the_one_carry_and_a_second_failure_ends_the_item`; `a_stale_job_with_nothing_to_carry_keeps_todays_second_attempt` (stale_changes None: one read, two runs, no retry read); `a_drain_that_never_sees_a_stale_job_asks_for_no_stale_changes_and_logs_as_before` (run results [Failed, Landed]); `a_candidate_of_only_shared_files_is_noted_as_scope_unknown`; `real_steps_report_no_stale_changes_for_a_job_that_is_not_stale` (`RealSteps::live` over `athena_core::test_support::make_athena`, the cli dev-dependency enables `test-support`, Cargo.toml:32).",
+    "Docs: append D198 to docs/decisions.md in the form of D197 ('Amends D10'; Provenance with the root cause from the code, the files read, the tests run, the evidence count 'not measured', the stand-in shape, the serial causes of Stale and the narrower meaning of 'nothing landed'). Append the D10 to D198 `[[link]]` to docs/decision-links.toml. Update parallel-jobs.md at section 3, section 7 and alternative E. Add the CHANGELOG entry at the top of `### Changed` under [Unreleased]. All text is written for an outside reader, with no host, machine or person names and no email-like text.",
+    "In the producer report, put athena-git/src/lib.rs in `unchanged_planned_files` with the reason that `diff_tree` and `attrs::classify` already provide what is needed. Do not touch crates/athena-cli/tests/, run/tests.rs, records/, athena.toml or defaults.toml.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Check with `git status` that only the seven files named in `files` changed."
+  ],
+  "risks": [
+    {
+      "risk": "The evidence rescue count cannot be measured: the seven ids are in no file of the snapshot.",
+      "mitigation": "D198 and the CHANGELOG state the root cause from the code (drain.rs:1938-1946 against run/mod.rs:605-669) and write 'not measured' for the count; the producer re-greps HISTORY.txt for the seven ids first. Criterion 6 forbids claiming what the data does not show."
+    },
+    {
+      "risk": "Evidence jobs all edit CHANGELOG.md and docs/decisions.md. `stale_paths` ignores those shared files, so such a job counts as disjoint (or scope unknown if it touches nothing else), but a sibling that also appended there makes the text merge conflict, and the retry then runs a seeded producer instead of the no-producer carry.",
+      "mitigation": "The notes and D198 say a clean merge needs no producer and a conflict starts one. The core disjoint test leaves CHANGELOG.md untouched on both sides. The cost is bounded by `ATTEMPTS = 2` and the drain budget (`Budget::room`)."
+    },
+    {
+      "risk": "The overlap case may land after the retry's own verification, which is narrower than the literal 'nothing landed' of criterion 2.",
+      "mitigation": "It is the open User question. The landing gate is unchanged, so the retry lands only after real checks and the real verifier on the merged tree. If the user says no, the plan must be revised."
+    },
+    {
+      "risk": "The inline core test module needs its own fixture, because run/tests.rs helpers are private, and a scripted producer run could grow large.",
+      "mitigation": "Copy only the minimal shapes of run/tests.rs:88-356 (a small capability, one script, one repository) and use `crate::test_support::make_athena`. Order the steps so the production change comes first and the tests last. If the module is too large, trim the drain tests last."
+    },
+    {
+      "risk": "No single test joins `RealSteps` and real core over a real stale job, so a wiring slip such as a wrong job id would not show in a test.",
+      "mitigation": "`RealSteps::stale_changes` is a three-line delegation. One inline test builds `RealSteps::live` over `make_athena` and checks the None mapping. D198, the CHANGELOG and the plan say plainly that the two halves are tested apart. If building a `make_athena` Athena inline needs more than a small fixture, the producer drops that one test and says so in its report."
+    },
+    {
+      "risk": "Skipping the line-hold check once (`carrying`) lets one extra attempt run on a line that already has a failed attempt.",
+      "mitigation": "It applies only to an item whose attempt was verified and went stale, and only for the single retry. A second non-landing attempt still ends the item (`held_reason` at drain.rs:2223). Pause, set-aside and stop checks still run. A unit test covers the held-line case."
+    },
+    {
+      "risk": "A retry costs a reader call plus checks and verifier (or a producer on conflict), which the user did not ask for one by one. Alternative E in parallel-jobs.md rejected automatic re-verification for that reason.",
+      "mitigation": "The drain already retries Rejected, Failed and TimedOut jobs automatically under the same `--budget` and job limit. The retry is capped at one per item, and D198 records that it amends D10's alternative (d), which said it would be added once stale landings recur."
+    },
+    {
+      "risk": "A serial drain now retries a stale item that came from a branch switch, a hand commit or a moved classification, where before it ended Failed.",
+      "mitigation": "The retry merges onto the current tip and re-verifies, so nothing unverified lands. `stale_changes` is None when the base has no equal-tree commit, which keeps today's path. D198 and the CHANGELOG name these cases."
+    },
+    {
+      "risk": "athena-git/src/lib.rs is a listed deliverable and stays unchanged, so the unchanged-planned-file send-back (run/mod.rs:1744-1761) could fire.",
+      "mitigation": "The producer's report names it in `unchanged_planned_files` with the reason that `diff_tree` and `attrs::classify` already give the paths and classes. Step 9 repeats this."
+    },
+    {
+      "risk": "docs/design/native-pr-landing.md section 5.7 still describes re-verification as user-requested; it is not a listed deliverable.",
+      "mitigation": "D198 and the CHANGELOG say the drain carries stale jobs and that `athena land` is unchanged; D198's Tradeoff names the doc as a follow-up."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "The stale outcome and its 'governed content changed' reason; the landing contract `fingerprint(tree) == verified`",
+      "dependent": "crates/athena-core/src/land.rs `plan` (land.rs:161-237) and its callers run/close.rs:277 and 560",
+      "kind": "code",
+      "test": "land.rs `plan` tests (land.rs:1313, 1378, 1412, 1510, 1528), unchanged and passing under `cargo test --locked`; run/tests.rs `stale_seed_*` (8511-8720)",
+      "reason": "Unchanged. The plan adds a struct and a helper to land.rs and does not touch `plan`, `equivalent_base` or the fingerprint compare, so a carried job lands under the same rule as any job."
+    },
+    {
+      "name": "The preconditions of a stale carry (the helper extracted from `stale_seed`)",
+      "dependent": "crates/athena-core/src/run/mod.rs `stale_seed` (called at 1172) and `resume_candidate` (1390)",
+      "kind": "code",
+      "test": "run/tests.rs `stale_seed_merges_a_candidate_the_tip_does_not_conflict_with` (8511), `stale_seed_seeds_a_conflict_with_git_s_merge_and_the_conflicting_paths` (8534), `stale_seed_is_none_when_the_job_is_not_stale_or_its_candidate_cannot_be_merged` (8572), `stale_seed_merges_when_the_branch_was_rebuilt_on_an_equal_tree_base` (8651), `stale_seed_is_none_when_the_base_was_squashed_into_the_branch` (8689); the new core `stale_carry_tests` call the same preconditions through `stale_changes`",
+      "reason": null
+    },
+    {
+      "name": "The drain's retry set, `RunStep::Failed` and the hold check",
+      "dependent": "crates/athena-cli/src/drain.rs `RunStep::Failed` (built at 1860 and 1938, matched at 2173), `Drain::attempts`, `run_job`",
+      "kind": "code",
+      "test": "New drain.rs `stale_carry_tests`; existing tests/drain.rs `a_run_with_no_outcome_is_run_again_and_never_retried` (1841) and `a_timed_out_run_is_retried_to_resume_from_its_kept_work` (1823) guard the old arms",
+      "reason": null
+    },
+    {
+      "name": "The hold: two attempts that did not land (`HOLD_ATTEMPTS = 2`)",
+      "dependent": "crates/athena-core/src/scope_guard.rs `verdict_of` (667) and `line_holds` (1068-1090), read through `Steps::held` (drain.rs:4738) and `held_reason` (drain.rs:2125, 2223)",
+      "kind": "rule",
+      "test": "drain.rs `stale_carry_tests::a_held_line_still_gets_the_one_carry_and_a_second_failure_ends_the_item`; scope_guard.rs is not edited, so its hold tests (scope_guard.rs:1788) are unchanged",
+      "reason": null
+    },
+    {
+      "name": "`Steps` trait: new method `stale_changes`",
+      "dependent": "Every `impl Steps`: `Stub` (tests/drain.rs:127), `Replay` (tests/drain.rs:7243), `World` (drain.rs:6967), `Lane` (7988), `Refused` (5423), `Retiring` (5545), `Capped` (5632), `Housekeeping` (5744), the drain.rs unit `Stub` (5353), tests/job_plan.rs, and `RealSteps` (4703)",
+      "kind": "code",
+      "test": "drain.rs `stale_carry_tests::a_drain_that_never_sees_a_stale_job_asks_for_no_stale_changes_and_logs_as_before` and the unchanged existing drain tests",
+      "reason": "The method has a default body returning None (as `rebase` does at drain.rs:810), so no implementor changes. Only `RealSteps` overrides it, and the new scripted Steps scripts it. A default None means a double never gets a carry."
+    },
+    {
+      "name": "The 'try again on <job>' request form and the retry chain for a stale job",
+      "dependent": "crates/athena-core/src/reading/retry.rs `earlier_attempt_with` (22-82), `retries_by_job` (246), `job_history` (210); `Athena::retry` (reading.rs:1278)",
+      "kind": "code",
+      "test": "The new core overlap test checks the retry's request text and the original request in the producer prompt",
+      "reason": "Read, not changed. Stale is already retryable (retry.rs:45) and the original request is carried (retry.rs:66-79). A landed retry unblocks items that depend on the stale job."
+    },
+    {
+      "name": "The `[parallel] max_concurrency` path into landing",
+      "dependent": "`drain` (drain.rs:3297) and `drain_concurrent` (3310) into `Drain::work`/`attempts`; the landing queue (`enter_queue` 1953, `await_head` 1964) and `land` (2196). athena.toml is not changed.",
+      "kind": "host_setting",
+      "test": "Criterion 3: the new log test and the existing concurrent drain tests (`Lane`, `World` in drain.rs; run/tests.rs:11822)",
+      "reason": "With `max_concurrency = 1` the order and outcomes are identical unless a run returns Stale. A serial drain can still see Stale from a hand commit of governed content during a run (land.rs:224-227), a branch switch (`Plan::OtherBranch` mapped to Stale, run/close.rs:278-294), a moved classification (land.rs:200-206) or a records replay conflict (land.rs:213-217); such an item is now carried once when `stale_changes` is Some. A carried job re-enters `attempts` and the landing queue as any passed job does. D198 says this."
+    },
+    {
+      "name": "Causes of a Stale outcome other than sibling landings, now retried by the drain",
+      "dependent": "run/close.rs:278-294 (OtherBranch to Stale), land.rs:189-193 (base not an ancestor), land.rs:200-206 (classification moved), land.rs:213-217 (records replay conflict), land.rs:224-227 (governed content changed)",
+      "kind": "code",
+      "test": "Core `stale_carry_tests` (the governed-content cause) and the drain test `a_stale_job_with_nothing_to_carry_keeps_todays_second_attempt` (stale_changes None)",
+      "reason": "Where the base is not an ancestor and has no equal-tree commit, `stale_seed` returns None (run/mod.rs:633-635), so `stale_changes` is None and today's path stays. For the other causes the retry merges the candidate onto the current tip and re-verifies it, so the landing gate is the same."
+    },
+    {
+      "name": "RealSteps wiring of `stale_changes`",
+      "dependent": "crates/athena-cli/src/drain.rs `RealSteps` (4564-5049), `RealSteps::live` (4582)",
+      "kind": "code",
+      "test": "drain.rs `stale_carry_tests::real_steps_report_no_stale_changes_for_a_job_that_is_not_stale` over `athena_core::test_support::make_athena`",
+      "reason": null
+    },
+    {
+      "name": "The scope checks that read the deliverables list",
+      "dependent": "crates/athena-core/src/run/producer.rs:337 and 484-495; run/mod.rs:1718-1761 (`planned_paths`, `unchanged_planned_files`, `outside_allowed_paths`)",
+      "kind": "rule",
+      "test": null,
+      "reason": "They compare the producer's changed files with the plan's files and the deliverables. The listed athena-git/src/lib.rs stays unchanged, so the report must name it in `unchanged_planned_files` with a reason, or the candidate is sent back. The plan stays inside the list, so no file outside it is written."
+    },
+    {
+      "name": "The CI shard split",
+      "dependent": "xtask/shard-timings.txt (one line per test target, CHANGELOG.md:19)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No new test target is added (inline modules only), so no shard line is needed."
+    },
+    {
+      "name": "Decision log, links and text scans for the new docs",
+      "dependent": "docs/decisions.md D198 structure; the hand-kept-file drift check `mirror_drift_in` (run/producer.rs:506-510); docs/decision-links.toml; xtask/tests/policy.rs boundary words and personal-data scan",
+      "kind": "rule",
+      "test": "`cargo test --locked`: the decision-links check ('Amends D10' needs the matching `[[link]]`) and the policy scans",
+      "reason": "D198 has the same six fields as D197 (decisions.md:5934-5993). The new text names no machine or person and holds no email-like string."
+    },
+    {
+      "name": "The by-hand retry hint and the PR-landing doc",
+      "dependent": "docs/design/native-pr-landing.md section 5.7; the stale hint printed by status.rs and display.rs:1040 and run/close.rs:431-435",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged. `athena land` and a job run by `go` still print the hint, and the drain's note adds the automatic carry beside it. native-pr-landing.md is not a deliverable and stays true for `athena land`; D198's Tradeoff names it as a follow-up."
+    },
+    {
+      "name": "Refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the reading and admission checks",
+      "kind": "rule",
+      "test": null,
+      "reason": "None is added or changed, and no input form is newly accepted or refused. The overlap rule is the existing `stale_paths`. So no corpus case is added and `cargo test -p athena-core --test refusal_corpus` is unaffected."
+    },
+    {
+      "name": "Prompt and context sets",
+      "dependent": "docs/system-facts.md prompt budgets (`system_facts_budgets_match_computed`)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No prompt file, brief or context asset is edited, so no budget line changes."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Two tests, run by one filter: the cli test `a_stale_job_on_disjoint_landings_is_carried_and_lands` is the proof that fails on the base by behavior; the core test `a_job_that_goes_stale_on_a_disjoint_landing_is_carried_and_lands_with_no_producer_run` proves the real no-producer carry on the merged tree. The core test's doc comment says its shape (a README change plus a sibling `docs/sibling.md`) is a made-up stand-in, because the evidence jobs' records are unreadable, and not a replay of a real job. Production entry points: `drain::drain` driving `Drain::attempts` (cli) and `Athena::stale_changes`, `Athena::retry`, `Athena::go` (core). Guards and preconditions: the job is `Closed(Stale)`, its candidate has a commit and no violations, the objects are present and `equivalent_base` finds a base on the head (run/mod.rs:612-635); the drain has an attempt left (`failures + 1 < ATTEMPTS`). Core flow: a repository from the minimal shape of run/tests.rs:309-356 (athena.toml, defaults.toml, README.md); the script's Verifier turn commits `docs/sibling.md` to the branch once (an AtomicBool), which is the sibling's landing and is disjoint from the README change; `ask` then `go` ends Stale with the reason `governed content changed ...` (land.rs:224-227, unchanged); then `Athena::stale_changes(job)`; then `retry` and `go` on the retry job. Cli flow: scripted `Steps` returns run results [Stale, Landed] and a canned `stale_changes` of candidate [src/a.rs], main [src/b.rs].",
+      "command": "cargo test --locked stale_carry_tests",
+      "observes": "Core: the first `go` is Stale. `stale_changes` is Some with candidate [README.md] and main [docs/sibling.md]. The retry job's request is `try again on <first job>` and its `go` ends Landed. Invocation counts: planner 0, producer 1 (no new producer run), verifier 2. The retry's UI lines include `merge` and `checks` (run/mod.rs:723-725 and the checks line, as run/tests.rs:8456-8463), so the checks ran on the merged tree. `done.verification` is present. The branch holds both `docs/sibling.md` and the README change, and `Records::load` shows the retry job landed. Cli: the call log is `read Queued`, `run job-a`, `stale_changes job-a`, `read Retry(\"job-a\")`, `run job-b`, `land job-b`; one drain note says no governed file changed on the branch overlaps the job's files and that its candidate is carried; the report shows landed 1. All of it also passes under plain `cargo test --locked`.",
+      "fails_without": "On the base the cli test fails: `run_job` leaves Stale out of the retry set (drain.rs:1938-1946), so the log has no `read Retry` and no `land`, and the item ends Failed. The core test fails on the base only because `Athena::stale_changes` does not exist and the module does not compile there; the carry itself (retry, go, landing) already works on the base, so the core test is not the base-failing proof.",
+      "seam": "Production entries: `drain::drain` with `Drain::attempts` (cli module added by step 7) and `Athena::stale_changes`, `retry`, `go` on a real git repository built in the test (core module added by step 4). Doubles: `athena_agent::fake::FakeAgentDriver` with a script of canned reader, producer and verifier turns, injected through `crate::test_support::make_athena` (exists, test_support.rs:893; compiled under `cfg(test)`, lib.rs:164). The sibling landing is a real git commit made inside the script's Verifier turn. In the cli, a scripted `Steps` returns canned `Run`, `Read`, `Landing` and `stale_changes` answers (pattern of the unit `Stub`, drain.rs:5346, exists). It holds no decision: the overlap rule `stale_paths`, the retry choice and the hold skip are real drain code. `Athena::stale_changes` and `Steps::stale_changes` are added by steps 3 and 5."
+    },
+    {
+      "criterion": 2,
+      "method": "Cli test `a_stale_job_whose_paths_overlap_the_branch_gets_exactly_one_retry_and_lands_nothing`: scripted `Steps` run results [Stale, Stale], canned `stale_changes` of candidate [src/a.rs], main [src/a.rs, docs/x.md], and `held` answering held once a run was made (this covers the `carrying` skip). Calls `drain(&steps, limits, &Quiet)`. The second outcome is canned and is not the evidence for 'nothing landed'; the cli test shows the drain's own decisions (one retry read, no third attempt, no land call). Core test `a_job_that_goes_stale_on_an_overlapping_landing_gets_one_retry_with_its_request_kept_and_lands_nothing_before_it_is_verified`: the Verifier hook commits a conflicting README edit (`# Demo` plus a different line) instead of the sibling file. The test reads `stale_changes` (candidate [README.md], main [README.md]); asserts that nothing landed after the stale attempt (no `Landed` job in `Records::load`, the stale job's landing not attempted, the branch tip is the sibling's commit, the README is the sibling's text); then runs `retry` and `go`. The script records the producer prompt, as `Seen` does in run/tests.rs:11826. Guards: the same `stale_seed` preconditions; `ATTEMPTS = 2`.",
+      "command": "cargo test --locked stale_carry_tests",
+      "observes": "Cli: exactly one `read Retry(\"job-a\")`, exactly one `stale_changes` call (the second stale outcome ends the item without asking again), two `run` calls, no `land`, a note that names `src/a.rs`, and the item ends Failed after the second attempt with no third read (drain.rs:2208-2226). Core: after the first `go` the stale job is `Closed(Stale)` with landing not attempted and nothing landed. Records then hold exactly two jobs for the request. The retry's request starts `try again on <first job>`, and its producer prompt contains the original request text and the conflicted path `README.md` (`StaleSeed::Conflict`, run/mod.rs:649-667, 1261-1269). Producer runs are 2, so the conflict started the seeded producer. The script's producer resolves the conflict, real checks and the real verifier run, and the retry ends Landed, so the retry lands only after its own re-verification. This is the narrower meaning of 'nothing landed' the user is asked to accept.",
+      "fails_without": "On the base the cli log has zero `read Retry`: the second attempt is a bare `go` on the closed job, so the test fails on its `read Retry` count and its `stale_changes` count. In core the module does not build because `stale_changes` does not exist.",
+      "seam": "Same real seams as criterion 1: core `go`/`retry`/`stale_changes` over `make_athena` with a scripted `FakeAgentDriver`, and `drain::drain` over a scripted `Steps`, all added by steps 3 to 7. The `held` canned answer is a flag that switches on after the first run; it holds no logic. The overlap list comes from the real `stale_paths`, not from the double."
+    },
+    {
+      "criterion": 3,
+      "method": "Run the whole suite. Existing tests that guard the old paths stay unchanged: tests/drain.rs `a_timed_out_run_is_retried_to_resume_from_its_kept_work` (1823), `a_run_with_no_outcome_is_run_again_and_never_retried` (1841), `every_item_failing_twice_is_passed_over_and_none_stops_the_batch` (1689), `items_are_worked_in_plan_order_not_oldest_first` (360), `the_drain_dispatches_in_the_order_the_plan_showed_and_reports_the_turns_it_took` (477), and the Lane and World concurrent doubles in drain.rs; run/tests.rs `two_jobs_plan_together_and_build_one_after_the_other` (11822) and `stale_seed_*` (8511-8720); the land.rs `plan` tests; lifecycle.rs. One new cli test, `a_drain_that_never_sees_a_stale_job_asks_for_no_stale_changes_and_logs_as_before`, scripts run results [Failed, Landed]: the log must equal the pre-change shape (`read Queued`, `run`, `read Retry`, `run`, `land`) with zero `stale_changes` calls. Entry: `drain::drain`, which both the serial path (drain.rs:3297) and `drain_concurrent` (3310) reach through `Drain::work`. The claim is exact: with `[parallel] max_concurrency = 1` the order and outcomes are identical to the base unless a run returns Stale. A serial drain can still see Stale, from a hand commit of governed content during a run, a branch switch (run/close.rs:278-294), a moved classification (land.rs:200-206) or a records replay conflict (land.rs:213-217); such an item is now retried once when `stale_changes` is Some, where before it ended Failed. D198 and the CHANGELOG say so.",
+      "command": "cargo test --locked",
+      "observes": "All existing tests pass unchanged. The new log test shows the same call log, order and report as before and no `stale_changes` call. The new branch is reachable only when a run returns Stale.",
+      "fails_without": "If Stale were retried without the `stale_changes` guard, or the retry set were widened to other outcomes, `a_run_with_no_outcome_is_run_again_and_never_retried` and the new log test would fail with an extra read or a `stale_changes` call.",
+      "seam": "The existing suite and its existing fakes: `Stub` in tests/drain.rs:41, `Fixture` and `Scenario` in tests/common/mod.rs (exist, not edited), and the scripted Steps of `drain::stale_carry_tests` added by step 7. Entry: `drain::drain` and `Drain::attempts`."
+    },
+    {
+      "criterion": 4,
+      "method": "Review the diff, then run the land.rs tests. `governed_changes_since` calls `athena_git::attrs::classify` and keeps `PathClass::Governed`. The overlap is the existing `stale_paths` in drain.rs. A search of the diff for `is_governance` and for a new path-list constant finds nothing. The tests use `repo()` (a `.gitattributes` with `athena-exclude`, as land.rs:814-826) and a second repository with an `athena-readonly` rule. The realistic branch is: base P; a sibling job landing (`docs/sibling.md`, trailer `Athena-Job`); a records-only commit (`records/x.json`); an intervention commit editing the excluded path; a hand governed edit. It differs from the real repository in having no `athena/records` branch and no squash merges. Entry: `land::governed_changes_since(git, base, head)` on a temp repository (`Git::isolated`, as land.rs:814-856).",
+      "command": "cargo test --locked governed_changes_since",
+      "observes": "The result is exactly the governed paths (`docs/sibling.md` and the hand edit). The `records/` path, the excluded path and the readonly path are left out. A path Governed under the base's rules but excluded under the head's rules still follows the base's rules, as `plan` does (land.rs:196-206). `git diff -- crates/athena-core/src/land.rs crates/athena-core/src/run/mod.rs crates/athena-cli/src/drain.rs` shows no `is_governance` and no new path list.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Review the diff, then `cargo test --locked` (the decision-links reconcile check and the xtask policy scans parse these files). docs/decisions.md gets one new entry, D198 (D197 is the last, at line 5934), appended at the end in the form of D197 (Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance). The Provenance bullet states the root cause the code shows (the drain never retried a stale job, drain.rs:1938-1946, although `athena retry` already carries one, run/mod.rs:605-669, so a job stale from other landings was dropped and not carried), the rule, the unchanged landing gate, what was read and run, and that the count of the seven evidence jobs is 'not measured' because their ids occur in no readable file. It also says the criterion-1 test shape is a stand-in, names the serial causes of Stale, states the narrower meaning of 'nothing landed', and states that no test joins the real drain with a real stale job. It says 'Amends D10'. docs/decision-links.toml gains one `[[link]] older = \"D10\" newer = \"D198\" status = \"amended\"`, placed before the [[governs]] table. docs/design/parallel-jobs.md is updated at section 3 (line 122), section 7 points 3 and 4 and 'Consequence for use' (365-385), and alternative E (549), to say that the drain carries a stale job whose kept candidate can be merged, and that `athena retry` is the same path by hand.",
+      "command": "git diff -- docs/decisions.md docs/decision-links.toml docs/design/parallel-jobs.md",
+      "observes": "The decisions.md diff shows only added lines at the end. The link resolves, so the decision-links check passes, and `cargo test --locked` passes (including the xtask boundary-word and personal-data scans).",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Review the diff. One entry is added at the top of `### Changed` under `[Unreleased]` (CHANGELOG.md:17), in the form of the entries there. It gives the request (a retry of job 20261216-121048-gg00; this is job 20261216-203231-gkya), the root cause (the drain gave up on a verified job that went stale because other governed files landed, though the carry existed by hand), the fix, what is not done, the limits (evidence count not measured; the made-up stand-in shape; the drain's choice and the real carry are tested apart; overlap and disjoint both take one retry), and the tests.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "The entry names the same root cause as D198, reports the evidence count as 'not measured' (the seven job ids are in no readable file), claims no rescue count, says that serial drains can now carry the serial causes of Stale, and makes no refusal-rate claim.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three recorded checks on the final tree in turn, then `git status` and `git diff --stat`. Guards: the tree is the producer's final candidate; the checks are the ones Athena runs for the change capability. Precondition: the candidate tree holds the steps' edits; the new test modules are compiled by `cargo test --locked`, so they sit inside the check.",
+      "command": "cargo test --locked",
+      "observes": "`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` all pass. `git status` lists only crates/athena-core/src/land.rs, crates/athena-core/src/run/mod.rs, crates/athena-cli/src/drain.rs, docs/decisions.md, docs/decision-links.toml, docs/design/parallel-jobs.md and CHANGELOG.md. It lists nothing under records/, nothing under crates/athena-cli/tests/, no run/tests.rs, no athena-git/src/lib.rs, and not athena.toml or defaults.toml.",
+      "fails_without": "A formatting difference fails `cargo fmt --all --check`. A warning such as an unused `StaleChanges` field or a helper with no caller fails clippy under `-D warnings`. A changed drain order or outcome fails `cargo test`. A test file added outside the deliverables shows in `git status` and breaks the 'only the deliverables change' half.",
+      "seam": "Production entry: the recorded checks Athena runs on the candidate tree, and `git status` on that tree. These are the real commands; there is no double, and the verifier runs them itself. The seam exists today, since the checks are configured in athena.toml."
+    }
+  ],
+  "open_questions": [
+    "Host: Are the records of the seven evidence jobs (egnb, qbwe, h7je, k8mh, 0j4b, 042815-ntc7, 030952-0f7a) readable by the producer? `records/` is absent from the snapshot and HISTORY.txt (system facts). A search of the whole working copy for all seven ids and for the earlier job id gg00 found 0 matches. Without them, how many of the seven the new rule would have rescued cannot be measured, so D198 and the CHANGELOG say 'not measured' and give no count, and the criterion-1 test uses a made-up stand-in shape.",
+    "User: Criterion 2 says that when main's changed files overlap the job's own paths, exactly one retry is queued and nothing lands. In this code git decides inside `go` whether the kept candidate merges with no producer or a producer starts from the conflict (run/mod.rs:605-669, 1167-1180). The drain cannot pass an overlap verdict into `go` without a new field on `Athena` (struct literals in four non-deliverable files) or a change to `stale_seed`, which the hand `athena retry` also uses. The plan therefore queues one retry for overlapping and disjoint jobs alike, and reads 'nothing landed' as 'the stale attempt lands nothing; the retry lands only after its own re-run checks and verifier'. Is that reading acceptable?"
+  ],
+  "producer_section_sha256": "9ecd568d7421cad082bb4d8a87c4a2559d1c384ec1a55243024ad8518f825663"
+}
