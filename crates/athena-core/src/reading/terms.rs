@@ -42,8 +42,12 @@ pub(super) fn repository_glossary(
 /// reason. The test `ambiguous_and_ungated_terms_cover_the_ontology` requires every `[[term]]` of
 /// `docs/ontology.toml` to be in exactly one of this list and [`AMBIGUOUS_NAMES`], so adding a term to the
 /// ontology fails the build until someone decides whether readings must define it.
+///
+/// `publish` is here because the reader's brief held no definition of a delivery verb when request wording
+/// became a narrow file deliverable (job 20261014-082328-g6vy): the fix gives the reader the meaning through
+/// the glossary, and `check_outcome_state` already judges the reading, so no `Term publish:` line is required.
 #[cfg(test)]
-pub(super) const UNGATED_TERMS: [(&str, &str); 6] = [
+pub(super) const UNGATED_TERMS: [(&str, &str); 7] = [
     (
         "planning",
         "a common word that most requests use in its plain sense",
@@ -67,6 +71,10 @@ pub(super) const UNGATED_TERMS: [(&str, &str); 6] = [
     (
         "product versus system",
         "a phrase of several words that the single-word matcher cannot match",
+    ),
+    (
+        "publish",
+        "a delivery verb that only the reader's glossary defines, since check_outcome_state already judges its readings",
     ),
 ];
 
@@ -337,4 +345,132 @@ pub fn check_defined_terms(reading: &Reading, request: &str) -> Result<()> {
         undefined.join(" and "),
         if undefined.len() == 1 { "it" } else { "them" }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use athena_context::briefs::GLOSSARY_HEADING;
+
+    /// The repository root of this checkout, where the real `docs/ontology.toml` lives.
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// The reader brief for `request`, built as `read_once` builds it, with `glossary` as the repository's terms.
+    fn brief_for(request: &str, glossary: Vec<athena_context::briefs::GlossaryTerm>) -> String {
+        reader_brief(&ReaderInputs {
+            request: request.to_string(),
+            glossary,
+            earlier_attempt: None,
+            referenced_jobs: Vec::new(),
+            history: Vec::new(),
+            reference: Forecast {
+                p_reading_accepted: 0.8,
+                p_verification_passes: 0.7,
+                p_user_intervenes: 0.1,
+                cost_usd: Quantiles::new(0.2, 0.5, 1.5).unwrap(),
+                wall_time_s: Quantiles::new(100.0, 300.0, 900.0).unwrap(),
+            },
+            reference_basis: "fixed values for the test".into(),
+            classes: vec!["feature".into()],
+            producer_models: vec!["model".into()],
+            producer_default: "model".into(),
+            listing: Vec::new(),
+            verifier_can_run: Vec::new(),
+            headroom: Vec::new(),
+            refusal: None,
+            enabled_roles: Vec::new(),
+        })
+    }
+
+    /// The definition of the `publish` term of the real ontology, as the brief prints it: one run of text.
+    fn publish_definition() -> String {
+        let glossary = repository_glossary(&repo_root());
+        let term = glossary
+            .iter()
+            .find(|t| t.name == "publish")
+            .expect("docs/ontology.toml defines the publish term");
+        term.definition
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A temporary repository root whose `docs/ontology.toml` is the real file without the `publish` term.
+    fn root_without_publish() -> tempfile::TempDir {
+        let text = std::fs::read_to_string(repo_root().join("docs/ontology.toml")).unwrap();
+        let marker = "\n[[term]]\n";
+        let at = text
+            .find("name = \"publish\"")
+            .expect("the real file has it");
+        let start = text[..at].rfind(marker).expect("a term opens before it");
+        let end = text[at..].find(marker).map_or(text.len(), |i| at + i);
+        let stripped = format!("{}{}", &text[..start], &text[end..]);
+        assert!(!stripped.contains("name = \"publish\""));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/ontology.toml"), stripped).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_publish_request_brief_defines_a_delivery_verb_as_an_observable_state() {
+        let request = "Publish a first explainer page on how firstmate handles work.";
+        let brief = brief_for(request, repository_glossary(&repo_root()));
+        let definition = publish_definition();
+        assert!(brief.contains(GLOSSARY_HEADING), "{brief}");
+        assert!(
+            brief.contains(&format!(
+                "- publish (also: deploy, share, release): {definition}"
+            )),
+            "{brief}"
+        );
+        // The meaning the reader needs: the user-visible state, and the workflow file that delivers it.
+        assert!(
+            definition.contains("a state they can observe"),
+            "{definition}"
+        );
+        assert!(definition.contains(".github/workflows"), "{definition}");
+    }
+
+    #[test]
+    fn every_delivery_verb_of_the_outcome_check_brings_the_definition_into_the_brief() {
+        let glossary = repository_glossary(&repo_root());
+        let definition = publish_definition();
+        for (verb, _) in DELIVERY_VERBS {
+            assert!(
+                glossary
+                    .iter()
+                    .any(|t| t.name == verb || t.aliases.iter().any(|a| a == verb)),
+                "no ontology term is named or aliased {verb}"
+            );
+            let capitalised = format!("{}{}", verb[..1].to_uppercase(), &verb[1..]);
+            for request in [
+                format!("{capitalised} the site"),
+                format!("- {verb} the site"),
+                format!("1. {capitalised} the report"),
+            ] {
+                let brief = brief_for(&request, glossary.clone());
+                assert!(brief.contains(GLOSSARY_HEADING), "{request}: {brief}");
+                assert!(brief.contains(&definition), "{request}: {brief}");
+            }
+        }
+        let brief = brief_for("Fix the typo in README.md", glossary);
+        assert!(!brief.contains(GLOSSARY_HEADING), "{brief}");
+    }
+
+    #[test]
+    fn without_the_publish_term_the_brief_has_no_defined_terms_section() {
+        let request = "Publish a first explainer page on how firstmate handles work.";
+        let root = root_without_publish();
+        let glossary = repository_glossary(root.path());
+        // The stripped file still parses, so an empty section is not caused by a parse failure.
+        assert!(glossary.iter().any(|t| t.name == "Hermes"));
+        assert!(!glossary.iter().any(|t| t.name == "publish"));
+        let without = brief_for(request, glossary);
+        assert!(!without.contains(GLOSSARY_HEADING), "{without}");
+        let with = brief_for(request, repository_glossary(&repo_root()));
+        assert!(with.contains(GLOSSARY_HEADING), "{with}");
+    }
 }
