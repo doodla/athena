@@ -1619,6 +1619,152 @@ mod tests {
         );
     }
 
+    /// A job with this request, closed with `state` and `reason`, whose one critique does or does not store
+    /// a misread explanation.
+    fn closed_job(
+        id: &str,
+        request: &str,
+        state: OutcomeState,
+        reason: &str,
+        mismatch: bool,
+    ) -> JobRecords {
+        let job = JobId::parse(id).unwrap();
+        JobRecords {
+            id: Some(job.clone()),
+            request: Some(Request {
+                job: job.clone(),
+                text: request.into(),
+                received_at: jiff::Timestamp::UNIX_EPOCH,
+                channel: "cli".into(),
+            }),
+            critiques: vec![athena_data::records::Critique {
+                job: job.clone(),
+                round: 1,
+                at: jiff::Timestamp::UNIX_EPOCH,
+                invocation_seq: Some(3),
+                agent_verdict: Some(athena_data::records::CritiqueVerdict::Accept),
+                final_verdict: athena_data::records::CritiqueVerdict::Accept,
+                findings: Vec::new(),
+                request_reading_mismatch: mismatch.then(|| "It reads a refactor".into()),
+                summary: None,
+            }],
+            outcome: Some(athena_data::records::Outcome {
+                job,
+                state,
+                reason: reason.into(),
+                at: jiff::Timestamp::UNIX_EPOCH,
+                totals: None,
+                branch: None,
+                base_commit: None,
+                candidate_commit: None,
+                after_blocked: false,
+                through_commit: None,
+            }),
+            ..JobRecords::default()
+        }
+    }
+
+    fn records_of_jobs(jobs: Vec<JobRecords>) -> Records {
+        let mut records = Records::default();
+        for job in jobs {
+            records.jobs.insert(job.id().as_str().to_string(), job);
+        }
+        records
+    }
+
+    const MISREAD_A: &str = "20261101-000000-aaaa";
+    const MISREAD_B: &str = "20261101-000100-bbbb";
+    const MISREAD_C: &str = "20261101-000200-cccc";
+
+    fn misread_stop() -> String {
+        format!(
+            "{} the critic judged that the reading misread the request: x (round 1 of 3).",
+            athena_data::records::PLANNING_STOPPED_PREFIX
+        )
+    }
+
+    #[test]
+    fn a_job_stopped_as_a_misread_is_read_from_stored_fields_not_from_text() {
+        let stop = misread_stop();
+        let failed =
+            |mismatch| closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, mismatch);
+        assert!(stopped_as_misread(&failed(true)));
+        // A critique with no stored explanation is no misread, whatever the reason says.
+        assert!(!stopped_as_misread(&failed(false)));
+        // A failed job with a stored explanation whose reason is not a planning stop is not one either.
+        let other = closed_job(
+            MISREAD_A,
+            "do it",
+            OutcomeState::Failed,
+            "environment: low disk",
+            true,
+        );
+        assert!(!stopped_as_misread(&other));
+        // A rejected job is not one.
+        let rejected = closed_job(MISREAD_A, "do it", OutcomeState::Rejected, &stop, true);
+        assert!(!stopped_as_misread(&rejected));
+    }
+
+    #[test]
+    fn the_one_reread_limit_is_read_from_the_retry_chain() {
+        let stop = misread_stop();
+        let first = closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, true);
+        let again = closed_job(
+            MISREAD_B,
+            &format!("try again on {MISREAD_A}"),
+            OutcomeState::Failed,
+            &stop,
+            true,
+        );
+        let records = records_of_jobs(vec![first, again]);
+        // The first job is not a retry: nothing earlier was a misread, so it may be read again.
+        assert_eq!(earlier_misread(&records, &records.jobs[MISREAD_A]), None);
+        // The reread has the misread job in its chain, so it is not read a third time.
+        let found = earlier_misread(&records, &records.jobs[MISREAD_B]);
+        assert_eq!(found.as_ref().map(JobId::as_str), Some(MISREAD_A));
+    }
+
+    #[test]
+    fn a_retry_of_a_job_that_was_not_a_misread_has_no_earlier_misread() {
+        let stop = misread_stop();
+        // The earlier job failed in planning with accept critiques only.
+        let first = closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, false);
+        let again = closed_job(
+            MISREAD_B,
+            &format!("try again on {MISREAD_A}"),
+            OutcomeState::Failed,
+            &stop,
+            true,
+        );
+        let records = records_of_jobs(vec![first, again]);
+        assert_eq!(earlier_misread(&records, &records.jobs[MISREAD_B]), None);
+    }
+
+    #[test]
+    fn the_successor_of_a_misread_job_is_its_standing_retry() {
+        let stop = misread_stop();
+        let first = closed_job(MISREAD_A, "do it", OutcomeState::Failed, &stop, true);
+        let again = closed_job(
+            MISREAD_B,
+            &format!("try again on {MISREAD_A}"),
+            OutcomeState::Failed,
+            "other",
+            false,
+        );
+        let unrelated = closed_job(MISREAD_C, "else", OutcomeState::Failed, "other", false);
+        let records = records_of_jobs(vec![first, again, unrelated]);
+        assert_eq!(
+            misread_successor(&records, MISREAD_A)
+                .as_ref()
+                .map(JobId::as_str),
+            Some(MISREAD_B)
+        );
+        // The retry is not itself a misread, and an unrelated job has no successor.
+        assert_eq!(misread_successor(&records, MISREAD_B), None);
+        assert_eq!(misread_successor(&records, MISREAD_C), None);
+        assert_eq!(misread_successor(&records, "no-such-job"), None);
+    }
+
     #[test]
     fn a_queued_request_commit_names_the_request_not_its_priority() {
         let repo = tempfile::tempdir().unwrap();

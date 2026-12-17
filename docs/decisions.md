@@ -6207,3 +6207,62 @@ should replace those estimates with its figures.
   (the brief for the g6vy request holds the glossary and the definition; the brief built from the file without the
   term has no glossary), `cargo test -p athena-cli --test ontology` and `cargo test -p athena-core
   ambiguous_and_ungated_terms_cover_the_ontology`. Not measured: whether readers of delivery requests change.
+
+## D202 · A misread verdict reads the request again once, as a linked retry job, and the drain follows it
+
+- **Case:** Proposal 20261108-220029-48yj (key planning-critic-misread-verdict-stops-job-instead-of-rereading):
+  six jobs ended in planning because the plan critic judged that the reading misread the request (among them
+  20261027-054248-rjf1, 20261103-135304-bwqp, 20261107-031917-r96w, 20261107-110049-k8c2, 20261027-044511-q59y and
+  20261027-202603-9dpf, and the introspections 20261108-202036-khkh, 20261108-140502-2pkq and 20261103-135735-32k5).
+  Root cause: `end_round` in `crates/athena-core/src/run/planning.rs` treated the misread verdict like a reject and
+  failed the job at once, though a misread is a fault of the reading, which the reader can act on, and not of the
+  plan. The one agent that could repair it was never asked, so the planning spend was lost and the request was
+  left for a person or the drain's own retry.
+- **Decision:** `end_round` no longer stops the job on a misread: it files the plan and the critique and returns
+  `RoundEnd::Misread` with the stop text, and `plan_round` returns `Planned::Misread`. `dispatch` closes the job as
+  failed with that text, as before, and adds "The reading was already re-read once: job X read this request again
+  after a misread verdict." when the job is itself the reread. After the job's closing commit and its hooks,
+  `go_with_stages` calls `read_again_after_misread` (`crates/athena-core/src/run/pin.rs`). For a job that
+  `stopped_as_misread` (outcome failed, a planning-stop reason, a stored `request_reading_mismatch`; all stored
+  fields, no reason text beyond its prefix) and has no `earlier_misread` in its retry chain, it calls the existing
+  `Athena::retry`, so the request is read again by the ordinary path (`ask`, `first_reading`, `read_for`, the
+  usual refusal checks). The critic's explanation reaches the reader through the retry brief's earlier-attempt
+  section, which quotes the failed job's reason: no prompt file, reader input or budget changes. A flag caller
+  whose new reading has the same scope goes on to plan and run the new job; any other case, and a reading refused
+  twice, returns `GoResult::Reread` for the person to accept, the rule `dispatch` already applies to a reread after
+  a configuration change. The one-reread limit is read from the retry chain, with no new record field. In the
+  drain, `Run.job` names the job the run ended on, so the drain lands and retries that job, adds its spend, and
+  finds it from the records when the run ends in an error. Exits: ordinary stops (reject, last-round revise, agent
+  failures) read no second time; a `retry` that fails leaves the stopped job's result unchanged; a second misread
+  stops the job with the "already re-read once" text. No refusal rule is added: 0% of past accepted readings are
+  newly refused.
+- **Alternatives:**
+  - (a) Dispatch the same job a second time: refused by the append-only rule on `job.json` and
+    `brief-producer.md` (`Rule::AppendOnly`), which every Athena commit passes.
+  - (b) A new per-dispatch record kind: a new schema and a change to every reader of the accepted reading; larger
+    than the fault.
+  - (c) A new field on the reader's input for the critic's text: the reader prompt has no token headroom, and the
+    retry brief already carries the text.
+  - (d) Count rereads in a new record field: the retry chain already says it.
+  - (e) Read again for every planning stop: only the misread verdict says the reading is at fault.
+- **Tradeoff:** The reread is a second job ("try again on" the first), not the same job: the first job stays
+  closed as failed with its unchanged text, and its introspection still runs. A handed-back reread is a proposed
+  job on the `cli` channel with one reading, so the drain's work list runs it on its next pass, as it runs any
+  retry reading; holding a changed-scope retry for a person would change the work list for every retry and is not
+  done. The line's two-attempt hold counts the misread job and its reread, the same number of jobs as a misread
+  job and the drain's own retry before. A reread costs one reader call, one introspection call and a second
+  planning pass (about $0.13 for the introspection in the recorded misread cases, an estimate).
+- **Reversal cost:** Low; make `end_round` stop the job again and remove `read_again_after_misread`, `Run.job` and
+  the three helpers in `crates/athena-core/src/reading/retry.rs`.
+- **Provenance:** Proposal 20261108-220029-48yj. Root cause: a misread verdict ended the whole job though the
+  reader could act on it; the stop is decided in `end_round`. Read: `crates/athena-core/src/run/planning.rs`
+  (`end_round`, `plan_round`), `crates/athena-core/src/run/mod.rs` (`dispatch`, `go_with_stages`),
+  `crates/athena-core/src/run/pin.rs`, `crates/athena-core/src/reading.rs` (`retry`),
+  `crates/athena-core/src/reading/retry.rs` (`carry`, `earlier_jobs`, `retries_by_job`),
+  `crates/athena-gate/src/content.rs` (`Rule::AppendOnly`) and `crates/athena-cli/src/drain.rs` (`run_job`,
+  `Steps::run`). Ran: `cargo test -p athena-core a_misread_verdict_reads_the_request_again_and_carries_on` (the
+  reader runs a second time with the critic's explanation in its brief and the new job reaches the producer),
+  `cargo test -p athena-core a_second_misread_stops_the_job_after_one_reread`, `cargo test -p athena-core
+  an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time`, `cargo test -p athena-cli --test
+  job_plan` and `cargo test -p athena-cli --test drain misread`. Not measured: how often a reread reading is
+  accepted by the critic.
