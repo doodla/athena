@@ -5991,3 +5991,65 @@ should replace those estimates with its figures.
   `cargo test -p athena-cli --test run_notice`, `cargo test -p athena-cli --test binary` and `cargo test -p athena-core
   state::`. Not measured: how many of the seven kinds of kill a session survives on a real reclaimed container, and
   how long a start takes on a loaded host.
+
+## D198 · Landing reads whether the credential can write the work branches before it asks the host to merge
+
+- **Case:** Six introspections in six jobs (among them jobs 20261215-072127-qat6, 20261109-152932-vcpz and
+  20261216-034340-6mrx; failure class landing-push-403-after-branch-rebuild-leaves-local-diverged-from-remote) record a
+  landing whose push was refused with a 403 after the host had merged, so the person running Athena merged by hand and
+  the local branch and origin had diverged. D196 fixed the order of the rebuild (it reads the pushed heads, pushes
+  first and moves the local branch last), so the branch is no longer left diverged. It could not tell, before the
+  merge, that the credential git pushes with had no write access, so a refusal still came after the pull request was
+  merged and the landing stopped half done.
+- **Decision:** `Athena::check_work_pushes` (`crates/athena-core/src/land.rs`) runs before the host is asked to merge.
+  It finds the work branches the rebuild will push (`stacked_heads`, the body `published_heads` now calls after its
+  merged-commit guard, so the probed set and the pushed set cannot differ) and runs `git push --dry-run origin
+  <the head origin already holds>:refs/heads/<branch>` for each. That push is up to date: it writes no ref and sends no
+  object, yet it asks receive-pack what a real push asks. Git's own stderr that says the credential may not write
+  (`is_permission_refusal`: a 403 or 401 standing alone, or `forbidden`, `unauthorized`, `permission denied`,
+  `permission to`, `write access to repository not granted`, `authentication failed`, `invalid username or password`)
+  stops the landing with an error that names the branch, says write permission is missing, says the pull request was
+  not merged and the local branch is unchanged, and says to run `athena land <job>` again. Any other failure of the
+  probe is a warning in `PrReport.warnings`, and the landing goes on. `land_pr_checked` (in `gh/landing.rs`)
+  takes the check as an argument and calls it while the pull request is open and its head is the job's commit, before it waits for the checks and before the merge; `land_pr` is the same flow with a check that finds
+  nothing, and only `Athena::land_pr` passes the real one. The guard of OLY-B-BND-01 (`own_origin_url`) runs before the
+  probe, a repository with no origin checks nothing, and a non-GitHub origin never reaches the check because
+  `Athena::land_pr` refuses it earlier. The refused-push message of the rebuild after a merge gains the same
+  permission note when git's text is permission-shaped. This is information given to the landing, and its one hold
+  applies only when git itself answers with a permission refusal, where more information cannot help.
+- **Alternatives:**
+  - (a) A pending-push state file: D196's adoption already makes a rerun safe, and a file would be a second source of
+    truth.
+  - (b) Probe a scratch branch or delete the CI branch to test the right: both write to origin; the check must not.
+  - (c) Read the permission through the GitHub API: it needs a new call and scope, and it does not show the credential
+    git pushes with, which can differ from the token that merges.
+  - (d) Hold on any probe error: a network blip says nothing about permission and would hold landings that work today.
+  - (e) A new `Remote` trait method or a field on `LandPr`: the branches are found with `Git` and the cutover state,
+    which the free `land_pr` has not, and a field changes every struct literal in five files.
+- **Tradeoff:** The dry run shows what git's credential can do at the moment of landing: it catches a credential
+  revoked, expired or narrowed since the early push, and a git credential that differs from the `gh` token that
+  merges. It does not catch a branch rule, a missing `workflow` scope, a non-fast-forward or a lock, because a server
+  applies those when it receives an update; those still reach D196's path after the merge, which now names a
+  permission refusal when the text says so. A dry run is answered for the repository, so the tests do not claim that a
+  refusal is told per branch: the branches probed are those the rebuild will push, by construction. The right to
+  delete the CI branch is not probed. A landing with no stacked later job runs no probe and the rebuild pushes
+  nothing for it either. Extra git work per landing call: one listing of the commits, one read of origin per
+  candidate and one dry run per stacked branch; the time was not measured. The hold applies with `merge_via_rest` off
+  too, so `athena land` returns an error instead of a report while the credential cannot write, which is the case in
+  which a merge by hand would reach the same refused rebuild. The share of past accepted readings refused is 0%: the
+  matcher classifies git's push error text and never sees a request or a reading.
+- **Reversal cost:** Low; make `Athena::land_pr` pass `land_pr` (no check) and the flow is as before D198. The
+  permission note of the rebuild message and the `stacked_heads` split are harmless to keep.
+- **Provenance:** Root cause: landing did not know whether the credential could write the working branches, and it
+  treated the push as the last step, so a refusal was found only after the host had merged the pull request. Read:
+  `crates/athena-core/src/land.rs` (`rebuild_after_merge`, `rebuild`, `published_heads`),
+  `crates/athena-core/src/gh/landing.rs` (`land_pr`, `Athena::land_pr`, `after_merge`),
+  `crates/athena-core/src/gh/remote.rs`, `crates/athena-git/src/lib.rs` (`Git::exit`, `own_origin_url`) and `docs/decisions.md` D196. Ran: `cargo test -p
+  athena-core keep_tests` (a local bare repository as origin and a stand-in receive-pack program that answers 403:
+  the hold before the merge, the refused push after it, the adoption of earlier pushes, a writable origin, a probe
+  that cannot tell, no origin, and git's own text for a missing receive-pack) and `cargo test -p athena-core
+  gh::tests` (the order of the check before the merge, the matcher table, the call in `Athena::land_pr`). Not measured:
+  what GitHub's https receive-pack answers to a dry run for a credential without write access (the positive
+  wordings are the host's documented ones), whether the six past refusals were credential-wide or per branch (the
+  introspection records are not in the snapshot this was written from), and the time a probe takes. Earlier jobs of the
+  same class need no redo: their own changes landed with pass and are kept.

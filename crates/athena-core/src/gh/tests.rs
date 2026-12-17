@@ -1513,34 +1513,68 @@ impl Rig {
         commit: &str,
         ancestry: &dyn Ancestry,
     ) -> Result<PrReport> {
+        self.run_with_check(host, merge_via_rest, branch, commit, ancestry, &|| {
+            Ok(Vec::new())
+        })
+    }
+
+    /// [`Rig::run`] with `before_merge` as the step before the merge, as `Athena::land_pr` passes one.
+    fn run_checked(
+        &self,
+        host: &dyn PrHost,
+        merge_via_rest: bool,
+        before_merge: &dyn Fn() -> Result<Vec<String>>,
+    ) -> Result<PrReport> {
+        self.run_with_check(
+            host,
+            merge_via_rest,
+            "athena/bootstrap",
+            "cand1",
+            &Anc(true),
+            before_merge,
+        )
+    }
+
+    fn run_with_check(
+        &self,
+        host: &dyn PrHost,
+        merge_via_rest: bool,
+        branch: &str,
+        commit: &str,
+        ancestry: &dyn Ancestry,
+        before_merge: &dyn Fn() -> Result<Vec<String>>,
+    ) -> Result<PrReport> {
         let state = StateDir::new(self.dir.path().to_path_buf());
         let nap = |d: Duration| self.log.borrow_mut().push(format!("sleep {}", d.as_secs()));
-        land_pr(&LandPr {
-            state: &state,
-            job: &self.job,
-            branch,
-            commit,
-            verified_fingerprint: "verified",
-            pr: PrDraft {
-                title: "t",
-                body: "b",
-                head: "athena/bootstrap",
+        super::landing::land_pr_checked(
+            &LandPr {
+                state: &state,
+                job: &self.job,
+                branch,
+                commit,
+                verified_fingerprint: "verified",
+                pr: PrDraft {
+                    title: "t",
+                    body: "b",
+                    head: "athena/bootstrap",
+                },
+                squash: &text(),
+                host_name: HOST,
+                repository: "example/project",
+                merge_via_rest,
+                poll: Poll {
+                    attempts: self.attempts,
+                    delay: Duration::from_secs(1),
+                    sleep: &nap,
+                },
+                ancestry,
+                remote: &self.remote,
+                host,
+                content: &self.content,
+                records: None,
             },
-            squash: &text(),
-            host_name: HOST,
-            repository: "example/project",
-            merge_via_rest,
-            poll: Poll {
-                attempts: self.attempts,
-                delay: Duration::from_secs(1),
-                sleep: &nap,
-            },
-            ancestry,
-            remote: &self.remote,
-            host,
-            content: &self.content,
-            records: None,
-        })
+            before_merge,
+        )
     }
 
     fn stored(&self) -> PrLink {
@@ -1962,6 +1996,112 @@ fn a_merge_seen_later_is_found_by_number_and_checked_by_content() {
     assert_eq!(report.link.state, LinkState::MergedUnverified);
     assert_eq!(report.link.merged_commit.as_deref(), Some("other"));
     assert_eq!(host.merges.get(), 0);
+}
+
+#[test]
+fn a_work_push_check_that_refuses_stops_land_pr_before_the_merge() {
+    // Control: a check that finds nothing wrong lets the landing merge.
+    let rig = Rig::new();
+    let host = FakeHost::new(Checks::Green);
+    let report = rig.run_checked(&host, true, &|| Ok(Vec::new())).unwrap();
+    assert_eq!(host.merges.get(), 1);
+    assert!(report.merge_requested);
+
+    // A check that refuses stops it, with the pull request open and nothing asked of the host.
+    let rig = Rig::new();
+    let host = FakeHost::new(Checks::Green);
+    let refuse = || -> Result<Vec<String>> {
+        bail!("the credential cannot write athena/later on origin: write permission is missing")
+    };
+    let err = rig.run_checked(&host, true, &refuse).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("write permission is missing"),
+        "{err:#}"
+    );
+    assert_eq!(host.merges.get(), 0, "the host was never asked to merge");
+    assert_eq!(rig.stored().state, LinkState::Open);
+    assert_eq!(
+        *rig.remote.pushes.borrow(),
+        vec![("athena/bootstrap".to_string(), "cand1".to_string())],
+        "only the publish was pushed"
+    );
+    // Run again, the permission now there: the same pull request merges, with no second push.
+    let report = rig.run_checked(&host, true, &|| Ok(Vec::new())).unwrap();
+    assert_eq!(host.merges.get(), 1);
+    assert!(report.merge_requested);
+    assert_eq!(host.opened.get(), 1, "no second pull request");
+    assert_eq!(rig.remote.pushes.borrow().len(), 1, "no second push");
+}
+
+#[test]
+fn a_work_push_check_is_not_run_for_a_landed_pull_request_and_its_warnings_are_reported() {
+    let rig = Rig::new();
+    let host = FakeHost::new(Checks::Green);
+    let report = rig
+        .run_checked(&host, false, &|| Ok(vec!["a note".to_string()]))
+        .unwrap();
+    assert!(report.warnings.contains(&"a note".to_string()));
+    assert_eq!(host.merges.get(), 0, "the setting is off");
+
+    // The host merged it meanwhile: the pull request is not open, so there is nothing left to check.
+    *host.merged.borrow_mut() = Some("merged1".into());
+    let calls = Cell::new(0);
+    let counted = || {
+        calls.set(calls.get() + 1);
+        Ok(Vec::new())
+    };
+    let report = rig.run_checked(&host, false, &counted).unwrap();
+    assert_eq!(report.link.state, LinkState::Landed);
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn permission_refusals_are_told_from_other_push_failures() {
+    use crate::land::is_permission_refusal as refused;
+    // The host's wording as documented, not measured here.
+    for text in [
+        "fatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 403",
+        "remote: Permission to example/project denied to someone.",
+        "remote: Write access to repository not granted.",
+        "fatal: Authentication failed for 'https://example.invalid/r.git/'",
+        "remote: Invalid username or password.",
+        "error: HTTP 401 while reading the advertisement",
+        "Forbidden",
+        "remote: Unauthorized",
+        "git@example.invalid: Permission denied (publickey).",
+    ] {
+        assert!(refused(text), "{text}");
+    }
+    for text in [
+        "fatal: unable to access 'https://example.invalid/r.git/': Could not resolve host: example.invalid",
+        " ! [rejected]        a -> a (non-fast-forward)",
+        "fatal: Unable to create '/r/refs/heads/a.lock': File exists.",
+        "error: a1403b5c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6 is not a commit",
+        "athena/20261216-403100-ab12 was not updated",
+        "sh: 1: /nonexistent/receive-pack: not found\nfatal: Could not read from remote repository.",
+        "",
+    ] {
+        assert!(!refused(text), "{text}");
+    }
+}
+
+#[test]
+fn land_pr_passes_the_work_push_check_only_after_the_checked_origin_read() {
+    let source = include_str!("landing.rs");
+    let start = source
+        .find("    pub fn land_pr(\n        &self,")
+        .expect("Athena::land_pr is in landing.rs");
+    let body = &source[start..];
+    let read = body
+        .find("own_origin_repository(&self.git)")
+        .expect("the checked read");
+    let call = body
+        .find("land_pr_checked(")
+        .expect("Athena::land_pr calls the checked flow");
+    let check = body
+        .find("self.check_work_pushes(")
+        .expect("the work push check is passed");
+    assert!(read < call && call < check, "{read} {call} {check}");
 }
 
 #[test]
