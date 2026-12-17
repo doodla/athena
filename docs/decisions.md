@@ -6159,3 +6159,51 @@ should replace those estimates with its figures.
   and `cargo test -p xtask --test policy`. The new detach tests fail with the detach switched off in `commands::drain`.
   Not measured: how many of the eight kinds of kill a session survives on a real reclaimed container, and how long a
   start takes on a loaded host.
+
+## D201 · The ontology defines the delivery verbs, so the reader's glossary gives their meaning next to the request
+
+- **Case:** Failure class ambiguous-term-misread-as-narrow-deliverable: three jobs (20261014-082328-g6vy,
+  20261014-174815-7bf8 and 20261017-173508-0wtc, recorded by introspections 20261014-082423-9m1q,
+  20261014-174922-2n9v and 20261017-174855-d7s1) turned request wording into a reading without a check against
+  what the user will observe. Only g6vy holds a delivery verb: its accepted reading of "publish" said only that a
+  page file exists, and left out the reachable page and the workflow file that delivers it (D161). The other two
+  hold none (D161's replay shows the class is two for the structural words; D164 and D165 cover the ladder and
+  Hermes). Root cause: when those jobs ran, the reader's brief held no definition of the project's terms or of a
+  delivery verb, so the wording became the narrowest deliverable. Two lines have been added since: the Delivery
+  line of the reading rules, and the glossary, which prints each ontology term a request names. The glossary's own
+  comment named the gap that remained: the meaning of publish, deploy, share and release had no entry next to the
+  request, with its sources and its limit for plain senses, as Hermes has. All three sightings are from October,
+  before both additions, so this entry does not claim the class recurred after them.
+- **Decision:** `docs/ontology.toml` gains the term `publish` (aliases deploy, share, release). Its definition
+  says that when a request makes something available to the people who will use it, the goal is a state they can
+  observe, such as a page that loads at its URL, and not a file; that a behavior criterion names that state; that a
+  workflow file under `.github/workflows` that does the delivery is a governance file the reading lists and names
+  in a criterion; and that a request which shares code between crates or releases a lock uses the plain sense,
+  which the reading says in an assumption. It is listed in `UNGATED_TERMS`, not `AMBIGUOUS_NAMES`, so no
+  `Term publish:` line is required and no refusal is added. `glossary_section` is unchanged in logic: only its
+  comment changes. Tests in `crates/athena-core/src/reading/terms.rs` build the reader brief from the real
+  repository root for the g6vy request and for each verb of `DELIVERY_VERBS`, so a verb added to the outcome check
+  fails until the ontology names it, and a control removes the term from the file. Amends D165 in prose only: D165
+  calls wiring the ontology into the reader prompt out of scope; the glossary has since done it, and this entry adds
+  the delivery verbs to it. The share of past accepted readings newly refused is 0%: no admission, reading or gate
+  rule changes.
+- **Alternatives:**
+  - (a) Add publish to `AMBIGUOUS_NAMES`: every reading whose request uses the word would be refused without a
+    `Term publish:` line, a new refusal.
+  - (b) A new reading check for delivery verbs: `check_outcome_state` and `check_governance_coverage` already
+    refuse after the read; what was missing is information for the reader.
+  - (c) Reword the Delivery line only: the line is pinned to its checks by a test and is already long; the
+    glossary is where a definition with its sources appears.
+  - (d) Rebuild the Pages explainer of g6vy: a separate request.
+- **Tradeoff:** The term overlaps the Delivery line. Whether a reader follows either is not measured. The aliases
+  share and release are common words, so a request that uses them in a plain sense also shows the definition; its
+  first and last sentences limit it to delivery. The matcher accepts only an `s` or `'s` suffix, so published,
+  publishing and deployed do not bring the definition; the Delivery line and `check_outcome_state` still apply.
+- **Reversal cost:** Low; delete the term, its `UNGATED_TERMS` entry, the new tests and the D165 link.
+- **Provenance:** Root cause: the reader's brief had no definition of a delivery verb when g6vy was read. Read:
+  `crates/athena-core/src/reading/terms.rs` (`repository_glossary`, `AMBIGUOUS_NAMES`, `UNGATED_TERMS`),
+  `crates/athena-core/src/reading/outcome.rs` (`DELIVERY_VERBS`), `crates/athena-context/src/briefs/reader.rs`
+  (`glossary_section`, `READING_RULES`), `docs/ontology.toml`, D161 and D165. Ran: `cargo test -p athena-core terms`
+  (the brief for the g6vy request holds the glossary and the definition; the brief built from the file without the
+  term has no glossary), `cargo test -p athena-cli --test ontology` and `cargo test -p athena-core
+  ambiguous_and_ungated_terms_cover_the_ontology`. Not measured: whether readers of delivery requests change.

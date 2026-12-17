@@ -7,6 +7,8 @@ use syn::visit::Visit;
 
 /// How many call sites of one function are put in the brief.
 const CALL_SITES_SHOWN: usize = 4;
+/// How many callers of a shown site's enclosing function are listed under it.
+const REACHED_FROM_SHOWN: usize = 3;
 /// How many blobs one `cat-file --batch` call reads, so that only a few megabytes of source are held at once.
 const BLOB_CHUNK: usize = 200;
 
@@ -177,7 +179,11 @@ impl Athena {
     /// side do not interact. A job with no existing Rust deliverable reads no blob. Each call site carries
     /// its enclosing function: a site shown as `path:line` alone hid the mode path that reaches the
     /// function (the planner saw call sites without the function containing them), and the planner stopped
-    /// at the first path it found. This is information in the brief, not a refusal.
+    /// at the first path it found. A second root cause: the brief showed only first-level callers, capped
+    /// at 4 sites, so adjacent mode paths (`[parallel] max_concurrency` into `drain_concurrent` into
+    /// landing) were hidden. Each shown site now lists the callers of its enclosing function, and one site
+    /// stands for each distinct enclosing function. A name search can have false hits (a same-named
+    /// function elsewhere). This is information in the brief, not a refusal.
     pub(super) fn deliverable_facts(
         &self,
         treeish: &str,
@@ -225,8 +231,16 @@ impl Athena {
         // name -> call sites (path, line, in test code, enclosing function) over every Rust file, the
         // deliverables included.
         let mut index: BTreeMap<String, Vec<Site>> = BTreeMap::new();
+        // The same for every call, so the callers of an enclosing function can be found by its name.
+        let mut all_calls: BTreeMap<String, Vec<Site>> = BTreeMap::new();
         let mut keep = |path: &str, scan: &SourceScan| {
             for call in &scan.calls {
+                all_calls.entry(call.name.clone()).or_default().push(Site {
+                    path: path.to_string(),
+                    line: call.line,
+                    test: call.test,
+                    in_function: call.in_function.clone(),
+                });
                 if wanted.contains(call.name.as_str()) {
                     index.entry(call.name.clone()).or_default().push(Site {
                         path: path.to_string(),
@@ -262,13 +276,54 @@ impl Athena {
                 });
                 continue;
             };
+            let mut functions = callers_of(&fact.path, scan, &index);
+            add_reached_from(&mut functions, &all_calls);
             fact.callers = Some(CallerList {
                 deliverable_parsed: true,
-                functions: callers_of(&fact.path, scan, &index),
+                functions,
                 unparsed: not_searched.clone(),
             });
         }
         Ok(facts)
+    }
+}
+
+/// Fills `reached_from` of each shown production site: the callers of its enclosing function, found by
+/// name in `all_calls` (every call in every scanned Rust file). At most [`REACHED_FROM_SHOWN`] callers, one
+/// per distinct (file, function), production before test; the rest are counted. A name search can have
+/// false hits, as for the first level. Information only: nothing refuses a plan for omitting a caller.
+fn add_reached_from(functions: &mut [FunctionCallers], all_calls: &BTreeMap<String, Vec<Site>>) {
+    for site in functions.iter_mut().flat_map(|f| f.sites.iter_mut()) {
+        let Some(wrapper) = site.in_function.clone() else {
+            continue;
+        };
+        if site.test {
+            continue;
+        }
+        let mut callers: Vec<CallSite> = all_calls
+            .get(&wrapper)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.in_function.as_deref() != Some(wrapper.as_str()))
+            .map(|s| CallSite {
+                path: s.path.clone(),
+                line: s.line,
+                test: s.test || !crate::code_health::is_measured(&s.path),
+                in_function: s.in_function.clone(),
+                reached_from: Vec::new(),
+                reached_from_more: 0,
+            })
+            .collect();
+        callers.sort_by(|a, b| (a.test, &a.path, a.line).cmp(&(b.test, &b.path, b.line)));
+        let mut distinct = BTreeSet::new();
+        callers.retain(|s| match &s.in_function {
+            Some(f) => distinct.insert((s.path.clone(), f.clone())),
+            None => true,
+        });
+        site.reached_from_more = callers.len().saturating_sub(REACHED_FROM_SHOWN);
+        callers.truncate(REACHED_FROM_SHOWN);
+        site.reached_from = callers;
     }
 }
 
@@ -298,10 +353,19 @@ fn callers_of(
                 line: s.line,
                 test: s.test || !crate::code_health::is_measured(&s.path),
                 in_function: s.in_function.clone(),
+                reached_from: Vec::new(),
+                reached_from_more: 0,
             })
             .collect();
         elsewhere.sort_by(|a, b| (a.test, &a.path, a.line).cmp(&(b.test, &b.path, b.line)));
         let total = elsewhere.len();
+        // One site per distinct (file, enclosing function): several calls in one wrapper must not take
+        // the slots that would show other wrappers. A call outside any function is kept as it is.
+        let mut functions_seen = BTreeSet::new();
+        elsewhere.retain(|s| match &s.in_function {
+            Some(f) => functions_seen.insert((s.path.clone(), f.clone())),
+            None => true,
+        });
         elsewhere.truncate(CALL_SITES_SHOWN);
         out.push(FunctionCallers {
             function: name.clone(),

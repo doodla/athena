@@ -496,7 +496,7 @@ fn athena_needs_its_role_and_its_program_sense() {
 }
 
 #[test]
-fn the_ontology_defines_the_seven_seeded_terms_with_their_meaning() {
+fn the_ontology_defines_its_terms_with_their_meaning() {
     let file: File = toml::from_str(&real_text()).unwrap();
     let names: BTreeSet<&str> = file.terms.iter().map(|t| t.name.as_str()).collect();
     let want = [
@@ -507,6 +507,7 @@ fn the_ontology_defines_the_seven_seeded_terms_with_their_meaning() {
         "product versus system",
         "landed",
         "Sri",
+        "publish",
     ];
     assert_eq!(names, BTreeSet::from(want));
 
@@ -543,6 +544,53 @@ fn the_ontology_defines_the_seven_seeded_terms_with_their_meaning() {
             .relations
             .iter()
             .any(|r| r.kind == "owns")
+    );
+}
+
+/// The delivery-verb term: the reader's glossary shows it for a request that publishes, deploys, shares or
+/// releases something, so it must say the goal is a state the user can observe and name the governance file.
+#[test]
+fn the_publish_term_defines_a_delivery_verb_as_a_state_users_observe() {
+    let root = repo_root();
+    let file = parse_real();
+    let publish = term(&file, "publish");
+    assert_eq!(publish.aliases, ["deploy", "share", "release"]);
+    let definition = flat(&publish.definition);
+    for phrase in [
+        "a state they can observe",
+        ".github/workflows",
+        "governance file",
+        "behavior criterion",
+        "plain sense",
+    ] {
+        assert!(definition.contains(phrase), "missing {phrase:?}");
+    }
+    assert!(publish.misread.contains("20261014-082328-g6vy"));
+    assert!(publish.misread.contains("20261014-082423-9m1q"));
+    assert_eq!(checked_senses(publish, &root), 2);
+
+    // Controls: the claim walk flags a definition that drops either BRIEF.md phrase, and a stale marker.
+    for i in 0..publish.senses.len() {
+        let mut file = parse_real();
+        let t = term_mut(&mut file, "publish");
+        let says = t.senses[i].says.clone();
+        t.definition = flat(&t.definition).replace(&flat(&says), "");
+        let found = claim_problems(&file, &root);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.starts_with(&format!("publish: the definition does not say {says:?}"))),
+            "publish without {says:?} is not flagged: {found:?}"
+        );
+    }
+    let mut file = parse_real();
+    term_mut(&mut file, "publish").senses[0].marker = "a phrase no source holds".to_string();
+    let found = claim_problems(&file, &root);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.starts_with("publish: sense marker") && p.contains("(stale)")),
+        "{found:?}"
     );
 }
 

@@ -2172,7 +2172,15 @@ mod tests {
             line,
             test,
             in_function: None,
+            reached_from: Vec::new(),
+            reached_from_more: 0,
         }
+    }
+
+    fn with_reached(mut s: CallSite, from: Vec<CallSite>, more: usize) -> CallSite {
+        s.reached_from = from;
+        s.reached_from_more = more;
+        s
     }
 
     fn site_in(path: &str, line: u32, test: bool, in_function: &str) -> CallSite {
@@ -2271,6 +2279,48 @@ mod tests {
         );
         // A site with no enclosing function reads as before: no ` in ` after it.
         assert!(!section.contains("crates/c/src/z.rs:7 in"), "{section}");
+    }
+
+    #[test]
+    fn a_planner_brief_shows_second_level_callers() {
+        let mut land = function("land_job", 12, 2, 0);
+        land.sites = vec![
+            with_reached(
+                site_in("crates/b/src/y.rs", 20, false, "drain_concurrent"),
+                vec![
+                    site_in("crates/c/src/run.rs", 7, false, "start_drain"),
+                    site_in("crates/c/tests/it.rs", 4, true, "it"),
+                ],
+                2,
+            ),
+            site_in("crates/d/src/w.rs", 3, false, "other"),
+        ];
+        let list = CallerList {
+            deliverable_parsed: true,
+            functions: vec![land],
+            unparsed: Vec::new(),
+        };
+        let brief = planner_brief(&with_callers(list));
+        let section = deliverables_text(&brief);
+        assert!(
+            section.contains(
+                "`land_job` (line 12): crates/b/src/y.rs:20 in drain_concurrent, crates/d/src/w.rs:3 in other\n"
+            ),
+            "{section}"
+        );
+        assert!(
+            section.contains("reached from crates/c/src/run.rs:7 in start_drain"),
+            "{section}"
+        );
+        assert!(section.contains("reached from crates/c/tests/it.rs:4 in it (test) (+2 more)"));
+        assert_eq!(section.matches("reached from").count(), 2, "{section}");
+        assert!(
+            !brief
+                .split("## Report")
+                .nth(1)
+                .unwrap()
+                .contains("reached from crates")
+        );
     }
 
     #[test]
