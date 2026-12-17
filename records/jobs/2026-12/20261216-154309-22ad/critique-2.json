@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-154309-22ad",
+  "round": 2,
+  "at": "2026-12-16T22:53:01.925228199Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Step 4's `land_through_pr_checked` in test_support.rs cannot reach `land_pr_checked` unless gh/mod.rs re-exports it. The plan leaves gh/mod.rs unedited and says only six files change.",
+      "evidence": "gh/mod.rs:37 declares `mod landing;` as private. test_support.rs is `crate::test_support`, outside `gh`, and imports `land_pr` only through the re-export at gh/mod.rs:52-53 (`pub use landing::{ LandPr, Poll, PrReport, ..., land_pr, ...}`). Step 2 says to export `land_pr_checked` only if needed, and to reach it through `super::landing::`, but that path exists only for modules inside `gh`. Step 4 puts the body of `land_through_pr` with `land_pr_checked` into test_support.rs, so `use crate::gh::land_pr_checked` fails to compile without a gh/mod.rs edit. Step 8 and the criterion 6 demonstration then require that only the six listed files changed, which contradicts the edit that is needed. Fix: Choose one approach and state it. (a) Add `land_pr_checked` to the `pub use landing::{...}` list in gh/mod.rs, list gh/mod.rs as a seventh modified file, and note that it is outside the reading's deliverables, a one-line re-export. Or (b) keep `land_through_pr` as it is and build the checked variant as a private helper inside landing.rs's `rebuild_tests`, next to `publish_only` (landing.rs:1585), which already calls `land_pr` directly. With (b), add the merge counter to `FakeHost` but do not add `land_through_pr_checked` to test_support.rs. Update Step 4, the Files list, the dependents entry for `FakeHost`/`land_through_pr` and the criterion 6 demonstration to match.",
+      "location": "Step 2 (export note), Step 4, Step 8 and criterion 6 demonstration; crates/athena-core/src/gh/mod.rs:37,52-53; crates/athena-core/src/test_support.rs:65-68",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The unmerged World sets `merged` to an empty string, yet the hold test and the writable-origin test call `w.rebuild()`, which reads `self.merged`.",
+      "evidence": "`World::rebuild` calls `rebuild_after_merge(JOB_B, &self.h_b, &self.merged, &Quiet)` (landing.rs:1813-1816). Step 6 says `merged` is an empty string 'that unmerged tests never read'. Yet two of those tests call `w.rebuild()` after `land_through_pr_checked` returns Landed. With `merged == \"\"`, `resync_tip_keeping` cannot rebuild on the merge. Fix: In unmerged tests, take the merged commit from the returned report (`report.link.merged_commit`) and call `w.athena.rebuild_after_merge(JOB_B, &w.h_b, &merged, &Quiet)`. Alternatively, add a `World::rebuild_onto(merged)` helper and drop the claim that unmerged tests never read `merged`.",
+      "location": "Step 6 (World::build with merge_b false); criterion 3 hold test ('w.rebuild() then moves the branch onto the merge'); criterion 4 writable-origin test; crates/athena-core/src/gh/landing.rs:1813-1816",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Probing the stacked branches has the same detection power as probing the job's own branch, so the hold test's 'names athena/<C>, not athena/<B>' assertion shows which branches the probe chooses, not wider coverage.",
+      "evidence": "The plan itself says a dry run sees only credential- or repository-level write access ('the refusal is per repository at transport level'). Job B's own branch was pushed by the same credential in `publish` (landing.rs:187) or `replace_early` (:219), or earlier at verification start. So the probe still catches only a write right lost since that push, and it runs only when a stack exists. Round-1 finding 2 offered narrowing the claim as a fix, and the plan does narrow it in D198, so that finding is resolved. Whether the six 403s were credential-wide remains open. Fix: In D198 and the CHANGELOG item, say plainly that the probe catches a credential that cannot write the repository at landing time, for example one revoked or expired since the early push. It does not catch per-branch or content refusals, which still reach the D196 post-merge path. Do not present the athena/<C>-only message as evidence of per-branch coverage.",
+      "location": "Approach, answer to round-1 finding 2; Decision 2; Risk on per-branch refusal",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot by reading land.rs:460-684, gh/landing.rs:170-280 and 830-997, gh/tests.rs:1200-1270, test_support.rs:55-75, gh/mod.rs and the World fixture at gh/landing.rs:1585-1819. Round 1's only major finding (the probe covered only the job's own branch) is resolved. The probed set now comes from `stacked_heads`, which is split out of `published_heads` (land.rs:616-683) so the pre-merge check and the rebuild share one function. D198 is narrowed to what a dry run can show, and the missing 403 text is kept as an open Host question. The round-1 minor findings are also addressed. The cited sites exist as described: the `Open` block and head check (landing.rs:206-238), `wait_for_checks` (:240) before `merge` (:264), the single production call (:903) after `own_origin_repository` (:872), `outcome?` (:949) before `after_merge` (:959), and the `refused` closure (land.rs:534-541). The plan has the commit-shape table, uses the realistic World fixture and runs the athena-cli `land_through_pr` callers. It adds no athena.toml field. One new defect stops the plan as written. `gh::landing` is a private module (gh/mod.rs:37), and test_support.rs reaches `land_pr` only through the gh/mod.rs re-export, so step 4's `land_through_pr_checked` cannot call `land_pr_checked` while the plan forbids touching gh/mod.rs (step 8, criterion 6). The fix is small: re-export it and list gh/mod.rs as a changed file, or move the helper into landing.rs's `rebuild_tests`. Two minor findings remain: unmerged-World tests call `w.rebuild()` while `merged` is an empty string, and the stacked-branch probe's credential-level detection power is overstated. Verdict: revise."
+}

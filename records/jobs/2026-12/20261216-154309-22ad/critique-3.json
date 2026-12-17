@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-154309-22ad",
+  "round": 3,
+  "at": "2026-12-16T23:02:05.242070543Z",
+  "invocation_seq": 9,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The 'cannot tell' test expects the marker file to have 2 lines (the probe and the host's merge push). The records sink also pushes through the same receive-pack, so the real count is higher.",
+      "evidence": "`land_checked` runs with `merge_via_rest: true` and `records: Some(&sink)`. Before the merge, `records.intent(...)` is called (landing.rs:255). After the merge, `sink.landing(...)` runs. Both write through `RecordsWriter::append_to_remote`, which pushes `athena/records` to origin (`push_if_remote_at`, records_branch.rs:441-442). Each of those pushes goes through `remote.origin.receivepack`, so it runs the stand-in and adds a marker line. The marker would hold at least 4 lines: the probe, the intent push, `FakeHost::merge`'s push (test_support.rs:232-233) and the landing-record push. A cutover-hook write could add more. The assertion 'the marker has 2 lines' would fail as written. The hold test's 'exactly one line' is unaffected, because the hold fires before the intent is written. Fix: In the 'cannot tell' test, assert that the first marker line is the failed probe and that the landing completed (Landed, 1 merge call). Do not assert an exact total. If a total is wanted, count every receive-pack call: probe, intent, merge and landing record. Also assert that the warnings contain the athena/<C> 'could not be checked' warning, not that they hold exactly one warning, since `record_bases` may add notes.",
+      "location": "Decision 6 / Demonstration for criterion 4 (a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on); crates/athena-core/src/gh/records.rs:146-161, 178-245; crates/athena-git/src/records_branch.rs:401-443; crates/athena-core/src/gh/landing.rs:252-256",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The claim that the probe guards 'the working branch' holds only when a stacked branch exists. When there is no stack, nothing is probed, and the CI-branch delete right is never probed. The plan states this in D198, and it should stay prominent there.",
+      "evidence": "Several of the introspections quoted in the request propose checking that the credential can 'delete the CI branch' as well. The plan names that as a limit. That is honest, but the CHANGELOG reader may read 'checks push permission before landing' as wider than it is. Fix: Have the CHANGELOG item say in its first sentence that the probe runs only for the stacked work branches the rebuild will push, and that it does not cover the CI-branch delete.",
+      "location": "Approach; Decision 2; Decision 7",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3. The round-2 major finding is resolved. The plan now takes option (b): gh/mod.rs is not edited, and test_support.rs gets only a merge counter on `FakeHost`. The World tests reach `land_pr_checked` through a private `land_checked` helper inside landing.rs's `rebuild_tests`, next to `publish_only` (landing.rs:1585). gh/tests.rs is a child module of gh (gh/mod.rs:114), so the `super::landing::land_pr_checked` path the plan names does exist. The two round-2 minors (adding `rebuild_onto(merged)`, and narrowing the coverage claim) are also handled. I checked the plan's anchors against the snapshot and they hold: `land_pr` at landing.rs:180; the head check at 229-237; the second Open block at 239, before `wait_for_checks` (240) and `job.host.merge` (264); the single production call at 903, which comes after `own_origin_repository` (872) and the sink (898); `published_heads` with its guard order at land.rs:616-683; the `refused` closure at 534-541; `Git::exit` and the public `Exit.code` and `Exit.stderr` fields (athena-git lib.rs:127-131, 281); `own_origin_url` (439). A grep for callers of the free `land_pr` and of `land_through_pr` matches the dependents list. The design is sound for what it claims: a non-destructive dry run of the branches the rebuild will push, run before the merge, which holds only on a refusal whose text reads as a permission error. One new defect is in the changed test text. The 'cannot tell' test expects 2 marker lines, but with `records: Some(&sink)` the landing-intent and landing-record writes also push through the stand-in receive-pack. That is minor and easy to correct. I found no blocker or major."
+}
