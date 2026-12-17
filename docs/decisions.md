@@ -6266,3 +6266,27 @@ should replace those estimates with its figures.
   an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time`, `cargo test -p athena-cli --test
   job_plan` and `cargo test -p athena-cli --test drain misread`. Not measured: how often a reread reading is
   accepted by the critic.
+
+## D203 · Hades is designed with five cuts, and goes ahead of Athena's self-filed work
+
+- **Case:** Sri's request of 15 December to add Hades, the role for failure and retirement, keeping the bitter lesson
+  (Sutton, 2019) in mind. On 17 December Sri approved five cuts after three independent reviews: every failure adds a
+  refusing rule and nothing removes one; reading rules refuse over labels and keywords; the planner and critic loop
+  takes 44% of spend; a misread verdict ends whole jobs; the queue puts Athena's own work ahead of Sri's. The figures
+  are relayed from those reviews and were not re-measured by this job.
+- **Decision:** `docs/design/hades.md` is the design: Hades's first duty is to propose cuts, with a stated check on
+  the outcome for each. The Hades request goes ahead of Athena's self-filed items. That ordering is prose-only for
+  now: the drain's sort (`crates/athena-cli/src/drain.rs`) has no term for who filed an item. Each cut is built as a
+  later job; no code, refusal rule or queue change is made here.
+- **Alternatives:**
+  - (a) Build the role and all five cuts in one job: too large to review.
+  - (b) Leave retirement to Hestia: the spec (OLY-2-13) gives it its own owner.
+  - (c) Add rules against over-ruling: the pattern the first cut names.
+- **Tradeoff:** Nothing improves until the follow-up jobs land; the design costs one document and keeps the cuts
+  reviewable one at a time.
+- **Reversal cost:** Low; delete the design note and this entry.
+- **Provenance:** Sri's requests of 15 and 17 December and Sutton, "The Bitter Lesson" (13 March 2019), as relayed in
+  job 20261217-162035-bhbx. Read: `docs/design/hestia.md`, `docs/design/job-planning.md`, the OLY-2-13 row of
+  `docs/spec.toml`, `crates/athena-core/src/manage.rs` and the plan-ordering comment in
+  `crates/athena-cli/src/drain.rs`. Ran: `cargo test` and `cargo clippy` on the tree. Not measured: every figure in
+  the design.
