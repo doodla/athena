@@ -655,9 +655,12 @@ fn install_hooks(root: &Path, binary: &Path, force: bool) -> Result<()> {
     install_pre_push(&hooks, root, force)
 }
 
+/// Name of the spec-gate script installed beside a pre-push hook that belongs to another tool.
+const SPEC_GATE_FALLBACK: &str = "pre-push-spec-gate";
+
 /// Writes the `pre-push` hook that runs `spec-gate` (decision D192). Unlike the other two hooks it is a small
-/// script and not a link to the adopted binary. An existing hook that is not this script is left alone unless
-/// `force`; a script that carries the marker line (written by an earlier setup, perhaps from another
+/// script and not a link to the adopted binary. An existing hook that is not this script is left unchanged
+/// unless `force`, with a warning, and the script is written as `pre-push-spec-gate` instead (decision D199); a script that carries the marker line (written by an earlier setup, perhaps from another
 /// workspace path) is replaced.
 fn install_pre_push(hooks: &Path, workspace: &Path, force: bool) -> Result<()> {
     let script = spec_gate::hook_script(workspace)?;
@@ -668,10 +671,20 @@ fn install_pre_push(hooks: &Path, workspace: &Path, force: bool) -> Result<()> {
             .as_deref()
             .is_some_and(|text| text.lines().any(|l| l == spec_gate::HOOK_MARKER));
         if !force && !ours {
-            bail!(
-                "{} exists and is not Athena's; leaving it alone. Re-run with --force to replace it",
-                hook.display()
+            // A hook of another tool is not an error: setup must exit 0 so the drain's rebuild succeeds.
+            let fallback = hooks.join(SPEC_GATE_FALLBACK);
+            if fallback.symlink_metadata().is_ok() {
+                std::fs::remove_file(&fallback)?;
+            }
+            std::fs::write(&fallback, script)?;
+            set_executable(&fallback)?;
+            eprintln!(
+                "warning: {} exists and is not Athena's; left unchanged. The spec gate is installed as {}; \
+                 call it from your hook (it takes git's pre-push arguments), or re-run setup with --force to replace the hook",
+                hook.display(),
+                fallback.display()
             );
+            return Ok(());
         }
         if existing.as_deref() == Some(script.as_str()) && !hook.is_symlink() {
             set_executable(&hook)?;
@@ -1246,22 +1259,65 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_foreign_pre_push_hook_is_left_alone_without_force() {
+        use std::os::unix::fs::PermissionsExt;
         let repo = fresh_repo();
         let hooks = repo.path().join(".git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join("pre-push");
         let foreign = "#!/bin/sh\necho mine\n";
         athena_testkit::write_executable(&hook, foreign);
-        let err = install_pre_push(&hooks, &repo_root(), false).unwrap_err();
-        let message = format!("{err:#}");
-        assert!(message.contains("pre-push"), "{message}");
-        assert!(message.contains("--force"), "{message}");
+        install_pre_push(&hooks, &repo_root(), false).unwrap();
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), foreign);
-        // Setup as a whole refuses too, and leaves the hook as it was.
+        assert!(!hook.is_symlink());
+        let fallback = hooks.join("pre-push-spec-gate");
+        assert_eq!(
+            std::fs::read_to_string(&fallback).unwrap(),
+            spec_gate::hook_script(&repo_root()).unwrap()
+        );
+        assert_ne!(
+            fallback.metadata().unwrap().permissions().mode() & 0o111,
+            0,
+            "fallback is executable"
+        );
+        // Setup as a whole succeeds too, and leaves the hook as it was.
         let binary = repo.path().join("athena-stand-in");
-        assert!(install_hooks(repo.path(), &binary, false).is_err());
+        install_hooks(repo.path(), &binary, false).unwrap();
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), foreign);
-        // With --force it is replaced.
+        assert!(!hook.is_symlink());
+        // Running it again changes nothing.
+        install_hooks(repo.path(), &binary, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), foreign);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_pre_push_symlink_stays_a_link_to_the_same_target() {
+        let repo = fresh_repo();
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let guard = repo.path().join("push-guard");
+        athena_testkit::write_executable(&guard, "#!/bin/sh\nexit 0\n");
+        let hook = hooks.join("pre-push");
+        symlink(&guard, &hook).unwrap();
+        let binary = repo.path().join("athena-stand-in");
+        install_hooks(repo.path(), &binary, false).unwrap();
+        assert!(hook.is_symlink());
+        assert_eq!(std::fs::read_link(&hook).unwrap(), guard);
+        assert_eq!(
+            std::fs::read_to_string(&guard).unwrap(),
+            "#!/bin/sh\nexit 0\n"
+        );
+        assert!(hooks.join("pre-push-spec-gate").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_replaces_a_foreign_pre_push_hook() {
+        let repo = fresh_repo();
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        athena_testkit::write_executable(&hook, "#!/bin/sh\necho mine\n");
         install_pre_push(&hooks, &repo_root(), true).unwrap();
         let text = std::fs::read_to_string(&hook).unwrap();
         assert_eq!(text, spec_gate::hook_script(&repo_root()).unwrap());

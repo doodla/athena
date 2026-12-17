@@ -6071,3 +6071,24 @@ should replace those estimates with its figures.
   `cargo test -p athena-core stale_carry_tests`, `cargo test -p athena-cli stale_carry_tests`, then the crates' full
   tests. Not measured: how many of the seven would have landed, the landings between each job's base and its stale
   outcome after the first change, and how often the carry meets a conflict in the changelog.
+
+## D199 · A pre-push hook of another tool is left unchanged and does not fail setup
+
+- **Case:** `./setup.sh` ran `install_pre_push` (`xtask/src/main.rs`), which bailed when `.git/hooks/pre-push`
+  existed and was not Athena's. In this repository that hook is a link to a push-guard binary. The drain's rebuild
+  after a landing that changes Athena's code (`Steps::rebuild` in `crates/athena-cli/src/drain.rs`) runs
+  `./setup.sh` and treats a non-zero exit as a failed build, so every such drain stopped with "rebuild failed".
+- **Decision:** A foreign pre-push hook is no error. It stays byte for byte unchanged (a link stays a link to the
+  same target), setup prints a warning that names it, and the spec-gate script is written beside it as
+  `pre-push-spec-gate`, executable, so the foreign hook can call it. Setup exits 0. `--force` still replaces the
+  hook. The pre-commit and commit-msg hooks still refuse a foreign file. The drain is not changed: its rebuild
+  succeeds because setup exits 0.
+- **Alternatives:**
+  - (a) Chain to the foreign hook from a new Athena hook: this rewrites a hook that must stay.
+  - (b) Warn and skip with no script: the gate would have no way to run.
+  - (c) Make the drain ignore a failed rebuild: it hides real build failures.
+- **Tradeoff:** If the foreign hook never calls `pre-push-spec-gate`, the spec gate does not run on push; the
+  warning says so.
+- **Reversal cost:** Low; restore the bail in `install_pre_push`.
+- **Provenance:** Root cause: the bail in `install_pre_push` made setup exit non-zero. Read: `install_hooks`,
+  `install_pre_push` and their tests in `xtask/src/main.rs`. Ran: `cargo test -p xtask`.
