@@ -6266,3 +6266,34 @@ should replace those estimates with its figures.
   an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time`, `cargo test -p athena-cli --test
   job_plan` and `cargo test -p athena-cli --test drain misread`. Not measured: how often a reread reading is
   accepted by the critic.
+
+## D203 · Hades is a separate role that cuts, one evidenced cut per job (design)
+
+- **Case:** The request of job 20261215-091445-50y0: add Hades, the role for failure and retirement, which keeps
+  the bitter lesson in mind and cuts checks that no role owns or that never fire, context that changes no outcome,
+  and stuck work (lines awaiting diagnosis after two failed attempts, requests passed over as needing rewording,
+  pull requests never merged). D129 folded Hades's cleanup into Hestia until evidence called for a separate role.
+- **Decision:** Hades is a separate role, designed in [`docs/design/hades.md`](design/hades.md). It makes one cut per
+  job, with its evidence; each cut leaves a short note on the owning role's record (a new record kind,
+  `athena.hades-cut/1`, a later build job); it never adds a check or context; governance checks (permissions,
+  personal data) are cut only with Sri's approval; rollback and restart recovery are out of scope. Stuck work is
+  ended with a reason or handed to Sri, reusing the scope guard's line count (`line_holds`) and the error review's
+  cause grouping (`cause_key`), with no new counter. Hades does not gate work. D129 stands for Hestia's sweep; only
+  its cleanup duty moves out of Hestia to Hades. The role does not run until a later job enables it; this
+  decision changes no code. Each rule of the design is marked mechanism (named build job) or prose only.
+- **Alternatives:** (a) Keep Hades folded into Hestia: rejected, a report-only sweep does not fit a role that cuts
+  and needs owner notes and Sri's approval for governance. (b) Hades gating work: rejected, D127 and D129 keep
+  continuity roles off the work path. (c) Several cuts per job: rejected, a wrong cut would be hard to trace.
+  (d) A new counter for two failed attempts: rejected, `HOLD_ATTEMPTS` already counts it.
+- **Tradeoff:** A new role adds a prompt set, a budget (estimate $0.30 per run, not measured) and a record kind
+  later; until then every rule is prose only. Context cuts need an ablation instrument that does not exist yet, so
+  they are reports until it is built. Deletion of caches and worktrees has no home in the three cut kinds and is
+  left open for Sri.
+- **Reversal cost:** Low: nothing is built; remove the design, this entry and the pointers in
+  `docs/design/hestia.md`.
+- **Provenance:** Request of job 20261215-091445-50y0. Read: `docs/design/hestia.md` (sections 1, 6, 7 and 11),
+  `docs/design/scope-guard.md`, `crates/athena-core/src/scope_guard.rs` (`line_holds`, `HOLD_ATTEMPTS`,
+  `hold_note`), `crates/athena-core/src/steward.rs` (`set_aside_work`), `crates/athena-core/src/pr.rs`
+  (`LinkState`), `crates/athena-core/src/hestia.rs` (`cause_key`, `gate_review`), `crates/athena-core/src/manage.rs`
+  (`close_with`), `docs/spec.toml` (OLY-2-13), D127, D129 and D130. Not measured: every threshold and budget; `records/`
+  was not read.
