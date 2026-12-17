@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-152932-6mak",
+  "round": 2,
+  "at": "2026-12-17T16:33:04.597704428Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/tests/refusal_corpus.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/tests/refusal_corpus.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The user's drop line, given to `correct` on a retry with no reading, is never recorded. The stored reading then drops an outcome with no recorded correction, and later reads from the records refuse that reading again.",
+      "evidence": "`correct` writes a Correction record only `if let Some(previous) = job.latest_reading()` (reading.rs:1374). The plan keeps that and puts the line only on the in-memory attempt. `read_once` then exempts the outcome, and the narrow reading is stored as reading 1. But: (1) The request says the check refuses 'unless a recorded correction from the user drops it'. Here the stored reading drops an original outcome and nothing in the records shows why. (2) `reread_after_configuration_change` (pin.rs:226-235) re-reads with `earlier_attempt` and history entries whose corrections are `None`. Under the plan, `with_retry_corrections` reads only `records.jobs.get(job).corrections`, which lacks the line, so a change to defaults.toml or athena.toml before dispatch makes the same reading refused twice. (3) Any later `correct` with another line is refused too, unless the user repeats the drop line. The plan writes these off as CHANGELOG limits, but they leave the exemption the request requires unrecorded on the very path the plan added to fix finding 4. Fix: Record the line whenever `correct` uses it, so the exemption lives in the records. Read how the gate validates Correction records (crates/athena-gate/src/jobs.rs, which builds JobFacts with `corrections`, and its job-facts checks). Then write a Correction with n = 0 (path `correction-0.json`, records.rs:1313) when the job has no reading, or tie it to the reading it produced; `with_retry_corrections` will then find it. Add a unit or cli step: double refusal, then `correct` with 'drop the skills work', then `reread_after_configuration_change` (or a second `correct` with an unrelated line) still accepts the narrow reading. If recording cannot be made valid, say so as an open question, and do not accept an unrecorded correction silently.",
+      "location": "Decision 6 / Step 5 / Risk 3; crates/athena-core/src/reading.rs:1374-1431, crates/athena-core/src/run/pin.rs:226-235",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The chain root's outcomes are checked but never shown to the reader. The first read of a retry of a narrowed retry is therefore likely to be refused, and the refusal lists at most 5 outcomes.",
+      "evidence": "`earlier_attempt_section` prints only `attempt.reading_criteria`, the retried job's own (narrowed) criteria (reader.rs:541-547). The plan's new sentence says 'each acceptance criterion it set stays', which points the reader at those narrowed criteria. `original_outcomes` adds the root's criteria but is never printed. A reader following the brief keeps the narrowed job's criteria and is refused. The refusal text names at most 5 outcomes and then 'and N more' (Step 4), so when more than 5 root outcomes are missing, the second read cannot see them all and is likely refused again. The check refuses on data the reader was never given. Fix: In `earlier_attempt_section`, print the entries of `original_outcomes` that are not already in `reading_criteria`, under a heading such as 'Acceptance criteria of the original request (job <root>)'. Alternatively, name every dropped outcome in the refusal text instead of capping it at 5.",
+      "location": "Decision 2 / Approach ('a new, unprinted field'); crates/athena-context/src/briefs/reader.rs:541-547",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "'ignore' and 'forget' are broad cues. A constraint correction that uses them can exempt an outcome.",
+      "evidence": "A correction such as 'ignore the clippy warnings in skills/review.md' contains a cue and the outcome's terms in one sentence, so it would exempt '[content] skills/review.md has a Review section'. Finding 5 was about this kind of false exemption, and case (g) tests only 'only' and 'do not'. Fix: Remove 'ignore' and 'forget', or require the cue to be followed by work words ('work', 'part', 'criterion'). Add a refusing case for a correction that uses 'ignore' to state a constraint.",
+      "location": "Decision 5 (drop cue list)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The core retry harness `naming_the_retried_job` was not read, so it is unknown whether its retry readings keep the original criteria.",
+      "evidence": "run/tests.rs:2294 documents a wrapper whose first reading call is the retried job's own, and whose retry readings come from the same inner script. The plan says the core call sites 'were not read one by one'. If any inner script returns different criteria for the original and the retry, those tests become refused. Fix: Read `naming_the_retried_job` and the misread re-read tests in run/tests.rs. Either say they keep the criteria, or list the fixtures to align.",
+      "location": "Dependents: readings of retries in existing tests; crates/athena-core/src/run/tests.rs:2293-2300",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The seam text says the stored reading for `closed_job` is added 'by plan step 8'. The unit tests are step 7; step 8 is the cli test.",
+      "evidence": "Steps 7 and 8 as written in the plan. Fix: Change the reference to step 7.",
+      "location": "Demonstration 4, test seam",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 review. Two earlier majors are resolved. Finding 3: `original_outcomes` is now empty for a job that `stopped_as_misread`, so the automatic re-read after a misread (pin.rs:188) is not blocked; unit case (j) covers it. Finding 5: the drop cues are now explicit verbs, must sit in the same sentence as the outcome and must not be negated, and case (g) tests that 'only' and 'do not' exempt nothing. The earlier minors were each answered or recorded with a reason. Finding 4 is resolved only partly. `correct` now passes the user's line to the check through `retry_corrections`, but when the job has no reading the line is still never written (reading.rs:1374). The reading it lets through is stored with no recorded correction behind the outcome it drops, which goes against the request's \"recorded correction from the user\". Any later read that sees only the records refuses that reading again, for example `reread_after_configuration_change` (pin.rs:226-235) or a second `correct`. That is one new major, on Decision 6, which changed this round. I checked these plan claims against the code and they hold: `read_once` has `records` and `job` in hand; the new `step!` after `check_prior_result_and_scope` breaks none of the step-adjacency tests (reading.rs:5516, 5999, 8118, 8839, 9319, 9361); the twice-refused retry job is `Proposed` (store.rs:154-160); every other caller of `refusing_check` and `check_reading_text` passes `attempt = None`; briefs.rs:5553 needs the new sentence to avoid the words 'Prevention' and 'Proposed next request'. Smaller issues: the chain root's outcomes are checked but never shown to the reader, and the refusal names at most 5; the drop cue 'ignore' is broad; one step number is wrong."
+}
