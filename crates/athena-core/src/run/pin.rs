@@ -1,5 +1,6 @@
-//! Pinning the studied repository and rereading after a configuration change (design §3.4, D38), and the stop
-//! of a job whose capability preflight found a needed program missing (`stop_preflight`).
+//! Pinning the studied repository and rereading after a configuration change (design §3.4, D38), the one
+//! reread of a request after the plan critic judged a misread (`read_again_after_misread`), and the stop of a
+//! job whose capability preflight found a needed program missing (`stop_preflight`).
 
 use super::*;
 
@@ -139,6 +140,68 @@ impl Athena {
                 }
             }
         }
+    }
+
+    /// Reads the request again, once, after the job just finished was stopped in planning because the critic
+    /// judged that its reading misread the request.
+    ///
+    /// Records are append-only and a dispatched job's `job.json` and brief are written once, so the job
+    /// cannot be dispatched a second time. The reread is therefore a retry job of the stopped job, made by
+    /// [`Athena::retry`] (the ordinary reader path: `ask`, `first_reading`, `read_for` and the reading
+    /// refusal checks). The critic's explanation reaches the reader through the earlier-attempt section of
+    /// that retry, which quotes the stopped job's outcome reason.
+    ///
+    /// The one-reread limit is read from the retry chain ([`earlier_misread`]): a job that is itself the
+    /// reread of a misread is not read again. After the retry the rule of the configuration-change reread
+    /// applies (see `dispatch`): a flag-accepted caller whose new reading has the same scope goes on to plan
+    /// and run the new job; any other case hands the new reading back for the user to accept.
+    ///
+    /// Any job that did not stop as a misread, and any failure to start the reread, returns the stopped job's
+    /// result unchanged.
+    pub(super) fn read_again_after_misread(
+        &self,
+        stopped: Box<Finished>,
+        accepted_by: AcceptedBy,
+        ui: &dyn Ui,
+        stages: &dyn StageSink,
+    ) -> Result<GoResult> {
+        // Cheap prefilter: only a planning stop can be a misread stop.
+        if !stopped
+            .reason
+            .starts_with(athena_data::records::PLANNING_STOPPED_PREFIX)
+        {
+            return Ok(GoResult::Finished(stopped));
+        }
+        let head = self.head()?;
+        let records = Records::load(&self.git, &head)?;
+        let eligible = records
+            .jobs
+            .get(stopped.job.as_str())
+            .is_some_and(|j| stopped_as_misread(j) && earlier_misread(&records, j).is_none());
+        if !eligible {
+            return Ok(GoResult::Finished(stopped));
+        }
+        ui.line(&format!(
+            "reading    the critic judged that job {} misread the request; reading the request again, once",
+            stopped.job
+        ));
+        let (proposal, _) = match self.retry(stopped.job.as_str(), ui) {
+            Ok(made) => made,
+            Err(e) => {
+                ui.line(&format!("reading    not read again: {e:#}"));
+                return Ok(GoResult::Finished(stopped));
+            }
+        };
+        let same = proposal.reader_error.is_none()
+            && proposal
+                .reading
+                .as_ref()
+                .is_some_and(|new| same_scope(&stopped.reading, new));
+        if accepted_by != AcceptedBy::Flag || !same {
+            return Ok(GoResult::Reread(Box::new(proposal)));
+        }
+        ui.line("reading    the new reading has the same scope as the one it replaces; accepted");
+        self.go_with_stages(proposal.job.as_str(), accepted_by, ui, stages)
     }
 
     /// The reading-validity rule (D38): a reading is valid only for the configuration inputs it was made

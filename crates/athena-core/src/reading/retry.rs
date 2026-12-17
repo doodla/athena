@@ -613,6 +613,48 @@ pub(super) fn earlier_jobs<'a>(records: &'a Records, job: &'a JobRecords) -> Vec
     chain
 }
 
+/// Whether `job` was stopped in planning by the critic's judgement that its reading misread the request.
+///
+/// Read from stored fields, not from the reason text beyond its prefix: the job's outcome is `failed` with
+/// the planning-stopped reason, and one of its critiques stores `request_reading_mismatch`, which is stored
+/// only for a real misread (the critic's boolean decides) and the misread verdict ends the job at once, so
+/// the field is set on the critique that stopped it.
+pub fn stopped_as_misread(job: &JobRecords) -> bool {
+    job.outcome.as_ref().is_some_and(|o| {
+        o.state == OutcomeState::Failed
+            && o.reason
+                .starts_with(athena_data::records::PLANNING_STOPPED_PREFIX)
+    }) && job
+        .critiques
+        .iter()
+        .any(|c| c.request_reading_mismatch.is_some())
+}
+
+/// The first job `job` is a retry of, nearest first, that was itself stopped as a misread; `None` when no
+/// job of its retry chain was. This is how the one-reread limit is read from records: the reread of a
+/// misread is a retry job, so its chain holds the misread job.
+pub fn earlier_misread(records: &Records, job: &JobRecords) -> Option<JobId> {
+    earlier_jobs(records, job)
+        .into_iter()
+        .find(|j| stopped_as_misread(j))
+        .map(|j| j.id().clone())
+}
+
+/// The job that stands as the retry of `job` when `job` was stopped as a misread (see [`retries_by_job`]);
+/// `None` when it was not, or has no retry.
+pub fn misread_successor(records: &Records, job: &str) -> Option<JobId> {
+    let id = records.resolve(job).ok()?;
+    if !records
+        .jobs
+        .get(id.as_str())
+        .is_some_and(stopped_as_misread)
+    {
+        return None;
+    }
+    let next = retries_by_job(records).get(id.as_str())?.clone();
+    records.resolve(&next).ok()
+}
+
 /// The most bytes of one failed check's output that are carried; the end of the output is kept.
 pub(super) const CARRIED_CHECK_OUTPUT_BYTES: usize = 1024;
 
