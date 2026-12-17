@@ -15,6 +15,29 @@ pub(super) const STRUCTURAL_TERMS: [&str; 4] = ["ladder", "rung", "tier", "layer
 /// or when a listed name is not an ontology term, so this list cannot drift from the shared vocabulary.
 pub(super) const AMBIGUOUS_NAMES: [&str; 1] = ["Hermes"];
 
+/// The terms the repository at `root` defines in `docs/ontology.toml`, for the reader's brief.
+///
+/// Root cause this answers: the reader was never shown the defined terms next to the request, so it could not
+/// check the request's wording against the outcome the user will see. This is information for the reader, not
+/// a refusal: a missing, unreadable or invalid file gives an empty list and fails nothing (the ontology test
+/// keeps the real file valid). The file is read by the one ontology reader, `mirrors::ontology_definitions`.
+pub(super) fn repository_glossary(
+    root: &std::path::Path,
+) -> Vec<athena_context::briefs::GlossaryTerm> {
+    std::fs::read_to_string(root.join("docs/ontology.toml"))
+        .ok()
+        .and_then(|text| crate::mirrors::ontology_definitions(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| athena_context::briefs::GlossaryTerm {
+            name: d.name,
+            aliases: d.aliases,
+            definition: d.definition,
+            sources: d.sources,
+        })
+        .collect()
+}
+
 /// The ontology terms that [`check_defined_terms`] does not require a `Term <name>:` line for, each with the
 /// reason. The test `ambiguous_and_ungated_terms_cover_the_ontology` requires every `[[term]]` of
 /// `docs/ontology.toml` to be in exactly one of this list and [`AMBIGUOUS_NAMES`], so adding a term to the

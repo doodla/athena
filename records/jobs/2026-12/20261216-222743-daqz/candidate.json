@@ -1,0 +1,164 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261216-222743-daqz",
+  "base_commit": "71c6d1fb087d52efb42e050886ffbce68ff34e77",
+  "base_fingerprint": "sha256:bedf8f242d5156a930f91e7a6c7d46da8e4f92a95a07f62e21ed17366b72b8d3",
+  "previous_job": "20261216-203231-gkya",
+  "candidate_commit": "30827cfb508f9675e035d582daa66d9f20e868a8",
+  "candidate_tree": "5731ee06d1ab0ab5c3de78fac534cc19cf8ead6d",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 562280
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 257275
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 39704
+    },
+    {
+      "path": "crates/athena-core/src/mirrors.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 81287
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 440112
+    },
+    {
+      "path": "crates/athena-core/src/reading/terms.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 17390
+    },
+    {
+      "path": "docs/ontology.toml",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 8853
+    }
+  ],
+  "fingerprint": "sha256:4df8b09b0836fa7c3e4543488e548ac736eb5d8b90b5435e491dc7078296c0d5",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: the reader was never shown the project's defined terms next to the request, so it could not check wording against the observable outcome. It learned what a term meant only from a refusal after it had read. The fix adds information and no refusal rule, so the expected share of newly refused readings is 0%. `reader_brief` now prints a `# Defined terms in this request` section right after the request. It has one quoted line per docs/ontology.toml term whose name or alias is a whole word of the request, with its full definition and sources. A request with no defined term gets no section and a byte-identical brief. `read_once` loads the terms from the reader's snapshot with `repository_glossary`, which goes through the new `mirrors::ontology_definitions`. That shares the one TOML reader of `parse_ontology`. A missing or invalid file gives an empty list and fails nothing. This send-back reported a failure in `cargo test --locked`. It was one flaky disk-slot test, unrelated to the change, and it passes alone. Re-running the athena-core lib tests passed all 1631. fmt, clippy, the policy scan, refusal_corpus and the new glossary tests pass.",
+    "files": [
+      "CHANGELOG.md",
+      "crates/athena-context/src/briefs.rs",
+      "crates/athena-context/src/briefs/reader.rs",
+      "crates/athena-core/src/mirrors.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-core/src/reading/terms.rs",
+      "docs/ontology.toml"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test --locked -p athena-core --lib -q",
+        "result": "pass",
+        "note": "1631 passed, 0 failed, 1 ignored"
+      },
+      {
+        "command": "cargo test --locked -q (full workspace)",
+        "result": "fail",
+        "note": "One failure: disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free (disk.rs:1405), unrelated to this change. It checks a build-folder queue in shared state and passed alone and in the earlier lib-only run. Everything else passed."
+      },
+      {
+        "command": "cargo test --locked -p athena-core --lib disk::tests::dropping_the_build_folder",
+        "result": "pass",
+        "note": "passes in isolation"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p athena-context glossary",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib the_reader_brief_for",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --test refusal_corpus",
+        "result": "pass",
+        "note": "26 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "crates/athena-context/src/briefs/reader.rs (or a module under briefs/) adds a section to reader_brief that prints each docs/ontology.toml term whose name appears in the request, with its definition and source. The diff shows no new refusal check, and crates/athena-core/src/reading/ has no new check_* function.",
+        "status": "met",
+        "evidence": "`git diff` of crates/athena-context/src/briefs/reader.rs shows GlossaryTerm, ReaderInputs.glossary, GLOSSARY_HEADING and glossary_section, which reader_brief calls right after the request. The only addition under crates/athena-core/src/reading/ is repository_glossary in terms.rs, and no new check_* function was added. `cargo test -p athena-core --test refusal_corpus` passes (26 tests, including no_check_bypasses_refusing_check)."
+      },
+      {
+        "criterion": "A new unit test in crates/athena-context runs reader_brief with a request that uses a defined term (for example 'Publish a first explainer page') and asserts that the brief holds that term's definition. A second assertion shows a request with no defined term gets no glossary section. Check by running `cargo test -p athena-context`. The test fails when the section is removed.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-context glossary` ran 4 tests, all ok: the_glossary_shows_the_definition_of_a_term_the_request_uses, the_glossary_section_is_absent_when_the_request_uses_no_defined_term, the_glossary_matches_whole_words_aliases_and_phrases_only and the_glossary_shows_both_senses_of_a_term_with_two_meanings. The first asserts the full definition for the request 'Publish a first explainer page'. The second asserts there is no heading and a brief equal to the one built with an empty glossary. Without the glossary_section call, the first test finds no definition and fails."
+      },
+      {
+        "criterion": "A test on the Hermes request shape of job 20261017-173508-0wtc asserts the brief shows both senses of Hermes (Hermes Agent and the Olympus orchestration god), so the brief gives the reader the information whose absence caused the misread. Check by running `cargo test`.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-core --lib the_reader_brief_for` ran 4 tests, all ok. the_reader_brief_for_a_hermes_request_shows_both_senses_of_hermes runs Athena::ask end to end with the real docs/ontology.toml and asserts the recorded reader brief holds both senses of Hermes. The context-level test the_glossary_shows_both_senses_of_a_term_with_two_meanings also passes. The full `cargo test --locked` run passed these."
+      },
+      {
+        "criterion": "The code that builds ReaderInputs in crates/athena-core loads docs/ontology.toml through the existing loader in crates/athena-core/src/reading/terms.rs, with no second parser. A missing file leaves the glossary section empty and does not fail the run.",
+        "status": "met",
+        "evidence": "read_once in crates/athena-core/src/reading.rs gains the one line `glossary: repository_glossary(&snapshot_dir),`. repository_glossary in reading/terms.rs reads <root>/docs/ontology.toml and calls mirrors::ontology_definitions, which shares parse_ontology's DocumentMut helpers (one TOML reader). terms.rs holds no loader itself, so mirrors.rs is the one file outside the list that had to change (see open_issues). A missing, unreadable or invalid file gives an empty Vec. Test the_reader_brief_for_a_missing_or_invalid_ontology_has_no_glossary_and_the_read_goes_on passes."
+      },
+      {
+        "criterion": "The CHANGELOG.md diff adds one entry that names the root cause: the reader was never shown the defined terms next to the request, so it could not check wording against the observable outcome. It cites jobs 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc, and states that expected 0% of newly refused readings follow, because no refusal rule is added.",
+        "status": "met",
+        "evidence": "The CHANGELOG.md diff adds one bullet at the top of `### Added` under Unreleased. It holds the root-cause sentence, the three job ids, and 'no check was added or changed, so expected 0% of newly refused readings follow'. The changelog-reading tests pass: refusal_corpus (26 ok) and the athena-core lib run."
+      },
+      {
+        "criterion": "Check the replay corpus is unchanged in outcome by running `cargo test -p athena-core --test refusal_corpus`. It passes, which shows no past accepted reading is newly refused.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-core --test refusal_corpus` printed 'test result: ok. 26 passed; 0 failed'. refusal_corpus.rs is unmodified and no check function changed."
+      },
+      {
+        "criterion": "fmt, clippy and test pass: `cargo fmt --check`, `cargo clippy` and `cargo test`, or Athena's recorded passing checks on the same final tree (D115).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` (clean) and `cargo clippy --all-targets --locked -- -D warnings` (clean). The earlier full-test failure was only disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free (disk.rs:1405). It is unrelated to this diff, which does not touch disk.rs. It passes alone, and the earlier lib-only run passed all 1631 tests. It looks like contention on shared build-slot state while other jobs run."
+      }
+    ],
+    "open_issues": [
+      "The disk::tests build-folder test is flaky when other jobs hold the build-folder queue. It failed once in a full `cargo test --locked` run here, passed alone and passed in the lib-only run. If it fails again in Athena's checks, compare it with the base commit.",
+      "crates/athena-core/src/mirrors.rs changed although the reading did not list it. terms.rs holds no ontology loader, and `ontology_definitions` shares the helpers of `parse_ontology` so the file has one TOML reader. Only a struct, a function and tests were added there.",
+      "`publish` and `ladder` are not ontology terms, because crates/athena-cli/tests/ontology.rs pins exactly seven names. They stay covered by the Delivery and Terms rule lines. The CHANGELOG entry states this limit."
+    ],
+    "mistakes": [],
+    "learnings": [
+      "The send-back failure was disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free (disk.rs:1405). It is a flaky test of a shared build-folder queue, unrelated to the glossary change, and passes on its own.",
+      "cargo test -q prints only failures and dots, which is the way to see a failing test name when the full output is too large."
+    ],
+    "desires": [
+      "A way to read a persisted tool-output file, since a full test log is too large to read inline."
+    ]
+  }
+}

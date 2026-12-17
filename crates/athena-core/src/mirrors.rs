@@ -908,6 +908,36 @@ pub fn parse_ontology(text: &str) -> Result<Vec<OntologyTerm>, String> {
         .collect())
 }
 
+/// What the reader's brief shows of an ontology term: its name, aliases, definition and sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OntologyDefinition {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub definition: String,
+    pub sources: Vec<String>,
+}
+
+/// The definitions of the terms of the text of `docs/ontology.toml`, in file order, or why it does not parse.
+/// It reads the file with the helpers `parse_ontology` uses, so the file has one TOML reader. A term with no
+/// name or no definition is left out: the ontology test requires both, so only a malformed file lacks them.
+pub fn ontology_definitions(text: &str) -> Result<Vec<OntologyDefinition>, String> {
+    let doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let terms = tables(doc.get("term"));
+    if terms.is_empty() {
+        return Err("it has no [[term]] tables".to_string());
+    }
+    Ok(terms
+        .into_iter()
+        .map(|t| OntologyDefinition {
+            name: table_text(t, "name").trim().to_string(),
+            aliases: table_strings(t, "aliases"),
+            definition: table_text(t, "definition").trim().to_string(),
+            sources: table_strings(t, "sources"),
+        })
+        .filter(|d| !d.name.is_empty() && !d.definition.is_empty())
+        .collect())
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The registry
 
@@ -1358,6 +1388,55 @@ says = "unit"
         assert_eq!(terms[1].senses[0].in_file, "BRIEF.md");
         assert!(parse_ontology("not toml [").is_err());
         assert!(parse_ontology("[about]\nrule = \"r\"\n").is_err());
+    }
+
+    #[test]
+    fn the_ontology_definitions_read_name_aliases_definition_and_sources() {
+        let text = r#"
+[[term]]
+name = "Hermes"
+aliases = ["Hermes Agent"]
+definition = """
+Two things
+share this name."""
+sources = ["D01", "BRIEF.md"]
+
+[[term]]
+name = "job"
+sources = ["BRIEF.md"]
+"#;
+        let found = ontology_definitions(text).unwrap();
+        // The term with no definition is left out.
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "Hermes");
+        assert_eq!(found[0].aliases, strings(&["Hermes Agent"]));
+        assert_eq!(found[0].definition, "Two things\nshare this name.");
+        assert_eq!(found[0].sources, strings(&["D01", "BRIEF.md"]));
+        assert!(ontology_definitions("not toml [").is_err());
+        assert!(ontology_definitions("[about]\nrule = \"r\"\n").is_err());
+    }
+
+    #[test]
+    fn the_ontology_definitions_of_the_real_file_match_its_terms_and_hold_both_senses_of_hermes() {
+        let text = include_str!("../../../docs/ontology.toml");
+        let terms = parse_ontology(text).unwrap();
+        let found = ontology_definitions(text).unwrap();
+        assert_eq!(
+            found.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            terms.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
+        );
+        assert!(found.iter().all(|d| !d.sources.is_empty()), "{found:?}");
+        let hermes = found.iter().find(|d| d.name == "Hermes").unwrap();
+        assert!(
+            hermes
+                .definition
+                .contains("Hermes Agent, a single self-improving agent")
+        );
+        assert!(
+            hermes
+                .definition
+                .contains("the Orchestration god in the Olympus Pantheon")
+        );
     }
 
     #[test]

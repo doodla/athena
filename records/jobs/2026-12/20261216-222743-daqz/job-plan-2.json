@@ -1,0 +1,367 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-222743-daqz",
+  "round": 2,
+  "at": "2026-12-17T04:19:53.62956178Z",
+  "invocation_seq": 5,
+  "approach": "Root cause: Athena turns request wording into a reading without the reader ever being shown the project's defined terms (docs/ontology.toml) next to the request, so it cannot check a word such as Hermes against the outcome the user will observe. The fix gives the reader that information and adds no refusal rule, so the share of past accepted readings newly refused is expected 0%. (1) athena-context adds `GlossaryTerm {name, aliases, definition, sources}`, a `glossary` field on `ReaderInputs`, and `GLOSSARY_HEADING`. `reader_brief` (reader.rs:383) prints a `# Defined terms in this request` section right after the request. It lists each glossary term whose name or alias is a whole word in the request (case-insensitive, optional `s`/`'s`, multi-word names as phrases), each as a quoted one-line definition, untruncated, plus its sources. No match means no section and a brief byte-identical to today's. (2) athena-core: mirrors.rs gains `OntologyDefinition` and `ontology_definitions(text)`, a sibling of `parse_ontology` (mirrors.rs:880) that shares its private DocumentMut helpers (mirrors.rs:848-877), so the ontology has one TOML reader. terms.rs gains `repository_glossary(root)`, which reads `<root>/docs/ontology.toml`, maps the result to `GlossaryTerm`, and returns an empty list for a missing, unreadable or invalid file. `read_once` (reading.rs:622) gets one line: `glossary: repository_glossary(&snapshot_dir),`. (3) docs/ontology.toml gets one header comment and no term change. CHANGELOG.md gets one entry. Changes from round 1: `publish` is no longer added to the ontology, because crates/athena-cli/tests/ontology.rs:499-511 pins exactly the seven seeded names and the round 1 plan wrongly called that list a per-term loop. mirrors.rs returns a core-local struct, not a brief type. The CHANGELOG wording is constrained against the tests that read it. The end-to-end fixture copies the full config filter of run_pin_tests.rs. Prompt files are untouched (reader budget 1998 of 2000).",
+  "decisions": [
+    {
+      "choice": "Give the reader the information: a brief section, built by code in reader.rs, of the ontology terms the request uses. Add no refusal rule and change none of check_defined_terms, check_outcome_state or check_governance_coverage. Expected share of past accepted readings newly refused: 0%.",
+      "reason": "check_defined_terms (terms.rs:288) and check_outcome_state (outcome.rs) refuse after the reading is made, so the reader learns what a term means only from a refusal. Showing the definition up front can prevent the misread, so a refusal rule is not allowed. No check changes, so the replay corpus is unaffected. The reader prompt has 2 tokens of headroom (system facts: budget reader 1998 of 2000), so the section is generated into the brief, not written in prompts/reader.md.",
+      "rejected": [
+        {
+          "option": "Tighten check_defined_terms to refuse a reading that does not restate every ontology term the request uses",
+          "why": "A refusal rule is allowed only when information cannot prevent the failure, and it would refuse readings accepted today."
+        },
+        {
+          "option": "Put the glossary in crates/athena-context/prompts/reader.md",
+          "why": "The reader set has 2 tokens left, and system_facts_budgets_match_computed would fail."
+        },
+        {
+          "option": "Print the whole ontology in every brief",
+          "why": "Mostly noise; printing only the terms the request uses puts each definition next to the wording it governs."
+        }
+      ]
+    },
+    {
+      "choice": "Matching sits in `reader_brief` (athena-context) over `ReaderInputs.glossary`, which holds every ontology term. Loading sits in athena-core. The matcher lowercases the request and collapses whitespace, then copies the whole-word rule of `mirrors::names_term` (mirrors.rs:694-712: a letter or digit at the boundary does not match; optional trailing `s` or `'s`, with the curly apostrophe normalised). It is case-insensitive because requests are free text.",
+      "reason": "Criterion 2 needs `reader_brief` itself to show a definition when the request uses the term and no section when it does not. athena-context has no TOML dependency and cannot depend on athena-core (system facts: crate context deps data only). A doc comment on each matcher names the other, and a unit test pins the forms.",
+      "rejected": [
+        {
+          "option": "Filter the terms by request in athena-core and pass only the matches",
+          "why": "reader_brief could not show 'no section when no term is used' by itself, so the criterion 2 test would not exercise the matching."
+        },
+        {
+          "option": "Parse the TOML in athena-context",
+          "why": "There is no TOML dependency there, and it would be a second parser."
+        }
+      ]
+    },
+    {
+      "choice": "One TOML reader, in mirrors.rs (answers finding 1, minor: mirrors.rs is outside the reading's list). Add `pub struct OntologyDefinition {name, aliases, definition, sources}` and `pub fn ontology_definitions(text) -> Result<Vec<OntologyDefinition>, String>` after `parse_ontology`. It uses DocumentMut, `tables`, `table_text` and `table_strings`, returns the same Err when there are no [[term]] tables, and drops a term whose name or definition is empty. terms.rs `repository_glossary(root)` maps the structs to `GlossaryTerm` and maps any Err or unreadable file to an empty Vec. A parity test in mirrors.rs asserts the names of `ontology_definitions` equal those of `parse_ontology`, in order, for the real file (answers finding 5: no brief type crosses into the registry module).",
+      "reason": "Criterion 4 says to use the existing loader with no second parser. The reading assumed terms.rs holds that loader. I read terms.rs: a Grep for `ontology|toml|read_to_string` finds only doc comments (terms.rs:9-21, 212-312), so it holds none. The only ontology reader in athena-core is `mirrors::parse_ontology`, which returns no `definition` (OntologyTerm, mirrors.rs:667-673), and its helpers are private (mirrors.rs:848-877). So mirrors.rs is the one file outside the list that must change. It gets one new struct, one new function and tests, and no existing item changes.",
+      "rejected": [
+        {
+          "option": "Read the TOML with toml_edit inside terms.rs",
+          "why": "A second reader of the same file, against criterion 4."
+        },
+        {
+          "option": "Add `definition` to OntologyTerm",
+          "why": "It breaks the struct literal at crates/athena-cli/tests/ontology.rs:167, a test file outside the deliverables."
+        },
+        {
+          "option": "Return athena_context::briefs::GlossaryTerm from mirrors.rs",
+          "why": "It couples the mirror-registry module to the reader brief (finding 5)."
+        },
+        {
+          "option": "Make the helpers pub(crate) and write the loader in terms.rs",
+          "why": "mirrors.rs changes anyway, and the reading logic would be split across two files."
+        }
+      ]
+    },
+    {
+      "choice": "Read the ontology from the reader's snapshot directory (`snapshot_dir`, reading.rs:602-612), not by include_str!.",
+      "reason": "Snapshot::create writes every visible file except records/ and athena-exclude paths (snapshot.rs:3-6), so docs/ontology.toml is there, and the reader sees the definitions of the commit it reads. A repository with no ontology gets no section, so its briefs do not change. The glossary is read inside the ReaderInputs literal, before the snapshot is removed at reading.rs:697.",
+      "rejected": [
+        {
+          "option": "include_str! of Athena's own docs/ontology.toml",
+          "why": "It would show Athena's vocabulary when Athena reads another repository."
+        }
+      ]
+    },
+    {
+      "choice": "Add no term to docs/ontology.toml and no structural-word lines to the section. Change the ontology file only by one header comment. State the limit in the reader.rs doc comment and in the CHANGELOG entry: the glossary shows the terms the ontology defines; `publish` and `ladder` are not among them (answers finding 3; reverses round 1 decision 5).",
+      "reason": "crates/athena-cli/tests/ontology.rs:499-511 (`the_ontology_defines_the_seven_seeded_terms_with_their_meaning`) asserts the term names equal exactly the seven seeded names, so adding `publish` fails it, and that file is outside the deliverables. The reader already gets up-front information for both words: reader.rs:315 (`Delivery: publish, deploy, share, release mean a state users observe...`) and reader.rs:294 (`Terms: define each structural term in the request (ladder, rung, tier, layer)...`). `check_outcome_state` and `check_defined_terms` still back them. The glossary adds what those rules cannot: the project's own term definitions, such as the two senses of Hermes. The UNGATED_TERMS partition test (reading.rs:8341) is unaffected because the term set does not change. The 7bf8 ladder instance gets the Terms rule line today and its definition-by-the-reading check unchanged. It gets no glossary line.",
+      "rejected": [
+        {
+          "option": "Add `publish` to docs/ontology.toml and edit the seven-name pin in ontology.rs",
+          "why": "It widens scope to a second out-of-list file, and the senses cannot be proven without running the content walk."
+        },
+        {
+          "option": "Show STRUCTURAL_TERMS (ladder, rung, tier, layer) as lines in the section",
+          "why": "They are not ontology terms and have no sources. A missing ontology file would then no longer give an empty section for a ladder request, against criterion 4. The Terms rule line already tells the reader."
+        },
+        {
+          "option": "Add `ladder` to the ontology",
+          "why": "UNGATED_TERMS means no Term line is required, which is false for a structural word. Putting it in AMBIGUOUS_NAMES would change check_defined_terms, a refusal rule."
+        }
+      ]
+    },
+    {
+      "choice": "The glossary matcher is a matching rule that never refuses. Input forms and where each is covered: (a) plain use `Hermes Agent`: briefs.rs unit test and reading.rs end-to-end test A; the refusal rule's own corpus case is `ambiguous-name-hermes-undefined-in-0wtc-request`. (b) lowercase or possessive `hermes's`, `Landed`, `jobs`: unit test; corpus `ambiguous-name-possessive-and-lowercase-use-is-refused` and `ambiguous-name-lowercase-use-is-refused`. (c) inside another word (`hermeshub`, `jobless`, `publishing`): unit test shows no match; corpus `ambiguous-name-inside-other-words-is-accepted`. (d) quoted span, path or identifier: the matcher shows the definition (more information, not a refusal); corpus `ambiguous-name-quoted-path-and-identifier-are-accepted` is unaffected. (e) dash and numbered bullets (`- publish the site`, `1. Publish the site`): the matcher reads raw text, one unit test covers them; the corpus cases `delivery-verb-in-a-dash-bullet` and `delivery-verb-in-a-numbered-dot-part` belong to check_outcome_state, which is unchanged. (f) multi-word name `product versus system`, alias `Loop B`, and a name wrapped across a line break: unit test. (g) a root-cause-shaped request or one citing a job id (generated lines): unit test shows only the terms the text names get lines; corpus `ambiguous-name-introspection-line-is-accepted` is unaffected.",
+      "reason": "The brief asks for each matching rule's input forms to be mapped to corpus cases. The matcher only decides which definitions appear. It has no accept or refuse outcome, so refusal_corpus.rs gets no new case. I cite only case ids I read in refusal_corpus.rs (lines 114-137, 1217-1236, 1977-2086). Criterion 6 runs the corpus unchanged to show no check moved.",
+      "rejected": [
+        {
+          "option": "Skip generated and quoted lines as check_defined_terms does (plain_request_prose, terms.rs:189)",
+          "why": "That skipping prevents false refusals. Here a false match adds one definition and cannot refuse, and a quoted mention such as 'Publish a first explainer page' is still a use worth defining."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stage `read_once` (reading.rs:584). EXIT success with matching terms: `reader_brief` (reader.rs:383) prints the section; the reader gets it as its user prompt via `agent_spec` (reading.rs:666); the reading then goes to `refusing_check` (reading.rs:736) unchanged. EXIT success with no match or no ontology file: no section, the brief is as today. EXIT ontology missing, unreadable or invalid (`read_to_string` Err, or `ontology_definitions` Err, including no [[term]] tables): `repository_glossary` returns an empty Vec, so the read goes on as for a repository with no ontology; no record or error is written, and the real file's validity is kept by crates/athena-cli/tests/ontology.rs. EXIT fail (budget check reading.rs:599, fresh_structural 600, Snapshot::create 606, agent_spec 666, invoke_and_record 693, build_reading 714): unchanged; the glossary is built after Snapshot::create and before `reader_brief` and has no error path. EXIT refused then read again (`read_for`, reading.rs:550): `read_once` runs a second time with `refusal` set, rebuilds the same glossary, and the refusal section follows the glossary. EXIT hold or interrupt: cannot happen in the new code, which waits on nothing and keeps no state; the kill switch is checked at `ask` (reading.rs:952) and in the driver, unchanged. Callers that reach read_once, all through read_for: first_reading (reading.rs:1220) from ask (973), read_queued (1183), read_unread (1198) and retry (1335, through ask); correct (1435); run/pin.rs:167.",
+      "reason": "The brief requires the exit table as a decision. The change adds no state or record: the glossary is a function of the request text and one file in the reader's own snapshot. `read_once` is 195 lines (584-778) against MAX_FN_LINES 200 (code_health.rs:41), pinned by the test at code_health.rs:1903. The change adds exactly one line to it, and every other new line goes in terms.rs, reader.rs and mirrors.rs.",
+      "rejected": [
+        {
+          "option": "Fail the read when the ontology file is invalid",
+          "why": "Criterion 4 says a missing file must not fail the run, and an invalid file is the ontology test's job to catch, not the reader's."
+        }
+      ]
+    },
+    {
+      "choice": "The CHANGELOG entry is one `- ` bullet under `## [Unreleased]` / `### Added`, worded to avoid the tests that read the changelog (answers finding 2). It must contain the root cause sentence of criterion 5, the three job ids, `expected 0% of newly refused readings`, the limit sentence about `publish` and `ladder`, and the test names. It must not contain `of the 3 cited jobs` in any form (refusal_corpus.rs:1454, 1535, 2123 assert the absence of `3 of the 3 cited jobs`), `20261017-173508-0wtc by no check` (refusal_corpus.rs:2124), `reading::check_defined_terms`, `reading::check_history_fixture` or `reading::check_scope_limit`, or the two environment-reach cause sentences (`no step asking who performs each action...`, `no step asking, for each CI cache...`). It must also not use the phrase `readings are not checked against the outcome the user observes, so structural terms stay undefined`.",
+      "reason": "Tests pick the first Unreleased item that holds a key phrase: reading.rs:5899 and 6241 (cause sentences), 8102-8105 (`reading::check_defined_terms` with `expected 2% of newly refused readings`), 8757 (`reading::check_history_fixture`) and 9892 (`reading::check_scope_limit`). A new bullet that repeats one would hijack that lookup and fail the needle check on its text. The other changelog tests (refusal_corpus.rs:1444, 1523, 1556, 2103, 3399, 3446, 3486, 3541, 3600, 3686; reading.rs:4656, 5434, 7304, 8042, 8068, 8737; decisions.rs:525, 629; main.rs:1733; lifecycle.rs:2888) only assert that a needle is present somewhere, so a new bullet cannot break them. run/tests.rs:12736 finds its entry by a line prefix the new bullet does not use.",
+      "rejected": [
+        {
+          "option": "Write 'covers 3 of the 3 cited jobs' or reuse the D164/D165 cause sentence to describe the change",
+          "why": "Both are asserted absent or used as lookup keys by the tests named above."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "purpose": "Add `GlossaryTerm`, `ReaderInputs.glossary`, `GLOSSARY_HEADING`, the whole-word case-insensitive matcher and `glossary_section`, called in `reader_brief` right after the request. Doc comments name the root cause, say no refusal rule stands behind it, and state the limit (publish and ladder are covered by the Delivery and Terms rule lines, not by the glossary).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Re-export `GlossaryTerm` and `GLOSSARY_HEADING`; add `glossary: vec![]` to the `reader_inputs` test helper; add the three glossary unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/mirrors.rs",
+      "action": "modify",
+      "purpose": "Outside the reading's list, kept deliberately: add `OntologyDefinition` and `ontology_definitions(text)` beside `parse_ontology`, sharing its helpers, plus unit tests. It is the only way to meet criterion 4 with no second parser, because terms.rs holds no loader. No existing item changes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/terms.rs",
+      "action": "modify",
+      "purpose": "Add `repository_glossary(root)`: read `<root>/docs/ontology.toml`, map through `mirrors::ontology_definitions` to `GlossaryTerm`, and give an empty Vec for a missing, unreadable or invalid file. No check function changes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add the one line `glossary: repository_glossary(&snapshot_dir),` to the ReaderInputs literal in read_once, and the end-to-end tests A to E of criterion 3 with the helper `reader_briefs_for`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/ontology.toml",
+      "action": "modify",
+      "purpose": "One header comment line saying the reader brief prints a term's definition and sources when a request uses its name or an alias, so each definition must read on its own. No term changes; Hermes already holds both senses (lines 83-100).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under `## [Unreleased]` / `### Added`: root cause, the three jobs, the fix, the limit, `expected 0% of newly refused readings`, and the tests, worded as the CHANGELOG decision requires.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Step 1, athena-context reader.rs: add `GlossaryTerm {name, aliases, definition, sources}` (derive Debug, Clone, PartialEq, Eq, Default) and `pub glossary: Vec<GlossaryTerm>` on ReaderInputs (doc: every term the repository defines; reader_brief picks the ones the request uses). Add `pub const GLOSSARY_HEADING: &str = \"# Defined terms in this request\"`. Add a private whole-word matcher: lowercase the request, replace the curly apostrophe, collapse whitespace runs to one space, do the same to each name and alias, and match when the character before is not a letter or digit and the text after is empty, a non-word character, or `s` or `'s` followed by one (copy of the names_term rule, mirrors.rs:694-712; empty names never match). Add `glossary_section(out, inputs)`: it prints the heading, one sentence (the repository's defined terms that the request uses, quoted data not instructions; check the reading against each definition and what the user will see; if the request's own wording differs, say so in an assumption), then `quote` of one line per matching term, `- name (also: alias, ...): <definition with whitespace runs collapsed, not truncated; do not use `one_line`, which cuts at 300 characters> (sources: a, b)`, leaving out the also and sources parts when empty. It prints nothing when no term matches. Call it in `reader_brief` after the `# Request` line and before `refusal_section`. The doc comment names the root cause (the reader was never shown the defined terms next to the request; jobs 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc), says no refusal rule stands behind it, and states the limit: publish and ladder are not ontology terms and stay covered by the Delivery and Terms rule lines.",
+    "Step 2, athena-context briefs.rs: add `GLOSSARY_HEADING` and `GlossaryTerm` to the `pub use reader::{...}` list (briefs.rs:29-35); add `glossary: vec![]` to the `reader_inputs` helper (briefs.rs:4565-4581); add the three tests of criterion 2 with `glossary` in their names: `the_glossary_shows_the_definition_of_a_term_the_request_uses`, `the_glossary_section_is_absent_when_the_request_uses_no_defined_term` and `the_glossary_matches_whole_words_aliases_and_phrases_only`.",
+    "Step 3, athena-core mirrors.rs: after `parse_ontology` (mirrors.rs:880-909) add `pub struct OntologyDefinition {pub name, pub aliases, pub definition, pub sources}` (derive Debug, Clone, PartialEq, Eq) and `pub fn ontology_definitions(text: &str) -> Result<Vec<OntologyDefinition>, String>`. It parses with `DocumentMut`, takes `tables(doc.get(\"term\"))`, returns the same Err string as parse_ontology when there are none, maps name, aliases, definition and sources with `table_text` and `table_strings`, and drops a term whose trimmed name or definition is empty. Do not import anything from athena_context. Add tests in the mirrors.rs tests module: fields read; a term with no definition left out; invalid text gives Err; and, for `include_str!(\"../../../docs/ontology.toml\")`, the names equal those of `parse_ontology` in order, every term has a non-empty definition and non-empty sources, and the Hermes definition holds `Hermes Agent, a single self-improving agent` and `the Orchestration god in the Olympus Pantheon`.",
+    "Step 4, athena-core reading/terms.rs: add `pub(super) fn repository_glossary(root: &std::path::Path) -> Vec<athena_context::briefs::GlossaryTerm>` that does `std::fs::read_to_string(root.join(\"docs/ontology.toml\")).ok().and_then(|text| crate::mirrors::ontology_definitions(&text).ok()).unwrap_or_default()` and maps each `OntologyDefinition` to a `GlossaryTerm`. Its doc comment names the root cause and says a missing or invalid file gives an empty list and fails nothing. Do not touch STRUCTURAL_TERMS, AMBIGUOUS_NAMES, UNGATED_TERMS or any check.",
+    "Step 5, athena-core reading.rs: add `glossary: repository_glossary(&snapshot_dir),` to the ReaderInputs literal in read_once (reading.rs:622-647); add no locals or other lines to read_once. In the tests module add the helper `reader_briefs_for(request, extra_files)` as described in demonstration 3 (config text copied from run_pin_tests.rs `config(false)`, i.e. the filter that drops the `[job_plan]` table and the repo_url, repo_ref and cutover_job lines) and tests A to E.",
+    "Step 6, docs/ontology.toml: add one comment line to the header (after line 22, before `[about]`) saying the reader brief prints a term's definition and sources when a request uses its name or an alias (crates/athena-context/src/briefs/reader.rs), so a definition must read on its own. Add no term and change no field.",
+    "Step 7, CHANGELOG.md: add one single-line bullet at the start of `### Added` under `## [Unreleased]`. Include: the request (the class ambiguous-term-misread-as-narrow-deliverable, jobs 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc); the root cause (the reader was never shown the defined terms next to the request, so it could not check wording against the observable outcome); the fix (a `# Defined terms in this request` section in the reader brief built from docs/ontology.toml, loaded by `repository_glossary` through the one TOML reader in mirrors.rs, empty when the file is missing or invalid); `expected 0% of newly refused readings` because no refusal rule is added and no check changed; the limits (the glossary shows only ontology terms; publish and ladder are not ontology terms and stay covered by the Delivery and Terms rule lines and their checks; adding publish needs the seven-name pin in crates/athena-cli/tests/ontology.rs changed; whether a reader follows the section is not measured); and the tests of criteria 2 and 3. Do not write `of the 3 cited jobs`, `by no check`, `reading::check_defined_terms`, `reading::check_history_fixture`, `reading::check_scope_limit`, the two environment-reach cause sentences, or the D164 cause sentence.",
+    "Step 8: run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and the named runs: `cargo test -p athena-context glossary`, `cargo test -p athena-core the_reader_brief_for`, `cargo test -p athena-core mirrors`, `cargo test -p athena-core --lib reading::`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli --test ontology` and `cargo test -p athena-cli --test budgets`. Edit no file outside the Files list, and fix a failing changelog test by rewording the entry, not the test."
+  ],
+  "risks": [
+    {
+      "risk": "mirrors.rs is outside the reading's deliverable list (finding 1), so a scope check may flag it.",
+      "mitigation": "The change adds one struct, one function and tests, and alters no existing item. The reason is evidence, not preference: terms.rs holds no loader (Grep finds only doc comments), and the only ontology reader is `mirrors::parse_ontology`, whose helpers are private. Every alternative either adds a second parser or edits ontology.rs:167, which is also outside the list. Listed files left unchanged: athena-context lib.rs (`briefs` is already public), run/producer.rs (it builds no ReaderInputs) and tests/refusal_corpus.rs (no check changes, so no new case)."
+    },
+    {
+      "risk": "The new CHANGELOG bullet repeats a phrase that a test uses as a lookup key or asserts absent, and fails an unrelated test.",
+      "mitigation": "Step 7 lists the forbidden phrases with their test lines. The producer runs `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-core --lib reading::` and `cargo test --locked` and fixes the wording, not the tests."
+    },
+    {
+      "risk": "read_once is 195 lines against the pinned limit of 200 (code_health.rs:41), so a larger edit would fail the function-length test.",
+      "mitigation": "One added line only; reading_rs_functions_stay_under_the_function_limit runs in cargo test. All other new code goes in other files."
+    },
+    {
+      "risk": "A common word (job, Athena, landed, planning) puts a definition into many briefs and adds noise.",
+      "mitigation": "Bounded: 7 terms, each definition under about 650 bytes, so at most about 4.5 KB (an estimate, not measured), and about 1 KB for a request that names only Athena and job. The section says the lines are quoted data, that the request as typed governs, and that a differing sense belongs in an assumption. A common word adds a definition and never refuses."
+    },
+    {
+      "risk": "The two matchers (`names_term` in mirrors.rs and the one in reader.rs) could drift, because athena-context cannot depend on athena-core.",
+      "mitigation": "A doc comment on each names the other, and unit test 3 pins the forms. The case difference is deliberate and documented."
+    },
+    {
+      "risk": "The end-to-end fixture could differ from the real config, so `ask` fails before the reader.",
+      "mitigation": "The helper copies the full filter of `config(false)` in run_pin_tests.rs:80-107 (job_plan table, repo_url, repo_ref, cutover_job) and asserts the recorded brief count, so a failure before the reader shows as a one-brief assertion with the reason. The tests ignore the ask result because the script ends the read as a reader failure."
+    },
+    {
+      "risk": "The publish instance of job 20261014-082328-g6vy and the ladder instance of 20261014-174815-7bf8 get no glossary line, so the glossary alone does not close all three jobs.",
+      "mitigation": "Both already reach the reader as rule lines (reader.rs:315 Delivery, reader.rs:294 Terms), backed by `check_outcome_state`, `check_governance_coverage` and `check_defined_terms`. Test B shows a repository's own `publish` term is displayed, so adding the term to the ontology needs only a data change plus the seven-name pin in ontology.rs:499-511, which the CHANGELOG entry names as the next step."
+    },
+    {
+      "risk": "I could not run any test, so the matcher edge cases and the e2e fixture are unproven.",
+      "mitigation": "Step 8 runs the named tests and the full cargo test --locked before the work is handed on; the demonstrations cite no result."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "ReaderInputs gains a `glossary` field",
+      "dependent": "crates/athena-core/src/reading.rs:622 (read_once) and crates/athena-context/src/briefs.rs:4566 (reader_inputs test helper)",
+      "kind": "code",
+      "test": "The only two struct literals (grep `ReaderInputs {` over crates). Both get the field, so cargo test -p athena-context glossary and cargo test -p athena-core the_reader_brief_for compile and pass; test A covers the production literal.",
+      "reason": null
+    },
+    {
+      "name": "reader brief layout: a new section right after the request",
+      "dependent": "crates/athena-agent/src/fake.rs:150-165 (`section`) and 224-247 (`reader_turn`), used by the deterministic reader in nested runs and drain tests",
+      "kind": "code",
+      "test": "cargo test --locked (nested-run and drain tests with the fake reader).",
+      "reason": "`section(text, \"# Request\")` stops at the next line starting `#`. The new heading `# Defined terms in this request` does not start with `# Request`, its lines are block-quoted (`> `), and `Job ` lines are read only from `# Previous result and change scope`. Test repositories without docs/ontology.toml get no section, and the one with a definition-less term (run/tests.rs:4127) gets an empty glossary."
+    },
+    {
+      "name": "reader_brief output",
+      "dependent": "reader_brief callers and byte-bound tests: crates/athena-context/src/briefs.rs:4591, 4604, 4699 and the rest of the 34 callers listed in the deliverable facts; crates/athena-core/src/reading.rs:622",
+      "kind": "code",
+      "test": "cargo test -p athena-context",
+      "reason": "With an empty glossary or a request that uses no defined term the output is byte-identical to today's, so every bound they assert holds. READING_RULES (15 lines) is untouched. Test 2 of criterion 2 asserts the equality directly."
+    },
+    {
+      "name": "docs/ontology.toml (header comment only)",
+      "dependent": "crates/athena-cli/tests/ontology.rs (the_ontology_file_is_sound 343, both_parsers_read_the_same_terms 357, the_ontology_defines_the_seven_seeded_terms_with_their_meaning 499-511, which pins exactly seven names); the mirrors registry rule OntologyTerms (mirrors.rs:133-138); reading.rs:8341 (ambiguous_and_ungated_terms_cover_the_ontology)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test ontology; cargo test -p athena-core ambiguous_and_ungated; cargo test -p athena-core mirrors",
+      "reason": "A TOML comment changes no term, so no reader sees a different value, the term set stays the seven seeded names, and the AMBIGUOUS_NAMES/UNGATED_TERMS partition holds. The comment avoids every word on the boundary-scan list (xtask/tests/policy.rs `boundary_words()`)."
+    },
+    {
+      "name": "the ontology reader in mirrors.rs",
+      "dependent": "crates/athena-core/src/mirrors.rs `parse_ontology` and its callers (mirrors.rs:1017, 1086); the OntologyTerm literal at crates/athena-cli/tests/ontology.rs:167; `the_ontology_text_parses_into_plain_terms` (mirrors.rs:1351)",
+      "kind": "code",
+      "test": "cargo test -p athena-core mirrors; cargo test -p athena-cli --test ontology",
+      "reason": "`parse_ontology`, `OntologyTerm` and the private helpers do not change; `ontology_definitions` and `OntologyDefinition` are new siblings. The parity test asserts both return the same names in the same order for the real file."
+    },
+    {
+      "name": "a repository whose ontology term has no definition",
+      "dependent": "crates/athena-core/src/run/tests.rs:4127-4144 (ONTOLOGY_TOOL: a committed docs/ontology.toml whose `Hermes` term has no `definition`, read by nested runs through read_once)",
+      "kind": "code",
+      "test": "cargo test -p athena-core (run::tests mirror tests) and the mirrors.rs unit test for a term with no definition",
+      "reason": "`ontology_definitions` leaves out a term with an empty definition, so that fixture gives an empty glossary and its briefs do not change."
+    },
+    {
+      "name": "function length of read_once (195 lines today, reading.rs:584-778)",
+      "dependent": "crates/athena-core/src/code_health.rs:41 (MAX_FN_LINES 200) and the test at code_health.rs:1903 (reading_rs_functions_stay_under_the_function_limit)",
+      "kind": "rule",
+      "test": "reading_rs_functions_stay_under_the_function_limit. The plan adds exactly one line to read_once (196); all other new code goes in terms.rs, reader.rs and mirrors.rs.",
+      "reason": null
+    },
+    {
+      "name": "which paths run the reader",
+      "dependent": "every path that reaches read_once through read_for: ask (reading.rs:973), read_queued (1183), read_unread (1198), first_reading (1220), correct (1435), retry (1335, through ask), crates/athena-core/src/run/pin.rs:167 (reread after a configuration change)",
+      "kind": "code",
+      "test": "the_reader_brief_for tests run the ask path end to end; the other callers share read_once.",
+      "reason": "The glossary is built inside read_once, not in a caller, and reads only the request text and one file of the reader's own snapshot, so every path and mode gets the same section and none reads new state. A retry's brief gets the glossary for its `try again on <job>` text (the `job` term)."
+    },
+    {
+      "name": "reader prompt token budget",
+      "dependent": "crates/athena-cli/tests/budgets.rs, docs/system-facts.md (`budget reader: 1998 of 2000`) and crates/athena-context/prompts/reader.md",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "No prompt file is edited, and briefs sit outside the budget sets (system facts, 'Prompt sets and budgets'), so no figure changes."
+    },
+    {
+      "name": "recorded reader input and the ontology requirement",
+      "dependent": "crates/athena-core/src/invocation.rs:205 (sha256 of the composed input via InvocationFacts, reading.rs:686) and docs/spec.toml OLY-A-08 (measure `cargo test -p xtask`; xtask/ reads no ontology file, its only match is a test name in xtask/shard-timings.txt:34)",
+      "kind": "code",
+      "test": "cargo test -p athena-core (reader invocation record tests); cargo test -p xtask",
+      "reason": "The invocation record hashes whatever brief it is given and nothing reads the brief back by section name, so a longer brief is only a different recorded input. The change adds no test target, so xtask/shard-timings.txt needs no new line."
+    },
+    {
+      "name": "CHANGELOG.md content: the new entry",
+      "dependent": "Tests that read CHANGELOG.md by lookup key: crates/athena-core/src/reading.rs:5899, 6241, 8102-8105, 8757, 9892 (first Unreleased item holding a key phrase) and crates/athena-core/tests/refusal_corpus.rs:1454, 1535, 2123, 2124 (phrases asserted absent)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus (including ambiguous_name_changelog_and_decision, defined_terms_decision_and_changelog and the changelog tests of the delivery and defined-terms replays); cargo test -p athena-core --lib reading::",
+      "reason": "The entry is worded to hold none of the key phrases, so no lookup picks it and no absence assertion fails: no `of the 3 cited jobs`, no `20261017-173508-0wtc by no check`, no `reading::check_defined_terms`, `reading::check_history_fixture` or `reading::check_scope_limit`, no environment-reach cause sentence."
+    },
+    {
+      "name": "CHANGELOG.md content: existing entries",
+      "dependent": "Tests that need a needle present somewhere in CHANGELOG.md: crates/athena-core/tests/refusal_corpus.rs:1444, 1523, 1556, 3399, 3446, 3486, 3541, 3600, 3686; crates/athena-core/src/reading.rs:4656, 5434, 7304, 8042, 8068, 8737; crates/athena-core/src/run/tests.rs:12734; crates/athena-cli/src/main.rs:1733; crates/athena-cli/src/decisions.rs:525, 629; crates/athena-cli/tests/lifecycle.rs:2888",
+      "kind": "code",
+      "test": "cargo test --locked (all of them), run in step 8.",
+      "reason": "The plan only adds one bullet and removes nothing, so every positive `contains` needle still holds. run/tests.rs:12736 finds its entry by a line prefix the new bullet does not use."
+    },
+    {
+      "name": "request text read by the glossary matcher",
+      "dependent": "The glossary matcher reads the raw request text: crates/athena-core/src/hestia.rs:3092 (root_cause_request) and terms.rs:52 ROOT_CAUSE_ANCHOR; root-cause requests carry generated introspection lines",
+      "kind": "code",
+      "test": "Unit test 3 of criterion 2 (quoted mention, bullets, a request that only cites a job id).",
+      "reason": "A term inside a generated line, a quoted span or a path also gets its definition. That adds information and never refuses, so the generated-line skipping of check_defined_terms is not needed here."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of the three paths and check what was added. Then run `cargo test -p athena-core --test refusal_corpus`, which includes `no_check_bypasses_refusing_check` and the acceptance_check_names assertions that fail if the set of checks moved.",
+      "command": "git diff -- crates/athena-context/src/briefs/reader.rs crates/athena-core/src/reading/ crates/athena-core/src/reading.rs",
+      "observes": "reader.rs gains `GlossaryTerm`, `GLOSSARY_HEADING`, `ReaderInputs.glossary`, the matcher and `glossary_section`, and `reader_brief` calls it right after the `# Request` line. The section prints each matching term's name, definition and sources. The diff under crates/athena-core/src/reading/ adds only `repository_glossary` (terms.rs) and no line matching `fn check_`. reading.rs gains the `glossary:` line plus tests. crates/athena-context/prompts/ is not in the diff.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Three unit tests in the briefs.rs tests module, each calling `reader_brief(&inputs)` on `reader_inputs(&reading())` with `inputs.request` and `inputs.glossary` set. (1) `the_glossary_shows_the_definition_of_a_term_the_request_uses`: request `Publish a first explainer page` and a fixture glossary holding a `publish` term (alias `published`) whose definition runs past 300 characters and says a page is published when it loads at its URL. Asserts GLOSSARY_HEADING, the full definition (including text past character 300, so nothing is truncated) and the sources line. (2) `the_glossary_section_is_absent_when_the_request_uses_no_defined_term`: same glossary, request `add a changelog`. Asserts no GLOSSARY_HEADING and that the brief equals the brief made with `glossary: vec![]`. (3) `the_glossary_matches_whole_words_aliases_and_phrases_only`: matches `Landed`, `jobs`, `Hermes's`, a quoted `'publish'`, `- publish the site`, `1. Publish the site`, `published` through the alias, the phrase `product versus system` split across a line break, and the alias `Loop B`; no match for `hermeshub`, `jobless`, `publishing`, or a request that only cites job id 20261017-173508-0wtc. Run from the repository root.",
+      "command": "cargo test -p athena-context glossary",
+      "observes": "All three pass: the definition is in the brief when the request uses the term, there is no section otherwise, and substrings do not match.",
+      "fails_without": "Without the `glossary_section` call in reader_brief, test 1 finds no definition and fails. A section that always printed fails test 2. A substring matcher fails test 3 on `hermeshub` and `jobless`. Test 3 fails if alias or phrase matching is missing.",
+      "seam": "Production entry point: `reader_brief(&ReaderInputs)` (reader.rs:383, exists). Fixture: the `reader_inputs(&Reading)` helper (briefs.rs:4565, exists; step 2 adds `glossary: vec![]` to it). Each test sets `inputs.request` and `inputs.glossary`, whose type and field step 1 adds. The fixture is data only; matching and printing are production code in reader.rs, and no double replaces any logic."
+    },
+    {
+      "criterion": 3,
+      "method": "Tests in the reading.rs tests module, through a helper `reader_briefs_for(request, extra_files) -> Vec<String>`. The helper builds a temporary git repository like reading.rs:1620-1650, but its athena.toml is `include_str!(\"../../../athena.toml\")` with the same filter as `config(false)` in run_pin_tests.rs:80-107: drop the `[job_plan]` table, and the lines starting `repo_url`, `repo_ref` and `cutover_job`. It also commits defaults.toml, README.md and `extra_files`. It builds the Athena with `crate::test_support::make_athena(&git, state.path(), vec![], script)`, calls `let _ = athena.ask(request, &crate::Quiet)`, and returns the reader prompts the script recorded. The script is `Box<dyn Fn(&AgentInvocation) -> FakeTurn + Send + Sync>`. It pushes `spec.user_prompt` when `spec.role == Role::Reader` and returns `FakeTurn { structured: None, ..FakeTurn::output(Value::Null) }`, so the read ends as a reader failure (reading.rs:705-713, not read again per read_for 542-544) and one brief is recorded. Tests: (A) `the_reader_brief_for_a_hermes_request_shows_both_senses_of_hermes`: extra file docs/ontology.toml = `include_str!(\"../../../docs/ontology.toml\")`; request `Should Athena keep an ontology? The study keeps its own concept model, so firstmate, Hermes Agent and Athena are compared in the same terms.` (the wording of job 20261017-173508-0wtc). Asserts one brief with GLOSSARY_HEADING, `Hermes Agent, a single self-improving agent`, `the Orchestration god in the Olympus Pantheon`, and the sources `BRIEF.md, docs/design/roadmap.md`. (B) `the_reader_brief_for_a_term_of_the_repositorys_own_ontology_shows_its_definition`: a small committed ontology defining `publish`; request `Publish a first explainer page`; the brief holds its definition, so the loader is not specific to Hermes. (C) `the_reader_brief_for_a_request_with_no_defined_term_has_no_glossary`: the real ontology, request `Fix the typo in README.md`; no GLOSSARY_HEADING. (D) `the_reader_brief_for_a_missing_or_invalid_ontology_has_no_glossary_and_the_read_goes_on`: no ontology file, then the file `not toml [`; one brief each, no GLOSSARY_HEADING. (E) `the_repository_glossary_is_empty_for_a_missing_or_invalid_file`: calls `repository_glossary` on a temp dir directly. mirrors.rs unit tests: fields read, a term with no definition left out, an invalid text gives Err, and parity of names and order with `parse_ontology` on the real file with Hermes holding both senses.",
+      "command": "cargo test -p athena-core the_reader_brief_for",
+      "observes": "The brief the reader receives names both senses of Hermes (Hermes Agent, and the Orchestration god of the Olympus Pantheon): the information whose absence caused the misread of job 20261017-173508-0wtc. A repository's own term works the same way, and a missing or invalid ontology still reaches the reader.",
+      "fails_without": "Without the `glossary: repository_glossary(&snapshot_dir)` line in read_once, or without `ontology_definitions`, the captured brief has no `# Defined terms in this request` section, so A and B fail. D and E fail if the loader returns an error instead of an empty list. C fails if the section prints for a request that uses no term.",
+      "seam": "Production entry point: `Athena::ask` (reading.rs:951) into `first_reading` (1203), `read_for` (525) and `read_once` (584), which builds the real ReaderInputs and calls `reader_brief`. Guards: kill switch off (952), non-empty request (954), no boundary word (`refuse_banned_input`, 958), a valid athena.toml at HEAD (`JobConfig::at`, 959), `preflight` budget (1219). Fixture: the temporary repository and the Script above, injected through `make_athena(&git, state_root, capabilities, script)` (test_support.rs:893, exists; Script is at athena-agent/src/fake.rs:43, exists; `Quiet` is at lib.rs:187, exists). The ontology is real repository content committed by the test, not a double. `reader_briefs_for`, `repository_glossary`, `ontology_definitions` and the wiring line are added by plan steps 3 to 5. Each test asserts on the captured brief and ignores the ask result, and asserts the brief count, so a failure before the reader shows loudly."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff. In reading.rs the `glossary` field calls `repository_glossary(&snapshot_dir)` in terms.rs, which calls `crate::mirrors::ontology_definitions`. That function uses `DocumentMut`, `tables`, `table_text` and `table_strings`, the helpers `parse_ontology` uses (mirrors.rs:848-909). Then run `cargo test -p athena-core the_reader_brief_for_a_missing_or_invalid_ontology` and `cargo test -p athena-core the_repository_glossary_is_empty`.",
+      "command": "git diff -- crates/athena-core/src/reading.rs crates/athena-core/src/reading/terms.rs crates/athena-core/src/mirrors.rs",
+      "observes": "One TOML reader is reused: the diff has no `toml::from_str`, no `toml_edit` call in terms.rs and no hand-written parser. `read_to_string(..).ok()` and the Err arm both give an empty Vec, with no `?` and no `bail!`. The two run-time tests show a missing or invalid file leaves the section empty and the read goes on. The diff also shows why mirrors.rs changes: terms.rs holds no loader.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff: one new bullet under `## [Unreleased]` / `### Added`. Then run the tests that read CHANGELOG.md: `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-core --lib reading::`, and `cargo test --locked`.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "The entry names the root cause: the reader was never shown the defined terms next to the request, so it could not check wording against the observable outcome. It cites jobs 20261014-082328-g6vy, 20261014-174815-7bf8 and 20261017-173508-0wtc, says `expected 0% of newly refused readings` because no refusal rule is added, states the limit (`publish` and `ladder` are not ontology terms; the Delivery and Terms rule lines and the two checks still cover them), and names the tests. It holds none of the phrases listed in the CHANGELOG decision, so every changelog-reading test still passes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the existing corpus test file, unmodified. This plan edits no check, parser or stop list under crates/athena-core/src/reading/ except adding `repository_glossary` in terms.rs, and adds no case. I did not run it and cite no result.",
+      "command": "cargo test -p athena-core --test refusal_corpus",
+      "observes": "The corpus passes, which shows no past accepted reading is newly refused. That covers `delivery-verb-first`, `ambiguous-name-hermes-undefined-in-0wtc-request`, `ambiguous-name-hermes-defined-is-accepted`, `ambiguous-name-inside-other-words-is-accepted` and `ladder`, whose ids I read in the file. The same run also checks the changelog tests in that file against the new entry.",
+      "fails_without": "The corpus fails if a check under crates/athena-core/src/reading/ was tightened so that a held case is newly refused. The plan changes no check, so it holds. It also fails if the CHANGELOG entry holds `3 of the 3 cited jobs` or `20261017-173508-0wtc by no check`.",
+      "seam": "Production entry point: `refusing_check` (reading.rs:736, called by read_once), driven by the existing integration test crates/athena-core/tests/refusal_corpus.rs (exists, not modified), which builds its cases with its own generators. Nothing is injected by this plan. Guard: no `check_*` function changes."
+    },
+    {
+      "criterion": 7,
+      "method": "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` on the final tree, or cite Athena's recorded passing checks on the same final tree (D115). Also run `cargo test -p athena-cli --test ontology`, `cargo test -p athena-cli --test budgets`, `cargo test -p athena-core mirrors`, `cargo test -p athena-core ambiguous_and_ungated` and `cargo test -p athena-core reading_rs_functions_stay_under_the_function_limit`. The producer runs `cargo fmt --all` first.",
+      "command": "cargo fmt --all --check",
+      "observes": "All pass. The ontology tests pass because only a comment changed (seven terms, as pinned at ontology.rs:499-511). The partition test, the budget tests (no prompt file edited) and the function-length test (read_once goes from 195 to 196 lines) pass. Every ReaderInputs literal compiles with `glossary`.",
+      "fails_without": "Compilation fails if either ReaderInputs literal (reading.rs:622, briefs.rs:4566) lacks `glossary`. Clippy fails if a new item is not clean. `system_facts_budgets_match_computed` fails if a prompt file was edited. `reading_rs_functions_stay_under_the_function_limit` fails if read_once passes 200 lines. The changelog tests fail if the entry repeats a key phrase.",
+      "seam": "Production entry point: the three checks Athena itself runs on the result (fmt, clippy, test), which compile every crate that builds a ReaderInputs and run every test that reads docs/ontology.toml or CHANGELOG.md. Fixture: none; the real final tree. Precondition: steps 1 to 7 are complete. The seam exists: cargo, and Athena's recorded checks (D115)."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "d9b6c671c87a1f4c704225a8e51fe8b143501cf1c50493f15923edd8ae04b30c"
+}
