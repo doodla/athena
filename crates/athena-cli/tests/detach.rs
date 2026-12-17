@@ -2,11 +2,13 @@
 //! `--yes`, hand a proposed job to a worker in its own session and return at once, so the job's lifetime is
 //! not the caller's: a caller with a time limit, a hangup or a killed process group does not stop it. The
 //! built binary runs under the nested marker with a scratch directory, so the agents are the deterministic
-//! fakes while the detach, the job run and the records are real.
+//! fakes while the detach, the job run and the records are real. `athena drain`, the longest run, is detached
+//! the same way: it hands the drain to a worker in its own session, which outlives a launcher that is killed.
 
 mod common;
 
 use athena_agent::fake::FakeAgentDriver;
+use athena_cli::drain::{self, DrainState, PidRecord, Procs, RealProcs, Stop};
 use athena_core::Athena;
 use athena_core::run::GoResult;
 use athena_core::state::{StateDir, WORKER_END, WORKER_START};
@@ -108,6 +110,7 @@ fn nested_command(root: &Path, scratch: &Path, args: &[&str]) -> Command {
         .env("ATHENA_SCRATCH_DIR", scratch)
         .env_remove("CI")
         .env_remove("ATHENA_JOB_WORKER")
+        .env_remove("ATHENA_DRAIN_WORKER")
         .args(args)
         .stdin(Stdio::null());
     cmd
@@ -737,4 +740,341 @@ fn the_worker_marker_is_ignored_outside_go() {
     assert_eq!(exit_code_of(&log_text), "0", "{log_text}");
     // The marker was not carried to the worker as `user`: `ask --yes` records the flag kind.
     assert_eq!(accepted_by(scratch.path(), &job), Some(AcceptedBy::Flag));
+}
+
+// ---- `athena drain` is detached the same way ----
+
+/// The state directory of a scratch directory, where `drain.pid`, `drain.log` and `drain.stop` live.
+fn state_of(scratch: &Path) -> PathBuf {
+    scratch.join("state")
+}
+
+/// The pid and the log of the `worker pid N · drain · log L` line a detached drain start prints.
+fn drain_worker_line(stdout: &str) -> (u32, String) {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("worker pid "))
+        .unwrap_or_else(|| panic!("no `worker pid` line in:\n{stdout}"));
+    let parts: Vec<&str> = line.split(" · ").collect();
+    assert_eq!(parts.len(), 3, "{line}");
+    assert_eq!(parts[1], "drain", "{line}");
+    let pid = parts[0]
+        .strip_prefix("worker pid ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    (pid, parts[2].strip_prefix("log ").unwrap().to_string())
+}
+
+/// Records a request without calling a model: it waits in the queue for `athena drain`.
+fn queue(root: &Path, scratch: &Path, words: &str) {
+    let out = nested(root, scratch, &["ask", "--later", words]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+/// Waits (at most 120 s) until the drain worker `pid` has written its end line in `log`, which every drain
+/// appends to; returns its exit code.
+fn wait_for_drain_end(log: &Path, pid: u32) -> u8 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let text = read_log(log);
+        if let Some(code) = drain::worker_end_code(&text, pid) {
+            return code;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the drain worker {pid} did not end within 120 s; log {}:\n{text}",
+            log.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn our_session() -> u32 {
+    rustix::process::getsid(None)
+        .unwrap()
+        .as_raw_nonzero()
+        .get() as u32
+}
+
+#[test]
+fn drain_starts_a_detached_session_leader_worker_and_returns() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut workers = Workers::default();
+    let out = nested(fx.root(), scratch.path(), &["drain", "--budget", "1000"]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    // The command returns 0 once the worker has started, whatever the drain ends with.
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    let (pid, log) = drain_worker_line(&stdout);
+    let log = PathBuf::from(log);
+    workers.note(pid, &log);
+    let state = state_of(scratch.path());
+    assert_eq!(log, drain::log_file(&state), "{stdout}");
+
+    // The notice, once: what runs, the pid, the log and the ways to check, stop and run it here.
+    assert_eq!(
+        stderr.matches("in a detached worker").count(),
+        1,
+        "{stderr}"
+    );
+    for needle in [
+        format!("pid {pid}"),
+        log.display().to_string(),
+        "athena drain-status".to_string(),
+        "athena drain-stop --wait".to_string(),
+        "--foreground".to_string(),
+    ] {
+        assert!(
+            stderr.contains(&needle),
+            "{needle:?} missing from:\n{stderr}"
+        );
+    }
+    assert!(!stderr.contains("in this process"), "{stderr}");
+
+    let log_text = wait_for_worker_end(&log);
+    let (started_pid, session) = start_line(&log_text).expect("a start line");
+    assert_eq!(
+        started_pid, pid,
+        "the pid the command printed is the drain's"
+    );
+    assert_eq!(session, pid, "the drain worker leads its own session");
+    assert_ne!(session, our_session());
+    assert!(log_text.starts_with(WORKER_START), "{log_text}");
+    // Nothing was queued: the drain ends with its report, which is in the log, not on the caller's output.
+    assert_eq!(exit_code_of(&log_text), "2", "{log_text}");
+    assert!(log_text.contains(Stop::QueueEmpty.label()), "{log_text}");
+    assert!(!stdout.contains(Stop::QueueEmpty.label()), "{stdout}");
+    assert!(
+        !drain::pid_file(&state).exists(),
+        "the pid file is removed when the drain ends"
+    );
+}
+
+#[test]
+fn a_drain_survives_the_death_of_its_launcher() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let outdir = tempfile::tempdir().unwrap();
+    // Enough queued work that the drain cannot finish before the launcher is killed.
+    for n in 1..=8 {
+        queue(fx.root(), scratch.path(), &format!("write down note {n}"));
+    }
+    let outfile = outdir.path().join("launcher.out");
+    let state = state_of(scratch.path());
+    let mut workers = Workers::default();
+
+    // A launcher in its own process group: it runs `athena drain`, then stays alive, as a caller with a time
+    // limit does until the limit comes.
+    let mut launcher = Command::new("sh");
+    launcher
+        .arg("-c")
+        .arg(r#""$0" drain --budget 1000 > "$1" 2>&1; exec sleep 600"#)
+        .arg(env!("CARGO_BIN_EXE_athena"))
+        .arg(&outfile)
+        .current_dir(fx.root())
+        .env("ATHENA_NESTED", CITED_JOB)
+        .env("ATHENA_SCRATCH_DIR", scratch.path())
+        .env_remove("CI")
+        .env_remove("ATHENA_JOB_WORKER")
+        .env_remove("ATHENA_DRAIN_WORKER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut launcher = launcher.spawn().unwrap();
+    let launcher_pid = launcher.id();
+    workers.launcher = Some(launcher_pid);
+
+    // The command has returned once its output names the worker.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let said = loop {
+        let said = std::fs::read_to_string(&outfile).unwrap_or_default();
+        if said.contains("worker pid ") {
+            break said;
+        }
+        assert!(Instant::now() < deadline, "no worker pid line in:\n{said}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let (pid, log) = drain_worker_line(&said);
+    let log = PathBuf::from(log);
+    workers.note(pid, &log);
+    let (_, session) = wait_for_worker_start(&log);
+    assert_eq!(session, pid);
+    let group_of = |pid: u32| {
+        rustix::process::getpgid(Pid::from_raw(pid as i32))
+            .unwrap()
+            .as_raw_nonzero()
+            .get() as u32
+    };
+    assert_eq!(group_of(launcher_pid), launcher_pid);
+    assert_ne!(
+        group_of(pid),
+        group_of(launcher_pid),
+        "the worker is not in the launcher's group"
+    );
+    // The command returns only once the worker holds the pid file.
+    let running = |state: &Path| match drain_state_of(state) {
+        DrainState::Running(record) => Some(record.pid),
+        DrainState::NotRunning(_) => None,
+    };
+    assert_eq!(
+        running(&state),
+        Some(pid),
+        "the drain is running before the kill"
+    );
+
+    // The launcher dies with its whole group, as a time limit or a reclaim would end it.
+    rustix::process::kill_process_group(Pid::from_raw(launcher_pid as i32).unwrap(), Signal::KILL)
+        .unwrap();
+    let _ = launcher.wait();
+
+    // The drain is still at work: no end line, the process is alive, and the pid file still names it.
+    let more = "the drain ended before the check; queue more items so it outlasts the kill";
+    let after = read_log(&log);
+    assert!(!after.contains(WORKER_END), "{more}:\n{after}");
+    assert!(RealProcs.start_marker(pid).is_some(), "{more}");
+    assert_eq!(running(&state), Some(pid), "{more}");
+
+    // End it on demand, at its next job boundary.
+    std::fs::write(drain::stop_file(&state), "stop\n").unwrap();
+    let log_text = wait_for_worker_end(&log);
+    let code = exit_code_of(&log_text);
+    assert!(code == "0" || code == "2", "{log_text}");
+    assert!(
+        Stop::ALL.iter().any(|s| log_text.contains(s.label())),
+        "the drain's report is in its log:\n{log_text}"
+    );
+    assert!(!drain::pid_file(&state).exists());
+}
+
+fn drain_state_of(state: &Path) -> DrainState {
+    drain::drain_state(state, &RealProcs)
+}
+
+#[test]
+fn foreground_json_and_the_worker_marker_run_the_drain_in_process() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    queue(fx.root(), scratch.path(), "write down a note");
+    let state = state_of(scratch.path());
+    let log = drain::log_file(&state);
+    let mut workers = Workers::default();
+    let ends_normally = |out: &Output| matches!(out.status.code(), Some(0 | 2));
+
+    // `--foreground`: in this process, with the caution, and no worker or log.
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &["drain", "--budget", "1000", "--foreground"],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(ends_normally(&out), "{stderr}\n{stdout}");
+    assert!(!stdout.contains("worker pid"), "{stdout}");
+    assert!(!stderr.contains("in a detached worker"), "{stderr}");
+    assert!(
+        stderr.contains("runs the drain here, in this process"),
+        "{stderr}"
+    );
+    assert!(!log.exists());
+
+    // `--json`: one JSON value, in this process.
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &["drain", "--budget", "1000", "--json"],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(ends_normally(&out), "{stderr}\n{stdout}");
+    serde_json::from_str::<serde_json::Value>(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON value ({e}):\n{stdout}"));
+    assert!(!stdout.contains("worker pid"), "{stdout}");
+    assert!(stderr.contains("in this process"), "{stderr}");
+    assert!(!log.exists());
+
+    // The drain worker marker: the drain runs here and says it started and ended, as a worker does.
+    let out = nested_command(fx.root(), scratch.path(), &["drain", "--budget", "1000"])
+        .env("ATHENA_DRAIN_WORKER", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(ends_normally(&out), "{stderr}\n{stdout}");
+    assert!(!stdout.contains("worker pid"), "{stdout}");
+    assert!(!stderr.contains("in a detached worker"), "{stderr}");
+    assert!(
+        !stderr.contains("runs the drain here"),
+        "no notice in a worker: {stderr}"
+    );
+    assert!(stderr.contains(WORKER_START), "{stderr}");
+    assert!(stderr.contains(WORKER_END), "{stderr}");
+    assert!(!log.exists());
+
+    // Only the value `1` marks a drain worker; the job worker marker is not one.
+    for stray in ["user", "0", ""] {
+        let out = nested_command(fx.root(), scratch.path(), &["drain", "--budget", "1000"])
+            .env("ATHENA_DRAIN_WORKER", stray)
+            .env("ATHENA_JOB_WORKER", "user")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{stray:?}: {stderr}");
+        let (pid, log) = drain_worker_line(&stdout);
+        workers.note(pid, Path::new(&log));
+        assert!(!stderr.contains(WORKER_START), "{stray:?}: {stderr}");
+        wait_for_drain_end(Path::new(&log), pid);
+    }
+
+    // The drain marker is read only by `drain`: `ask --yes` still hands its job to a worker.
+    let out = nested_command(
+        fx.root(),
+        scratch.path(),
+        &["ask", "write down a second note", "--yes"],
+    )
+    .env("ATHENA_DRAIN_WORKER", "1")
+    .output()
+    .unwrap();
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let (pid, _, job_log) = worker_line(&stdout);
+    workers.note(pid, Path::new(&job_log));
+    assert!(!stderr.contains(WORKER_START), "{stderr}");
+    wait_for_worker_end(Path::new(&job_log));
+}
+
+#[test]
+fn a_second_drain_is_refused_while_one_is_live() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    queue(fx.root(), scratch.path(), "write down a note");
+    let state = state_of(scratch.path());
+    // This process stands for the live drain.
+    let own = std::process::id();
+    let record = PidRecord {
+        pid: own,
+        started: RealProcs.start_marker(own).expect("this process is alive"),
+        build: "athena 0.0.0 (commit abcdef123456)".into(),
+        at: "2026-12-17T00:00:00Z".into(),
+    };
+    drain::write_record(&state, &record).unwrap();
+    let before = std::fs::read_to_string(drain::pid_file(&state)).unwrap();
+
+    for args in [
+        &["drain", "--budget", "1"][..],
+        &["drain", "--budget", "1", "--foreground"][..],
+    ] {
+        let out = nested(fx.root(), scratch.path(), args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{args:?}\n{stderr}\n{stdout}");
+        assert!(
+            stderr.contains(&format!("a drain is already running (pid {own}")),
+            "{args:?}\n{stderr}"
+        );
+        assert!(!stdout.contains("worker pid"), "{stdout}");
+        assert!(!drain::log_file(&state).exists(), "nothing was spawned");
+        assert_eq!(
+            std::fs::read_to_string(drain::pid_file(&state)).unwrap(),
+            before,
+            "the live drain's file is untouched"
+        );
+    }
 }

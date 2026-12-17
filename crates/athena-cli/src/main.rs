@@ -25,9 +25,9 @@ use std::process::ExitCode;
     about = "Take a lazy request, show how it was read and what is predicted, run it on a sub-agent, verify it independently, and land a traceable commit."
 )]
 struct Cli {
-    /// Run a job in this process and wait for it, as a command that runs a job did before it started a
-    /// detached worker. Without it, `go`, `ask --yes`, `retry --yes`, `accept-proposal --yes` and
-    /// `approve-work --yes` start a worker in its own session and return at once.
+    /// Run a job (or the drain) in this process and wait for it, as a command that runs a job did before it
+    /// started a detached worker. Without it, `go`, `ask --yes`, `retry --yes`, `accept-proposal --yes`,
+    /// `approve-work --yes` and `drain` start a worker in its own session and return at once.
     #[arg(long, global = true)]
     foreground: bool,
     #[command(subcommand)]
@@ -263,6 +263,8 @@ enum Command {
     /// through the pull-request path (as `athena land --pr` does), then rate the live page. Open proposals
     /// within their role's limit are approved and their jobs worked, as are jobs already approved. Proposals
     /// above the limit, or from an unknown role, are listed as waiting for a person; drain never rejects one.
+    /// The drain runs in a detached worker (its own session, output in `drain.log` in the state directory) and
+    /// this command returns at once; `--foreground` or `--json` runs it in this process and waits.
     #[command(after_help = "\
 Budget: before every model call (a reading, a run, the re-reading of a retry, a rating, the source check) the money spent so far, \
 as the calls actually cost, plus the call's cap from athena.toml must fit --budget; otherwise nothing more starts.
@@ -333,6 +335,13 @@ complete plan and no unmet dependency, and `athena plan` prints a `turn` line fo
 recorded in three or more distinct jobs is raised to urgent for the plan (a `promoted` line), unless a person set \
 its priority; the raise is made before `[priority_caps]` apply. The report has an `improvement` line for each turn taken.
 
+Detached worker: by default `athena drain` starts the drain as a detached worker in its own session and returns at once \
+with the worker's pid and log, once the worker holds the pid file. The worker's output, with the report when it ends, is appended \
+to `drain.log` in the state directory, so the drain outlives a command with a time limit and whatever launched it (a hangup, \
+a killed process group). To run the drain in this process and wait for it, use `athena drain --foreground` (or `--json`, \
+which prints the report as one JSON value); a time limit or a reclaimed container then also ends the drain. A worker killed \
+anyway leaves a dead pid file; the next `athena drain` replaces it and resumes the jobs that were interrupted.
+
 One drain runs per repository. It writes its pid file (`drain.pid` in the state directory) when it starts and \
 removes it when it ends, and a second `athena drain` while one is running is refused. It also refuses to start, \
 and dispatches nothing, when this build is older than the landed code (the message says to run ./setup.sh). To see, stop or restart a drain use `athena drain-status`, `athena drain-stop --wait` \
@@ -398,7 +407,7 @@ Exit code: 0 only when the target was met; 2 for any other stop; 1 when Athena i
     /// nothing), ask the running drain to stop and wait for it to finish its job and exit, build again if a
     /// landing meanwhile left the installed binary behind the checkout, then start the new drain and print the
     /// build it runs. The old drain is found through the pid file, never by `pkill` or `pgrep`. The new drain
-    /// runs in the background, in its own process group, and logs to `drain.log` in the state directory. It
+    /// runs in the background, in its own session, and logs to `drain.log` in the state directory. It
     /// takes the same limits as `athena drain`; a stopped drain does not keep its remaining ones. A drain
     /// started by a build from before the pid file existed cannot be seen: run `athena drain-stop` first and
     /// let it finish. Exit code: 0 when the new drain is running, 2 when the old drain was still on its job
@@ -655,10 +664,15 @@ fn main() -> ExitCode {
     commands::set_foreground(cli.foreground);
     // A detached job worker: `go` started by a command that runs a job. Only `go` reads the marker, so a copy
     // that a child inherited changes no other command.
+    // A detached drain worker is the same for `drain`, read from its own variable: only `drain` reads it.
     let in_worker = if matches!(cli.command, Command::Go { .. })
         && let Some(accepted_by) = commands::worker_marker()
     {
         commands::set_worker(accepted_by);
+        announce_worker();
+        true
+    } else if matches!(cli.command, Command::Drain { .. }) && commands::drain_worker_env() {
+        commands::set_drain_worker();
         announce_worker();
         true
     } else {
@@ -682,9 +696,13 @@ fn main() -> ExitCode {
 }
 
 /// The worker's first act: a new session, then one line in its log with its pid and session, which the
-/// command that started it and `athena status` read. A failure to make the session is printed, not fatal.
+/// command that started it and `athena status` read. A failure to make the session is printed, not fatal. A
+/// process that already leads its session (a drain worker that replaced its own image after a rebuild, with the
+/// same pid) makes none: `setsid` would fail for a leader.
 fn announce_worker() {
-    if let Err(error) = commands::become_session_leader() {
+    if commands::session_id() != Some(std::process::id())
+        && let Err(error) = commands::become_session_leader()
+    {
         eprintln!("athena worker: {error:#}");
     }
     eprintln!(
@@ -1022,13 +1040,13 @@ fn start_worker(
         &wiring::installed_binary(),
     );
     let cwd = std::env::current_dir()?;
-    let pid = commands::spawn_worker(
+    let pid = wiring::spawn_worker(
         &binary,
         &commands::worker_arg0(&athena.athena_bin),
         &["go".to_string(), id.as_str().to_string()],
         &cwd,
         &log,
-        accepted_by,
+        (commands::WORKER_ENV, commands::worker_value(accepted_by)),
     )?;
     eprintln!("{}", display::run_notice(id.as_str(), pid, &log, wall_time));
     println!("worker pid {pid} · job {id} · log {}", log.display());
@@ -1042,13 +1060,12 @@ fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool
     let worker = commands::worker();
     let accepted_by = worker.unwrap_or(accepted_by);
     if let Some((id, wall_time)) = proposed_run(athena, job) {
-        let scratch_dir_set = std::env::var_os("ATHENA_SCRATCH_DIR").is_some_and(|v| !v.is_empty());
         if commands::detach_wanted(
             commands::foreground(),
             json,
             worker.is_some(),
             athena_agent::nested_marker().is_some(),
-            scratch_dir_set,
+            commands::scratch_dir_set(),
         ) {
             return start_worker(athena, &id, &wall_time, accepted_by);
         }
@@ -1622,6 +1639,28 @@ host rules: all required rules are in force
         let stated = format!("at most {MAX_CONCURRENCY_CEILING})");
         assert!(help.contains(&stated), "{stated:?} missing from:\n{help}");
         assert!(!help.contains("{ceiling}"), "the placeholder survived");
+    }
+
+    #[test]
+    fn drain_help_says_the_drain_runs_in_a_detached_worker() {
+        let help = drain_help(&mut cli_command());
+        for needle in [
+            "detached worker",
+            "its own session",
+            "drain.log",
+            "athena drain --foreground",
+            "returns at once",
+            "drain-status",
+        ] {
+            assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
+        }
+        // The shared flag says it covers the drain.
+        let top = Cli::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "foreground")
+            .and_then(|a| a.get_help().map(ToString::to_string))
+            .expect("the --foreground flag has help");
+        assert!(top.contains("drain"), "{top}");
     }
 
     #[test]

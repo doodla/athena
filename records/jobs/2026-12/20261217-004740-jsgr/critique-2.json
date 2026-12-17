@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261217-004740-jsgr",
+  "round": 2,
+  "at": "2026-12-17T07:54:59.093247473Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "README.md is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, README.md",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The drain's documented exit codes become false for the default detached start, and the plan does not update them",
+      "evidence": "main.rs:341 (drain after_help) reads 'Exit code: 0 only when the target was met; 2 for any other stop; 1 when Athena itself erred.' README.md:92 says 'Exit 0 only when the target was met; 2 for any other stop'. Under the plan, the parent exits 0 once the worker holds the pid file (exit (a)), or after a normal at-once finish (exit (d)). The plan's help edit says it touches no stop labels, and its README edit covers only the stopping section (line 193). Neither text is corrected. I found no script in the repository that reads the drain's exit code (I searched *.sh/yml/json/toml/py), so this is a documentation fault, not a breakage. Fix: In the after_help paragraph and README:92, say the exit code applies to `--foreground`/`--json` runs and to the worker's `WORKER_END` line in drain.log, and that the detaching command exits 0 once the worker has started (1 on refusal). Note this in D200's Tradeoff, as D197 did for `go` (main.rs:4).",
+      "location": "Plan Decision 6 (a)/(d) exit table vs. crates/athena-cli/src/main.rs:341 and README.md:92",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The window between the parent returning and the kill depends on an unmeasured nested-drain duration, and adding more items may not widen it",
+      "evidence": "No existing test runs `athena drain` as a nested binary (the plan says so itself). Under the nested scratch setup with fake agents, an item can fail fast, for example at the pull-request landing path, and a twice-failed item is passed over (README.md:92). In that case four or more items may still finish within milliseconds of the parent seeing `Running`. The plan's fallback is to queue more items, and it labels the duration an estimate. The existing job survival test (detach.rs:371-446) needs no such window because it asserts only the eventual end. Fix: Have the producer measure one nested drain run first. If the drain can end within about a second, keep the worker busy deterministically instead of adding items. One way is a fake-agent scenario that sleeps in one stage. Another is to start the drain, kill the launcher, and assert the start marker before any item can finish. State the chosen mechanism in the test's comment.",
+      "location": "Demonstration for criterion 2, Test B `a_drain_survives_the_death_of_its_launcher`; Risks bullet 1",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The parent and `restart` share `wait_for_start`, but the parent reads only the log tail since its offset; `restart`'s error text keeps reading the whole file",
+      "evidence": "`restart` builds its errors with `tail_lines(&spawned.log, 10)` over the whole appended drain.log (drain.rs:4528, :4537). The plan maps `NotStarted` back to these texts unchanged, which is correct for the tests at drain.rs:6614-6738. However, `spawn_worker` now blocks up to 10 s and kills the child on failure, before `wait_for_start` runs. So for `restart`, a child that ends at once now fails inside `spawn` ('could not start the drain…'), not in the 'exited before it took the pid file' path. The plan's restart risk bullet assumes the latter. Fix: Say which error `drain-restart` prints for a new drain that ends at once after the move. The getsid-first order makes a normal at-once finish succeed in `spawn_worker`, so the later path still applies to that case. Add one sentence to the dependents entry for `spawn_detached` naming this change in where the error is raised.",
+      "location": "Plan Decision 5 / Step 3 `start_drain_worker` and Decision 2 (`restart` using the moved `spawn_worker`)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "This round-2 plan resolves every round-1 finding, and the soundness check found no crude heuristic or special case; I recommend accepting it. I read commands.rs, main.rs, drain.rs, wiring.rs, detach.rs and README.md in the snapshot. The fix sits where the fault starts. `commands::drain` (commands.rs:342-389) still runs the loop in the calling process, while `go` already detaches through `detach_wanted` (commands.rs:743) and `spawn_worker` (commands.rs:801). Round 1's major finding is fixed: `guarded` (drain.rs:4314-4336) and the own-pid takeover in `acquire` (drain.rs:4263-4269) stay unchanged, and `refuse_start` runs only in the detaching parent, whose pid can never be the drain's. The three round-1 minors and two nits are answered: the after-kill assertions, the cleared ATHENA_DRAIN_WORKER in tests, the generic error hint, and reading drain.log only past the recorded offset. Other claims hold in the code. `spawn_detached` has one caller (drain.rs:4600) and reaps through a thread (wiring.rs:100-102). `start_marker` treats zombies as gone (drain.rs:4105). `--foreground` is a global flag (main.rs:31), so appending it to the re-exec arguments works. `reexec_args` (drain.rs:618) stays untouched. Three minor findings remain. The drain help (main.rs:341) and README:92 still say exit 0 only when the target is met, which becomes false for the detaching parent. Test B's timing rests on an unmeasured nested-drain duration. And the parent gets both the `--json` refusal and the `restart` reuse from shared code, which needs care on the error path."
+}

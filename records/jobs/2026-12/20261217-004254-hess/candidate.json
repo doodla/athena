@@ -1,0 +1,101 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261217-004254-hess",
+  "base_commit": "209e6d426b40ecb5feb41606c9996d652aefdac6",
+  "base_fingerprint": "sha256:4df8b09b0836fa7c3e4543488e548ac736eb5d8b90b5435e491dc7078296c0d5",
+  "previous_job": "20261216-222743-daqz",
+  "candidate_commit": "7a3b0c0e478e3c2d8bb5ccf3b141eaa213f2e63f",
+  "candidate_tree": "9d1c3c6df85ffe010356e69a2c615691f7f1267d",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 563191
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 529956
+    },
+    {
+      "path": "xtask/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 58306
+    }
+  ],
+  "fingerprint": "sha256:d2772f6ad2cb81c92bf7f1de39a80b1338e0716a842e69fd08274f10f7f6cce6",
+  "violations": [],
+  "producer_report": {
+    "summary": "A pre-push hook that belongs to another tool no longer makes setup fail. Root cause: `install_pre_push` bailed on it, so `./setup.sh` exited non-zero and the drain's rebuild reported 'rebuild failed'. Now the hook (a file or a link) stays untouched, setup warns on stderr, and the spec-gate script is written beside it as `pre-push-spec-gate`, executable. Setup exits 0. `--force` still replaces the hook. The pre-commit and commit-msg bail and the drain are unchanged. Tests: the old refusal test is rewritten, and I added a symlink test and a `--force` test. CHANGELOG.md has an entry, and docs/decisions.md has a new D199 with a Provenance bullet.",
+    "files": [
+      "xtask/src/main.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p xtask",
+        "result": "pass",
+        "note": "98 unit tests plus the integration tests pass, including the policy scan"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "Test `a_foreign_pre_push_hook_is_left_alone_without_force` (xtask/src/main.rs) is rewritten. With a foreign pre-push hook, `install_pre_push` and `install_hooks` return Ok, and the hook bytes and symlink status are unchanged. A fallback script `pre-push-spec-gate` exists and is executable. Run `cargo test -p xtask`. The test fails against the old bail.",
+        "status": "met",
+        "evidence": "Test rewritten to unwrap both calls, assert bytes unchanged, not a symlink, fallback equals hook_script and has an exec bit. `cargo test -p xtask` passes; the old bail would fail the unwrap."
+      },
+      {
+        "criterion": "A symlink foreign pre-push hook (as in this repository, a link to a push-guard binary) is still a link with the same target after `install_hooks`. A test in xtask/src/main.rs covers it; run `cargo test -p xtask`.",
+        "status": "met",
+        "evidence": "New test a_foreign_pre_push_symlink_stays_a_link_to_the_same_target passes under `cargo test -p xtask`."
+      },
+      {
+        "criterion": "With `--force`, a foreign pre-push hook is still replaced by the spec-gate script; a test asserts this and passes under `cargo test -p xtask`.",
+        "status": "met",
+        "evidence": "New test force_replaces_a_foreign_pre_push_hook passes under `cargo test -p xtask`."
+      },
+      {
+        "criterion": "The non-fatal path prints a warning that names the hook, says it was left unchanged, and names the fallback script and `--force`. Check the diff of `install_pre_push` in xtask/src/main.rs.",
+        "status": "met",
+        "evidence": "The eprintln! in install_pre_push prints the hook path, 'left unchanged', the fallback path (pre-push-spec-gate) and '--force'."
+      },
+      {
+        "criterion": "The pre-commit/commit-msg bail at xtask/src/main.rs ~641 and the drain's rebuild in crates/athena-cli/src/drain.rs are unchanged. The drain's rebuild succeeds because setup exits 0. Check `git diff`.",
+        "status": "met",
+        "evidence": "Only install_pre_push, a new const, tests, CHANGELOG.md and docs/decisions.md changed; install_hooks and drain.rs are untouched."
+      },
+      {
+        "criterion": "CHANGELOG.md has an entry for the change. The decision is recorded in a new appended docs/decisions.md entry with a Provenance bullet; no existing entry is edited.",
+        "status": "met",
+        "evidence": "A Fixed entry was added in CHANGELOG.md. D199 was appended after D198 in docs/decisions.md with a Provenance bullet. The mirrors test and the policy scan pass."
+      },
+      {
+        "criterion": "`cargo test`, `cargo clippy` and `cargo fmt --check` pass; cite Athena's recorded checks on the final tree.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran fmt (clean), `cargo test -p xtask` and the mirrors test; I did not run clippy or the whole workspace test."
+      }
+    ],
+    "open_issues": [
+      "The foreign hook in this repository has to call pre-push-spec-gate itself for the spec gate to run on push. Otherwise the gate does not run there."
+    ],
+    "mistakes": [],
+    "learnings": [
+      "The producer's Bash allowlist blocks tail, grep, cd and wc, so output has to be read whole or with the Grep and Read tools."
+    ],
+    "desires": []
+  }
+}

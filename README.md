@@ -183,14 +183,17 @@ pattern that appears in your own command line matches that command line. `athena
 below read only that file. The file holds the pid, the build and a process start marker, so a pid that another
 process has since been given is not taken for the drain; a missing file, a process that has exited and a recycled
 pid are each reported as "no drain is running", with the reason, and no process is ever signalled. A second
-`athena drain` while one runs is refused.
+`athena drain` while one runs is refused. `athena drain` itself starts the drain as a detached worker in its own
+session, appends its output to `drain.log` in the state directory and returns at once with the worker's pid, so a
+time limit on the command that launched it does not end the drain; `athena drain --foreground` waits in place (and
+`--json` does the same, printing the report as one JSON value).
 
 - `athena drain-status` says whether a drain runs and as which build (exit code 0 running, 2 not running;
   `--json` for scripts).
 - `athena drain-restart --budget USD` rebuilds first with `./setup.sh` (if the build fails, the running drain is
   left alone and nothing starts), asks the running drain to stop and waits for it to finish its job and exit,
   builds again if that drain landed code meanwhile, starts the new drain, and prints the pid and the build it
-  started. The new drain runs in the background in its own process group (not its own session) and writes its
+  started. The new drain runs in the background in its own session and writes its
   output to `drain.log` in the state directory. It takes the same limits as `athena drain`, since a stopped drain
   does not keep its own. `--timeout SECS` gives up waiting for the old drain; the stop stays asked for and no
   new drain starts.
