@@ -5991,3 +5991,83 @@ should replace those estimates with its figures.
   `cargo test -p athena-cli --test run_notice`, `cargo test -p athena-cli --test binary` and `cargo test -p athena-core
   state::`. Not measured: how many of the seven kinds of kill a session survives on a real reclaimed container, and
   how long a start takes on a loaded host.
+
+## D198 · A drain carries a verified job that went stale onto the new tip, once
+
+- **Case:** Seven verified jobs ended `stale` ("governed content changed on the branch since dispatch", each naming
+  the first commit that did it): 20261108-142640-egnb, 20261108-110309-qbwe, 20261108-063602-h7je,
+  20261107-224504-k8mh, 20261106-081018-0j4b, 20261106-042815-ntc7 and 20261106-030952-0f7a. Their records show what
+  the staleness came from, for the first change each names. For four it is a recorded job landing, and the change
+  lists of both jobs are in the records. Three of those four share no file with the stale job beyond the changelog
+  and the decision log (egnb with 20261108-140528-y8yh, qbwe with 20261027-011638-5h3e, ntc7 with
+  20261106-042847-ab51): they went stale because a sibling landed other governed files, not because the files
+  overlapped. One shares `crates/athena-core/src/checks.rs` (0j4b with 20261106-104038-cnaa). The first change of
+  the other three (h7je, k8mh, 0f7a) is a commit with no job trailer, and no file list of it is recorded, so
+  whether those overlapped is not known. Only the first change of each outcome was compared; the landings after it
+  up to the stale outcome were not listed. So the evidence supports "stale from disjoint sibling landings" for at
+  least three of the seven, "stale from overlap" for one, and neither for three. Root cause: `land::plan` is stale
+  whenever the governed fingerprint of the branch differs from the job's base, whichever files changed (D10), and
+  nothing then used the work that was verified. `athena retry` already merges a stale job's kept candidate onto
+  the tip (`Athena::stale_seed`): a clean merge is checked and verified again as a new job with no planner or
+  producer run, and a conflict starts a producer seeded from git's conflicted merge. But the drain retried only
+  rejected, failed and timed out jobs (`run_job` in `crates/athena-cli/src/drain.rs`), so the second attempt of a
+  stale item ran `go` on a closed job and the item ended failed. The scope guard counts a stale job as a failed
+  attempt (`verdict_of`), so two such outcomes also held the line.
+- **Decision:** Amends D10: its alternative (d), automatic re-verification on the new base, was "left out until
+  stale landings recur", and they did. When a run ends `stale` and the attempt is not the item's last,
+  `Steps::stale_changes` (real steps: `Athena::stale_changes`) answers whether a retry can merge the job's kept
+  candidate: the job is closed stale, its candidate has a commit and no violation, the objects exist, and the base
+  is an ancestor of the tip or has an equal-tree commit on it (the lookup `land::plan` makes). If so the drain
+  reads the job again as a retry, once, which merges the candidate onto the tip, checks and verifies the merged
+  tree, and lands it by the unchanged rule `fingerprint(tree) == verified`. If not, the item ends as before. The
+  governed paths that changed on the branch are `land::governed_changes_since`: the paths of `diff-tree` whose
+  class under the base's rules is `Governed` (`athena_git::attrs::classify`), the class the fingerprint covers,
+  which is every path but `records/` and the owner's paths. The drain compares them with the job's changed paths by
+  its existing rule (`stale_paths`: equal paths or a directory and a path inside it, the shared changelog, decision
+  log and README ignored) and says in the run's notes which case it is: disjoint (a clean merge is expected, no
+  producer run), overlapping (the paths are named; git's merge decides whether a producer runs) or unknown scope
+  (the job changed only shared files). The retry is the same in every case, because safety comes from the checks and
+  the verifier running on the merged tree and not from disjointness. So "nothing lands" holds for the stale attempt
+  itself and for what the retry produces until it is verified; an overlapping job is not left stale by this rule.
+  The retry uses the item's second attempt, and the stale attempt is not counted toward the line's hold for it. A
+  second stale outcome ends the item as failed. A serial drain (`max_concurrency` 1) behaves as before unless a run
+  returns stale, which also happens after a hand commit of governed content during a run, a branch switch, a moved
+  classification or a records replay conflict; those items are now carried too.
+- **Alternatives:**
+  - (a) Serialize jobs by overlapping deliverables before they start: the evidence jobs were already grouped, and
+    went stale from landings of other files, so it would have prevented none of them.
+  - (b) Re-apply and re-verify inside the landing step: it holds the repository lock, so checks and a model call
+    would block every other landing, and it would copy `resume_candidate`.
+  - (c) Let the overlap verdict skip the merge without a producer: the choice between a merge with no producer and
+    a seeded producer is made by git inside `go`, and the drain reaches `go` only through `retry` and `go`; a flag
+    would need a new field on `Athena` or a change of `athena retry` for every user.
+  - (d) Refuse to carry a job whose paths overlap: it gives up verified work for no safety gain, since the merged
+    tree is verified anyway.
+  - (e) Change how the scope guard counts a stale attempt: it would reach other signals and pauses; a one-attempt
+    skip in the drain is narrower.
+- **Tradeoff:** A carry spends a reading plus checks and a verifier run, and a producer run when git's merge
+  conflicts, which the user did not ask for one by one; the drain already retries rejected and failed jobs under
+  the same budget and job limit, and the carry is capped at one per item. All seven evidence jobs and the sibling
+  jobs found for four of them changed `CHANGELOG.md`, so a retry may meet a text conflict there and start a
+  producer instead of the no-producer merge; how often is not measured. How many of the seven the rule would have
+  landed is not measured: that needs the branch history of each job's window, and the records show only what is
+  above. The core and the drain are tested apart: `stale_carry_tests` in `crates/athena-core/src/run/mod.rs` runs
+  the real core over a git repository with scripted agents, using the recorded file shapes of two of the
+  evidence jobs (qbwe with its sibling, and 0j4b with its sibling; contents, requests and agents are made up), and
+  `stale_carry_tests` in `crates/athena-cli/src/drain.rs` runs the drain over scripted steps with the real overlap
+  rule, attempts and hold. No test joins the real drain to a real stale job. `docs/design/native-pr-landing.md`
+  section 5.7 still describes re-verification as the user's request, which stays true for `athena land`; it is
+  left for a follow-up.
+- **Reversal cost:** Low; make `Steps::stale_changes` answer `None` (the default) in the real steps and a stale
+  item ends failed after its second attempt, as before. No record or data format changed.
+- **Provenance:** Root cause: the drain's retry set left out stale (`run_job`, `RunStep::Failed`), although the
+  carry existed by hand. Read: `crates/athena-core/src/land.rs` (`plan`, `equivalent_base`),
+  `crates/athena-core/src/run/mod.rs` (`stale_seed`, `resume_candidate`, the dispatch seeds),
+  `crates/athena-core/src/reading/retry.rs` (a stale job is retryable, the original request is carried),
+  `crates/athena-core/src/scope_guard.rs` (`verdict_of`), `crates/athena-git/src/attrs.rs` (`classify`,
+  `fingerprint`) and `crates/athena-cli/src/drain.rs` (`attempts`, `stale_paths`). Evidence read: the `outcome.json`
+  and `candidate.json` of the seven jobs and of the four sibling jobs named above, the landing records that name
+  those siblings, and `history.json` for the three hand commits. Ran: `cargo test -p athena-core land::tests::governed_changes_since`,
+  `cargo test -p athena-core stale_carry_tests`, `cargo test -p athena-cli stale_carry_tests`, then the crates' full
+  tests. Not measured: how many of the seven would have landed, the landings between each job's base and its stale
+  outcome after the first change, and how often the carry meets a conflict in the changelog.

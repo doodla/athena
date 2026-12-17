@@ -1,0 +1,344 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261216-154309-22ad",
+  "round": 2,
+  "at": "2026-12-16T22:51:33.887071083Z",
+  "invocation_seq": 6,
+  "approach": "Root cause: landing never had the credential's write permission as an input and treated the push as the last step. A refused push to a work branch therefore showed up only after the host had merged, in the rebuild's keep push (land.rs:533-554). D196 already added the second input (origin heads, push first, move the branch last). This change adds the permission input before the merge, as information with one narrow hold.\n\nHow: `Athena::check_work_pushes(job, landed, ui)` in land.rs finds the work branches the post-merge rebuild will push, using the same code as `published_heads`. That code is split into a merged-guard wrapper and a new `stacked_heads` that both callers use, so the probed set cannot drift from the pushed set. For each branch it runs `git push --dry-run origin <current head>:refs/heads/<branch>`, after the `own_origin_url(OWN_REMOTE)` guard. A dry run asks receive-pack the same question the real push asks. It writes no ref and sends no object. If git's text says the credential has no write permission (403, 401, Permission to ... denied, and similar forms), it bails with a message that names the branch and says write permission is missing. Any other probe failure is a warning in `PrReport.warnings`. `land_pr` in landing.rs becomes a wrapper over a new `land_pr_checked(job, before_merge)`, with its signature and its ~20 callers unchanged. The check runs inside the `Open` block, after the head-equals-commit check (landing.rs:229-237) and before `wait_for_checks` (:240). `Athena::land_pr` passes the real check at the single production call (landing.rs:903). The rebuild's post-merge `refused` message gains the same permission note when git's text is permission-shaped.\n\nAnswers to the round-1 findings:\n- Finding 1 (remote.rs not a deliverable): dropped. The `Remote` trait, `LandPr` and `GitRemote` are untouched; the files are exactly the six listed deliverables.\n- Finding 2 (probe covered only the job's own branch): the probe set is now the branches the rebuild will push, `athena/<later job>`, from `stacked_heads`. A landing with no stack probes nothing, and the rebuild pushes nothing either. The claim is also narrowed. A dry run shows only what receive-pack's advertisement shows, which is credential or repository level write access. It cannot see branch rules or content scopes such as `workflow`, and D198 says so. The brief gives the six introspections' proposed prevention (\"check the credential can write the working branch\"), not their 403 text. The records are absent from this snapshot, so whether those 403s were credential-wide is a Host question. A World test with athena/<C> refused and athena/<B> writable is not possible with a dry run: the refusal is per repository. The test shows that B's own branch is writable (publish and the head check passed), and that the message names athena/<C> and not athena/<B>.\n- Finding 3 (test D): it is now a labelled regression guard of D196 adoption and is not claimed to fail without the change.\n- Finding 4 (no-origin and non-GitHub tests could not fail): both cases are stated as unchanged by construction. `Athena::land_pr` refuses a missing or non-GitHub origin at `own_origin_repository` (landing.rs:872) before the check is built. A source-order test and the existing refusal test (gh/tests.rs:5173) show this.\n- Finding 5 (the test refusal text was chosen by the stand-in): the matcher test takes a real git stderr, captured from a push to a missing receive-pack program, as a must-not-match form. D198 keeps the open question about GitHub's real wording.\n\nThe check is information, not a rule on readings: 0% of past accepted readings are refused.",
+  "decisions": [
+    {
+      "choice": "The check is `Athena::check_work_pushes` in land.rs, passed into a new `land_pr_checked(job, before_merge)` in landing.rs. `land_pr(job)` stays as a wrapper that passes a check returning no warnings. The `Remote` trait, `LandPr` and `GitRemote` do not change.",
+      "reason": "The branches the rebuild will push are found with `Git`, `classify_pre_merge` and the cutover state (land.rs:616-683), and the free `land_pr` has no `Git`. The check therefore has to be built in `Athena` and handed to the free function. This keeps the work inside the six deliverables and leaves `LandPr` as it is (10 construction sites in 5 files, including run_pin_tests.rs:456 and crates/athena-cli/tests/external_calls.rs:469). Production has one caller of the free function (landing.rs:903), which moves to `land_pr_checked`. The other callers (tests, test_support.rs:644) keep the old wrapper. A source-text test pins that `Athena::land_pr` passes `check_work_pushes` after `own_origin_repository(&self.git)`.",
+      "rejected": [
+        {
+          "option": "New `Remote::can_push` trait method in gh/remote.rs (the round-1 design)",
+          "why": "remote.rs is not a deliverable (finding 1), and a `Remote` has no `Git` or cutover state, so it could probe only the job's own branch (finding 2)."
+        },
+        {
+          "option": "New field on `LandPr`",
+          "why": "It changes 10 struct literals in 5 files, including test files of another crate."
+        },
+        {
+          "option": "Wrap `PrHost` and check inside `merge`",
+          "why": "It needs ~11 forwarding methods, and the check would run only after the CI wait of up to 10 minutes. The person running Athena would learn of missing permission late."
+        },
+        {
+          "option": "Call the check in `Athena::land_pr` before `attempt()` with no hook into `land_pr`",
+          "why": "No test could show the merge is not attempted: `Athena::land_pr` has no fake-runner harness. Only UnreachedHost tests exist (gh/tests.rs:4907), and a github.com origin cannot reach a local bare repository."
+        }
+      ]
+    },
+    {
+      "choice": "The probed set is what the rebuild will push: the new `stacked_heads(remote, head, landed, ui)`. It holds the old `published_heads` body after the merged-ancestor guard, and `published_heads` keeps that guard and calls it. Each branch is probed with a dry run of its current origin head (an up-to-date no-op). The job's own branch is not probed. A claim narrowed to what a dry run can show is written into D198.",
+      "reason": "D196 (docs/decisions.md:5902) says the merged job's own branch is never read or pushed after the merge. The post-merge pushes are `athena/<later job>` only. Its own branch is already pushed by `publish` (landing.rs:187) or `replace_early` (:219) in the same landing, so a refusal there stops before the merge. Probing the pushed set means a landing with no stack runs no dry run. Before the merge the merged commit is unknown, so the rebuilt commit that will be pushed cannot be probed. Even if it could, a dry run sends no objects and the server's rules and content checks run at receive time. The probe therefore claims only credential-level write access (what receive-pack advertises). Branch rules, the `workflow` scope and the CI-branch delete right are named as limits in D198 and the CHANGELOG item.",
+      "rejected": [
+        {
+          "option": "Probe the job's own branch only (round 1)",
+          "why": "Nothing is pushed there after the merge, and that credential just pushed it, so the probe could detect only a revocation since then (finding 2)."
+        },
+        {
+          "option": "Dry-run the would-be rebuilt commit",
+          "why": "It needs the host's merge commit, which exists only after the merge."
+        },
+        {
+          "option": "Probe a scratch branch or delete the CI branch",
+          "why": "These are destructive writes on origin; criterion 2 requires a non-destructive check."
+        }
+      ]
+    },
+    {
+      "choice": "The dry run is `git push --dry-run origin <head>:refs/heads/<branch>` through `self.git.run`, in a private `dry_run_push` in land.rs, after `self.git.own_origin_url(OWN_REMOTE)?` (athena-git/src/lib.rs:439). Only a permission-shaped failure holds the landing. `is_permission_refusal(text)` lowercases and accepts: the whole tokens `403` and `401` (not next to an ASCII letter or digit, so a sha cannot match) and the phrases `forbidden`, `unauthorized`, `permission denied`, `permission to `, `write access to repository not granted`, `authentication failed` and `invalid username or password`. Every other probe error is a warning and the landing goes on.",
+      "reason": "`Git::run` fails with git's stderr in the error text (athena-git/src/lib.rs:249-277), the same text the refused message already carries (land.rs:554). A network blip says nothing about permission, and the real push reports its own error. The origin guard runs first, as in `guard_origin_write` (remote.rs:14), so OLY-B-BND-01 holds for the probe. No test scans for push call sites outside remote.rs; the spec's measure is `git_remote_refuses_writes_to_any_remote_but_origin`.\n\nInput forms that must match (GitHub wording as documented, not measured): `fatal: unable to access '...': The requested URL returned error: 403`; `remote: Permission to <repo> denied to <user>.`; `remote: Write access to repository not granted.`; `fatal: Authentication failed for ...`; `remote: Invalid username or password.`; `HTTP 401`; `Forbidden`.\n\nForms that must not match: `Could not resolve host`; `! [rejected] ... (non-fast-forward)`; `Unable to create '...lock': File exists`; a 40-hex sha containing `403`; and a real git stderr captured in the test from a push whose receive-pack program does not exist.\n\nThis classifies git's push error text. It is not a refusal or matching rule on requests or readings. `crates/athena-core/tests/refusal_corpus.rs` (header lines 1-16) holds only reading-gate shapes, so no corpus case maps to it. The share of past accepted readings refused is 0%, because the matcher never sees a reading. `cargo test -p athena-core --test refusal_corpus` is still run once, to show it is unchanged.",
+      "rejected": [
+        {
+          "option": "Hold on any dry-run error",
+          "why": "Transient errors would hold landings that work today."
+        },
+        {
+          "option": "Match the bare substring `403`",
+          "why": "A sha such as a1403b... in git's text would match."
+        },
+        {
+          "option": "Read permission through the GitHub API",
+          "why": "It needs a new call and scope and does not show the token's real push right; the dry run asks the server the real push asks."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed stage (`land_pr_checked`'s new step and `check_work_pushes`). Reason, one line per exit:\n- Skipped, link not Open (Landed or Closed): the step lives inside the `Open` block (landing.rs:239) and is not called. The stored link stays; `after_merge` (landing.rs:979-985) reads it next.\n- Skipped, no origin: `own_origin_url` fails and the function returns Ok with no warnings, as `rebuild_after_merge` does at land.rs:476. In production `Athena::land_pr` already refused at landing.rs:872.\n- Skipped, nothing stacked (cutover not shown, no later job landing on the branch, or none of their branches on origin): no dry run. The rebuild would push nothing either, so the next reader (land.rs:521-526) is unchanged.\n- Success, every dry run Ok: Ok with no warnings, and the flow goes on to `wait_for_checks` (:240) and the merge gate (:248). The link was stored Open at :228 and nothing was written to origin.\n- Hold, permission-shaped refusal: `bail!` in `check_work_pushes`, propagated by `?` before :240. The link stays Open (stored at :228). `job.host.merge` (:264) is never reached. Nothing is pushed or written. The local branch is untouched because `Athena::land_pr` returns at `outcome?` (landing.rs:949) before `after_merge` (:959). `watch_landing` (:944) runs first and records no host error, since no host call was made. `commands::land` (commands.rs:309) prints the error and exits non-zero. The drain maps it to `Landing::NotLanded(text)` (drain.rs:3822), prints `not landed: <why>` and records `not landed: ...` (drain.rs:2070-2073). Both the sequential path and the `[parallel] max_concurrency` path (`PrLander::land`, drain.rs:3788) reach `land` under `self.landing` (drain.rs:2029), so dry runs never overlap. The next `athena land <job>` reads the Open link (landing.rs:184), does not publish again and probes again.\n- Error, a non-permission dry-run failure: a warning is added to `PrReport.warnings` (shown at display.rs:635 and by `print_json`, commands.rs:316) and the flow continues. The real merge or push reports its own error as before. A failed `self.head()` read returns Err like a hold, before any merge.\n- Interrupt during a dry run: git is killed. A dry run creates no ref, lock or object, the stored link is unchanged, the job lock (landing.rs:853) is released with the process, and the next run probes again.\n- Impossible exit: the check returning after the merge. It is called before `wait_for_checks` and the merge in source order, and the hold test asserts merge calls == 0.\n- Post-merge refusal in `rebuild`: the D196 `refused` closure (land.rs:534-541) adds the permission note only when `is_permission_refusal(problem)`. The pull request stays merged, origin keeps earlier pushes, `move_branch` (land.rs:572) is not reached, and `athena land <job>` reaches `rebuild_after_merge` (landing.rs:985), where `published_heads` adopts pushes already made.",
+      "reason": "A new stage-exit table is required for a changed core flow. The probe is the only new exit. Nothing new is written to records, the state directory or the link. With `merge_via_rest` off the hold still applies: a merge by hand or by the host leads to the same refused rebuild, and while the credential cannot write the landing could not finish anyway. The cost is that `athena land` returns the error instead of a report while permission is missing.",
+      "rejected": [
+        {
+          "option": "Write a pending-push state file",
+          "why": "D196 adoption already makes a rerun safe (`a_push_made_before_the_branch_moved_is_adopted_by_the_next_attempt`, landing.rs:1989), and a state file would be a second source of truth."
+        },
+        {
+          "option": "Turn the hold into a warning when `merge_via_rest` is off",
+          "why": "It needs a richer return from the check; the host or hand merge reaches the same refused rebuild, so an early clear error is the better message."
+        }
+      ]
+    },
+    {
+      "choice": "Commit-shape table for the new hold. The check classifies nothing new: it reuses `classify_pre_merge` over `landed..head` exactly as `published_heads` does (land.rs:658-665).\n- The merged job's own landing (`landed`): the range excludes it, so it is not probed.\n- A later job landing whose `athena/<job>` is on origin (C: x in the World fixture): its branch head is dry-run.\n- A later job landing with no branch on origin: `remote_head` is None, so it is skipped.\n- A records-only commit (r): `classify_pre_merge` gives RecordsOnly, `continue`, never probed.\n- An intervention commit (i): DeclaredIntervention, never probed.\n- An owner-path or uncovered commit: `Ok(Err(..))` or `Err`, `continue`, never probed.\n- A job landing the rebuild already replayed and pushed (link Landed): the check does not run (not Open), and the rebuild adopts the push.\n- A retry-after-block landing (held by the check, then permission granted): link Open, no republish, the dry run passes, the merge proceeds, and the rebuild runs as in D196.",
+      "reason": "The rule keys on the credential and the pushed branches, not on commit content. No classification function (`classify_commit`, `classify_pre_merge`, `check_pr_head`) is edited, so no other crate's classification result changes. The realistic fixture is the existing `World` (landing.rs:1645-1839: C0, job B, job C pushed with its pull request open, a records-only commit, an intervention commit). It differs from the real repository in three ways. Origin is a local bare repository and not github.com. The host is `FakeHost`, which makes a real squash on the bare main. The refusal comes from a stand-in `receivepack` program, not from GitHub. `cargo test --locked` also runs the other callers of the changed paths: athena-cli (trailer_stop.rs:122 and :316 via `land_through_pr`) and athena-gate.",
+      "rejected": []
+    },
+    {
+      "choice": "Tests drive production code against a real local bare origin. The refusal is a stand-in receive-pack script written only through `athena_testkit::write_executable` (crates/athena-testkit/src/lib.rs:33). It appends a line to a marker file, prints `remote: Permission to origin denied (HTTP 403)` to stderr and exits 1, and is set with `git config remote.origin.receivepack <path>`. Reads (ls-remote, fetch) use upload-pack and still work. Every refusal test first shows, as the same user in the same environment, that the same push or dry run succeeds, then installs the script. `World` gets `unmerged()` (job B published and open, not merged), `deny_pushes(dir) -> marker path` and `allow_pushes()`.",
+      "reason": "A real transport refusal is stronger than a hand-made Err. Git's own stderr is a real form, and no file mode that root bypasses is relied on. The marker file shows that the dry run reached receive-pack, and its line count shows how many probes ran. Because the stand-in script prints '403' itself, the matcher's positive forms are labelled as assumed GitHub wording. The negative form is real git output (finding 5).",
+      "rejected": [
+        {
+          "option": "chmod or a read-only directory as the refusal",
+          "why": "Root bypasses file modes, so it would not prove a denial."
+        },
+        {
+          "option": "Per-branch refusal via a pre-receive hook",
+          "why": "A dry run sends no update, so no hook runs; it would test the real push, not the check."
+        }
+      ]
+    },
+    {
+      "choice": "Record the cause as a new appended D198 after D197 (docs/decisions.md:5934), in D196's layout (Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance). Add one item under `## [Unreleased]` / `### Fixed` (CHANGELOG.md:42) in its neighbours' single-paragraph shape. D198's Provenance bullet states the root cause: landing did not know whether the credential could write the working branches and treated the push as the last step.",
+      "reason": "Criterion 1 forbids editing existing entries, and D196 (decisions.md:5902-5903) says 'no refusal or probe rule is added'. D198 adds the missing input, says it is information with one narrow hold, and states the limits (dry run versus branch rules and content; GitHub's wording not measured; the CI-branch delete right not probed; the six jobs' 403 text not in this snapshot). The CHANGELOG item names jobs 20261215-072127-qat6, 20261109-152932-vcpz and 20261216-034340-6mrx as earlier jobs of the same class that need no redo, says `0% of past accepted readings are refused`, and names the tests. The new text avoids the banned words and email-like text, so the xtask boundary scan (`boundary_words()` in xtask/tests/policy.rs) and the decision-log structure tests still pass.",
+      "rejected": [
+        {
+          "option": "Edit D196 in place",
+          "why": "Existing entries must not change."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "Split `published_heads` into the merged guard and `stacked_heads`. Add `Athena::check_work_pushes`, a private `dry_run_push` (guarded by `own_origin_url(OWN_REMOTE)`), `is_permission_refusal` and the permission message. Append the permission note to the `refused` closure in `rebuild`. Update the `rebuild_after_merge` doc to name the pre-merge check as the permission input.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "purpose": "Make `land_pr` a wrapper over `land_pr_checked(job, before_merge)` with the call after the head check and before `wait_for_checks`; pass `check_work_pushes` from `Athena::land_pr`. Add `World::unmerged`, `deny_pushes`, `allow_pushes` and the real-git tests in `rebuild_tests`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "purpose": "Add `Rig::run_checked` and the order tests, the matcher table test (with a real git stderr form), and the source-order test for `Athena::land_pr`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "action": "modify",
+      "purpose": "Add a merge-call counter to `FakeHost` and `land_through_pr_checked` returning the result and the count; `land_through_pr` delegates with an unchanged signature.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D198 after D197, naming the root cause in its Provenance bullet. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one item under [Unreleased] / Fixed: the root cause, the fix, the limits, 0% of past accepted readings refused, and the tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "land.rs: split `published_heads` (land.rs:616-683). Keep `published_heads(remote, head, landed, merged, ui)` as the `merged`-not-an-ancestor guard that then calls `stacked_heads(remote, head, landed, ui)`. `stacked_heads` holds the rest of the old body verbatim, starting at the `is_ancestor(landed, head) == Ok(true)` guard and continuing through the cutover gate, the first-parent chain and the per-commit classification. Add `pub(crate) fn is_permission_refusal(text: &str) -> bool` as in the decisions, a private `dry_run_push(git, branch, commit)` that calls `git.own_origin_url(OWN_REMOTE)?` and then `git.run([\"push\", \"--dry-run\", OWN_REMOTE, &format!(\"{commit}:refs/heads/{branch}\")])`, and `pub(crate) fn check_work_pushes(&self, job: &str, landed: &str, ui: &dyn Ui) -> Result<Vec<String>>`. The latter returns Ok(vec![]) when `own_origin_url(OWN_REMOTE)` fails (as land.rs:476 does). Otherwise it builds a `GitRemote`, reads `self.head()?`, and for each branch of `stacked_heads` runs `dry_run_push`. A permission-shaped error returns `bail!` with the text: the credential cannot write {branch} on origin, write permission is missing, the pull request was not merged and the local branch is unchanged, git said {detail}, give the credential write access, then run `athena land {job}` again. Any other error is pushed as a warning that names the branch and says write permission could not be checked. In the `refused` closure of `rebuild` (land.rs:534) append `; the credential cannot write {branch}: write permission is missing` when `is_permission_refusal(&problem)`. Update the doc of `rebuild_after_merge` to name `check_work_pushes` as the permission input read before the merge.",
+    "landing.rs: rename the body of `land_pr` to `pub fn land_pr_checked(job: &LandPr, before_merge: &dyn Fn() -> Result<Vec<String>>) -> Result<PrReport>`, and keep `pub fn land_pr(job: &LandPr) -> Result<PrReport> { land_pr_checked(job, &|| Ok(Vec::new())) }` with its doc. In the second `if link.state == LinkState::Open` block, before `wait_for_checks` (:240), add `warnings.extend(before_merge()?);` with a comment that this is where permission is checked, so a refusal stops the landing before anything is asked of the host. Export `land_pr_checked` from gh/mod.rs only if a test in another module needs it (the `pub use landing::{...}` list at gh/mod.rs:52 lives in a file the plan does not edit, so reach it through `super::landing::` in tests). In `Athena::land_pr` change the `Ok(landed) =>` arm to call `land_pr_checked(&LandPr { .. }, &|| self.check_work_pushes(id.as_str(), &landed, ui))`; change nothing before the records sink is built.",
+    "Confirm gh/tests.rs:5346 still passes by reading: no `get-url` and no `GitRemote {` is added before the sink in `Athena::land_pr`.",
+    "test_support.rs: add `merges: Cell<u32>` to `FakeHost` (`new` sets 0), counted at the top of `merge`, with `pub fn merge_calls(&self) -> u32`. Add `pub fn land_through_pr_checked(git, state_root, job, landed, base, fingerprint, before_merge: &dyn Fn() -> Result<Vec<String>>) -> (Result<PrReport>, u32)` holding the current body of `land_through_pr` with `land_pr_checked` and the host's count. Make `land_through_pr` call it with `&|| Ok(Vec::new())` and return `.0`, signature unchanged.",
+    "gh/tests.rs: add `Rig::run_checked(host, merge_via_rest, branch, before_merge)`, a copy of `run_with` that calls `land_pr_checked` with `Anc(true)` and commit `cand1`. Add `a_work_push_check_that_refuses_stops_land_pr_before_the_merge` (Err, `host.merges == 0`, stored link Open, only the publish pushed), `a_work_push_check_is_not_run_for_a_landed_pull_request_and_its_warnings_are_reported`, `permission_refusals_are_told_from_other_push_failures` (every form of decision 3; the real-git sample is passed in from the World test or captured here by pushing with a missing receive-pack program) and `land_pr_passes_the_work_push_check_only_after_the_checked_origin_read` (source text of `Athena::land_pr`: `own_origin_repository(&self.git)` comes before `check_work_pushes`, and `check_work_pushes` appears inside the `land_pr_checked(` call).",
+    "landing.rs rebuild_tests: refactor `World::new(import)` into `World::build(import, merge_b: bool)`. With `merge_b` false, job B is published with `publish_only` and not merged, and `merged` is an empty string that unmerged tests never read. Add a `fp_b` field and `World::unmerged()`. Add `deny_pushes(&self, dir: &Path) -> PathBuf` (writes `<dir>/receive-pack` with `athena_testkit::write_executable`: appends a line to `<dir>/marker`, prints `remote: Permission to origin denied (HTTP 403)` to stderr, exits 1; runs `git config remote.origin.receivepack <path>`; returns the marker path) and `allow_pushes()` (`git config --unset remote.origin.receivepack`). Add the tests of criteria 3 and 4 that live here: a_credential_that_cannot_write_a_stacked_branch_holds_the_landing_before_the_merge, a_permission_refused_push_after_the_merge_leaves_the_branch_and_the_next_run_succeeds, a_push_already_made_is_adopted_while_pushing_is_refused (regression guard), a_writable_origin_passes_the_work_push_check_and_the_landing_completes, a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on and a_repository_with_no_origin_checks_nothing. Each refusal test first shows that the same push or dry run succeeds as the same user, then installs the stand-in.",
+    "docs/decisions.md and CHANGELOG.md: append `## D198 ·` after D197 in D196's layout, with the Provenance bullet that states the root cause and says what was read and what was not measured (GitHub's wording; whether the six 403s were credential-wide; the CI-branch delete right). Add the CHANGELOG item under `[Unreleased]` / `### Fixed` as described in the decisions.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Fix any failure, including the decision-log, boundary-scan and testkit-scan tests. Confirm with `git status` that only the six files changed, and that no prompt file, athena.toml, defaults.toml, workflow file or records/ file changed."
+  ],
+  "risks": [
+    {
+      "risk": "The dry run passes and the real push is refused later: a branch rule, a token scoped differently for push and read, a `workflow`-scope refusal, or the refusal is credential-wide but its text is not matched.",
+      "mitigation": "The post-merge refusal path stays as D196 built it: the pull request stays merged, the branch is unchanged, and `athena land <job>` reruns the rebuild and adopts earlier pushes. It also gains the permission note when the text matches. D198 and the CHANGELOG item say the probe narrows the class and does not close every case."
+    },
+    {
+      "risk": "The matcher is too narrow (a permission error is missed and the landing goes on, as today) or too wide (an unrelated error holds a landing).",
+      "mitigation": "A miss only restores today's behavior. The `403` and `401` tokens must stand alone, so a sha cannot match, and the phrase list is fixed. The hold message carries git's own text, so a wrong hold is visible, and `athena land <job>` can be run again once the cause is cleared. `permission_refusals_are_told_from_other_push_failures` covers each positive form, a network failure, a non-fast-forward text, a lock-file text, a sha containing `403` and a real git stderr from a missing receive-pack."
+    },
+    {
+      "risk": "Extra git work on each landing poll: `stacked_heads` runs rev-list, classifies each commit of `landed..head`, runs an ls-remote per candidate and possibly a fetch (`ensure_commit`, land.rs:670), plus one dry run per stacked branch. Polls repeat while checks are pending.",
+      "mitigation": "The work is read-only and runs only for an open pull request whose head equals the job's commit. A landing with no stack and no shown cutover does none of the dry runs. The dry run is one ref advertisement with no object transfer. The landing lock (drain.rs:2029) keeps landings one at a time. Time per poll was not measured."
+    },
+    {
+      "risk": "The hold also applies with `merge_via_rest` off, so `athena land` returns an error instead of a report while the credential cannot write.",
+      "mitigation": "While the credential cannot write, a merge by hand or by the host leads to the same refused rebuild, so the early message helps. It is stated in the exit table and D198's Tradeoff. A warning-only variant is rejected because it needs a richer return."
+    },
+    {
+      "risk": "The `published_heads` split changes behavior by accident.",
+      "mitigation": "The body after the merged guard moves verbatim, and the guard stays in `published_heads`. The five existing rebuild tests run unchanged. Step 1 keeps the order `is_ancestor(merged, head)`, then `is_ancestor(landed, head)`, then the cutover gate."
+    },
+    {
+      "risk": "The stand-in receive-pack is an executable written by a test, which D160 and D163 guard against (`Text file busy`).",
+      "mitigation": "It is written only with `athena_testkit::write_executable`, and the scan `no_in_process_exec_writes` runs in `cargo test --locked`."
+    },
+    {
+      "risk": "A per-branch refusal (athena/<C> refused while athena/<B> is writable) cannot be shown with a dry run, because the refusal is per repository at transport level.",
+      "mitigation": "Stated as a limit in the approach and in D198. The hold test shows that the message names athena/<C>, that B's own branch is not probed (the marker file has one line), and that B's earlier publish and head check passed with the same credential."
+    },
+    {
+      "risk": "The probe's error detail is git's stderr and could echo a remote URL.",
+      "mitigation": "This is the same exposure as the existing refused message (land.rs:554). `own_origin_url` runs first and refuses a doubled or mismatched origin without echoing a URL. Athena's https-only github.com check (remote.rs:23-29) is unchanged, and no new place prints a URL."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`land_pr` (landing.rs:180): signature and behavior kept; body moves to the new `land_pr_checked`",
+      "dependent": "All callers of the free function: run_pin_tests.rs:456, test_support.rs:644 (`land_through_pr`, used by the cutover fixture and trailer_stop.rs:122 and :316), crates/athena-cli/tests/external_calls.rs:469, landing.rs:1607 (`publish_only`), and gh/tests.rs (`Rig::run_with` :1518 and the calls at :1986, :2786, :2859, :3680)",
+      "kind": "code",
+      "test": "cargo test --locked (all of the above run unchanged; the new tests cover `land_pr_checked`)",
+      "reason": "The wrapper passes a check that returns no warnings, so each caller sees the old flow. Only `Athena::land_pr` (landing.rs:903) moves to `land_pr_checked`."
+    },
+    {
+      "name": "New `Athena::check_work_pushes` called before the merge: reads HEAD, origin work-branch heads, the cutover state (`cutover_state`) and the commit classification; writes nothing",
+      "dependent": "`Athena::land_pr` (landing.rs:835), reached by `commands::land` (commands.rs:309) and `PrLander::land` (drain.rs:3788), including the drain's `[parallel] max_concurrency` path, where `land` runs under `self.landing` (drain.rs:2029)",
+      "kind": "code",
+      "test": "a_credential_that_cannot_write_a_stacked_branch_holds_the_landing_before_the_merge; a_writable_origin_passes_the_work_push_check_and_the_landing_completes",
+      "reason": "One more read-only step per landing poll. A hold surfaces as `Err`, which the CLI prints (commands.rs:309) and the drain turns into `NotLanded` (drain.rs:3822, 2070-2073); neither matches on the text. The check holds no lock beyond the job lock already held (landing.rs:853), and reads no job record or records branch."
+    },
+    {
+      "name": "`published_heads` split into the merged guard plus `stacked_heads`",
+      "dependent": "`rebuild` (land.rs:500, the only caller) and the five rebuild tests in landing.rs:1842-2078, gh/after_merge_tests.rs:88 and trailer_stop.rs:134 via `resync_onto_merge`",
+      "kind": "code",
+      "test": "The five existing rebuild tests, unchanged: a_rebuild_keeps_the_pushed_head_of_a_stacked_job_so_its_next_landing_is_a_fast_forward, a_rejected_push_leaves_the_branch_where_it_was_and_the_next_attempt_succeeds, a_push_made_before_the_branch_moved_is_adopted_by_the_next_attempt, a_repository_with_no_origin_is_rebuilt_locally_and_pushes_nothing and a_config_naming_a_cutover_job_without_a_shown_manifest_keeps_and_pushes_nothing",
+      "reason": "The guard order, the cutover gate, the chain and the per-commit classification are moved verbatim, so the result is the same. `resync_onto_merge` calls `rebuild(None, ..)`, which never reads heads."
+    },
+    {
+      "name": "Post-merge `refused` message in `rebuild` (land.rs:534-541) gains a permission note only when git's text is permission-shaped",
+      "dependent": "The test `a_rejected_push_leaves_the_branch_where_it_was_and_the_next_attempt_succeeds` (landing.rs:1945), whose lock-file error holds no permission token, and `after_merge` (landing.rs:985)",
+      "kind": "code",
+      "test": "landing.rs:1945 unchanged; new a_permission_refused_push_after_the_merge_leaves_the_branch_and_the_next_run_succeeds",
+      "reason": "The D196 text and the `athena land <job>` instruction are unchanged. The lock-file text has no `403` token and none of the phrases, so its assertions (landing.rs:1959-1961) still hold."
+    },
+    {
+      "name": "`FakeHost` in test_support.rs gains a merge-call counter; `land_through_pr` delegates to the new `land_through_pr_checked`",
+      "dependent": "`land_through_pr` callers: test_support.rs:545 (cutover fixture build), crates/athena-cli/tests/trailer_stop.rs:122 and :316, landing.rs:1762 and :1931; `FakeHost::new` at landing.rs:1605",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test trailer_stop; cargo test -p athena-core (cutover fixture users)",
+      "reason": "`FakeHost`'s only constructor is `new` (its `merged` field is private), so no other literal breaks. The `land_through_pr` signature and result are unchanged."
+    },
+    {
+      "name": "Source order inside `Athena::land_pr`",
+      "dependent": "gh/tests.rs:5346 `land_pr_builds_the_remote_and_sink_only_after_the_checked_origin_read` (reads landing.rs from `pub fn land_pr(\\n        &self,` and finds `own_origin_repository(&self.git)`, `GitRemote {` and the sink)",
+      "kind": "rule",
+      "test": "gh/tests.rs:5346 unchanged; new land_pr_passes_the_work_push_check_only_after_the_checked_origin_read",
+      "reason": "The only edit in `Athena::land_pr` is the call inside the `attempt` closure, which sits after the sink and adds no `get-url`. The new free function `land_pr_checked` has a different signature text and does not match the test's anchor."
+    },
+    {
+      "name": "OLY-B-BND-01: Athena's writes reach only the repository's own origin",
+      "dependent": "docs/spec.toml:2396 (measure: `git_remote_refuses_writes_to_any_remote_but_origin`), gh/tests.rs:5058 and :5367, gh/remote.rs:3-17",
+      "kind": "rule",
+      "test": "gh/tests.rs:5058 and :5367 unchanged; the matcher and dry-run tests",
+      "reason": "remote.rs is not edited. `dry_run_push` runs `self.git.own_origin_url(OWN_REMOTE)` first (athena-git/src/lib.rs:439), so it refuses a doubled or mismatched origin as the GitRemote writes do, and it can name no other remote. A grep for push call sites found production pushes only in remote.rs and athena-git; no scan test forbids another. The dry run writes nothing."
+    },
+    {
+      "name": "`PrReport.warnings` carries one more kind of string",
+      "dependent": "crates/athena-cli/src/display.rs:635 (prints each warning) and `print_json` (commands.rs:316)",
+      "kind": "code",
+      "test": "a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on",
+      "reason": "Both read the vector as plain strings. No field or shape changes."
+    },
+    {
+      "name": "Drain and CLI handling of a landing error",
+      "dependent": "drain.rs:2070-2073 (`not landed: <why>`), drain.rs:2205 (`LandStep::NotLanded`), drain.rs:3822, commands.rs:309",
+      "kind": "code",
+      "test": "Existing drain tests of `NotLanded` (drain.rs:7281 and :7284) stay unchanged; the hold test shows the message.",
+      "reason": "A hold is an ordinary landing error, the same path as red checks or a refused head; nothing matches on its text, and the retry is the next `athena land <job>`."
+    },
+    {
+      "name": "The write-permission input read from the credential Athena already has for origin (a dry-run push to github.com)",
+      "dependent": "The host's token or credential helper for origin and GitHub's receive-pack answer (no change to granted permissions or credentials)",
+      "kind": "host_setting",
+      "test": "none against GitHub; the stand-in tests show Athena's handling of a refused receive-pack",
+      "reason": "The dry run asks receive-pack what the real push asks. It needs no new scope and writes nothing. What GitHub answers to a credential without write access, and its exact text, was not measured: every test uses a local bare repository and a stand-in receive-pack and makes no network call. See the open questions."
+    },
+    {
+      "name": "The stand-in receive-pack script written by tests",
+      "dependent": "crates/athena-testkit/tests/no_in_process_exec_writes.rs (scan of test code for in-process executable writes; D160 and D163)",
+      "kind": "rule",
+      "test": "cargo test --locked (the testkit scan)",
+      "reason": "The script is written only through `athena_testkit::write_executable` (crates/athena-testkit/src/lib.rs:33); no `set_permissions` or `chmod` is added."
+    },
+    {
+      "name": "Decision log and CHANGELOG text",
+      "dependent": "docs/decisions.md structure and mirror tests, docs/decision-links.toml, the xtask boundary scan (`boundary_words()` in xtask/tests/policy.rs)",
+      "kind": "rule",
+      "test": "cargo test --locked (xtask policy and decision-log tests)",
+      "reason": "D198 is appended after D197 in D196's layout, and D196 is not edited. docs/decision-links.toml is not edited. The new text is plain English and git flag names, with no banned word and no email-like text."
+    },
+    {
+      "name": "Reading-gate refusal corpus",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs (header lines 1-16: reading-gate shapes only)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus, which runs unchanged",
+      "reason": "The permission matcher classifies git push error text. It is not a rule on requests or readings, so no corpus case maps to it and no reading is newly refused (0%)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of the two docs. docs/decisions.md has only added lines, after D197 (the last entry, at line 5934 in the base). The new `## D198 ·` entry has Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet. CHANGELOG.md gains one item under [Unreleased] / Fixed.",
+      "command": "git diff -- docs/decisions.md CHANGELOG.md",
+      "observes": "The diff of docs/decisions.md has no removed or changed line. The D198 Provenance bullet says landing did not know whether the credential could write the working branches and treated the push as the last step. The CHANGELOG item states the same cause, names the three earlier jobs as needing no redo, gives the limits, and says 0% of past accepted readings are refused.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff of land.rs and gh/landing.rs. Check: (a) `check_work_pushes`, `stacked_heads`, `dry_run_push` and `is_permission_refusal` are in land.rs, and `published_heads` now calls `stacked_heads`; (b) in landing.rs the call sits in `land_pr_checked` inside the `Open` block after the head check (landing.rs:229-237) and before `wait_for_checks` (:240), which is above `job.host.merge` (:264); (c) the hold text contains the branch and `write permission is missing`; (d) `dry_run_push` runs `own_origin_url(OWN_REMOTE)` first and then only `git push --dry-run`; (e) `Athena::land_pr` changes only at the call in `attempt` (landing.rs:903), and nothing is added before the records sink is built; (f) gh/remote.rs and the `Remote` trait are not in the diff.",
+      "command": "git diff -- crates/athena-core/src/land.rs crates/athena-core/src/gh/landing.rs",
+      "observes": "The call precedes the merge in source order. The only git write-shaped call added is a push with `--dry-run`. The hold message names the branch and says permission is missing. Tests of criteria 3 and 4 assert the message text.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Two groups of tests.\n\n(1) Order, with `Rig` and `FakeHost` (gh/tests.rs). `a_work_push_check_that_refuses_stops_land_pr_before_the_merge` calls `land_pr_checked` through a new `Rig::run_checked` (a variant of `run_with`, gh/tests.rs:1508) with a check that returns the hold text. It asserts Err, `host.merges == 0`, the stored link is Open, and the only push is the publish. `a_work_push_check_is_not_run_for_a_landed_pull_request_and_its_warnings_are_reported` shows the check is not called when the host already merged and that a check's warnings reach `PrReport.warnings`.\n\n(2) Behavior on the realistic fixture (landing.rs rebuild_tests). In `a_credential_that_cannot_write_a_stacked_branch_holds_the_landing_before_the_merge`, `World::unmerged()` has job B published and open and job C stacked, with athena/<C> on origin. Control first, as the same user: `check_work_pushes` is Ok and origin's refs are unchanged. Then `deny_pushes` installs the stand-in receive-pack, and `land_through_pr_checked` (test_support.rs, new) lands B with `Athena::check_work_pushes` as the check. Asserts: Err; the text names `athena/<C>`, contains `write permission is missing`, and does not name `athena/<B>`; merge calls == 0; `w.head()` equals its earlier value; `git status --porcelain` is empty; origin's main, athena/<B> and athena/<C> are unchanged; the marker file has exactly one line (one dry run, for C only). Then `allow_pushes` is called and the same landing returns Landed with 1 merge call. `w.rebuild()` then moves the branch onto the merge.\n\n`a_permission_refused_push_after_the_merge_leaves_the_branch_and_the_next_run_succeeds` (World::new, B merged): with the stand-in installed, `w.rebuild()` (production `Athena::rebuild_after_merge`, the call `after_merge` makes at landing.rs:985) returns Err whose text names `athena/<C>`, `athena land <JOB_B>` and `write permission is missing`. The head is unchanged, the tree is clean, and origin is unchanged. After `allow_pushes`, `w.rebuild()` succeeds, the pushed head descends from x, and the local head has moved onto the merge.\n\nRegression guard, not claimed to fail without the change: `a_push_already_made_is_adopted_while_pushing_is_refused` hand-pushes the replayed landing as in landing.rs:1989, installs the stand-in, and shows `w.rebuild()` succeeds, pushes nothing (no marker file) and moves the branch. The existing tests at landing.rs:1945 and :1989 stay.",
+      "command": "cargo test -p athena-core -- a_work_push_check_that_refuses a_work_push_check_is_not_run a_credential_that_cannot_write_a_stacked_branch a_permission_refused_push_after_the_merge a_push_already_made_is_adopted_while_pushing_is_refused",
+      "observes": "On a permission refusal the merge is not attempted, and the local head, the work tree and origin are unchanged. The message names the branch and the missing permission. A push refused after the merge leaves the local branch on its old head. After permission is granted, `athena land <job>` (the rebuild) moves the branch with pushes already made adopted. The marker file shows exactly which calls reached receive-pack.",
+      "fails_without": "Without the `before_merge` call in `land_pr_checked`: `a_work_push_check_that_refuses_stops_land_pr_before_the_merge` fails (merges is 1 and the result is Ok), and the World hold test fails the same way, with Landed, 1 merge call and a moved link. Without the permission note in the `refused` closure, the post-merge test fails on the missing `write permission is missing`. If `Athena::land_pr` stopped passing `check_work_pushes`, the source-order test of criterion 4 fails. The verifier can revert the call in landing.rs and rerun the command. The adoption guard passes with or without the change, by design.",
+      "seam": "Production entry points: `land_pr_checked` (landing.rs, added in step 2), `Athena::check_work_pushes` (land.rs, added in step 1) and `Athena::rebuild_after_merge` (land.rs:469, exists). Fixtures: `Rig` and the fake host and remote (gh/tests.rs:1474, 1209-1251 and 1253; exist) for the order tests, with the check closure returning the refusal. The `Rig::run_checked` variant is added in step 5. For the behavior tests: the `World` fixture (landing.rs:1645, exists), whose `unmerged`, `deny_pushes` and `allow_pushes` are added in step 6. `land_through_pr_checked` and the merge counter on test_support's `FakeHost` are added in step 4. The stand-in receive-pack is the only double; it is injected through `git config remote.origin.receivepack`. `check_work_pushes`, `stacked_heads`, the dry run and the matcher are production code, in no double."
+    },
+    {
+      "criterion": 4,
+      "method": "No origin and a non-GitHub origin are unchanged by construction: `Athena::land_pr` refuses a missing or non-GitHub origin at `own_origin_repository` (landing.rs:872, remote.rs:23-29), before the check is built, so the check is never reached. Two tests show this. The existing `origin_repository_reads_only_the_parsed_owner_and_repo` (gh/tests.rs:5173) shows that no origin, a local path and other hosts are refused. The new text test `land_pr_passes_the_work_push_check_only_after_the_checked_origin_read` shows the check is wired after that read. The new test `a_repository_with_no_origin_checks_nothing` calls `check_work_pushes` on a World with origin removed and asserts Ok, no warnings, and origin unchanged. It would pass without the guard (the failed ls-remote is shown as a line and skipped), so it shows only that the function is safe with no origin.\n\nUnknown failure: `a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on` sets `remote.origin.receivepack` to a program that does not exist. The check returns Ok with one warning that names `athena/<C>`, and the landing returns Landed with 1 merge call. In the same test the raw git error of that push is captured and `is_permission_refusal` is asserted false on it (real git text as a must-not-match form). `permission_refusals_are_told_from_other_push_failures` runs the matcher over every form listed in the decisions.\n\nWritable origin: in `a_writable_origin_passes_the_work_push_check_and_the_landing_completes` (World, local bare origin), `check_work_pushes` returns Ok and origin's refs are identical before and after the call. `land_through_pr_checked` then returns Landed with 1 merge call, and `w.rebuild()` completes. The World origin is a local path, so it stands for a writable origin and is not a GitHub one.",
+      "command": "cargo test -p athena-core -- a_repository_with_no_origin_checks_nothing a_check_that_cannot_tell_is_a_warning a_writable_origin_passes_the_work_push_check permission_refusals_are_told_from_other_push_failures land_pr_passes_the_work_push_check_only_after origin_repository_reads_only_the_parsed_owner_and_repo",
+      "observes": "With no origin, nothing is dry-run and nothing is pushed. A non-GitHub origin is refused before the check exists, as before. A probe that cannot tell is a warning and the landing completes. A writable origin passes, the dry run changes no ref, and the landing completes. The matcher separates permission refusals from the other push failures, including a real git stderr.",
+      "fails_without": "If the permission test were dropped and any dry-run error held the landing, `a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on` would see Err and no merge. If the dry run wrote to origin, the refs comparison in the writable test would differ. If `Athena::land_pr` built or passed the check before `own_origin_repository`, the source-order test fails. If the matcher accepted a bare `403` substring or a missing form, `permission_refusals_are_told_from_other_push_failures` fails. The no-origin test and the existing refusal test cannot fail if the check is reverted: both cases are unchanged by construction, as the plan says.",
+      "seam": "Production entry points: `Athena::check_work_pushes` and `is_permission_refusal` (land.rs, step 1), `land_pr_checked` (step 2), `Athena::land_pr` (landing.rs:835, exists, checked as source text like gh/tests.rs:5346). Fixtures: `World` (landing.rs:1645, exists) with `deny_pushes` and `allow_pushes` (step 6) and `land_through_pr_checked` (step 4). The text-order and matcher tests are in gh/tests.rs (step 5). The doubles supply only a refusal or a missing program; the classification and the dry run are production code."
+    },
+    {
+      "criterion": 5,
+      "method": "Run each of the three Athena checks as its own command on the final tree: `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked`. The test run covers the new tests above; the unchanged source-order test (gh/tests.rs:5346); the OLY-B-BND-01 tests (gh/tests.rs:5058 and :5367); the testkit scan `no_in_process_exec_writes`, which allows only `write_executable`; the athena-cli tests that use `land_through_pr` (trailer_stop.rs:122 and :316); the xtask policy and decision-log tests over the changed docs; and `cargo test -p athena-core --test refusal_corpus`, which is unchanged because no reading rule changes. The verifier may instead use the Athena-recorded passes of fmt, clippy and test for the same final tree.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0 on the same final tree.",
+      "fails_without": "fmt fails on unformatted new code. Clippy with -D warnings fails on a `dead_code` warning if `check_work_pushes` is never called, which is what removing the call in `Athena::land_pr` gives, and on an ignored Result or a needless clone. `cargo test --locked` fails if the check is reverted (the criterion 3 tests fail), if `land_pr` callers break, if `published_heads` changes behavior (the five existing rebuild tests, landing.rs:1842-2078), or if D198 or the CHANGELOG item break the decision-log structure tests or the boundary scan. I read these guards and did not run them.",
+      "seam": "Production entry points: all production code of the workspace, built and tested by cargo. Nothing is injected. The guards named above exist today; the new tests are added by steps 3 to 7."
+    },
+    {
+      "criterion": 6,
+      "method": "List the changed paths and compare with the deliverables: crates/athena-core/src/land.rs, gh/landing.rs, gh/tests.rs, test_support.rs, docs/decisions.md and CHANGELOG.md. No file is created or deleted.",
+      "command": "git status",
+      "observes": "No prompt file, athena.toml, defaults.toml, workflow file, file under records/, and not crates/athena-core/src/gh/remote.rs, appears in the change.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "Host: What does GitHub's https receive-pack answer to `git push --dry-run` when the credential has no write access to the repository, and with which text? The tests use a local bare origin and a stand-in receive-pack, so only Athena's handling of a refusal is shown. The positive forms of the matcher (403, Permission to ... denied, Write access to repository not granted) are GitHub's documented wording, not measured.",
+    "Host: In the six failed landings (jobs 20261215-072127-qat6, 20261109-152932-vcpz, 20261216-034340-6mrx, 20261213-143714-p3ma, 20261216-095326-fn2z, 20261216-124855-1ebq), was the refused push a credential-wide 403 (a token without write access) or a per-branch rule or content refusal? The error text is in introspection records that are absent from this snapshot. The brief gives only each introspection's proposed prevention. A dry run catches the first case and cannot catch the second; D198 states this limit."
+  ],
+  "producer_section_sha256": "c61b5776ba46faf872822cf119f3f63ddea00e92cb983f429d4b39efb93e7e34"
+}

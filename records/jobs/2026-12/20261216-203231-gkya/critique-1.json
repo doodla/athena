@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-203231-gkya",
+  "round": 1,
+  "at": "2026-12-17T01:03:40.534389006Z",
+  "invocation_seq": 6,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The overlap check changes nothing the drain does, and the criterion-2 clause 'nothing landed' is shown only by a double's canned answer.",
+      "evidence": "The accepted reading gives two branches. Disjoint means carry and re-verify; overlap means 'queue one retry from the new base … and nothing landed'. Under Decision 3 both cases take the same single retry through stale_seed (run/mod.rs:605-669), and `stale_paths` only chooses the wording of the drain note. A clean merge of overlapping files lands with no producer run. A conflict starts a seeded producer, and its result lands once verified. In the cli test, 'nothing landed' holds only because the scripted Steps returns [Stale, Failed]: the double supplies the outcome. The core overlap test ('lands_nothing_itself') asserts only that the stale job stays Closed(Stale). It does not say whether the retry job lands, and under this design a verified retry would land. The plan narrows 'nothing landed' to 'the stale job's own candidate is not landed' without asking. The code it reuses may well be the better design: git's merge result is a firmer test than path overlap. But the change departs from an accepted criterion, and the disjoint/overlap rule (and `governed_changes_since`, which feeds it) ends up only shaping a log message. Fix: Choose one of these and state it. (a) Make overlap behave as the reading says: the drain retries but does not take the no-producer merge carry (for example, the stale changes decide whether the retry may use StaleSeed::Merge). The core overlap test then asserts the retry's real end state. (b) Keep the single path, add an Open question so the user explicitly accepts the narrower meaning of 'nothing landed' for criterion 2, and make the core overlap test assert what the retry job ends as. Either way, the 'nothing landed' clause must be shown by real code, not by a canned Failed.",
+      "location": "Plan Decision 3; Demonstration for criterion 2; crates/athena-cli/src/drain.rs:1115 (stale_paths) used only for a note",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "'With max_concurrency 1 the stale arm is not reached' is not guaranteed.",
+      "evidence": "Stale also comes from a hand commit to the branch during a run, from Plan::OtherBranch being mapped to Stale (run/close.rs:278-294), and from a change in classification between base and head (land.rs:200-206). None of these needs a sibling job. With max_concurrency 1 such a job is now retried, where before it ended Failed, so 'same order and outcomes' holds only when no run returns Stale. Fix: Phrase criterion 3 as 'identical unless a run returns Stale'. Name the serial cases that can still go stale, and say in D198 that a one-at-a-time drain now carries them too.",
+      "location": "Demonstration for criterion 3; Dependents entry for max_concurrency",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The exit table leaves out some exits of the retry attempt.",
+      "evidence": "run_job can also return RunStep::JobLimit, NeedsAccepting and Held (disk, build-slot or budget-short holds) at drain.rs:2145-2149. The retry counts against max_jobs ('A retry of an item is a job', drain.rs:363). The table lists Budget, Stop, Paused, SetAside and Unread, but not these. Fix: Add JobLimit, NeedsAccepting and Held to the table, with the state each leaves: the stale job stays closed with its kept candidate, and a hand `athena retry` still works.",
+      "location": "Plan Decision 5 (exit table)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion-1 test cannot be built from an evidence job's recorded shape, and the rescue count goes unmeasured.",
+      "evidence": "I grepped the snapshot for the seven ids and for 121048-gg00 and found 0 matches (HISTORY.txt included), which confirms the plan's claim. The core test therefore builds a made-up shape (a README edit plus a sibling docs/sibling.md), not 'the recorded shape of one evidence job'. Fix: Keep the Open question. In D198 and the test's doc comment, say the shape is a made-up stand-in because the evidence records were not readable, so the stand-in is not read as replaying a real job.",
+      "location": "Criterion 1 / Open questions; docs/decisions.md D198 Provenance",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The RealSteps wiring (Err/None mapping and job-id passing) is not covered by any test.",
+      "evidence": "The plan itself says no test drives RealSteps over a real stale job. The drain tests use a scripted Steps, and the core tests call Athena::stale_changes directly. Fix: Keep RealSteps::stale_changes a one-line delegation. If budget allows, add a small inline test in drain.rs that builds RealSteps over a core Athena from athena_core::test_support and checks that it returns None for a job that is not stale.",
+      "location": "Plan Risks (no single RealSteps + core test); drain.rs RealSteps::stale_changes",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The core test fails on the base only because it does not compile.",
+      "evidence": "Athena::stale_changes does not exist on the base. The carry itself (retry, go, landing) already works there, as the plan says. Only the cli test fails on the base because of behavior. Fix: Say plainly that the cli test is criterion 1's base-failing proof, and that the core test proves the real no-producer carry on the merged tree.",
+      "location": "Demonstration for criterion 1, 'Fails without the behavior'",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A candidate that only touches shared append-only files counts as overlapping everything.",
+      "evidence": "stale_paths treats an empty `mine` (after removing CHANGELOG.md, docs/decisions.md and README.md) as unknown scope, so every governed path on main counts as a hit. A docs-only stale job would get the 'overlapping' note. Fix: Have the note say 'scope unknown' when the candidate's own paths are only shared files.",
+      "location": "drain.rs:1115-1125 stale_paths applied to candidate paths",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read drain.rs, run/mod.rs, run/close.rs, scope_guard.rs, attrs.rs and decisions.md, and the plan's corrected root cause checks out. The drain's retry set leaves out Stale (drain.rs:1940-1944), so a stale item's second attempt runs `go` on a closed job. `go` goes stale in land_or_block (run/close.rs:277-317), not in land_pr. `Athena::retry` plus stale_seed already carries a stale job's kept candidate onto the new tip and re-runs checks and the verifier (run/mod.rs:605-669, 1163-1180). A stale attempt counts as Verdict::Failed (scope_guard.rs:667). The named seams exist: test_support::make_athena (test_support.rs:893), Git::diff_tree (lib.rs:622), attrs::classify with the Readonly class, and the stale_paths and ATTEMPTS constants. The seven evidence ids appear in no file of the snapshot, so 'not measured' is honest. Reusing the existing carry instead of building a second re-verify path inside the landing lock is sound. The one major problem is with criterion 2. The plan sends overlapping and disjoint stale jobs down the same retry, so the overlap rule only changes a log note. 'Nothing landed' is narrowed without asking the user and is shown only by a scripted double returning Failed, while a verified overlap retry would really land. The minor findings: criterion 3's claim about max_concurrency 1 is fragile, the exit table lacks some exits, the evidence shape is a made-up stand-in, and the RealSteps wiring has no test. Revise: make overlap change behavior as the reading says, or get the user's agreement to the narrower meaning and assert the retry's real end state in the core overlap test."
+}

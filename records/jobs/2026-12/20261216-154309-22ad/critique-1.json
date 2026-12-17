@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261216-154309-22ad",
+  "round": 1,
+  "at": "2026-12-16T22:42:48.771825326Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/gh/remote.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/gh/remote.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The probe checks only the landing job's own branch, which this credential has already pushed. The push that fails after the merge goes to the stacked jobs' branches, with new content.",
+      "evidence": "The probe dry-runs job.commit to job.branch, only when the remote head already equals job.commit. That head got there through `publish` (landing.rs:571) or `replace_early` (landing.rs:219), using the same credential. So the probe only detects a permission revoked or expired since that push. The push that fails after the merge is in `rebuild` (land.rs:533-554). It goes to other jobs' branches (`athena/<C>`): D196 (docs/decisions.md:5902) says 'The merged job's own branch is never read or pushed.' That push carries new commits (the host's merge commit plus a keep commit). GitHub can refuse such a push for a branch rule or for its content, for example a workflow-file change without the `workflow` scope. A no-op dry run of an up-to-date ref on a different branch cannot detect either. The plan does not cite the 403 text from the six introspections to show the refusals were credential-wide. Fix: Before the merge, dry-run the branches the post-merge rebuild will push. Find them as `published_heads` does (job landings in landed..HEAD whose athena/<job> is on origin), probe each, and hold if any refuses. Or cite the introspections' error text showing the 403 was credential-wide, and narrow D198's root-cause claim to match. Either way, add a World test where only athena/<C> is refused while athena/<B> is writable.",
+      "location": "Decision 1-2, step 3; crates/athena-core/src/gh/landing.rs:209-237, crates/athena-core/src/land.rs:533-554",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Test D does not fail without the change. It shows existing D196 adoption.",
+      "evidence": "Adopting pushes already made exists today (`a_push_made_before_the_branch_moved_is_adopted_by_the_next_attempt`, landing.rs:1989). Test D's marker-file check passes with or without the probe or the permission note. Fix: Present test D as a regression guard for criterion 3's second half. Do not claim it fails when the new behavior is reverted.",
+      "location": "Demonstrations, criterion 3, test D",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The no-origin and non-GitHub cases are shown by tests that cannot fail if the probe is reverted.",
+      "evidence": "The probe is not in `rebuild_after_merge`, so `a_repository_with_no_origin_is_rebuilt_locally_and_pushes_nothing` (landing.rs:2026) never reaches it. In production, `own_origin_repository` (remote.rs:23-29) refuses a non-GitHub origin before `land_pr` runs, so the `host_name != HOST` skip is reached only in tests. Fix: State that both cases are unchanged by construction, and keep the Rig host_name test as the only check of the skip branch.",
+      "location": "Demonstrations, criterion 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The text of the test refusal is chosen by the stand-in, not taken from git, so the error-text check is partly assumed.",
+      "evidence": "The stand-in receive-pack prints 'remote: Permission to origin denied (HTTP 403)' to stderr. Git then adds 'fatal: Could not read from remote repository.' Test C passes only because the stand-in prints '403'. That the real GitHub https dry run prints a matching text is an open question that was not measured. Fix: Add a real git stderr sample (e.g. from a push to a missing receive-pack) to the error-text table test, as a form that must not match. Keep the open question about GitHub's real text in D198.",
+      "location": "Step 6, World::deny_pushes; decision 3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan's code claims hold in the snapshot. In `land_pr` the head check is at landing.rs:229-237, `wait_for_checks` at :240 and the merge call at :264. The `Remote` trait lives in gh/remote.rs, and its only implementors are GitRemote, FakeRemote, EarlyFake and NoRemote. Tests A and B would fail if the probe call were removed, because the merge happens. The design has one major soundness problem. The probe dry-runs only the landing job's own branch, which the same credential has already pushed, so it catches only a permission revoked since that push. The push that fails after the merge goes to the stacked jobs' branches (athena/<C>) with new commits, as D196 says. A branch rule or a content-based refusal there (for example the `workflow` scope) would still surface after the merge. The plan should probe those branches before the merge, or show from the introspections that the 403s were credential-wide and narrow its root-cause claim to match. The minor findings: test D and the no-origin test pass without the change, and the test refusal's text is chosen by the stand-in. Athena's finding on gh/remote.rs is answered by decision 6. Verdict: revise."
+}

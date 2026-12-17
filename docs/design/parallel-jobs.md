@@ -119,8 +119,8 @@ one base all land.
   (`Athena::resync_onto_merge`, `resync_tip` in `land.rs`, `Git::replay`), replaying later commits on top; a
   conflict leaves the branch unchanged (§5.2a there). A job whose pull request merged but whose merged content
   differs from the verified fingerprint is `merged-unverified` (§5.4 there). A job whose base is no longer the
-  target's tip is stale and is re-verified only on the user's request, as a new budgeted job (§5.7 there)
-  **(read)**.
+  target's tip is stale and is re-verified on the user's request, as a new budgeted job (§5.7 there), or by
+  `athena drain` once, when the job's kept candidate can be merged (section 7 point 3) **(read)**.
 - **Types.** `Capability` and `Pinner` require `Send + Sync` (`capability.rs` line 86, `pin.rs` line 20). The
   `AgentDriver` trait (`crates/athena-agent/src/lib.rs` line 139) and the `Ui` trait (`lib.rs` line 56) have no
   `Send` or `Sync` bound. `Athena` (`lib.rs` line 69) holds the driver as a boxed trait object, so it cannot be
@@ -366,21 +366,31 @@ and after a merge Athena rebuilds the local branch on the merged commit (`docs/d
    commit it was dispatched on, which is behind the `HEAD` that the first landing moved. Then:
    - If only records moved, `plan` replays it as today.
    - If governed content moved, it is **stale**: the result line says so with `plan`'s reason, and nothing
-     lands. Athena does not rebase or merge it, and does not re-verify it by itself.
+     lands. The landing step itself does not rebase or merge it and does not re-verify it.
    - If a host merge nevertheless accepted a stale pull request cleanly (disjoint files), the merged-content
      check compares the fingerprint and reports `merged-unverified` rather than `landed`
      (`native-pr-landing.md` §5.4).
-   - **Leaving the state.** The user asks Athena to re-verify the job on the new tip. That starts a new job
-     carrying the original request, with its own budget and its own prediction (`native-pr-landing.md` §5.7
-     points 1-3). Whether the build of that request exists was not checked here; if it does not, the parallel
-     build must either wait for it or document the manual path (`athena correct`, then `go`).
-4. **There is no automatic merge** of two jobs' changes, and no automatic re-verification. A silent merge would
-   produce content no verifier saw (P5, P6).
+   - **Leaving the state.** `athena retry <job>` starts a new job that carries the original request, with its
+     own budget and its own prediction (`native-pr-landing.md` §5.7 points 1-3). It merges the candidate the
+     stale job kept onto the new tip (`Athena::stale_seed`): a clean merge is checked and verified again as the
+     new job, with no planner or producer run, and a conflict starts a producer from git's conflicted merge.
+     `athena drain` takes the same step by itself, once per item, when `Athena::stale_changes` says the
+     candidate can be merged. It tells the user in the run's notes whether the governed files that changed on
+     the branch since the job's base overlap the job's own files (the overlap rule of the plan,
+     `drain.rs` `stale_paths`): disjoint, a clean merge is expected; overlapping, the shared paths are named
+     and git's merge decides whether a producer runs; only shared files changed, so the scope is unknown. The
+     answer does not change what happens next, because what lands is the merged tree, checked and verified.
+     A second stale outcome ends the item as failed.
+4. **There is no merge of two jobs' changes that a verifier did not see**, and the landing step never
+   re-verifies. A silent merge would produce content no verifier saw (P5, P6). The merge of a stale job's
+   candidate (point 3) is a new job whose merged tree is checked and verified before it lands, under the same
+   landing rule (`fingerprint(tree) == verified`).
 
 **Consequence for use.** Parallelism pays for jobs that touch different governed content only in the produce
 and verify overlap, and for jobs that change no governed content; for ordinary change jobs the user should
 expect a stale result for most siblings of the first to land, and should group jobs accordingly. A stale
-job has still spent its producer and verifier budgets (N5). The launcher prints that warning, with that
+job has still spent its producer and verifier budgets (N5); a drain then spends a reading, and the checks and
+verifier again, on the one retry (more when git's merge conflicts and a producer runs). The launcher prints that warning, with that
 cost, when two or more change jobs are in a run (design; wording not fixed; see 6.1). The chained case
 (job 2 built on job 1's landed state) is not parallel work; run chained jobs in order.
 
@@ -546,8 +556,11 @@ breaks "nothing lands unverified" (M7).
 
 **D. One worker pool per capability or job class.** Rejected as premature.
 
-**E. Rebase a stale job and re-verify it automatically.** Rejected: it spends budget the user did not approve,
-and D10 left re-verification manual. The user-requested form of `native-pr-landing.md` §5.7 is used instead.
+**E. Rebase a stale job and re-verify it automatically.** First rejected: it spends budget the user did not
+approve, and D10 left re-verification manual. D198 amends that for the drain: the drain already retries
+rejected and failed jobs under the same budget, so it now makes the one retry of a stale job too, through the
+same path as `athena retry`. The landing step still never re-verifies, and `athena land` keeps the
+user-requested form of `native-pr-landing.md` §5.7.
 
 **F. Start jobs in parallel only when Athena can prove they touch different files.** Rejected: the diff is
 unknown before the producer runs. The declared path list of section 9 is a hint, and the landing step is the

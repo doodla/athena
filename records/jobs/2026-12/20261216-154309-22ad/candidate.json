@@ -1,0 +1,142 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261216-154309-22ad",
+  "base_commit": "fdf27e9c7fc564d4d8a89729d8d72521292b2f46",
+  "base_fingerprint": "sha256:0e56d30cecd731c2924dbd9315fd5b7c4486aa7d0735c6b1657ee8ab797a8b49",
+  "previous_job": "20261216-121059-c5xf",
+  "candidate_commit": "530f0d4f6ef5bfc3b944c9fea69be8d29d8fe849",
+  "candidate_tree": "4813b3b91f21b6b6de1dbc8ee35d176f0a65a4af",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 558303
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 103815
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 209849
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 80772
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 36810
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 526648
+    }
+  ],
+  "fingerprint": "sha256:83c900d7b1dc226a42b6e27d64b08fbabf3e615931faf5720be8ecf7422963a7",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: landing never had as an input whether the credential git pushes with can write the work branches, and it treated the push as the last step. D196 had already made the rebuild read origin heads and move the local branch last. A 403 was still found only after the host merged. Now `Athena::check_work_pushes` (land.rs) finds the branches the rebuild will push (`stacked_heads`, split out of `published_heads`). It runs `git push --dry-run` of each branch's current origin head, after the OLY-B-BND-01 origin guard. A dry run of an up-to-date branch writes nothing. A permission-shaped git refusal (`is_permission_refusal`) stops the landing before the merge, with an error naming the branch and saying write permission is missing. Any other probe failure becomes a warning. `land_pr_checked` (gh/landing.rs) calls the check while the pull request is open, before `wait_for_checks` and the merge. `land_pr` is a wrapper with no check, and only `Athena::land_pr` passes the real one. The post-merge refused-push message also names a permission refusal. Tests drive a real local bare origin with a stand-in receive-pack; there are 7 World tests and 4 order, matcher and source-order tests. D198 and a CHANGELOG item record the cause and its limits. The share of past accepted readings refused is 0%: the check reads git's error text and never a reading.",
+    "files": [
+      "crates/athena-core/src/land.rs",
+      "crates/athena-core/src/gh/landing.rs",
+      "crates/athena-core/src/gh/tests.rs",
+      "crates/athena-core/src/test_support.rs",
+      "docs/decisions.md",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-core --locked keep_tests",
+        "result": "pass",
+        "note": "12 passed, including the 7 new World tests"
+      },
+      {
+        "command": "cargo test -p athena-core --locked --lib work_push / permission_refusals",
+        "result": "pass",
+        "note": "new Rig, matcher and source-order tests pass; with `warnings.extend(before_merge()?)` temporarily disabled, a_work_push_check_that_refuses_stops_land_pr_before_the_merge, a_work_push_check_is_not_run_for_a_landed_pull_request_and_its_warnings_are_reported and a_credential_that_cannot_write_a_stacked_branch_holds_the_landing_before_the_merge failed; line restored"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p xtask --test policy --locked",
+        "result": "pass",
+        "note": "22 passed (boundary scan over the changed docs and code)"
+      },
+      {
+        "command": "cargo test --locked --no-fail-fast -q",
+        "result": "pass",
+        "note": "whole workspace, exit 0 (includes the decision-log test, mirrors, refusal_corpus and testkit scan)"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A new appended entry in docs/decisions.md, with a Provenance bullet, names the root cause: landing did not know whether the credential could write the working branch, and treated the push as the last step. CHANGELOG.md has a matching entry. No existing entry of docs/decisions.md is edited.",
+        "status": "met",
+        "evidence": "docs/decisions.md: new `## D198 · Landing reads whether the credential can write the work branches before it asks the host to merge` appended after D197 with Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet starting `Root cause: landing did not know whether the credential could write the working branches, and it treated the push as the last step`. Diff has only added lines. CHANGELOG.md: one item added under [Unreleased] / Fixed with the same root cause. The decision-log test passed in the full `cargo test --locked` run."
+      },
+      {
+        "criterion": "The diff to crates/athena-core/src/land.rs and crates/athena-core/src/gh/landing.rs adds a check, run before the pull request is merged, that the credential can write the working branch. A refusal returns a message that names the branch and says permission is missing. The check uses no destructive write.",
+        "status": "met",
+        "evidence": "land.rs: `Athena::check_work_pushes`, `stacked_heads` (split out of `published_heads`), `dry_run_push` (own_origin_url first, then only `git push --dry-run origin <head>:refs/heads/<branch>`), `is_permission_refusal`. The hold message reads `the credential cannot write {branch} on origin: write permission is missing. The pull request was not merged and the local branch is unchanged...`. landing.rs: `land_pr_checked` calls `warnings.extend(before_merge()?)` inside the second Open block, before `wait_for_checks` and `job.host.merge`; `Athena::land_pr` passes `self.check_work_pushes`. One departure from the plan: the new World tests are in the module `keep_tests` (the plan called it rebuild_tests); the module is not named in any criterion. I judge the checked-landing job here to be a probe of the work branches the rebuild will push (athena/<later job>), not of the job's own branch, as planned."
+      },
+      {
+        "criterion": "Run `cargo test -p athena-core`. A new test drives landing with a fake Remote that answers 403 and shows the merge is not attempted, the local branch head is unchanged, and the message names the permission. The test fails when the new check is reverted (the verifier can confirm with git diff and a revert run). A second test shows a fast-forward push refused after the merge leaves the local branch on its old head, and `athena land <job>` then rebuilds with the pushes already made adopted.",
+        "status": "met",
+        "evidence": "Run `cargo test -p athena-core --lib a_credential_that_cannot_write a_work_push_check a_permission_refused_push_after_the_merge a_push_already_made_is_adopted_while_pushing_is_refused` (one filter per run; or `cargo test -p athena-core keep_tests`). a_credential_that_cannot_write_a_stacked_branch_holds_the_landing_before_the_merge (landing.rs keep_tests; a stand-in receive-pack answering 403 on a real local bare origin, after a control showing the same dry run is accepted) asserts Err, message names athena/<C> and `write permission is missing`, merge calls 0, head unchanged, clean status, origin refs unchanged, link Open, one probe. a_work_push_check_that_refuses_stops_land_pr_before_the_merge (gh/tests.rs) asserts the host's merge count 0 on a refusing check. I disabled the one line `warnings.extend(before_merge()?)` and ran them: both and a_work_push_check_is_not_run_for_a_landed_pull_request_and_its_warnings_are_reported failed; restored. a_permission_refused_push_after_the_merge_leaves_the_branch_and_the_next_run_succeeds shows the refused post-merge push leaves head, tree and origin unchanged with the permission note, then after allow_pushes the rebuild moves the branch with a fast-forward pushed head; a_push_already_made_is_adopted_while_pushing_is_refused shows an earlier push is adopted with no receive-pack call. All pass."
+      },
+      {
+        "criterion": "Run `cargo test -p athena-core`. A test with no origin and a test with a non-GitHub origin show landing proceeds as before: the probe is skipped and nothing is pushed. A test with a writable GitHub-style origin shows the probe passes and the landing completes.",
+        "status": "met",
+        "evidence": "a_repository_with_no_origin_checks_nothing (landing.rs keep_tests): check returns Ok with no warnings, no line said, origin refs unchanged. A non-GitHub origin never reaches the check: `Athena::land_pr` refuses it at `own_origin_repository` before the check is built, shown by the existing origin_repository_reads_only_the_parsed_owner_and_repo and by the new source-order test land_pr_passes_the_work_push_check_only_after_the_checked_origin_read (gh/tests.rs). a_writable_origin_passes_the_work_push_check_and_the_landing_completes: Landed, one merge call, no warnings, work branches unchanged, rebuild completes (the origin is a local bare repository, not a GitHub one). a_check_that_cannot_tell_is_a_warning_and_the_landing_goes_on and gits_own_error_for_a_missing_receive_pack_is_not_a_permission_refusal cover the unknown case. Run: `cargo test -p athena-core keep_tests`. All pass."
+      },
+      {
+        "criterion": "Run `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --locked` (or the Athena-recorded passes of fmt, clippy and test on the same final tree); all pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked --no-fail-fast -q` on the final tree; all exited 0."
+      },
+      {
+        "criterion": "No prompt file, athena.toml, defaults.toml or workflow file is changed, and no file under records/ is changed.",
+        "status": "met",
+        "evidence": "`git status --short` lists only CHANGELOG.md, docs/decisions.md and crates/athena-core/src/{land.rs,gh/landing.rs,gh/tests.rs,test_support.rs}. gh/mod.rs and gh/remote.rs are not changed."
+      }
+    ],
+    "open_issues": [
+      "Not measured: what GitHub's https receive-pack answers to `git push --dry-run` for a credential without write access. The matcher's positive forms are GitHub's documented wording, and tests use a local bare origin with a stand-in receive-pack that prints 403.",
+      "Not known from this snapshot: whether the six past 403s were credential-wide (which the probe catches) or per-branch rules (which it cannot). D198 states this limit.",
+      "The right to delete the CI branch is not probed.",
+      "With the check disabled, the World hold test fails through a panic in the records helper (the stand-in refuses the intent push) instead of its own assertion. It still fails, but the failure message is less direct; the Rig test fails on the merge-count assertion."
+    ],
+    "mistakes": [
+      "The plan named the test module rebuild_tests; the module is actually keep_tests. I used the real name and checked it against the code."
+    ],
+    "learnings": [
+      "Landing-path World tests live in `keep_tests` in gh/landing.rs, not `rebuild_tests`.",
+      "A stand-in receive-pack set with `git config remote.origin.receivepack` is honored by `git push --dry-run` to a local bare origin, so a real transport refusal can be tested without a network call.",
+      "FakeHost::merge and the records sink push through the same transport, so a permanently refusing stand-in also breaks the merge and the records push; the World hold test therefore needs the check to stop the landing first.",
+      "The producer shell hook rejects grep, tail, redirection and `$?`; use the Read and Grep tools instead."
+    ],
+    "desires": [
+      "A way to read the background task output file, or to run a test command with output filtered, would have saved a wait on the full suite."
+    ]
+  }
+}
