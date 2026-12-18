@@ -6266,3 +6266,56 @@ should replace those estimates with its figures.
   an_ordinary_reject_or_a_last_round_revise_reads_the_request_no_second_time`, `cargo test -p athena-cli --test
   job_plan` and `cargo test -p athena-cli --test drain misread`. Not measured: how often a reread reading is
   accepted by the critic.
+
+## D203 · Hades is designed with five cuts, and goes ahead of Athena's self-filed work
+
+- **Case:** Sri's request of 15 December to add Hades, the role for failure and retirement, keeping the bitter lesson
+  (Sutton, 2019) in mind. On 17 December Sri approved five cuts after three independent reviews: every failure adds a
+  refusing rule and nothing removes one; reading rules refuse over labels and keywords; the planner and critic loop
+  takes 44% of spend; a misread verdict ends whole jobs; the queue puts Athena's own work ahead of Sri's. The figures
+  are relayed from those reviews and were not re-measured by this job.
+- **Decision:** `docs/design/hades.md` is the design: Hades's first duty is to propose cuts, with a stated check on
+  the outcome for each. The Hades request goes ahead of Athena's self-filed items. That ordering is prose-only for
+  now: the drain's sort (`crates/athena-cli/src/drain.rs`) has no term for who filed an item. Each cut is built as a
+  later job; no code, refusal rule or queue change is made here.
+- **Alternatives:**
+  - (a) Build the role and all five cuts in one job: too large to review.
+  - (b) Leave retirement to Hestia: the spec (OLY-2-13) gives it its own owner.
+  - (c) Add rules against over-ruling: the pattern the first cut names.
+- **Tradeoff:** Nothing improves until the follow-up jobs land; the design costs one document and keeps the cuts
+  reviewable one at a time.
+- **Reversal cost:** Low; delete the design note and this entry.
+- **Provenance:** Sri's requests of 15 and 17 December and Sutton, "The Bitter Lesson" (13 March 2019), as relayed in
+  job 20261217-162035-bhbx. Read: `docs/design/hestia.md`, `docs/design/job-planning.md`, the OLY-2-13 row of
+  `docs/spec.toml`, `crates/athena-core/src/manage.rs` and the plan-ordering comment in
+  `crates/athena-cli/src/drain.rs`. Ran: `cargo test` and `cargo clippy` on the tree. Not measured: every figure in
+  the design.
+
+## D204 · Hades is its own role: one cut per job over three cut kinds, and it takes the cleanup folded into Hestia
+
+- **Case:** Job 20261217-233453-cq2n (a retry of the Hades design request) never produced a candidate. D129 folded
+  Hades's cleanup into Hestia until rollback work existed or cleanup passed half of Hestia's findings. D203 gave
+  Hades five cuts as its first duty, which one job cannot review or measure.
+- **Decision:** `docs/design/hades.md` is rewritten. Each Hades job makes exactly one cut and cites its evidence.
+  There are three cut kinds: checks and sensors that are unowned, never fire (judged against the full gate list) or
+  are redundant, with overruled gates kept apart from redundant ones; context that changes no outcome; and stuck
+  work (two failed attempts awaiting diagnosis, requests passed over as needing rewording, never-merged pull
+  requests). A short note goes on the owning role's record; Hades never adds a check or context; governance checks
+  (permissions, personal data) are cut only with Sri's approval; rollback and restart recovery are out of scope.
+  Hades owns deletion of Athena's own branches, worktrees and caches, with the allow-list; Hestia keeps finding and
+  reporting them and still does not gate work. `docs/design/hestia.md` is changed to match. The five cuts of D203
+  stay as Sri-approved backlog, each one a Hades job, and the queue-order statement of D203 is unchanged.
+- **Alternatives:**
+  - (a) Keep Hades folded into Hestia: rejected, retirement needs its own approval rule and measure.
+  - (b) Hades gates work: rejected, gating is Artemis's (D127) and Hestia and Hades do not gate.
+  - (c) Five cuts in one job: rejected, too large to review.
+- **Tradeoff:** One more role to maintain and a split of the cleanup; nothing is cut until the build jobs H1 to H6
+  land, and most of the rules are prose-only until then.
+- **Reversal cost:** Low; restore the earlier hestia.md section 6 and mark D204 superseded.
+- **Provenance:** Amends D129 (cleanup folded into Hestia; link added in `docs/decision-links.toml`).
+  Amends D203 where they conflict (the duty of five cuts becomes one cut per job; its queue-order and Sri-approved
+  cuts stand). Read: `docs/design/hestia.md`, `docs/design/hades.md`, `crates/athena-core/src/gate_counts.rs`,
+  `crates/athena-core/src/status.rs`, `crates/athena-core/src/scope_guard.rs`, `crates/athena-core/src/pr.rs`,
+  `crates/athena-core/src/manage.rs`, `crates/athena-cli/src/decisions.rs`, D127, D129, D202 and D203. Ran:
+  `cargo test -p athena-cli decisions` and `cargo test -p xtask --test policy`. Not measured: any figure in the
+  design.

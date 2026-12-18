@@ -1,0 +1,274 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261109-200532-jxq8",
+  "round": 1,
+  "at": "2026-12-17T19:48:32.873880238Z",
+  "invocation_seq": 3,
+  "approach": "In evaluate() in crates/athena-agent/src/policy.rs, the \"Bash\" arm (line 145) first checks `input.get(\"run_in_background\").and_then(Value::as_bool) == Some(true)` and returns a deny that says to run the command in the foreground because the output file of a background run would be outside the working directory. A false, null or absent value, or a non-boolean value, takes the existing check_bash path, and non-Bash tools are untouched. One bullet is added to the module doc of policy.rs, and a new unit test in the same file covers the denial. Each of crates/athena-cap-change/prompts/producer.md and verifier.md gains one new paragraph of exactly 66 bytes: `Background runs are not available; run commands in the foreground.` The producer line raises the computed producer set, so the `budget producer` line of docs/system-facts.md is changed to the value `cargo test -p athena-cli --test budgets` reports. That file is compiled into the planner and critic briefs, and a required test compares it with the computed value, so the edit is one number. CHANGELOG.md gets one entry under [Unreleased] / Changed that names job 20261031-043143-vbee. The problem still exists today: a search of crates/ for run_in_background finds no match, and the only background rule is the shell `&` denial at policy.rs:282.",
+  "decisions": [
+    {
+      "choice": "Deny only when run_in_background is the JSON boolean true, in the Bash arm of evaluate() before check_bash, for every role.",
+      "reason": "The Bash arm (policy.rs:145-151) is the one place every role's Bash call passes, and hooks.rs:67 hands it the hook's tool_input unchanged. check_bash takes only the command string (policy.rs:146), so it cannot see the flag. Checking first gives the precise foreground message even for commands check_bash allows, such as `cargo test` (allowed by the test at policy.rs:1038). Other background-related tools, such as one that reads a background shell's output, already fall into the `other` arm and are denied (policy.rs:155-158), so the Bash flag is the only open path. A false, null or absent flag, or a non-boolean value, leaves behavior unchanged, as criterion 4 requires.",
+      "rejected": [
+        {
+          "option": "Also deny the string \"true\" or any non-null value",
+          "why": "The request names a call that sets the flag, and Claude Code sends a boolean. Widening the match is unrequested behavior."
+        },
+        {
+          "option": "Allow Read of Claude Code task output files outside the working directory",
+          "why": "Listed out of scope. It would weaken the confinement that confine() enforces for Read, Grep and Glob (policy.rs:97-128)."
+        },
+        {
+          "option": "Put the check inside check_bash",
+          "why": "check_bash has no access to the input object, and changing its signature would touch its single call site for no gain."
+        }
+      ]
+    },
+    {
+      "choice": "The exact line in both prompt files is `Background runs are not available; run commands in the foreground.` (66 bytes), added as a new final paragraph.",
+      "reason": "The set size is ⌈bytes/3⌉ (crates/athena-context/src/lib.rs, BudgetSet). A paragraph adds 66 + 2 separator bytes, at most 23 tokens. The reading gives the change verifier.md 59 tokens of headroom, so the change verifier set is 1241 and 1241 + 23 = 1264, the study verifier maximum recorded at docs/system-facts.md:27. The budgets.rs:60 comparison is a strict `>`, so the verifier maximum and its facts line stay 1264. This corrects the earlier plan, whose example line was 71 bytes and broke its own 66-byte bound. check_verifier_prompt (verify.rs:1471) splits clauses on `;` and `.`. The clauses here are `Background runs are not available` (it has the negator `not`, so verify.rs:1475 skips it) and `run commands in the foreground`. The second has none of the forbidden word groups of D43, D63 or D115 (verify.rs:1380-1421), so shipped_verifier_prompts_have_no_verdict_rule_conflict (verify.rs:3753) holds.",
+      "rejected": [
+        {
+          "option": "Reuse the 71-byte wording `...run every command in the foreground.`",
+          "why": "At 71 bytes plus 2 separator bytes it can add 25 tokens, which can push the change verifier to 1266 and change the recorded verifier maximum."
+        }
+      ]
+    },
+    {
+      "choice": "Edit one line of docs/system-facts.md, the `budget producer: 1043 of 1200` line, to the value the budgets test reports (about 1065 or 1066). This answers finding 2.",
+      "reason": "The edit is forced by a required check, not chosen. docs/system-facts.md is compiled in as SYSTEM_FACTS (crates/athena-context/src/briefs.rs:1643). system_facts_budgets_match_computed (crates/athena-cli/tests/budgets.rs:125-129) compares its `- budget producer:` line with the size computed from the real capability sections (budgets.rs:42-61, through wiring::capabilities()), and fails with `update docs/system-facts.md` (budgets.rs:109-114). The change producer set is the producer maximum: the reading gives 157 tokens of headroom, 1200 - 157 = 1043, which equals the recorded line. Criterion 3 adds bytes to that file, so the computed value must rise by about 22 tokens. Criterion 6 requires `cargo test` to pass, and criterion 4 names the budget tests, so the facts line has to move with the prompt line. The file is not governance: it is not athena.toml, defaults.toml, setup.sh, a workflow or a tool or lint config (admission.rs:294-313 gives only a Minor finding for a non-governance file outside the deliverables). The edit changes a number and keeps the line length. briefs.rs:3789 requires SYSTEM_FACTS.len() < 6_000, which still holds. Only the producer line is edited; the verifier, planner, critic and reader lines are expected to stay (see dependents).",
+      "rejected": [
+        {
+          "option": "Skip the facts edit and leave the budgets test failing",
+          "why": "cargo test is a required check, so the job could not pass."
+        },
+        {
+          "option": "Add no producer line, or shorten existing producer.md text to keep the total at 1043",
+          "why": "The first breaks criterion 3. The second rewrites unrelated guidance in a prompt file, which widens scope more than a one-number edit. The slack of ⌈bytes/3⌉ is at most 2 bytes, so no real line fits in it."
+        },
+        {
+          "option": "Put the producer line in briefs.rs or a shared frame instead of producer.md",
+          "why": "That is another file outside the deliverables, and it would change the shared budget sets of both capabilities and the study producer's size too."
+        },
+        {
+          "option": "Ask the user whether the one-line facts edit may touch a file outside the deliverables",
+          "why": "The code answers it: the test forces the edit. Athena already treats a non-listed non-governance file as a Minor finding, and the plan names the file and its reason."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed Bash arm. Role and Decision are unchanged. (1) The snapshot root cannot be canonicalized: deny `the snapshot directory is missing` at policy.rs:93, before the arm, unchanged. (2) run_in_background is true: the new check returns Deny, hooks.rs:67 returns it, hook_output (policy.rs:68-81) writes the `Athena policy: ...` JSON, hooks.rs:74-77 prints it and returns 0, and Claude Code reads permissionDecision deny and shows the model the reason. (3) The flag is false, null, absent or not a boolean: the existing path runs, and check_bash (policy.rs:146-149) gives NoObjection or deny as before. (4) The flag is true and the command is missing: the new check runs first, so the foreground message is returned and not the `a Bash call without a command` deny at policy.rs:150. (5) tool_input is Null (hooks.rs:62-65 when the key is missing): `Value::Null.get` is None, so the arm reaches policy.rs:150 as before. (6) Error and interrupt exits do not exist: evaluate() is a synchronous pure function with no I/O except canonicalize at line 91.",
+      "reason": "This lists every exit of the changed arm, with the file:line that handles it and the code that reads the result next (hooks.rs:74 and Claude Code's permission decision). No state or record is written by any exit.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-agent/src/policy.rs",
+      "action": "modify",
+      "purpose": "Deny a Bash call whose run_in_background is true, in the Bash arm of evaluate(). Add a bullet to the module doc and a unit test in the tests module.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cap-change/prompts/producer.md",
+      "action": "modify",
+      "purpose": "Add one new final paragraph: `Background runs are not available; run commands in the foreground.`",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cap-change/prompts/verifier.md",
+      "action": "modify",
+      "purpose": "Add the same one-line paragraph at the end.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one entry under [Unreleased] / Changed that names job 20261031-043143-vbee as the evidence, with the denial, the two brief lines, the one-line facts edit and the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "purpose": "Change the `- budget producer: 1043 of 1200` line to the value the budgets test computes after the producer line is added. It is not a listed deliverable; a required test forces the edit (decision 3).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-agent/src/policy.rs, add a bullet to the module doc (after line 8) saying that a Bash call that sets `run_in_background` is denied, because its output file would be outside the working directory. In the \"Bash\" arm of evaluate() (line 145), before the command match, add: `if input.get(\"run_in_background\").and_then(Value::as_bool) == Some(true) { return deny(\"run the command in the foreground: a background run writes its output file outside the working directory, where it cannot be read back\"); }`. Keep the rest of the arm as it is.",
+    "In the tests module of policy.rs, after listed_git_and_cargo_commands_are_allowed (line 1055), add a test. For role in [Role::Producer, Role::Verifier]: build `policy(role, dir.path())` from `snapshot()`. Assert that evaluate(&p, \"Bash\", &json!({\"command\":\"cargo test\",\"run_in_background\":true}), None) is a Decision::Deny whose text contains `foreground` and `outside the working directory`, and that its hook_output() contains `Athena policy: run the command in the foreground`. Assert that `{command, run_in_background:false}`, `{command, run_in_background:null}` and `{command}` give Decision::NoObjection. Assert that `{run_in_background:true}` with no command is denied with the foreground message. Assert that a Read of src/lib.rs with the key set to true is NoObjection.",
+    "Append a new final paragraph (a blank line, then the line, then a newline) to crates/athena-cap-change/prompts/producer.md and to verifier.md: `Background runs are not available; run commands in the foreground.` Keep the line at 66 bytes and keep the file's trailing-newline convention.",
+    "Run `cargo test -p athena-cli --test budgets`. It fails on `budget producer`. Set that line of docs/system-facts.md to the computed value from the failure message, in the form `- budget producer: <size> of 1200`. Change `budget verifier` only if the test reports a different value. Run the test again until it passes. Change no other line of the file.",
+    "Insert one bullet at the top of the [Unreleased] / Changed list in CHANGELOG.md (CHANGELOG.md:20-22). It gives the request (Bash calls with run_in_background are denied in the PreToolUse policy), the root cause (producers started commands in the background and were denied Read on the task output file outside the working directory; the request reports 30 producer invocations, and job 20261031-043143-vbee made no change because of it), the fix (the check in the Bash arm of evaluate() in crates/athena-agent/src/policy.rs, and one line each in the change producer and verifier prompt files), the one-number edit of the `budget producer` line of docs/system-facts.md, the limits (the denial applies to every role, and only the boolean true is denied) and the tests. State that no reading or refusal rule is added. Do not use the phrases `3 of the 3 cited jobs` or `20261017-173508-0wtc by no check`.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-agent`, `cargo test -p athena-context`, `cargo test -p athena-cli --test budgets` and `cargo test -p athena-core verify`. Fix any failure at its cause, and do not loosen a budget."
+  ],
+  "risks": [
+    {
+      "risk": "The verifier line could push the change verifier set above the study verifier set and change the recorded verifier maximum.",
+      "mitigation": "The line is 66 bytes, a paragraph adds at most 68 bytes, and that is at most 23 tokens. 1241 + 23 = 1264, which equals the study maximum and does not exceed it. If the computed value still differs, run `cargo test -p athena-cli --test budgets` and set both facts lines to the values it reports. The budgets 1200 and 1300 are not touched."
+    },
+    {
+      "risk": "The docs/system-facts.md edit is outside the stated file list, and criterion 5 says only the deliverables and CHANGELOG.md change.",
+      "mitigation": "The facts edit is one number on one line, the file is not governance, the edit is forced by a required test, and the plan names the file, its reason and criterion 5's exception explicitly. The producer must not change any other line of the file."
+    },
+    {
+      "risk": "The exact producer figure depends on separators in compose and on the file's byte count, which cannot be computed by reading alone.",
+      "mitigation": "Step 4 reads the exact figure from the failure message of `cargo test -p athena-cli --test budgets` and does not guess it. The value is about 22 to 23 tokens above 1043, well under 1200."
+    },
+    {
+      "risk": "An agent could still try the flag and lose a turn on the denial.",
+      "mitigation": "The deny message gives the reason, and both briefs say up front that background runs are not available. Background-output tools are already denied by the `other` arm (policy.rs:155-158)."
+    },
+    {
+      "risk": "The evidence figure (30 producer invocations, job 20261031-043143-vbee) comes from the request, and no code or record here shows it.",
+      "mitigation": "The CHANGELOG bullet states the 30 invocations as reported in the request and does not claim a count made by this plan. Run `cargo test -p athena-core --test refusal_corpus` if the CHANGELOG edit could touch a phrase those tests check."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "evaluate() Bash arm denial of run_in_background true",
+      "dependent": "crates/athena-cli/src/hooks.rs:67 pre_tool_use, reached from crates/athena-cli/src/main.rs:1317",
+      "kind": "code",
+      "test": "cargo test -p athena-agent policy",
+      "reason": "It passes the hook's tool_input to evaluate() (hooks.rs:62-67) and prints hook_output (hooks.rs:74-77). A deny reaches Claude Code in the standard `Athena policy: ...` form. A missing tool_input becomes Null and takes the unchanged `without a command` path (policy.rs:150)."
+    },
+    {
+      "name": "evaluate() Bash arm denial of run_in_background true",
+      "dependent": "crates/athena-core/src/admission.rs:227 plan_findings",
+      "kind": "code",
+      "test": null,
+      "reason": "It calls evaluate(verifier, \"Bash\", &json!({\"command\": d.command}), None) to check that a demonstration command is allowed. It never sets run_in_background, so its outcome is unchanged. The flag is not available to a plan's demonstrations."
+    },
+    {
+      "name": "evaluate() Bash arm denial of run_in_background true",
+      "dependent": "crates/athena-core/src/run/records_criteria.rs:523 (calls evaluate with the \"Read\" tool)",
+      "kind": "code",
+      "test": "cargo test -p athena-agent policy",
+      "reason": "It evaluates a Read input only, and the new check is inside the \"Bash\" arm, so it cannot be reached. The new test asserts that a Read carrying the key is NoObjection."
+    },
+    {
+      "name": "policy::evaluate name",
+      "dependent": "Other `evaluate` hits of the callers list: host_rules.rs:59 and :104, introspect.rs:1412, jev.rs:258, watcher.rs:286",
+      "kind": "code",
+      "test": null,
+      "reason": "They are false hits of the textual search. host_rules.rs:104 defines its own `evaluate(reply: &str)`, introspect.rs:1412 calls `jev.evaluate`, and watcher.rs:286 defines its own. None calls athena_agent::policy::evaluate. I read these in a Grep of `evaluate(` across crates/ and xtask/."
+    },
+    {
+      "name": "Bash tool grant and the role command lists",
+      "dependent": "Role tool grants: allowed_tool_rules in policy.rs:959 and its caller crates/athena-core/src/reading.rs:460, and athena.toml",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Nothing in them changes. The hook denial wins over a permission rule that would allow the call (policy.rs:23-24, E4), so the grant need not change. The plan edits no config, workflow or defaults file."
+    },
+    {
+      "name": "producer prompt-set size (budget producer line)",
+      "dependent": "crates/athena-cli/tests/budgets.rs:125 system_facts_budgets_match_computed, with docs/system-facts.md:26 (`budget producer`)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": null
+    },
+    {
+      "name": "verifier, planner, critic and reader set sizes",
+      "dependent": "docs/system-facts.md lines 27-29 (budget verifier 1264, planner 1188, critic 1202) and the reader line, read by budgets.rs:62-71 and :34-39",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "The verifier line stays 1264: the change verifier set is 1241 and the line adds at most 23 tokens, and the strict `>` at budgets.rs:60 keeps the study set as the recorded maximum. The planner and critic sets are built from CONTRACT and their frames only (budgets.rs:62-71), and the reader set from the defaults and the catalog (budgets.rs:34-39). None of them reads a capability prompt file. If the verifier figure differs, the producer sets both lines from the budgets failure message."
+    },
+    {
+      "name": "docs/system-facts.md text",
+      "dependent": "crates/athena-context/src/briefs.rs:1643-1647 and tests at :3737-3797 (SYSTEM_FACTS in the planner and critic briefs, length bound 6000)",
+      "kind": "code",
+      "test": "cargo test -p athena-context",
+      "reason": "The edit replaces digits with digits on one line, so the length and the structure are unchanged, and the briefs include the file whole by include_str. xtask/tests/policy.rs:1104 only requires that the file be named as compiled in, which a content edit does not change."
+    },
+    {
+      "name": "change verifier.md text",
+      "dependent": "crates/athena-core/src/verify.rs:3753 shipped_verifier_prompts_have_no_verdict_rule_conflict, over crates/athena-cap-change/prompts/verifier.md (verify.rs:3733)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core verify",
+      "reason": null
+    },
+    {
+      "name": "verifier.md headroom figure",
+      "dependent": "crates/athena-core/src/run_pin_tests.rs:1701 the_reading_brief_names_the_token_headroom_per_prompt_file",
+      "kind": "code",
+      "test": null,
+      "reason": "This corrects the earlier plan. The test uses the stand-in sections CHANGE_PRODUCER and CHANGE_VERIFIER, whose text is `stand-in change ... section` (run_pin_tests.rs:1651-1660, 1724-1729), and not the files on disk, so no edit to the prompt files can change it."
+    },
+    {
+      "name": "prompt file text of the capability prompts",
+      "dependent": "crates/athena-context/src/lib.rs:445 headroom_file_paths_name_the_file_each_component_is_built_from, and lib.rs:815-822 (sections must not contain `agent-reference`)",
+      "kind": "code",
+      "test": "cargo test -p athena-context",
+      "reason": "The first compares the on-disk file with the include_str text of the same file, so it holds for any edit. The new line does not contain `agent-reference`, so the second holds."
+    },
+    {
+      "name": "prompt headroom figures shown to the reader",
+      "dependent": "The reader brief's per-file headroom rows, built by athena_context::headroom_rows from wiring::capabilities() (budgets.rs:396-446)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "They are computed from the same files at run time, so the figures follow the edit. The test compares them with computed_rows() on both sides, so no pinned number needs an edit. A search of the code and docs for 157, 59, 1043 and 1241 as pinned figures found only the facts line."
+    },
+    {
+      "name": "CHANGELOG.md text",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:1444-1454, 2103-2124 and other tests that read CHANGELOG.md with include_str and `contains`",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": "They look for fixed phrases and job ids with contains, and a few negative checks (`3 of the 3 cited jobs`, `20261017-173508-0wtc by no check`). A new bullet added at the top of Changed removes none of them, and the new text avoids those two phrases. The plan adds no reading, refusal or matching rule, so no refusal_corpus case maps to it; the input forms of the new rule are mapped to the policy unit test cases in demonstration 2."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of the Bash arm of evaluate().",
+      "command": "git diff -- crates/athena-agent/src/policy.rs",
+      "observes": "The arm tests `input.get(\"run_in_background\").and_then(Value::as_bool) == Some(true)` before the command match and returns deny(...). The message names the foreground and says the output file would be outside the working directory. The module doc gains one bullet about it.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "The new test, in the tests module of policy.rs, loops over Role::Producer and Role::Verifier. It builds the policy with policy(role, dir.path()) and calls evaluate() with `{command:'cargo test', run_in_background:true}`. It asserts a Decision::Deny whose text contains `foreground` and `outside the working directory`, and that hook_output() carries the text after `Athena policy: `. It then asserts NoObjection for the same command with run_in_background false, null and absent. It asserts that `{run_in_background:true}` without a command still gets the foreground message. It asserts that a Read of src/lib.rs carrying the key is NoObjection.",
+      "command": "cargo test -p athena-agent policy",
+      "observes": "The new test passes with the existing policy tests, and the output names the new test.",
+      "fails_without": "Without the new check, a Bash call with run_in_background true and command `cargo test` returns NoObjection, because check_bash allows `cargo test` (the existing test at policy.rs:1038 shows it). The new test's Deny assertion then fails. If the check denied on the key's presence and not on the value true, the new assertions for false and null fail.",
+      "seam": "Production entry point: evaluate(&Policy, tool, &Value, None) at policy.rs:90, called with the tool name \"Bash\". Preconditions: the policy root is a real directory, because evaluate() canonicalizes it at line 91. Fixture: the tests-module helpers policy(role, root) (policy.rs:992), snapshot() (policy.rs:1029, which makes a tempdir with src/lib.rs and .git) and `use serde_json::json` (policy.rs:990), injected by passing dir.path() and building the input inline with json!, because bash() at policy.rs:1025 takes only a command string. No fake is used, and no logic under test sits in a double. All of these exist today, and no step adds a seam."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff of the two prompt files.",
+      "command": "git diff -- crates/athena-cap-change/prompts/producer.md crates/athena-cap-change/prompts/verifier.md",
+      "observes": "Each file gains exactly one added paragraph, `Background runs are not available; run commands in the foreground.`, and no other line changes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Run the athena-agent tests, which hold the existing policy tests. Then run `cargo test -p athena-context` (prompt and headroom unit tests, including lib.rs:445 and the no-`agent-reference` check at lib.rs:821). Then run `cargo test -p athena-cli --test budgets` (the budgets and system-facts tests). Then run `cargo test -p athena-core verify` (shipped_verifier_prompts_have_no_verdict_rule_conflict). The producer reads the exact producer figure from the budgets failure message and does not guess it.",
+      "command": "cargo test -p athena-agent",
+      "observes": "All pass. The existing policy tests pass unchanged: no existing test input carries the flag. The budgets test confirms the edited `budget producer` line equals the computed value, and the other budget lines are unchanged.",
+      "fails_without": "If the new check fired for every Bash call, or was placed so that it returned before the command match for every input, listed_git_and_cargo_commands_are_allowed (policy.rs:1038) and the other allow tests fail. If the producer line were added to producer.md without the facts edit, system_facts_budgets_match_computed (budgets.rs:125) fails and names the producer set. If the verifier line passed 1264 tokens, the same test fails and names the verifier set.",
+      "seam": "Production entry points: evaluate() at policy.rs:90, driven by the existing helper bash(policy, command) (policy.rs:1025) over snapshot() and policy() with real tempdirs. Budget side: check_system_facts(SYSTEM_FACTS, &computed_rows()) in crates/athena-cli/tests/budgets.rs:84 and :21, where computed_rows() composes the real capability sections through athena_cli::wiring::capabilities(). Those sections are include_str of the two edited prompt files (crates/athena-cap-change/src/lib.rs:21,26), and SYSTEM_FACTS is include_str of docs/system-facts.md (briefs.rs:1643). Fixtures: tempdir snapshots and the real files, injected by the test code itself. No fake or double is involved. The seams exist today, and no plan step adds one."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff stat and the CHANGELOG.md hunk.",
+      "command": "git diff --stat",
+      "observes": "CHANGELOG.md has one new bullet under [Unreleased] / Changed that names job 20261031-043143-vbee, says the 30 producer invocations are as the request reports them, and does not contain the negated phrases that refusal_corpus.rs:1454 and :2124 forbid. The changed files are policy.rs, the two prompt files, CHANGELOG.md and docs/system-facts.md. The last is a one-number change that cargo test forces (decision 3) and is the single exception to `only the deliverables and CHANGELOG.md`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Cite Athena's recorded fmt, clippy and test results for the final tree. If a record is missing, run `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` directly. The verifier does not rerun the full cargo test.",
+      "command": "cargo fmt --all --check",
+      "observes": "The recorded fmt, clippy and test checks each show a pass on the final tree.",
+      "fails_without": "A badly formatted test, or a clippy warning in the new check or test, makes the recorded fmt or clippy check fail. A stale `budget producer` line makes the recorded test check fail.",
+      "seam": "Production entry points: the three checks Athena runs on the final candidate tree (`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`), listed under 'Checks Athena will run on the result'. The fixture is the candidate tree and Athena's recorded results for it, injected by Athena. It exists today, and no step adds it."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "adbf67bc6c5d8b574b78e52ab446d26e39b25226cdf4a5aeb7155c50a795b0ff"
+}
