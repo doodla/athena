@@ -1135,6 +1135,53 @@ fn a_second_retry_of_an_interrupted_job_is_refused_naming_the_first() {
 }
 
 #[test]
+fn a_queued_retry_of_an_interrupted_job_is_listed_once_and_a_second_is_refused() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let listed = athena_core::steward::interrupted_work(&records, &|_| false);
+    assert!(listed.iter().any(|w| w.job.as_str() == job), "{listed:?}");
+    let reads = model.briefs.lock().unwrap().len();
+
+    let (queued, _, _) = athena.queue_retry(&job, &Lines::default()).unwrap();
+    let queued = queued.to_string();
+
+    // The retry is recorded as a queued job and nothing was read.
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let record = &records.jobs[queued.as_str()];
+    assert_eq!(record.state(), JobState::Queued);
+    assert_eq!(
+        record.request.as_ref().unwrap().text,
+        format!("try again on {job}")
+    );
+    assert_eq!(
+        model.briefs.lock().unwrap().len(),
+        reads,
+        "no reader was called"
+    );
+    // The interrupted job is no longer listed for the drain, and the queued retry is.
+    let listed = athena_core::steward::interrupted_work(&records, &|_| false);
+    assert!(!listed.iter().any(|w| w.job.as_str() == job), "{listed:?}");
+    let queued_work = athena_core::steward::queued_work(&records);
+    assert!(
+        queued_work.iter().any(|w| w.job.as_str() == queued),
+        "{queued_work:?}"
+    );
+
+    // A second retry is refused, naming the first, with nothing recorded.
+    let before = fx.head();
+    let error = athena
+        .queue_retry(&job, &Lines::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&queued), "{error}");
+    assert!(error.contains("already retried"), "{error}");
+    assert!(error.contains("Nothing was started"), "{error}");
+    assert_eq!(fx.head(), before, "nothing was recorded");
+}
+
+#[test]
 fn status_shows_retried_as_and_no_retry_hint() {
     let model = Model::default();
     let (fx, athena) = setup(&model);

@@ -27,7 +27,9 @@ use std::process::ExitCode;
 struct Cli {
     /// Run a job (or the drain) in this process and wait for it, as a command that runs a job did before it
     /// started a detached worker. Without it, `go`, `ask --yes`, `retry --yes`, `accept-proposal --yes`,
-    /// `approve-work --yes` and `drain` start a worker in its own session and return at once.
+    /// `approve-work --yes` and `drain` start a worker in its own session and return at once. `ask --yes` and
+    /// `retry --yes` record the request first and the worker reads and runs it; the work of a foreground
+    /// command ends with its launcher, and `athena retry <job>` or `athena drain` resumes it.
     #[arg(long, global = true)]
     foreground: bool,
     #[command(subcommand)]
@@ -41,7 +43,8 @@ enum Command {
         /// The request, in a line or two.
         #[arg(required = true, num_args = 1..)]
         request: Vec<String>,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt: the request is recorded as a queued job, and a detached worker
+        /// reads and runs it (the reading is in the worker's log; its acceptance stays unresolved).
         #[arg(long, conflicts_with = "later")]
         yes: bool,
         /// Only record the request, to be read and run later with `athena go`; no model is called.
@@ -58,7 +61,8 @@ enum Command {
     /// gone, or the branch no longer holds its base).
     Retry {
         job: String,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt: the retry is recorded as a queued job, and a detached worker
+        /// reads and runs it (the reading is in the worker's log; its acceptance stays unresolved).
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -1028,6 +1032,20 @@ fn start_worker(
     wall_time: &athena_data::records::Quantiles,
     accepted_by: AcceptedBy,
 ) -> Result<u8> {
+    let (pid, log) = spawn_job_worker(athena, id, accepted_by)?;
+    eprintln!("{}", display::run_notice(id.as_str(), pid, &log, wall_time));
+    println!("worker pid {pid} · job {id} · log {}", log.display());
+    Ok(0)
+}
+
+/// Starts `athena go <id>` in a detached worker (its own session, its output in the state directory's worker
+/// log) carrying `accepted_by`, and returns the worker's pid and log. The two refusals `go` makes first are
+/// made here too, so they still show at once with exit 1.
+fn spawn_job_worker(
+    athena: &Athena,
+    id: &athena_data::JobId,
+    accepted_by: AcceptedBy,
+) -> Result<(u32, PathBuf)> {
     athena.refuse_if_stopped()?;
     if athena.state.job_lock_held(id) {
         anyhow::bail!("job {id} is already running in another athena process");
@@ -1048,17 +1066,79 @@ fn start_worker(
         &log,
         (commands::WORKER_ENV, commands::worker_value(accepted_by)),
     )?;
-    eprintln!("{}", display::run_notice(id.as_str(), pid, &log, wall_time));
+    Ok((pid, log))
+}
+
+/// Hands the queued job `id` (a request already recorded, nothing read) to a detached worker that reads it and
+/// then runs it, and returns at once. The job record exists before the worker starts, so a launcher that ends
+/// now, or a worker that dies in its reading, leaves a queued job that `athena go`, `athena status` and a drain
+/// all find. A failure to start the worker names the job and how to carry it out.
+fn start_queued_worker(athena: &Athena, id: &athena_data::JobId) -> Result<u8> {
+    let (pid, log) = spawn_job_worker(athena, id, AcceptedBy::Flag).map_err(|e| {
+        e.context(format!(
+            "the request is recorded as job {id}, but its worker did not start; `athena go {id}` or `athena drain` carries it out"
+        ))
+    })?;
+    eprintln!("{}", display::queued_run_notice(id.as_str(), pid, &log));
     println!("worker pid {pid} · job {id} · log {}", log.display());
     Ok(0)
 }
 
+/// The detach decision for a command that reads a request and then runs it (`ask --yes`, `retry --yes`), made
+/// BEFORE anything is read, so the reading is not tied to the launcher either. When it says detach, `queue`
+/// records the request as a queued job (and makes the refusals `ask` makes first), then a detached worker
+/// reads and runs it, and `Some(0)` is returned. Otherwise the command reads in this process, and says first
+/// that the work ends with its launcher; `None` is returned.
+fn detach_queued(
+    athena: &Athena,
+    yes: bool,
+    json: bool,
+    queue: impl FnOnce() -> Result<athena_data::JobId>,
+) -> Result<Option<u8>> {
+    if !yes {
+        return Ok(None);
+    }
+    let worker = commands::worker();
+    if commands::detach_wanted(
+        commands::foreground(),
+        json,
+        worker.is_some(),
+        athena_agent::nested_marker().is_some(),
+        commands::scratch_dir_set(),
+    ) {
+        let id = queue()?;
+        return start_queued_worker(athena, &id).map(Some);
+    }
+    if worker.is_none() {
+        eprintln!("{}", display::reading_foreground_notice());
+    }
+    Ok(None)
+}
+
+/// Whether `job` is a queued request: recorded, with nothing read yet. Any failure gives false.
+fn queued_job(athena: &Athena, job: &str) -> bool {
+    let Ok(head) = athena.head() else {
+        return false;
+    };
+    let Ok(records) = Records::load(&athena.git, &head) else {
+        return false;
+    };
+    records
+        .resolve(job)
+        .ok()
+        .and_then(|id| records.jobs.get(id.as_str()))
+        .is_some_and(|record| record.state() == JobState::Queued)
+}
+
 /// Every command that runs a job comes through here (`go`, and `ask`, `retry`, `accept-proposal` and
 /// `approve-work` with `--yes`, and the Enter prompt). A proposed job is handed to a detached worker, so its
-/// lifetime is not the caller's; `--foreground`, `--json` and a worker itself run it in this process.
+/// lifetime is not the caller's; `--foreground`, `--json` and a worker itself run it in this process. A flag
+/// worker given a queued job (`ask --yes` and `retry --yes` record the request first) reads it and, when the
+/// reading has a capability, runs it in the same process: the reading and the run are one tracked worker.
 fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool) -> Result<u8> {
     let worker = commands::worker();
     let accepted_by = worker.unwrap_or(accepted_by);
+    let unread = worker == Some(AcceptedBy::Flag) && queued_job(athena, job);
     if let Some((id, wall_time)) = proposed_run(athena, job) {
         if commands::detach_wanted(
             commands::foreground(),
@@ -1079,6 +1159,13 @@ fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool
     }
     match athena.go(job, accepted_by, &Terminal)? {
         GoResult::Reread(p) => {
+            if unread && !json && p.reading.as_ref().is_some_and(|r| r.capability.is_some()) {
+                print!(
+                    "{}",
+                    display::reading(p.job.as_str(), p.reading.as_ref().expect("checked"), false)
+                );
+                return go_and_report(athena, p.job.as_str(), accepted_by, json);
+            }
             if json {
                 print_json(&proposal_json(&p))?;
             } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
