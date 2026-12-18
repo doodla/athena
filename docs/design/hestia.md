@@ -1,9 +1,10 @@
-# Hestia: the continuity role, with Hades's cleanup folded in
+# Hestia: the continuity role
 
 Status: accepted design. Job 1 of section 9 (the sweep skeleton) is built in `crates/athena-core/src/hestia.rs`;
 the checks and later jobs are not. Section 13 (recurring duties) is built too: the drain start and the landing hook
 now run the duties that are due, as well as the explicit command. Decision: D129 in
-[`docs/decisions.md`](../decisions.md), status accepted.
+[`docs/decisions.md`](../decisions.md), status accepted, amended by D206: Hades is its own role
+([`hades.md`](hades.md)) and Hestia no longer carries its cleanup.
 Readers: Sri, the brain, and the producers who will build the jobs in section 9.
 
 ## 1. What this is
@@ -12,15 +13,17 @@ BRIEF.md names Hestia in its pantheon table (`BRIEF.md:604`): "Continuity: maint
 operational health, and long-term quality". It names Hades on `BRIEF.md:606`: "Failure and retirement: manages
 rollback, abandonment, cleanup, deprecation, and safe termination". The addendum of 2026-10-25
 (`BRIEF.md:1058-1061`) asks for "something that sanity checks the system and keeps everything neat and clean".
-Its relay note points to Hestia, "with Hades's cleanup folded in until evidence calls for a separate role".
+Its relay note pointed to Hestia, "with Hades's cleanup folded in until evidence calls for a separate role". D206
+is that call: Hades is a separate role, designed in [`hades.md`](hades.md).
 
 In plain terms: Hestia is a periodic sweep. It looks for things that have gone stale, piled up or been
 forgotten, and either opens a small fix job or reports a work item. It is a sweep, not a gate: D127 says Hestia
 does not gate work ([`scope-guard.md`](scope-guard.md) section 2 and line 35), and nothing in this design lets a
 finding block a job.
 
-Hades here means only the cleanup half: removing what Athena itself made and no longer needs (branches,
-worktrees, caches). Rollback and deprecation have no workload yet and are out of scope.
+Retirement is not Hestia's. Cutting a check, a piece of context or stuck work belongs to Hades
+([`hades.md`](hades.md), section 8, "Boundary"). Hestia only reports leftover branches, worktrees and caches
+(row 2); she deletes nothing, and who owns deletion is stated in `hades.md` section 8.
 
 ## 2. The eight failures
 
@@ -32,7 +35,7 @@ output is only a report.
 | # | Failure (plain terms) | Check | Code or model | Cadence | Fix or report |
 |---|---|---|---|---|---|
 | 1 | Queued requests already done or superseded (the request cites 49 open requests, many done or superseded) | Code lists open requests older than 7 days (estimate) and the jobs and commits that name the same files or request text; a model then reads each candidate pair and says done, superseded or still open, with the quote it relied on | Code finds candidates; model judges | Weekly (estimate) and on each queue drain | Report. A work item per request, naming the evidence. Closing a request is Sri's or the brain's call, never Hestia's |
-| 2 | Leftover branches, worktrees and build caches. On 2026-10-23 a cache filled the disk (as stated in the request) | Code: list branches and worktrees under Athena's own prefixes and paths; mark each merged (its tip is in the main branch) or not; sum build-cache and job-directory bytes against the free space on the volume; flag a cache above a size limit or a disk above a usage limit | Code | Every drain, and a cheap free-space check before each job starts (estimate: limit 80% disk used, cache limit 20 GB; both to be tuned) | Fix when provably Athena's own and merged or unreferenced: a small job deletes it. Otherwise report. A disk above the limit is reported at once as a work item with the largest directories listed |
+| 2 | Leftover branches, worktrees and build caches. On 2026-10-23 a cache filled the disk (as stated in the request) | Code: list branches and worktrees under Athena's own prefixes and paths; mark each merged (its tip is in the main branch) or not; sum build-cache and job-directory bytes against the free space on the volume; flag a cache above a size limit or a disk above a usage limit | Code | Every drain, and a cheap free-space check before each job starts (estimate: limit 80% disk used, cache limit 20 GB; both to be tuned) | Report only. A work item names each leftover, whether it is merged, and its bytes. A disk above the limit is reported at once as a work item with the largest directories listed. Deleting is not Hestia's (`hades.md` section 8) |
 | 3 | Checkpoints never pushed | Code: for each Athena-owned local branch or tag that holds a checkpoint, compare with the remote and list those with no remote copy and an age above 1 day (estimate) | Code | Every drain | Fix: push is not done by Hestia directly; she opens a small job that pushes, since pushing changes shared state. If the push is refused, report |
 | 4 | Installed binary older than its source | Code: compare the build time or embedded commit of the installed `athena` with the commit at the repository's main branch; flag when the source is newer by any code change under `crates/` | Code | Every drain and at the start of each sweep | Report with the one command to rebuild and install. Replacing the running binary is not done by a sweep |
 | 5 | Prompt budgets nearly full | Code: compute each role's prompt size against its budget (the same computation the budget test uses, `system_facts_budgets_match_computed`) and flag any role above 90% (estimate) | Code | Every drain, and in CI-time tests as now | Report a work item naming the role, bytes used and bytes left. Trimming a prompt changes governance-adjacent text, so it is never a silent fix |
@@ -42,12 +45,12 @@ output is only a report.
 
 Rules that apply to every row:
 
-- **Provably Athena's own.** Hestia deletes only branches, worktrees and caches whose name or path matches
-  Athena's own pattern and which are merged into the main branch or have no job record still open. Anything
-  else, including anything ambiguous, is reported. Mechanism: the delete job's code takes an allow-list
-  pattern and refuses a path outside it (build job 2). Until that exists this rule is prose only.
+- **Provably Athena's own.** Hestia lists as a leftover only a branch, worktree or cache whose name or path
+  matches Athena's own pattern and which is merged into the main branch or has no job record still open.
+  Anything else, including anything ambiguous, is not listed as deletable. Mechanism: the check takes an
+  allow-list pattern and never marks a path outside it (build job 2). Until that exists this rule is prose only.
 - **Small jobs, not direct edits.** A fix is a normal job through the change pipeline, so it is verified and
-  reviewed like any other change. Hestia never edits a file or deletes a ref itself.
+  reviewed like any other change. Hestia never edits a file, deletes a file or deletes a ref itself.
 - **Empty findings.** A sweep that finds nothing writes the list of checks that ran, what each looked at (counts
   of branches, requests, docs examined) and any check that was skipped. "No findings" alone is never counted as
   success. A check that could not run (no network for the push comparison, say) is itself a finding.
@@ -79,7 +82,7 @@ All figures in this section are estimates. None is measured; the first month of 
 
 Sweeps run is activity, not outcome. The measures are:
 
-- **Resolved problems:** findings that ended in a closed request, a deleted branch, a pushed checkpoint, a
+- **Resolved problems:** findings that ended in a closed request, a branch no longer listed as a leftover, a pushed checkpoint, a
   rebuilt binary, a trimmed prompt or a corrected doc, counted per week.
 - **Time from appearance to resolution:** the age of each finding when it was resolved, from the first sweep
   that saw it. Open findings are shown with their age, so a pile does not hide.
@@ -93,19 +96,12 @@ Sweeps run is activity, not outcome. The measures are:
 
 All thresholds start as estimates and are reset from the first four weeks of data.
 
-## 6. How Hades's cleanup is folded in, and when it splits out
+## 6. Where retirement lives
 
-Cleanup (row 2, and the deletion half of row 3) is a group of checks inside Hestia called "retire". It has its
-own allow-list and its own line in the measures, so it can be lifted out whole.
-
-It splits into a separate Hades role when either holds:
-
-1. Rollback, abandonment or deprecation work exists that is more than cleanup (for example a failed landing that
-   needs undoing, or a feature to retire with notice); or
-2. Cleanup findings exceed half of all findings over 4 weeks (estimate), which would mean the tidying has
-   outgrown the continuity work and needs its own budget and prompt.
-
-Until then a second role would add a prompt set and a budget for one group of mostly deterministic checks.
+Retirement is Hades's, as its own role ([`hades.md`](hades.md), section 2): one cut per job of an unowned or
+redundant check, of context that changes no outcome, or of stuck work. Hestia's sweep stays a report of what has
+gone stale (row 2 lists leftover branches, worktrees and caches and deletes none). D206 settles this and amends
+D129. The earlier plan to fold cleanup into Hestia, with a condition for later separation, is withdrawn.
 
 ## 7. Alternatives considered
 
@@ -113,9 +109,9 @@ Until then a second role would add a prompt set and a budget for one group of mo
    reproducible, and weak at plain facts such as a full cache directory. Rules-first is the shape D127 chose.
 2. **Rules only, no model.** Rejected: code cannot tell whether a queued request is already done or whether a
    doc still means what the code does (rows 1 and 8).
-3. **Separate Hades now.** Rejected for now: no rollback or deprecation workload, so it would be a role with a
-   prompt budget for a few deterministic checks. Split triggers are in section 6. This matches the relay note
-   in `BRIEF.md:1061`.
+3. **Fold Hades's cleanup into Hestia.** Rejected by D206, which replaces the earlier choice of D129: retirement
+   is a cut with evidence, not a sweep finding, and it needs its own owner and one-cut-per-job rule
+   ([`hades.md`](hades.md), section 10). Hestia keeps reporting leftovers and gates nothing.
 4. **Fold into the D127 scope guard (Artemis).** Rejected: D127 and its alternative (b) keep continuity apart
    from throttling work; a sweep that tidies and a guard that weighs and pauses work have different timing, owners
    and failure costs.
@@ -157,7 +153,7 @@ a check errors yields a finding for it. Depends on: none.
 
 Job 2. **Leftover branches, worktrees and build caches (row 2).**
 Deliverables: the check with the Athena-owned allow-list, merged detection, byte sums and disk-usage limits.
-Reports only; no deletion yet.
+Reports only; Hestia never deletes.
 Check: tests on a throwaway git repository with merged, unmerged and foreign branches; a foreign path is never
 marked deletable; a cache above the limit is reported. Depends on: 1.
 
@@ -176,12 +172,12 @@ Job 5. **Mechanical doc drift (row 8, code part).**
 Deliverables: link, path, command and count checks over `docs/`.
 Check: a doc naming a missing path or a removed flag is flagged; a correct one is not. Depends on: 1.
 
-Job 6. **Fix-job emission with the delete allow-list (rows 2, 3, 7 and the mechanical part of 8).**
-Deliverables: turn selected findings into small job requests (delete a merged owned branch, push a checkpoint,
-run `athena propose`, fix a renamed path), capped at 5 open at once; a refusal for anything outside the
-allow-list.
-Check: a path outside the allow-list yields a report and no job; the cap holds at 6 findings; the request text
-names the evidence. Depends on: 2, 3, 4, 5.
+Job 6. **Fix-job emission (rows 3, 7 and the mechanical part of 8).**
+Deliverables: turn selected findings into small job requests (push a checkpoint, run `athena propose`, fix a
+renamed path), capped at 5 open at once. No request deletes a branch, worktree or cache: row 2 stays a report
+(D206).
+Check: the cap holds at 6 findings; the request text names the evidence; a row 2 finding yields a report and no
+job. Depends on: 2, 3, 4, 5.
 
 Job 7. **Model check: queued requests done or superseded (row 1).**
 Deliverables: candidate finder (code), a prompt with a small budget, a report with quotes, per-sweep spend cap
@@ -199,11 +195,9 @@ sample of 10 findings with a place to mark each real or false.
 Check: a finding that disappears is counted resolved with its age; a spot check below 80% creates a work item
 for that check. Depends on: 6, 7, 8.
 
-Job 10. **Budget enforcement and the split trigger.**
-Deliverables: weekly and per-sweep caps, the stop rule, and a report of the cleanup share of findings over
-4 weeks against the split trigger.
-Check: a sweep at its cap stops model checks and still runs all code checks; a cleanup share above half shows
-the split notice. Depends on: 7, 9.
+Job 10. **Budget enforcement.**
+Deliverables: weekly and per-sweep caps and the stop rule.
+Check: a sweep at its cap stops model checks and still runs all code checks. Depends on: 7, 9.
 
 ## 10. Open points
 
@@ -212,7 +206,7 @@ the split notice. Depends on: 7, 9.
   built.
 - Every figure in sections 2, 4 and 5 is an estimate; the failures' own figures come from the request and were
   not re-measured.
-- The rules marked "prose only" above (the allow-list before job 6, the never-gates rule) have no code
+- The rules marked "prose only" above (the allow-list before job 2, the never-gates rule) have no code
   enforcement until the named job lands.
 
 ## 11. Error review: causes that repeat across jobs
