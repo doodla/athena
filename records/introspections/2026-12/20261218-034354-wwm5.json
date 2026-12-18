@@ -1,0 +1,38 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261218-034354-wwm5",
+  "at": "2026-12-18T03:43:54.821296736Z",
+  "trigger": "intervention",
+  "job": "20261218-000436-q2fw",
+  "intervention": "20261218-034347-rc72",
+  "class_of_work": "other",
+  "category": "mistake",
+  "what_happened": "The person running Athena ran `athena retry --yes` for job 20261218-000436-q2fw in its own worker while a drain was running. Both used the same build folder. The drain's job waited 48 minutes for it, was then held for lack of a build slot and put back in the queue. The retry's one failing test concerns the build-folder slot, so the overlap may have caused that failure. This is unconfirmed. No job work was judged.",
+  "failure_class": "20261218-034410-8bv6",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "Athena lets a hand-started retry run beside an active drain without checking for it. Both share one build folder and slot, and nothing makes the retry take that slot or wait for it. Athena also has no simple way to queue a retry for the drain to run. The person running Athena therefore used a separate worker as a shortcut, and nothing showed that the two would contend.",
+  "other_causes": [
+    "The retry command runs the whole job directly, and its name does not say it needs the shared build slot.",
+    "The person running Athena had no visible rule that a retry should be queued while a drain runs."
+  ],
+  "open_hypotheses": [
+    "The overlap caused the retry's failing build-folder-slot test. The fields cannot confirm this.",
+    "The retry's test failure may be independent of the overlap."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Add a check to `athena retry` (and other commands that start a job). It should detect a live drain or a held build slot and refuse with a clear message. The message should point to a queue-retry path that the drain consumes. The retry would then never contend with a drain for the build folder.",
+  "proposed_request": "Make `athena retry` safe while a drain is running. Before starting a job, check whether a live drain or another job holds the shared build slot. If so, refuse to run the retry directly and say so plainly. Offer `athena retry --queue`, which puts the retry in the queue with the job's original priority for the running drain to pick up. Acceptance: (1) a retry started while a drain is live does not start a second build in the same folder, and it prints how to queue the retry instead; (2) `athena retry --queue` adds the retry as a queued item with the original priority, and the drain runs it; (3) with no drain running, `athena retry` behaves as before; (4) tests cover the live-drain, queued and no-drain cases, with a test for the build-slot check that does not depend on the machine; (5) add a CHANGELOG.md entry.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.16366730000000002,
+    "input_tokens": 4,
+    "output_tokens": 2393
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
