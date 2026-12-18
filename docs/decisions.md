@@ -6290,3 +6290,24 @@ should replace those estimates with its figures.
   `docs/spec.toml`, `crates/athena-core/src/manage.rs` and the plan-ordering comment in
   `crates/athena-cli/src/drain.rs`. Ran: `cargo test` and `cargo clippy` on the tree. Not measured: every figure in
   the design.
+
+## D204 · Hades and the five cuts work evidence first
+
+- **Case:** Sri's relayed guidance for Hades (job 20261215-091445-50y0) and the five-cuts request (job
+  20261217-162035-bhbx): "everything needs to track against movement in the system. If something is failing you have
+  to understand why things are failing. Really dig through it without any opinion until you have an opinion and then
+  just store it and see if more evidence comes your way." Sri added: "Evidence based."
+- **Decision:** `docs/design/hades.md` gains a method section: each cut names the movement it should change and its
+  records source; a failure is diagnosed from the records before a cut; no verdict is held early, and a verdict is
+  stored with its evidence; a stored verdict is revisited on new evidence, with the outcome recorded against the
+  movement. D203 stands as it is. D129 stands for Hestia's sweep; only the cleanup duty moves to Hades, so no amended
+  link is needed. The method is prose-only; no code enforces it.
+- **Alternatives:**
+  - (a) Build a mechanism that checks each cut for a named movement: left to a later job.
+  - (b) Leave the guidance out of the design: it would bind nothing.
+- **Tradeoff:** Nothing forces the method until a mechanism exists; it costs a section of prose.
+- **Reversal cost:** Low; remove the section and this entry.
+- **Provenance:** Sri's relayed words above, and jobs 20261215-091445-50y0 (rejected; its findings are addressed or
+  shown not to apply here) and 20261217-162035-bhbx (landed D203 and the design). Read: `docs/design/hades.md`,
+  `docs/design/hestia.md`, `crates/athena-cli/src/main.rs` and `crates/athena-cli/src/drain.rs`. Not measured: every
+  relayed figure.

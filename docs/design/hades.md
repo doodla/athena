@@ -33,6 +33,28 @@ learning. Applied here, a rule written by hand after one failure (a refusal over
 human knowledge; a model reader and a check on the outcome (spend, landing rate) are the general methods. Hades
 therefore asks of each rule: does it still pay for itself in measured outcomes, or can a general method replace it?
 
+## Method: evidence first
+
+Sri's guidance (relayed): everything tracks against movement in the system; when something fails, find out why,
+digging through it without an opinion until the evidence supports one; then store the opinion and watch for more
+evidence. Evidence based. "Movement" here means a measurable change in Athena's records: spend, landing rate,
+refusal counts and queue wait. No new metric is built. This method is prose-only: no code enforces it yet.
+
+1. **Name the movement.** Every cut names the movement it should change (spend, landing rate, refusals or queue
+   wait) and the records source it is read from (for example job records and landing records under `records/`, and
+   the `athena status` report). A cut with no named movement is not proposed.
+2. **Diagnose before cutting.** A failure is diagnosed from the records for why it failed (the job's reviews,
+   refusals and landing record) before any cut is proposed. A cut that rests on a figure with no records source says
+   so and labels the figure an estimate.
+3. **Hold no verdict early.** Until the evidence supports one, Hades states findings and no verdict. Once it does,
+   the verdict is stored with its evidence: the records read, the counts, and what was not measured.
+4. **Revisit on new evidence.** A stored verdict is reopened when new evidence arrives. The later outcome is
+   recorded against the movement the cut was meant to change, whether it moved, did not move, or moved the wrong way.
+
+A "never fires" claim about a rule counts against a complete list of gates: every check in the check config and
+every rule in the admission rule registry. The `gate_counts` figure of gates the verifier overruled is not a measure
+of how much a rule overlaps the verifier, and is not used as one.
+
 ## The five cuts
 
 Every figure below is relayed from Sri's three reviews of 17 December. This job did not re-measure any of them; the
@@ -46,6 +68,8 @@ records snapshot was not recounted.
   have never fired or that refuse more than they catch.
 - Check once built: share of error reviews that propose a cut (now 0 of 657); spend on retries and repeated-failure
   fixes as a share of all spend (now about half).
+- Movement and records: spend and the share of reviews that propose a cut; read from the job records' review and
+  cost entries in the `records/` snapshot.
 
 ### Cut 2: relax reading rules that refuse over labels and keywords
 
@@ -57,12 +81,16 @@ records snapshot was not recounted.
 - Check once built: replay accepted and refused readings through the base and candidate builds; count readings
   refused for label or keyword reasons (now 89-93 and 33-37 for the two named); time a refused request spends
   waiting before it lands.
+- Movement and records: refusals and queue wait; read from the readings and refusal entries in job records, and the
+  replay of accepted readings Athena runs on a code change.
 
 ### Cut 3: shrink the planner and critic loop
 
 - Relayed evidence: 44% of all spend (60% in December) against about 20% for the producer; 77 jobs stopped in
   planning before any code ($215); `athena status` prints a keep-rule breach (planned jobs land 57% against a 64%
   baseline).
+- Movement and records: spend and landing rate; read from job cost entries by stage and the landing records, as
+  `athena status` reports them.
 - Cut: plan less, or skip the critic loop, for small jobs, so more of the money reaches the producer.
 - Check once built: planning share of spend against producer share; jobs stopped in planning; landing rate of
   planned against unplanned jobs in `athena status`.
@@ -75,6 +103,8 @@ records snapshot was not recounted.
   verdict, and let a user's own request go to Sri rather than end. This cut is the review of whether D202 is enough.
 - Check once built: jobs ended by a misread verdict and their spend (now 54 and $114); share of those that land
   after the reread.
+- Movement and records: spend and landing rate; read from the verdict and end reasons in job records and the
+  linked retry jobs of D202.
 
 ### Cut 5: Sri's requests go ahead of Athena's own work
 
@@ -84,6 +114,7 @@ records snapshot was not recounted.
 - Check once built: position in the queue of each request from Sri against the self-filed items; count of
   self-filed items ahead of a request from Sri (now about 158 for Hades); count of high-priority items that are
   self-filed (now 61 of 63).
+- Movement and records: queue wait; read from request and start times in job records and the drain's plan output.
 
 ## Queue order
 
@@ -93,6 +124,13 @@ drain run): dependency, then a `Priority:` line in the request, then higher ladd
 line is read in `crates/athena-core/src/plan.rs`. No term in that order says who filed an item, so a self-filed item
 can outrank a request from Sri. Until a later job adds that term, this ordering is **prose-only**: Sri or a person
 running Athena sets the `Priority:` line on the Hades request, and no code guarantees it.
+
+The practical way to put Hades first today is the existing record `athena priority <job> <level>`. In
+`crates/athena-cli/src/main.rs` its help says a later priority record wins over a `Priority:` line in the request's
+words, and that an item whose priority a person set with `athena priority` is never demoted by the tier caps
+(`[priority_caps]`). In `crates/athena-cli/src/drain.rs` the plan order reads priority records (the plan-ordering
+step and the `priority_caps` step). So one record of level urgent on the Hades job orders it ahead today. Ordering
+by who filed an item stays **prose-only**.
 
 The follow-up job for Cut 5 would add the filer to the sort key ahead of rung and age, with a test that a request
 from Sri outranks a self-filed item of the same priority and a higher rung.
