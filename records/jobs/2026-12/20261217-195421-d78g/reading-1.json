@@ -1,0 +1,142 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261217-195421-d78g",
+  "n": 1,
+  "at": "2026-12-18T16:42:09.722822081Z",
+  "invocation_seq": 1,
+  "base_commit": "6577a81fd23b489c7a671c002d6af57a7c6a7ae4",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Make the drain pick up a newly added urgent item at the next job",
+  "summary": "The queue-has-no-priority-or-graceful-stop class (introspections 20261016-035314-g07e, 20261217-195406-v6fe; jobs 20261010-154002-g61b, 20261215-091445-50y0) is read as: the drain gave the operator no way to reorder or stop it without a kill. The code already has priority tiers, a per-wave re-read of the queue and a stop file. So I read the work as closing the remaining gap. The gap I assume is that a reading made ahead for a lower-priority item can still be dispatched ahead of a newly arrived urgent item. The fix goes in crates/athena-cli/src/drain.rs, with a regression test.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Regression tests plus fmt, clippy and test criteria."
+    },
+    {
+      "id": "root-cause",
+      "how": "The cause is named in the CHANGELOG entry and fixed in the drain's ordering path."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criteria run the drain loop through fake Steps."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena, who wants to add an urgent item or stop a running drain without killing it.",
+    "Code survey: I read crates/athena-cli/src/drain.rs. Its entry point is run_pass (about line 3640). It reads steps.queue(), then d.prepare builds the plan, and the loop (about lines 3729-3773) re-reads the queue and re-plans after each wave. Steps::stop_requested and the stop file already stop at a job boundary. Steps::plan_ahead and pick_ahead (about line 3429) read ahead. I did not find the read-ahead path that drops a stale read-ahead when the re-planned order changes; that is the suspected gap. The tests are in crates/athena-cli/tests/drain.rs and the tests module inside drain.rs, which use fake Steps.",
+    "Existing code: crates/athena-cli/src/drain.rs, crates/athena-core/src/plan.rs and crates/athena-cli/tests/drain.rs. The change extends their ordering and read-ahead logic and adds no new queue field.",
+    "Root cause named in the change: the drain's read-ahead and wave dispatch were fixed from the first plan, so a later urgent item had no way to override them. The fix gives the dispatch step the re-planned order.",
+    "No refusal rule is added. The fix gives the stage the information it lacked.",
+    "No record or data file is added, so the records validation allow-list is unaffected.",
+    "Field meaning: no existing field is reused; no new queue field is added."
+  ],
+  "question": "The drain already has priority tiers, a re-read before each wave and `athena drain-stop`. Which of these still fails in your use: a new urgent item added mid-drain not being picked up, or the stop? I assumed the new urgent item.",
+  "acceptance_criteria": [
+    {
+      "text": "The change description in the CHANGELOG.md entry names the root cause (the drain used an order or read-ahead fixed before a newly added urgent item arrived) and the code location where it is fixed in crates/athena-cli/src/drain.rs.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/src/drain.rs or crates/athena-cli/tests/drain.rs runs the drain loop end to end with fake Steps. An urgent item appears in the queue while an older normal item has already been read ahead. The test asserts the urgent item is dispatched next and the stale read-ahead is not used. It fails on the base tree and passes with the change. Run `cargo test -p athena-cli` and name the test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test for the same cause with a second shape (a stop requested while a read-ahead is pending) shows that no new job starts after the current one and that the item stays queued. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo fmt --check passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo clippy passes with no warnings.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo test passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the job and no other governance file is changed.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/plan.rs",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Job 20261010-154002-g61b: its candidate changed nothing, so its crates/athena-core/src/run.rs, crates/athena-core/src/store.rs and docs/design/reviews/athena-v0-acceptance-1.md edits are dropped. The m7 retry request was closed as stale and is not redone.",
+    "Job 20261215-091445-50y0: its candidate files CHANGELOG.md, docs/decisions.md, docs/design/hades.md, docs/design/hestia.md and docs/spec.toml are dropped. The Hades design work is not part of this change, and so are its D203 and decision-links findings. CHANGELOG.md is touched only by this job's own entry.",
+    "Adding the Hades role.",
+    "Any refusal rule, so there is no refused-reading share to state.",
+    "Changes to athena.toml, defaults.toml or workflows.",
+    "Rewriting the queue storage format."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.5
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2600.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.687402799377916,
+      "p_user_intervenes": 0.08885793871866295,
+      "cost_usd": {
+        "p10": 0.5590607642129114,
+        "p50": 1.6267226,
+        "p90": 7.608292509267641
+      },
+      "wall_time_s": {
+        "p10": 611.6709627809671,
+        "p50": 2295.239333143804,
+        "p90": 5090.139558366324
+      }
+    }
+  },
+  "departures": "The drain code is large (drain.rs is over 9000 lines) and most of the requested mechanisms already exist. The gap is uncertain, so cost and risk are above the reference.",
+  "urgent_reason": "It removes the manual drain restarts that waste time whenever an urgent item is added to a running drain.",
+  "hard_reason": "It changes the drain, which is the run pipeline and the loop that picks and orders work, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
