@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-075623-27bm",
+  "round": 1,
+  "at": "2026-12-18T14:29:20.954083774Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The CHANGELOG entry would include a figure nobody measured: '0% of past accepted readings newly refused'.",
+      "evidence": "The accepted reading says 'This tightens no refusal rule ... so no refusal-rate figure applies.' The change does not touch readings, and the plan measures no such rate. Under the agent contract, a number that was not measured must not be given as a fact. Fix: Drop the phrase, or replace it with 'no refusal rule changes'.",
+      "location": "Plan step 6 and the criterion 7 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "When every non-reader invocation has an inverted interval, the code falls back to elapsed time, so those jobs are measured the old, stricter way.",
+      "evidence": "`active_seconds` filters out `ended_at < started_at` and returns None when nothing is left. `attempt_of` then uses `wall_time_execution`. A job whose non-reader runs all have inverted timestamps (for example after a clock step) would count elapsed dispatch-to-verdict time, the very measure the change removes. The fallback is meant only for old records with no invocations. Fix: Have `active_seconds` return None only when the job has no non-reader invocation at all. When such invocations exist but every interval is skipped, return Some(0.0). Pin this case in the scoring.rs unit test.",
+      "location": "Plan step 1 (`active_seconds` returns None when no interval remains) and step 2 (the `or_else` fallback)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The interval-merge logic is a second copy of the busy-time model rather than shared code.",
+      "evidence": "`busy_intervals` takes `&Records` and adds check intervals, so it cannot be reused as it stands. The plan writes a separate merge in scoring.rs. Fix: Optional: put the pure merge-and-sum of (start, end) pairs in one place and call it from both. Otherwise, leave a comment that points to the throughput.rs model.",
+      "location": "Plan decision 1 and step 1; crates/athena-core/src/status/throughput.rs:418-424",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The T5 column of the replay table in section 5.1 still describes T5 firing on elapsed time.",
+      "evidence": "Row 132 says 'Fires at 60 minutes of the 4 hours, and again at 120', which assumes elapsed time. The plan deliberately leaves section 5.1 untouched. Fix: Optionally add one sentence under section 5.1 saying the replay used elapsed time and T5 now counts active invocation time. Otherwise, leave it as the historical record it is.",
+      "location": "docs/design/scope-guard.md:132-133",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot using Read and Grep only. The plan changes the code where the fault starts. `attempt_of` (scope_guard.rs:703-706) is the only place `agent_minutes` is built from `wall_time_execution`. A search of crates/ finds that only scope_guard.rs:474 and :1209 read `agent_minutes`, plus test literals at :1617, :2644, :2888 and :2903 and display.rs:3137, which matches the dependents list. No test in crates/ sets `wall_time_execution: Some(..)` to drive T5, so existing tests keep their meaning. Leaving `totals` and `RunClock` alone is correct: the scoring.rs:42 `history` reads `wall_time_s` for the forecast, and scoring.rs:124 says that field is measured from dispatch. `RunClock::start` is at run/mod.rs:1345 and planning runs later (around run/mod.rs:1486), so counting planner and critic runs never makes T5 stricter than before. The test fixtures exist where the plan says. `rejected_job()` is at :2198, inside `watcher_tests`, which starts at :1269. `att` is at :2639, inside `mod tests`. `planning_cost_tests::invocation` is `pub(crate)` at status.rs:2222. The `Invocation` fields `started_at` and `ended_at` are public (records.rs:761-762). The demonstrations for criteria 1, 2 and 5 run the real `attempt_of`, `t5_wall_time` and `facts` code on edited records. Each would fail if the old elapsed-time source came back: with 159 or 400 elapsed minutes, the 45-, 70- and 50-minute cases would all come out as Pause. Step 8 correctly handles the two listed deliverables the plan leaves unchanged (run/mod.rs and drain.rs), through `unchanged_planned_files` (producer.rs:481-490). I found only minor issues: an unmeasured figure planned for the CHANGELOG, an edge case where the fallback is inconsistent, and duplicated interval-merge code."
+}
