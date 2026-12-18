@@ -357,7 +357,7 @@ pub fn run_notice(job: &str, worker_pid: u32, log: &Path, wall_time: &Quantiles)
         "athena runs the whole job {job} in a detached worker (pid {worker_pid}, its own session), so the job outlives this command and whatever launched it.\n\
          Estimate (from the reading's forecast, and it can run longer): {} typical, {} at the slow end, from dispatch to the final verdict.\n\
          The worker's output goes to {}. To check on it: `athena status` lists the job as `running` (`interrupted` if the worker died, or `proposed` with `worker ended` if it was refused before it started), or run `kill -0 {worker_pid}`.\n\
-         If the worker dies, `athena retry {job}` resumes the job. To wait for it here instead, use `athena go {job} --foreground`.",
+         A time-limited foreground or background launch ends the work with its launcher, so keep this default detached start. If the worker dies, `athena retry {job}` resumes the job. To wait for it here instead, use `athena go {job} --foreground`.",
         duration(wall_time.p50()),
         duration(wall_time.p90()),
         log.display(),
@@ -384,7 +384,7 @@ pub fn drain_notice(worker_pid: u32, log: &Path, build: &str) -> String {
     format!(
         "athena runs the drain in a detached worker (pid {worker_pid}, its own session, {build}), so the drain outlives this command and whatever launched it.\n\
          The worker's output, with the drain's report when it ends, goes to {}. To check on it: `athena drain-status` (exit 0 while it runs, 2 when it does not). To stop it at the next job boundary: `athena drain-stop --wait`.\n\
-         If the worker dies (the container is reclaimed, say), the next `athena drain` replaces its pid file and resumes the jobs it left interrupted. To wait for the drain here instead, use `athena drain --foreground`.",
+         A time-limited foreground or background launch ends the drain with its launcher, so keep this default detached start. If the worker dies (the container is reclaimed, say), `athena status` and `athena drain-status` list the jobs it left interrupted, and the next `athena drain` replaces its pid file and resumes the jobs it left interrupted. To wait for the drain here instead, use `athena drain --foreground`.",
         log.display(),
     )
 }
@@ -2070,6 +2070,31 @@ pub fn drain_status(state: &crate::drain::DrainState, stop_asked: bool) -> Strin
         });
     }
     out
+}
+
+/// The line printed when no drain runs and jobs were left interrupted, as after a reclaimed container or a
+/// launcher that ended the drain: it says the work was cut off, names each job, and names the way to resume.
+/// `None` while a drain runs or when `jobs` (job id, title) is empty.
+pub fn dead_drain_notice(
+    state: &crate::drain::DrainState,
+    jobs: &[(String, String)],
+) -> Option<String> {
+    use crate::drain::DrainState;
+    if jobs.is_empty() || matches!(state, DrainState::Running(_)) {
+        return None;
+    }
+    let mut out = format!(
+        "the drain is not running and {} job{} left interrupted (its worker was ended, for example by a reclaimed container or a time-limited launcher):\n",
+        jobs.len(),
+        if jobs.len() == 1 { " was" } else { "s were" }
+    );
+    for (job, title) in jobs {
+        let _ = writeln!(out, "  {job}  {title}");
+    }
+    out.push_str(
+        "resume them with `athena drain`, which starts a detached worker that retries each from where it stopped.\n",
+    );
+    Some(out)
 }
 
 /// `athena drain-stop`: what was asked and what was found.

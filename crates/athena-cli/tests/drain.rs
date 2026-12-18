@@ -6632,6 +6632,59 @@ fn a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried() {
     );
 }
 
+fn write_pid(athena: &Athena, pid: u32, started: &str) {
+    drain::write_record(
+        athena.state.root(),
+        &drain::PidRecord {
+            pid,
+            started: started.into(),
+            build: "test build".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_dead_drain_with_an_interrupted_job_says_so_and_names_athena_drain_to_resume() {
+    use std::sync::atomic::AtomicBool;
+    let fx = Fixture::new();
+    let athena = fx.athena(killing_producer(Arc::new(AtomicBool::new(true))));
+    let (cli, _) = athena.queue(FIRST).unwrap();
+    let cli = cli.as_str().to_string();
+    interrupt(&fx, &athena, &cli);
+    write_pid(&athena, 4_000_000_000, "gone");
+    let notice = drain::dead_drain_notice(&athena, &drain::RealProcs)
+        .unwrap()
+        .expect("a notice for a dead drain with an interrupted job");
+    assert!(notice.contains("the drain is not running"), "{notice}");
+    assert!(notice.contains(&cli), "{notice}");
+    assert!(notice.contains("`athena drain`"), "{notice}");
+}
+
+#[test]
+fn no_dead_drain_notice_with_a_live_drain_or_with_no_interrupted_job() {
+    use std::sync::atomic::AtomicBool;
+    let fx = Fixture::new();
+    let athena = fx.athena(killing_producer(Arc::new(AtomicBool::new(true))));
+    // No interrupted job, dead pid file: no notice.
+    write_pid(&athena, 4_000_000_000, "gone");
+    assert_eq!(
+        drain::dead_drain_notice(&athena, &drain::RealProcs).unwrap(),
+        None
+    );
+    // An interrupted job, but a live drain (this process): no notice.
+    let (cli, _) = athena.queue(FIRST).unwrap();
+    interrupt(&fx, &athena, cli.as_str());
+    let me = std::process::id();
+    let marker = drain::Procs::start_marker(&drain::RealProcs, me).expect("own marker");
+    write_pid(&athena, me, &marker);
+    assert_eq!(
+        drain::dead_drain_notice(&athena, &drain::RealProcs).unwrap(),
+        None
+    );
+}
+
 #[test]
 fn an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twice() {
     use std::sync::atomic::{AtomicBool, Ordering};

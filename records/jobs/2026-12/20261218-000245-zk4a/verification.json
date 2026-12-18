@@ -1,0 +1,184 @@
+{
+  "schema": "athena.verification/1",
+  "job": "20261218-000245-zk4a",
+  "candidate_commit": "831f8954b6000ba155f8ff2ac448590055153ccd",
+  "verified_fingerprint": "sha256:fcc9781e2158ab5dc47ccd811e2a6ad5d296062f6320679136b729addb2ae582",
+  "tool_config_from_base": [],
+  "checks": [
+    {
+      "name": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/50231239784 for 831f8954b6000ba155f8ff2ac448590055153ccd",
+      "reused": true
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/50231239784 for 831f8954b6000ba155f8ff2ac448590055153ccd",
+      "reused": true
+    },
+    {
+      "name": "test",
+      "command": [
+        "cargo",
+        "test",
+        "--locked"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/50231239784 for 831f8954b6000ba155f8ff2ac448590055153ccd",
+      "reused": true
+    }
+  ],
+  "check_cleanup": [],
+  "verifier_invocation": 3,
+  "criteria": [
+    {
+      "criterion": "The change description in CHANGELOG.md names the root cause: long runs tied to the lifetime of a launcher or reclaimable container, with the caller never told that the drain died and jobs were left interrupted. The CHANGELOG.md diff shows this.",
+      "kind": "content",
+      "met": true,
+      "evidence": "The new CHANGELOG entry reads: \"Root cause: a long run tied to the lifetime of its launcher or of a reclaimable container (a time-limited foreground or background command, a container that is reclaimed) ends with it, and the caller was never told that the drain died and left jobs interrupted, nor how to resume.\" It also says why adding information fixes the problem and lists the limits.",
+      "commands": [
+        "git diff HEAD~1 --stat"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A new test in crates/athena-cli/tests/drain.rs plants a dead drain.pid and a dispatched job with no process. It runs the status path and asserts the output says the drain is not running, names the interrupted job, and names `athena drain` as the way to resume. Verify with `cargo test`; the test fails on the code before the change.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "The test `a_dead_drain_with_an_interrupted_job_says_so_and_names_athena_drain_to_resume` passed. It interrupts a queued job with the existing `interrupt` helper, writes a pid file for pid 4000000000, which is not running, and calls `drain::dead_drain_notice`. That is the same function `commands::status` and `commands::drain_status` call. It asserts the text contains \"the drain is not running\", the job id and \"`athena drain`\". The test cannot compile on the base code because `dead_drain_notice` does not exist there, so it fails without the change. It does not run the `status` command itself (see findings).",
+      "commands": [
+        "cargo test -p athena-cli --test drain dead_drain"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A second new test asserts that with a live drain pid, or with no interrupted job, the new line is absent. This guards against a false alarm.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "The test `no_dead_drain_notice_with_a_live_drain_or_with_no_interrupted_job` passed. It asserts no notice in two cases. In the first, the pid file is dead and no job is interrupted. In the second, a job is interrupted but the pid file names the test process itself with its real start marker, so the drain counts as running.",
+      "commands": [
+        "cargo test -p athena-cli --test drain dead_drain"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "The detached-worker notices in crates/athena-cli/src/display.rs state that a time-limited foreground or background launch ends the work with its launcher, and that the default detached start should be used. The existing display.rs unit tests still pass, including the banned-words checks.",
+      "kind": "content",
+      "met": true,
+      "evidence": "`run_notice` now says \"A time-limited foreground or background launch ends the work with its launcher, so keep this default detached start.\" `drain_notice` says the same about the drain. All 33 display tests passed, including the_run_notice_says_what_runs_for_how_long_and_how_to_check and the_drain_notice_says_it_runs_in_a_detached_worker_with_its_log_and_the_foreground_way, which hold the banned-words checks (\"in the foreground\", \"nohup\", \"setsid\", \"in this process\"). The new wording uses none of those strings.",
+      "commands": [
+        "cargo test -p athena-cli --lib display::"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree, as shown by the recorded Athena checks.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "Athena recorded all three as passed for 831f8954b600, reused from CI run 50231239784 (fmt success, clippy success, test success).",
+      "commands": [
+        "cargo fmt --all --check",
+        "cargo clippy --all-targets --locked -- -D warnings",
+        "cargo test --locked"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "No refusal or admission rule is added or tightened, and no file under records/, athena.toml, defaults.toml or .github/workflows changes. The diff shows this.",
+      "kind": "content",
+      "met": true,
+      "evidence": "Only five files changed: CHANGELOG.md, commands.rs, display.rs, drain.rs and tests/drain.rs. None is under records/, athena.toml, defaults.toml or workflows. The code changes only add output text. Athena's replay found 0 of 50 accepted readings newly refused.",
+      "commands": [
+        "git diff HEAD~1 --stat"
+      ],
+      "commands_verified": true
+    }
+  ],
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The notice reaches only `status` and `drain-status`, not the `go`, `ask` and `retry` commands named in the accepted reading.",
+      "evidence": "The reading says \"`athena status`, `drain-status`, `go`, `ask` and `retry` say so and name `athena drain`\". The diff wires the notice only into `commands::status` and `commands::drain_status`. The CHANGELOG states this limit plainly, and no acceptance criterion requires the other commands. Someone who runs `athena go` or `athena retry` after a container is reclaimed is not told about the dead drain unless they also run `status`.",
+      "location": "crates/athena-cli/src/commands.rs",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "The tests call `drain::dead_drain_notice` directly. The command wiring in commands.rs, including human-only printing and unchanged JSON output, is not tested.",
+      "evidence": "Neither new test runs the `athena status` or `athena drain-status` binary. If the print in commands.rs were removed, both tests would still pass. A test in the style of the binary-level tests in tests/detach.rs would cover the output the user actually sees.",
+      "location": "crates/athena-cli/tests/drain.rs:6648",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "A changed file is outside the expected-deliverables list (scope).",
+      "evidence": "commands.rs is changed (+7/-1) but is not on the deliverables list, which names display.rs, tests/drain.rs, drain.rs, status.rs, main.rs, steward.rs and CHANGELOG.md. The edit only prints the notice, which the feature needs. Listed files status.rs, main.rs and steward.rs were not changed.",
+      "location": "crates/athena-cli/src/commands.rs",
+      "source": "verifier"
+    },
+    {
+      "severity": "nit",
+      "summary": "`drain-status` reads the pid file twice and can now fail with an error where it used to exit 2.",
+      "evidence": "`drain_status` computes `state`, then `dead_drain_notice` calls `drain_state` again and loads records with `?`. If loading records fails, the command now ends with an error instead of printing the drain-status text and exiting with 2. Passing the already-computed state, and ignoring a records error, would avoid both.",
+      "location": "crates/athena-cli/src/commands.rs:521",
+      "source": "verifier"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "agent_verdict": "pass",
+  "final_verdict": "pass",
+  "reasons": [],
+  "inputs": [
+    "request",
+    "accepted reading",
+    "acceptance criteria",
+    "deliverables and out of scope",
+    "applicable defaults",
+    "candidate diff and stat",
+    "check results"
+  ],
+  "summary": "The change does what the request asks. The request prefers giving the failing stage the information it lacked over adding a refusal rule, and this change does that. When the drain's pid file is dead, missing or recycled and jobs are left interrupted, `athena status` and `athena drain-status` now print a notice that the drain is not running, list each job and name `athena drain` as the way to resume. The notice uses the same `steward::interrupted_work` test that the drain uses to retry jobs, so it cannot disagree with what the drain will do. The detached-worker notices also now warn that a time-limited launch ends the work along with its launcher. CHANGELOG.md names the root cause. The two new tests passed when I ran them, and the display unit tests, including the banned-words checks, still pass. The fmt, clippy and test checks Athena recorded all passed. No refusal rule was added and no config, records or workflow file changed. I found no blocker or major finding, so the verdict is pass. There are three minor findings. First, the notice reaches only `status` and `drain-status`, not the `go`, `ask` and `retry` commands the accepted reading named, though the CHANGELOG says so plainly. Second, the tests call the shared function, not the command wiring in commands.rs. Third, commands.rs is not on the expected-deliverables list."
+}
