@@ -1,0 +1,157 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261218-021530-9s4r",
+  "base_commit": "0677cd408322be8e3012abcfb9018bcc875c949b",
+  "base_fingerprint": "sha256:ef6a816f0bc6f10359a3f9f9d318995b5386695597b488bd3dadd999de9a3621",
+  "previous_job": "20261218-085718-q11n",
+  "candidate_commit": "4eb65eeb806be817dd22586e7c8ba13243f3c1d9",
+  "candidate_tree": "0f59d99e0d63be91b1b2360074259498794ca0d2",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 587665
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 414294
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 460508
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 142193
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 45865
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 568155
+    }
+  ],
+  "fingerprint": "sha256:ab2ac2156a69d736f30569f441f188f8dd5c72fdd2c53cb8bab1728760feb24c",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: a merge was tied to the drain run that started the job's pull request, not to the job's state. A run builds its work list once, at its start, from `approved_work`, `queued_work` and `interrupted_work`. A job that passed verification and then waited on its pull request is in none of them, so no later run merged it.\n\nFix, in the work-list source and not for one job:\n- **steward.rs:** a new `steward::landable_from` and `Athena::landable_work` list those jobs from records and link files, with no host call. The list holds verified jobs on a drained channel that are Blocked, or recorded landed with an open link and no landing record. It drops carried jobs, jobs whose line already has an accepted attempt, and jobs whose link the host took. Only the newest job of a line is listed; older ones go in `also`.\n- **store.rs:** `JobRecords::verified_pass` is the verdict test.\n- **drain.rs:** new `Steps::unmerged`, `Steps::land_once` and `Lander::land_once` (defaults keep every existing double compiling), and `Drain::sweep_unmerged`. It runs at the start of `drain_with` before the queue is read, and again after the last wave. Each job goes through the ordinary `Drain::land` and is never run again. A Blocked job first retries its landing through `Steps::run`. The start sweep makes one look per job. The end sweep waits once for the first job not polled this run and makes one look at the rest. It skips a job this run found not landed, and does not run after a requested stop, a rebuild, an unreadable landed config or an environment stop. A job that stays unlanded is a note with its job id, never a failure.\n- **Departure from the brief:** the list is used from `drain_with` through `RealSteps::unmerged`, not in `queue()`, which is unchanged. `queue()` feeds `prepare` and `athena plan`, which order and refuse open requests, and a verified job needs no plan.\n- **Docs:** CHANGELOG.md has one new entry, and docs/decisions.md has a new appended D207 with a Provenance bullet.\n\nTests:\n- 4 in steward.rs: the list from in-memory records.\n- 8 inline in `drain.rs`, `unmerged_sweep::*`: a fake `Steps`.\n- 9 in `tests/drain.rs`, `unmerged::*`: real records and link files with a scripted lander.\n\nWith `RealSteps::unmerged` stubbed to return nothing, 7 of the 9 real-record tests failed. With the `carried` filter removed, the carried test failed.\n\nNo reading rule is added or changed, so the expected share of past accepted readings newly refused is 0%.",
+    "files": [
+      "crates/athena-core/src/store.rs",
+      "crates/athena-core/src/steward.rs",
+      "crates/athena-cli/src/drain.rs",
+      "crates/athena-cli/tests/drain.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "after fixing one cloned_ref_to_slice_refs lint in the new test"
+      },
+      {
+        "command": "cargo test --locked --no-fail-fast -q -p athena-cli",
+        "result": "pass",
+        "note": "all athena-cli targets pass, including tests/drain.rs 249 tests with the 9 new unmerged:: tests and the unchanged line_hold tests, and the 8 inline unmerged_sweep tests"
+      },
+      {
+        "command": "cargo test --locked --no-fail-fast -q --workspace --exclude athena-cli",
+        "result": "pass",
+        "note": "all other crates pass, including athena-core 1651 passed with 4 new steward unmerged/carried tests"
+      },
+      {
+        "command": "cargo test --locked -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed (boundary word scan)"
+      },
+      {
+        "command": "cargo test --locked -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test --locked (background, first two attempts)",
+        "result": "fail",
+        "note": "The first run was stopped at its 600 s background limit. The second (--no-fail-fast) reported exit 101 and I could not read its output file because it is outside the working directory. I then ran the same set per crate in the foreground (the two lines above) and all passed. I did not find what caused the exit 101."
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "The change description names the root cause: a merge is tied to the drain run that started the job's pull request, because the work list built at run start (steward::approved_work, queued_work, interrupted_work) never includes a verified, unmerged job. The fix is in the work-list builder, crates/athena-core/src/steward.rs, and its use in crates/athena-cli/src/drain.rs queue(), not in one job.",
+        "status": "met",
+        "evidence": "Root cause sentence is in the doc comment of `landable_from` (crates/athena-core/src/steward.rs), the module doc paragraph and the `Landing::Waiting` / `Drain::sweep_unmerged` docs in crates/athena-cli/src/drain.rs, the new CHANGELOG.md entry and the new D207 in docs/decisions.md. The fix is `steward::landable_from` and `Athena::landable_work` (plus `JobRecords::verified_pass` in store.rs), with no job id or job-specific path. Departure from the wording 'its use in queue()', as the accepted plan states: the list is used in `RealSteps::unmerged` and `Drain::sweep_unmerged`, called from `drain_with`. `queue()` is untouched, because it feeds `prepare` and `athena plan`, which order and refuse open requests by deliverable paths, and a verified job needs no plan. The doc comments, the CHANGELOG and D207 say so."
+      },
+      {
+        "criterion": "A test on real records (not a fixed-queue double) seeds a job that is verified and not closed (Blocked or passed-unlanded) and runs `cargo test`. It asserts that the new steward work-list function lists the job and that a drain run lands it before queued work. The test fails when the new list is removed.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded run. I ran `cargo test --locked -p athena-cli --test drain unmerged::` (9 passed). `unmerged::a_verified_job_with_an_unmerged_pull_request_is_listed_and_landed_before_queued_work` uses a real Fixture/Athena and pull-request link files. It asserts `athena.landable_work` lists the job, that the next drain calls the lander for it before the new request B, with the producer-run count at A's call equal to the count before B ran, `report.jobs[0].job == A`, and `landed == 2`. With `RealSteps::unmerged` temporarily returning an empty list, 7 of the 9 tests failed, including this one (the call list lacked the sweep call). The Blocked path is covered by steward.rs `unmerged_work_lists_a_blocked_verified_job_and_an_open_unlanded_one` and drain.rs `unmerged_sweep::a_blocked_job_is_run_then_landed_before_new_work`."
+      },
+      {
+        "criterion": "A drain test shows a verified job whose Steps::land returns Waiting is not marked failed and is listed again by the next run, and one that returns Landed is merged once. Run with `cargo test`; the recorded test check must pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded test check. I ran `cargo test --locked -p athena-cli --test drain unmerged::a_waiting_job_is_not_failed_and_is_listed_again_and_a_landed_one_is_merged_once` (passes). Run 1: one job line, outcome passed, landing 'waiting to merge', exactly one note naming the id, calls [land, land_once], and `landable_work` still lists the job. Run 2: listed again, calls [land_once, land_once]. Run 3: Landed, one `land_once` call, `landed == 1`, nothing listed afterwards. Run 4: no lander call and no job lines. The inline `unmerged_sweep::the_end_sweep_waits_once_and_a_job_that_waited_this_run_gets_one_look` also shows Waiting leaves every job line 'passed'."
+      },
+      {
+        "criterion": "A test shows a job already Closed, a landed job, and a job that still has an unfinished attempt are not listed by the new function. This shows no double merge and no re-run of verified work. Run with `cargo test`.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded run. I ran `cargo test --locked -p athena-core --lib unmerged_work` (3 passed) and `carried_jobs_follow_the_base_jobs...`. `unmerged_work_leaves_out_taken_closed_unfinished_carried_and_other_channel_jobs` asserts the exact list: Dispatched with a passing verification, Closed Failed, Rejected and Abandoned, a job with a landed link, one merged with other content, a carried job, a queued request, a Blocked job on channel web and a Blocked job without a passing verification are not listed. The real-record test `unmerged::a_job_the_host_took_a_closed_job_a_merged_unverified_one_and_a_queued_request_are_not_swept` shows a landed job, a job closed by `athena close`, a MergedUnverified one and a queued request get no lander call. With the `carried` filter removed, `unmerged::a_job_a_landed_pull_request_carries_is_not_swept_again` failed (an extra land_once for the carried job)."
+      },
+      {
+        "criterion": "The sweep runs at drain start and again before the run ends. The diff in crates/athena-cli/src/drain.rs shows both call sites. A job that stays unlanded surfaces as a note in the run report with its job id.",
+        "status": "met",
+        "evidence": "In `drain_with` (crates/athena-cli/src/drain.rs), `d.sweep_unmerged(Sweep::Start)` is after the `steps.in_flight()` loop and before `steps.queue()?`; `d.sweep_unmerged(Sweep::End)` is after the wave loop and before `d.sweep(...)`. `Drain::sweep_unmerged` calls `note_once` with the job id for Waiting, NotLanded, an unretried blocked job and each older candidate of a line. Tests: `unmerged::a_waiting_job_is_not_failed...` (one note naming the id), `unmerged::a_concurrent_drain_sweeps_at_both_ends` (both sweeps through `drain_concurrent`, a note with the id), and `unmerged_sweep::the_end_sweep_does_not_run_after_a_requested_stop`."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry stating only what the diff does. The root cause is recorded in a new appended decision in docs/decisions.md with a Provenance bullet, without editing any existing decision.",
+        "status": "met",
+        "evidence": "CHANGELOG.md has one new first entry under [Unreleased] / Added, stating the root cause and what the diff does and does not do. docs/decisions.md gains `## D207 · ...` appended after D206 with a Provenance bullet; `git diff` shows only added lines there. `cargo test -p xtask --test policy` (22 passed) and `cargo test -p athena-cli --test mirrors` (4 passed) ran after the edits."
+      },
+      {
+        "criterion": "The recorded fmt (cargo fmt --check), clippy and test checks pass on the final tree, and the existing drain tests still pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean) and the full test suite per crate (athena-cli, then the rest of the workspace: all passed), including all 34 existing `line_hold` tests unchanged. Caveat: one earlier background `cargo test --locked --no-fail-fast` run reported exit 101 and I could not read its output; the per-crate foreground runs that followed passed."
+      }
+    ],
+    "open_issues": [
+      "Departure from the brief's wording, as the accepted plan states: the new list is used in `RealSteps::unmerged` and `drain_with`, not in `queue()`, because `queue()` feeds the plan that orders and refuses open requests. D207, the CHANGELOG and the doc comments say so.",
+      "I also leave out a Blocked job whose branch a landed link carries (the plan only excluded carried jobs from the Closed(Landed) case). Its content is already in main, so landing it again would be wrong.",
+      "One early background run of the full `cargo test --locked --no-fail-fast` exited 101 and I could not read its output file. The per-crate foreground runs that followed all passed. I did not find the cause.",
+      "The live count of unmerged verified jobs is not measurable here (no records/ in the checkout). The expected share of past accepted readings newly refused is 0%: no reading rule was added or changed. D207 sets a follow-up trigger if the first run's start sweep shows more than 5 jobs the sweep cannot land.",
+      "A job whose `athena land` linking is missing, or whose pull request was closed by hand without a merge, cannot be told from records. It is looked at each run and noted until it lands or its line is done.",
+      "I added no JobLanding-record case to the tests: that filter is a copy of the scope guard's test and is exercised only by `Athena::landable_work` on real landing records, which no new test builds."
+    ],
+    "mistakes": [
+      "While checking that tests fail without the change, I first removed the `carried` filter and the edit left a gap. I restored it before finishing; the final diff shows the filter in place.",
+      "A first build of the test fixture used job ids with a 5-character suffix and an out-of-range time; both were fixed before the tests ran green."
+    ],
+    "learnings": [
+      "`go` records a verified job Closed(Landed) before the drain lands its pull request. The queue builders therefore never list it, and the scope guard reads it as an attempt that did not land when its link is open.",
+      "`Steps::rebase` is not overridden by `RealSteps`, so the real drain never rebases and a pull request behind its base ends as NotLanded with the host's refusal.",
+      "`request_records_with` is pub(crate) in scope_guard.rs, so steward.rs can reuse the scope guard's lines of work without editing scope_guard.rs.",
+      "Inline drain.rs tests live in the lib target: use `cargo test -p athena-cli --lib`, not `--bin athena`.",
+      "Job ids need a four-character suffix and a valid time in unit-test fixtures."
+    ],
+    "desires": [
+      "A way to read a background command's output file from inside the working directory. A background run exited 101 and I could not see which test failed.",
+      "The cargo build slot wait (300 s per try) made a second cargo command wait for a long background test run."
+    ]
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-021530-9s4r",
+  "round": 2,
+  "at": "2026-12-18T10:39:00.987463773Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/pr.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/pr.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/gh/landing.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/gh/landing.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/gh/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/gh/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Across runs, the sweep retries landings the drain gave up on, including jobs another job already made redundant",
+      "evidence": "`unlanded_jobs` (scope_guard.rs:1039-1058) treats a Closed(Landed) job with an untaken link and no JobLanding record as 'a job that lost to another landing'. The plan's candidate rule selects the same set. After two NotLanded answers, `attempts` ends the item with `finish(Failed)`, which prints 'failed twice; left for the scope guard and Hestia' (drain.rs:3028-3031). Decision 5 skips such a job only in the run where it failed. The next run's start sweep lists it again, and so does every run after that. One case is a line where a later request with the same words landed (`done(&attempts)`, scope_guard.rs:277). There the older attempt's PR is still Open on the host, so `pr_state` keeps it. `Drain::land` then rebases it and re-runs checks, reserving `rerun_cap` (drain.rs:2023-2047). Either it merges a second copy of the same change, which is a double merge and contradicts criterion 4, or it ends NotLanded with a note and the re-check cost in every run, forever. No test covers a second drain over such links: the plan's dependents entry says 'No test starts a second drain over those links', and the commit-shape table has no row for this case. Fix: Give the work-list builder the facts the scope guard already computes. Leave out a candidate whose line is done, meaning another attempt was accepted or taken by the host (`done(&line_attempts(..))` through `request_records_with`, or a new pub helper on `Athena` beside `line_holds`). Also decide, and record in a decision, what happens to a candidate on a held line: either skip it with a note naming the hold, or land it once per run without a re-check reservation. Add a commit-shape row and a criterion-4 drain test that runs two drains. The first leaves A NotLanded twice (ScriptedLander) and lands C on the same line. The second must make no lander call for A.",
+      "location": "Plan Decision 2 (candidate rule), Decision 5 (skip applies to the same run only), commit-shape table; crates/athena-core/src/scope_guard.rs:1033-1083, 277-279; crates/athena-cli/src/drain.rs:2237-2252, 3019-3031",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Criteria 2 and 4 say 'not closed' and 'a job already Closed … not listed', but the function lists Closed(Landed) jobs",
+      "evidence": "The reading assumed the job is Blocked or Dispatched-with-pass, and criterion 2 says 'verified and not closed'. The plan's main case is a Closed(Landed) job with an Open link, and it leaves out Dispatched-with-pass. The plan explains the local-landing fact in the Approach but never maps the criteria's words 'Closed' and 'landed' to 'recorded Closed(Landed) locally, PR not taken by host'. A verifier reading criterion 4 literally could judge the listed Closed(Landed) job a contradiction. Fix: In the change description, D207 and the test doc comments, say that 'closed' and 'landed' in criteria 2 and 4 mean taken by the host (Landed link or JobLanding record), and cite scope_guard.rs:1033-1036 for why `go` records Closed(Landed) first. Also say why Dispatched-with-pass is treated as an unfinished attempt.",
+      "location": "Plan Approach and Demonstrations for criteria 2 and 4; reading's term mapping",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A swept job's report line sets `item` to the job id, which is wrong for retry jobs",
+      "evidence": "`JobLine.item` is 'the queued request this job works on', and `last_landing`, `last_landing_failure` and `pass_over` key on it. For a retry job the job id differs from the request id, so the swept line would not group with its request's earlier lines in this run. Decision 5's 'reuse an existing job line' lookup must also match on `job`, not on `item`. Fix: Set `item` from the job's request (the job's own request record, or the item that `misread_successor` and retry chains resolve to). Match the existing line by `job` in Decision 5.",
+      "location": "Plan Step 7 and the Dependents entry for `Report.jobs`; crates/athena-cli/src/drain.rs:1265-1277, 1706-1726",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Host-closed and carried pull requests are read again on every sweep, with no limit",
+      "evidence": "Carried jobs keep an Open link permanently (gh/tests.rs:4455-4459), and the plan writes no marker. So the number of `gh api` reads per run grows with every stacked landing in history: two reads per carried job per run, forever (an estimate). The plan only prints the count. Fix: Keep the host's 'closed without merge' answer in a small state-dir file beside the link, for example under `early-pr/` or the job dir, written by `RealSteps::unmerged`. This leaves `PrLink`, `land_pr` and the pinned tests unchanged. Alternatively, state an upper bound and a follow-up trigger in D207.",
+      "location": "Plan Decision 2 (Volume) and the first Risk",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Line citations for `retry_landing` are off",
+      "evidence": "`retry_landing` spans crates/athena-core/src/run/close.rs:461-602, not 538-601. The claim itself, that it makes no model call, holds. Fix: Correct the line references in D207 and the change description.",
+      "location": "Plan Approach, Decision 4, Answers to finding 2",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. It finds the real cause: `go` records Closed(Landed) before the pull request merges (scope_guard.rs:1033-1036 confirms this), the only trace of the open pull request is `pr-link.json`, and the work list built at run start never lists such a job. It adds the missing list in steward.rs and sweeps it at both ends of `drain_with`. I checked these claims and they hold. The call sites at drain.rs:3454-3457 and 3579 are where the plan says. `retry_landing` (close.rs:461-602; the plan cites 538-601) makes no model call. `Drain::land`'s arms and line texts are as described. The `line_hold` tests and the `ScriptedLander` link writes match. `PrState::Closed` exists in client.rs:104-108. The round-1 major (closed or carried pull requests listed forever) is resolved by the host read in `RealSteps::unmerged`. The round-1 minors are answered. One new major is on changed Decision 2 and new Decision 5. Outside the current run, the candidate rule has no idea of a job whose landing already failed or that another job made redundant. Its rule ('Closed(Landed), Open link, no JobLanding record') is exactly the set `Athena::unlanded_jobs` uses for jobs that lost to another landing. So every later run's start sweep would try again to land jobs the drain left 'failed twice' for the scope guard, including attempts on a line another request already landed. That risks a duplicate merge, which criterion 4 rules out, or a NotLanded note with rebase and re-check cost in every run. A few minor points remain on wording, the item id of the swept job's line, and unbounded host reads."
+}

@@ -1,0 +1,391 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261218-021530-9s4r",
+  "round": 3,
+  "at": "2026-12-18T10:47:40.5081067Z",
+  "invocation_seq": 6,
+  "approach": "Root cause (read in code): a merge is tied to the drain run that started the job's pull request, not to the job's state. `go` records a verified job Closed(Landed) before the drain lands its pull request (scope_guard.rs:1033-1036). The drain then calls `Steps::land`, which can end `Landing::Waiting` (drain.rs:2105-2110) and the item ends `ItemEnd::Waiting` (2245). The work list is built once at run start in `RealSteps::queue` (drain.rs:4991-5047) from `approved_work`, `queued_work` (Queued/Proposed) and `interrupted_work` (Dispatched, steward.rs:474-507). A Closed(Landed) job whose pull request the host has not taken, or a Blocked verified job, is in none of them. The doc at drain.rs:645-649 says 'a later run merges it', but nothing does.\n\nFix at the work-list source, with no new record, no host read and no new file. (1) store.rs: `JobRecords::verified_pass`. (2) steward.rs: `LandableWork`, `carried_jobs`, the pure `landable_from`, and `Athena::landable_work(records)`. It lists a verified job on a drained channel that is (a) Blocked, or (b) Closed(Landed) with a link the host has not taken and no JobLanding record, using the scope guard's own `unlanded_jobs`. Three things leave a job out: its pull request is carried by a merged one (a Landed link lists it in `base_jobs`, followed through earlier links as `close_carried_prs` does), its line is done (an attempt of the line was accepted, read through `request_records_with` as `line_holds` does), or its line is held (the sweep notes it with the hold text and does not land it). (3) drain.rs: `Steps::unmerged` and `Steps::land_once` (default methods), `Lander::land_once`, `RealSteps::unmerged`, and `Drain::sweep_unmerged`. It is called from `drain_with` at the start (before `steps.queue()?`, so before any new work) and again after the last wave (before `d.sweep`). Each job goes through the existing `Drain::land` (landing lock, rebase re-check, Landed/Waiting/NotLanded arms, rebuild and rating through `finish`). Verified work is never re-run. A job that stays unlanded is a `Report.notes` entry with its job id, not a failure.\n\nDeparture from criterion 1's wording ('its use in queue()'): the new list is used in `RealSteps::unmerged`, called from `drain_with`. `queue()` is unchanged, because it feeds `prepare` and `athena plan`, which order and refuse open requests by deliverable paths, and a verified job needs none of that. The change description, D207 and the CHANGELOG entry say so in these words.\n\n'Closed' and 'landed' in criteria 2 and 4 mean recorded Closed(Abandoned, Failed, Rejected and so on), or taken by the host (Landed link or JobLanding record). A job recorded Closed(Landed) whose pull request the host has not taken is not 'landed' for the sweep. The change description, D207 and the test doc comments say this and cite scope_guard.rs:1033-1036.\n\nRound 3 drops pr.rs, gh/landing.rs and gh/tests.rs from the plan (findings 1-3). `load_link_any`, `all_links` and `PrLink::taken_by_host` are already pub, and the host read of round 2 is gone. The only file outside the listed deliverables is scope_guard.rs, for two visibility keywords.",
+  "decisions": [
+    {
+      "choice": "1. Sweep in a separate pass, `Drain::sweep_unmerged`, called from `drain_with` at the start and the end. `queue()`, `QueueView.items` and `Item` are unchanged. The change description, D207 and the CHANGELOG say 'used in RealSteps::unmerged and drain_with, not in queue()'.",
+      "reason": "Items go through `prepare` and the plan (drain.rs:3495), which refuses, reorders and parallelizes open requests by deliverable paths. A verified job only needs `Drain::land`. A separate pass runs before new work by construction. `athena plan` (drain.rs:3818) does not call `drain_with`, so it makes no read and its output is unchanged. The start sweep goes after `steps.in_flight()` (3454) and before `steps.queue()?` (3457), so the queue view is read after any landing. The end sweep goes after the wave loop (3578) and before `d.sweep` (3579). It runs unless the stop is Requested, Rebuilt, RebuildFailed, NeedsReinstall or Environment (Stop, drain.rs:1156-1196). A rebuilt run is carried onward and the new binary's start sweep finds the link Landed.",
+      "rejected": [
+        {
+          "option": "Add the jobs to `queue()` items with a `landing_only` flag on `Item`",
+          "why": "Touches every `Item` and `QueueView` literal. The plan can refuse, reorder or defer the item behind new work, and `attempts` would need a second entry path."
+        },
+        {
+          "option": "Re-run the item through `Steps::run` like a normal item",
+          "why": "`go_job` bails on a Closed job (run/mod.rs:543) and would re-run verified work."
+        }
+      ]
+    },
+    {
+      "choice": "2. Candidate rule: take the scope guard's facts, not a new definition. Candidates are verified-pass jobs on DRAINED_CHANNELS (steward.rs:342) that are Blocked, or Closed(Landed) and in `Athena::unlanded_jobs` (scope_guard.rs:1039-1058: no JobLanding record, link present, `!taken_by_host`). Left out: (a) carried: a Landed link lists the job in `base_jobs`, followed through each earlier link's `base_jobs` as `close_carried_prs` does (gh/landing.rs:388-411); (b) line done: `request_records_with(records, unlanded)`, `group_lines` and `line_attempts` give the job's line, and `done(&attempts)` is true (an attempt is Verdict::Accepted). `unlanded_jobs` and `done` become `pub(crate)`, so there is one definition. No host is asked and no marker file is written.",
+      "reason": "Quoted meanings. `PrLink.base_jobs` (pr.rs:52-61): 'the earlier jobs whose unmerged pull requests this job was built on: other jobs with an open link whose head is an ancestor of this job's landing commit … each recorded pull request that the merge carries is closed'. A job in a Landed link's `base_jobs` had its head carried by that merge (`record_bases`, pr.rs:198-218), so its content is in main and its pull request is closed or redundant. `taken_by_host` (pr.rs:66-70) is 'the one definition of the host took it'. Why this fixes finding 4: a line where a later request with the same words landed is done. `request_records_with` counts the older job as a failed attempt and the later one as Accepted. Landing the older PR would merge a second copy, so it is left out in every later run. Why it answers finding 7: the stacked-PR case, where a link stays Open permanently (gh/tests.rs:4595-4606 pins 'open or closed by a later job's merge'), is excluded by a local fact, so no gh read is repeated and no marker or `gh/` edit is needed. Residual: a pull request a person closed by hand without a merge cannot be told from records. It costs, per run, one look at the start, at most one wait at the end, and one note. A link file written before `base_jobs` existed (pr.rs:61: 'parse with an empty list') leaves an old carried job unexcluded, with the same cost. Bound and trigger are in decision 10.",
+      "rejected": [
+        {
+          "option": "Ask the host for each candidate's state (`pr_status`) and write a 'closed' marker",
+          "why": "`own_origin_repository` is `pub(crate)` (gh/remote.rs:23), so the cli cannot build the client. It would need a new pub method in gh/landing.rs and new tests in gh/tests.rs, files outside the deliverables, plus a new state file with no way to un-mark a reopened PR. Round 3 findings 1-3 and 7 point away from it."
+        },
+        {
+          "option": "Mark carried links terminal in `close_carried_prs`",
+          "why": "Contradicts gh/tests.rs:4595-4606 and the pinned reads at 4470-4782, and adds a `LinkState` variant to the exhaustive matches at display.rs:641 and drain.rs:4935."
+        },
+        {
+          "option": "A second, local copy of 'unlanded' in steward.rs",
+          "why": "Two definitions of 'closed landed locally but not taken by the host' would drift apart."
+        },
+        {
+          "option": "List every Closed(Landed) job with no landing record",
+          "why": "Pushes every job landed before the pull-request flow and every redundant one."
+        }
+      ]
+    },
+    {
+      "choice": "3. A candidate on a held line (`Steps::held`, which is `Athena::line_holds`, drain.rs:4922) is skipped with a `note_once` that names the job id and carries the hold text. It is not landed.",
+      "reason": "The hold is the owner-approved loop change: 'the drain will not retry it' (scope_guard.rs:78-80, 1111-1130). Landing a held line's pull request in every run, without the re-check reservation, would reopen finding 4's 'every run, forever'. The hold lifts itself when enough of those pull requests land by hand (`athena land --pr`), and the note names the jobs. A hold needs two attempts that did not land (HOLD_ATTEMPTS, scope_guard.rs:80), so one waiting job is not held and is landed by the sweep. The only job a hold keeps from landing is one on a line that has already failed twice.",
+      "rejected": [
+        {
+          "option": "Land a held line's candidate once per run without a re-check reservation",
+          "why": "Every held line costs a landing, a rebase and a note in every run, and a second copy can merge."
+        },
+        {
+          "option": "Ignore holds",
+          "why": "The sweep would retry what the drain has been told not to retry."
+        }
+      ]
+    },
+    {
+      "choice": "4. Poll policy: the start sweep calls `Steps::land_once` (`land_pr` with `Poll{attempts:1, delay:ZERO}`, so one look: a green PR merges, a pending one is Waiting at once). The end sweep calls `Steps::land` (30 looks x 20 s, wiring.rs:64-69) for the first job. Once one job has ended Waiting after a full poll, the other jobs of that sweep get one look. `Drain::land` gets a `once: bool` argument. `Lander` and `Steps` get default `land_once` that delegates to `land`.",
+      "reason": "Pending pull requests cannot delay new work by more than one look per job at the start (seconds, an estimate). The end sweep waits at most 600 s once, plus a look per other job. The end sweep is where a pull request that turned green during the run is caught. Defaults break no `impl Lander` or `impl Steps`.",
+      "rejected": [
+        {
+          "option": "Full poll in both sweeps",
+          "why": "N pending pull requests would delay all new work by up to N x 10 minutes (estimate) in every run."
+        },
+        {
+          "option": "Change `Lander::land`'s signature",
+          "why": "Breaks every `impl Lander` (tests/drain.rs:2655, 3735, 11064; drain.rs:3861)."
+        }
+      ]
+    },
+    {
+      "choice": "5. A Blocked candidate is first run through `Steps::run` (this is `go`'s `retry_landing`, run/mod.rs:498-501, close.rs:461-602), with no cap reserved and no `st.started` count. Its cost is added to the budget. The sweep goes on to `land` only when the outcome is `Some(Landed)`. Anything else is a note with the job id, and the job stays Blocked and is listed again.",
+      "reason": "`retry_landing` (close.rs:461-602) makes no model call: it reads records, calls `plan`, `build_commit` and `advance`, and a refusal is an error. So no cap is needed, and the retry cannot be refused because the budget is spent. It starts no new job, so the job limit does not count it. It leaves a Landed outcome through `later_outcome` (close.rs:538-549, store.rs:141-143), so the job is then Closed(Landed) and `land` takes it. A Dispatched job with a passing verification is not listed: the verification and the outcome are committed together (`push_closing_records`, close.rs:605-607), so a Dispatched job with a pass is an unfinished attempt handled by `interrupted_work` (steward.rs:474) and re-read, never landed from its old verification.",
+      "rejected": [
+        {
+          "option": "Reserve `caps.run` as `run_job` does (drain.rs:1768-1799)",
+          "why": "A landing retry that costs nothing would be refused when the budget is spent, which is the failure case."
+        }
+      ]
+    },
+    {
+      "choice": "6. The end sweep skips a job whose job line this run already reads 'not landed' (`landing` starts with 'not landed', as `last_landing` reads it, drain.rs:1706-1714; written at 2030, 2054, 2102). A Waiting job is checked again. The sweep finds an existing line by its `job` field, not `item`; a job with no line gets a new `JobLine { item: job id, job: job id, outcome: 'passed', landing: 'not attempted' }` (finding 6). The job id is the item because each drained job carries its own request record (`Records::request_jobs`). A retry job already worked in this run keeps its line, with `item` the queued request.",
+      "reason": "The `line_hold` tests (tests/drain.rs:11155, 11225, 11280, 11315) leave Closed(Landed) jobs with Open links (ScriptedLander, 11064-11096) and assert `lander.calls()` of 4, 1 and 4 (11186, 11242, 11298). Landing again at the end of the same run, minutes after two failed tries, adds nothing. A pending pull request can turn green during the run, so Waiting is checked again. Matching by `job` is correct for a retry job, whose id differs from its request's id.",
+      "rejected": [
+        {
+          "option": "Sweep every candidate again at the end",
+          "why": "Breaks the four existing real-record tests and repeats a hard failure."
+        },
+        {
+          "option": "Key the existing-line lookup on `item`",
+          "why": "A retry job's id differs from its item's id, so the swept line would not group with its earlier lines (finding 6)."
+        }
+      ]
+    },
+    {
+      "choice": "7. Exit table of the new stage (`Athena::landable_work`, `RealSteps::unmerged` and `Drain::sweep_unmerged`). One line per exit, in the reason.",
+      "reason": "(1) Records unreadable: `RealSteps::unmerged` returns empty, as `held` does (drain.rs:4923-4925); `queue()?` at 3457 then fails as today. (2) Link missing or unreadable: the job is left out (`unlanded_jobs`, scope_guard.rs:1052-1056); `athena land` is the way to move it. A damaged file seen by `all_links` is skipped. (3) Landed (`Drain::land` arm 2064-2098): line 'landed', `st.landed` gets the job, the slot is dropped, then `finish(Landed)` (2988) runs `rebuild_if_due` and `rate`. A stop set there ends the sweep. Next reader: the link is Landed (gh/tests.rs:1782, 1953 pin that `land_pr` stores it), so the job is not listed again and a hold lifts (scope_guard.rs:1066). (4) Waiting (2105-2110): the line is 'waiting to merge'; `note_once` 'job <id> is verified and its pull request is still unmerged: <why>'; no failure; the link stays Open, so the next run lists it again; a full wait that ends Waiting makes the other jobs of that end sweep take one look. (5) NotLanded, which covers a `land_pr` error such as 'busy in another athena process' (gh/landing.rs:853-855), `off_branch` (drain.rs:5284-5287) and a failed re-check after the rebase (2052-2055): line 'not landed: <why>', `note_once` with the id, nothing recorded; the next run lists the job again unless it is carried, done or held. (6) Budget (the re-check after the rebase does not fit, 2027-2035): `finish(Budget)` sets BudgetSpent and the sweep ends. (7) Stop requested before a job: `set_stop(Requested)` and the sweep ends; the rest are listed next run. (8) Blocked job whose `run` is not Landed: note with id; it stays Blocked and is listed next run. (9) Held line: note with id and hold text, no call. (10) Process killed mid-land: the link is Open and the job Closed(Landed) with no landing record, so the next run lists it, and `land_pr` observes the merge first (gh/landing.rs:196). (11) Nothing to sweep: no call and no line (`Steps::unmerged` default is empty). (12) Stop already set by a worker (Rebuilt, RebuildFailed, NeedsReinstall, Environment, Requested): the end sweep does not run.",
+      "rejected": [
+        {
+          "option": "Count a Waiting or NotLanded sweep landing as a failed attempt",
+          "why": "Nothing is recorded for a failed landing, and `finish(Failed)` would print 'failed twice' for a job the drain did not run."
+        }
+      ]
+    },
+    {
+      "choice": "8. No refusal or matching rule is added or changed, so no `refusal_corpus` case applies and `cargo test -p athena-core --test refusal_corpus` is not a demonstration. Expected share of past accepted readings refused: 0%.",
+      "reason": "The change only adds jobs to the drain's work. No reading input form (bullets, parts, job citations, retry complaints, paths, brand words) is parsed, and nothing in crates/athena-core/src/reading.rs or the reading checks is edited.",
+      "rejected": [
+        {
+          "option": "Refuse the drain's start while an unmerged job exists",
+          "why": "A refusal rule; the brief prefers giving the drain the information."
+        }
+      ]
+    },
+    {
+      "choice": "9. Commit-shape table (what `landable_work` does with each shape the branch holds; it reads job state, links and landing records, never commit text). Job commit, Closed(Landed), Open link, no JobLanding record, line not done or held, not carried: listed. The same with a Landed link or a JobLanding record: not listed. Retry-after-block landing (outcome with `after_blocked`, Closed(Landed) via `later_outcome`): listed only if its link is Open; before the retry it is Blocked: listed. Records-only commit (a queued request): not listed. Intervention or owner-path commit (`athena close` makes Closed(Abandoned)): not listed. Dispatched with no outcome: not listed. A job whose line has a later accepted attempt (new row, finding 4): not listed. A job a Landed link carries: not listed. A job on a held line: not landed, noted. A job on another channel: not listed. The fixture is real `Fixture`/`Athena` records holding an intervention commit, a records-only commit and job landings, and differs from the real repository in having no GitHub origin, no `athena/records` cutover and a `Lander` double as the host.",
+      "reason": "The brief's rule: a change that touches landing must say how every commit shape the branch holds is classified. Run every crate that calls `line_holds` or the changed `scope_guard` functions: `cargo test --locked` for the workspace (callers: scope_guard.rs, drain.rs, steward.rs).",
+      "rejected": []
+    },
+    {
+      "choice": "10. Cross-run bound and follow-up trigger for a job that cannot land. A job that fails to land in a sweep is listed again next run until it lands, its line is done, it is carried, or its line is held (two failed attempts). Per such job and run the cost is one start look, at most one end wait, and one note with its id. No marker is written.",
+      "reason": "Finding 7 asks for a marker or an upper bound with a trigger. The bound is that cost, per job and per run. Trigger: if the first run's sweep line (`sweep (start): N verified job(s)…`) or its notes show more than 5 such jobs (an estimate, from the one-run cost above), a follow-up job adds a terminal state for 'host closed without merge'. The count is not measurable here: the snapshot has no `records/` and the state dir is outside it (Host question).",
+      "rejected": [
+        {
+          "option": "A marker file written by `RealSteps::unmerged`",
+          "why": "It needs a host read, and the cli cannot build the client without a new pub method outside the deliverables; and a reopened pull request would stay marked."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "purpose": "Add `JobRecords::verified_pass` (a verification record with final_verdict Pass), with a doc comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "purpose": "Two visibility changes only, no logic change: `Athena::unlanded_jobs` and `done` become `pub(crate)`, so `landable_from` uses the scope guard's own definition of 'unlanded' and 'done' (finding 4). Not a listed deliverable; stated in D207.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Add `LandableWork { job, title, blocked }`, `carried_jobs(links)`, the pure `landable_from(records, unlanded, carried)` and `Athena::landable_work(records)` after `interrupted_work` (after line 507). The doc comment names the root cause and says `queue()` is unchanged. Add the unit tests named `unmerged_*` for criteria 2 and 4, built on `add_request_job` (2588).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Unmerged`, `Steps::unmerged` and `Steps::land_once`, `Lander::land_once`, the `PrLander` override, `RealSteps::unmerged` and `land_with`, the `once` argument of `Drain::land`, `Drain::sweep_unmerged`, and its two call sites in `drain_with`. Update the module doc paragraph near drain.rs:179 and the `Landing::Waiting` doc (645-649) with the root cause. `queue()` is untouched. Add the inline tests `unmerged_sweep::*`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add `mod unmerged` with the `SweepLander` double and the real-record tests for criteria 2-5 (including the `drain_concurrent` variant, the two-drain tests and the commit-shape fixture). Make `numbered`, `Lines` (with its methods) and `WORDS` in `mod line_hold` `pub(super)` for reuse.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under [Unreleased] / Added stating only what the diff does, the root cause and where the fix lives.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D207 after D206 with a Provenance bullet: the root cause, sweep position, poll choice, scope-guard facts, held-line choice, the meaning of 'closed' and 'landed', and the bound and trigger of decision 10. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read drain.rs `Drain::land` (2058), `recheck_after_rebase` (2010), `attempts` (2129), `finish` (2988), `drain_with` (3439-3666), `RealSteps::land` (5274), `RealSteps::held` (4922), the `Steps` trait (695-889) and the `Lander` trait (3849). Read scope_guard.rs 277, 658-717, 806-869, 1033-1109. Read steward.rs 470-507 and the test helper `add_request_job` (2588).",
+    "store.rs: add `JobRecords::verified_pass` (final_verdict == Verdict::Pass on `verification`), with a doc comment.",
+    "scope_guard.rs: change `fn unlanded_jobs` and `fn done` to `pub(crate)`. Edit nothing else.",
+    "steward.rs: add `LandableWork`, `carried_jobs(links: &[(JobId, PrLink)]) -> BTreeSet<String>` (breadth-first over `base_jobs` of every Landed link, following each earlier link's `base_jobs` as `close_carried_prs` does), and `landable_from(records, unlanded: &HashMap<String, PrLink>, carried: &BTreeSet<String>)`. It takes verified-pass jobs on DRAINED_CHANNELS that are Blocked, or Closed(Landed) and in `unlanded` and not in `carried`. It drops any whose line is done (`request_records_with` with `unlanded.contains_key`, `group_lines`, `line_attempts`, `done`). It sorts oldest request first, ties by job id. Add `impl Athena { pub fn landable_work(&self, records) }`, which builds `unlanded` with `self.unlanded_jobs(records)` and the carried set from `crate::pr::all_links(&self.state)`. Doc comments name the root cause and say `queue()` is unchanged. Extend `add_request_job` or add a sibling that sets an outcome, a Verification (reuse an existing builder found by Grep under crates/athena-core/src) and a link. Add the `unmerged_*` unit tests.",
+    "drain.rs, traits and landing: add `Unmerged { job, title, blocked }`, `Steps::unmerged` (default empty) and `Steps::land_once` (default `land`), `Lander::land_once` (default `land`). `PrLander::land_once` calls `athena.land_pr` with `Poll { attempts: 1, delay: Duration::ZERO, sleep: &std::thread::sleep }`. Refactor `RealSteps::land` into `land_with(job, once)`, keeping the table row, `off_branch` and changed-paths code. Add `once: bool` to `Drain::land` (`attempts` passes false). Update the `Landing::Waiting` doc and the module paragraph with the root cause.",
+    "drain.rs, `RealSteps::unmerged`: load records (an error gives empty), call `self.athena.landable_work(&records)` and map to `Unmerged`. `Drain::sweep_unmerged(phase)`: list; print one ui line `drain      sweep (start|end): N verified job(s) with an unmerged pull request: <ids>`; ask `steps.held(&ids)` once and give each held job a `note_once` with its id and hold text. For each other job: stop if `steps.stop_requested()` (`set_stop(Requested)`) or `d.stopped()`. At the end phase skip a job whose line reads 'not landed'. A Blocked job goes through `steps.run`, adds the cost, and notes and continues unless the outcome is `Some(Landed)`. Find the job's line by `job`, else push one (item = job id, outcome 'passed'). Then `enter_queue`, `await_head`, `land(job, at, once)`, `once` true at the start or after one full wait. Landed: `st.landed.push`, drop the slot, `finish(&item, ItemEnd::Landed)`, and end the loop if a stop was set. Waiting: `note_once` 'job <id> is verified and its pull request is still unmerged: <why>', and remember a full wait ended Waiting. NotLanded: `note_once` with the id and reason. Budget: `finish(ItemEnd::Budget)` and end. Call `steps.item_over(job)` after each job. Count no failure and no started job.",
+    "drain.rs `drain_with`: call `sweep_unmerged(Start)` right after `steps.in_flight()` and before `steps.queue()?`. Call `sweep_unmerged(End)` after the wave loop and before `d.sweep(...)`, unless the stop is Requested, Rebuilt, RebuildFailed, NeedsReinstall or Environment. Leave `queue()` untouched.",
+    "tests/drain.rs: make `numbered`, `Lines` (and its methods) and `WORDS` in `mod line_hold` `pub(super)`. Add `mod unmerged` with `SweepLander`, which answers `Landing` values from a queue, records `land` and `land_once` calls in order with the producer-run count read from the scenario's invocations `Arc`, and writes the Open or Landed link (with optional `base_jobs`) as `land_pr` does. Write the tests of criteria 2 to 5: listing and order, Waiting twice then Landed once then none, the not-listed cases, the two-drain done-line test, the held-line test, the carried test, the same-run NotLanded skip, the commit-shape fixture, and the `drain_concurrent` variant.",
+    "drain.rs inline tests `unmerged_sweep`: with a fake `Steps` that overrides `unmerged`, `run`, `land`, `land_once` and `held`, test that a Blocked job is run then landed, that a Blocked job whose run is not Landed gives a note with its id and no land call, that a held job gets a note and no call, that a stop request ends the sweep, that a Budget answer ends the run with BudgetSpent, that the end sweep gives `land` to the first Waiting job and `land_once` to the rest, and that the end sweep does not run after a Requested stop.",
+    "CHANGELOG.md: add the entry under [Unreleased] / Added. docs/decisions.md: append D207 after D206 with a Provenance bullet, modelled on D205 and D206, without touching existing text. Confirm the last decision number by Grep `^## D2` before writing.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked`. Confirm the `line_hold` tests, the gh tests and the rebuild tests are unchanged and green."
+  ],
+  "risks": [
+    {
+      "risk": "A pull request a person closed by hand without a merge, or an old stacked one whose link has no `base_jobs`, cannot be told from records. It is listed in every run until it lands, and costs one look, at most one end wait, and one note per run.",
+      "mitigation": "The cost is bounded per job and per run (decision 10). The first run prints the count (`sweep (start): N verified job(s)…`), and more than 5 (estimate) triggers a follow-up for a terminal state. Held and done lines and carried jobs are left out by local facts, which covers the stacked-PR case that a stacked landing creates."
+    },
+    {
+      "risk": "The start sweep delays new work and the end sweep delays the report, while landings run under the landing lock.",
+      "mitigation": "The start sweep takes one look per job (seconds, estimate). The end sweep waits one full 600 s window at most (30 x 20 s, wiring.rs:64-69), then one look per other job. Both ask `stop_requested` before each job."
+    },
+    {
+      "risk": "A sweep landing that touches BUILD_PATHS sets `rebuild_due` and may end the run with Stop::Rebuilt before new work starts, or a rating may reach the target.",
+      "mitigation": "This is the drain's existing behavior after any landing (`finish`, drain.rs:2988). The re-exec carries the notes and tallies (`follow_restart`), and the new binary's start sweep finds the link Landed. The CHANGELOG states the limit."
+    },
+    {
+      "risk": "With `merge_via_rest` off, a green pull request stays open and the sweep notes it in every run.",
+      "mitigation": "The live value is true (athena.toml:199). The setting is not changed, and the note is one `note_once` line per job per run."
+    },
+    {
+      "risk": "`land_pr` for a Closed(Landed) job needs the landed commit on the checked-out branch (gh/landing.rs:899) or an existing merged PR (`confirm_existing_merge`). If the branch moved, it errors.",
+      "mitigation": "The error is a NotLanded note with the job id and the reason; nothing else is recorded, and `off_branch` (drain.rs:4784) refuses a wrong branch first."
+    },
+    {
+      "risk": "A Closed(Landed) job with no link at all, or an unreadable link file, is not listed (scope_guard.rs:1037, 1052-1056).",
+      "mitigation": "This matches the scope guard, which errs the same way. The early pull request is opened at verification start (system facts), so a job `go` closed normally has a link. `athena land` handles the rest."
+    },
+    {
+      "risk": "A pull request whose branch got commits after `record_bases` ran is excluded as carried although it holds more than the merge carried.",
+      "mitigation": "`record_bases` required the head to be an ancestor of the landing commit, and `close_carried_prs` leaves such a PR open on the host. A later push to a landed job's branch is rare; the job stays visible in `athena status` through its open link."
+    },
+    {
+      "risk": "scope_guard.rs is outside the listed deliverables.",
+      "mitigation": "Two visibility keywords, no logic change, with the reason stated in D207: the alternative is a second definition of 'unlanded'."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "the work list built at run start",
+      "dependent": "crates/athena-cli/src/drain.rs:4991-5047 `RealSteps::queue`, and the builders `approved_work` (steward.rs:570), `queued_work` (408), `interrupted_work` (474); `dead_drain_notice` (drain.rs:4247)",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged. `landable_from` is a new function beside them and `queue()` is not edited, so the plan output, `athena plan` and `dead_drain_notice` cannot change. `landable_from` lists Blocked or Closed(Landed) jobs, never Dispatched, so it cannot disagree with `interrupted_work`."
+    },
+    {
+      "name": "`Steps::unmerged` and `Steps::land_once` (default methods: empty, and delegate to `land`)",
+      "dependent": "Every `impl Steps`: tests/drain.rs:130, 1910, 7345, 8271, 9351, 9876, 10548; drain.rs:4887 (RealSteps), 5578, 5648, 5770, 5857, 5969, 7091, 7662, 8683",
+      "kind": "code",
+      "test": "cargo test -p athena-cli: the fakes see no sweep and keep their reports. `unmerged_sweep::*` overrides `unmerged` in one fake.",
+      "reason": null
+    },
+    {
+      "name": "`Lander::land_once` (default delegates to `land`)",
+      "dependent": "Every `impl Lander`: tests/drain.rs:2655 (RecordingLander), 3735 (ConfigLander), 11064 (ScriptedLander); drain.rs:3861 (PrLander)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain: the doubles need no change. `PrLander` overrides it with `Poll{attempts:1}`; the new `SweepLander` overrides it to record the call.",
+      "reason": null
+    },
+    {
+      "name": "`Drain::land` gains a `once: bool` argument",
+      "dependent": "crates/athena-cli/src/drain.rs:2239 `attempts` (only caller of `Drain::land`) and `recheck_after_rebase` (2010), `finish` (2988)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli: `attempts` passes `once = false`, so its behavior is unchanged. The rebuild and rebase tests (tests/drain.rs:2110, 2174; drain.rs inline `a_stale_job_*`) stay green. A sweep landing that touches BUILD_PATHS sets `rebuild_due` and `finish(Landed)` can end the run with Stop::Rebuilt, as after any landing.",
+      "reason": null
+    },
+    {
+      "name": "`drain_with` gains the two sweeps",
+      "dependent": "`drain` (drain.rs:3371), `drain_concurrent` (3384, the `[parallel] max_concurrency` path) and `Carried`/`follow_restart` (3681-3694), all through `drain_with` (3439); `plan` (3818) does not call it",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain unmerged (serial) and `unmerged::a_concurrent_drain_sweeps_at_both_ends`. The start sweep runs before any worker starts; the end sweep runs after the wave loop and its worker scopes have ended, so no worker or read-ahead runs beside it.",
+      "reason": null
+    },
+    {
+      "name": "visibility of `unlanded_jobs` and `done` (private to `pub(crate)`; no logic change)",
+      "dependent": "crates/athena-core/src/scope_guard.rs:1039 `unlanded_jobs` and :277 `done`, read by `line_holds` (1068), `request_records_with` (814) and the T1-T5 signals",
+      "kind": "code",
+      "test": "cargo test -p athena-core scope_guard (for example `two_verified_but_not_landed_attempts_on_one_line_are_two_attempts_that_did_not_land`, scope_guard.rs:1788) stays green. The file is outside the listed deliverables; the edit is two keywords, taken so that 'unlanded' has one definition (finding 4).",
+      "reason": null
+    },
+    {
+      "name": "Closed(Landed) jobs with an Open link left by `ScriptedLander` (tests/drain.rs:11073-11094)",
+      "dependent": "tests/drain.rs `mod line_hold` tests 11155, 11225, 11280, 11315 (`lander.calls()` of 4, 1, 4 at 11186, 11242, 11298) and `RealSteps::held` (drain.rs:4922) over `Athena::line_holds` (scope_guard.rs:1068)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain line_hold stays green unchanged: the end sweep skips a job whose line this run reads 'not landed' (decision 6) and `Steps::held` skips a held line (decision 3). No existing test starts a second drain over those links; the new (a) and (b) tests do.",
+      "reason": null
+    },
+    {
+      "name": "the pull-request link file and its fields",
+      "dependent": "crates/athena-core/src/pr.rs `PrLink`, `LinkState`, `load_link_any` (159), `all_links` (169), `taken_by_host` (68); readers display.rs:641 and drain.rs:4935 (exhaustive matches), main.rs:1002, scope_guard.rs:1039, `record_bases` (pr.rs:198), `close_carried_prs` (gh/landing.rs:381)",
+      "kind": "code",
+      "test": null,
+      "reason": "Read only. No variant, field or file is added and pr.rs, gh/landing.rs and gh/tests.rs are not edited. The sweep reads links (`load_link_any`, `all_links`) and `land_pr` keeps writing them, so the pinned gh tests (gh/tests.rs:1782, 1953, 4595-4606, 4455-4782) cannot change."
+    },
+    {
+      "name": "new read-only `JobRecords::verified_pass`",
+      "dependent": "crates/athena-core/src/store.rs `JobRecords::state` (140) and readers of `verification`",
+      "kind": "code",
+      "test": "cargo test -p athena-core unmerged covers it through `landable_from`.",
+      "reason": "A new function over the existing `verification.final_verdict`. No field, record type or state changes, so `check_record_file`, `AnyRecord` and the reconcile and status readers are unaffected."
+    },
+    {
+      "name": "`Report.jobs` and `Report.notes` gain a job line and a note for a swept job",
+      "dependent": "crates/athena-cli/src/display.rs:842 `display::drain` and tests that read `Report.jobs` or `Report.notes` (drain.rs:7177, 7885-7944, 8403)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli. A swept job adds at most one line and one note. No existing test seeds a candidate on a fake `Steps` (the default `unmerged` is empty). The only real-record tests that leave open links are the `line_hold` ones, covered above.",
+      "reason": null
+    },
+    {
+      "name": "whether the host merges over REST",
+      "dependent": "athena.toml:198-199 `[landing] merge_via_rest` (live value true); data/config.rs:302-307",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Unchanged. With it true a green pull request is merged by the sweep's `land_pr`. With it false the sweep would land nothing and note the job in every run. The sweep adds no merge method and no push path."
+    },
+    {
+      "name": "main requires linear history and an up-to-date branch",
+      "dependent": "Host merge rules (system facts): squash-only, linear history, branch up to date (docs/design/native-pr-landing.md)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "A branch behind its base is handled by `recheck_after_rebase` (drain.rs:2010) and `Steps::rebase` inside `Drain::land`, as for any landing. A conflicted pull request ends NotLanded with its reason in a note (exit 5); no auto-resolution is added."
+    },
+    {
+      "name": "appended D207",
+      "dependent": "docs/decisions.md D206 (last entry), docs/decision-links.toml, the xtask decision-log checks",
+      "kind": "rule",
+      "test": "cargo test --locked",
+      "reason": "An appended section changes no existing entry and adds nothing to `docs/decision-links.toml`. `cargo test --locked` runs the xtask decision-log tests."
+    },
+    {
+      "name": "reading refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the reading checks (reading.rs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Not touched: no reading rule is added or changed (decision 8), so no corpus case maps."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The doc comments on `steward::landable_work` and `landable_from`, the module paragraph near drain.rs:179, the new `Landing::Waiting` doc (drain.rs:645-649, which now says 'the end-of-run sweep looks once more and the next run's start sweep lands it'), the CHANGELOG entry and D207 each state the root cause: a merge is tied to the drain run that started the job's pull request, because the work list built at run start (`approved_work`, `queued_work`, `interrupted_work`) never lists a verified, unmerged job. Each also says the new list is used in `RealSteps::unmerged` and `drain_with`, not in `queue()`, why, and that 'closed' and 'landed' in criteria 2 and 4 mean taken by the host (scope_guard.rs:1033-1036).",
+      "command": "git diff -- crates/athena-core/src/steward.rs crates/athena-cli/src/drain.rs CHANGELOG.md docs/decisions.md",
+      "observes": "The root-cause sentence appears in all four places. The code change is in the work-list builder (store.rs, steward.rs) and the drain's two sweep call sites, with no job id or job-specific path. `queue()` has no diff.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Test `unmerged::a_verified_job_with_an_unmerged_pull_request_is_listed_and_landed_before_queued_work` (tests/drain.rs, new `mod unmerged`) uses `Fixture::new()` and a real `Athena`. Drain 1: one queued request A, a `SweepLander` that answers Waiting, so A is Closed(Landed) with an Open link, the original failure. It asserts `athena.landable_work(&records)` lists A (title and `blocked == false`). A request B is then queued. Drain 2: the lander answers Landed for A and for B. It asserts the lander's call order is A then B, that the count of producer runs the double read at A's call equals the count before B was queued (A landed before B's work started), `report.jobs[0].job == A`, `report.landed == 2`, and `landable_work` is empty afterwards. The core test `unmerged_work_lists_a_blocked_verified_job_and_an_unlanded_closed_landed_one` (steward.rs) covers Blocked on in-memory records through `landable_from`. The inline test `unmerged_sweep::a_blocked_job_is_run_then_landed` covers the sweep's Blocked branch with a fake `Steps`.",
+      "command": "cargo test --locked unmerged",
+      "observes": "The verified, unmerged job is listed from real records, and the drain lands it before new work. A Blocked verified job is listed and is run then landed.",
+      "fails_without": "With `landable_work` removed, or `Steps::unmerged` left at its default empty list, A is not listed, the lander is not asked for A first, and the list, order and `report.landed` assertions fail.",
+      "seam": "Production entry points: `Athena::landable_work` and `RealSteps::unmerged` (added by steps 3 and 5), and `drain::drain` into `drain_with` (exists, drain.rs:3371, 3439). The fixture is `Fixture`/`Athena` with `Scenario::default().script()` wrapped by `numbered` (tests/drain.rs:11100, made `pub(super)` by step 6). The double is `SweepLander` (step 6), a `Lander` impl injected as `RealSteps { lander }` (field exists, drain.rs:4753). It answers `Landing` values from a queue, records `land` and `land_once` calls in order with the producer-run count read from `scenario.invocations` (an `Arc` that exists, tests/drain.rs:11158), and writes the Open or Landed link as ScriptedLander does (tests/drain.rs:11073-11087; `land_pr` stores Landed on a merge, gh/tests.rs:1782, 1953). Listing, order and the Waiting rule are production code. The inline fake `Steps` follows the `World` pattern (drain.rs:7662) and overrides `unmerged`, `run`, `land` and `land_once` (step 7)."
+    },
+    {
+      "criterion": 3,
+      "method": "Test `unmerged::a_waiting_job_is_not_failed_and_is_listed_again_and_a_landed_one_is_merged_once`. Start from one real job A, Closed(Landed) with an Open link (made by a first drain), and no other work. Drain 1 (lander answers Waiting twice): assert `report.landed == 0`, no job line has outcome 'failed', exactly one job line for A, exactly one `Report.notes` entry naming A's id and 'unmerged', `stop == QueueEmpty`, and the lander saw one `land_once` call (start sweep) and one `land` call (end sweep). `landable_work` still lists A. Drain 2 (lander answers Landed): `report.landed == 1` and one lander call. Drain 3: zero lander calls, `landable_work` empty. The existing tests that pin the link `land_pr` leaves (gh/tests.rs:1782, 1953 stored link Landed after a merge; 4605 stored link stays Open when not merged) are why the double's link write is faithful. The whole `cargo test --locked` run is the recorded test check and must pass.",
+      "command": "cargo test --locked unmerged",
+      "observes": "A Waiting answer leaves no failure and no record change, and the job is listed again in the next run. A Landed answer merges it once, and it is not listed again.",
+      "fails_without": "Without the sweep the lander is never called, so the call-count and note assertions fail. If a Waiting answer counted as a failed attempt, a job line with outcome 'failed' or a second landing call would appear. If `landable_from` ignored a Landed link, drain 3 would call the lander again.",
+      "seam": "Production entry points: `drain::drain` into `drain_with`'s two sweeps (step 5), `Drain::land` with `once` (step 4), `RealSteps::land` (exists, drain.rs:5274). The double is `SweepLander` (step 6). `Report.notes` and `Report.jobs` exist (drain.rs:1326, 1843). `Lander` exists (drain.rs:3849)."
+    },
+    {
+      "criterion": 4,
+      "method": "Core test `unmerged_work_leaves_out_landed_closed_unfinished_carried_and_other_channel_jobs` (steward.rs; `add_request_job` at steward.rs:2588 extended with an outcome and a Verification) builds one `Records` and asserts the exact list from `landable_from`. Listed: a Closed(Landed) job with an Open link and a Blocked verified job on `cli`. Not listed: a Closed(Landed) job with a Landed link, one with a JobLanding record, one a Landed link carries (`carried_jobs`, including a chain A under B under C), one whose line has a later accepted attempt, a Dispatched job with a passing verification (unfinished attempt), Closed(Failed), Closed(Rejected), Closed(Abandoned), a Queued job, a Blocked job on channel `web`, and a Blocked job with no passing verification. Drain tests, real records: (a) `unmerged::a_line_taken_by_a_later_landing_is_not_listed_in_the_next_drain`. A and C ask the same words. Lander answers [NotLanded, NotLanded, Landed]. Drain 1 leaves A unlanded twice and lands C. Drain 2 makes no lander call for A (finding 4). (b) `unmerged::a_held_line_is_noted_with_its_job_ids_and_not_landed_in_the_next_drain`: the `line_hold` fixture (two same-words requests that fail to land) and a second drain with zero lander calls and one note per job id with the hold text. (c) `unmerged::a_job_a_landed_pull_request_carries_is_not_swept_again`: drain 2's double writes C's Landed link with `base_jobs: [A]`, and the end sweep makes no call for A. (d) `unmerged::closed_landed_and_unfinished_jobs_are_not_listed_or_landed`: the realistic-branch fixture, a job `go` left Closed(Landed) with a Landed link, a job closed by `athena.close` (intervention commit), a queued request (records-only commit), and one Open candidate. `landable_work` lists exactly the candidate. (e) `unmerged::a_job_not_landed_in_this_run_is_not_swept_again_at_its_end` has a job that ends NotLanded in `attempts` and asserts the end sweep makes no extra call. The existing `line_hold` tests (tests/drain.rs:11155-11315) stay green unchanged.",
+      "command": "cargo test --locked unmerged",
+      "observes": "A job taken by the host, a Closed(Failed, Rejected or Abandoned) job, a job with an unfinished attempt, a carried job, a job on a done line and a job on a held line are not listed or landed. No double merge and no re-run of verified work. A job that failed to land in this run is not tried a third time.",
+      "fails_without": "Without the state, link, landing-record, carried, done-line and held filters, the Landed-link, JobLanding, Dispatched, Failed, carried, done-line and held jobs would be listed and the exact-list and call-count assertions fail. Without the same-run skip, `line_hold`'s `lander.calls()` assertions (4, 1, 4) fail.",
+      "seam": "Production entry points: `steward::landable_from` (pure, called with test maps in the same shape as `interrupted_work`'s closure, steward.rs:474), `Athena::landable_work` and `RealSteps::unmerged` (steps 3 and 5). Real `Fixture`/`Athena`, `athena.close` (exists, manage.rs:74; used at tests/drain.rs:6262) and `ScriptedLander`-style link writes. The double is `SweepLander`, which only answers and writes links. Done-line, carried, held and same-run filters are production code. The in-memory records come from `add_request_job` (exists, extended by step 3). `mod line_hold`'s `numbered`, `Lines` and `WORDS` are made `pub(super)` (step 6) so a sibling module reuses them."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff for two call sites of `sweep_unmerged` in `drain_with`: the first after `steps.in_flight()` and before `let view = steps.queue()?` (about drain.rs:3454-3457); the second after the wave loop and before `d.sweep(&view, &plan, &wave)` (about 3578-3579), skipped on the five stops of decision 1. The test of criterion 3 asserts the note: one `Report.notes` entry naming the job id for a job that stays unlanded, one lander call per sweep. `unmerged::a_concurrent_drain_sweeps_at_both_ends` asserts the same through `drain::drain_concurrent(&steps, limits, &lines, 2)` (exists, drain.rs:3384; used at tests/drain.rs:9971). Inline test `unmerged_sweep::the_end_sweep_waits_once` asserts the first Waiting job gets `land` and the rest `land_once`.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs",
+      "observes": "Two call sites in the diff. A job that stays unlanded appears in the run report notes with its job id, in `drain` and `drain_concurrent` alike.",
+      "fails_without": "With only the start sweep, the end-sweep `land` call count is 0, not 1, and the test fails. With no note, the notes assertion fails.",
+      "seam": "Production entry points: `drain_with` via `drain::drain` and `drain::drain_concurrent` (exist). The double is `SweepLander` and the fake `Steps` (steps 6 and 7). Notes are read from `Report.notes` (exists, drain.rs:1326)."
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff. CHANGELOG.md gets one entry under [Unreleased] / Added, in the style of the entries near CHANGELOG.md:12-22. It states only what the diff does: `landable_work`, `Steps::unmerged` and `land_once`, the two sweeps, one look at the start and one wait at the end, left out are carried, done-line and held-line jobs, the end sweep skips jobs that failed to land in the run, notes with job ids, the root cause, that `queue()` is unchanged, that 'closed' and 'landed' mean taken by the host, and 'no refusal rule added; 0% of past accepted readings newly refused'. docs/decisions.md gets one appended section `## D207 · …` after D206, modelled on D205 and D206, with a Provenance bullet, the root cause, decisions 1 to 10 in short, and the corrected `retry_landing` lines (close.rs:461-602). The decisions.md diff has no removed lines.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "The entry and D207 exist. The decisions.md diff is additions only. `cargo test --locked` runs the repository's decision-log checks.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three recorded checks on the final tree. The existing drain tests keep passing because `Steps::unmerged`, `Steps::land_once` and `Lander::land_once` have default bodies, so every `impl Steps` (tests/drain.rs:130, 1910, 7345, 8271, 9351, 9876, 10548; drain.rs:4887, 5578, 5648, 5770, 5857, 5969, 7091, 7662, 8683) and every `impl Lander` (tests/drain.rs:2655, 3735, 11064; drain.rs:3861) compiles unchanged. No `LinkState` variant is added, so display.rs:641 and drain.rs:4935 are untouched.",
+      "command": "cargo test --locked",
+      "observes": "`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` all exit 0, with the `line_hold` tests, the gh tests and the rebuild tests (tests/drain.rs:2110, 2174) unchanged.",
+      "fails_without": "A compile break in an `impl Steps` or `impl Lander`, a changed `lander.calls()` in `line_hold`, or a clippy lint would fail a check.",
+      "seam": "The checks themselves. The default-method seam exists in the `Steps` trait (drain.rs:695-889) and the `Lander` trait (drain.rs:3849-3851)."
+    }
+  ],
+  "open_questions": [
+    "Host: how many Closed(Landed) jobs in the live state dir have an Open `pr-link.json`, no landing record, are not carried by a Landed link's `base_jobs`, and sit on a line that is not done? Of those, how many have a pull request a person closed by hand? The snapshot has no `records/` and the state dir is outside it, so this plan cannot give the figure. The start sweep prints the count at its first run, and decision 10 sets the follow-up trigger at more than 5."
+  ],
+  "producer_section_sha256": "d174f5c332b4c7df786809eb8b1568e465b127d59f609f9eb9b5054ff56c64a9"
+}

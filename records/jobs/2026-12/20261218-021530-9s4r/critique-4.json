@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-021530-9s4r",
+  "round": 4,
+  "at": "2026-12-18T11:02:03.129982021Z",
+  "invocation_seq": 9,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The criterion 3 demonstration's expected lander calls contradict its own setup",
+      "evidence": "The test starts from a job A that is already Closed(Landed) with an Open link and has no other work. So in 'Drain 1', A is never worked by `attempts` (drain.rs:2129-2250 runs only queue items, and queued_work lists only Queued/Proposed, steward.rs:414). Yet the demonstration expects 'land once from attempts' in addition to two `land_once` calls, while the lander 'answers Waiting twice'. It also says the end-sweep `land_once` is because A 'already waited a full poll in this run's attempts', which cannot happen in this setup. In this setup the end sweep gives A `land_once` only because the start sweep wrote 'waiting to merge' on A's line (drain.rs:2108). Fix: Make the expected calls match the setup. Either assert exactly two `land_once` calls (start and end) and no `land` in drain 1, or let drain 1 work A from the queue (attempts `land` → Waiting, then end-sweep `land_once`) and assert that instead. Give the lander enough queued answers for the calls asserted.",
+      "location": "Demonstration for criterion 3 (changed); Decision 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The end sweep's full-wait branch is almost never reached, so the stated reason for it does not hold",
+      "evidence": "Step 5 gives `land_once` at the end to any job whose line this run reads 'waiting to merge'. The start sweep's `Drain::land` writes 'waiting to merge: …' on the line of every pending candidate (drain.rs:2105-2109). An `attempts` Waiting writes the same text. A NotLanded job is skipped. So every candidate that is still pending at the end already has that text, and the full `land` wait only applies to a job with no line, which needs a fake `Steps` to construct (`the_end_sweep_waits_once`). The behavior is still safe, because one look at the end still catches a pull request that turned green. But decision 4's account of 'the first such job gets Steps::land' describes a path that real runs do not take. Fix: Choose one of two fixes. (a) State in decision 4 and D207 that the end sweep takes one look per job in practice. Drop the full-wait branch and its inline test. (b) Record in `JobLine` or `st` whether a job's Waiting came from a full poll, and give the full wait to a job that only had the start sweep's one look. Either way, make the inline test match the rule.",
+      "location": "Decision 4; Step 5 (end-phase poll choice)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A job that went Blocked during this run's attempts is run again by the end sweep",
+      "evidence": "The end sweep skips only jobs whose line reads 'not landed'. A job that ends Blocked in `attempts` (local edits, close.rs:379-411) goes back through `run_job` on its next attempt (drain.rs:2225-2229). Its landing text is not 'not landed', so the end sweep calls `steps.run` (`retry_landing`) a third time in the same run and writes a second note. This is harmless (no model call) but repeats a failure that just happened, which is the reason decision 6 gives for skipping NotLanded jobs. Fix: Also skip at the end sweep any Blocked candidate that this run already ran (its line's outcome reads blocked, or its id is in `st.tried`). Add the case to the inline end-sweep tests.",
+      "location": "Decision 6; Step 5 (end-phase skip rule)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 4 resolves every earlier blocker and major finding. Round 1 (closed pull requests listed forever): carried jobs and jobs on a done line are left out using local facts. Pull requests closed by hand are a stated residual, with a cost bound and a follow-up trigger. Round 2 (cross-run retries and double merges): a line with an accepted attempt drops its older candidates, and a two-drain test is added. Round 3 major 2 (held lines skipped): the sweep now lands the newest candidate of each line, held or not, in line with drain.rs:2155-2158, and adds a test for rejected → retry passes → Waiting → next drain lands it. Round 3 major 3 (dependents): focus.rs:134, job_plan.rs:128 and job_plan.rs:185 are listed and tested with `cargo test -p athena-cli`, and the reasons hold: RecordingLander writes no link, and focus.rs only reaches `drain::plan`. I checked the code the plan builds on. `request_records_with` is pub(crate) at scope_guard.rs:814, and `group_lines`/`line_attempts` are pub at 177/216, with pub `AttemptRecord.verdict`. In `attempt_of` (680-684), a job the predicate marks counts as Failed, so the Open-only predicate gives the done-line behavior the plan describes. `load_link_any` and `all_links` are pub. The JobLanding test is copied from 1040-1046. `drain_with` (3439-3579) has a `Drain` in hand before `steps.queue()?`, and `d.sweep` follows the wave loop, so both call sites are where the plan puts them. The plan stays inside the listed deliverables, and scope_guard.rs is not edited. The three findings are all minor: the criterion 3 demonstration expects lander calls its setup cannot produce; the end sweep's full-wait branch is practically unreachable because the start sweep already marks pending jobs 'waiting to merge'; and the end sweep re-runs a job that went Blocked earlier in the same run. None of them stops the fix or leaves a criterion unshown."
+}

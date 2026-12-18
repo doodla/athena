@@ -6421,3 +6421,68 @@ should replace those estimates with its figures.
   `crates/athena-core/src/reading/checks.rs` (`check_reading_acceptance`), `crates/athena-core/src/steward.rs`,
   `crates/athena-core/src/disk.rs` and `crates/athena-core/src/manage.rs`. Number: the retried job was asked to add
   D204, but D204 and D205 were already taken, so this entry is D206. Not measured: every relayed figure.
+
+## D207 · A verified job's merge belongs to its state, so the drain sweeps for unmerged verified jobs at both ends of a run
+
+- **Status:** accepted and built. Code: `crates/athena-core/src/steward.rs` (`landable_from`, `Athena::landable_work`,
+  `carried_jobs`), `crates/athena-core/src/store.rs` (`JobRecords::verified_pass`) and
+  `crates/athena-cli/src/drain.rs` (`Steps::unmerged`, `Steps::land_once`, `Drain::sweep_unmerged`).
+- **Case:** A merge was tied to the drain run that started the job's pull request, not to the job's state. A run
+  builds its work list once, when it starts, from `approved_work`, `queued_work` and `interrupted_work`; all three
+  list jobs that still have something to run. A job that passed verification and then waited on its pull request
+  (the checks were pending when the run's poll ended, or the landing was blocked) is none of them, so no later run
+  merged it, though the drain's own comment said "a later run merges it". `go` records a verified job landed
+  locally before the drain lands its pull request, so such a job reads as accepted in the records while the host
+  has not taken it. Two introspections in two jobs (20261216-121029-kr5f and 20261217-162035-bhbx) record the
+  failure class, each proposing a sweep of verified jobs with an unmerged pull request at the start of a run.
+- **Decision:** The work list gets a second source, built from the job's state. `Athena::landable_work` lists a
+  job whose final verdict is a pass, on a drained channel, that is blocked, or is recorded landed with an open
+  pull-request link and no landing record. It leaves out a job a landed link carries (`base_jobs`, followed down a
+  stack, as `close_carried_prs` walks them), a job whose link is landed or merged with other content, and a job
+  whose line of work has an accepted attempt. A dispatched job, a closed job that did not land and a job on another
+  channel are never listed. "Closed" and "landed" mean the host took the job (a landed link or a landing record);
+  a job recorded landed whose pull request the host has not taken is a candidate. Per line only the newest
+  candidate is landed, so the same work cannot merge twice; each older one is a note with its job id, whether or not
+  the line is held (a hold refuses new reads and runs, never the landing of work already verified). The drain
+  sweeps twice, in `drain_with`, not in `queue()`: `queue()` feeds `prepare` and `athena plan`, which order and
+  refuse open requests by deliverable paths, and a verified job needs none of that, only the ordinary landing step.
+  The start sweep runs after the in-flight rows and before the queue is read, so before new work, with one look at
+  the checks per job (`Steps::land_once`). The end sweep runs after the last wave, waits once (the full poll) for
+  the first job this run did not poll, and gives one look to the rest, so a sweep waits at most one window; it
+  skips a job this run's landing step found not landed, and it does not run after a requested stop, a rebuild, an
+  unreadable landed config or an environment stop. A blocked job first has its landing retried through
+  `Steps::run`, which makes no model call, and is landed only if that lands it locally. A job that stays unlanded
+  is a note with its job id and never a failure. The early-run CI wait of a landing (up to 600 s, system facts)
+  ignores the poll's attempt count; it applies only while the early commit's run is still in progress, which is
+  rare for a job an earlier run left. A pull request that is behind its base is refused by the host (the real
+  drain does not rebase: `Steps::rebase` is not overridden) and is a note with the host's words, listed again until
+  another landing moves the base. No reading rule is added or changed: expected share of past accepted readings
+  refused, 0%.
+- **Alternatives:**
+  - (a) Add the jobs to `queue()` items: rejected, the plan can refuse, reorder or defer them behind new work, and
+    every `Item` and `QueueView` would change.
+  - (b) Run the job again through `Steps::run`: rejected, `go` closes a landed job and it would re-run verified
+    work.
+  - (c) Ask the host for each pull request's state and write a "closed" marker: rejected, the cli cannot build the
+    host client without a new public method, and a reopened pull request would stay marked.
+  - (d) Skip the candidates of a held line: rejected, a rejection followed by a passing retry that ends waiting is
+    the normal retry path and is held, so its green pull request would stay unmerged for ever.
+  - (e) Refuse the start of a drain while an unmerged job exists: rejected, a refusal rule; the drain was missing
+    information, not permission.
+- **Tradeoff:** Every run reads the records and the link files twice more. A pull request a person closed by hand,
+  or an old stacked one with no `base_jobs`, cannot be told from records and costs one look and one note in each
+  run until it lands or its line is done. If the first run's line `drain      sweep (start): N verified job(s) ...`
+  shows more than 5 such jobs (an estimate), a follow-up job adds a terminal state for "closed on the host without
+  merging". Not measured: how many such jobs the live state holds; the records are not in this checkout.
+- **Reversal cost:** Low; remove the two `sweep_unmerged` calls and the trait methods. No record, link or
+  configuration changed.
+- **Provenance:** Extends D194 (restart tolerance: a passed job killed before its landing) and D200 (the detached
+  drain) in prose only; no link in `docs/decision-links.toml`. Request: fix the cause of the failure class
+  drain-ends-before-merging-green-pr-main-behind-base-later-jobs-held-for-disk (job 20261218-021530-9s4r). Read:
+  `crates/athena-cli/src/drain.rs` (`queue`, `attempts`, `land`, `drain_with`, `RealSteps::land`),
+  `crates/athena-core/src/steward.rs` (`queued_work`, `interrupted_work`), `crates/athena-core/src/scope_guard.rs`
+  (`unlanded_jobs`, `line_holds`, `request_records_with`), `crates/athena-core/src/pr.rs` (`PrLink`, `LinkState`,
+  `all_links`, `record_bases`), `crates/athena-core/src/gh/landing.rs` (`land_pr`, `close_carried_prs`) and
+  `crates/athena-cli/src/wiring.rs` (`checks_poll`). Ran: `cargo test -p athena-core unmerged_work`,
+  `cargo test -p athena-cli --lib unmerged_sweep` and `cargo test -p athena-cli --test drain unmerged::`; the
+  drain tests fail when `Steps::unmerged` lists nothing. Not measured: the live count of unmerged verified jobs.

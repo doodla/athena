@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-021530-9s4r",
+  "round": 1,
+  "at": "2026-12-18T10:26:37.236519799Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The rule for finding unmerged jobs also matches closed, unmerged pull requests, and nothing ever removes them from the list",
+      "evidence": "`close_carried_prs` closes an earlier stacked job's pull request with `host.close_pr` but never rewrites that job's link, so the link stays `LinkState::Open`. The carried job has no landing record of its own, because the record names the job that carried it, so `merged_by_landing` does not exclude it either. `observe_merge` returns NotMerged for a closed pull request, and `land_pr` then calls `remote_head` and `wait_for_checks` (up to the 30 x 20 s poll) and may ask the host to merge. There is no `PrState::Closed` branch anywhere in landing.rs. As a result, `landable_work` lists every carried job and every pull request closed by hand, at both sweeps of every run, forever. Risk 3's remedy, 'close it with `athena close`', does not apply: the job is already Closed(Landed), and run/mod.rs:543 shows closed jobs are refused. Fix: Give the work-list builder the missing fact: whether the host closed the pull request without merging it. For example, have `close_carried_prs` mark the carried link as terminal, and have `land_pr` record a host-closed, unmerged pull request so that `open_pr` returns false afterwards. Alternatively, have the sweep read `pr_status` and skip pull requests that are not open, before it calls `land`. Add a criterion 4 case for a job whose Open link points at a closed pull request (both the carried case and the closed-by-hand case) and assert it is not listed. Also state the expected volume: how many existing Closed(Landed) jobs with Open links the first sweep would pick up.",
+      "location": "Plan Decision 2, Decision 4 (NotLanded row), Risk 3; crates/athena-core/src/gh/landing.rs:381-467, 180-238; crates/athena-core/src/pr.rs:455-467",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "For a Blocked job the sweep calls Steps::run without reserving any budget",
+      "evidence": "Steps documents that every call that can spend money is reserved first, and `run_job` reserves the read and run caps (drain.rs:1768-1799). The plan calls `steps.run(job)` directly and only adds the cost afterwards, so a run whose budget is already spent could still start a landing retry. Fix: Either check that `retry_landing` makes no model call and say so, or reserve the run cap the way `run_job` does and end the sweep with Stop::BudgetSpent when it does not fit.",
+      "location": "Plan Decision 3, Step 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Every pending pull request can block the start of new work for up to two poll windows",
+      "evidence": "`PrLander` runs the full `checks_poll` (wiring.rs:64, up to about 10 minutes) for each swept job, under the landing lock. The start sweep runs before `prepare`, so N pending pull requests can delay all new work by up to N x 10 minutes (estimate) in every run. Fix: Give the start sweep a short poll (one look) so that only the end sweep waits for checks, or cap the total wait across the sweep. Record that choice in the decision.",
+      "location": "Plan Decision 5, Risk 1",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'merged once' and 'not listed again' assertions depend on the test double writing a Landed link",
+      "evidence": "In these tests the Landed link is written by `ScriptedLander`, not by production code, so the check that a landed job is never listed again partly tests the double. Fix: Add one assertion that does not depend on the double. For example, after a Landed answer, check that a landing record or a Landed link written by a production path keeps `landable_work` empty. Or state that the double copies `land_pr`'s link write and cite the line it copies.",
+      "location": "Demonstrations for criteria 2 and 3 (ScriptedLander)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The plan departs from criterion 1's wording ('its use in drain.rs queue()')",
+      "evidence": "`queue()` is left unchanged, and the new list is used in `RealSteps::unmerged` and `drain_with`. The plan gives its reason, which is sound. Fix: Have the change description and D207 say explicitly that the list is used in `drain_with` and not in `queue()`, and why, so the verifier does not read it as a missed criterion.",
+      "location": "Plan Decision 1",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the plan against drain.rs, steward.rs, pr.rs, gh/landing.rs, run/close.rs and run/mod.rs. Most of its claims hold. `go` closes a verified job as Landed locally (close.rs:326-376). `Drain::land` (drain.rs:2058) handles the Landed, NotLanded and Waiting results, and the drain ends the item on Waiting (drain.rs:2245). Nothing in queued_work, interrupted_work or approved_work lists such a job, and `load_link_any`, `store_link`, `LinkState`, `DRAINED_CHANNELS`, `add_request_job` and the `lander` seam on `RealSteps` all exist. The root cause is named correctly, and a separate start sweep and end sweep that reuse `Drain::land` is a reasonable design. The plan says plainly where it departs from criterion 1's wording. The main defect is in how the plan decides a job is unmerged: \"Closed(Landed), passed verification, pr-link state Open, and no landing record naming the job\". That rule also matches pull requests that were closed without merging, and nothing in the plan ever takes such a job off the list. `close_carried_prs` (gh/landing.rs:381-467) closes the pull requests of earlier stacked jobs on the host but leaves their links Open. `land_pr`, `observe_merge` and `check_merged` have no handling for a closed pull request (no `PrState::Closed` in landing.rs). So every carried job and every pull request closed by hand would be swept twice in every drain run, with no end. Each sweep can spend a full check poll and then fail the merge, and the plan's suggested way out (`athena close`) cannot work on a job that is already closed. The plan needs to fix this before it can be accepted. The other findings are minor."
+}
