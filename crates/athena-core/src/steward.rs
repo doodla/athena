@@ -506,6 +506,166 @@ pub fn interrupted_work(records: &Records, running: &dyn Fn(&str) -> bool) -> Ve
     found.into_iter().map(|(_, work)| work).collect()
 }
 
+/// A verified job whose pull request the host has not merged: the work [`Athena::landable_work`] lists for the
+/// drain's sweep. It needs landing and nothing else; it is never run again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandableWork {
+    pub job: JobId,
+    pub title: String,
+    /// True when the job is blocked (verified, landing refused by local edits): the sweep retries its landing
+    /// first. False when `go` recorded it landed locally and only the host's merge is missing.
+    pub blocked: bool,
+    /// Older candidates on the same line of work, oldest first. Only the newest candidate of a line is
+    /// landed, so a second copy of the same work cannot merge; these are named in a note.
+    pub also: Vec<JobId>,
+}
+
+/// The jobs whose pull-request branch a merge already carried: every job in the `base_jobs` of a landed link,
+/// and every job in the `base_jobs` of those jobs' own links, as `close_carried_prs` (in `gh/landing.rs`)
+/// walks them. Such a job's change is in the default branch, so its own pull request needs no merge.
+pub fn carried_jobs(links: &[(JobId, crate::pr::PrLink)]) -> BTreeSet<String> {
+    let by_job: std::collections::HashMap<&str, &crate::pr::PrLink> =
+        links.iter().map(|(id, l)| (id.as_str(), l)).collect();
+    let mut queue: Vec<&str> = links
+        .iter()
+        .filter(|(_, l)| l.state == crate::pr::LinkState::Landed)
+        .flat_map(|(_, l)| l.base_jobs.iter().map(String::as_str))
+        .collect();
+    let mut carried = BTreeSet::new();
+    while let Some(job) = queue.pop() {
+        if carried.insert(job.to_string())
+            && let Some(link) = by_job.get(job)
+        {
+            queue.extend(link.base_jobs.iter().map(String::as_str));
+        }
+    }
+    carried
+}
+
+/// The verified jobs a drain still has to land, chosen from `records` alone (no host is asked).
+///
+/// Root cause this list fixes: a merge was tied to the drain run that started the job's pull request, not to
+/// the job's state. The work list a run builds when it starts ([`approved_work`], [`queued_work`],
+/// [`interrupted_work`]) holds jobs that still have something to run. A job that passed verification and then
+/// waited on its pull request (the checks were pending when the run's poll ended) is none of those, so no later
+/// run merged it. This list is built from the job's state and is used in `RealSteps::unmerged` and
+/// `drain_with` (`crates/athena-cli/src/drain.rs`), not in `queue()`, which feeds the plan that orders new
+/// work; a verified job needs no plan, only a landing.
+///
+/// A job is listed when its final verdict is a pass, its request is on one of [`DRAINED_CHANNELS`], and it is
+/// either blocked (the landing was refused locally), or recorded landed (`go` records that before the pull
+/// request merges) while `open` holds its pull-request link, which is still open (no landing record names it,
+/// and the caller read the link). It is left out when `carried` names it (a landed merge carried its branch)
+/// or when its line of work is done: an attempt of its line was accepted, which includes a job whose link
+/// the host took. A job with no link, a closed job that did not land, a job still dispatched (an unfinished
+/// attempt: [`interrupted_work`] reads it again) and a job on another channel are never listed.
+///
+/// Per line of work only the newest candidate is listed; the older ones are named in its `also`. Oldest
+/// first, ties by job id.
+pub fn landable_from(
+    records: &Records,
+    open: &std::collections::HashMap<String, crate::pr::PrLink>,
+    carried: &BTreeSet<String>,
+) -> Vec<LandableWork> {
+    let candidates: Vec<&JobRecords> = records
+        .jobs
+        .values()
+        .filter(|j| j.verified_pass())
+        .filter(|j| {
+            j.request
+                .as_ref()
+                .is_some_and(|r| DRAINED_CHANNELS.contains(&r.channel.as_str()))
+        })
+        .filter(|j| !carried.contains(j.id().as_str()))
+        .filter(|j| match j.state() {
+            JobState::Blocked => true,
+            JobState::Closed(OutcomeState::Landed) => open.contains_key(j.id().as_str()),
+            _ => false,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // The lines of work are the scope guard's, with this sweep's own rule for "not taken by the host": only
+    // a job whose link is open reads as an attempt that did not land. A job whose link the host took, or
+    // whose pull request merged other content, reads as accepted, so its line is done.
+    let requests =
+        crate::scope_guard::request_records_with(records, &|j| open.contains_key(j.id().as_str()));
+    let lines = crate::scope_guard::group_lines(&requests);
+    let mut by_line: std::collections::BTreeMap<usize, Vec<&JobRecords>> = Default::default();
+    for job in candidates {
+        let at = requests.iter().position(|r| r.id == job.id().as_str());
+        let line = at.and_then(|at| lines.iter().position(|l| l.contains(&at)));
+        if let Some(line) = line {
+            let attempts = crate::scope_guard::line_attempts(&requests, &lines[line]);
+            if attempts
+                .iter()
+                .any(|a| a.verdict == crate::scope_guard::Verdict::Accepted)
+            {
+                continue;
+            }
+        }
+        // A candidate that is in no request line stands alone.
+        by_line
+            .entry(line.unwrap_or(usize::MAX - by_line.len()))
+            .or_default()
+            .push(job);
+    }
+    let received = |j: &JobRecords| j.request.as_ref().map(|r| r.received_at);
+    let mut found: Vec<(Timestamp, LandableWork)> = Vec::new();
+    for mut jobs in by_line.into_values() {
+        jobs.sort_by(|a, b| (received(a), a.id().as_str()).cmp(&(received(b), b.id().as_str())));
+        let Some(newest) = jobs.pop() else {
+            continue;
+        };
+        let Some(at) = received(newest) else {
+            continue;
+        };
+        found.push((
+            at,
+            LandableWork {
+                job: newest.id().clone(),
+                title: newest.title(),
+                blocked: newest.state() == JobState::Blocked,
+                also: jobs.iter().map(|j| j.id().clone()).collect(),
+            },
+        ));
+    }
+    found.sort_by(|a, b| (a.0, a.1.job.as_str()).cmp(&(b.0, b.1.job.as_str())));
+    found.into_iter().map(|(_, work)| work).collect()
+}
+
+impl Athena {
+    /// The verified jobs whose pull request the host has not merged, for the drain's sweep ([`landable_from`]).
+    /// It reads the jobs' pull-request link files and the landing records and asks no host. `open` is every job
+    /// recorded landed that has no job-landing record and whose link is open; `carried` comes from every
+    /// landed link's `base_jobs`. A link that cannot be read leaves its job out, as the scope guard does.
+    pub fn landable_work(&self, records: &Records) -> Vec<LandableWork> {
+        let landed: std::collections::HashSet<&str> = records
+            .landings
+            .iter()
+            .flat_map(|l| l.commits.iter())
+            .filter(|c| c.kind == athena_data::history::LandingKind::JobLanding)
+            .filter_map(|c| c.job.as_ref().map(|j| j.as_str()))
+            .collect();
+        let open: std::collections::HashMap<String, crate::pr::PrLink> = records
+            .jobs
+            .values()
+            .filter(|j| j.state() == JobState::Closed(OutcomeState::Landed))
+            .filter(|j| !landed.contains(j.id().as_str()))
+            .filter_map(|j| {
+                let link = crate::pr::load_link_any(&self.state, j.id())
+                    .ok()
+                    .flatten()?;
+                (link.state == crate::pr::LinkState::Open)
+                    .then(|| (j.id().as_str().to_string(), link))
+            })
+            .collect();
+        let (links, _skipped) = crate::pr::all_links(&self.state);
+        landable_from(records, &open, &carried_jobs(&links))
+    }
+}
+
 /// What the drain does with one job a leftover in-flight row names ([`leftover_row_outcome`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftoverRow {
@@ -1552,8 +1712,10 @@ pub fn is_job(reference: &Reference) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pr::LinkState;
     use athena_context::outputs::StewardRefOutput;
     use std::cell::RefCell;
+    use std::collections::HashMap;
 
     fn at() -> Timestamp {
         "2026-10-14T12:00:00Z".parse().unwrap()
@@ -2619,6 +2781,260 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    /// Adds a request job with a job record, made `minute` past noon, that ended as `outcome` (none: still
+    /// dispatched) and whose verification passed or failed.
+    fn add_verified_job(
+        records: &mut Records,
+        id: &str,
+        channel: &str,
+        text: &str,
+        minute: u32,
+        outcome: Option<OutcomeState>,
+        pass: bool,
+    ) {
+        add_request_job(records, id, channel, text, false);
+        let at: Timestamp = format!("2026-11-01T12:{minute:02}:00Z").parse().unwrap();
+        let record = records.jobs.get_mut(id).unwrap();
+        record.request.as_mut().unwrap().received_at = at;
+        record.outcome = outcome.map(|state| athena_data::records::Outcome {
+            job: JobId::parse(id).unwrap(),
+            state,
+            reason: "ended".into(),
+            at,
+            totals: None,
+            branch: None,
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        });
+        record.verification = Some(athena_data::records::Verification {
+            job: JobId::parse(id).unwrap(),
+            candidate_commit: "0".repeat(40),
+            verified_fingerprint: "0".repeat(64),
+            tool_config_from_base: vec![],
+            checks: vec![],
+            check_cleanup: vec![],
+            verifier_invocation: None,
+            criteria: vec![],
+            findings: vec![],
+            request_reading_mismatch: None,
+            agent_verdict: None,
+            final_verdict: if pass {
+                athena_data::records::Verdict::Pass
+            } else {
+                athena_data::records::Verdict::Fail
+            },
+            reasons: vec![],
+            inputs: vec![],
+            summary: None,
+        });
+    }
+
+    fn pr_link(
+        job: &str,
+        number: u64,
+        state: crate::pr::LinkState,
+        bases: &[&str],
+    ) -> crate::pr::PrLink {
+        crate::pr::PrLink {
+            pr_number: number,
+            host: "github.com".into(),
+            repository: "example/project".into(),
+            head: "a".repeat(40),
+            job: job.into(),
+            state,
+            merged_commit: None,
+            base_jobs: bases.iter().map(|b| b.to_string()).collect(),
+        }
+    }
+
+    fn listed(work: &[LandableWork]) -> Vec<String> {
+        work.iter().map(|w| w.job.as_str().to_string()).collect()
+    }
+
+    const A: &str = "20261101-120000-aaa1";
+    const B: &str = "20261101-120001-aaa2";
+    const C: &str = "20261101-120002-aaa3";
+    const D: &str = "20261101-120003-aaa4";
+
+    #[test]
+    fn unmerged_work_lists_a_blocked_verified_job_and_an_open_unlanded_one() {
+        let mut records = Records::default();
+        // A: `go` recorded it landed, its pull request is open. B: verified, landing blocked.
+        add_verified_job(
+            &mut records,
+            A,
+            "cli",
+            "Do a.",
+            1,
+            Some(OutcomeState::Landed),
+            true,
+        );
+        add_verified_job(
+            &mut records,
+            B,
+            "steward",
+            "Do b.",
+            2,
+            Some(OutcomeState::Blocked),
+            true,
+        );
+        let open = HashMap::from([(A.to_string(), pr_link(A, 7, LinkState::Open, &[]))]);
+        let work = landable_from(&records, &open, &BTreeSet::new());
+        assert_eq!(listed(&work), [A, B], "oldest first");
+        assert!(!work[0].blocked && work[1].blocked);
+        assert_eq!(work[0].title, records.jobs[A].title());
+        // With no open link A is not listed; B is blocked, so it needs no link.
+        let work = landable_from(&records, &HashMap::new(), &BTreeSet::new());
+        assert_eq!(listed(&work), [B]);
+    }
+
+    #[test]
+    fn unmerged_work_leaves_out_taken_closed_unfinished_carried_and_other_channel_jobs() {
+        let mut records = Records::default();
+        let mut id = 0;
+        let mut add = |records: &mut Records, outcome, pass, channel: &str| {
+            id += 1;
+            let job = format!("20261101-12{id:02}00-b{id:03}");
+            let text = format!("Do thing {}.", "x".repeat(id));
+            add_verified_job(records, &job, channel, &text, id as u32, outcome, pass);
+            job
+        };
+        let landed = Some(OutcomeState::Landed);
+        let open_job = add(&mut records, landed, true, "cli");
+        let taken = add(&mut records, landed, true, "cli");
+        let merged_other = add(&mut records, landed, true, "cli");
+        let carried = add(&mut records, landed, true, "cli");
+        let dispatched = add(&mut records, None, true, "cli");
+        let failed = add(&mut records, Some(OutcomeState::Failed), true, "cli");
+        let rejected = add(&mut records, Some(OutcomeState::Rejected), true, "cli");
+        let abandoned = add(&mut records, Some(OutcomeState::Abandoned), true, "cli");
+        let web = add(&mut records, Some(OutcomeState::Blocked), true, "web");
+        let unverified = add(&mut records, Some(OutcomeState::Blocked), false, "cli");
+        // A queued request: no job record, no outcome, no verification.
+        add_request_job(
+            &mut records,
+            "20261101-125900-ccc1",
+            "cli",
+            "Queued work.",
+            false,
+        );
+        records.jobs.get_mut("20261101-125900-ccc1").unwrap().job = None;
+        // `open` is what the caller reads from the link files: only open links are in it. `taken` has a
+        // landed link and `merged_other` one merged with other content, so neither is in `open`.
+        let open = HashMap::from([
+            (
+                open_job.clone(),
+                pr_link(&open_job, 1, LinkState::Open, &[]),
+            ),
+            (carried.clone(), pr_link(&carried, 4, LinkState::Open, &[])),
+        ]);
+        // A landed pull request carried `carried`'s branch.
+        let links = vec![
+            (
+                JobId::parse(&taken).unwrap(),
+                pr_link(&taken, 2, LinkState::Landed, &[&carried]),
+            ),
+            (
+                JobId::parse(&merged_other).unwrap(),
+                pr_link(&merged_other, 3, LinkState::MergedUnverified, &[]),
+            ),
+        ];
+        let work = landable_from(&records, &open, &carried_jobs(&links));
+        assert_eq!(
+            listed(&work),
+            [open_job.as_str()],
+            "only the open, uncarried landed job"
+        );
+        for left_out in [
+            &dispatched,
+            &failed,
+            &rejected,
+            &abandoned,
+            &web,
+            &unverified,
+        ] {
+            assert!(
+                !listed(&work).contains(left_out),
+                "{left_out} must not be listed"
+            );
+        }
+        // The same jobs with every other kind of link and state still list only the open one.
+        assert_eq!(
+            landable_from(&records, &open, &BTreeSet::new()).len(),
+            2,
+            "uncarried, both open ones"
+        );
+    }
+
+    #[test]
+    fn unmerged_work_lists_only_the_newest_candidate_of_a_line_and_nothing_of_a_done_line() {
+        let mut records = Records::default();
+        // A and B ask the same words, and both are landed locally with an open pull request.
+        add_verified_job(
+            &mut records,
+            A,
+            "cli",
+            "Do the same.",
+            1,
+            Some(OutcomeState::Landed),
+            true,
+        );
+        add_verified_job(
+            &mut records,
+            B,
+            "cli",
+            "Do the same.",
+            2,
+            Some(OutcomeState::Landed),
+            true,
+        );
+        let mut open = HashMap::from([
+            (A.to_string(), pr_link(A, 1, LinkState::Open, &[])),
+            (B.to_string(), pr_link(B, 2, LinkState::Open, &[])),
+        ]);
+        let work = landable_from(&records, &open, &BTreeSet::new());
+        assert_eq!(listed(&work), [B], "one landing for the line");
+        assert_eq!(work[0].also, [JobId::parse(A).unwrap()]);
+        // The host takes B: the line is done, so A would be a second copy and is not listed.
+        open.remove(B);
+        assert!(landable_from(&records, &open, &BTreeSet::new()).is_empty());
+        // A third job asks the same words later and is landed by the host: the line is done too.
+        add_verified_job(
+            &mut records,
+            C,
+            "cli",
+            "Do the same.",
+            3,
+            Some(OutcomeState::Landed),
+            true,
+        );
+        open.remove(C);
+        assert!(landable_from(&records, &open, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn carried_jobs_follow_the_base_jobs_of_landed_links_down_a_stack() {
+        let id = |s: &str| JobId::parse(s).unwrap();
+        // D landed carrying C, whose branch was built on B, which was built on A. An open link's own
+        // `base_jobs` carries nothing until its pull request lands.
+        let links = vec![
+            (id(D), pr_link(D, 4, LinkState::Landed, &[C])),
+            (id(C), pr_link(C, 3, LinkState::Open, &[B])),
+            (id(B), pr_link(B, 2, LinkState::Open, &[A])),
+            (id(A), pr_link(A, 1, LinkState::Open, &[])),
+        ];
+        let carried = carried_jobs(&links);
+        assert_eq!(
+            carried,
+            BTreeSet::from([A.to_string(), B.to_string(), C.to_string()])
+        );
+        // Nothing landed: nothing is carried.
+        let none = vec![(id(C), pr_link(C, 3, LinkState::Open, &[B]))];
+        assert!(carried_jobs(&none).is_empty());
     }
 
     #[test]

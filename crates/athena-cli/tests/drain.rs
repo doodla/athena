@@ -11038,7 +11038,7 @@ mod line_hold {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const WORDS: &str = "Add a greeting to the README.";
+    pub(super) const WORDS: &str = "Add a greeting to the README.";
 
     /// A land step that answers from a script (not landed when the script runs out) and leaves the pull-request
     /// link a real landing leaves: open when the host did not take the job, landed when it did. It counts
@@ -11097,7 +11097,7 @@ mod line_hold {
 
     /// The script with each producer run writing its own README text and changelog line, so every job has a
     /// diff of its own and passes verification instead of ending as a no-op.
-    fn numbered(inner: Script) -> Script {
+    pub(super) fn numbered(inner: Script) -> Script {
         let runs = AtomicUsize::new(0);
         Box::new(move |spec| {
             let mut turn = inner(spec);
@@ -11122,15 +11122,15 @@ mod line_hold {
 
     /// A UI that keeps every line.
     #[derive(Default)]
-    struct Lines(Mutex<Vec<String>>);
+    pub(super) struct Lines(Mutex<Vec<String>>);
 
     impl Lines {
-        fn all(&self) -> Vec<String> {
+        pub(super) fn all(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
         }
 
         /// The "passed over" line of `item`, if one was printed.
-        fn passed_over(&self, item: &str) -> Option<String> {
+        pub(super) fn passed_over(&self, item: &str) -> Option<String> {
             let start = format!("plan       {item} passed over: ");
             self.all().into_iter().find(|l| l.starts_with(&start))
         }
@@ -11346,6 +11346,497 @@ mod line_hold {
         assert!(out.status.success());
         let help = String::from_utf8_lossy(&out.stdout);
         assert!(help.contains("awaiting diagnosis"), "{help}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// A verified job whose pull request is unmerged is landed by the next run, through the real drain on real
+// records. Root cause under test: a merge was tied to the run that opened the pull request, because the work
+// list built at a run's start never held a verified job that waited on its pull request. Only the lander and
+// the fake agent are doubled; which jobs are listed, their order and the one-landing-per-line rule are the
+// production code reading the records and the pull-request link files the lander leaves.
+
+mod unmerged {
+    use super::line_hold::{Lines, WORDS, numbered};
+    use super::*;
+    use athena_core::pr::{LinkState, PrLink, load_link, store_link};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Landed,
+        NotLanded,
+        Waiting,
+    }
+    use Answer::{Landed, NotLanded, Waiting};
+
+    /// One call of the lander: how it was asked (`land` or `land_once`), the job, and how many producer runs
+    /// the fake agent had made when it was asked.
+    type Call = (String, String, usize);
+
+    /// A land step that answers from a script kept per job, and leaves the pull-request link a real landing
+    /// leaves: open when the host did not take the job, landed (with the earlier jobs it carried) when it did.
+    struct SweepLander {
+        scripted: Mutex<HashMap<String, VecDeque<Answer>>>,
+        carried: Mutex<HashMap<String, Vec<String>>>,
+        calls: Mutex<Vec<Call>>,
+        invocations: Arc<Mutex<Vec<Role>>>,
+    }
+
+    impl SweepLander {
+        fn new(invocations: &Arc<Mutex<Vec<Role>>>) -> SweepLander {
+            SweepLander {
+                scripted: Mutex::default(),
+                carried: Mutex::default(),
+                calls: Mutex::default(),
+                invocations: invocations.clone(),
+            }
+        }
+
+        /// What the host says to `job`, one answer per call; not landed once they run out.
+        fn script(&self, job: &str, answers: &[Answer]) {
+            self.scripted
+                .lock()
+                .unwrap()
+                .insert(job.into(), answers.iter().copied().collect());
+        }
+
+        /// `job`'s pull request, when it merges, carries the pull requests of `earlier`.
+        fn carry(&self, job: &str, earlier: &[&str]) {
+            self.carried
+                .lock()
+                .unwrap()
+                .insert(job.into(), earlier.iter().map(|j| j.to_string()).collect());
+        }
+
+        /// The calls made since the last time, with their producer-run count.
+        fn take(&self) -> Vec<Call> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+
+        fn how_and_job(calls: &[Call]) -> Vec<(String, String)> {
+            calls.iter().map(|c| (c.0.clone(), c.1.clone())).collect()
+        }
+
+        fn answer(&self, athena: &Athena, how: &str, job: &str) -> Landing {
+            let runs = producer_runs(&self.invocations);
+            let number = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((how.into(), job.into(), runs));
+                200 + calls.len() as u64
+            };
+            let answer = self
+                .scripted
+                .lock()
+                .unwrap()
+                .get_mut(job)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(NotLanded);
+            let id = athena_data::JobId::parse(job).unwrap();
+            let mut link = load_link(&athena.state, &id)
+                .unwrap()
+                .unwrap_or_else(|| PrLink {
+                    pr_number: number,
+                    host: "github.com".into(),
+                    repository: "example/project".into(),
+                    head: "a".repeat(40),
+                    job: job.to_string(),
+                    state: LinkState::Open,
+                    merged_commit: None,
+                    base_jobs: Vec::new(),
+                });
+            if matches!(answer, Landed) {
+                link.state = LinkState::Landed;
+                link.base_jobs = self
+                    .carried
+                    .lock()
+                    .unwrap()
+                    .get(job)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            store_link(&athena.state, &id, &link).unwrap();
+            match answer {
+                Landed => Landing::Landed {
+                    changed: Vec::new(),
+                },
+                NotLanded => Landing::NotLanded("another landing changed the same lines".into()),
+                Waiting => Landing::Waiting("its checks have not finished".into()),
+            }
+        }
+    }
+
+    impl Lander for SweepLander {
+        fn land(&self, athena: &Athena, job: &str, _: &dyn athena_core::Ui) -> Landing {
+            self.answer(athena, "land", job)
+        }
+
+        fn land_once(&self, athena: &Athena, job: &str, _: &dyn athena_core::Ui) -> Landing {
+            self.answer(athena, "land_once", job)
+        }
+    }
+
+    fn producer_runs(invocations: &Arc<Mutex<Vec<Role>>>) -> usize {
+        invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| **r == Role::Producer)
+            .count()
+    }
+
+    fn steps<'a>(athena: &'a Athena, ui: &'a Lines, lander: &'a SweepLander) -> RealSteps<'a> {
+        RealSteps {
+            athena,
+            ui,
+            page: &StubPage,
+            lander,
+        }
+    }
+
+    fn landable(fx: &Fixture, athena: &Athena) -> Vec<athena_core::steward::LandableWork> {
+        athena.landable_work(&Records::load(&fx.git, &fx.head()).unwrap())
+    }
+
+    fn pair(how: &str, job: &str) -> (String, String) {
+        (how.to_string(), job.to_string())
+    }
+
+    #[test]
+    fn a_verified_job_with_an_unmerged_pull_request_is_listed_and_landed_before_queued_work() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        lander.script(&a, &[Waiting, Waiting, Landed]);
+
+        // The failure: the first run starts the pull request of A and its checks are pending when the poll
+        // ends (the end-of-run look is pending too). A is verified, recorded landed locally, unmerged.
+        let first = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(first.landed, 0);
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land", &a), pair("land_once", &a)]
+        );
+        let runs_before_b = producer_runs(&invocations);
+        let listed = landable(&fx, &athena);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].job.as_str(), a);
+        assert!(!listed[0].blocked && listed[0].also.is_empty());
+
+        // New work arrives. The next run lands A first, from its state, and only then works B.
+        let b = queue_steward_request(&athena, "Add a farewell to the README.");
+        lander.script(&b, &[Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let calls = lander.take();
+        assert_eq!(
+            SweepLander::how_and_job(&calls),
+            [pair("land_once", &a), pair("land", &b)],
+            "{}",
+            display::drain(&report)
+        );
+        assert_eq!(
+            calls[0].2, runs_before_b,
+            "A landed before any producer of the new work ran"
+        );
+        assert!(calls[1].2 > runs_before_b, "B was worked after A landed");
+        assert_eq!(report.jobs[0].job, a, "{}", display::drain(&report));
+        assert_eq!(report.landed, 2, "{}", display::drain(&report));
+        assert!(landable(&fx, &athena).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_job_is_not_failed_and_is_listed_again_and_a_landed_one_is_merged_once() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        lander.script(&a, &[Waiting, Waiting, Waiting, Waiting, Landed]);
+
+        // Run 1: A passes and waits (the item's own landing), then the end sweep looks once more. A
+        // waiting job is not a failure: one job line, passed, one note with its id, no second job.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let shown = || format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+        assert_eq!(report.stop, Stop::QueueEmpty, "{}", shown());
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.jobs.len(), 1, "{}", shown());
+        assert_eq!(report.jobs[0].outcome, "passed");
+        assert!(
+            report.jobs[0].landing.starts_with("waiting to merge"),
+            "{}",
+            shown()
+        );
+        let notes: Vec<&String> = report
+            .notes
+            .iter()
+            .filter(|n| n.contains(&a) && n.contains("unmerged"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", report.notes);
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land", &a), pair("land_once", &a)],
+            "a full wait for the item, then one look at the end of the run"
+        );
+        assert_eq!(landable(&fx, &athena).len(), 1);
+
+        // Run 2: listed again, one look at the start (still pending) and one at the end; still no failure.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 0);
+        assert!(report.jobs.iter().all(|j| j.outcome == "passed"));
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land_once", &a), pair("land_once", &a)]
+        );
+        assert_eq!(landable(&fx, &athena).len(), 1);
+
+        // Run 3: the host merges it. It is landed once, at the start, and the end sweep finds nothing.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 1, "{}", display::drain(&report));
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land_once", &a)]
+        );
+        assert!(landable(&fx, &athena).is_empty());
+
+        // Run 4: nothing is left to merge, and nothing is asked of the host.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 0);
+        assert!(lander.take().is_empty());
+        assert!(report.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_job_the_host_took_a_closed_job_a_merged_unverified_one_and_a_queued_request_are_not_swept()
+    {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let words = |n: u32| format!("Add a greeting number {n} to the README.");
+
+        // One job the host took.
+        let taken = queue_steward_request(&athena, &words(1));
+        lander.script(&taken, &[Landed]);
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        // One closed by a person (an intervention commit), never run.
+        let closed = queue_steward_request(&athena, &words(2));
+        athena.close(&closed, "not wanted", &ui).unwrap();
+        // One whose pull request merged other content: the link says so, and only a new job moves it out.
+        let other = queue_steward_request(&athena, &words(3));
+        lander.script(&other, &[NotLanded, NotLanded]);
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        let id = athena_data::JobId::parse(&other).unwrap();
+        let mut link = load_link(&athena.state, &id).unwrap().unwrap();
+        link.state = LinkState::MergedUnverified;
+        store_link(&athena.state, &id, &link).unwrap();
+        // One that waits on its pull request.
+        let waiting = queue_steward_request(&athena, &words(4));
+        lander.script(&waiting, &[Waiting, Waiting, Landed]);
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        lander.take();
+
+        // Of these, only the job that waits is listed, and a run asks the host about it alone.
+        let listed: Vec<String> = landable(&fx, &athena)
+            .iter()
+            .map(|w| w.job.as_str().to_string())
+            .collect();
+        assert_eq!(listed, std::slice::from_ref(&waiting));
+        // A request queued and not run is a records-only commit: it is not listed either.
+        let queued = queue_steward_request(&athena, &words(5));
+        assert_eq!(landable(&fx, &athena).len(), 1);
+        lander.script(&queued, &[Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let calls = SweepLander::how_and_job(&lander.take());
+        assert_eq!(
+            calls,
+            [pair("land_once", &waiting), pair("land", &queued)],
+            "{}",
+            display::drain(&report)
+        );
+        for left_alone in [&taken, &closed, &other] {
+            assert!(
+                calls.iter().all(|c| &c.1 != left_alone),
+                "{left_alone} was asked about"
+            );
+        }
+        assert!(landable(&fx, &athena).is_empty());
+    }
+
+    #[test]
+    fn a_line_taken_by_a_later_landing_is_not_listed_in_the_next_drain() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        // A and C ask the same words. A is not landed twice (it fails twice); C joins its line and lands.
+        let ids: Vec<String> = (0..2)
+            .map(|_| queue_steward_request(&athena, WORDS))
+            .collect();
+        lander.script(&ids[0], &[NotLanded, NotLanded]);
+        lander.script(&ids[1], &[Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 1, "{}", display::drain(&report));
+        lander.take();
+        // A's pull request is still open, but its line is done: a second copy must not merge.
+        assert!(landable(&fx, &athena).is_empty());
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert!(lander.take().is_empty());
+    }
+
+    #[test]
+    fn a_held_line_gets_one_landing_and_a_note_for_each_other_job() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let ids: Vec<String> = (0..2)
+            .map(|_| queue_steward_request(&athena, WORDS))
+            .collect();
+        // Both jobs pass and neither is landed: the line has two attempts that did not land, so it is held.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 0, "{}", display::drain(&report));
+        lander.take();
+        assert_eq!(steps.held(&ids[1..]).len(), 1, "the line is held");
+
+        // The held line still has verified work: exactly one landing, for the newest job, and a note for the
+        // other, which would be a second copy of the same work.
+        lander.script(&ids[1], &[Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land_once", &ids[1])]
+        );
+        assert_eq!(report.landed, 1);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains(&ids[0]) && n.contains(&ids[1])),
+            "{:?}",
+            report.notes
+        );
+        assert!(steps.held(&ids[1..]).is_empty(), "the hold lifted itself");
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert!(lander.take().is_empty(), "the older job is not landed");
+    }
+
+    #[test]
+    fn a_held_line_whose_retry_ended_waiting_is_landed_by_the_next_drain() {
+        let fx = Fixture::new();
+        let mut first = Scenario::default();
+        first.verdict = rejecting_verdict();
+        let invocations = first.invocations.clone();
+        let athena = fx.athena(numbered(phased(first, Scenario::default())));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let item = queue_steward_request(&athena, WORDS);
+        // The first job is rejected; its retry passes and its pull request is pending. Two attempts did not
+        // land, so the line is held, and the retry's pull request is green and verified.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let retry = report.jobs.last().unwrap().job.clone();
+        assert_ne!(retry, item, "{}", display::drain(&report));
+        assert_eq!(report.landed, 0);
+        lander.take();
+        assert_eq!(steps.held(std::slice::from_ref(&retry)).len(), 1);
+
+        // The next run lands the retry job from its state, held line or not: one call, and nothing else.
+        lander.script(&retry, &[Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 1, "{}", display::drain(&report));
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land_once", &retry)]
+        );
+        assert!(steps.held(std::slice::from_ref(&retry)).is_empty());
+    }
+
+    #[test]
+    fn a_job_a_landed_pull_request_carries_is_not_swept_again() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, "Add the first greeting to the README.");
+        let c = queue_steward_request(&athena, "Add the second greeting to the README.");
+        // A waits on its checks. C was built on A's branch, and its merge carries A's pull request.
+        lander.script(&a, &[Waiting]);
+        lander.script(&c, &[Landed]);
+        lander.carry(&c, &[&a]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 1, "{}", display::drain(&report));
+        // The end sweep did not ask about A: C's landed link carries it.
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land", &a), pair("land", &c)]
+        );
+        assert!(landable(&fx, &athena).is_empty());
+    }
+
+    #[test]
+    fn a_job_not_landed_in_this_run_is_not_swept_again_at_its_end() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        // Not landed twice (the item's two tries); then the end sweep must not repeat a failure of this run.
+        lander.script(&a, &[NotLanded, NotLanded, Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 0);
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land", &a), pair("land", &a)]
+        );
+        // The next run lists it, and the host takes it.
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(report.landed, 1, "{}", display::drain(&report));
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land_once", &a)]
+        );
+    }
+
+    #[test]
+    fn a_concurrent_drain_sweeps_at_both_ends() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        lander.script(&a, &[Waiting, Waiting, Waiting, Waiting]);
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        lander.take();
+        // The same unmerged job through the concurrent path: one look at the start, one at the end, a note.
+        let report = drain::drain_concurrent(&steps, work_everything(), &ui, 2).unwrap();
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land_once", &a), pair("land_once", &a)]
+        );
+        assert_eq!(report.landed, 0);
+        assert!(
+            report.notes.iter().any(|n| n.contains(&a)),
+            "{:?}",
+            report.notes
+        );
     }
 }
 

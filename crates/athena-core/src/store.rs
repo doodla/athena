@@ -137,6 +137,15 @@ impl JobRecords {
             )
     }
 
+    /// True when the job has a verification record whose final verdict is a pass: the independent check of its
+    /// candidate is done and accepted, whatever became of its landing. The drain's sweep of unmerged work
+    /// ([`crate::steward::landable_from`]) reads it, so verified work is landed and never run again.
+    pub fn verified_pass(&self) -> bool {
+        self.verification
+            .as_ref()
+            .is_some_and(|v| v.final_verdict == athena_data::records::Verdict::Pass)
+    }
+
     pub fn state(&self) -> JobState {
         if let Some(later) = &self.later_outcome {
             return JobState::Closed(later.state);
