@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261217-195421-d78g",
+  "round": 1,
+  "at": "2026-12-18T16:51:49.646593709Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Criterion 2 says 'the stale read-ahead is not used', but the test asserts that n3's reading made ahead is used.",
+      "evidence": "The plan asserts count(\"read n3\") == 1 and that n3's reading is used at n3's own turn. In the code, `claim` (drain.rs:3320-3326) hands a reading made ahead only to its own item, and `vet` (drain.rs:2557-2600) rechecks a reading that a landing made stale. So the plan meets the criterion's intent: no reading made ahead decides the next dispatch. A literal check of 'not used' would still flag it. Fix: In the test and in the CHANGELOG entry, say that 'not used' means not used to decide the next dispatch. Add an assertion that u is read fresh at its own turn, after the first wave: at(\"read u\") > at(\"end n1\") and at(\"read u\") > at(\"end n2\").",
+      "location": "Demonstrations, criterion 2 (assertion that n3 is read once)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The barrier can leave a worker idle for as long as the longest job in each wave. This applies to the live config, where read-ahead is 0.",
+      "evidence": "The real steps do not turn read-ahead on (drain.rs:102-103), so `run_parallel` goes straight to `run_batches` (3378-3379). With a bound of 2 and a group of 3 or more, a finished worker waits for its sibling before the queue is read again. Real jobs vary a lot in length, so the idle time can be long. Fix: Keep the trade-off, but state it in concrete terms in the CHANGELOG (a slot can idle for up to one job length per wave when a group has more items than the bound). Name the no-barrier scheduler (re-plan when a slot frees) as the follow-up.",
+      "location": "Decision 2 / Risks: throughput",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A stop asked for during a wave is seen only after the queue has been read again, a new plan built, and the next wave's items claimed and marked as tried.",
+      "evidence": "`d.stopped()` at drain.rs:3756 reads only `st.stop`, which a worker sets at a job boundary (2340). So after a wave ends with the stop file present, the loop runs `steps.queue()` and `prepare`, dispatches [n3, n4], and the claimed readings are dropped without the 'made ahead but not used' note. The plan's test accounts for this and asserts the note only for n5. Fix: Optional: before `steps.queue()` at 3759, check `steps.stop_requested()` and set `Stop::Requested`. The run then ends at the wave boundary without planning again, and every unclaimed reading gets its note. If adopted, criterion 3 can also assert the notes for n3 and n4.",
+      "location": "Decision 1, interrupt exit",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "docs/design/parallel-jobs.md and async-drain.md will still describe whole-group dispatch.",
+      "evidence": "The plan updates the code docs and names the design docs as a follow-up in the CHANGELOG, because docs/ is out of scope. Fix: No change needed. Keep the follow-up line in the CHANGELOG entry so it is not lost.",
+      "location": "Step 7 / Dependents: documented text",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read drain.rs (`drain_with`, `run_parallel`, `run_batches`, `take_until_done`, `pick_ahead`, `read_ahead_pump`, `claim`, `vet`, `attempts`, `note_dispatch`, the `World` fake and its tests) and plan.rs (`groups_in_order`, `build_with`, `overlap`). The plan's evidence holds. `drain_with` cuts a wave to one item only when `one_at_a_time` is true (drain.rs:3744-3751). `drain_concurrent` passes `workers == 1` (3586), so with the live bound of 2 a wave is a whole plan group. That group runs to the end before `steps.queue()` and `prepare` run again (3759-3763). A reading made ahead is only taken from a cache when the item's turn comes (`claim`, 3320-3326), and staleness is handled by `vet` (2557). So the planner is right that the gap assumed in the reading does not exist, and that whole-group waves are the real cause. Capping each wave at `wave_size = workers` reuses the existing split path. The only other `drain_with` caller is the test at 8630, which the plan covers. I traced both new tests through the real code. In criterion 2, the new plan puts u in group [u, n1, n2], which is filtered to [u], then [n3, n4]. So u is the third start. n3's reading is not stale, because u lands src/u.rs and CHANGELOG.md. On the base tree n3 starts third, so the test fails there. In criterion 3, nothing can start while n1 is gated, the reading of n5 is never claimed, and on the base tree worker B starts n3 before n1 ends, so that test fails there too. The bound-2 tests I checked (Lane, the read-ahead tests, the stale-reading tests, sweeps) use groups of two or fewer, or chains. The remaining findings are minor: the wording of criterion 2 against what the test asserts, the throughput cost of the barrier, and a cleaner way to see a stop between waves. Accept."
+}

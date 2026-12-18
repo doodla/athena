@@ -75,7 +75,10 @@
 //!   run at once with [`Stop::UsageLimit`], with no second attempt, and a note gives the reset time.
 //! - **Concurrency.** A group is worked by up to `max_concurrency` workers; the next group starts only when
 //!   the group before it is done, so an item that depends on another starts after it has finished. The groups
-//!   flatten to the plan order, so with one worker the items start exactly in plan order. Landing
+//!   flatten to the plan order, so with one worker the items start exactly in plan order. A wave is at most
+//!   `max_concurrency` items of the first group; when the wave is done the drain reads the queue and plans
+//!   again, so an urgent item added while a wave ran is ordered before the rest of that group. A reading
+//!   made ahead only serves its own job and never decides the order. Landing
 //!   and rating go one at a time (a lock), and every model call's cap is held against the budget while it is
 //!   in flight, so jobs side by side never start a call past the budget. A call whose cap does not fit beside
 //!   the caps held by calls in flight waits for them to end; only when spend has reached the budget
@@ -3371,8 +3374,9 @@ impl<S: Steps + Sync + ?Sized, U: Ui + Sync + ?Sized> Drain<'_, S, U> {
     /// With [`Steps::read_ahead`] above 0, one more thread reads (and plans) the items of the batches to come
     /// while the batch runs; see the module text. This holds for one worker as well as for several.
     ///
-    /// `batches` is one wave (the drain plans again before the next): the batch to run. `later` is the
-    /// batches of the same plan after it; it only chooses what to read ahead and is never dispatched.
+    /// `batches` is one wave (at most `workers` items of a group; the drain plans again before the next): the
+    /// batch to run. `later` is the rest of the group and the batches of the same plan after it; it only
+    /// chooses what to read ahead and is never dispatched.
     fn run_parallel(&self, batches: Vec<Vec<Item>>, later: Vec<Vec<Item>>, workers: usize) {
         let window = self.steps.read_ahead() as usize;
         if window == 0 {
@@ -3564,12 +3568,14 @@ impl<S: Steps + Sync + ?Sized, U: Ui + Sync + ?Sized> Drain<'_, S, U> {
 pub fn drain(steps: &dyn Steps, limits: Limits, ui: &dyn Ui) -> anyhow::Result<Report> {
     let caps = steps.caps()?;
     let d = Drain::new(steps, ui, caps, limits);
-    drain_with(&d, steps, true, |d, wave, _| d.run_serial(wave))
+    drain_with(&d, steps, 1, |d, wave, _| d.run_serial(wave))
 }
 
 /// Works the queue like [`drain`], running up to `max_concurrency` jobs at once. The jobs of one group of the
-/// plan (no dependency between them, disjoint touched paths) run side by side; the next group starts when
-/// the group before it is done, so an item that depends on another starts only after it has finished. Landing
+/// plan (no dependency between them, disjoint touched paths) run side by side, at most `max_concurrency` of
+/// them per wave; the drain reads the queue and plans again before the next wave, so an urgent item added
+/// meanwhile starts before the rest of the group. The next group starts when the group before it is done, so
+/// an item that depends on another starts only after it has finished. Landing
 /// and rating stay one at a time. With `max_concurrency` 1 it runs like [`drain`], one job at a time, except
 /// that it reads (and plans) the next items while the job runs when [`Steps::read_ahead`] is above 0. A worker
 /// that panics ends the drain with that panic once the other workers have finished their jobs; its item is
@@ -3583,7 +3589,7 @@ pub fn drain_concurrent(
     let caps = steps.caps()?;
     let d = Drain::new(steps, ui, caps, limits);
     let workers = max_concurrency.max(1) as usize;
-    drain_with(&d, steps, workers == 1, move |d, wave, later| {
+    drain_with(&d, steps, workers, move |d, wave, later| {
         if workers == 1 && d.steps.read_ahead() == 0 {
             d.run_serial(wave);
         } else {
@@ -3632,7 +3638,7 @@ fn batches_for(
 fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
     d: &Drain<'a, S, U>,
     steps: &S,
-    one_at_a_time: bool,
+    wave_size: usize,
     mut run: impl FnMut(&Drain<'a, S, U>, Vec<Vec<Item>>, Vec<Vec<Item>>),
 ) -> anyhow::Result<Report> {
     let limits = d.limits;
@@ -3713,9 +3719,11 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
             plan.cyclic.join(", ")
         ));
     }
-    // The plan is built again before each wave (one item, or one group under `drain_concurrent`) from the
-    // queue as it then stands, by the same `prepare` as `athena plan`. `tried` is what this run has already
-    // handed to a worker, so the loop ends.
+    // The plan is built again before each wave (at most `wave_size` items of the first group: one item under
+    // `drain`, up to `max_concurrency` under `drain_concurrent`) from the queue as it then stands, by the
+    // same `prepare` as `athena plan`. So an item added while a wave runs is ordered before the rest of the
+    // group that was running. A reading made ahead is only a cache for its job; it never decides the order.
+    // `tried` is what this run has already handed to a worker, so the loop ends.
     let first_plan = plan.clone();
     // Measured from the plan the run started with, before any item is worked, for both paths.
     let plan_group_sizes: Vec<usize> = first_plan.groups.iter().map(Vec::len).collect();
@@ -3741,13 +3749,12 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
             break;
         }
         let mut now = batches.remove(0);
-        if one_at_a_time {
-            // One item runs. The rest of its group is not dispatched now (a later wave takes it); it is
-            // passed on as `later` so the read-ahead can read it while the one item runs.
-            let rest = now.split_off(now.len().min(1));
-            if !rest.is_empty() {
-                batches.insert(0, rest);
-            }
+        // At most `wave_size` items of the group run now. The rest of the group is not dispatched (a later
+        // wave takes it, after the queue is read and the plan built again, so an item added meanwhile can
+        // come first); it is passed on as `later` so the read-ahead can read it while the wave runs.
+        let rest = now.split_off(now.len().min(wave_size.max(1)));
+        if !rest.is_empty() {
+            batches.insert(0, rest);
         }
         wave = now.iter().map(|i| i.job.clone()).collect();
         d.st().tried.extend(wave.iter().cloned());
@@ -7785,6 +7792,16 @@ mod read_ahead_tests {
         ended: AtomicUsize,
         /// The most readings made but not yet through a run, seen when a read started.
         widest: AtomicUsize,
+        /// Items added to the queue while the drain runs.
+        arrivals: Vec<Arrival>,
+    }
+
+    /// An item that appears in the queue once the log holds the entry `after`.
+    struct Arrival {
+        after: String,
+        id: String,
+        touches: Vec<String>,
+        priority: athena_core::plan::Priority,
     }
 
     impl World {
@@ -7810,7 +7827,25 @@ mod read_ahead_tests {
                 reads: AtomicUsize::new(0),
                 ended: AtomicUsize::new(0),
                 widest: AtomicUsize::new(0),
+                arrivals: Vec::new(),
             }
+        }
+
+        /// Item `id` is added to the queue once the log holds `after`; its plan entry touches `touches`.
+        fn arriving(
+            mut self,
+            after: &str,
+            id: &str,
+            touches: &[&str],
+            priority: athena_core::plan::Priority,
+        ) -> World {
+            self.arrivals.push(Arrival {
+                after: after.into(),
+                id: id.into(),
+                touches: own(touches),
+                priority,
+            });
+            self
         }
 
         /// The plan entry of `id` carries this priority.
@@ -7917,22 +7952,36 @@ mod read_ahead_tests {
             })
         }
         fn queue(&self) -> anyhow::Result<QueueView> {
+            // An item added while the drain runs is in the queue from the log entry it waits for.
+            let arrived: Vec<&Arrival> = self
+                .arrivals
+                .iter()
+                .filter(|a| self.logged(&a.after))
+                .collect();
+            let mut items: Vec<Item> = self
+                .items
+                .iter()
+                .map(|(id, _, _)| Item::queued(id, "t"))
+                .collect();
+            items.extend(arrived.iter().map(|a| Item::queued(&a.id, "t")));
+            let mut plan: Vec<PlanEntry> = self
+                .items
+                .iter()
+                .map(|(id, touches, deps)| PlanEntry {
+                    touches: touches.clone(),
+                    depends_on: deps.clone(),
+                    priority: self.priorities.get(id).copied().unwrap_or_default(),
+                    ..entry(id, &[], &[])
+                })
+                .collect();
+            plan.extend(arrived.iter().map(|a| PlanEntry {
+                touches: a.touches.clone(),
+                priority: a.priority,
+                ..entry(&a.id, &[], &[])
+            }));
             Ok(QueueView {
-                items: self
-                    .items
-                    .iter()
-                    .map(|(id, _, _)| Item::queued(id, "t"))
-                    .collect(),
-                plan: self
-                    .items
-                    .iter()
-                    .map(|(id, touches, deps)| PlanEntry {
-                        touches: touches.clone(),
-                        depends_on: deps.clone(),
-                        priority: self.priorities.get(id).copied().unwrap_or_default(),
-                        ..entry(id, &[], &[])
-                    })
-                    .collect(),
+                items,
+                plan,
                 ..QueueView::default()
             })
         }
@@ -8396,6 +8445,92 @@ mod read_ahead_tests {
         );
     }
 
+    #[test]
+    fn an_urgent_item_added_while_a_wave_runs_starts_before_the_rest_of_its_group() {
+        use athena_core::plan::Priority;
+        // n1..n4 are normal and disjoint, so the first plan is one group of four. Two jobs run at once, so the
+        // first wave is n1 and n2. n3's reading is made ahead while n1 runs (n1 waits for it). Then u, an
+        // urgent item that touches what n3 and n4 touch, is added. The drain reads the queue between waves,
+        // so u must start next, alone in its group, and n3 and n4 after it, on n3's reading made before u came.
+        let world = World::new(
+            1,
+            &[
+                ("n1", &["src/n1.rs"], &[]),
+                ("n2", &["src/n2.rs"], &[]),
+                ("n3", &["src/shared/n3.rs"], &[]),
+                ("n4", &["src/shared/n4.rs"], &[]),
+            ],
+        )
+        .gate("n1", &["read n3"])
+        .arriving("start n1", "u", &["src/shared/"], Priority::Urgent);
+        let report = concurrent(&world, 2);
+        assert_eq!(report.stop, Stop::QueueEmpty, "{:?}", world.entries());
+        assert_eq!(report.landed, 5, "{:?} {:?}", report.jobs, report.notes);
+        let started = world.started();
+        let mut first = started[..2].to_vec();
+        first.sort();
+        assert_eq!(first, ["n1", "n2"], "{:?}", world.entries());
+        assert_eq!(started[2], "u", "{:?}", world.entries());
+        let mut last = started[3..].to_vec();
+        last.sort();
+        assert_eq!(last, ["n3", "n4"], "{:?}", world.entries());
+        // n3 was read ahead under the plan without u, before n1 ended, and that reading is used at n3's turn.
+        assert!(world.at("read n3") < world.at("end n1"));
+        for item in ["n1", "n2", "n3", "n4", "u"] {
+            assert_eq!(world.count(&format!("read {item}")), 1, "{item}");
+        }
+    }
+
+    #[test]
+    fn a_stop_asked_for_while_readings_are_made_ahead_starts_no_further_job_and_keeps_the_items_queued()
+     {
+        // Six independent items, two jobs at once, window 3. n1 is held until n3, n4 and n5 are read ahead,
+        // then the stop is asked for when n1 ends. The rest of the first group must not start, and the items
+        // stay queued.
+        let mut world = World::new(
+            3,
+            &[
+                ("n1", &["src/n1.rs"], &[]),
+                ("n2", &["src/n2.rs"], &[]),
+                ("n3", &["src/n3.rs"], &[]),
+                ("n4", &["src/n4.rs"], &[]),
+                ("n5", &["src/n5.rs"], &[]),
+                ("n6", &["src/n6.rs"], &[]),
+            ],
+        )
+        .gate("n1", &["read n3", "read n4", "read n5"]);
+        world.stop_after = Some("n1".into());
+        let started = Instant::now();
+        let report = concurrent(&world, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the drain did not end promptly"
+        );
+        assert_eq!(report.stop, Stop::Requested, "{:?}", world.entries());
+        assert_eq!(report.landed, 2, "{:?}", world.entries());
+        for item in ["n3", "n4", "n5", "n6"] {
+            assert!(
+                !world.logged(&format!("start {item}")),
+                "{item}: {:?}",
+                world.entries()
+            );
+            assert!(
+                report.queued.iter().any(|q| q.job == item),
+                "{item}: {:?}",
+                report.queued
+            );
+        }
+        // The reading made ahead that no job claimed is reported.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("the reading of n5") && n.contains("made ahead but not used")),
+            "{:?}",
+            report.notes
+        );
+    }
+
     /// a, b, c and d, each depending on the one before and touching only its own file.
     fn long_chain(window: u32) -> World {
         World::new(
@@ -8627,7 +8762,7 @@ mod read_ahead_tests {
             .refusal_takes(100)
             .gate("a", &["read b"]);
             let d = Drain::new(&world, &Quiet, world.caps().unwrap(), limits(budget));
-            let report = drain_with(&d, &world, false, |d, wave, later| {
+            let report = drain_with(&d, &world, 2, |d, wave, later| {
                 d.run_parallel(wave, later, 2)
             })
             .unwrap();
