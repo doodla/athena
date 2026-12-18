@@ -4235,6 +4235,23 @@ pub fn drain_state(state_root: &Path, procs: &dyn Procs) -> DrainState {
     }
 }
 
+/// The notice for a drain that is gone while jobs were left interrupted: `None` while a drain runs or when no job
+/// is interrupted. A job counts as interrupted when it is dispatched with no closing record and no process (and
+/// no job lock holder) works on it, the same test the drain uses to retry it.
+pub fn dead_drain_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<Option<String>> {
+    let state = drain_state(athena.state.root(), procs);
+    if matches!(state, DrainState::Running(_)) {
+        return Ok(None);
+    }
+    athena.state.registry().reap();
+    let records = Records::load(&athena.git, &athena.head()?)?;
+    let jobs: Vec<(String, String)> = steward::interrupted_work(&records, &|j| athena.worked_on(j))
+        .into_iter()
+        .map(|w| (w.job.as_str().to_string(), w.title))
+        .collect();
+    Ok(crate::display::dead_drain_notice(&state, &jobs))
+}
+
 /// Writes `record` as the pid file, replacing any file there. The new file is complete when it appears.
 pub fn write_record(state_root: &Path, record: &PidRecord) -> std::io::Result<()> {
     std::fs::create_dir_all(state_root)?;
