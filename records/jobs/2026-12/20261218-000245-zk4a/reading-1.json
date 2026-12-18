@@ -1,0 +1,151 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261218-000245-zk4a",
+  "n": 1,
+  "at": "2026-12-18T04:04:37.755008659Z",
+  "invocation_seq": 1,
+  "base_commit": "6a22086c669bf4c3cb3e8f65843150ddaac0bd62",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Tell users a dead drain left jobs interrupted and how to resume",
+  "summary": "Root cause as read: a reclaimed container or timed-out caller ends the detached drain or job worker, and nothing tells the next user or agent that work was cut off. I read the repository's own fix as already present: detached workers exist, and `athena drain` resumes interrupted jobs. So the job adds that missing information to the next command's output: when the drain's pid file is dead and interrupted jobs exist, `athena status`, `drain-status`, `go`, `ask` and `retry` say so and name `athena drain`. It also puts the \"never run long Athena commands as time-limited foreground or background processes\" guidance into the detached-worker notices. Jobs 20261026-100656-h9wq, 20261214-225903-mtq2 and 20261108-164918-yakx are named only as sources of the failure class; their scopes are not reused.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the reader seeing the dead-drain notice, not that a function exists."
+    },
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test criteria."
+    },
+    {
+      "id": "root-cause",
+      "how": "The cause is named, and the fix gives the missing information to the next command's reader."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: I read crates/athena-cli/src/drain.rs (interrupted-job retry, in_flight rows, pid file), crates/athena-cli/src/display.rs (detached-worker notices near lines 352-397 and drain-status near 2052), crates/athena-cli/src/main.rs (detach help text), crates/athena-cli/src/wiring.rs (detached worker start with setsid) and crates/athena-cli/src/hooks.rs. The entry points are the `athena drain`, `athena retry` and `athena go` commands. Detached workers and interrupted-job resumption already exist; the gap is that a user or agent whose worker died is not told. No record or data file under crates/ is added, so check_record_file and AnyRecord are not touched.",
+    "Existing code: extend crates/athena-core/src/steward.rs interrupted_work, crates/athena-cli/src/display.rs drain-status rendering and crates/athena-cli/src/drain.rs pid-file handling; do not add a new supervisor or a refusal rule.",
+    "Goal and audience: the person or agent who runs Athena commands in a container that may be reclaimed. They should learn, from the output they already read, that work was cut off and how to resume it.",
+    "Term ladder: not used; no structural ladder, rung or tier term in the request.",
+    "Environment: none; the change reads local state-directory files (pid file, job registry) only and no CI, push or PR.",
+    "Field meaning: no existing field or key is reused. Any new status line is derived from the existing drain.pid and interrupted-job listing.",
+    "This adds no refusal rule. It adds information to output, as the request prefers, so no refused-reading share applies.",
+    "Consumers: none found for any config; no athena.toml, defaults.toml or workflow change is planned."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description in CHANGELOG.md names the root cause: long runs tied to the lifetime of a launcher or reclaimable container, with the caller never told that the drain died and jobs were left interrupted. The CHANGELOG.md diff shows this.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs plants a dead drain.pid and a dispatched job with no process. It runs the status path and asserts the output says the drain is not running, names the interrupted job, and names `athena drain` as the way to resume. Verify with `cargo test`; the test fails on the code before the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second new test asserts that with a live drain pid, or with no interrupted job, the new line is absent. This guards against a false alarm.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The detached-worker notices in crates/athena-cli/src/display.rs state that a time-limited foreground or background launch ends the work with its launcher, and that the default detached start should be used. The existing display.rs unit tests still pass, including the banned-words checks.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree, as shown by the recorded Athena checks.",
+      "kind": "behavior"
+    },
+    {
+      "text": "No refusal or admission rule is added or tightened, and no file under records/, athena.toml, defaults.toml or .github/workflows changes. The diff shows this.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "A supervisor or init-level service that restarts the drain on container boot",
+    "Changing how a drain resumes interrupted jobs or how the drain budget works",
+    "The files changed in jobs 20261026-100656-h9wq (code_health), 20261214-225903-mtq2 (budget, admission) and 20261108-164918-yakx (land.rs rebuild): all dropped, not kept",
+    "Edits to docs/decisions.md existing entries, records/, athena.toml, defaults.toml or workflows",
+    "Prompt file changes"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.5,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2200.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6854460093896714,
+      "p_user_intervenes": 0.08375350140056022,
+      "cost_usd": {
+        "p10": 0.5588607463257698,
+        "p50": 1.6257632000000002,
+        "p90": 7.455678037522093
+      },
+      "wall_time_s": {
+        "p10": 611.3725479700795,
+        "p50": 2281.2768061682823,
+        "p90": 5010.007723361114
+      }
+    }
+  },
+  "departures": "Slightly higher p50 cost than the reference because the change spans cli and core and needs a new end-to-end test.",
+  "urgent_reason": "It cuts repeated failed and abandoned runs, since the same cause has been seen 9 times in 8 jobs."
+}

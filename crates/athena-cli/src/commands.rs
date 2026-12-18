@@ -518,6 +518,9 @@ pub(crate) fn drain_status(json: bool) -> Result<u8> {
         print_json(&drain_status_json(&state, stop_asked))?;
     } else {
         print!("{}", display::drain_status(&state, stop_asked));
+        if let Some(notice) = drain::dead_drain_notice(&athena, &drain::RealProcs)? {
+            print!("{notice}");
+        }
     }
     Ok(state.exit_code())
 }
@@ -586,7 +589,10 @@ pub(crate) fn status(job: Option<String>, json: bool) -> Result<u8> {
             if json {
                 print_json(&view)?
             } else {
-                print!("{}", display::status(&view))
+                print!("{}", display::status(&view));
+                if let Some(notice) = drain::dead_drain_notice(&athena, &drain::RealProcs)? {
+                    print!("{notice}");
+                }
             }
         }
     }
