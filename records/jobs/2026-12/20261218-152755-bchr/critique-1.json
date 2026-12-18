@@ -1,0 +1,90 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-152755-bchr",
+  "round": 1,
+  "at": "2026-12-18T18:58:34.172447499Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/test_support.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/test_support.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run_pin_tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run_pin_tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/admission.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/admission.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/common/mod.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/common/mod.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/job_plan.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/job_plan.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "blocker",
+      "summary": "job_usd 5000 and reader_usd 20 break the drain's and `athena plan`'s budget gates. The plan never lists these readers, and its pinned CLI fixtures hide the break.",
+      "evidence": "`Steps::caps` (drain.rs:5249-5256) reads `Caps { read: reader_usd, run: job_usd, rate: verifier_usd }` from the live athena.toml at HEAD. The drain holds `caps.read + caps.run` against `--budget` before reading or starting a job: `st.budget.fits(reserve)` at drain.rs:2761 with reserve = caps.read + caps.run (3695), drain.rs:2615 and 3444, and `self.reserve(st, self.caps.run)` at 1892. With the plan's values that is 20 + 5000 = 5020 per job, or about 10040 with max_concurrency = 2. A drain run with a budget like those in drain.rs:6592 (`--budget 5`) or docs/design/restart-tolerance.md:44 (`--budget 20`) would stop at once with 'budget spent'. Jobs would not run on; nothing would start. `athena plan` defaults to `--budget 2.0` (main.rs:381) and reads only when the reader cap fits (drain.rs:4032, 2761), so at reader_usd 20 it reads nothing. The rating and the source check hold verifier_usd per call, and per study for the source check (drain.rs:3025, 5654), now 50 each. None of these readers is in the dependents list. The CLI tests use `test_config()`, which the plan pins to the old caps, so `cargo test` stays green while the live behaviour breaks: this is the plan's own 'pinned fixtures hide the live file' risk, unmitigated here. Fix: Add drain.rs `caps()` and its reserve sites, plus `athena plan`'s default read budget, to the dependents list. Then resolve the conflict with the user in open questions. Options: (a) keep the values and state in D208 and CHANGELOG the `--budget` a drain now needs (at least job_usd + reader_usd per concurrent job) and the `athena plan` budget needed to read; (b) revisit criterion 1's 10x for max_rounds, since 50 rounds at 30 + 30 dollars is what forces the 3170 reserve and so the 5000 job_usd; (c) change how the drain reserves budget, which is a code change outside this reading. Also add a test that checks the live caps against the drain's per-job reserve, so the pinned fixtures cannot hide it.",
+      "location": "Dependents list; Decision 1; crates/athena-cli/src/drain.rs:5249-5256, 1826-1828, 1892, 2615, 2761, 3444, 3695, 4032; crates/athena-cli/src/main.rs:381",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Raising ci_wait_s only adds delay and does nothing to stop job failures. Ask the user instead of just recording it.",
+      "evidence": "run/mod.rs:2262-2264: 'A green run stands in for the checks, a red run fails them, and anything else runs them here.' When the wait expires, the checks run locally; the job does not fail. At 15000 s a job can wait about 4.2 hours for a CI run that never appears and gains no completion, which works against the user's 'make things faster' goal. Fix: Add an open question asking whether ci_wait_s should stay at the default or be lowered, since the code shows it never fails a job. Keep 15000 only if the user confirms criterion 1 as written.",
+      "location": "Decision 1 (ci_wait_s 15000); Risks bullet 2; crates/athena-core/src/run/mod.rs:2262-2272",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Roles outside jobs also take the per-call caps, so their spend rises tenfold with no job cap above it. D208 does not say so.",
+      "evidence": "Steward, Hestia, auditor, audience and pin each pass `jc.config.budget.verifier_usd` as their per-call cap; manage.rs passes `producer_usd`. Per System facts these runs are kept outside job records, so job_usd does not bound them. The plan lists the call sites as 'passed through' but does not mention the cost effect. Fix: Name these roles in D208's tradeoff and in the CHANGELOG limits: their per-call cap rises from 5 to 50 dollars (producer cap from 10 to 100 for manage).",
+      "location": "Dependents: per-invocation cap entry; crates/athena-core/src/steward.rs:1531, hestia.rs:2863, auditor.rs:379, audience.rs:265, pin.rs:459, manage.rs:295",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Several more tests read the live athena.toml and are not in the dependents list.",
+      "evidence": "Omitted: run/mod.rs:3071 (`repo()`), work_decisions.rs:555, code_health.rs:1263, reading.rs:1825 and 2277, introspect.rs:2341, admission.rs:1083 `BASE_CONFIG` (used by admit_without_secrets at 1774-1806), athena-cli/src/main.rs:1923, display.rs:3395, athena-core/tests/model_roster.rs:20, xtask/tests/setup_repeatable.rs:192. A grep for the nine cap keys finds none of these files except admission.rs and reading.rs, which are listed, so the risk is low. Fix: List them with one line each saying why the new values do not affect them (planning table stripped, or no cap read), or cover them by name under the full `cargo test --locked` run.",
+      "location": "Dependents: 'other readers of the live athena.toml'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan's core arithmetic is right: the reserve is 20 + 50*60 + 150 = 3170 (config.rs:936-942), so job_usd 5000 passes check_budget. The test-pinning approach (`with_design_caps` under the existing `test-support` feature, admission literal 3169.00 keeping '$1.00 short') fits the code, and the listed test files do assert or replace the old values. But the plan misses the most important reader of these caps: `athena drain` holds reader_usd + job_usd (5020 per job, about 10040 with two at once) against its `--budget` before reading or starting any job (drain.rs:2761, 2615, 3444, 1892). `athena plan`'s default 2-dollar read budget falls below the new 20-dollar reader cap (main.rs:381, drain.rs:4032). As planned, drains at normal budgets would start nothing and `athena plan` would read nothing, which defeats the request. The pinned CLI fixtures would keep the tests green and hide this. Smaller points: raising ci_wait_s only adds delay, roles outside jobs get tenfold per-call caps, and some readers of the live file are unlisted. Verdict: revise."
+}
