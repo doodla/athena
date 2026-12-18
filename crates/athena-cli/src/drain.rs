@@ -184,6 +184,17 @@
 //!   pending is [`Landing::Waiting`]: the job line says `waiting to merge`, the item is not tried again and
 //!   does not count as a failure, and the run goes on to the next item. `athena land --pr` merges
 //!   it once the checks have finished.
+//! - **A verified job's merge belongs to its state, not to the run that opened its pull request.** Root
+//!   cause of verified jobs left unmerged: the work list a run builds when it starts ([`Steps::queue`], from
+//!   `approved_work`, `queued_work` and `interrupted_work`) lists only jobs that still have something to
+//!   run, so a job that passed verification and then waited on its pull request was in no later run's list.
+//!   [`drain_with`] now sweeps ([`Drain::sweep_unmerged`]) twice, with the jobs [`Steps::unmerged`] lists
+//!   (`athena_core::steward::landable_work`, built from the job's state and pull-request link, never from the
+//!   queue): at the start, before any new work, and after the last item. Each job goes through the ordinary
+//!   landing step and is never run again; one that stays unlanded is a note with its job id. The start sweep
+//!   looks once at each pull request; the end sweep waits for the first pull request that was not polled in
+//!   this run, once, and looks once at the rest. `queue()` is unchanged: it feeds the plan that orders new
+//!   work, and a verified job needs no plan.
 //! - **Stop at a job boundary.** [`Steps::stop_requested`] is asked before every job. A job that has started
 //!   is finished (landed and rated) and no further job starts: [`Stop::Requested`]. Nothing is killed.
 //!
@@ -644,9 +655,22 @@ pub enum Landing {
     NotLanded(String),
     /// The pull request is still open with its checks pending when the land step's poll ends: not a failure.
     /// A poll that turns green merges in the same locked step and is [`Landing::Landed`], never this. The
-    /// drain reports the job as waiting to merge, does not try it again in this run, and goes on to the next
-    /// item. `athena land --pr` (or a later run) merges it once every check has finished.
+    /// drain reports the job as waiting to merge, does not retry the item, and goes on to the next item. The
+    /// merge is not tied to this run: the end-of-run sweep ([`Drain::sweep_unmerged`]) looks once more, and
+    /// the next run's start sweep lands the job once every check has finished, as does `athena land --pr`.
     Waiting(String),
+}
+
+/// A job that passed verification and whose pull request is not merged: [`Steps::unmerged`] lists it so the
+/// drain lands it. It is never run again, unless it is blocked, when its landing is retried first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmerged {
+    pub job: String,
+    pub title: String,
+    /// The job is blocked: the sweep retries its landing with [`Steps::run`] (no model call) before it lands.
+    pub blocked: bool,
+    /// Older verified jobs on the same line of work. Only `job`, the newest, is landed; these are noted.
+    pub also: Vec<String>,
 }
 
 /// The result of one audience rating of the live page.
@@ -706,6 +730,18 @@ pub trait Steps {
     /// do not hold the disk. The default removes nothing, as for steps that have no state directory.
     fn reclaim_interrupted(&self) {}
     fn land(&self, job: &str) -> Landing;
+    /// Lands `job` with one look at its pull request's checks and no wait: a green pull request merges, a
+    /// pending one is [`Landing::Waiting`] at once. The sweep of unmerged jobs uses it so that a pending pull
+    /// request cannot hold up new work. The default is [`Steps::land`].
+    fn land_once(&self, job: &str) -> Landing {
+        self.land(job)
+    }
+    /// The verified jobs whose pull request is unmerged, oldest first ([`Unmerged`]): the work a run
+    /// started earlier left. Asked by the sweeps at the start and the end of a run. The default lists
+    /// none, as for steps with no records.
+    fn unmerged(&self) -> Vec<Unmerged> {
+        Vec::new()
+    }
     /// Why the configuration at the branch head cannot be read, asked only right after a [`Landing::Landed`].
     /// The configuration was readable when the run started, so a landing that makes it unreadable has brought
     /// in something this build does not understand (a key or section from a newer Athena). The default is
@@ -1612,6 +1648,24 @@ enum LandStep {
     Budget,
 }
 
+/// When the sweep of unmerged jobs runs ([`Drain::sweep_unmerged`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// Before the queue is read, so before any new work.
+    Start,
+    /// After the last item.
+    End,
+}
+
+impl Sweep {
+    fn name(self) -> &'static str {
+        match self {
+            Sweep::Start => "start",
+            Sweep::End => "end",
+        }
+    }
+}
+
 /// The outcome of an item held because its job's budget does not cover the whole path still to run; also the
 /// start of the reason a run held for it gives.
 const BUDGET_SHORT: &str = "budget short";
@@ -2055,12 +2109,19 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         Some(LandStep::NotLanded)
     }
 
-    fn land(&self, job: &str, at: usize) -> LandStep {
+    /// Lands `job`, whose line is `at`. With `once` the pull request's checks are looked at once and not
+    /// waited for ([`Steps::land_once`]); the sweep of unmerged jobs asks for that.
+    fn land(&self, job: &str, at: usize, once: bool) -> LandStep {
         let _one_at_a_time = self.landing.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(step) = self.recheck_after_rebase(job, at) {
             return step;
         }
-        match self.steps.land(job) {
+        let landing = if once {
+            self.steps.land_once(job)
+        } else {
+            self.steps.land(job)
+        };
+        match landing {
             Landing::Landed { changed } => {
                 let outcome = changes_outcome(&changed);
                 let build = touches_build(&changed);
@@ -2107,6 +2168,138 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     .line(&format!("drain      {job} waiting to merge: {why}"));
                 self.st().jobs[at].landing = format!("waiting to merge: {why}");
                 LandStep::Waiting
+            }
+        }
+    }
+
+    /// True once the run has a stop that no landing of the sweep should outlive: a requested stop, a rebuild
+    /// (done or failed), a landed config this build cannot read, or an environment cause.
+    fn sweep_blocked(&self) -> bool {
+        matches!(
+            self.st().stop,
+            Some(
+                Stop::Requested
+                    | Stop::Rebuilt
+                    | Stop::RebuildFailed
+                    | Stop::NeedsReinstall
+                    | Stop::Environment
+            )
+        )
+    }
+
+    /// Lands the verified jobs whose pull request is unmerged ([`Steps::unmerged`]), before new work (`Start`)
+    /// and after the last item (`End`). Root cause this closes: a merge was tied to the run that opened the
+    /// job's pull request, so a verified job whose pull request was pending when that run's poll ended was in
+    /// no later run's work list and stayed unmerged.
+    ///
+    /// Each job goes through [`Drain::land`], the ordinary landing step, and is never run again. A blocked job
+    /// first has its landing retried through [`Steps::run`]; it is landed only if that lands it locally. The
+    /// start sweep looks once at each pull request ([`Steps::land_once`]), so a pending one cannot hold up new
+    /// work. The end sweep waits for the checks once ([`Steps::land`]) for the first job this run did not poll,
+    /// and looks once at every other, so a sweep waits at most one full window. Only the newest verified job of a line is
+    /// landed (the older ones are noted), so a second copy of the same work cannot merge. The end sweep leaves
+    /// a job this run's own landing step found not landed, which would only repeat it.
+    ///
+    /// A job that stays unmerged is not a failure: it is a note with its job id, and the next run lists it
+    /// again. The sweep ends at a stop request, at a stop that ends the run, and at a spent budget.
+    fn sweep_unmerged(&self, phase: Sweep) {
+        if self.sweep_blocked() {
+            return;
+        }
+        let list = self.steps.unmerged();
+        if list.is_empty() {
+            return;
+        }
+        let ids: Vec<&str> = list.iter().map(|w| w.job.as_str()).collect();
+        self.ui.line(&format!(
+            "drain      sweep ({}): {} verified job(s) with an unmerged pull request: {}",
+            phase.name(),
+            list.len(),
+            ids.join(", ")
+        ));
+        for work in &list {
+            for older in &work.also {
+                self.note_once(format!(
+                    "job {older} is verified and its pull request is unmerged; job {}, the newest verified job of its line, is landed first",
+                    work.job
+                ));
+            }
+        }
+        // A full wait in this sweep ended with the pull request still pending: the rest get one look.
+        let mut waited = false;
+        for work in &list {
+            if self.steps.stop_requested() {
+                self.set_stop(Stop::Requested);
+            }
+            if self.sweep_blocked() {
+                break;
+            }
+            let seen = self
+                .st()
+                .jobs
+                .iter()
+                .find(|l| l.job == work.job)
+                .map(|l| l.landing.clone());
+            let this_run = |text: &str| seen.as_deref().is_some_and(|l| l.starts_with(text));
+            if this_run("landed") || (phase == Sweep::End && this_run("not landed")) {
+                continue;
+            }
+            let mut cost = 0.0;
+            if work.blocked {
+                let run = self.steps.run(&work.job);
+                cost = run.cost;
+                self.st().budget.add(run.cost);
+                if run.outcome != Some(OutcomeState::Landed) {
+                    self.note_once(format!(
+                        "job {} is verified and blocked, and retrying its landing did not land it: {}",
+                        work.job,
+                        one_line(&run.reason)
+                    ));
+                    self.steps.item_over(&work.job);
+                    continue;
+                }
+            }
+            let found = self.st().jobs.iter().position(|l| l.job == work.job);
+            let at = match found {
+                Some(at) => at,
+                None => self.push(JobLine {
+                    item: work.job.clone(),
+                    job: work.job.clone(),
+                    outcome: "passed".into(),
+                    reason: None,
+                    cost_usd: cost,
+                    landing: "not attempted".into(),
+                }),
+            };
+            let once = phase == Sweep::Start || waited || this_run("waiting to merge");
+            let item = Item::queued(&work.job, &work.title);
+            let step = self.land(&work.job, at, once);
+            let shown = self.st().jobs[at].landing.clone();
+            let why = shown
+                .split_once(": ")
+                .map_or("", |(_, why)| why)
+                .to_string();
+            self.steps.item_over(&work.job);
+            match step {
+                LandStep::Landed => {
+                    self.st().landed.push(work.job.clone());
+                    self.finish(&item, ItemEnd::Landed);
+                }
+                LandStep::Waiting => {
+                    self.note_once(format!(
+                        "job {} is verified and its pull request is still unmerged: {why}",
+                        work.job
+                    ));
+                    waited |= !once;
+                }
+                LandStep::NotLanded => self.note_once(format!(
+                    "job {} is verified and its pull request is unmerged, and landing it failed: {why}",
+                    work.job
+                )),
+                LandStep::Budget => {
+                    self.finish(&item, ItemEnd::Budget);
+                    break;
+                }
             }
         }
     }
@@ -2236,7 +2429,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             }
             if let Some((job, at, slot)) = &passed {
                 self.await_head(job, slot);
-                match self.land(job, *at) {
+                match self.land(job, *at, false) {
                     LandStep::Landed => {
                         self.st().landed.push(item.job.clone());
                         return ItemEnd::Landed;
@@ -3454,6 +3647,8 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
     for line in steps.in_flight() {
         d.note(line);
     }
+    // Verified jobs whose pull request an earlier run left unmerged are landed before any new work.
+    d.sweep_unmerged(Sweep::Start);
     let view = steps.queue()?;
     let previous = steps.previous_rating();
     let mut view = view;
@@ -3576,6 +3771,8 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
             }
         }
     }
+    // A pull request that turned green while this run worked is merged before the run ends.
+    d.sweep_unmerged(Sweep::End);
     d.sweep(&view, &plan, &wave);
     let plan = first_plan;
     let mut st = d.st();
@@ -3848,6 +4045,10 @@ pub fn plan(steps: &dyn Steps, read_budget_usd: f64, ui: &dyn Ui) -> anyhow::Res
 /// How a verified job is landed.
 pub trait Lander {
     fn land(&self, athena: &Athena, job: &str, ui: &dyn Ui) -> Landing;
+    /// As [`Lander::land`], with one look at the checks and no wait. The default is [`Lander::land`].
+    fn land_once(&self, athena: &Athena, job: &str, ui: &dyn Ui) -> Landing {
+        self.land(athena, job, ui)
+    }
 }
 
 /// Lands through the pull-request path of `athena land --pr`: push the job's branch, open the pull request,
@@ -3864,6 +4065,21 @@ impl Lander for PrLander {
             job,
             &GhCli,
             crate::wiring::checks_poll(&std::thread::sleep),
+            ui,
+        );
+        landing_from_report(report)
+    }
+
+    /// One look at the checks, no sleep: a green pull request merges, a pending one is [`Landing::Waiting`].
+    fn land_once(&self, athena: &Athena, job: &str, ui: &dyn Ui) -> Landing {
+        let report = athena.land_pr(
+            job,
+            &GhCli,
+            athena_core::gh::Poll {
+                attempts: 1,
+                delay: Duration::ZERO,
+                sleep: &std::thread::sleep,
+            },
             ui,
         );
         landing_from_report(report)
@@ -4776,6 +4992,50 @@ impl<'a> RealSteps<'a> {
         Records::load(&self.athena.git, &self.athena.head()?)
     }
 
+    /// Lands `job` through the lander: with `once`, one look at the checks and no wait.
+    fn land_with(&self, job: &str, once: bool) -> Landing {
+        // `go` does not land a verified job; this is where the drain enters the landing stage.
+        if let Ok(id) = JobId::parse(job) {
+            TableSink {
+                table: self.table(),
+                athena: self.athena,
+                ui: self.ui,
+            }
+            .enter(&id, Stage::Landing);
+        }
+        if let Some(why) = self.off_branch(job) {
+            self.table_result(self.table().remove(job));
+            return Landing::NotLanded(why);
+        }
+        let landed = if once {
+            self.lander.land_once(self.athena, job, self.ui)
+        } else {
+            self.lander.land(self.athena, job, self.ui)
+        };
+        let landing = match landed {
+            // What the landing changed is what the job's candidate changed; a landing whose candidate cannot be
+            // read is taken to have changed nothing the page is built from.
+            Landing::Landed { .. } => Landing::Landed {
+                changed: self
+                    .records()
+                    .ok()
+                    .and_then(|r| {
+                        r.jobs.get(job).and_then(|j| {
+                            j.candidate
+                                .as_ref()
+                                .map(|c| c.changes.iter().map(|e| e.path.clone()).collect())
+                        })
+                    })
+                    .unwrap_or_default(),
+            },
+            other => other,
+        };
+        // The landing is over, landed or not: a landing that failed is tried again by the drain's next
+        // attempt, which sets the row again.
+        self.table_result(self.table().remove(job));
+        landing
+    }
+
     /// Why the working copy cannot land `job`, or `None` when it is on the branch the job was dispatched
     /// from. Root cause of a landing that failed as a missing verification: nothing asked, before landing,
     /// whether the working copy was on the dispatch branch, so a detached HEAD reached the landing step
@@ -5272,41 +5532,30 @@ impl Steps for RealSteps<'_> {
     }
 
     fn land(&self, job: &str) -> Landing {
-        // `go` does not land a verified job; this is where the drain enters the landing stage.
-        if let Ok(id) = JobId::parse(job) {
-            TableSink {
-                table: self.table(),
-                athena: self.athena,
-                ui: self.ui,
-            }
-            .enter(&id, Stage::Landing);
-        }
-        if let Some(why) = self.off_branch(job) {
-            self.table_result(self.table().remove(job));
-            return Landing::NotLanded(why);
-        }
-        let landing = match self.lander.land(self.athena, job, self.ui) {
-            // What the landing changed is what the job's candidate changed; a landing whose candidate cannot be
-            // read is taken to have changed nothing the page is built from.
-            Landing::Landed { .. } => Landing::Landed {
-                changed: self
-                    .records()
-                    .ok()
-                    .and_then(|r| {
-                        r.jobs.get(job).and_then(|j| {
-                            j.candidate
-                                .as_ref()
-                                .map(|c| c.changes.iter().map(|e| e.path.clone()).collect())
-                        })
-                    })
-                    .unwrap_or_default(),
-            },
-            other => other,
+        self.land_with(job, false)
+    }
+
+    fn land_once(&self, job: &str) -> Landing {
+        self.land_with(job, true)
+    }
+
+    /// Asks [`Athena::landable_work`], which derives the list from the records and the pull-request link
+    /// files each time. Records that cannot be loaded list nothing; the queue read that follows fails as it
+    /// always did.
+    fn unmerged(&self) -> Vec<Unmerged> {
+        let Ok(records) = self.records() else {
+            return Vec::new();
         };
-        // The landing is over, landed or not: a landing that failed is tried again by the drain's next
-        // attempt, which sets the row again.
-        self.table_result(self.table().remove(job));
-        landing
+        self.athena
+            .landable_work(&records)
+            .into_iter()
+            .map(|w| Unmerged {
+                job: w.job.as_str().to_string(),
+                title: w.title,
+                blocked: w.blocked,
+                also: w.also.iter().map(|j| j.as_str().to_string()).collect(),
+            })
+            .collect()
     }
 
     fn config_after_landing(&self) -> Option<String> {
@@ -8952,5 +9201,283 @@ mod landing_queue_tests {
             ["land a", "b waits in the landing queue", "land a", "land b"]
         );
         assert_eq!(landed, 1);
+    }
+}
+
+/// The sweep of verified jobs whose pull request is unmerged, on a fake `Steps` that answers the lists the
+/// real steps read from records. The listing from real records is tested in `tests/drain.rs`.
+#[cfg(test)]
+mod unmerged_sweep {
+    use super::*;
+    use athena_core::Quiet;
+    use std::cell::{Cell, RefCell};
+
+    /// `unmerged` answers one list per ask (the start sweep's, then the end sweep's) and nothing after.
+    struct Sweeper {
+        lists: RefCell<VecDeque<Vec<Unmerged>>>,
+        answers: RefCell<VecDeque<Landing>>,
+        calls: RefCell<Vec<String>>,
+        run_outcome: Option<OutcomeState>,
+        queue: Vec<Item>,
+        stop: Cell<bool>,
+    }
+
+    fn work(job: &str, blocked: bool, also: &[&str]) -> Unmerged {
+        Unmerged {
+            job: job.into(),
+            title: "t".into(),
+            blocked,
+            also: also.iter().map(|j| j.to_string()).collect(),
+        }
+    }
+
+    fn sweeper(lists: Vec<Vec<Unmerged>>, answers: Vec<Landing>) -> Sweeper {
+        Sweeper {
+            lists: RefCell::new(lists.into()),
+            answers: RefCell::new(answers.into()),
+            calls: RefCell::new(Vec::new()),
+            run_outcome: Some(OutcomeState::Landed),
+            queue: Vec::new(),
+            stop: Cell::new(false),
+        }
+    }
+
+    fn landed() -> Landing {
+        Landing::Landed {
+            changed: Vec::new(),
+        }
+    }
+
+    fn waiting() -> Landing {
+        Landing::Waiting("its checks have not finished".into())
+    }
+
+    impl Sweeper {
+        fn answer(&self, how: &str, job: &str) -> Landing {
+            self.calls.borrow_mut().push(format!("{how} {job}"));
+            self.answers
+                .borrow_mut()
+                .pop_front()
+                .expect("an answer was scripted")
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl Steps for Sweeper {
+        fn caps(&self) -> anyhow::Result<Caps> {
+            Ok(Caps {
+                read: 0.5,
+                run: 1.0,
+                rate: 0.5,
+            })
+        }
+        fn queue(&self) -> anyhow::Result<QueueView> {
+            Ok(QueueView {
+                items: self.queue.clone(),
+                ..QueueView::default()
+            })
+        }
+        fn approve(&self, _: &str) -> Approval {
+            Approval::default()
+        }
+        fn previous_rating(&self) -> Option<u8> {
+            None
+        }
+        fn read(&self, _: ReadOf<'_>) -> Read {
+            self.calls.borrow_mut().push("read".into());
+            Read {
+                job: None,
+                cost: 0.0,
+                runnable: false,
+                error: Some("not read here".into()),
+                held: false,
+            }
+        }
+        fn run(&self, job: &str) -> Run {
+            self.calls.borrow_mut().push(format!("run {job}"));
+            Run {
+                outcome: self.run_outcome,
+                reason: "the landing is still blocked".into(),
+                cost: 0.0,
+                ..Run::default()
+            }
+        }
+        fn land(&self, job: &str) -> Landing {
+            self.answer("land", job)
+        }
+        fn land_once(&self, job: &str) -> Landing {
+            self.answer("land_once", job)
+        }
+        fn unmerged(&self) -> Vec<Unmerged> {
+            self.lists.borrow_mut().pop_front().unwrap_or_default()
+        }
+        fn stop_requested(&self) -> bool {
+            self.stop.get()
+        }
+        fn check_page(&self) -> Check {
+            Check::pass("stub")
+        }
+        fn check_cap(&self) -> f64 {
+            0.5
+        }
+        fn rate(&self) -> Rate {
+            Rate {
+                rating: Some(3),
+                cost: 0.0,
+                error: None,
+            }
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            budget_usd: 10.0,
+            target_rating: 5,
+            max_jobs: 10,
+        }
+    }
+
+    #[test]
+    fn a_blocked_job_is_run_then_landed_before_new_work() {
+        let mut steps = sweeper(vec![vec![work("j-blocked", true, &[])]], vec![landed()]);
+        steps.queue = vec![Item::queued("j-new", "t")];
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        // The retry of the landing runs first, then the landing, then the new item is read (and not run).
+        assert_eq!(
+            steps.calls()[..3],
+            ["run j-blocked", "land_once j-blocked", "read"]
+        );
+        assert_eq!(report.landed, 1);
+        assert_eq!(report.jobs[0].job, "j-blocked");
+        assert_eq!(report.jobs[0].landing, "landed");
+    }
+
+    #[test]
+    fn a_blocked_job_whose_landing_cannot_be_retried_is_a_note_with_its_id_and_is_not_landed() {
+        let mut steps = sweeper(vec![vec![work("j-blocked", true, &[])]], vec![]);
+        steps.run_outcome = Some(OutcomeState::Blocked);
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(steps.calls(), ["run j-blocked"]);
+        assert_eq!(report.landed, 0);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("j-blocked") && n.contains("still blocked")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn only_the_newest_job_of_a_line_is_landed_and_each_older_one_is_a_note() {
+        let steps = sweeper(vec![vec![work("j-new", false, &["j-old"])]], vec![landed()]);
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(steps.calls(), ["land_once j-new"]);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("j-old") && n.contains("j-new")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_stop_request_ends_the_sweep_before_any_landing() {
+        let steps = sweeper(vec![vec![work("j-a", false, &[])]], vec![]);
+        steps.stop.set(true);
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert!(steps.calls().is_empty(), "{:?}", steps.calls());
+        assert_eq!(report.stop, Stop::Requested);
+    }
+
+    #[test]
+    fn the_end_sweep_waits_once_and_a_job_that_waited_this_run_gets_one_look() {
+        // Start: x is looked at once and is pending. End: x already waited in this run, so one look; y was
+        // not polled, so it gets the full wait and is still pending; z then gets one look.
+        let steps = sweeper(
+            vec![
+                vec![work("j-x", false, &[])],
+                vec![
+                    work("j-x", false, &[]),
+                    work("j-y", false, &[]),
+                    work("j-z", false, &[]),
+                ],
+            ],
+            vec![waiting(), waiting(), waiting(), waiting()],
+        );
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(
+            steps.calls(),
+            [
+                "land_once j-x",
+                "land_once j-x",
+                "land j-y",
+                "land_once j-z"
+            ]
+        );
+        // Waiting is not a failure: no job line failed, and each job is a note with its id.
+        assert!(report.jobs.iter().all(|j| j.outcome == "passed"));
+        assert_eq!(report.landed, 0);
+        for job in ["j-x", "j-y", "j-z"] {
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .any(|n| n.contains(job) && n.contains("still unmerged")),
+                "{job}: {:?}",
+                report.notes
+            );
+        }
+        assert_eq!(report.stop, Stop::QueueEmpty);
+    }
+
+    #[test]
+    fn a_pull_request_that_turned_green_during_the_run_is_merged_by_the_end_sweep() {
+        let steps = sweeper(vec![vec![], vec![work("j-a", false, &[])]], vec![landed()]);
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(steps.calls(), ["land j-a"]);
+        assert_eq!(report.landed, 1);
+    }
+
+    #[test]
+    fn a_job_this_run_found_not_landed_is_not_tried_again_by_the_end_sweep_and_is_noted() {
+        let steps = sweeper(
+            vec![vec![work("j-a", false, &[])], vec![work("j-a", false, &[])]],
+            vec![Landing::NotLanded(
+                "another landing changed the same lines".into(),
+            )],
+        );
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(steps.calls(), ["land_once j-a"]);
+        assert_eq!(report.landed, 0);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("j-a") && n.contains("changed the same lines")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn the_end_sweep_does_not_run_after_a_requested_stop() {
+        let mut steps = sweeper(vec![vec![], vec![work("j-a", false, &[])]], vec![]);
+        steps.queue = vec![Item::queued("j-new", "t")];
+        steps.stop.set(true);
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        assert_eq!(report.stop, Stop::Requested);
+        assert!(steps.calls().is_empty(), "{:?}", steps.calls());
+        assert_eq!(
+            steps.lists.borrow().len(),
+            1,
+            "the end list was never asked"
+        );
     }
 }

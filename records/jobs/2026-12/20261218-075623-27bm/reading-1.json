@@ -1,0 +1,155 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261218-075623-27bm",
+  "n": 1,
+  "at": "2026-12-18T10:18:40.489454356Z",
+  "invocation_seq": 1,
+  "base_commit": "2e29a4719c2277d4a326083c41b74ffad1a5c773",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Measure T5 on active agent time, not elapsed wall time",
+  "summary": "Sri wants the scope guard's T5 signal to check that the agent is actually working. Today `agent_minutes` is the whole dispatch-to-verdict elapsed time, so a stalled or idle run counts as agent time. I read this as: count only time the agent was active (summed invocation durations) toward T5, so a pause happens only on real work with no accepted candidate. The 60/120 thresholds stay as they are.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require new passing tests plus clippy and fmt."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check T5 levels under idle versus active inputs by running tests."
+    },
+    {
+      "id": "small",
+      "how": "One focused change to how T5 minutes are measured."
+    },
+    {
+      "id": "lazy-requests",
+      "how": "Recovered the target rule from the relay note and the code."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri (owner) and whoever runs the drain want T5 to pause a line only when an agent is really working without result. A line that merely sat idle or stalled should not be paused.",
+    "Ambiguity: 'lift the time' could mean raise the limit. I assume the primary ask is to base the check on actual activity, and I keep T5_FLAG_MINUTES=60 and T5_PAUSE_MINUTES=120 unchanged.",
+    "Code survey: crates/athena-core/src/scope_guard.rs. T5_* constants are at lines 66-69, `t5_wall_time` at 470, `AttemptRecord.agent_minutes` at 146, and it is built at ~703 from `totals.wall_time_execution`, which is rounded to minutes. MarkNumbers is at 551 and the pause message at 984. crates/athena-core/src/run/mod.rs `RunClock` (1563) is elapsed time since dispatch less build-folder waits, and it is written at 2700 and in run/verification.rs:457. crates/athena-core/src/scoring.rs `totals` (112) holds the per-invocation records. crates/athena-core/src/status.rs already measures busy time as merged invocation intervals. That is the model for active time.",
+    "Existing code: reuse the invocation wall-time records in scoring.rs and the busy-interval logic in status.rs rather than adding a new timer. Docs: docs/design/scope-guard.md line 120 defines T5.",
+    "Field meaning: `agent_minutes` is documented as 'elapsed agent time' (scope_guard.rs:146, :468). Its source must change from dispatch-to-verdict elapsed to summed or merged invocation durations, and the doc comments must say so.",
+    "Environment: none. No CI workflow, push or records-branch access is needed. Existing records are read only. The T5 pause only affects the Hades line state files.",
+    "Consumers: no athena.toml or defaults.toml change is needed, because the thresholds are code constants. Existing recorded attempts without invocation data fall back to the wall time they already have.",
+    "Term ladder: not applicable. The request uses no ladder, rung or tier terms.",
+    "This tightens no refusal rule. It makes T5 pause less often, so no refusal-rate figure applies."
+  ],
+  "question": "Do you want T5 to count only active agent time (my reading), or just a higher 60/120-minute limit?",
+  "acceptance_criteria": [
+    {
+      "text": "A new unit test in crates/athena-core/src/scope_guard.rs, or in the module that builds AttemptRecord, gives an attempt with 159 minutes elapsed but under 60 minutes of invocation time. It shows `t5_wall_time` returns Level::None. Check by running `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows an attempt with 130 minutes of active invocation time still yields Level::Pause, so the guard still pauses a genuinely long unproductive line. Check by running `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "In the diff, `agent_minutes` in the AttemptRecord construction (scope_guard.rs near line 703) is derived from invocation activity time and no longer from `wall_time_execution` alone. Its doc comments and the T5 doc comment at ~468 say 'active'.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/design/scope-guard.md T5 row (line 120) is updated to say T5 counts active agent time. The constants 60 and 120 are unchanged in scope_guard.rs.",
+      "kind": "content"
+    },
+    {
+      "text": "The pause message and mark (scope_guard.rs ~984) still read '... minutes of agent time with no accepted candidate (flag at 60, pause at 120)', so crates/athena-cli/tests/drain.rs assertions at lines 753 and 1074 still hold.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo test` passes, `cargo clippy --all-targets` is clean and `cargo fmt --check` passes. Athena's recorded check on the final tree may serve as evidence.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the change. The deliverables are limited to the scope guard code, its tests, the T5 doc row and CHANGELOG.md.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/design/scope-guard.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/scoring.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Changing the 60/120-minute thresholds or other signals T1-T4.",
+    "Lifting the current Hades pause by hand or editing state or records files.",
+    "Editing docs/decisions.md existing entries or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2500.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6864274570982839,
+      "p_user_intervenes": 0.08631284916201117,
+      "cost_usd": {
+        "p10": 0.5589607463225686,
+        "p50": 1.6257632000000002,
+        "p90": 7.530033551487873
+      },
+      "wall_time_s": {
+        "p10": 611.5217371726959,
+        "p50": 2289.8690518295516,
+        "p90": 5041.001529937421
+      }
+    }
+  },
+  "departures": "The change touches a pause rule across scope_guard.rs, which is large, and possibly run records, so cost and time run above the reference median.",
+  "urgent_reason": "It cuts false T5 pauses of the build line, which stop work and waste retries.",
+  "hard_reason": "It changes a rule that can pause work (the scope guard's T5 pause signal) and how its input is measured.",
+  "producer_effort": "high"
+}

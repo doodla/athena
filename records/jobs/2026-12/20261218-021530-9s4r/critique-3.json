@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-021530-9s4r",
+  "round": 3,
+  "at": "2026-12-18T10:52:25.820636911Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/scope_guard.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/scope_guard.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Skipping held lines leaves a common class of green, verified pull requests unmerged forever, which is the failure the request asks to prevent",
+      "evidence": "`line_holds` counts every Closed(Landed) job whose link is not Landed as an attempt that did not land (`unlanded_jobs` marks the attempt Failed). It cannot tell a pending pull request (Waiting) from a hard failure. Take a request whose first job was rejected, and whose retry passed and ended Waiting because CI was still running. That line has 2 attempts that did not land (HOLD_ATTEMPTS = 2), so it is held. The existing test `a_line_that_was_rejected_once_and_not_landed_once_is_held` (tests/drain.rs:11225) pins this shape. Under decision 3, every later sweep only notes that job and never lands it. A rejection followed by a passing retry is the normal retry path (drain.rs:2220-2229). So the original failure (a green pull request is never merged without manual action) persists for any line with one earlier failure. The drain's existing rule is the opposite: a hold refuses new reads and runs, never the landing of a job that already passed ('once one has passed … the item's own landing retry is never refused', drain.rs:2155-2158; pinned by the test at 11280). The reason given for rejecting the 'land once' option says 'a second copy can merge'. That can only happen when a held line has two or more unlanded candidates, and one landing per line per sweep removes the risk: after a Landed, the line is done and the other candidates drop out on the next listing. Fix: On a held line, land exactly one candidate per sweep (the newest verified job on the line), using `land_once` at the start and the usual end-sweep policy. Give every other candidate on that line a note naming the hold, and do not land it. Once a landing on the line succeeds, the line is done, so the others leave the list. Record this in decision 3 and D207, citing drain.rs:2155-2158. Change criterion-4 test (b) to assert one lander call per held line and no call for the line's other jobs. Add a real-record test for rejected → retry passes → Waiting → next drain lands it.",
+      "location": "Plan Decision 3 (held-line skip); crates/athena-core/src/scope_guard.rs:1039-1058, 1068-1090; crates/athena-cli/src/drain.rs:2155-2158; crates/athena-cli/tests/drain.rs:11225-11249, 11280-11312",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents list omits two implementations of `Lander` and one drain caller outside tests/drain.rs, and the entries' test commands do not run them",
+      "evidence": "Grep `impl .*Lander for` also finds crates/athena-cli/tests/focus.rs:134 (`NoLander`, which panics when called) and crates/athena-cli/tests/job_plan.rs:128 (`RecordingLander`). job_plan.rs:185 runs `athena_cli::drain::drain` over `RealSteps`, so it now passes through both sweeps. The `Lander` entry says 'Every impl Lander' but lists only tests/drain.rs and drain.rs, and its test is `cargo test -p athena-cli --test drain`. The `drain_with` entry's test is `--test drain unmerged`. Neither runs focus.rs or job_plan.rs. Both files are probably safe: they write no `pr-link.json`, and focus.rs only calls `drain::plan`. The plan should show this, not leave it unstated. Fix: Add focus.rs:134 and job_plan.rs:128 to the `Lander::land_once` entry, and job_plan.rs:185 to the `drain_with` entry. Say why the sweep lists nothing there: no link file is written, and `unlanded_jobs` needs a link. Change the entries' test to `cargo test -p athena-cli` (all test targets).",
+      "location": "Dependents: `Lander::land_once (default delegates to land)` and `drain_with gains the two sweeps`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Jobs with a MergedUnverified link are listed and sent to `land_pr` in every run, although they can never land",
+      "evidence": "`unlanded_jobs` keeps any link where `!taken_by_host()`, which includes `LinkState::MergedUnverified`. `land_pr` does no push and no wait for a link that is not Open (gh/landing.rs:206, 239). `landing_from_report` then gives NotLanded('pull request N is MergedUnverified … it is landed once it is merged'). That text is misleading, because the PR is already merged. The job leaves the list only when a re-verified job lands on the same line. Neither the commit-shape table nor the exit table mentions this state. Fix: Restrict Closed(Landed) candidates to links whose state is `LinkState::Open`. Give MergedUnverified jobs a note of their own (re-verify on the new tip), or leave them out. Add a row to the commit-shape table and a case to the criterion-4 core test.",
+      "location": "Plan Decision 2 (candidate rule) and Decision 9 (commit-shape table); crates/athena-core/src/pr.rs:33-35, 66-70; crates/athena-cli/src/drain.rs:3878-3897",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The claim that a branch behind its base is handled by `recheck_after_rebase` and `Steps::rebase` is wrong for the real drain",
+      "evidence": "`RealSteps` does not override `Steps::rebase`, so the default returns `Rebased::Unchanged` (drain.rs:823). In production, a green pull request that is behind base is refused by the host's rules with its checks settled, and `land_pr` returns that error (landing.rs:272-276). The sweep would show NotLanded for that job in every run until another landing carries it. Fix: Correct the dependent's reason and D207: the sweep surfaces a behind-base pull request as a NotLanded note with the host's refusal, and no rebase happens. Name this case in the exit table under (5).",
+      "location": "Dependents: 'main requires linear history and an up-to-date branch'; crates/athena-cli/src/drain.rs:823-825, 2010-2011; crates/athena-core/src/gh/landing.rs:264-276",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A job that already waited a full poll in this run's `attempts` gets a second full 600 s wait at the end sweep",
+      "evidence": "Decision 6 checks Waiting jobs again, and decision 4 gives the first end-sweep job the full `land` (30 x 20 s, wiring.rs:64-69). An item that ended `ItemEnd::Waiting` in `attempts` has just used that same full poll in `PrLander::land`. So any run with a pending pull request can end up to about 10 minutes later than it does today (estimate). Fix: At the end sweep, give one look (`land_once`) to a job whose line this run already reads 'waiting to merge'. Keep the full wait for jobs that had no full poll in this run, or state the extra wait as accepted in decision 4.",
+      "location": "Plan Decision 4 and Decision 6 (end sweep re-checks Waiting jobs)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "`Poll{attempts:1}` does not bound the early-run wait, so a start-sweep landing can still wait up to 600 s",
+      "evidence": "`early_run_wait` loops in 20 s steps up to `EARLY_RUN_WAIT` (600 s), using `poll.sleep` and ignoring `poll.attempts`. It runs while a job's early head is still on its branch, for example a job that `go` closed but no drain landed. Fix: State this exception in decision 4 and its risk. It applies only while the early commit's CI run is still in progress, which is rare for jobs from an earlier run.",
+      "location": "Plan Decision 4 ('one look' at the start); crates/athena-core/src/gh/early.rs:51-98; crates/athena-core/src/gh/client.rs:20",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 fixes round 2's major finding 4. The candidate rule now uses the scope guard's own facts. It reuses `unlanded_jobs` (scope_guard.rs:1039-1058), and it leaves out a job when its line is done (`request_records_with`, `done`, scope_guard.rs:277, 814-869) or when a Landed link's `base_jobs` carries it (pr.rs:52-62). I checked the round-2 shape (A twice NotLanded, then C landed on the same words) against `request_records_with`, and A drops out. The round-2 minors are also resolved: the meaning of 'closed' and 'landed' is stated, the existing line is matched by `job`, decision 10 gives a bound and a trigger, and the `retry_landing` lines are corrected. Two new majors remain. (1) Decision 3 skips every candidate on a held line. Under `line_holds`, a verified job whose pull request is only pending counts as 'did not land'. So a common shape is held forever and never swept: a rejected first attempt, then a retry that passes but ends Waiting. The existing test at tests/drain.rs:11225-11249 pins exactly that shape as held. The failure class therefore survives for that shape, and the skip contradicts the drain's own rule that a hold never refuses a passed job's landing (drain.rs:2155-2158; test at 11280). (2) The dependents entries for `Lander::land_once` and `drain_with` say they list every implementation and caller, but they omit `impl Lander` in tests/focus.rs:134 and tests/job_plan.rs:128, and the `drain::drain` call at job_plan.rs:185. Their test commands do not run those files. Smaller issues: MergedUnverified links are swept in every run; the claim that a branch behind its base goes through the rebase re-check is wrong for `RealSteps`; the end sweep can wait a second full window; and 'one look' does not bound the early-run wait. The approach is otherwise sound and fits one producer run."
+}
