@@ -1,0 +1,173 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261217-194045-vtsm",
+  "n": 1,
+  "at": "2026-12-18T00:05:46.490884937Z",
+  "invocation_seq": 2,
+  "base_commit": "0840d4632d8238edf4ce9c21125f203873f95603",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Retest failed tests on candidate and base to classify each failure",
+  "summary": "Root cause: after a failing check, the check stage never reruns the failed tests, so a failure the job caused, one already on the base, a flaky one, and a clash with a concurrent config/test change all read alike. The change reruns each blocking failed test once on the candidate tree and once on the base, records a per-test classification on the CheckRun, and shows it to the verifier in its brief. It adds no refusal rule.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the classification of real failure shapes, not that fields exist."
+    },
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test criterion on the final tree."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fixed at the check stage that lacked the per-test base/candidate comparison."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Athena's own verifier and maintainers who read rejected jobs. They need to tell a job-caused failure apart from a base failure, a flaky failure or a concurrent-change clash.",
+    "Code survey: read crates/athena-core/src/verify.rs (is_pre_existing, failure_split, mark_pre_existing, failure_paths, failure_path_finding, judge_with_tree), crates/athena-core/src/run/checks.rs, crates/athena-core/src/run/verification.rs (the verifier always runs, line 192) and crates/athena-data/src/records.rs (CheckRun at 868, Baseline, AnyRecord at 1124, check_record_file at 1455). The records validation accepts record files by schema and path through check_record_file and AnyRecord::parse with deny_unknown_fields. The new optional CheckRun field is accepted because it is a serde-default field on an existing schema, and the round-trip test in records.rs covers it; the schema is not added to an allow-list. The baseline already keeps per-test failed_tests and the verifier already gets a Minor finding listing the failing paths, but nothing reruns a failed test.",
+    "Existing code: crates/athena-core/src/verify.rs, crates/athena-core/src/run/checks.rs, crates/athena-data/src/records.rs and crates/athena-context/src/briefs.rs are extended, not replaced. The per-test baseline and failure_paths mapping are reused.",
+    "Field meaning: the new CheckRun.retest field is new, not reused. The existing CheckRun.failed_tests (records.rs:877, '<binary> <test>' names) is its key.",
+    "Environment: none; the rerun uses local cargo test on a copy of the tree and a base checkout. No push, PR, CI workflow or records-branch read.",
+    "Prior jobs: the introspections name 20261017-044408-wcwy (a config key test clash), 20261017-182453-a5sf (a docs-only job failing on a policy test), 20261026-232434-6wfq (a failing check with output cut off), plus 20261108-023653-70wy, 20261108-023645-456v, 20261113-190327-f794 and 20261109-152932-6mak. Their findings are fixed as a class: a failure on the base, a flaky one or a concurrent clash is now classified and shown, so those verdicts would not be judged on a bare failed check. Their candidate files are neither kept nor reapplied: this job does not redo the auditor, the ontology or the structure-pass work, which are out of scope.",
+    "The retest is bounded: at most one rerun per test per tree, with the existing check timeout and build-slot queue, so wall time rises modestly only on a failing job."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-core/src/run/checks.rs has a retest step that, for each blocking failed check with named failed_tests, reruns only those tests once on the candidate tree and once on the base commit. A failed_tests entry '<binary> (did not finish)' is not rerun and is classified unknown.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-data/src/records.rs adds an optional, skip-if-empty `retest` field on CheckRun holding, per test, one of: new (fails on candidate, passes on base), on-base (fails on both), flaky (passes on rerun), unknown. The field is `#[serde(default)]`, so older records still parse. A round-trip unit test in records.rs covers it, and `check_record_file` accepts a baseline.json and checks record that carries the field.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-core/src/verify.rs: `is_pre_existing` and `failure_split` use the retest classification. A test classed flaky or on-base does not block the verdict, and a test classed new always blocks. A test with no retest result behaves exactly as before.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-context/src/briefs.rs: the verifier brief renders the per-test classification beside each failed check, so criteria are judged with the failure's origin shown. The text does not name a cause for an unknown test.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test --locked -p athena-core`. A new test in crates/athena-core/src/verify.rs or run_pin_tests.rs fails on the old code. It uses a fake runner: one test fails on both base and candidate, one passes on rerun, and one fails only on the candidate. The first two are not blocking and the third is. The test asserts the classes for these three cases, not for one job.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test --locked -p athena-context`. A brief test shows the classification text for a failed check with a retest and an unchanged brief for one without.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A regression test replays the shape of the recorded jobs: a docs-only candidate with a test failing on the base, and a concurrent config/test clash where the test fails on the candidate only. The first is classified on-base and the second new. The test fails without the change.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry that names the root cause: the check stage had no per-test rerun on base and candidate, so job-caused, already-failing and flaky failures were indistinguishable. A new decision is appended to docs/decisions.md with a Provenance bullet; no existing entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "Recorded Athena checks for `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` pass on the final tree.",
+      "kind": "behavior"
+    },
+    {
+      "text": "No refusal rule is added, and the number of newly refused readings is expected to be 0%, because the change only adds information. No file under .github/workflows, athena.toml or defaults.toml changes.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/verify.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/run/verification.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    }
+  ],
+  "out_of_scope": [
+    "Re-landing the earlier jobs' candidates: the auditor role (20261017-044408-wcwy), docs/ontology.toml (20261017-182453-a5sf) and the run/producer.rs split (20261026-232434-6wfq) are dropped",
+    "A new admission-time refusal rule, or one that stops a job on a failing check",
+    "Changing athena.toml, defaults.toml or workflows",
+    "Running the full suite on the base at admission: the existing baseline already does this",
+    "Prompt file edits"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5600.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6854460093896714,
+      "p_user_intervenes": 0.08375350140056022,
+      "cost_usd": {
+        "p10": 0.5588607463257698,
+        "p50": 1.6257632000000002,
+        "p90": 7.455678037522093
+      },
+      "wall_time_s": {
+        "p10": 611.3725479700795,
+        "p50": 2281.2768061682823,
+        "p90": 5010.007723361114
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the change touches the check stage, a record type, the verdict and the brief, and needs fake-runner tests for each.",
+  "urgent_reason": "It cuts failed or rejected attempts: 7 jobs were rejected on a failing check whose cause nothing separated.",
+  "hard_reason": "It changes the run pipeline's check stage and the verdict inputs that judge jobs, so a mistake could wrongly excuse or block a job.",
+  "producer_effort": "high"
+}
