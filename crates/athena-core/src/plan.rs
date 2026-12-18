@@ -39,8 +39,9 @@
 //!   section 9) are left out of the overlap test, since nearly every item touches them; an item whose only
 //!   paths are shared files therefore names nothing else and is not grouped. The landing check stays the
 //!   authority for conflicting edits to a shared file; this changes only the grouping. The drain works the groups in
-//!   sequence and runs the items of one group at once, up to `[parallel] max_concurrency` (default 1: one
-//!   job at a time, which dispatches exactly in plan order).
+//!   sequence and runs the items of one group at once, up to `[parallel] max_concurrency` of them per wave
+//!   (default 1: one job at a time, which dispatches exactly in plan order). After each wave it reads the
+//!   queue and plans again, so an item added meanwhile is ordered before the rest of the group.
 //! - **Gate.** An item whose plan has no goal, no ladder rung or no acceptance is refused for design or code
 //!   ([`PlanEntry::missing`], [`Plan::refused`]), so planning cannot be skipped. A read request whose design
 //!   names no existing code it changes or reuses, and does not say it is wholly new, is refused the same way

@@ -1438,6 +1438,31 @@ fn the_live_config_allows_two_jobs_at_once() {
     assert_eq!(config.parallel.max_concurrency, 2);
 }
 
+/// The shipped caps are loosened (D208). A lone job still starts at any positive budget, because a call may
+/// start while nothing is in flight and spend is below the budget; a second job beside a held first one needs
+/// a budget of twice the reserve of one job (the read cap plus the job cap). Below that it waits, which is
+/// delay and not failure. The caps are the live file's, so this stays true when they are tuned.
+#[test]
+fn the_live_caps_start_one_job_at_any_budget_and_two_jobs_only_beside_both_caps() {
+    let config = athena_data::config::Config::parse(include_str!("../../../athena.toml")).unwrap();
+    // As `RealSteps::caps` builds them.
+    let caps = Caps {
+        read: config.budget.reader_usd,
+        run: config.budget.job_usd,
+        rate: config.budget.verifier_usd,
+    };
+    let need = caps.read + caps.run;
+    assert!(need > 1000.0, "the live caps are loosened: {need}");
+    assert_eq!(drain::Budget::new(0.01).room(need), drain::Room::Fits);
+
+    let mut one_short = drain::Budget::new(2.0 * need - 1.0);
+    one_short.hold(need);
+    assert_eq!(one_short.room(need), drain::Room::Wait);
+    let mut both = drain::Budget::new(2.0 * need);
+    both.hold(need);
+    assert_eq!(both.room(need), drain::Room::Fits);
+}
+
 #[test]
 fn the_stop_file_is_in_the_state_directory() {
     let dir = Path::new("/state/repo");

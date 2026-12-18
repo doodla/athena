@@ -173,6 +173,47 @@ pub fn with_cutover_job(config: &str, job: Option<&str>) -> String {
     out
 }
 
+/// `config` with the nine cost, count and wait caps set to the values the design first gave them.
+///
+/// The repository's own `athena.toml` loosens these caps so that durations and costs can be observed and tuned
+/// later. A test that takes the live file as a fixture and replaces or asserts one of the old numbers pins the
+/// file through this function, so tuning the caps again does not break it. A line is rewritten by its key and
+/// every other line, comments included, is left as it was.
+pub fn with_design_caps(config: &str) -> String {
+    const DESIGN: [(&str, &str); 9] = [
+        ("reader_usd", "2.00"),
+        ("producer_usd", "10.00"),
+        ("verifier_usd", "5.00"),
+        ("job_usd", "50.00"),
+        ("max_readings", "5"),
+        ("ci_wait_s", "1500"),
+        ("planner_usd", "3.00"),
+        ("critic_usd", "3.00"),
+        ("max_rounds", "5"),
+    ];
+    let mut found = [false; 9];
+    let mut out = String::new();
+    for line in config.lines() {
+        let key = DESIGN
+            .iter()
+            .position(|(key, _)| line.starts_with(&format!("{key} = ")));
+        match key {
+            Some(at) => {
+                found[at] = true;
+                out.push_str(&format!("{} = {}\n", DESIGN[at].0, DESIGN[at].1));
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    for (at, (key, _)) in DESIGN.iter().enumerate().take(5) {
+        assert!(found[at], "the configuration has a {key} line");
+    }
+    out
+}
+
 fn write_files(root: &Path, files: &[(String, String)]) -> Result<()> {
     for (path, content) in files {
         let full = root.join(path);
@@ -930,5 +971,44 @@ fn landed(result: Result<crate::run::GoResult>, what: &str) -> Result<String> {
             }
         }
         crate::run::GoResult::Reread(_) => bail!("{what} was read again instead of run"),
+    }
+}
+
+#[cfg(test)]
+mod design_caps_tests {
+    use super::with_design_caps;
+
+    const BUDGET: &str = "# job_usd = 1 in a comment\n[budget]\nreader_usd = 20.00\nproducer_usd = 100.00\n\
+        verifier_usd = 50.00\njob_usd = 5000.00\nmax_readings = 50\ncheck_timeout_s = 14400\n\
+        ci_wait_s = 15000\n";
+
+    #[test]
+    fn the_pin_rewrites_each_cap_by_key_and_leaves_other_lines_alone() {
+        let pinned = with_design_caps(BUDGET);
+        for line in [
+            "reader_usd = 2.00",
+            "producer_usd = 10.00",
+            "verifier_usd = 5.00",
+            "job_usd = 50.00",
+            "max_readings = 5",
+            "ci_wait_s = 1500",
+            "check_timeout_s = 14400",
+            "# job_usd = 1 in a comment",
+            "[budget]",
+        ] {
+            assert!(pinned.lines().any(|l| l == line), "{line} in {pinned}");
+        }
+    }
+
+    #[test]
+    fn the_pin_rewrites_the_planning_caps_and_tolerates_their_absence() {
+        let planning = format!(
+            "{BUDGET}[job_plan]\nplanner_usd = 30.00\ncritic_usd = 30.00\nmax_rounds = 50\n"
+        );
+        let pinned = with_design_caps(&planning);
+        for line in ["planner_usd = 3.00", "critic_usd = 3.00", "max_rounds = 5"] {
+            assert!(pinned.lines().any(|l| l == line), "{line} in {pinned}");
+        }
+        assert!(!with_design_caps(BUDGET).contains("planner_usd"));
     }
 }

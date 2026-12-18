@@ -1332,7 +1332,8 @@ fn with_planning_absent_or_off_the_invocations_are_the_producer_verifier_pair_on
 
 /// [`test_config`] with the repository's own `[job_plan]` table from `athena.toml`, as the file sets it.
 fn repository_job_plan_config() -> String {
-    let raw = include_str!("../../../athena.toml");
+    // Pinned to the design's caps, like `test_config`, so the job caps these tests set still cover the reserve.
+    let raw = athena_core::test_support::with_design_caps(include_str!("../../../athena.toml"));
     let start = raw.find("[job_plan]").expect("athena.toml has [job_plan]");
     let table: String = raw[start..]
         .split_inclusive('\n')

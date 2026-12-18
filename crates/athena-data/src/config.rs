@@ -981,9 +981,68 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// `text` with the nine cost, count and wait caps set to the values the design first gave them. The live
+    /// `athena.toml` loosens them so that durations and costs can be observed and tuned later; tests that assert
+    /// the design's numbers or their arithmetic read the file through this, so tuning the caps again does not
+    /// break them. A line is rewritten by its key; every other line is left as it was. The live caps are
+    /// checked on their own in `the_repository_caps_are_loosened_and_cover_their_reserve`.
+    fn design_caps(text: &str) -> String {
+        const DESIGN: [(&str, &str); 9] = [
+            ("reader_usd", "2.00"),
+            ("producer_usd", "10.00"),
+            ("verifier_usd", "5.00"),
+            ("job_usd", "50.00"),
+            ("max_readings", "5"),
+            ("ci_wait_s", "1500"),
+            ("planner_usd", "3.00"),
+            ("critic_usd", "3.00"),
+            ("max_rounds", "5"),
+        ];
+        let mut out = String::new();
+        for line in text.lines() {
+            match DESIGN
+                .iter()
+                .find(|(key, _)| line.starts_with(&format!("{key} = ")))
+            {
+                Some((key, value)) => out.push_str(&format!("{key} = {value}\n")),
+                None => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    /// The live file with the design's caps.
+    fn design_repo() -> String {
+        design_caps(REPO_CONFIG)
+    }
+
+    #[test]
+    fn the_repository_caps_are_loosened_and_cover_their_reserve() {
+        // The live file, unpinned: the caps are at least the design's (loosened so durations and costs can be
+        // observed), the hung-test guard is kept, and the job cap covers the reserve of one job.
+        let config = Config::parse(REPO_CONFIG).unwrap();
+        let b = &config.budget;
+        let plan = config.job_plan.as_ref().unwrap();
+        assert!(b.reader_usd >= 2.0 && b.producer_usd >= 10.0 && b.verifier_usd >= 5.0);
+        assert!(plan.planner_usd >= 3.0 && plan.critic_usd >= 3.0);
+        assert!(plan.max_rounds >= 5 && b.max_readings >= 5);
+        assert!(b.ci_wait_s >= 1500);
+        assert_eq!(b.check_timeout_s, 14400);
+        assert!(
+            b.job_usd >= config.budget_required(),
+            "job_usd ${:.2} is below the reserve ${:.2}",
+            b.job_usd,
+            config.budget_required()
+        );
+        assert!(config.check_budget().is_ok());
+    }
+
     #[test]
     fn the_repository_config_plans_hard_jobs_only_with_the_designs_caps() {
-        let plan = Config::parse(REPO_CONFIG).unwrap().job_plan.unwrap();
+        let plan = Config::parse(&design_repo()).unwrap().job_plan.unwrap();
         assert!(plan.enabled);
         assert_eq!(plan.mode, PlanMode::Hard);
         assert!(plan.plans(true));
@@ -1000,7 +1059,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_repository_budget_covers_two_reading_and_two_planning_rounds() {
-        let config = Config::parse(REPO_CONFIG).unwrap();
+        let config = Config::parse(&design_repo()).unwrap();
         let b = &config.budget;
         let plan = config.job_plan.as_ref().unwrap();
         assert_eq!(b.job_usd, 50.0);
@@ -1017,7 +1076,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_repository_budget_caps_cover_their_sum() {
-        let config = Config::parse(REPO_CONFIG).unwrap();
+        let config = Config::parse(&design_repo()).unwrap();
         let b = &config.budget;
         let plan = config.job_plan.as_ref().unwrap();
         assert_eq!(
@@ -1049,7 +1108,7 @@ pub(crate) mod tests {
         // The shipped caps: reader 2.00, planner and critic 3.00, five rounds, producer 10.00, verifier 5.00.
         // For each cap raised by 1.00 (and `max_rounds` by 1), how much `planning_usd(2)`, `critic_usd()`,
         // `run_usd()` and `budget_required()` rise: written out by hand, not taken from the methods.
-        let base = Config::parse(REPO_CONFIG).unwrap();
+        let base = Config::parse(&design_repo()).unwrap();
         let sums = |c: &Config| {
             [
                 c.planning_usd(2),
@@ -1117,7 +1176,8 @@ pub(crate) mod tests {
     #[test]
     fn job_usd_below_the_reserve_is_refused_by_the_budget_check() {
         // (a) One cent under the reader, five planning rounds, the producer and the verifier.
-        let short = Config::parse(&with_job_usd(REPO_CONFIG, "46.99")).unwrap();
+        let design = design_repo();
+        let short = Config::parse(&with_job_usd(&design, "46.99")).unwrap();
         assert_eq!(short.budget_required(), 47.0);
         let error = short.check_budget().unwrap_err();
         assert!(matches!(error, ConfigError::BudgetBelowReserve { .. }));
@@ -1126,13 +1186,14 @@ pub(crate) mod tests {
             assert!(text.contains(part), "{part:?} missing from: {text}");
         }
         // (b) Exactly the reserve, and (c) the shipped value, are accepted.
-        let exact = Config::parse(&with_job_usd(REPO_CONFIG, "47.00")).unwrap();
+        let exact = Config::parse(&with_job_usd(&design, "47.00")).unwrap();
         assert!(exact.check_budget().is_ok());
+        assert!(Config::parse(&design).unwrap().check_budget().is_ok());
         assert!(Config::parse(REPO_CONFIG).unwrap().check_budget().is_ok());
         // (d) Parsing stays structural, so a past commit's file with a short budget still reads.
-        assert!(Config::parse(&with_job_usd(REPO_CONFIG, "8.00")).is_ok());
+        assert!(Config::parse(&with_job_usd(&design, "8.00")).is_ok());
         // (e) Without planning the reserve is the reader, the producer and the verifier.
-        let unplanned_text = unplanned(REPO_CONFIG);
+        let unplanned_text = unplanned(&design);
         let below = Config::parse(&with_job_usd(&unplanned_text, "16.99")).unwrap();
         assert!(below.check_budget().is_err());
         let at = Config::parse(&with_job_usd(&unplanned_text, "17.00")).unwrap();
@@ -1149,7 +1210,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rounds_count_only_when_planning_is_enabled() {
-        let mut config = Config::parse(&with_job_usd(REPO_CONFIG, "47.00")).unwrap();
+        let mut config = Config::parse(&with_job_usd(&design_repo(), "47.00")).unwrap();
         config.job_plan.as_mut().unwrap().enabled = false;
         // A [job_plan] table that is switched off adds no planning to the requirement.
         assert_eq!(config.budget_required(), 17.0);
@@ -1696,20 +1757,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_repository_config_sets_the_ci_wait_bound_to_1500_seconds() {
+    fn the_repository_config_sets_the_ci_wait_bound_at_least_to_the_default() {
         let config = Config::parse(REPO_CONFIG).unwrap();
-        assert_eq!(config.budget.ci_wait_s, 1500);
-        assert!(REPO_CONFIG.contains("\nci_wait_s = 1500\n"));
+        assert!(config.budget.ci_wait_s >= DEFAULT_CI_WAIT_S);
+        assert!(REPO_CONFIG.contains(&format!("\nci_wait_s = {}\n", config.budget.ci_wait_s)));
     }
 
     #[test]
     fn a_budget_without_ci_wait_s_loads_with_the_default_and_a_set_value_is_kept() {
-        let without = REPO_CONFIG.replacen("ci_wait_s = 1500\n", "", 1);
+        let design = design_repo();
+        let without = design.replacen("ci_wait_s = 1500\n", "", 1);
         assert!(!without.contains("ci_wait_s"));
         let config = Config::parse(&without).unwrap();
         assert_eq!(config.budget.ci_wait_s, DEFAULT_CI_WAIT_S);
         assert_eq!(DEFAULT_CI_WAIT_S, 1500);
-        let other = REPO_CONFIG.replacen("ci_wait_s = 1500", "ci_wait_s = 60", 1);
+        let other = design.replacen("ci_wait_s = 1500", "ci_wait_s = 60", 1);
         assert_eq!(Config::parse(&other).unwrap().budget.ci_wait_s, 60);
     }
 

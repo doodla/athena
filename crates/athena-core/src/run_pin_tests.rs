@@ -78,7 +78,8 @@ impl Capability for PinningStudy {
 
 /// `athena.toml` with the study section naming a repository to pin (or not).
 fn config(with_repo: bool) -> String {
-    let raw = include_str!("../../../athena.toml");
+    // The caps are pinned to the design's: the tests below replace those numbers by text.
+    let raw = crate::test_support::with_design_caps(include_str!("../../../athena.toml"));
     // Without `[job_plan]`, wherever it sits (the lines from its header to the next table header): a study is
     // not planned, and the test that enables planning appends its own section.
     let mut in_job_plan = false;

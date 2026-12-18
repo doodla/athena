@@ -309,7 +309,8 @@ mod produce_and_verify_order_tests {
     fn repo_with_config_and_models(models_lines: &str, extra: &str) -> tempfile::TempDir {
         // Without `[job_plan]` (a job with no planning round) and without a pinned repository, unless
         // `extra` adds them.
-        let raw = include_str!("../../../../athena.toml");
+        // The caps are pinned to the design's: these fixtures assert their arithmetic (the reserve, the CI reads).
+        let raw = crate::test_support::with_design_caps(include_str!("../../../../athena.toml"));
         let mut in_job_plan = false;
         let config: String = raw
             .split_inclusive('\n')

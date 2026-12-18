@@ -40,20 +40,26 @@ planner_revision_effort = "xhigh"
 "claude-sonnet-5-5" = "Claude Sonnet 5.5"
 "claude-haiku-5-5" = "Claude Haiku 5.5"
 
+# The limits below are loosened on purpose (D208): a job that ended on a cost cap, a round cap or a wait that
+# ran out failed work that would have finished. Jobs now run on, and the recorded duration and cost of each
+# job and call are the data to analyse and tune these numbers later. The per-call caps and counts are 10 times
+# their earlier values. The job cap is about 100 times: it must cover the reserve a job needs at admission
+# (reader + rounds x (planner + critic) + producer + verifier = 20 + 50 x 60 + 100 + 50 = 3170), so 5000 clears it.
 [budget]
-reader_usd = 2.00
-producer_usd = 10.00
-verifier_usd = 5.00
-job_usd = 50.00
-max_readings = 5
-# Stage time limits are 24 hours: they do not stop work. The check limit is a guard against a hung test (4 hours).
+reader_usd = 20.00
+producer_usd = 100.00
+verifier_usd = 50.00
+job_usd = 5000.00
+max_readings = 50
+# Stage time limits are 24 hours: they do not stop work. The check limit is kept at 4 hours as a guard against
+# a hung test: raising it would only lengthen a hang.
 reader_timeout_s = 86400
 producer_timeout_s = 86400
 verifier_timeout_s = 86400
 check_timeout_s = 14400
 # The longest the checks stage waits for the CI run of the candidate (read every 20 seconds) before it runs
-# the checks locally.
-ci_wait_s = 1500
+# the checks locally. Loosened 10 times (was 25 minutes); the wait only delays the local checks, it never fails a job.
+ci_wait_s = 15000
 
 [agents]
 # The worker is held constant: Claude Code at this version (see D03).
@@ -212,15 +218,16 @@ urgent = 3
 high = 10
 
 # Job planning (docs/design/job-planning.md): a planner and a critic run before the producer of a change job.
-# The caps are the design's. `mode = "hard"` plans only a job whose reading is marked hard, the marking that also
+# The caps are loosened 10 times from the design's so that durations and costs can be observed and tuned later
+# (see the budget comment above and D208). `mode = "hard"` plans only a job whose reading is marked hard, the marking that also
 # escalates the producer: a job that adds or changes a rule that can refuse or hold work, or changes landing, the
 # history check, records, the run pipeline or the drain. Every other job runs the producer and verifier only.
 # `mode = "all"` plans every change job. `enabled = false` turns planning off whatever the mode (D110, D143).
 [job_plan]
 enabled = true
 mode = "hard"
-planner_usd = 3.00
-critic_usd = 3.00
+planner_usd = 30.00
+critic_usd = 30.00
 planner_timeout_s = 86400
 critic_timeout_s = 86400
-max_rounds = 5
+max_rounds = 50
