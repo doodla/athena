@@ -1,0 +1,160 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261218-021530-9s4r",
+  "n": 1,
+  "at": "2026-12-18T10:19:41.589677361Z",
+  "invocation_seq": 1,
+  "base_commit": "abcd7c0b1d54ab8786d9f170b850b13bfa260b93",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Pick up verified, unmerged jobs in the drain's work list",
+  "summary": "Root cause: the drain merges only jobs it started in that run. A job that passed verification and is waiting on its pull request (Landing::Waiting, or Blocked) is in none of approved_work, queued_work or interrupted_work, so later runs never merge it. Fix at the work-list source: list those jobs, land them through the normal land path before new work, and merge when the PR is green. Audience: the person running the drain, who sees the PR merge without a manual `athena go`.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "rust",
+      "how": "Fix and tests are Rust, in crates/."
+    },
+    {
+      "id": "tested",
+      "how": "A test fails without the change; fmt, clippy and test must pass."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fixed in the work-list builder, not for one job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the drain and records path and check a merge, not wiring."
+    },
+    {
+      "id": "small",
+      "how": "One focused change to the work list and drain."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-cli/src/drain.rs (queue() at ~4991-5047 builds items from steward::approved_work, queued_work and interrupted_work; attempts() ~2129 and land() ~2058 carry a passed job to Steps::land, which returns Landed, NotLanded or Waiting), crates/athena-core/src/steward.rs (queued_work 408 admits only Queued or Proposed; interrupted_work 474 only Dispatched with no process), and crates/athena-core/src/store.rs JobState (Blocked is verified but unlanded). Records validation is untouched: no new record or data file is added, so check_record_file and AnyRecord do not apply. The property is measured on real records: a verified job with an unmerged PR appears in the next run's work list and lands.",
+    "Term mapping: 'verified job with a green, unmerged pull request' means a job whose final verdict is pass and which is not Closed. It is Blocked, or Dispatched with a passed verdict and no landed record. I assume the code identifies this from records (verdict plus no closing record) and not from a new field. If the PR state is only readable through the Steps landing call, the work item is listed and Steps::land decides.",
+    "The work-list builder gains a landable_work function in steward.rs. The drain lists those items first, before new work, and marks them as already read and verified so they go straight to land and are not re-run. Landing.Waiting keeps its meaning (checks pending, retry later). A conflicted PR goes through the existing rebase and recheck path, or ends NotLanded with a surfaced reason.",
+    "Refusal rate: this adds no reading refusal rule and tightens none. It only adds work to the list, so no share of past readings is refused.",
+    "Environment: no workflow, push or PR access is added to the code beyond what Steps::land already uses; tests use the existing fake Steps and a seeded records repo.",
+    "No governance file (athena.toml, defaults.toml, workflows) needs a change. Prompt files are not edited, since the reader prompt has 2 tokens left.",
+    "No earlier job is retried here. Jobs 20261216-121029-kr5f and 20261217-162035-bhbx are cited only as evidence of the failure. Their landed changes (misread reread, docs/design/hades.md) stay as they are, and their verifier findings are not this job's work."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: a merge is tied to the drain run that started the job's pull request, because the work list built at run start (steward::approved_work, queued_work, interrupted_work) never includes a verified, unmerged job. The fix is in the work-list builder, crates/athena-core/src/steward.rs, and its use in crates/athena-cli/src/drain.rs queue(), not in one job.",
+      "kind": "content"
+    },
+    {
+      "text": "A test on real records (not a fixed-queue double) seeds a job that is verified and not closed (Blocked or passed-unlanded) and runs `cargo test`. It asserts that the new steward work-list function lists the job and that a drain run lands it before queued work. The test fails when the new list is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A drain test shows a verified job whose Steps::land returns Waiting is not marked failed and is listed again by the next run, and one that returns Landed is merged once. Run with `cargo test`; the recorded test check must pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a job already Closed, a landed job, and a job that still has an unfinished attempt are not listed by the new function. This shows no double merge and no re-run of verified work. Run with `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The sweep runs at drain start and again before the run ends. The diff in crates/athena-cli/src/drain.rs shows both call sites. A job that stays unlanded surfaces as a note in the run report with its job id.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry stating only what the diff does. The root cause is recorded in a new appended decision in docs/decisions.md with a Provenance bullet, without editing any existing decision.",
+      "kind": "content"
+    },
+    {
+      "text": "The recorded fmt (cargo fmt --check), clippy and test checks pass on the final tree, and the existing drain tests still pass.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.92
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Changing athena.toml, defaults.toml or workflows",
+    "Editing existing entries of docs/decisions.md or anything under records/",
+    "Editing any prompt file",
+    "Re-opening the landed work of jobs 20261216-121029-kr5f and 20261217-162035-bhbx, or their verifier findings (the misread reread messages, the Hades queue-order doc)",
+    "Adding any new refusal rule for readings",
+    "Auto-resolving conflicted PRs beyond the existing rebase and recheck path"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.62,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.5
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2700.0,
+        "p90": 6000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6864274570982839,
+      "p_user_intervenes": 0.08631284916201117,
+      "cost_usd": {
+        "p10": 0.5589607463225686,
+        "p50": 1.6257632000000002,
+        "p90": 7.530033551487873
+      },
+      "wall_time_s": {
+        "p10": 611.5217371726959,
+        "p50": 2289.8690518295516,
+        "p90": 5041.001529937421
+      }
+    }
+  },
+  "departures": "A drain and steward change that touches the landing path is costlier and harder to verify than the median job. I read cost and wall time above the reference and the pass rates slightly below it.",
+  "urgent_reason": "It stops drain runs ending with green pull requests unmerged, which holds later jobs. That cuts failed runs and waiting.",
+  "hard_reason": "It changes the drain's work list and landing path, which decide which jobs land, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
