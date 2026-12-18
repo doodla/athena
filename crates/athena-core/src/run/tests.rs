@@ -11642,6 +11642,75 @@ echo '--> src/x.rs:120:9' >&2"#
     }
 
     #[test]
+    fn queue_to_run_records_the_request_without_calling_a_model_and_refuses_what_ask_refuses() {
+        let repo = repo_with_planning(3);
+        set_job_usd(&repo, "21.49");
+        let state = tempfile::tempdir().unwrap();
+        let calls = Calls::default();
+        let athena = budget_athena(
+            &repo,
+            &state,
+            &calls,
+            (0.01, 0.01, vec![]),
+            accepting_critique(),
+        );
+        let banned = ["oper", "ator"].concat();
+
+        // One cent under the admission reserve: refused as `ask` refuses it, with nothing recorded.
+        let error = athena
+            .queue_to_run("describe the demo")
+            .expect_err("one cent under the admission reserve");
+        assert_a_cent_short(&error, ReserveStage::Admission, 21.50);
+        // Setting the budget changes the repository, so the head is taken again.
+        set_job_usd(&repo, "21.50");
+        let head = athena.head().unwrap();
+        // A banned word is refused before admission, as `ask` and `queue` refuse it.
+        let refused = athena
+            .queue_to_run(&format!("describe the demo\nask the {banned}"))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("not admitted"), "{refused}");
+        // The kill switch is refused first, as `ask` does.
+        let stop = athena.state.registry().stop_file().to_path_buf();
+        std::fs::create_dir_all(stop.parent().unwrap()).unwrap();
+        std::fs::write(&stop, "").unwrap();
+        athena
+            .queue_to_run("describe the demo")
+            .expect_err("the kill switch is set");
+        std::fs::remove_file(&stop).unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "no model was called");
+        assert_eq!(athena.head().unwrap(), head, "nothing was committed");
+
+        // With the budget met the request is recorded as a queued `cli` job, before any reading.
+        let (job, _) = athena.queue_to_run("describe the demo").unwrap();
+        assert_ne!(athena.head().unwrap(), head, "the request was committed");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "recording the request calls no model"
+        );
+        let records = crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let record = &records.jobs[job.as_str()];
+        assert_eq!(record.state(), JobState::Queued);
+        assert_eq!(record.request.as_ref().unwrap().channel, "cli");
+        assert!(record.latest_reading().is_none());
+        let subject = athena
+            .git
+            .run(["log", "-1", "--format=%s"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(subject.starts_with("Queue a request:"), "{subject}");
+        // A drain finds it, and `go` reads it.
+        let listed = crate::steward::queued_work(&records);
+        assert!(listed.iter().any(|w| w.job == job), "{listed:?}");
+        match athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() {
+            GoResult::Reread(p) => assert!(p.reading.is_some(), "{:?}", p.reader_error),
+            other => panic!("expected a reading, got {other:?}"),
+        }
+        assert_eq!(called(&calls, Role::Reader), 1);
+    }
+
+    #[test]
     fn preflight_retry() {
         // No `[job_plan]`: a retry needs the reader 2.00, the producer 10.00 and the verifier 5.00 (17.00).
         let repo = repo();

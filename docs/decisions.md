@@ -6311,3 +6311,79 @@ should replace those estimates with its figures.
   shown not to apply here) and 20261217-162035-bhbx (landed D203 and the design). Read: `docs/design/hades.md`,
   `docs/design/hestia.md`, `crates/athena-cli/src/main.rs` and `crates/athena-cli/src/drain.rs`. Not measured: every
   relayed figure.
+
+## D205 · The reading stage of `ask` and `retry` is recorded first and runs in the detached worker
+
+- **Case:** Nine introspections in eight jobs (failure class untracked-long-run-killed-by-container-reclaim; the first
+  is introspection 20261026-104733-r58t of job 20261026-100656-h9wq) record a long run ended because the process that
+  started it ended. D197 detached the run and D200 the drain. Root cause: for `ask --yes` and `retry --yes` the stage
+  before the detach point still ran in the caller's process. `Athena::ask` mints the job id and commits only when the
+  reader returns, and only `go_and_report` then handed the proposed job to a worker, so a launcher with a time limit,
+  or a container that was reclaimed, ended the reading with nothing on record to resume. The launcher was never told
+  its process is not tracked.
+- **Decision:** Record first, then detach the worker that exists. `commands::ask` and `commands::retry` ask the same
+  `detach_wanted` rule (unchanged) through the new `detach_queued` in `main.rs` BEFORE any reading. When it says detach,
+  the new `Athena::queue_to_run` and `Athena::queue_retry` (`reading.rs`) record the request as a queued job on the
+  `cli` channel, with no model call, after the model-free refusals `ask` makes before its reader (kill switch, empty
+  or banned request, a retry's own guards, the admission budget); `retry` is split into `retry_request` (its guards,
+  moved unchanged) and `ask`. `spawn_job_worker` (split out of `start_worker`) starts `athena go <job>` with the
+  existing flag marker, and the command returns at once with `worker pid N · job J · log L` and a notice
+  (`queued_run_notice`) that says the request is recorded before anything is read and how to resume. In the worker,
+  `go_and_report` reads the queued job, prints the reading, and when it has a capability calls itself once, so the
+  reading and the run are one tracked worker; the continuation needs a flag worker whose job was queued when it began,
+  so the misread re-read and `athena go <proposed>` still stop after the reading, and a user worker only reads. `athena
+  status` and `athena trace` show the ended-worker note for a queued job as well as a proposed one. The in-process
+  cases (`--foreground`, `--json`, a worker, a nested run without a scratch directory) are unchanged and print
+  `reading_foreground_notice` first, and `foreground_notice` now says the work ends with its launcher and is resumed by
+  `athena retry <job>` or `athena drain`. No refusal rule, no new record type and no supervisor. Extends D197 and D200.
+  Exits of the changed stage: (L1) the launcher refuses (kill switch, empty or banned request, a paused line, an
+  interrupted job already retried, a target that cannot be retried, an admission shortfall): error, exit 1, nothing
+  committed, no worker; (L2) the request is committed and the worker cannot start: error naming the job and `athena go
+  <job>` or `athena drain`, exit 1, the job stays queued, read by `athena status` and by the drain; (L3) the kill switch
+  is set between the commit and the spawn: as L2; (L4) started: exit 0, `worker pid N · job J · log L` on stdout, the
+  notice on stderr; (W1) the worker is killed before the reading commit: the job stays queued, with a start line and no
+  end line in its log, read by `athena status`, the drain's queue and `athena go <job>`; (W2) the reading is refused or
+  errors before a commit: `error:` and end line 1, the job stays queued, read by `athena status` through the widened
+  note; (W3) the reader fails: the job is proposed with no reading, end line 2, read by `athena status` and by the
+  drain, which reads it again; (W4) a reading with no capability: declined, end line 2, read by `athena correct`; (W5) a
+  reading with a capability: the worker goes on into the run, with the exits of today's `go` worker (refused before
+  dispatch with end line 1; finished with 0 or 2; killed after dispatch leaves an interrupted job that `athena retry` or
+  the drain resumes); (W6) another process holds the job lock (a drain reading the same queued job): error, end line 1,
+  and the other process finishes the work. Commit shapes: an `ask --yes` or `retry --yes` job now has two commits
+  before its run, `Queue a request: <title>` and `Read a request: <title>`, where it had one `Read a request` commit
+  with the request. The two-commit shape is the one every `ask --later` job already has, including those the drain
+  lands; the single commit is still made by `ask` without `--yes`, `--foreground`, `--json`, `accept-proposal`,
+  `approve-work`, `correct` and the drain's retries. Landing and gate code reads the `Athena-Job` trailer and paths,
+  not subjects. The share of past accepted readings newly refused is 0%: `queue_to_run` makes the refusals `ask` makes
+  before its reader and no rule is added.
+- **Alternatives:**
+  - (a) A new marker that re-runs `ask --yes` in a detached worker: the reading is then in a worker but has no job
+    record until the reader returns, so a killed worker leaves nothing to resume and the caller gets no job id. That is
+    the failure class again. Withdrawn.
+  - (b) Mint the job id first and read in the worker through a second reading entry point: it still writes no record
+    until the reader ends, and `queue` already mints and commits the id with no model call.
+  - (c) Detach inside `Athena::ask` or `go`: the drain calls them directly and is itself the supervised process (D200).
+  - (d) A refusal of foreground runs: Athena cannot see the caller's time limit; the missing information is that the
+    work ends with its launcher and how to resume, which the notices now give.
+  - (e) Wait a grace period for the worker's end line, as the drain start does: a successful reading gives no early
+    signal, so every success would pay the full wait.
+  - (f) Queue `accept-proposal` and `approve-work` the same way now: it needs two more core functions and tests; a
+    follow-up can reuse `queue_to_run` unchanged. Until then those two commands read in the caller (one reader call)
+    and detach only the run, as before.
+- **Tradeoff:** A refusal that only the reader or the worker makes (the reader's refusal, a reader failure, a budget
+  that changed) now shows after the launcher returned 0, in the worker's log and in the `athena status` note. A session
+  is not a container: a reclaimed container still ends the worker, and `athena go`, `athena retry` or `athena drain`
+  resume the recorded job. A drain may read the queued job at the same moment as its worker; the job lock lets one of
+  them win and the other reports it. `--json` and nested callers without a scratch directory keep the old exposure,
+  now with a notice.
+- **Reversal cost:** Low; make `detach_queued` return `None` and `ask` and `retry` read in the caller again. The split
+  `retry_request` and the status note stay harmless, and queued jobs already recorded are read as any queued job is.
+- **Provenance:** Root cause: the stage before the detach point (the reading) ran in the caller and left no job
+  record. Read: `crates/athena-cli/src/main.rs` (`start_worker`, `go_and_report`, `proposed_run`),
+  `crates/athena-cli/src/commands.rs` (`ask`, `retry`, `detach_wanted`), `crates/athena-core/src/reading.rs` (`ask`,
+  `queue`, `retry`, `first_reading`), `crates/athena-core/src/run/mod.rs` (`go_job`), `crates/athena-core/src/steward.rs`
+  (`queued_work`, `interrupted_work`) and `crates/athena-core/src/status.rs` (`worker_note`). Ran:
+  `cargo test -p athena-cli --test detach`, `cargo test -p athena-cli --test retry a_queued_retry`, `cargo test -p
+  athena-core queue_to_run` and `cargo test -p athena-cli --bin athena the_notices`. The new detach tests fail on the
+  old code, where the reading ran in the caller. Not measured: how a worker reading behaves on a real reclaimed
+  container, and the time a reading takes in a worker on a loaded host.

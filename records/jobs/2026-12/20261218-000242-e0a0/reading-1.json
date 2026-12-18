@@ -1,0 +1,153 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261218-000242-e0a0",
+  "n": 1,
+  "at": "2026-12-18T06:03:39.681132751Z",
+  "invocation_seq": 1,
+  "base_commit": "b14e765ee5b42634dd099311a67a23767372848e",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Detach the reading stage of retry/ask so whole job outlives launcher",
+  "summary": "Long runs still die with their launcher when a command (`athena retry`/`ask --yes`) does its reading in the caller process, and only then hands the proposed job to a detached worker (go_and_report/proposed_run in main.rs). I read the root cause as the gap before the detach point: the whole pipeline from the request on, not only the run after the reading, must run in an Athena-tracked detached worker that records state and is resumable (the prevention in introspection 20261026-104733-r58t, job 20261026-100656-h9wq).",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Tests added for the detach path; fmt, clippy, test criterion."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fix placed at the detach decision, not per job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Behavior criterion runs the real retry command path."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-cli/src/main.rs (start_worker, go_and_report, proposed_run), crates/athena-cli/src/commands.rs (detach_wanted, drain detach, worker markers), crates/athena-cli/src/display.rs (run_notice, drain_notice, dead_drain_notice), crates/athena-cli/src/drain.rs docs and crates/athena-cli/tests/detach.rs. Detach for `go`, `drain` and a proposed job already exists; the reading stage of retry/ask runs in the caller before the detach point. No new record or data file is added, so no records allow-list change.",
+    "Goal and audience: the operator (Sri) and agents launching athena from time-limited or reclaimable environments; the check is that a launcher ending does not end the job.",
+    "The failing stage lacked custody information: the launcher is not told its process is not tracked. The fix gives the whole job a detached worker and the notice states how to resume, rather than adding a refusal rule.",
+    "Assumption: the exact remaining gap is the pre-detach reading stage; if the repository shows it already detached, the producer should instead close the next gap found (e.g. the nested-without-scratch case) and say so.",
+    "Container reclaim killing the detached worker itself is handled by existing interrupted-job resume (`athena drain`); not changed.",
+    "Consumers: none found (no config file changed)."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description names the root cause: a long run is tied to the lifetime of its launcher (time-limited command or reclaimable container) because the stage before the detach point runs in the caller's process; the fix is in crates/athena-cli/src/main.rs (go_and_report/proposed_run) and crates/athena-cli/src/commands.rs (detach_wanted), where the detach decision originates.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/detach.rs runs `athena retry <job> --yes` (no --foreground, no --json) against a fixture and shows the command returns at once with a worker pid and job id while the reading and run continue in a worker in its own session; run with `cargo test -p athena-cli --test detach`. It fails on the previous code, where reading ran in the caller.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A unit test in commands.rs shows detach_wanted still returns false for --foreground, --json, a worker, and nested without scratch dir, and the notice for those cases says the work ends with its launcher and how to resume (`athena retry <job>` / `athena drain`); run with `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Job 20261026-100656-h9wq's candidate (code_health work) is dropped: none of its listed deliverables are kept, since it was abandoned unverified; jobs 20261214-225903-mtq2 and 20261108-164918-yakx are unrelated/unverified, their scopes are not carried over.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the change; docs updated only where they describe the detach behavior; the expected share of newly refused past readings is 0% because no refusal rule is added.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass, as recorded by Athena on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.3
+    }
+  ],
+  "out_of_scope": [
+    "Container-level supervisor or restart hook",
+    "Adding any refusal rule",
+    "Code-health work from job 20261026-100656-h9wq",
+    "Budget changes from job 20261214-225903-mtq2",
+    "Landing rebuild changes from job 20261108-164918-yakx",
+    "Edits to existing docs/decisions.md entries or records/",
+    "Prompt files and athena.toml"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 800.0,
+        "p50": 2700.0,
+        "p90": 6000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6859375,
+      "p_user_intervenes": 0.08363636363636363,
+      "cost_usd": {
+        "p10": 0.5589107440876763,
+        "p50": 1.6215617210342381,
+        "p90": 7.449421419955423
+      },
+      "wall_time_s": {
+        "p10": 611.4471380212359,
+        "p50": 2288.4819315269992,
+        "p90": 5026.283807511622
+      }
+    }
+  },
+  "departures": "Higher than reference: the change touches the run pipeline entry and needs a process-spawning test; reading is uncertain about the exact gap.",
+  "urgent_reason": "It cuts repeated failed jobs killed by launcher or container reclaim, which cause redo-work retries.",
+  "hard_reason": "It changes the run pipeline entry (how a job is read, started and supervised), so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}

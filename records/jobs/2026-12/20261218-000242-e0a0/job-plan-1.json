@@ -1,0 +1,306 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261218-000242-e0a0",
+  "round": 1,
+  "at": "2026-12-18T06:12:19.551729803Z",
+  "invocation_seq": 3,
+  "approach": "Root cause (read in main.rs:1059-1080, commands.rs:866-874, commands.rs:7-35, main.rs:1203-1213): the detach decision is made too late. `athena ask|retry|accept-proposal|approve-work --yes` do the whole reading in the caller's process (`athena.ask`/`retry` at commands.rs:22/28, main.rs:1205/1211), and only `go_and_report` (main.rs:1062-1070, via `detach_wanted`) hands the proposed job to a detached worker. Anything before that point, the reading, still dies with a time-limited or reclaimed launcher, and the job id does not exist until the reading ends (`Athena::ask` mints it). Fix at the decision: a pure `commands::reading_detach_wanted(yes, foreground, json, in_worker, nested, scratch)` = `yes && detach_wanted(..)` is asked BEFORE the reading by a new `main.rs::detach_reading`, called from `commands::ask`, `commands::retry` and the AcceptProposal/ApproveWork arms of `run`. When true, the command re-executes itself (`ask --yes -- <text>`, `retry <job> --yes`, `accept-proposal <id> --yes`, `approve-work <id> --yes`) through the existing `wiring::spawn_worker` (wiring.rs:96-157: setsid, log appended, returns once `getsid(pid)==pid`) with a new marker `ATHENA_READ_WORKER=<log path>`, read only for those four commands with `--yes`, so the documented 'ATHENA_JOB_WORKER is read only for go' rule (commands.rs:782-785) and the test `the_worker_marker_is_ignored_outside_go` (detach.rs:716) stay true. The worker's log is `<state>/workers/reading-<ms>-<launcherpid>.log`; in the worker `main` calls `set_worker(Flag)`, `announce_worker`, and prints the end line (main.rs:668-694), so reading, `show_proposal` and `go_and_report` run in one process (go_and_report already runs in-process when `worker()` is Some, main.rs:1062-1080). As soon as the proposal exists the worker writes `athena worker: job <id>` and symlinks `workers/<id>.log` to the reading log, so `StateDir::worker_note`/`worker_log` (state.rs:194-203), `athena status` and the trace work unchanged. The launcher prints `worker pid N · reading · log L` on stdout and a new `display::reading_run_notice` on stderr. The in-process path (`--foreground`, `--json`, worker, nested without scratch) prints a new `display::reading_foreground_notice` before the reading when `--yes` was given, and `foreground_notice` gains `athena drain`. No refusal rule, no new record or data file, no supervisor, nothing under crates/athena-core. Revision: findings 1-4 (criterion 4 and 6 demonstrations lacked `fails_without` and a seam) are answered in the demonstrations below: both now name their entry point, fixture and `exists`, and what fails without the change. The design is unchanged.",
+  "decisions": [
+    {
+      "choice": "Detach before the reading with a separate marker `ATHENA_READ_WORKER=<log path>` and re-run the same subcommand in the worker, instead of reusing `ATHENA_JOB_WORKER`.",
+      "reason": "`ATHENA_JOB_WORKER` is documented (commands.rs:782-785) as read only for `go`, and the test `the_worker_marker_is_ignored_outside_go` (detach.rs:716-743) needs a stray copy not to turn `ask --yes` into a worker. The worker needs the log path to link the new job's log. Agents and checks run with `env_clear` (athena-agent claude.rs:69,558; athena-core checks.rs:624), so the marker is not inherited by the producer's children. It is read in `main` only for `Ask{yes:true}`, `Retry{yes:true}`, `AcceptProposal{yes:true}`, `ApproveWork{yes:true}`.",
+      "rejected": [
+        {
+          "option": "Reuse `ATHENA_JOB_WORKER` for ask/retry",
+          "why": "Breaks the documented 'only go reads it' rule and the stray-marker test; D200 rejected the same reuse for the drain."
+        },
+        {
+          "option": "Pre-mint the job id in the launcher and pass it down",
+          "why": "Needs new `Athena::ask_as`/`retry_as` in athena-core (reading.rs:952,1279) used by about 300 callers, outside the deliverables. The log-link approach gives the same status integration with cli-only code."
+        },
+        {
+          "option": "A refusal rule against long foreground runs",
+          "why": "Athena cannot see the caller's time limit, so a rule would refuse readings that are fine. The brief prefers giving the stage the missing information (it is detached, tracked, resumable). Share of past accepted readings newly refused: 0%."
+        },
+        {
+          "option": "Detach inside `Athena::ask`/`go` in athena-core",
+          "why": "The drain calls those directly (drain.rs:5123,5132) and is itself the supervised process; D197 rejected this as its alternative (b)."
+        }
+      ]
+    },
+    {
+      "choice": "Name the log by a launch token (`reading-<ms>-<launcherpid>.log`); once the proposal exists the worker prints `athena worker: job <id>` and symlinks `workers/<id>.log` to it. The launcher's stdout line is `worker pid N · reading · log L`; the job id of criterion 2 is read from the worker's log line and the symlink.",
+      "reason": "The id is minted inside the reading (reading.rs:1336 calls `self.ask`, which creates the job), after the launcher has to return. `worker_log(job)` (state.rs:194) and `worker_note` (state.rs:203, which `File::open`s the path and so follows a symlink) then serve the new job unchanged. `spawn_worker` opens the log with append (wiring.rs:108-112), which follows the link if `athena go <id>` is run later. A retry is always a new job (reading.rs:1324-1336), so the link target does not exist already; if it does, the link is skipped and an `athena worker:` line says so.",
+      "rejected": [
+        {
+          "option": "Launcher waits until the job exists and prints its id",
+          "why": "The reading takes minutes, so the command would not return at once and would again be tied to the launcher's time limit."
+        }
+      ]
+    },
+    {
+      "choice": "Detach only with `--yes`. Without it (`ask`, `retry`, accept/approve, `correct`, the Enter prompt) the command stays in-process.",
+      "reason": "Without `--yes` the command shows the reading and waits for a person on a terminal (main.rs:1169-1180); nothing long runs unattended, and the run after Enter already detaches (main.rs:1062).",
+      "rejected": [
+        {
+          "option": "Detach every ask/retry",
+          "why": "The prompt needs the terminal; a detached worker has no stdin (wiring.rs:119)."
+        }
+      ]
+    },
+    {
+      "choice": "Launcher pre-checks only what is cheap, read-only and certain: the kill switch (`athena.refuse_if_stopped()`, as `start_worker` does at main.rs:1031), an empty request, and for retry `Records::load(..)?.resolve(job)?` (as `proposed_run` does, main.rs:1010-1012; core does the same at reading.rs:1280-1282). Other early refusals (banned input, paused line at reading.rs:1285, already-retried guard at reading.rs:1293, preflight at reading.rs:1320) happen in the worker and show as an `error:` line plus an end line with exit code 1 in the log.",
+      "reason": "Those refusals live in athena-core and need the model-free reading code; duplicating them in the launcher would copy rules. The notice tells the caller to look at the log for an early refusal.",
+      "rejected": [
+        {
+          "option": "Wait a grace period for the worker's end line (as `start_drain_worker` does, commands.rs:453)",
+          "why": "A reading that succeeds gives no early signal, so every success would pay the whole grace period."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the new stage (reading worker), one line per exit.\n(1) Launcher refuses (kill switch, empty request, unresolved retry job, spawn or setsid failure from `spawn_worker` wiring.rs:153): `Err` printed at main.rs:688, exit 1; nothing recorded; nothing reads it.\n(2) Launcher starts the worker: exit 0, stdout line and stderr notice; the log is read by a human and by `worker_note` through the link.\n(3) Worker reading yields no capability (`show_proposal` follow_up, main.rs:1165): a proposed job without a capability, end line code 2 (main.rs:1167 returns Ok(2), end line at main.rs:693); read by `athena status`.\n(4) Worker reading error before the proposal exists (banned input, preflight, paused line, model error): no job, an `error:` line (main.rs:688) and end line 1; a human reruns the command; `worker_note` cannot show it because there is no job id, so the notice names the log.\n(5) Worker go refused before dispatch (low disk, job lock): proposed job, end line 1, shown by `worker_note` through the symlink in `athena status` and the trace.\n(6) Worker finished: the job's closing record, end line 0 or 2 (`finished_code`, main.rs:989).\n(7) Worker killed (container reclaimed): before the proposal commit, nothing recorded, the log has a start line and no end line, rerun the command; between proposal and dispatch, a proposed job, `athena go <id>`; after dispatch, a dispatched job with no lock holder, shown as interrupted and resumed by `athena retry <id>` or the drain's `interrupted_work`, unchanged.\n(8) Hold: the same as `go`; the drain's hold applies only to the drain, so it cannot happen here.\nNo exit exists beyond these.",
+      "reason": "The task requires every exit of a changed stage to be listed with the state it leaves and the code that reads it next. Each exit leaves state that existing code already reads (state.rs worker_note, steward interrupted_work, `athena retry`).",
+      "rejected": []
+    },
+    {
+      "choice": "Record the change as new decision D205 (extends D197 and D200) and a CHANGELOG entry; do not edit decision-links.toml or older entries. D205 must hold a `- **Provenance:**` bullet (crates/athena-cli/src/decisions.rs:213 requires one per entry) and avoid the phrases 'Amends' and 'Supersedes', which decision_links.rs:257 parses as link hits.",
+      "reason": "`[[governs]]` in docs/decision-links.toml lists only D08 paths (lines 224-229), so none of the cli files is governed and no link is required. Existing entries are out of scope. The last entry is D204 (decisions.md:6294), so D205 follows it.",
+      "rejected": [
+        {
+          "option": "Write 'Amends D197'",
+          "why": "That phrase requires a `[[link]]` in docs/decision-links.toml, which is not a deliverable."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "Add `READ_WORKER_ENV`, the process-wide reading-log setter/getter (`set_reading_log`, `reading_log`), `reading_worker_env` (value only when non-empty), the pure `reading_detach_wanted`, and the `detach_reading` calls in `ask` and `retry` (retry first resolves the job). Unit tests for the table and the notices (criterion 3). `detach_wanted` is not changed.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Add `detach_reading`, `start_reading_worker` (spawns the same subcommand through `wiring::spawn_worker`, launcher pre-checks, stdout line, notice) and `link_reading_log` (job line and symlink, first thing in `show_proposal`). Read the new marker in `main` for the four `--yes` commands. Use `detach_reading` in the AcceptProposal and ApproveWork arms. Update help text.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Add `WORKER_JOB`, `reading_run_notice`, `reading_foreground_notice`; extend `foreground_notice` with `athena drain`; unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "modify",
+      "purpose": "New tests for criterion 2 (retry --yes, ask --yes with a killed launcher, status after a refused go, kill switch); adapt `nested_command`, `worker_line`, `assert_detached_start` and the stray-marker test to the `reading` worker line.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Add `a_retry_of_an_unknown_job_with_yes_is_refused_before_any_worker_starts` (binary, nested with scratch dir, exit 1, no `state/workers`).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet at the top of `### Changed`: request, root cause, fix, limits, tests, 0% newly refused.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D205 after D204 (case, decision, exit table, alternatives, tradeoff, reversal cost, Provenance); edit no older entry.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read crates/athena-cli/src/main.rs lines 644-714 and 1006-1215, crates/athena-cli/src/commands.rs lines 1-60 and 782-875 and the tests at 919-970, and crates/athena-cli/src/wiring.rs:96-157; keep their signatures.",
+    "commands.rs: add `pub(crate) const READ_WORKER_ENV: &str = \"ATHENA_READ_WORKER\"`, `static READING_LOG: OnceLock<PathBuf>` with `set_reading_log`/`reading_log`, `reading_worker_env() -> Option<PathBuf>` (the value, only when non-empty), and `pub(crate) fn reading_detach_wanted(yes, foreground, json, in_worker, nested, scratch) -> bool { yes && detach_wanted(..) }`. Do not change `detach_wanted`.",
+    "main.rs: add `fn detach_reading(athena: &Athena, yes: bool, json: bool, args: Vec<String>) -> Result<Option<u8>>`. When `reading_detach_wanted(yes, commands::foreground(), json, commands::worker().is_some(), athena_agent::nested_marker().is_some(), commands::scratch_dir_set())` is true: `athena.refuse_if_stopped()?`, then `start_reading_worker`. Otherwise, when `yes && worker().is_none()`, print `display::reading_foreground_notice()` to stderr and return `None`. `start_reading_worker` makes the log `athena.state.root().join(\"workers\").join(format!(\"reading-{ms}-{pid}.log\"))`, takes the binary, arg0 and cwd as `start_worker` does (main.rs:1036-1042), calls `wiring::spawn_worker(&binary, &arg0, &args, &cwd, &log, (commands::READ_WORKER_ENV, log_str))`, prints `display::reading_run_notice(pid, &log)` to stderr and `worker pid {pid} · reading · log {log}` to stdout, and returns `Some(0)`.",
+    "Call it. `commands::ask`: after the `later` branch, bail on an empty request with the core's own text, then `detach_reading(&athena, yes, json, [\"ask\",\"--yes\",\"--\", text])`. `commands::retry`: first `Records::load(&athena.git, &athena.head()?)?.resolve(&job)?`, then `detach_reading(.., [\"retry\", job, \"--yes\"])`. The AcceptProposal and ApproveWork arms of `run` (main.rs:1203-1213): `detach_reading(.., [\"accept-proposal\"|\"approve-work\", id, \"--yes\"])` before `athena.accept_proposal`/`approve_work`. A `Some(code)` returns that code.",
+    "main.rs `main()` (668-680): add an arm. If the command is `Ask{yes:true,..}`, `Retry{yes:true,..}`, `AcceptProposal{yes:true,..}` or `ApproveWork{yes:true,..}` and `commands::reading_worker_env()` is Some(path), then `commands::set_worker(AcceptedBy::Flag)`, `commands::set_reading_log(path)`, `announce_worker()` and `in_worker = true`, so the start and end lines go to the log and `go_and_report` runs in-process. Update the comment above it and the `--foreground`/Ask/Retry help text to say the reading is in the worker too.",
+    "main.rs: add `fn link_reading_log(athena: &Athena, job: &JobId)`, called first in `show_proposal`. When `commands::reading_log()` is Some(log) it prints `format!(\"{}{job}\", display::WORKER_JOB)` to stderr (into the log) and calls `std::os::unix::fs::symlink(&log, athena.state.worker_log(job))`; an existing path is left alone and an error is printed as `athena worker: <error>` and ignored.",
+    "display.rs: add `pub const WORKER_JOB: &str = \"athena worker: job \"`; `reading_run_notice(worker_pid, log)` (reading and run both in the detached worker in its own session, `in a detached worker` exactly once, `kill -0 {pid}`, the log path, `athena status`, `athena retry <job>` and `athena drain` to resume, an early refusal shows in the log, `--foreground` to wait; none of `in the foreground`, `nohup`, `in this process`); `reading_foreground_notice()` (reads and runs here and ends with its launcher, a time limit or reclaimed container ends it, a reading cut short records nothing so run the command again, afterwards `athena retry <job>` or `athena drain`, ``Run without `--foreground` or `--json` ``; none of `candidate `, `verdict`, `landed`, `runs the whole job`, `(pid `); extend `foreground_notice` with `ends with its launcher` and `athena drain`, keeping its existing first sentence and `Run without` text. Add display unit tests for all three.",
+    "Tests (criteria 2 and 3). detach.rs: `nested_command` also `.env_remove(\"ATHENA_READ_WORKER\")`; `worker_line` accepts `job J` or `reading`; add `job_in_log(log_text)`; adapt `assert_detached_start` and `the_worker_marker_is_ignored_outside_go` to take the job from the log when the worker line says `reading` and to compare the printed log with `workers/<id>.log` by canonical path; add the four new tests of demonstration 2. retry.rs: add the unknown-job test. commands.rs `mod tests`: add `reading_detach_wanted_table` and the notice test. Do not edit tests/run_notice.rs.",
+    "CHANGELOG.md: one bullet at the top of `### Changed` (request, root cause, fix, limits, tests, '0% of past accepted readings newly refused: no refusal rule'). docs/decisions.md: append `## D205 · The reading stage of ask and retry runs in the detached worker too` after D204 (Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance, with the exit table); say 'Extends D197 and D200', never 'Amends' or 'Supersedes'; edit no older entry.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`; fix what fails, and confirm `git diff --stat` lists only the seven deliverables."
+  ],
+  "risks": [
+    {
+      "risk": "A worker refused early (banned input, paused line, preflight, already retried) leaves the caller with exit 0 and the reason only in the log; before, the caller got exit 1 at once.",
+      "mitigation": "The launcher pre-checks the cheap, certain refusals (kill switch, empty request, retry job resolves). `reading_run_notice` tells the caller to read the log for an `error:` line. `worker_note` shows the end line in `athena status` once a job exists. D205 and the CHANGELOG list this under limits."
+    },
+    {
+      "risk": "The new marker could be inherited by a child and make a stray `ask --yes` act as a worker and call setsid.",
+      "mitigation": "It is read only for ask/retry/accept-proposal/approve-work with `--yes`, and agents and checks are started with `env_clear` (athena-agent claude.rs:69,558; athena-core checks.rs:624). The adapted stray-marker tests show a stray `ATHENA_JOB_WORKER` or `ATHENA_DRAIN_WORKER` still detaches."
+    },
+    {
+      "risk": "Existing binary-driven tests of `ask|retry|approve-work --yes` without `--foreground` and with a scratch dir now see a `reading` worker line and no reading text on stdout.",
+      "mitigation": "Only detach.rs does this (354,365,370,641,689,724,1031); run_notice.rs passes `--foreground` (72) and binary.rs has no `--yes`. Step 8 adapts the detach.rs helpers. A full `cargo test --locked` is part of criterion 6."
+    },
+    {
+      "risk": "The symlink `workers/<id>.log` fails (path exists, no permission), so the new job has no worker note.",
+      "mitigation": "A failure prints `athena worker: <error>` and goes on, as `announce_worker` does for a setsid failure (main.rs:706); an existing path is left as is. The reading log still holds everything."
+    },
+    {
+      "risk": "The in-process reading notice contains words that `assert_notice` in run_notice.rs finds by first position (`candidate `, `verdict`, `landed`), repeats `runs the whole job`, or holds `(pid `.",
+      "mitigation": "The notice text avoids those strings and the commands.rs unit test checks that; tests/run_notice.rs stays unedited."
+    },
+    {
+      "risk": "Two concurrent identical launches create two reading workers and two jobs.",
+      "mitigation": "The same was possible when the reading ran in each caller; the job lock and `retries_by_job` guard (reading.rs:1293-1305) run in the worker as before."
+    },
+    {
+      "risk": "Criterion 2 says the command returns with a worker pid and job id, but the id does not exist until the reading ends, so the launcher prints only the pid and the log.",
+      "mitigation": "The job id is the `athena worker: job <id>` line in the log and the `workers/<id>.log` link, and the tests read it from there; the launcher cannot print it without waiting for the reading, which would again tie it to the launcher's time limit (decision 2)."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "ask/retry/accept-proposal/approve-work `--yes` now start a reading worker before reading",
+      "dependent": "crates/athena-cli/src/main.rs `run` arms Ask/Retry (1185-1191) and AcceptProposal/ApproveWork (1203-1213), `commands::ask` (commands.rs:7) and `commands::retry` (commands.rs:26): the only callers of the changed functions. `commands::correct` (commands.rs:236) and `prompt_loop` (main.rs:1115) reach `go_and_report`, not `detach_reading`.",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (every_run_command_starts_a_detached_session_leader_worker_and_returns, extended: ask, retry, approve-work and accept-proposal --yes)",
+      "reason": null
+    },
+    {
+      "name": "go_and_report detach point (unchanged), now also reached inside a reading worker",
+      "dependent": "crates/athena-cli/src/main.rs `go_and_report` (1059) and `proposed_run`/`start_worker` (1006,1025): `go`, and the Enter prompt after a reading, still detach the run. In a reading worker `worker()` is Some, so `detach_wanted` is false and `athena.go` runs in the same process (main.rs:1062-1080).",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (a_job_survives_the_death_of_its_launcher, worker_mode_runs_in_process_and_keeps_the_accepted_by, and the new reading tests)",
+      "reason": null
+    },
+    {
+      "name": "in-process stderr of ask/retry --yes gains the reading_foreground_notice",
+      "dependent": "crates/athena-cli/tests/run_notice.rs: `nested` passes `--foreground` (run_notice.rs:72), so ask/retry/approve-work `--yes` (155,164,190,214) take the in-process path; `assert_notice` (93-123) takes the first `(pid `, counts `runs the whole job` once and requires `candidate `, `verdict`, `landed` to come after it. tests/binary.rs has no `--yes`.",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test run_notice (unchanged; the new notice has none of `(pid `, `runs the whole job`, `candidate `, `verdict`, `landed`, and the commands.rs unit test asserts that)",
+      "reason": null
+    },
+    {
+      "name": "ATHENA_JOB_WORKER and ATHENA_DRAIN_WORKER read scope",
+      "dependent": "crates/athena-cli/tests/detach.rs `the_worker_marker_is_ignored_outside_go` (716) and the `ATHENA_DRAIN_WORKER` stray-marker test (1027-1031): `ask --yes` with `ATHENA_JOB_WORKER=user` or `ATHENA_DRAIN_WORKER=1` must still detach; `main` reads the new marker only for the four `--yes` commands and `go`/`drain` markers only for their own commands (main.rs:668-678).",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (the_worker_marker_is_ignored_outside_go adapted to read the job from the log; the drain stray-marker test)",
+      "reason": null
+    },
+    {
+      "name": "workers/<job>.log is a symlink to the reading log for a job started by a reading worker",
+      "dependent": "crates/athena-core/src/state.rs `worker_log` (194) and `worker_note` (203), read by `athena status`/`athena status <job>` and the trace (display.rs:1889); `wiring::spawn_worker` (wiring.rs:108-112) reuses a log by `OpenOptions::append`, which follows the symlink.",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach a_reading_worker_that_ends_before_dispatch_shows_as_ended_in_status (new)",
+      "reason": null
+    },
+    {
+      "name": "commands::ask / commands::retry callers",
+      "dependent": "crates/athena-cli/src/drain.rs `RealSteps::read` (5123,5132) and `run_job`: the drain calls athena-core `go`/`retry`/`ask` directly, not `commands::ask`/`retry`, so it never reaches `detach_reading` and keeps its own supervision (D200).",
+      "kind": "code",
+      "test": null,
+      "reason": "The drain does not call the changed cli functions, so drain behavior, `[parallel] max_concurrency` (commands.rs:377) and `drain_concurrent` are not reached; `cargo test -p athena-cli --test drain` runs in `cargo test --locked`."
+    },
+    {
+      "name": "detach_wanted",
+      "dependent": "crates/athena-cli/src/commands.rs `drain` (350) and `start_drain_worker` (427), and the unit tests `detach_wanted_table`/`drain_detach_inputs` (commands.rs:923,947): `detach_wanted` is not edited; `reading_detach_wanted` is a new wrapper.",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --bin athena detach_wanted",
+      "reason": null
+    },
+    {
+      "name": "CLI option names and help text",
+      "dependent": "crates/athena-cli/tests/retry.rs `the_retry_command_takes_a_job_and_the_same_options_as_ask` (1071-1088), which reads `retry --help`/`ask --help` for `--yes` and `--json`; `--foreground` help text (main.rs:28-30) and the ask/retry doc comments change in prose only.",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry (a_retry_of_an_unknown_job_with_yes_is_refused_before_any_worker_starts is new and covers the launcher pre-check)",
+      "reason": "No option is added or renamed (the marker is an environment variable), so the help test still passes."
+    },
+    {
+      "name": "always-loaded prompt sets and budgets",
+      "dependent": "Prompt budgets: `system_facts_budgets_match_computed` (crates/athena-cli/tests/budgets.rs) and docs/system-facts.md read prompt files and briefs, not display.rs or cli sources.",
+      "kind": "rule",
+      "test": null,
+      "reason": "No prompt, brief, system-facts or role file changes, so every budget line is unchanged."
+    },
+    {
+      "name": "refusal and matching rules; records schemas",
+      "dependent": "Admission, reading and gate rules (crates/athena-core/src/reading.rs, admission.rs, tests/refusal_corpus.rs) and the records allow-lists (`[personal_data]`, `[records]` in athena.toml).",
+      "kind": "rule",
+      "test": null,
+      "reason": "No refusal or matching rule is added or changed, so no refusal_corpus case is needed and 0% of past accepted readings are newly refused. No record or data file is added: only a log and a symlink under the state directory, outside git and records/. athena.toml is not touched."
+    },
+    {
+      "name": "governed-path decision rule, decision entry shape and banned-word scan for new text",
+      "dependent": "docs/decision-links.toml `[[governs]]` (224-229, only D08 paths), the entry-shape and Provenance rule (crates/athena-cli/src/decisions.rs:213, decision_links.rs:257), and the xtask boundary scan (`boundary_words()`, xtask/tests/policy.rs).",
+      "kind": "rule",
+      "test": null,
+      "reason": "None of the changed files is governed by a decision, so D205 needs no link (it says 'Extends', not 'Amends'); D205 follows D204 in order and carries a Provenance bullet; new text avoids the banned boundary words and email-like strings."
+    },
+    {
+      "name": "container reclaim / time limit of the launcher",
+      "dependent": "Host settings: the host's container and session limits.",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "A session is not a container: a reclaimed container still ends the worker, and `athena retry`/`athena drain` then resume it through the existing interrupted-job path (unchanged; exit (7) in the exit table)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The CHANGELOG bullet and D205 each state the root cause (the stage before the detach point, the reading, runs in the caller's process, so a launcher's time limit or a reclaimed container ends the work) and name where the fix is made: `detach_reading`/`go_and_report` in main.rs and `detach_wanted`/`reading_detach_wanted` in commands.rs, one decision before the reading, not a per-job fix.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md crates/athena-cli/src/main.rs crates/athena-cli/src/commands.rs",
+      "observes": "The root cause and the fix location are named in the CHANGELOG entry and in D205; the code change sits at the shared detach decision.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "New tests in crates/athena-cli/tests/detach.rs, driving the real binary. (a) `retry_yes_reads_in_a_detached_worker_and_the_caller_returns_at_once`: `a_failed_job()` fixture, then `nested(root, scratch, [\"retry\", failed, \"--yes\"])` with no `--foreground` and no `--json`. Assert: exit 0; stdout is the `worker pid N · reading · log L` line and does not contain the reading text `athena · job `; the log is under `state/workers/reading-`; the worker's start line has pid N and session N, which differs from the test's own session; the reading text, the `athena worker: job <id>` line and the end line `0` are in the log in that order after the start line; `workers/<id>.log` resolves to the same file; the new job (not the failed one) is `Closed(Landed)` in the scratch records; stderr holds the notice once (`in a detached worker` once) with `pid N`, `kill -0 N`, the log path, `athena status`, `athena retry` and `athena drain`, and none of `in the foreground`, `nohup`, `in this process`. (b) `a_request_survives_the_death_of_its_launcher_during_reading`: a launcher in its own process group runs `ask <text> --yes`, then `exec sleep 600`; wait for the `worker pid` line, kill the launcher's group, wait for the worker's end line, assert the job landed and `FAKE-CHANGE.md` exists. (c) `a_reading_worker_that_ends_before_dispatch_shows_as_ended_in_status`: a copy of the existing low-disk test with `ask --yes` and `ATHENA_FREE_BYTES`; the new job's status line carries `worker ended, exit code 1` and the reading log path. (d) `the_kill_switch_refuses_before_a_reading_worker_starts`: `state/STOP` gives exit 1 and `state/workers` absent. Existing tests are adapted: `worker_line` accepts `job J` or `reading`, `assert_detached_start` and `the_worker_marker_is_ignored_outside_go` take the job from the log's `athena worker: job` line when the worker line says `reading` and compare the printed log with `workers/<id>.log` by canonical path, `nested_command` also removes `ATHENA_READ_WORKER`. `every_run_command_starts_a_detached_session_leader_worker_and_returns` still runs go, ask, retry and approve-work `--yes`; the drain stray-marker test (detach.rs:1027-1031) still detaches. tests/retry.rs gains `a_retry_of_an_unknown_job_with_yes_is_refused_before_any_worker_starts` (nested with scratch dir, exit 1, no `state/workers`); run `cargo test -p athena-cli --test retry` too.",
+      "command": "cargo test -p athena-cli --test detach",
+      "observes": "The real binary under the nested marker with a scratch directory: the command returned before it did the reading; reading and run took place in a session-leader worker; the job lands after the launcher's group is killed; status shows a refused worker.",
+      "fails_without": "Before the change `athena retry <job> --yes` read in the caller: stdout held the reading (`athena · job <id> ...`), there was no `worker pid N · reading · log L` line and no `workers/reading-*.log`, so test (a) fails at its first assertions. Test (b) cannot pass on the old code: the `worker pid` line only appears after the reading, and the reading dies with the launcher group killed before then.",
+      "seam": "Production entry: the `athena retry`/`ask` binary, `commands::retry`/`commands::ask` -> `main::detach_reading` -> `wiring::spawn_worker` (exists, wiring.rs:96). Guards: `--yes`, no `--foreground`/`--json`, not already a reading worker, nested has `ATHENA_SCRATCH_DIR` (`detach_wanted`, commands.rs:866). Fixtures: `nested_command` (exists, detach.rs:106; step 8 adds `.env_remove(\"ATHENA_READ_WORKER\")`), `a_failed_job` (exists, detach.rs:80), `Workers` kill-on-drop guard (exists, detach.rs:249), `seeded()` for approve-work (exists). The fake agents come from the nested marker in the binary (`CARGO_BIN_EXE_athena`); setsid, spawn, log, records and status are real, and no double holds logic under test. New helpers `job_in_log` and a reading-aware `worker_line`/`assert_detached_start` are added by plan step 8."
+    },
+    {
+      "criterion": 3,
+      "method": "Unit tests in crates/athena-cli/src/commands.rs `mod tests`. (a) The existing `detach_wanted_table` and `drain_detach_inputs` (commands.rs:923,947) stay as they are: foreground, json, worker and nested-without-scratch give false. (b) New `reading_detach_wanted_table` has the same rows with `yes = true` (detaches exactly where `detach_wanted` does) and `yes = false` (never detaches). (c) New `the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume`: for each row where `reading_detach_wanted` is false with `yes`, `display::reading_foreground_notice()` and `display::foreground_notice(..)` both contain `ends with its launcher`, `athena retry`, `athena drain` and ``Run without `--foreground` ``, and the reading notice has none of `candidate `, `verdict`, `landed`, `runs the whole job`, `(pid ` (run_notice.rs:93-123 `assert_notice` finds these by first position). A display.rs unit test checks the detached `reading_run_notice` (`pid`, `kill -0`, the log, `athena status`, `athena retry`, `athena drain`, `in a detached worker` once, no `in the foreground`/`nohup`/`in this process`). tests/run_notice.rs is not edited and must still pass, since the new pre-reading notice avoids those words.",
+      "command": "cargo test -p athena-cli",
+      "observes": "The decision table for foreground, json, worker and nested-without-scratch still returns false, and the notice for those cases says that a time limit or a reclaimed container ends the work and gives `athena retry <job>` and `athena drain` to resume.",
+      "fails_without": "If `reading_detach_wanted` ignored `yes`, or `detach_wanted` ignored one of its inputs, the table assertions fail. If the notices lacked the launcher warning or `athena drain`, the `contains` checks fail (the current `foreground_notice` has no `athena drain`, display.rs:374).",
+      "seam": "Pure functions `commands::detach_wanted` (exists, commands.rs:866) and `commands::reading_detach_wanted` (plan step 2 adds it), and the string builders `display::foreground_notice` (exists, display.rs:369), `display::reading_foreground_notice` and `display::reading_run_notice` (plan step 7 adds them). The unit tests call them directly; no fake or fixture."
+    },
+    {
+      "criterion": 4,
+      "method": "Read `git diff --stat` and `git status` of the producer's tree against the base commit, and `git diff -- crates/athena-core crates/athena-data crates/athena-context` (expected empty). The changed paths must be exactly the seven deliverables: crates/athena-cli/src/main.rs, commands.rs, display.rs, crates/athena-cli/tests/detach.rs, tests/retry.rs, CHANGELOG.md, docs/decisions.md. No path from the abandoned scopes may appear: code_health files or hestia.rs (job 20261026-100656-h9wq), budget or config files (job 20261214-225903-mtq2), landing or rebuild code such as crates/athena-core/src/run/close.rs or crates/athena-cli/src/drain.rs (job 20261108-164918-yakx). No records/, no athena.toml, no tests/run_notice.rs.",
+      "command": "git diff --stat",
+      "observes": "Nothing of the three abandoned jobs' deliverables or scopes is in the change; only the detach decision and its notices, tests and docs changed.",
+      "fails_without": "If the producer carried over any abandoned scope (a code_health change, a budget change, a landing-rebuild change) or edited athena.toml or records/, `git diff --stat` would list that path or the crates/athena-core/athena-data/athena-context diff would be non-empty, and the demonstration fails because the stat differs from the seven-file list.",
+      "seam": "Production entry: the producer's git worktree read with `git diff --stat`, `git diff` and `git status` (allowed commands; the commands exist). Fixture: the one-commit snapshot of the base commit that Athena gives the producer (system facts, 'Producer snapshot'), so the diff is against the base with no injected double. This is a path-scope check, so no code under test and nothing to inject."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff. CHANGELOG.md gains one bullet at the top of `### Changed` naming the request, the root cause, the fix, the limits (an early refusal shows in the worker's log; a reclaimed container still ends the worker and `athena retry`/`athena drain` resume), the tests and `0% of past accepted readings newly refused: no refusal rule`. docs/decisions.md only gains D205 after D204 (the exit table, the alternatives, a Provenance bullet) and no existing line is edited. README.md is not changed: it describes only the drain's detach (README.md:186).",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "The CHANGELOG entry and D205 exist and state 0% newly refused readings; no old decision line changed, so decision-links.toml needs no link.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks Athena runs on the final tree (system facts, 'Checks Athena will run on the result'), as three separate commands. The unsafe-code lint is `deny` (Cargo.toml:59) and `missing_debug_implementations` is `warn` (Cargo.toml:60), so the plan uses `std::os::unix::fs::symlink` (safe), no `remove_var` and adds no struct. `reading_detach_wanted` has 6 parameters, under clippy's `too_many_arguments` limit of 7. `cargo test --locked` runs the new tests of criteria 2 and 3 and the unchanged tests/run_notice.rs, binary.rs, drain.rs and budgets.rs.",
+      "command": "cargo fmt --all --check\ncargo clippy --all-targets --locked -- -D warnings\ncargo test --locked",
+      "observes": "All three exit 0 on the final tree; `cargo test --locked` includes the new detach, retry, commands and display tests.",
+      "fails_without": "On the previous code the new tests added for criteria 2 and 3 would fail (no `reading` worker line, no `reading_detach_wanted`, no notices), so `cargo test --locked` exits non-zero; an unformatted file fails `cargo fmt --all --check`; a clippy warning (an unused marker helper, a needless borrow) fails `-D warnings`; and a missed adaptation of the existing `worker_line`/`assert_detached_start` helpers would fail the existing detach tests.",
+      "seam": "Production entry: the three cargo commands themselves, which are the checks Athena records (exist). Fixture: the final tree. The test run reaches the real binary through `CARGO_BIN_EXE_athena` in crates/athena-cli/tests/detach.rs and run_notice.rs (exist); nothing is injected or doubled."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "4a467cad316bb453fffd76aed09309432f1c5a17a134297a1b588a3453156bbe"
+}

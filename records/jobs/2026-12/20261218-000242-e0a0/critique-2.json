@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-000242-e0a0",
+  "round": 2,
+  "at": "2026-12-18T06:26:58.074849867Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/status.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/status.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The advice for a worker that died mid-reading, `athena go J`, reads the queued job in the caller's own process, so the advised resume path has the same launcher-bound reading stage.",
+      "evidence": "`go_and_report` detaches only when `proposed_run` finds a Proposed job with a capability (main.rs:1006-1019, 1062). For a Queued job it calls `athena.go` in process, and `go_job` reads it there (run/mod.rs:495-497). Without a Flag marker it then returns 2 (main.rs:1081-1092). The plan's `queued_run_notice` (step 5) and exit W1 name `athena go J` as the resume for a killed reading. The status next line also says `athena go {id}   # reads it first` (status.rs:1204). Fix: In `queued_run_notice` and D205, name `athena drain` first for a reading that was cut short. Say that `athena go J` reads in the foreground and then needs a second `athena go J` to start the detached run. Alternatively, make `go` on a Queued job with `--yes`-equivalent intent spawn a Flag worker, but that widens scope; the wording fix is enough.",
+      "location": "Decision 5 (W1); Step 5 queued_run_notice; Approach ('athena go <job> resumes')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Test (b) relies on the `queue` helper to get a job id, but that helper returns nothing.",
+      "evidence": "`fn queue(root: &Path, scratch: &Path, words: &str)` at detach.rs:770-773 returns `()` and discards stdout. Test (b) needs J to run `go J` with `ATHENA_JOB_WORKER=flag`. Fix: Add a small helper that runs `ask --later` and parses the job id from `display::queued` output, or read the newest Queued job from `scratch_records`. Leave the existing `queue` helper unchanged.",
+      "location": "Demonstration for criterion 2, test (b)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion-3 unit test loops over the `detach_wanted` false rows, but neither notice depends on the row, so the loop asserts no link between a case and its notice.",
+      "evidence": "`display::foreground_notice(job, pid, &q)` and the planned `reading_foreground_notice()` take no input for foreground, json, worker or nested-without-scratch (display.rs:369). The loop repeats the same string check four times. Also, in a worker, `detach_queued` prints no reading notice (step 7c: only when `worker().is_none()`), so the worker row's notice is never printed. Fix: Make it a single assertion on the two notice texts, and state that the worker case prints no notice by design. Or test the decision in `detach_queued`, which says whether a notice is printed for each row, if it is split into a pure helper.",
+      "location": "Demonstration for criterion 3; Step 7 (unit test the_notices_for_the_in_process_cases...)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Test (a) requires the retried failed job to end Closed(Landed) in the scratch repo. The existing retry detach check never asserted this, so it is an untested assumption about the nested fake agents.",
+      "evidence": "`every_run_command_starts_a_detached_session_leader_worker_and_returns` checks only the detached start for `retry --yes` (detach.rs:362-365). It asserts the end state only for `go` and `ask --yes` (detach.rs:345-360). Fix: Keep the Landed assertion if it holds when run. If the fake retry run does not land, assert instead that the end line is not 1 and that J moved past Queued (a reading was committed), which still shows the reading and run happened in the worker.",
+      "location": "Demonstration for criterion 2, test (a)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-2 plan fixes both round-1 majors. (1) The plan now records the request first. `queue_to_run` and `queue_retry` reuse the body of `queue` (reading.rs:979-1009), run the same model-free refusals `ask`/`retry` make before the reader (reading.rs:952-967, 1215-1220, 1280-1335), then start the existing `go` worker. A worker killed mid-reading leaves a Queued `cli` job. I checked three things: `go_job` reads it (run/mod.rs:495-497), `queued_work` lists it (steward.rs:408-447), and the drain's planning pass reads unread queued requests (drain.rs:2455-2480). (2) The launcher prints `worker pid N · job J · log L` with the job id known, and test (a) checks the record exists and stdout has no reading text. Both checks fail on the old code, where `show_proposal` prints the reading (main.rs:1148-1160). The round-1 minors are handled: the launcher-kill claim is dropped, and the refusals stay in the launcher. I also checked:\n- The Flag-worker continuation fits `go_and_report` (main.rs:1059-1112). On the recursive call, `proposed_run` finds the job Proposed and `detach_wanted` is false inside a worker. A misread re-read still ends in the old print-and-return-2 branch.\n- No production code classifies commits by subject. The only \"Read a request\" readers are tests (landing_tests.rs:1467,1744).\n- Widening the status note to queued jobs leaves the existing test at detach.rs:525 green.\n- The new reading notice avoids the strings `assert_notice` locates (run_notice.rs:93-124).\n- D204 is the last decision (decisions.md:6294).\nWhat remains is minor: the resume advice `athena go J` reads in the caller again, test (b) cannot use the `queue` helper as written, and the new notice test loops over rows that cannot change its result. Athena's scope findings on the core files are justified by the record-first design and are not repeated here."
+}
