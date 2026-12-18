@@ -2,8 +2,9 @@
 //! (build job 5).
 //!
 //! This is the design in `docs/design/scope-guard.md` (section 5 for the signals, section 13 for the jobs,
-//! decision D127). The signal functions are pure functions over plain input values: elapsed agent time, spend
-//! and the forecast p90 are passed in by the caller.
+//! decision D127). The signal functions are pure functions over plain input values: active agent time (the merged
+//! run time of the agent invocations, not the time since dispatch), spend and the forecast p90 are passed in by
+//! the caller.
 //!
 //! The watcher (job 5) is the caller. After each attempt of a line finishes, [`Athena::watch_line`] rebuilds
 //! the [`RequestRecord`]s from the committed records, groups them with [`group_lines`], evaluates T1 to T5 with
@@ -63,9 +64,10 @@ pub const T3_PAUSE_RATIO: f64 = 1.5;
 pub const T3_LINE_DOLLARS: f64 = 5.0;
 /// T4 (section 5): number of rejections for the same criterion that pauses the line. Basis: the speedup case.
 pub const T4_REJECTIONS: usize = 2;
-/// T5 (section 5): flag at this many minutes of agent time with no accepted candidate. Basis: prompt-budget trap.
+/// T5 (section 5): flag at this many minutes of active agent time with no accepted candidate. Basis:
+/// prompt-budget trap.
 pub const T5_FLAG_MINUTES: u32 = 60;
-/// T5 (section 5): pause at this many minutes of agent time with no accepted candidate. Estimate.
+/// T5 (section 5): pause at this many minutes of active agent time with no accepted candidate. Estimate.
 pub const T5_PAUSE_MINUTES: u32 = 120;
 /// Share of the reading's `cost_usd` forecast that the producer is expected to use. Estimate, not measured: the
 /// forecast covers the producer and the verifier only (checks cost no agent dollars, and planning is outside it).
@@ -142,7 +144,9 @@ pub struct AttemptRecord {
     pub unmet_criterion: Option<String>,
     /// Spend on this attempt in dollars.
     pub cost_dollars: f64,
-    /// Agent time spent on this attempt, in minutes.
+    /// Active agent time spent on this attempt, in minutes: the merged run time of its agent invocations
+    /// ([`crate::scoring::active_seconds`]), not the time since dispatch. A record with no agent invocation
+    /// falls back to its elapsed time.
     pub agent_minutes: u32,
     /// Files plus steps in the accepted plan of this attempt, when known.
     pub plan_size: Option<u32>,
@@ -465,8 +469,10 @@ pub fn t4_level(attempts: &[AttemptRecord]) -> Level {
     }
 }
 
-/// T5, wall time: flag at `T5_FLAG_MINUTES` of agent time on the line with no accepted candidate, pause at
-/// `T5_PAUSE_MINUTES`. The minutes of an attempt that ended on an environment cause are not counted.
+/// T5, wall time: flag at `T5_FLAG_MINUTES` of active agent time on the line with no accepted candidate, pause at
+/// `T5_PAUSE_MINUTES`. Active time is the run time of the agent invocations (see [`AttemptRecord::agent_minutes`]),
+/// so a line that sat idle between runs is not paused. The minutes of an attempt that ended on an environment
+/// cause are not counted.
 pub fn t5_wall_time(attempts: &[AttemptRecord]) -> Level {
     if done(attempts) {
         return Level::None;
@@ -547,7 +553,7 @@ pub struct MarkNumbers {
     pub spend_usd: f64,
     /// The forecast p90 in dollars given to T3; 0 when the reading has none.
     pub forecast_p90_usd: f64,
-    /// Agent minutes on the line.
+    /// Active agent minutes on the line.
     pub agent_minutes: u32,
     /// The unmet criterion of the latest rejection, when recorded.
     pub matched_criterion: Option<String>,
@@ -700,10 +706,15 @@ fn attempt_of(job: &JobRecords, resumed: bool, unlanded: bool) -> Option<Attempt
     let cost_dollars = totals
         .map(|t| t.cost_execution.best_lower())
         .unwrap_or_else(|| job.spent_usd());
-    let agent_minutes = totals
-        .and_then(|t| t.wall_time_execution.as_ref())
-        .and_then(|q| q.value())
-        .map_or(0, |s| (s / 60.0).round().max(0.0) as u32);
+    // Active agent time: the merged run time of the job's agent invocations. The elapsed clock
+    // (`wall_time_execution`, dispatch to verdict) also counts build, check and queue waits, so it is only the
+    // fallback for a record that holds no agent invocation.
+    let seconds = crate::scoring::active_seconds(&job.invocations).or_else(|| {
+        totals
+            .and_then(|t| t.wall_time_execution.as_ref())
+            .and_then(|q| q.value())
+    });
+    let agent_minutes = seconds.map_or(0, |s| (s / 60.0).round().max(0.0) as u32);
     let plan = job.plans.last();
     Some(AttemptRecord {
         verdict,
@@ -2202,6 +2213,88 @@ mod watcher_tests {
         r.records().jobs.remove(a.as_str()).unwrap()
     }
 
+    /// `job` with its invocations replaced by `runs` (role, start minute, end minute), each a copy of the rig's
+    /// verifier invocation, and its elapsed time (dispatch to verdict) set to `wall_min` minutes.
+    fn with_active(job: &JobRecords, runs: &[(Role, i64, i64)], wall_min: f64) -> JobRecords {
+        let template = job
+            .invocations
+            .iter()
+            .find(|i| i.role == Role::Verifier)
+            .expect("the rig ran a verifier")
+            .clone();
+        let mut job = job.clone();
+        job.invocations = runs
+            .iter()
+            .enumerate()
+            .map(|(n, &(role, from, to))| {
+                let mut i = template.clone();
+                i.seq = n as u32 + 1;
+                i.role = role;
+                i.started_at = jiff::Timestamp::from_second(from * 60).unwrap();
+                i.ended_at = jiff::Timestamp::from_second(to * 60).unwrap();
+                i
+            })
+            .collect();
+        job.outcome
+            .as_mut()
+            .and_then(|o| o.totals.as_mut())
+            .expect("the rig stored totals")
+            .wall_time_execution = Some(athena_data::Quantity::measured(
+            wall_min * 60.0,
+            athena_data::Unit::Seconds,
+            "test",
+        ));
+        job
+    }
+
+    #[test]
+    fn t5_ignores_idle_elapsed_time() {
+        let job = rejected_job();
+        // 159 minutes passed from dispatch to the verdict, but the agents ran 45 of them: a producer 0 to 30,
+        // a planner inside it (merged, not counted twice), and a verifier 100 to 115.
+        let idle = with_active(
+            &job,
+            &[
+                (Role::Producer, 0, 30),
+                (Role::Planner, 20, 30),
+                (Role::Verifier, 100, 115),
+            ],
+            159.0,
+        );
+        let attempt = attempt_of(&idle, false, false).unwrap();
+        assert_eq!(attempt.verdict, Verdict::Rejected);
+        assert_eq!(attempt.agent_minutes, 45);
+        assert_eq!(t5_wall_time(&[attempt]), Level::None);
+
+        // A record with no agent invocation falls back to the elapsed time it has.
+        let old = with_active(&job, &[], 159.0);
+        let attempt = attempt_of(&old, false, false).unwrap();
+        assert_eq!(attempt.agent_minutes, 159);
+        assert_eq!(t5_wall_time(&[attempt]), Level::Pause);
+    }
+
+    #[test]
+    fn t5_still_pauses_on_130_active_minutes() {
+        let job = rejected_job();
+        // The elapsed time is 400 minutes in each case; only the agent run time decides the level.
+        let level = |runs: &[(Role, i64, i64)]| {
+            let attempt = attempt_of(&with_active(&job, runs, 400.0), false, false).unwrap();
+            (attempt.agent_minutes, t5_wall_time(&[attempt]))
+        };
+        assert_eq!(
+            level(&[(Role::Producer, 0, 80), (Role::Verifier, 100, 150)]),
+            (130, Level::Pause)
+        );
+        assert_eq!(
+            level(&[(Role::Producer, 0, 40), (Role::Verifier, 100, 130)]),
+            (70, Level::Flag)
+        );
+        assert_eq!(
+            level(&[(Role::Producer, 0, 30), (Role::Verifier, 100, 120)]),
+            (50, Level::None)
+        );
+    }
+
     #[test]
     fn attempt_of_records_how_far_a_near_complete_rejection_got() {
         let job = rejected_job();
@@ -2914,6 +3007,49 @@ mod tests {
         let plain = facts(&signals, &attempts, &numbers(2.0));
         let t3 = plain.iter().find(|f| f.signal == "T3").unwrap();
         assert!(!t3.detail.contains("withheld"), "{}", t3.detail);
+    }
+
+    #[test]
+    fn t5_thresholds_are_unchanged() {
+        assert_eq!(T5_FLAG_MINUTES, 60);
+        assert_eq!(T5_PAUSE_MINUTES, 120);
+    }
+
+    #[test]
+    fn t5_pause_message_keeps_its_wording() {
+        let t5_fact = |minutes: u32| {
+            let attempts = [att(Verdict::Rejected, Some("c"), 0.1, minutes)];
+            let signals = evaluate_before_attempt(&attempts, 100.0);
+            let numbers = MarkNumbers {
+                attempts: 1,
+                rejections: 1,
+                spend_usd: 0.1,
+                forecast_p90_usd: 100.0,
+                agent_minutes: minutes,
+                matched_criterion: None,
+            };
+            let fact = facts(&signals, &attempts, &numbers)
+                .into_iter()
+                .find(|f| f.signal == "T5")
+                .expect("T5 holds");
+            (fact.level, fact.detail)
+        };
+        assert_eq!(
+            t5_fact(130),
+            (
+                "pause".to_string(),
+                "130 minutes of agent time with no accepted candidate (flag at 60, pause at 120)"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            t5_fact(61),
+            (
+                "flag".to_string(),
+                "61 minutes of agent time with no accepted candidate (flag at 60, pause at 120)"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
