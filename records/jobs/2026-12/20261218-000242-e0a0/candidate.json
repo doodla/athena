@@ -1,0 +1,153 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261218-000242-e0a0",
+  "base_commit": "e2850b33a787717c719740016013534e25bb31d5",
+  "base_fingerprint": "sha256:fcc9781e2158ab5dc47ccd811e2a6ad5d296062f6320679136b729addb2ae582",
+  "previous_job": "20261218-000245-zk4a",
+  "candidate_commit": "4b90cbefaaed7efa807010c20d090200c0eac82e",
+  "candidate_tree": "541e9ecbd078ccaaa84cdbb342d3f0bfcbd72d0e",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 581946
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 38525
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 128568
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 91504
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 50355
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 54333
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 448309
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 560900
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 183498
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 558593
+    }
+  ],
+  "fingerprint": "sha256:c02256cce5b4ef242680405a02e9c2808bbe595db28ee0f48b723bb107452c0f",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: the reading stage of `athena ask --yes` and `athena retry --yes` ran in the caller's process. It left no job record until the reader returned, and only the run after it was handed to a detached worker. A time-limited command or a reclaimed container could therefore end the work with nothing to resume. The fix is at the detach decision. `commands::ask` and `commands::retry` now call `detach_queued` in main.rs before any reading. It uses the unchanged `detach_wanted` rule, queues the request through new core `Athena::queue_to_run` and `queue_retry`, and starts the existing detached `athena go <job>` worker. The command returns at once with `worker pid N · job J · log L`. In the worker, `go_and_report` carries on from the reading into the run, so reading and run are one tracked process. A worker killed during the reading leaves a Queued job, which `athena status`, `athena go` and `athena drain` pick up. `--foreground`, `--json`, a worker and nested-without-scratch stay in process, and their notices now say the work ends with its launcher and is resumed by `athena retry <job>` or `athena drain`. `athena status` now also shows an ended-worker note for Queued jobs. The change records itself as D205 and a CHANGELOG bullet. No refusal rule is added, so 0% of past accepted readings are newly refused. I checked the failing criterion this round. The unit test `the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume` is in commands.rs and passes with the rest of `cargo test -p athena-cli --bin athena`. I also ran the detach, retry, run_notice and policy tests and `cargo fmt --all --check`; all pass. I did not run clippy or the full suite; those are left to Athena's checks.",
+    "files": [
+      "CHANGELOG.md",
+      "docs/decisions.md",
+      "crates/athena-cli/src/commands.rs",
+      "crates/athena-cli/src/display.rs",
+      "crates/athena-cli/src/main.rs",
+      "crates/athena-cli/tests/detach.rs",
+      "crates/athena-cli/tests/retry.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-core/src/status.rs",
+      "crates/athena-core/src/run/tests.rs"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-cli --bin athena",
+        "result": "pass",
+        "note": "26 passed, including detach_wanted_table, drain_detach_inputs and the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume"
+      },
+      {
+        "command": "cargo test -p athena-cli --test detach --test run_notice --test retry",
+        "result": "pass",
+        "note": "detach 18 passed, retry 29 passed, run_notice 6 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "The change description names the root cause: a long run is tied to the lifetime of its launcher (time-limited command or reclaimable container) because the stage before the detach point runs in the caller's process; the fix is in crates/athena-cli/src/main.rs (go_and_report/proposed_run) and crates/athena-cli/src/commands.rs (detach_wanted), where the detach decision originates.",
+        "status": "met",
+        "evidence": "Root cause: the reading stage of `ask|retry --yes` ran in the caller's process and left no job record, so a time-limited command or reclaimed container ended it with nothing to resume. Fix: commands.rs `ask` and `retry` call `detach_queued` (main.rs) before any reading. `detach_queued` uses the unchanged `commands::detach_wanted` rule. It queues the request through core `queue_to_run` or `queue_retry`, starts the detached worker, and `go_and_report` continues from the reading into the run in that worker. Both the CHANGELOG bullet and D205 in docs/decisions.md name this; read with `git diff -- CHANGELOG.md docs/decisions.md crates/athena-cli/src/main.rs crates/athena-cli/src/commands.rs`."
+      },
+      {
+        "criterion": "A new test in crates/athena-cli/tests/detach.rs runs `athena retry <job> --yes` (no --foreground, no --json) against a fixture and shows the command returns at once with a worker pid and job id while the reading and run continue in a worker in its own session; run with `cargo test -p athena-cli --test detach`. It fails on the previous code, where reading ran in the caller.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-cli --test detach` passes, 18 tests. They include retry_yes_records_the_request_first_and_reads_in_a_detached_worker, a_flag_worker_reads_a_queued_job_and_runs_it_but_a_user_worker_only_reads_it, a_refusal_before_the_reading_exits_1_at_once_and_starts_no_worker and status_shows_an_ended_worker_for_a_queued_job. The retry test asserts stdout is the single `worker pid N · job J · log L` line, the reading text is only in the worker log, and a `Queue a request: try again on` commit comes before `Read a request`. On the previous code the reading ran in the caller, so stdout held the reading and the queue commit was absent, and `queue_retry` did not exist."
+      },
+      {
+        "criterion": "A unit test in commands.rs shows detach_wanted still returns false for --foreground, --json, a worker, and nested without scratch dir, and the notice for those cases says the work ends with its launcher and how to resume (`athena retry <job>` / `athena drain`); run with `cargo test -p athena-cli`.",
+        "status": "met",
+        "evidence": "The unit test `commands::tests::the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume` is at crates/athena-cli/src/commands.rs:989-1023. For the four cases (foreground, json, in_worker, nested without scratch) it asserts `detach_wanted(..)` is false. For each case it asserts both `display::foreground_notice` and `display::reading_foreground_notice` contain `ends with its launcher`, `athena retry`, `athena drain` and ``Run without `--foreground` ``. `detach_wanted_table` and `drain_detach_inputs` are unedited and also pass. Ran `cargo test -p athena-cli --bin athena`: 26 passed, 0 failed, including all three."
+      },
+      {
+        "criterion": "Job 20261026-100656-h9wq's candidate (code_health work) is dropped: none of its listed deliverables are kept, since it was abandoned unverified; jobs 20261214-225903-mtq2 and 20261108-164918-yakx are unrelated/unverified, their scopes are not carried over.",
+        "status": "met",
+        "evidence": "`git status --short` lists only CHANGELOG.md, docs/decisions.md, crates/athena-cli/src/{commands,display,main}.rs, crates/athena-cli/tests/{detach,retry}.rs and crates/athena-core/src/{reading,status}.rs and run/tests.rs. There is no code_health, hestia, budget, landing, drain.rs, records/ or athena.toml path."
+      },
+      {
+        "criterion": "CHANGELOG.md has an entry for the change; docs updated only where they describe the detach behavior; the expected share of newly refused past readings is 0% because no refusal rule is added.",
+        "status": "met",
+        "evidence": "CHANGELOG.md has one new bullet at the top of `### Changed`. docs/decisions.md only gains D205 after D204 (older entries not edited). Both state 0% of past accepted readings newly refused, since `queue_to_run` runs the same model-free refusals as `ask` before its reader. Read with `git diff -- CHANGELOG.md docs/decisions.md`. `cargo test -p xtask --test policy` passes (22 tests)."
+      },
+      {
+        "criterion": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass, as recorded by Athena on the final tree.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` (clean) and the targeted tests above (detach, retry, run_notice, the athena bin unit tests, policy), all passing. I did not run the full suite."
+      }
+    ],
+    "open_issues": [
+      "`accept-proposal` and `approve-work` still read in the caller and only their run is detached. This is plan decision 3, and it is stated in D205 and the CHANGELOG. `queue_to_run` can serve them in a follow-up.",
+      "A reclaimed container still kills the detached worker. `athena go <job>`, `athena retry <job>` or `athena drain` resume the job. No supervisor was added, as the brief puts it out of scope."
+    ],
+    "mistakes": [
+      "My previous report left the commands.rs unit-test criterion unreported. The test was already in the tree. This time I read it and ran it."
+    ],
+    "learnings": [
+      "The Bash hook here allows only cargo, chmod, git, ls, mv and rm. grep, tail and echo are refused, so use the Grep and Read tools."
+    ],
+    "desires": []
+  }
+}

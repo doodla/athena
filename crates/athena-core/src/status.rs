@@ -114,9 +114,9 @@ pub struct JobLine {
     /// hold: a set-aside request is not run until it is closed and asked again with its words changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set_aside: Option<String>,
-    /// "worker ended, exit code 1: error: ... (log PATH)" for a proposed job that no process holds and whose
-    /// detached worker ended before it dispatched the job ([`crate::state::StateDir::worker_note`]); absent
-    /// otherwise. The job is still proposed: fix what the log names and run `athena go` again.
+    /// "worker ended, exit code 1: error: ... (log PATH)" for a proposed or queued job that no process holds and
+    /// whose detached worker ended before it dispatched the job ([`crate::state::StateDir::worker_note`]); absent
+    /// otherwise. The job is still proposed or queued: fix what the log names and run `athena go` again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
 }
@@ -916,7 +916,7 @@ pub struct JobTrace {
     pub introspections: Vec<IntrospectionView>,
     pub commits: Vec<String>,
     pub directory: String,
-    /// The note of a detached worker that ended without dispatching this proposed job ([`JobLine::worker`]).
+    /// The note of a detached worker that ended without dispatching this proposed or queued job ([`JobLine::worker`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
 }
@@ -1118,7 +1118,7 @@ impl Athena {
                 .unwrap_or(false)
     }
 
-    /// The note of a detached worker that ended without dispatching the proposed `job`, when no process works
+    /// The note of a detached worker that ended without dispatching the proposed or queued `job`, when no process works
     /// on it now ([`crate::state::StateDir::worker_note`]).
     fn worker_note(&self, job: &JobRecords) -> Option<String> {
         if self.worked_on(job.id().as_str()) {
@@ -1179,6 +1179,9 @@ impl Athena {
             }
             if state == "proposed" {
                 line.set_aside = crate::reading::set_aside_reason(job);
+            }
+            // A worker that ended in its reading step leaves the job queued, so a queued job shows the note too.
+            if state == "proposed" || state == "queued" {
                 line.worker = self.worker_note(job);
             }
             // Queued requests have not run; they show under open work.
@@ -1451,7 +1454,7 @@ impl Athena {
             }
         }
         let state = self.state_name(job);
-        let worker = (state == "proposed")
+        let worker = (state == "proposed" || state == "queued")
             .then(|| self.worker_note(job))
             .flatten();
         Ok(JobTrace {

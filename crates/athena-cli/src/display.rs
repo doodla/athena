@@ -371,9 +371,31 @@ pub fn foreground_notice(job: &str, pid: u32, wall_time: &Quantiles) -> String {
         "athena runs the whole job {job} here, in this process, in the foreground, until it ends.\n\
          Estimate (from the reading's forecast, and it can run longer): {} typical, {} at the slow end, from dispatch to the final verdict.\n\
          Process id (pid {pid}). To check on it: `athena status` lists the job as `running` (`interrupted` if the process died), or run `kill -0 {pid}`.\n\
-         A caller that stops a foreground command at a time limit also stops the job; `athena retry {job}` resumes it. Run without `--foreground` or `--json` to start a detached worker that outlives the caller.",
+         The job ends with its launcher: a caller that stops a foreground command at a time limit, or a container that is reclaimed, also stops the job. `athena retry {job}` or `athena drain` resumes it. Run without `--foreground` or `--json` to start a detached worker that outlives the caller.",
         duration(wall_time.p50()),
         duration(wall_time.p90()),
+    )
+}
+
+/// The notice printed before a command reads a request and runs it in its own process (`--foreground`, or
+/// `--json`, or a nested run without a scratch directory). The job has no id yet, so the notice says what to
+/// run if the launcher ends: a reading cut short records nothing, and a job cut short is resumed afterwards.
+pub fn reading_foreground_notice() -> String {
+    "athena reads this request, and then runs the job it proposes, here, in this process, until it ends.\n\
+     The work ends with its launcher: a time limit on this command, or a container that is reclaimed, stops it. A reading cut short records nothing, so run the command again; a job cut short after its reading is resumed with `athena retry <job>` or `athena drain`.\n\
+     Run without `--foreground` or `--json` to start a detached worker that outlives the caller."
+        .to_string()
+}
+
+/// The notice printed when `ask --yes` or `retry --yes` has recorded its request as a queued job and handed the
+/// reading and the run to a detached worker: the request is recorded before anything is read, so a launcher
+/// that ends now loses nothing. `worker_pid` is the worker, a session leader that outlives the command.
+pub fn queued_run_notice(job: &str, worker_pid: u32, log: &Path) -> String {
+    format!(
+        "athena recorded the request as job {job} before reading anything, and reads and runs it in a detached worker (pid {worker_pid}, its own session), so the job outlives this command and whatever launched it.\n\
+         The worker's output, with the reading, goes to {}. To check on it: `athena status` lists the job as `queued` while it reads, then `running` (`interrupted` if the worker died, or with `worker ended` if it was refused), or run `kill -0 {worker_pid}`.\n\
+         If the worker dies in its reading, `athena go {job}` or `athena drain` reads the queued job; if it dies after the run started, `athena retry {job}` resumes it. To wait for it here instead, use `--foreground`.",
+        log.display(),
     )
 }
 
@@ -2189,11 +2211,61 @@ mod tests {
             "pid 4242",
             "kill -0 4242",
             "athena retry 20261010-153012-k7q2",
+            "athena drain",
+            "ends with its launcher",
             "Run without `--foreground` or `--json`",
         ] {
             assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
         }
         assert!(!text.contains("nohup"), "{text}");
+    }
+
+    #[test]
+    fn the_reading_foreground_notice_says_the_work_ends_with_its_launcher() {
+        let text = reading_foreground_notice();
+        for needle in [
+            "ends with its launcher",
+            "athena retry",
+            "athena drain",
+            "Run without `--foreground`",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+        // The strings the run notice test finds by first position must not appear before the job's own notice.
+        for banned in [
+            "candidate ",
+            "verdict",
+            "landed",
+            "runs the whole job",
+            "(pid ",
+            "nohup",
+        ] {
+            assert!(!text.contains(banned), "{banned:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_queued_run_notice_says_the_job_is_recorded_and_how_to_resume() {
+        let log = Path::new("/state/workers/20261010-153012-k7q2.log");
+        let text = queued_run_notice("20261010-153012-k7q2", 4242, log);
+        for needle in [
+            "recorded the request as job 20261010-153012-k7q2 before reading anything",
+            "pid 4242",
+            "its own session",
+            "kill -0 4242",
+            "/state/workers/20261010-153012-k7q2.log",
+            "athena status",
+            "athena go 20261010-153012-k7q2",
+            "athena drain",
+            "athena retry 20261010-153012-k7q2",
+            "--foreground",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+        assert_eq!(text.matches("in a detached worker").count(), 1, "{text}");
+        for banned in ["in the foreground", "nohup", "in this process"] {
+            assert!(!text.contains(banned), "{banned:?} in:\n{text}");
+        }
     }
 
     #[test]

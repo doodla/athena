@@ -580,6 +580,246 @@ fn status_shows_an_ended_worker_only_for_a_proposed_job_nothing_holds() {
 }
 
 #[test]
+fn status_shows_an_ended_worker_for_a_queued_job() {
+    // A worker that ends in its reading step leaves the job queued; the note says why and where the log is.
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let (job, _) = athena.queue("add a greeting").unwrap();
+    let log = athena.state.worker_log(&job);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!("{WORKER_START}7, session 7\nerror: the reader refused\n{WORKER_END}1\n"),
+    )
+    .unwrap();
+    let line = |athena: &Athena| {
+        athena
+            .status()
+            .unwrap()
+            .open
+            .into_iter()
+            .find(|l| l.id == job.as_str())
+            .expect("the queued job is open")
+    };
+    let open = line(&athena);
+    assert_eq!(open.state, "queued");
+    let note = open.worker.expect("the note of the ended worker");
+    assert!(
+        note.contains("exit code 1: error: the reader refused"),
+        "{note}"
+    );
+    assert!(note.contains(&log.display().to_string()), "{note}");
+    let trace = athena.trace(job.as_str()).unwrap();
+    assert_eq!(trace.state, "queued");
+    assert_eq!(trace.worker.as_deref(), Some(note.as_str()));
+
+    // A process holds the job (a worker reads it now): no note.
+    {
+        let _lock = athena.state.try_lock_job(&job).unwrap().unwrap();
+        assert_eq!(line(&athena).worker, None);
+    }
+}
+
+/// The subjects of the commits in the scratch repository, newest first.
+fn commit_subjects(scratch: &Path) -> Vec<String> {
+    Git::at(scratch.join("repo"))
+        .run(["log", "--format=%s"])
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Where in `log_text` the reading of `job` was printed (`athena · job J`), if it was.
+fn reading_text_in(log_text: &str, job: &str) -> Option<usize> {
+    log_text.find(&format!("athena · job {job}"))
+}
+
+#[test]
+fn retry_yes_records_the_request_first_and_reads_in_a_detached_worker() {
+    // The stage before the run, the reading, is not tied to the launcher either: the command records the
+    // request as a queued job, starts the worker and returns, with nothing read in its own process.
+    let (fx, failed) = a_failed_job();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut workers = Workers::default();
+    let out = nested(fx.root(), scratch.path(), &["retry", &failed, "--yes"]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    let (pid, job, log) = worker_line(&stdout);
+    let log = PathBuf::from(log);
+    workers.note(pid, &log);
+    assert_ne!(job, failed);
+    assert_eq!(log, log_of(scratch.path(), &job), "{stdout}");
+    // The reading is not on this command's output: the worker reads it.
+    assert!(
+        !stdout.lines().any(|l| l.starts_with("athena · job ")),
+        "the command read in its own process:\n{stdout}"
+    );
+    assert_eq!(
+        stderr.matches("in a detached worker").count(),
+        1,
+        "{stderr}"
+    );
+    for needle in [
+        format!("pid {pid}"),
+        format!("kill -0 {pid}"),
+        log.display().to_string(),
+        "athena status".to_string(),
+        format!("athena retry {job}"),
+        format!("athena go {job}"),
+        "athena drain".to_string(),
+    ] {
+        assert!(
+            stderr.contains(&needle),
+            "{needle:?} missing from:\n{stderr}"
+        );
+    }
+    for banned in ["in the foreground", "nohup", "in this process"] {
+        assert!(!stderr.contains(banned), "{banned:?} in:\n{stderr}");
+    }
+    // The request is on record by the time the command has returned.
+    let request = scratch_records(scratch.path())
+        .jobs
+        .get(&job)
+        .and_then(|j| j.request.clone())
+        .expect("the request is recorded");
+    assert_eq!(request.text, format!("try again on {failed}"));
+
+    // The worker, alone in its session, reads and then runs: start line, reading, end line, in that order.
+    let log_text = wait_for_worker_end(&log);
+    let (started_pid, session) = start_line(&log_text).expect("a start line");
+    assert_eq!((started_pid, session), (pid, pid), "{log_text}");
+    assert_ne!(session, our_session());
+    let start = log_text.find(WORKER_START).unwrap();
+    let read =
+        reading_text_in(&log_text, &job).unwrap_or_else(|| panic!("no reading in:\n{log_text}"));
+    let end = log_text.rfind(WORKER_END).unwrap();
+    assert!(start < read && read < end, "{log_text}");
+    assert_eq!(exit_code_of(&log_text), "0", "{log_text}");
+    assert_eq!(
+        job_state(scratch.path(), &job),
+        JobState::Closed(OutcomeState::Landed)
+    );
+    assert_eq!(accepted_by(scratch.path(), &job), Some(AcceptedBy::Flag));
+
+    // The request was committed before the reading: the queue commit is older than the read commit.
+    let subjects = commit_subjects(scratch.path());
+    let position = |prefix: &str| {
+        subjects
+            .iter()
+            .position(|s| s.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix:?} in {subjects:#?}"))
+    };
+    let queued = position(&format!("Queue a request: try again on {failed}"));
+    let read = position("Read a request");
+    assert!(read < queued, "newest first: {subjects:#?}");
+}
+
+#[test]
+fn a_flag_worker_reads_a_queued_job_and_runs_it_but_a_user_worker_only_reads_it() {
+    let queue_job = |root: &Path, scratch: &Path| {
+        let out = nested(
+            root,
+            scratch,
+            &["ask", "--later", "--json", "write down a note"],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let value: serde_json::Value = serde_json::from_str(&text(&out.stdout)).unwrap();
+        value["job"].as_str().unwrap().to_string()
+    };
+
+    // The flag kind (what `ask --yes` and `retry --yes` start): the reading is printed and the job runs.
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let job = queue_job(fx.root(), scratch.path());
+    assert_eq!(job_state(scratch.path(), &job), JobState::Queued);
+    let out = nested_command(fx.root(), scratch.path(), &["go", &job])
+        .env("ATHENA_JOB_WORKER", "flag")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    let read = reading_text_in(&stdout, &job).unwrap_or_else(|| panic!("no reading in:\n{stdout}"));
+    assert!(stderr.contains(&format!("{WORKER_END}0")), "{stderr}");
+    assert!(read < stdout.len());
+    assert_eq!(
+        job_state(scratch.path(), &job),
+        JobState::Closed(OutcomeState::Landed)
+    );
+    assert_eq!(accepted_by(scratch.path(), &job), Some(AcceptedBy::Flag));
+    assert!(scratch.path().join("repo/FAKE-CHANGE.md").exists());
+
+    // The user kind (`athena go`): the queued job is only read; running it takes a second, accepted `go`.
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let job = queue_job(fx.root(), scratch.path());
+    let out = nested_command(fx.root(), scratch.path(), &["go", &job])
+        .env("ATHENA_JOB_WORKER", "user")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(2), "{stderr}\n{stdout}");
+    assert!(reading_text_in(&stdout, &job).is_some(), "{stdout}");
+    assert_eq!(job_state(scratch.path(), &job), JobState::Proposed);
+    assert!(!scratch.path().join("repo/FAKE-CHANGE.md").exists());
+}
+
+#[test]
+fn a_refusal_before_the_reading_exits_1_at_once_and_starts_no_worker() {
+    let refused = |fx: &Fixture, scratch: &Path, args: &[&str], needle: &str| {
+        let out = nested(fx.root(), scratch, args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{args:?}\n{stderr}\n{stdout}");
+        assert!(
+            stderr.contains(needle),
+            "{needle:?} missing from:\n{stderr}"
+        );
+        assert!(!stdout.contains("worker pid"), "{stdout}");
+        assert!(!stderr.contains("in a detached worker"), "{stderr}");
+        assert!(!scratch.join("state/workers").exists());
+    };
+
+    // The kill switch: `ask --yes` and `retry --yes` are refused with nothing recorded.
+    let (fx, failed) = a_failed_job();
+    let scratch = tempfile::tempdir().unwrap();
+    queue(fx.root(), scratch.path(), "write down a first note");
+    let jobs = scratch_records(scratch.path()).request_jobs().len();
+    std::fs::write(scratch.path().join("state/STOP"), "").unwrap();
+    refused(
+        &fx,
+        scratch.path(),
+        &["ask", "write down a note", "--yes"],
+        "the kill switch is on",
+    );
+    refused(
+        &fx,
+        scratch.path(),
+        &["retry", &failed, "--yes"],
+        "the kill switch is on",
+    );
+    assert_eq!(scratch_records(scratch.path()).request_jobs().len(), jobs);
+
+    // A job that cannot be tried again is refused at once too.
+    let scratch = tempfile::tempdir().unwrap();
+    refused(
+        &fx,
+        scratch.path(),
+        &["retry", "20200101-000000-zzzz", "--yes"],
+        "20200101-000000-zzzz",
+    );
+
+    // A budget that cannot pay for the reading and the run: refused before the reading, no worker started.
+    let fx = Fixture::with_config(&with_job_usd(&test_config(), "0.01"));
+    let scratch = tempfile::tempdir().unwrap();
+    refused(
+        &fx,
+        scratch.path(),
+        &["ask", "write down a note", "--yes"],
+        "job_usd",
+    );
+}
+
+#[test]
 fn foreground_runs_the_job_in_this_process() {
     let fx = Fixture::new();
     let scratch = tempfile::tempdir().unwrap();

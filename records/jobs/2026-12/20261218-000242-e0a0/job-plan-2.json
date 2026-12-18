@@ -1,0 +1,357 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261218-000242-e0a0",
+  "round": 2,
+  "at": "2026-12-18T06:24:49.018873231Z",
+  "invocation_seq": 5,
+  "approach": "Root cause (read in main.rs:1059-1112, commands.rs:7-35 and 866-874, reading.rs:952-975): the detach decision is made too late and the stage before it is untracked. `athena ask|retry --yes` read in the caller's process (`Athena::ask`, reading.rs:952, mints the job id and commits only when the reader returns), and only `go_and_report` (main.rs:1062) hands the proposed job to a detached worker. A time-limited or reclaimed launcher therefore ends the reading with nothing recorded, so nothing can resume it. Fix: record first, then detach the worker that already exists. A new core function `Athena::queue_to_run` (the body of `queue`, reading.rs:979-1009, run after the refusals `ask` makes before its reader: kill switch, empty and banned request, the retry request's own state, admission budget) commits the request as a queued job on the `cli` channel, which the drain already works (steward.rs:338-342, 408-447). For retry, `retry` is split into `retry_request` (its guards, reading.rs:1280-1335, unchanged) and a new `queue_retry`, which queues \"try again on <target>\". In the cli, a new `detach_queued` asks the same `commands::detach_wanted` rule BEFORE any reading. When it says detach, it queues, then `spawn_job_worker` starts `athena go <job>` with the existing marker `ATHENA_JOB_WORKER=flag`, and the command returns at once with `worker pid N · job J · log L`, the format `go` already prints, with the id known. In the worker, `go_and_report` gets one new continuation: when it is a Flag worker and the job it was given is still queued, then after `go` reads it (`GoResult::Reread`, run/mod.rs:495) and the reading has a capability, it prints the reading and calls itself once, so the reading and the run are one worker, tracked by a job record from the first moment. A worker killed during the reading leaves a Queued job that `athena status` lists with `athena go <job>`, `athena drain` reads, and `athena go <job>` resumes; a worker killed later leaves an interrupted job, resumed as today. `--foreground`, `--json`, a worker and nested-without-scratch keep the in-process path, and print `reading_foreground_notice` first and the extended `foreground_notice` later: both say the work ends with its launcher and how to resume (`athena retry <job>`, `athena drain`). No refusal rule, no new record type, no supervisor. The earlier design (a new `ATHENA_READ_WORKER` marker, `reading-*.log`, symlinks) is withdrawn. Scope: ask and retry only (decision 3). Revision, answers to the findings: (1) record-first via `queue_to_run`/`queue_retry` and the existing `start_worker` path; the new marker, log naming and symlink are gone; a killed reading is a Queued job. (2) The launcher prints the job id and the job record exists before the worker starts. (3) The launcher-kill test is dropped as a claim; criterion 2 rests on the commit order and the stdout check (they fail on the old code) and on the worker-marker test. (4) every model-free refusal runs in the launcher and exits 1 at once.",
+  "decisions": [
+    {
+      "choice": "Record the request first (queue), then detach the existing job worker; the worker reads and runs in one process. New core `Athena::queue_to_run(text)` and `Athena::queue_retry(job_ref, ui)`; new cli `detach_queued`, `spawn_job_worker` and a continuation in `go_and_report`. Both ask and retry call `detach_queued` BEFORE any reading.",
+      "reason": "The failure class is a run tied to its launcher. A reading that happens in the caller, or in a detached worker that has no job record, is still untracked: a kill leaves nothing to resume. `queue` already records a request with no model call (reading.rs:979-1009). `go` reads a Queued job (run/mod.rs:495-497). The drain works queued `cli` requests (steward.rs:338-342, 408-447). So a record-first start reuses three existing parts. It makes the job id known to the launcher and keeps the `worker pid N · job J · log L` line and `workers/<job>.log` that `worker_note`, `athena status` and the detach tests already use. The marker `ATHENA_JOB_WORKER` is read only for `go` (commands.rs:782-785, main.rs:668), so `the_worker_marker_is_ignored_outside_go` (detach.rs:716) still holds. The continuation is limited to a Flag worker whose job was Queued when it started, so the misread re-read (`read_again_after_misread`, run/mod.rs:469-471, returns `Reread` for a job that was Proposed) and a user's `athena go <queued>` still stop after the reading.",
+      "rejected": [
+        {
+          "option": "A new marker `ATHENA_READ_WORKER` that re-runs `ask|retry --yes` in a detached worker (the previous plan)",
+          "why": "The reading is then in a worker but untracked: no job record until the reader returns, so a killed worker leaves nothing for status or the drain, and the caller gets no job id. That is the failure class itself (critic finding 1)."
+        },
+        {
+          "option": "Pre-mint the job id with new `ask_as`/`retry_as` and read inside the worker",
+          "why": "Needs a second reading entry point and still writes no record until the reader ends. `queue` already mints and commits the id with no model call."
+        },
+        {
+          "option": "Detach inside `Athena::ask` or `go` in athena-core",
+          "why": "The drain calls those directly (drain.rs:5123,5132) and is itself the supervised process (D200 rejected this)."
+        },
+        {
+          "option": "A refusal rule against long foreground runs",
+          "why": "Athena cannot see the caller's time limit. The missing information is that the work ends with its launcher and how to resume, which the notices now give. Share of past accepted readings newly refused: 0%."
+        }
+      ]
+    },
+    {
+      "choice": "The launcher makes every model-free refusal before it detaches, in `ask`'s own order, so each still exits 1 at once with nothing started. `queue_to_run` does: kill switch (`refuse_if_stopped`), `registry().reap()`, empty request, `head`, `refuse_banned_input`, `JobConfig::at`, records, id, redactor, `earlier_attempt_with` (reading/retry.rs:22-62, the retried job's state), `preflight(&jc, 0.0, Admission)` (reading.rs:503, the call `first_reading` makes at reading.rs:1220), then commits. `retry_request` adds retry's own guards: `line_pause` (reading.rs:1285), the already-retried guard (1293-1305), `retry_target` (1309), `preflight` (1320).",
+      "reason": "Finding 4: with the reading in a worker, these refusals would show only in a log. They are all model-free and already live in core, so the launcher calls the same code and no rule is copied. `queue_to_run` accepts and refuses exactly what `ask` does before its reader, so no input is newly refused (0%) and no refusal-corpus case is added. What only the reader decides (the reader's refusal, a reader failure) happens in the worker and leaves a Queued or Proposed job whose `athena status` line carries the worker's end note (decision 4).",
+      "rejected": [
+        {
+          "option": "Wait a grace period for the worker's end line, as `start_drain_worker` does (commands.rs:453)",
+          "why": "A successful reading gives no early signal, so every success would pay the full wait."
+        }
+      ]
+    },
+    {
+      "choice": "Keep `accept-proposal` and `approve-work` out of this change: they keep the in-caller reading, followed by the detached run (`go_and_report`) as today.",
+      "reason": "The accepted reading and criterion 2 name `ask --yes` and `retry`. Both commands do `self.ask(..)` and then record a second record naming the job (proposals.rs:643-663, work_decisions.rs:345-366). They could be queued the same way, but that needs two more core functions and fixtures in two more test files, which does not fit one producer run. The gap that stays is the reading stage of those two commands only, a single reader call; their run is detached as before. D205 and the CHANGELOG state it as a limit.",
+      "rejected": [
+        {
+          "option": "Add `accept_proposal_queued` and `approve_work_queued` now",
+          "why": "Two more core files, two more test files and a larger diff; a follow-up job can reuse `queue_to_run` unchanged."
+        }
+      ]
+    },
+    {
+      "choice": "`athena status` shows the ended-worker note for a Queued job as well as a Proposed one: widen the two conditions in status.rs (1180-1183 `scan_jobs`, 1454-1456 `trace`) and the two doc comments (status.rs:117-119, 919).",
+      "reason": "A worker that ends in its reading step (the reader refuses, the budget changes) leaves the job Queued. Without the widening the reason sits only in a log that no record points to (finding 4). `worker_note` is read-only and returns None while a process holds the job (status.rs:1123-1128), so a running reading shows no note.",
+      "rejected": [
+        {
+          "option": "Leave status alone and rely on the log path in the launcher's notice",
+          "why": "A caller cut off after launch could not find the reason."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed stage (launcher and reading worker), one line per exit.\n(L1) Launcher refuses: kill switch, empty or banned request, retry guard (paused line, already retried, target not retryable), admission shortfall. The error is printed at main.rs:688 and the exit is 1. Nothing committed, no worker; read by the caller. Tests: the refusal test and the retry.rs test below.\n(L2) Request committed, then the spawn fails (`wiring::spawn_worker`, wiring.rs:96-157: exec or setsid failure). Exit 1, with an error that names the job and says `athena go <job>` or `athena drain` carries it out. The job is Queued; read by `athena status` (next line `athena go`, status.rs:1204) and `steward::queued_work` (steward.rs:408).\n(L3) Kill switch set between the queue and the spawn (`spawn_job_worker` checks it, main.rs:1031): same as L2.\n(L4) Started: exit 0; stdout `worker pid N · job J · log L`; stderr `queued_run_notice`.\n(W1) Worker killed before the reading commit (reclaim, kill): job Queued, log has a start line and no end line; the OS drops the job lock. Read by `athena status`, the drain's `queued_work` (channel cli, steward.rs:342) and `athena go J`.\n(W2) Worker's reading refused or errored before a commit (`go_job` -> `read_queued` -> `first_reading`, reading.rs:1175-1233): `error:` line and end line 1; job still Queued; read by `athena status` through the widened `worker_note`.\n(W3) The reader failed (Proposal with `reader_error`, no reading): job Proposed with no reading; the follow-up text is printed and the end line is 2; read by status (worker note) and by the drain, which reads it again (steward.rs:398-404) unless set aside.\n(W4) Reading with no capability (declined): follow-up printed, end line 2; job Declined; read by `athena correct`.\n(W5) Reading with a capability: the worker continues into `go_and_report` again; the exits are those of today's `go` worker: refused before dispatch (low disk, job lock) end 1, job Proposed, worker note (detach.rs:474 test); finished end 0 (landed) or 2; killed after dispatch leaves Dispatched, shown as interrupted and resumed by `athena retry` or `interrupted_work` (steward.rs:474), unchanged.\n(W6) Another process holds the job lock when the worker starts (a drain reading the same queued job; go_job, run/mod.rs:490): error, end 1; the other process finishes the work.\n(W7) Hold: holds apply only to the drain, so the exit cannot occur in the launcher or the worker.",
+      "reason": "The task requires every exit of a changed stage to be tabulated with the state it leaves and the code that reads it next. Each exit above leaves state that existing code already reads: the Queued record, the worker log, the closing record, the dispatched record.",
+      "rejected": []
+    },
+    {
+      "choice": "Commit shapes: an `ask --yes` or `retry --yes` job now has two commits before the run: `Queue a request: <title>` (the Request record, no reading) and then `Read a request: <title>` (reading and invocations, `with_request` false), where it had one `Read a request` commit with the request, reading and invocations. Table of shapes the real branch holds: (a) job landing commits: unchanged. (b) old-style single-commit read: still made by `ask` without `--yes`, `--foreground`, `--json`, nested-without-scratch, `accept-proposal`, `approve-work`, `correct` and the drain's retries. (c) two-commit read: already made for every `ask --later` job, including those the drain lands (drain.rs tests assert 'Queue a request' at 2691 and 6230). (d) records-only commits and (e) intervention commits: not touched. (f) retry-after-block landing: not touched. No code classifies commits by subject: the landing and gate code reads the `Athena-Job` trailer and paths (athena-gate/src/landing_tests.rs:1467,1744 use arbitrary subjects). No classification function changes, so no gate test is added; `cargo test` covers `--test drain` and the gate crate.",
+      "reason": "The plan changes the commit sequence of a job but no rule that reads it.",
+      "rejected": []
+    },
+    {
+      "choice": "Record the change as new decision D205 (after D204, decisions.md:6294) and one CHANGELOG bullet at the top of `### Changed` (CHANGELOG.md:25). D205 says 'Extends D197 and D200' (never 'Amends' or 'Supersedes', which docs/decision-links.toml:24-30 parse as link hits) and holds a `- **Provenance:**` bullet. `[[governs]]` (decision-links.toml:224-229) lists only D08 paths (athena-git snapshot.rs, athena-core run/candidate.rs), none of which is touched.",
+      "reason": "The decision log is append-only here, so no existing entry is edited, and no link entry is needed.",
+      "rejected": [
+        {
+          "option": "Write 'Amends D197'",
+          "why": "That phrase needs a `[[link]]` in docs/decision-links.toml, which is not a deliverable."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `queue_to_run` and `queue_retry`. Make `queue_request(text, admission)` the shared body of `queue` and `queue_to_run`. Extract `retry_request` from `retry` (reading.rs:1280-1335) so `retry` and `queue_retry` share the guards.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Show the ended-worker note for a Queued job as well as a Proposed one (status.rs:1180-1183, 1454-1456 and the two doc comments).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Core test `queue_to_run_records_the_request_without_calling_a_model_and_refuses_what_ask_refuses`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Split `start_worker` into `spawn_job_worker` plus two callers; add `start_queued_worker`, `detach_queued` and `queued_job`; add the Flag-worker continuation in `go_and_report`; update help text of `--foreground`, ask and retry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "`ask` and `retry` call `detach_queued` before any reading. `retry` keeps its 'no introspection record' note on both paths. Unit tests for the notice table. `detach_wanted` is not edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Add `queued_run_notice` and `reading_foreground_notice`. Extend `foreground_notice` with `ends with its launcher` and `athena drain`. Unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "modify",
+      "purpose": "New tests: retry --yes records first and reads in the worker; a Flag worker reads and runs a queued job and a User worker only reads it; refusals before the reading start no worker; status note for a queued job. Existing tests stay unedited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Add `a_queued_retry_of_an_interrupted_job_is_listed_once_and_a_second_is_refused`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet at the top of `### Changed`: request, root cause, fix, limits, tests, 0% newly refused.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D205 after D204 (Case, Decision with exit table and commit shapes, Alternatives, Tradeoff, Reversal cost, Provenance); edit no older entry.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read crates/athena-core/src/reading.rs 952-1009, 1175-1185, 1279-1338; run/mod.rs 476-545; reading/retry.rs 22-82, 246-293; status.rs 1105-1128, 1152-1196, 1450-1470; crates/athena-cli/src/main.rs 644-714, 1006-1215; commands.rs 1-35, 861-874 and the tests at 919-968; display.rs 352-378 and 2152-2197; wiring.rs 96-157. Keep every public signature.",
+    "reading.rs: change `queue(text)` to call a private `queue_request(&self, text, admission: bool)` with `false`, with an identical body. With `true` it first runs `refuse_if_stopped()` and `state.registry().reap()`, then (after the empty and banned checks, `JobConfig::at`, records load, id mint and redactor, in ask's order) `earlier_attempt_with(&records, &request.text, &redactor, &|j| self.running(j))?` and `self.preflight(&jc, 0.0, ReserveStage::Admission)?`, and only then commits as `queue` does. Add `pub fn queue_to_run(&self, text: &str) -> Result<(JobId, String)>` = `queue_request(text, true)`. Extract lines 1280-1335 of `retry` into `fn retry_request(&self, job_ref, ui) -> Result<(String, bool)>` (returns `\"try again on <target>\"` and `seeded`), and make `retry` = `retry_request` then `ask`. Add `pub fn queue_retry(&self, job_ref, ui) -> Result<(JobId, String, bool)>` = `retry_request` then `queue_to_run`. Doc-comment each: what is refused first, that no model is called, that `go` or the drain reads the queued job.",
+    "status.rs: in `scan_jobs` set `line.worker = self.worker_note(job)` when the state is `proposed` or `queued` (keep `set_aside` and `hold` for proposed only), and in `trace` use `state == \"proposed\" || state == \"queued\"`. Update the doc comments at status.rs:117-119 and 919.",
+    "run/tests.rs: add the core test of criterion 2, modelled on `preflight_ask` (11614) and the banned-word test (744): `queue_to_run` refuses with the budget a cent short, with a banned word (built from fragments, as at 750) and with the stop file; HEAD unchanged and the reader count 0. With the budget met it returns a Queued `cli` job with a `Queue a request:` commit subject and no reading, `steward::queued_work` lists it, and `athena.go` then reads it.",
+    "display.rs: add `reading_foreground_notice()` (the request is read and run in this process and ends with its launcher; a time limit or a reclaimed container ends it; a reading cut short records nothing, so run the command again; afterwards `athena retry <job>` or `athena drain` resumes; ``Run without `--foreground` or `--json` `` starts a detached worker; none of `candidate `, `verdict`, `landed`, `runs the whole job`, `(pid `). Add `queued_run_notice(job, worker_pid, log)` (`in a detached worker` exactly once, `pid N`, `its own session`, `kill -0 N`, the log, `athena status`, the request is recorded as job J before anything is read, `athena go J` or `athena drain` if the worker dies in its reading, `athena retry J` if it dies after the run started, `--foreground` to wait; none of `in the foreground`, `nohup`, `in this process`). Extend `foreground_notice`'s last sentence to say the job ends with its launcher and is resumed by `athena retry <job>` or `athena drain`, keeping its first sentence and its `Run without` text. Add the display unit tests.",
+    "Step 6 is folded into step 7: no other file is touched between them.",
+    "main.rs: (a) split `start_worker` (1025-1054) into `spawn_job_worker(athena, id, accepted_by) -> Result<(u32, PathBuf)>` (the kill-switch and lock refusals, binary, arg0, cwd, `spawn_worker` with `(WORKER_ENV, worker_value(accepted_by))`) and the existing caller that prints `run_notice`. (b) Add `start_queued_worker(athena, id)` (spawn with `AcceptedBy::Flag`, print `queued_run_notice` on stderr and `worker pid {pid} · job {id} · log {log}` on stdout, return 0; on a spawn error add context naming the job and `athena go {id}` / `athena drain`). (c) Add `detach_queued(athena, yes, json, queue: impl FnOnce() -> Result<JobId>) -> Result<Option<u8>>`: when `yes` and `commands::detach_wanted(foreground(), json, worker().is_some(), nested_marker().is_some(), scratch_dir_set())`, run `queue()` and `start_queued_worker`, returning `Some(code)`. Otherwise, when `yes && worker().is_none()`, print `reading_foreground_notice()` to stderr; return `None`. (d) Add `queued_job(athena, job) -> bool` (head, `Records::load`, resolve, state == Queued; any failure false). (e) In `go_and_report`, before `athena.go`, compute `unread = worker == Some(AcceptedBy::Flag) && queued_job(athena, job)`. In the `GoResult::Reread(p)` arm, first branch: if `unread` and not json and `p.reading` has a capability, print `display::reading(..., false)` and `return go_and_report(athena, p.job.as_str(), accepted_by, json)`; every other branch is unchanged. (f) Update the doc comments of `--foreground`, Ask, Retry and `go_and_report`; the `--foreground` text keeps the word `drain`. Then commands.rs: in `ask`, after the `later` branch, `let text = request.join(\" \")` and `if let Some(code) = detach_queued(&athena, yes, json, || athena.queue_to_run(&text).map(|(job, _)| job))? { return Ok(code) }`, then `athena.ask(&text, ..)` as now. In `retry`, `detach_queued(.., || { let (job, _, seeded) = athena.queue_retry(&job_ref, &Terminal)?; if !seeded { eprintln!(<the existing note>) } Ok(job) })`, then `athena.retry` as now. Keep `detach_wanted` and its tests untouched. Add the unit test `the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume` over the table's false rows.",
+    "tests/detach.rs and tests/retry.rs: add the tests of criterion 2 using the existing helpers; add small helpers `commit_subjects(scratch)` and `reading_text_in(log)`. In retry.rs add the queued-retry test next to `a_second_retry_of_an_interrupted_job_is_refused_naming_the_first` (1111), with `setup` and `interrupted`. Do not edit tests/run_notice.rs or existing tests.",
+    "CHANGELOG.md: add the bullet at the top of `### Changed` (before line 25's entry). docs/decisions.md: append `## D205 · The reading stage of ask and retry is recorded first and runs in the detached worker` after D204, with the case, the decision, the exit table, the commit-shape lines, the alternatives (including the withdrawn `ATHENA_READ_WORKER` design and the accept-proposal and approve-work follow-up), the tradeoff, the reversal cost and a Provenance bullet; say 'Extends D197 and D200'; never 'Amends' or 'Supersedes'.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Fix what fails. Confirm `git diff --stat` lists exactly the ten files of the plan."
+  ],
+  "risks": [
+    {
+      "risk": "Core files are touched although the expected deliverables name none, and `retry` is refactored. A slip would change `ask` or `retry` for the drain and about 300 callers.",
+      "mitigation": "`retry_request` is a pure extraction (the lines move, their order does not), `queue_request(text, false)` is the old `queue` body, and `queue_to_run` only adds calls `ask` already makes. The existing core, retry and drain tests cover both. Only reading.rs, status.rs and run/tests.rs change in core."
+    },
+    {
+      "risk": "A refusal that only the reader or the worker makes (a reader refusal, a reader failure, a budget that changed) now shows after the launcher returned 0.",
+      "mitigation": "All model-free refusals run in the launcher (decision 2). The rest leave a Queued or Proposed job whose `athena status` line shows `worker ended, exit code N: error: ... (log PATH)` (decision 4), and the notice names the log. The drain reads the job again."
+    },
+    {
+      "risk": "A running drain, or a person running `athena go <job>` from the status next line, reads the queued job while the worker does.",
+      "mitigation": "The job lock (`try_lock_job`, run/mod.rs:490) lets one process win. The loser gets 'already running in another athena process'. The drain's item errors for that pass and the winner's work continues. The same race exists today for `ask --later`."
+    },
+    {
+      "risk": "`ask --yes` and `retry --yes` jobs now have two commits before the run, and their commit subjects differ.",
+      "mitigation": "The same shape already exists for every `ask --later` job the drain lands (drain.rs tests at 2691 and 6230). Gate and landing code read the `Athena-Job` trailer and paths (landing_tests.rs:1467, 1744), not subjects. `cargo test` runs the gate and drain tests."
+    },
+    {
+      "risk": "The continuation could auto-run a reading nobody accepted.",
+      "mitigation": "It needs a Flag worker (only a launcher started with `--yes` sets the marker) and a job that was Queued when the worker began. A Proposed job (the misread re-read, `athena go <proposed>`) takes the old branch. The new User-marker test shows a User worker only reads."
+    },
+    {
+      "risk": "Accept-proposal and approve-work still read in the caller.",
+      "mitigation": "Stated in decision 3, D205 and the CHANGELOG limits. Their run is detached as before, and `queue_to_run` can serve them in a follow-up."
+    },
+    {
+      "risk": "The pre-reading notice could break tests/run_notice.rs, whose `assert_notice` finds `(pid `, `candidate `, `verdict` and `landed` by first position.",
+      "mitigation": "`reading_foreground_notice` avoids those strings, and the commands.rs unit test asserts it. tests/run_notice.rs is not edited and runs in `cargo test --locked`."
+    },
+    {
+      "risk": "A job queued by the launcher stays Queued if the worker's `setsid` or exec fails (L2) or the host dies right after the commit.",
+      "mitigation": "The error names the job and `athena go <job>` / `athena drain`. The queued job is listed by `athena status` and worked by the drain, so nothing is lost."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "commands::ask and commands::retry call detach_queued before reading (--yes only)",
+      "dependent": "crates/athena-cli/src/main.rs `run` arms Ask and Retry (main.rs:1185-1191); the drain does not call them (drain.rs:5123 `go`, 5132 `retry` are the core functions)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (every_run_command_starts_a_detached_session_leader_worker_and_returns, extended with the commit-order and stdout checks) and --test run_notice (in-process path, unedited)",
+      "reason": null
+    },
+    {
+      "name": "Athena::retry split into retry_request + ask (pure extraction of reading.rs:1280-1335)",
+      "dependent": "callers of `Athena::retry`: crates/athena-cli/src/drain.rs:5132 (`ReadOf::Retry`), crates/athena-core/src/run/pin.rs:188 (`read_again_after_misread`), commands.rs:28, and the ~76 test callers (run/tests.rs `preflight_retry` 11645, cli tests/retry.rs, tests/drain.rs)",
+      "kind": "code",
+      "test": "cargo test -p athena-core (preflight_retry, a_misread_verdict_reads_the_request_again_and_carries_on) and cargo test -p athena-cli --test retry --test drain",
+      "reason": null
+    },
+    {
+      "name": "Athena::queue becomes `queue_request(text, admission=false)`; behavior unchanged",
+      "dependent": "callers of `queue`: commands::ask --later (commands.rs:10), hestia.rs (1474, 2598, 2955), code_health.rs:1022-1034, and tests (run/tests.rs:754, 790, 813; reading.rs:1804)",
+      "kind": "code",
+      "test": "cargo test -p athena-core (a_request_with_a_banned_word_is_refused_before_admission_and_a_clean_one_is_admitted at run/tests.rs:744 covers `queue` and `ask` refusals)",
+      "reason": null
+    },
+    {
+      "name": "go_and_report gains a continuation for a Flag worker whose job was queued",
+      "dependent": "callers: `commands::go` (commands.rs:301-305), `prompt_loop` (main.rs:1140), `show_proposal` (main.rs:1160); the misread re-read in `go_with_stages` (run/mod.rs:469-471)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (worker_mode_runs_in_process_and_keeps_the_accepted_by at 600, the new flag/user queued-job test)",
+      "reason": "The continuation applies only when `worker() == Some(Flag)` and the job's state before `go` is Queued. A job that was Proposed (every earlier caller, and the misread re-read) takes the old branch (print, return 2)."
+    },
+    {
+      "name": "A queued `cli` request exists from the moment the launcher returns: the drain's queue and priority sorting see it",
+      "dependent": "steward::queued_work and `interrupted_work` (steward.rs:408-447, 474-507), the drain's `RealSteps::read` (drain.rs:5120-5171), `athena status` next lines (status.rs:1204)",
+      "kind": "code",
+      "test": "cargo test -p athena-core queue_to_run (queued_work lists it) and cargo test -p athena-cli --test retry (a queued retry removes the interrupted job from `interrupted_work`)",
+      "reason": "A drain that reads the same queued job meets the job lock (run/mod.rs:490) and its item errors for that pass (drain.rs:5158-5169); the worker holds the lock during the reading, and the drain runs the job if the worker loses. The same race exists today for `ask --later` followed by `athena go`."
+    },
+    {
+      "name": "A queued retry counts as a retry that stands (retries_by_job) from the moment it is queued",
+      "dependent": "crates/athena-core/src/reading/retry.rs:246-268 `retries_by_job`, :272-293 `retry_follow_up` (Queued: run `athena go <job>`), reading.rs:1293-1305 guard, status.rs `scan_jobs` retried_as",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry a_queued_retry_of_an_interrupted_job_is_listed_once_and_a_second_is_refused",
+      "reason": null
+    },
+    {
+      "name": "status.rs shows the worker note for queued jobs too (JobLine.worker, JobTrace.worker)",
+      "dependent": "crates/athena-core/src/status.rs:1180-1183 and 1454-1456; display.rs:1136-1140 and 1896; consumers of `athena status --json` (the field is skipped when None, status.rs:120)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach (status_shows_an_ended_worker_only_for_a_proposed_job_nothing_holds stays green; the new status_shows_an_ended_worker_for_a_queued_job)",
+      "reason": null
+    },
+    {
+      "name": "foreground_notice text gains `ends with its launcher` and `athena drain`",
+      "dependent": "crates/athena-cli/tests/run_notice.rs `assert_notice` (93-124): requires `runs the whole job` once, `in this process, in the foreground`, `Estimate`, `5s typical`, `1m at the slow end`, `athena status`, `kill -0 `, the first `(pid ` digits, and `candidate `/`verdict`/`landed` after the notice; display.rs:2183 `the_foreground_notice_keeps_the_old_caution`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test run_notice and cargo test -p athena-cli --bin athena the_foreground_notice_keeps_the_old_caution",
+      "reason": null
+    },
+    {
+      "name": "Detached-start output of `ask|retry --yes`: `worker pid N · job J · log L` and `workers/<job>.log` are kept",
+      "dependent": "crates/athena-cli/tests/detach.rs `worker_line` (172), `assert_detached_start` (287; needs `in a detached worker` once, `pid N`, `kill -0 N`, the log, `athena status`, `athena retry <job>`), `the_worker_marker_is_ignored_outside_go` (716), `nested_without_a_scratch_directory_stays_in_process` (679), the drain stray-marker test (detach.rs:1027-1031)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach",
+      "reason": "`queued_run_notice` keeps every string those helpers assert; the marker is still read only for `go`, so a stray `ATHENA_JOB_WORKER` or `ATHENA_DRAIN_WORKER` on `ask --yes` still detaches and records Flag."
+    },
+    {
+      "name": "CLI help text of `--foreground`, ask and retry (prose only)",
+      "dependent": "crates/athena-cli/src/main.rs:28-32 and 39-66; the unit test `drain_help_says_the_drain_runs_in_a_detached_worker` (main.rs:1645-1664, needs `drain` in the `--foreground` help); crates/athena-cli/tests/retry.rs:1071 `the_retry_command_takes_a_job_and_the_same_options_as_ask` (needs `--yes`, `--json`, `<JOB>`)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --bin athena drain_help and cargo test -p athena-cli --test retry the_retry_command_takes_a_job_and_the_same_options_as_ask",
+      "reason": "No option is added, renamed or removed."
+    },
+    {
+      "name": "Commit sequence of an `ask --yes` / `retry --yes` job (Queue a request, then Read a request)",
+      "dependent": "landing, gate and attribution checks (crates/athena-gate landing_tests.rs:1467, 1744; crates/athena-core/src/land.rs and gh/landing.rs; `athena check` attribution), which read the `Athena-Job` trailer and paths, not subjects",
+      "kind": "rule",
+      "test": "cargo test -p athena-gate and cargo test -p athena-cli --test drain (queued requests already land through the drain with the same two-commit shape; drain.rs tests assert 'Queue a request' at 2691 and 6230)",
+      "reason": "No classification function is changed. The two-commit shape is already what every `ask --later` job has."
+    },
+    {
+      "name": "Refusal and matching rules (reading, admission, gate); no rule is added or changed",
+      "dependent": "crates/athena-core/src/reading.rs `refuse_banned_input`, `earlier_attempt_with`, `preflight`; crates/athena-core/tests/refusal_corpus.rs",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus (unchanged; run as a guard)",
+      "reason": "`queue_to_run` calls the same refusals in the same order as `ask` before its reader, so the same inputs are accepted and refused; the expected share of past accepted readings newly refused is 0%, so no corpus case is added."
+    },
+    {
+      "name": "Records and allow-lists",
+      "dependent": "athena.toml `[records]` and `[personal_data]`, crates/athena-data records schemas",
+      "kind": "rule",
+      "test": null,
+      "reason": "No record type or key is added. The queued job uses the existing Request record (channel `cli`); the only new files are logs under the state directory, outside git and records/."
+    },
+    {
+      "name": "Prompt sets and budgets; boundary words; decision entry shape",
+      "dependent": "crates/athena-cli/tests/budgets.rs (`system_facts_budgets_match_computed`), docs/system-facts.md, xtask/tests/policy.rs `boundary_words()`, crates/athena-cli/src/decisions.rs:213 (Provenance bullet), docs/decision-links.toml:224-229",
+      "kind": "rule",
+      "test": null,
+      "reason": "No prompt, brief or system-facts file changes. New text in code, CHANGELOG and D205 avoids the banned words and email-like text. D205 follows D204, has a Provenance bullet and says 'Extends', so no link is needed."
+    },
+    {
+      "name": "Container reclaim and the launcher's time limit",
+      "dependent": "The host's container lifetime and session limits (the failure class itself)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "A session is not a container: a reclaimed container still ends the worker. The recorded Queued or Dispatched job is then read by `athena status`, and `athena go <job>`, `athena retry <job>` and `athena drain` resume it through the existing paths. No supervisor is added (out of scope)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The CHANGELOG bullet and D205 each name the root cause: the stage before the detach point, the reading, ran in the caller's process and left no job record, so a time-limited command or a reclaimed container ended it. They also name where the fix sits: `detach_queued`/`go_and_report` in main.rs and `detach_wanted` (the decision, unchanged) called from commands.rs `ask`/`retry`, with `queue_to_run`/`queue_retry` in athena-core reading.rs. The fix is one decision at the shared detach rule, not a per-job patch.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md crates/athena-cli/src/main.rs crates/athena-cli/src/commands.rs",
+      "observes": "The root cause and the fix location appear in the CHANGELOG entry and in D205, and the code change sits at the shared detach decision.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "New tests in crates/athena-cli/tests/detach.rs drive the real binary under the nested marker with a scratch directory (fake agents; setsid, spawn, log, records and status are real). (a) `retry_yes_records_the_request_first_and_reads_in_a_detached_worker`: `a_failed_job()` fixture, then `nested(root, scratch, [\"retry\", failed, \"--yes\"])`, no `--foreground`, no `--json`. Assert: exit 0; stdout is the single line `worker pid N · job J · log L` with J different from the failed job and the log equal to `log_of(scratch, J)`; stdout holds no line starting `athena · job ` (the reading text); stderr has `in a detached worker` once, `pid N`, `kill -0 N`, the log path, `athena status`, `athena retry J` and `athena go J`, and none of `in the foreground`, `nohup`, `in this process`; J's request record exists in the scratch records when the command has returned; the worker log has the start line (pid N, session N, not the test's session), then the reading text `athena · job J`, then end line 0, in that order; `git log --format=%s` of the scratch repo shows `Queue a request: try again on <failed>` older than `Read a request`; J is `Closed(Landed)`. (b) `a_flag_worker_reads_a_queued_job_and_runs_it_but_a_user_worker_only_reads_it`: `ask --later` (the existing `queue` helper, detach.rs:770), then `go J` with `ATHENA_JOB_WORKER=flag`: exit 0, J Landed, accepted_by Flag, the reading text precedes the end line; with `ATHENA_JOB_WORKER=user` on a second queued job: exit 2, J Proposed, no FAKE-CHANGE.md. (c) `a_refusal_before_the_reading_exits_1_at_once_and_starts_no_worker`: `ask --yes` with `state/STOP`, and `retry --yes` and `ask --yes` under `Fixture::with_config(&with_job_usd(&test_config(), \"0.01\"))` (common/mod.rs:102): exit 1, the error names the kill switch or the admission shortfall, no `state/workers` directory, HEAD unchanged. (d) `status_shows_an_ended_worker_for_a_queued_job`: queue a request, hand-write a log with a start line, `error: the reader refused`, end line 1 (as detach.rs:525-550 does), and assert the open line's `worker` note names exit code 1 and the log; with a lock held by `try_lock_job` the note is absent. Core test `queue_to_run_records_the_request_without_calling_a_model_and_refuses_what_ask_refuses` in run/tests.rs (modelled on `preflight_ask`, run/tests.rs:11614, and the banned-word test at 744): with the job budget one cent short or a banned word or the stop file, `queue_to_run` errs, HEAD is unchanged and the reader count is 0; with the budget met it returns a job in state Queued on channel `cli`, the reader count is still 0, `steward::queued_work` lists it, and `go` then reads it. In tests/retry.rs, `a_queued_retry_of_an_interrupted_job_is_listed_once_and_a_second_is_refused` (helpers `setup` and `interrupted`, as at retry.rs:1111): `athena.queue_retry(&job, ..)` leaves a Queued job whose request is `try again on <job>`, `interrupted_work` no longer lists the interrupted job, and a second `queue_retry` is refused naming the first and 'Nothing was started'. Run: `cargo test -p athena-cli --test detach`, `cargo test -p athena-cli --test retry`, `cargo test -p athena-core queue_to_run`.",
+      "command": "cargo test -p athena-cli --test detach",
+      "observes": "The real binary returns before it has read anything. The job exists as a queued record and its id is printed. The reading text is in the worker's log, after the worker's own start line, and not on the launcher's stdout. The worker, alone in its session, reads and runs and the job lands. A worker given a queued job by a Flag marker reads and runs it, and a User marker only reads it. A refusal before the reading exits 1 with no worker. The core test shows the recorded request is a queued job the drain lists, before any reading.",
+      "fails_without": "On the old code `athena retry <job> --yes` reads in the caller: stdout holds `athena · job <id>` (test (a) fails), the scratch repo has no `Queue a request: try again on` commit, and `go` in a Flag worker given a queued job stops after the reading with exit 2, so test (b)'s Landed assertion fails. `queue_to_run` and `queue_retry` do not exist, so the core and retry.rs tests do not compile. Without the status widening, test (d) finds no note. Test (c) also passes on the old code (it guards finding 4, not the detach).",
+      "seam": "Production entry: the `athena retry`/`athena ask` binary: `commands::retry`/`commands::ask` -> `detach_queued` (plan step 7) -> core `Athena::queue_retry`/`queue_to_run` (step 2) -> `spawn_job_worker` -> `wiring::spawn_worker` (exists, wiring.rs:96-157) -> `athena go <job>` with `ATHENA_JOB_WORKER=flag` -> the worker block in `main` (exists, main.rs:668) -> `commands::go` -> `go_and_report` continuation (step 7). Guards: `--yes`; no `--foreground` or `--json`; not a worker; with the nested marker `ATHENA_SCRATCH_DIR` is set (`detach_wanted`, commands.rs:866, unchanged). Fixtures, all existing: `nested_command` (detach.rs:106), `nested`, `a_failed_job` (80), `Fixture::new` and `with_config` (common/mod.rs:120-131), `with_job_usd` (102), `Workers` kill-on-drop guard (249), `worker_line` (172), `assert_detached_start` (287), `queue` (770), `log_of` (143), `scratch_records` (147), `job_state` (153), `accepted_by` (159). The fake agents come from the nested marker (wiring.rs:233-242), injected by the environment of the child process. Nothing under test sits in a double. New helpers are small ones in detach.rs: `commit_subjects(scratch)` (Git::at(scratch/repo).run([\"log\",\"--format=%s\"])) and a reading-text finder. Core seam: the `athena(&repo,&state)`, `Quiet`, `Calls`/`Counts` and `set_job_usd` helpers of run/tests.rs (exist, used at 11614-11642)."
+    },
+    {
+      "criterion": 3,
+      "method": "Unit tests in crates/athena-cli/src/commands.rs `mod tests`. The existing `detach_wanted_table` and `drain_detach_inputs` (commands.rs:923, 947) stay unedited: foreground, json, in_worker and nested-without-scratch return false and the others true. New `the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume`: for every row of that table where `detach_wanted` is false, `display::foreground_notice(job, pid, &q)` and `display::reading_foreground_notice()` both contain `ends with its launcher`, `athena retry`, `athena drain` and ``Run without `--foreground` ``. The reading notice contains none of `candidate `, `verdict`, `landed`, `runs the whole job`, `(pid `, which `assert_notice` (run_notice.rs:93-124) finds by first position. Display unit tests: `the_foreground_notice_keeps_the_old_caution` (display.rs:2183) stays and passes; `the_queued_run_notice_says_the_job_is_recorded_and_how_to_resume` checks `queued_run_notice` for `in a detached worker` once, `pid 4242`, `kill -0 4242`, the log, `athena status`, `athena retry <job>`, `athena go <job>`, `athena drain`, `its own session`, and none of `in the foreground`, `nohup`, `in this process`. Run: `cargo test -p athena-cli --bin athena detach_wanted`, `cargo test -p athena-cli --bin athena the_notices`, `cargo test -p athena-cli --bin athena the_queued_run_notice` (and `cargo test -p athena-cli --test run_notice`, unedited, still passing).",
+      "command": "cargo test -p athena-cli",
+      "observes": "The decision table is unchanged (false for foreground, json, worker, nested without scratch). The notice for each of those cases states that the work ends with its launcher and names `athena retry <job>` and `athena drain` to resume.",
+      "fails_without": "If `detach_wanted` ignored an input, the table assertions fail. The current `foreground_notice` has no `ends with its launcher` and no `athena drain` (display.rs:371-374) and `reading_foreground_notice`/`queued_run_notice` do not exist, so the new `contains` checks fail on the old code.",
+      "seam": "Pure functions: `commands::detach_wanted` (exists, commands.rs:866) and the string builders `display::foreground_notice` (exists, display.rs:369), `display::reading_foreground_notice` and `display::queued_run_notice` (added in step 5). The tests call them directly: no fake, no fixture. The notices are printed by `detach_queued` and `go_and_report` (exist or added in step 7); the end-to-end print is covered by the unedited tests/run_notice.rs, which runs `ask|retry|approve-work --yes --foreground` through the real binary (run_notice.rs:66-77, 155-192)."
+    },
+    {
+      "criterion": 4,
+      "method": "Read `git diff --stat` and `git status` of the producer's tree against the base commit. The changed paths must be exactly: crates/athena-cli/src/main.rs, commands.rs, display.rs, tests/detach.rs, tests/retry.rs; crates/athena-core/src/reading.rs, status.rs, run/tests.rs (core needed for record-first, finding 1); CHANGELOG.md; docs/decisions.md. No code_health or hestia file (job 20261026-100656-h9wq), no budget or config file (20261214-225903-mtq2), no landing or rebuild code such as crates/athena-core/src/run/close.rs, land.rs, gh/ or crates/athena-cli/src/drain.rs (20261108-164918-yakx). No records/, athena.toml, defaults.toml, prompt files, tests/run_notice.rs, proposals.rs or work_decisions.rs.",
+      "command": "git diff --stat",
+      "observes": "Only the detach decision, the record-first queue functions, the status note, their notices, tests and docs changed. Nothing from the three abandoned jobs is carried.",
+      "fails_without": "If the producer carried over any abandoned scope, or edited athena.toml, records/ or drain.rs, `git diff --stat` would list that path and the demonstration fails because the stat differs from the ten-path list.",
+      "seam": "The producer's git worktree read with the allowed `git diff --stat`, `git diff` and `git status` (exist). Fixture: the one-commit snapshot of the base commit (system facts, 'Producer snapshot'), so there is no injected double. It is a path-scope check, so no code under test."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff. CHANGELOG.md gains one bullet at the top of `### Changed` (line 25): the request, the root cause, the fix, the limits (accept-proposal and approve-work still read in the caller; a reclaimed container still ends the worker, then `athena go <job>`, `athena retry` or `athena drain` resume; a drain may read a queued job at the same moment, and the job lock lets one of them win), the tests, and `0% of past accepted readings newly refused: no refusal rule`. docs/decisions.md only gains D205 after D204 (Case, Decision with the exit table and commit shapes, Alternatives, Tradeoff, Reversal cost, Provenance), and no existing line is edited. README.md is not changed: it describes only the drain's detach (README.md:186-187). As a guard that no refusal or matching rule moved, also run `cargo test -p athena-core --test refusal_corpus` (the corpus is unchanged and its cases are not edited).",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "The CHANGELOG entry and D205 exist and state 0% newly refused readings. No old decision line changed, so decision-links.toml needs no link.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks Athena runs on the final tree (system facts), as three commands. The lints in force: unsafe code is denied (Cargo.toml:59) and `missing_debug_implementations` warns (Cargo.toml:60). The plan uses no unsafe code and adds no struct. `detach_queued` takes 4 parameters, under clippy's `too_many_arguments` limit of 7. `cargo test --locked` also runs the new core, detach, retry and display tests, the unedited tests/run_notice.rs and the budgets test (no prompt or brief file changes).",
+      "command": "cargo fmt --all --check\ncargo clippy --all-targets --locked -- -D warnings\ncargo test --locked",
+      "observes": "All three exit 0 on the final tree, and `cargo test --locked` includes the tests added for criteria 2 and 3.",
+      "fails_without": "On the previous code the new tests of criteria 2 and 3 do not compile or fail, so `cargo test --locked` exits non-zero. An unformatted file fails `cargo fmt --all --check`. A clippy warning (an unused helper, a needless borrow) fails `-D warnings`. A missed update of an existing assertion would fail the existing detach, run_notice, retry or drain tests.",
+      "seam": "The three cargo commands, which are the checks Athena records (exist). Fixture: the final tree. The tests reach the real binary through `CARGO_BIN_EXE_athena` (detach.rs:107, run_notice.rs:67); nothing is injected or doubled."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "e73b213cfdafd6ab9613b9a6b37c5f2f1e8752f43bdc1c1a83bcd8aabf323bc2"
+}

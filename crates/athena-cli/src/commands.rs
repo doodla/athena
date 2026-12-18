@@ -19,18 +19,36 @@ pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> R
         }
         return Ok(0);
     }
-    let proposal = athena.ask(&request.join(" "), &Terminal)?;
+    let text = request.join(" ");
+    // With `--yes` the detach decision is made before anything is read: the request is recorded as a queued
+    // job and a detached worker reads and runs it, so the reading is not tied to this process either.
+    if let Some(code) = detach_queued(&athena, yes, json, || {
+        athena.queue_to_run(&text).map(|(job, _)| job)
+    })? {
+        return Ok(code);
+    }
+    let proposal = athena.ask(&text, &Terminal)?;
     show_proposal(&athena, proposal, yes, json)
 }
 
 pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
     let athena = open(true)?;
-    let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;
-    if !from_introspection {
-        eprintln!(
-            "job {job} has no introspection record with a proposed request; retrying as 'try again on' does, from its request and findings"
-        );
+    let note = |from_introspection: bool| {
+        if !from_introspection {
+            eprintln!(
+                "job {job} has no introspection record with a proposed request; retrying as 'try again on' does, from its request and findings"
+            );
+        }
+    };
+    if let Some(code) = detach_queued(&athena, yes, json, || {
+        let (queued, _, from_introspection) = athena.queue_retry(&job, &Terminal)?;
+        note(from_introspection);
+        Ok(queued)
+    })? {
+        return Ok(code);
     }
+    let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;
+    note(from_introspection);
     show_proposal(&athena, proposal, yes, json)
 }
 
@@ -964,6 +982,43 @@ mod tests {
                 want,
                 "foreground {foreground}, json {json}, in_worker {in_worker}, nested {nested}, scratch {scratch}"
             );
+        }
+    }
+
+    #[test]
+    fn the_notices_for_the_in_process_cases_say_the_work_ends_with_its_launcher_and_how_to_resume()
+    {
+        // Every input of `detach_wanted` that keeps the work in this process: foreground, json, a worker, and
+        // a nested run without a scratch directory. Their notices say the work ends with its launcher and how
+        // to resume it.
+        let cases = [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+        ];
+        let q = athena_data::records::Quantiles::new(1.0, 5.0, 60.0).unwrap();
+        for (foreground, json, in_worker, nested, scratch) in cases {
+            assert!(
+                !detach_wanted(foreground, json, in_worker, nested, scratch),
+                "foreground {foreground}, json {json}, in_worker {in_worker}, nested {nested}"
+            );
+            for notice in [
+                display::foreground_notice("20261010-153012-k7q2", 4242, &q),
+                display::reading_foreground_notice(),
+            ] {
+                for needle in [
+                    "ends with its launcher",
+                    "athena retry",
+                    "athena drain",
+                    "Run without `--foreground`",
+                ] {
+                    assert!(
+                        notice.contains(needle),
+                        "{needle:?} missing from:\n{notice}"
+                    );
+                }
+            }
         }
     }
 

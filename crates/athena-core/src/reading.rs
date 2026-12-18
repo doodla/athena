@@ -977,6 +977,26 @@ impl Athena {
     /// `athena ask --later`: records a request to be read and run later. Nothing is read and no model is
     /// called; `athena status` lists it as open work, and `athena go` reads it.
     pub fn queue(&self, text: &str) -> Result<(JobId, String)> {
+        self.queue_request(text, false)
+    }
+
+    /// Records a request that a detached worker will read and run at once (`athena ask --yes`, `athena retry
+    /// --yes`). It makes every refusal `ask` makes before its reader runs, in the same order (the kill
+    /// switch, an empty or banned request, a retry request's own state, the admission budget), so a request
+    /// `ask` would refuse is refused here with nothing recorded. Then it commits the request as a queued job
+    /// and calls no model: the job exists, with its id, before anything is read, so a launcher that ends
+    /// right after loses nothing. `athena go <job>` or a drain reads and runs the queued job.
+    pub fn queue_to_run(&self, text: &str) -> Result<(JobId, String)> {
+        self.queue_request(text, true)
+    }
+
+    /// The shared body of [`queue`](Athena::queue) and [`queue_to_run`](Athena::queue_to_run). With
+    /// `admission` set it first makes the refusals `ask` makes before its reader.
+    fn queue_request(&self, text: &str, admission: bool) -> Result<(JobId, String)> {
+        if admission {
+            self.refuse_if_stopped()?;
+            self.state.registry().reap();
+        }
         if text.trim().is_empty() {
             bail!("the request is empty; say what you want in a line or two");
         }
@@ -996,6 +1016,10 @@ impl Athena {
             received_at: crate::now(),
             channel: "cli".into(),
         };
+        if admission {
+            earlier_attempt_with(&records, &request.text, &redactor, &|j| self.running(j))?;
+            self.preflight(&jc, 0.0, ReserveStage::Admission)?;
+        }
         let subject = queue_subject(&request.text);
         let commit = self.commit_records(
             &[NewFile::record(&AnyRecord::Request(request))],
@@ -1277,6 +1301,25 @@ impl Athena {
     /// has a retry standing for it (see [`retries_by_job`]) is refused, naming that retry; a retry closed
     /// without running does not count.
     pub fn retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(Proposal, bool)> {
+        let (request, seeded) = self.retry_request(job_ref, ui)?;
+        let proposal = self.ask(&request, ui)?;
+        Ok((proposal, seeded))
+    }
+
+    /// `athena retry <job> --yes` for a launcher that hands the work to a detached worker: makes the guards
+    /// of [`retry`](Athena::retry) and then records "try again on <job>" as a queued job with
+    /// [`queue_to_run`](Athena::queue_to_run), without calling a model. `athena go <job>` or a drain reads and
+    /// runs the queued job. The flag says whether the introspection record would seed the reading.
+    pub fn queue_retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(JobId, String, bool)> {
+        let (request, seeded) = self.retry_request(job_ref, ui)?;
+        let (job, commit) = self.queue_to_run(&request)?;
+        Ok((job, commit, seeded))
+    }
+
+    /// The guards of a retry, before any reading: a paused line, an interrupted job already retried, the
+    /// job the retry really targets and the admission budget. Returns the request to read ("try again on
+    /// <target>") and whether the introspection record seeds it.
+    fn retry_request(&self, job_ref: &str, ui: &dyn Ui) -> Result<(String, bool)> {
         let head = self.head()?;
         let records = crate::store::Records::load(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
@@ -1333,8 +1376,7 @@ impl Athena {
                 }
             ));
         }
-        let proposal = self.ask(&request, ui)?;
-        Ok((proposal, seeded))
+        Ok((request, seeded))
     }
 
     /// `athena correct`: records a one-line correction (or an answer), and reads again.

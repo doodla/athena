@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-000242-e0a0",
+  "round": 1,
+  "at": "2026-12-18T06:14:15.338409629Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The reading stage moves into a detached worker but is still untracked: until the reading ends, no job record exists, nothing is resumable and `athena status` shows nothing. The planner missed an existing record-first path.",
+      "evidence": "The accepted reading says the whole pipeline must run in a worker that 'records state and is resumable'. Under the plan, a worker killed mid-reading leaves 'nothing recorded, the log has a start line and no end line, rerun the command' (exit 7), and an early refusal has 'no job' (exit 4). So the reading stage stays an untracked run, which is the failure class itself. Code already supports a record-first path. `Athena::queue` (crates/athena-core/src/reading.rs:979-1009, behind `ask --later`) checks for an empty request and banned input, mints the id and commits the request without calling a model. `go` on a Queued job reads it (crates/athena-core/src/run/mod.rs:495-497). `athena drain` works queued `cli` requests (steward.rs:338-342), so a request whose reading was killed would be picked up again. The plan rejects pre-minting because it 'needs new Athena::ask_as/retry_as … used by about 300 callers'. Adding a new function changes no existing caller, so that cost claim does not hold. Fix: Record the request first, then detach the existing job worker. For `ask --yes`, call `athena.queue(text)` in the launcher. For `retry --yes`, add a core function that runs retry's guards (pause, already-retried, preflight, reading.rs:1285-1320) and then queues `try again on <target>` instead of calling `ask`. Then call the existing `start_worker` (main.rs:1025), which prints `worker pid N · job J · log L`. In a worker with `AcceptedBy::Flag`, have `go_and_report` call `go` again when it gets `GoResult::Reread` with a capability. This removes the new `ATHENA_READ_WORKER` marker, the `reading-*.log` naming and the symlink. A reading that is killed then leaves a Queued job that status lists and the drain resumes. If accept-proposal and approve-work cannot be queued the same way, say so and keep them out of scope with a reason. Also handle a drain picking up the queued request at the same time (the job lock at run/mod.rs:490 refuses the second run).",
+      "location": "Approach; Decision 1 (rejected 'Pre-mint the job id'); Decision 5 exits (4) and (7)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Criterion 2 goes unshown as written: the launcher does not return with the job id.",
+      "evidence": "Criterion 2 requires that the command 'returns at once with a worker pid and job id'. The plan's launcher prints only `worker pid N · reading · log L`, and its own risk list admits it. The tests then read the id later, from an `athena worker: job <id>` line in the worker's log. A caller that is cut off right after the command returns has no job id to pass to `athena retry`/`status`. Fix: Mint and record the job before detaching (see the finding above). The launcher can then print `worker pid N · job J · log L`, and test (a) can assert the job id on the command's own stdout and that the job record exists before the reading text appears in the log.",
+      "location": "Decision 2; Risks (last item); Demonstration for criterion 2 (a)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The launcher-kill test (b) would also pass on the old code, so its 'fails without' claim is wrong.",
+      "evidence": "The nested fake reader returns at once; there is no slow-reader knob for the binary's fake agents (the only slow or hang modes are in athena-agent's claude.rs:863-865 unit fixture). On the old code, `ask --yes` reads in the launcher, then `start_worker` prints `worker pid N · job J · log L` (main.rs:1052) and detaches `go`. The test waits for a `worker pid` line, kills the launcher's group, and the go worker survives and lands. Test (b) passes either way. Fix: Have test (b) wait for the line form only the new code prints (`· reading ·`, or with the record-first design, a job that is still Queued or Proposed when the line appears). Alternatively, drop the 'fails without' claim for (b) and rest criterion 2 on test (a).",
+      "location": "Demonstration for criterion 2, test (b) and its 'Fails without the behavior'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Early refusals that used to exit 1 at once now return exit 0, with the reason only in a log that no record points to.",
+      "evidence": "A paused line, the already-retried guard, the preflight and banned input (reading.rs:959, 1285-1320) run only in the worker, so the caller gets exit 0. Until a job exists, `worker_note` (state.rs:203) cannot show the reason, because the reading log is not named by any job. Fix: Run these checks in the launcher before detaching. They are model-free, and with the record-first design they belong to the queue and retry-queue step, so a refused request still exits 1 at once.",
+      "location": "Decision 4; Risks (first item)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan names the gap correctly, and the code bears it out: `commands::ask`/`retry` (commands.rs:22,28) and the AcceptProposal/ApproveWork arms (main.rs:1205,1211) do the whole reading in the caller's process. Only after the reading does `go_and_report` (main.rs:1062-1070) hand off to a detached worker. The dependents list is thorough. I checked it against tests/run_notice.rs (which always passes `--foreground`), detach.rs, retry.rs, the `worker_note` reader and drain.rs, and found no reader it omits. The design is unsound in one central way, though. The reading moves into a detached worker that records nothing until the reading ends. A worker killed mid-reading leaves no job, nothing to resume and nothing in `athena status`, and the launcher cannot print the job id that criterion 2 requires. Its rejection of minting the job id first rests on a wrong cost claim ('about 300 callers'). It also misses a path that already exists: `Athena::queue` (`ask --later`) records the request without calling a model, `go` on a Queued job reads it, and the drain resumes queued `cli` requests. Recording the request first and reusing the existing `start_worker` would print the job id at once and keep the job tracked and resumable. It would also remove the need for the new marker and the symlink. Test (b) would also pass on the old code. Verdict: revise."
+}
