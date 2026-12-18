@@ -6387,3 +6387,37 @@ should replace those estimates with its figures.
   athena-core queue_to_run` and `cargo test -p athena-cli --bin athena the_notices`. The new detach tests fail on the
   old code, where the reading ran in the caller. Not measured: how a worker reading behaves on a real reclaimed
   container, and the time a reading takes in a worker on a loaded host.
+
+## D206 · Hades is its own role with one cut per job, and Hestia no longer folds in its cleanup
+
+- **Status:** accepted for the design only: the role and its checks are not built. The design is
+  [`docs/design/hades.md`](design/hades.md).
+- **Case:** D129 folded Hades's cleanup into Hestia's sweep until evidence called for a separate role, with a trigger
+  for splitting it out. D203 then designed Hades with five cuts and left Hestia's design untouched, so the two
+  designs disagreed about who retires what: `docs/design/hestia.md` still had Hestia deleting branches, worktrees and
+  caches, and a split trigger. Sri's request of 15 December asks for a role that cuts, and Sri approved five cuts on
+  17 December.
+- **Decision:** Hades is a separate role that makes one cut per job, of one of three kinds: a check or sensor that
+  is unowned, never fires (counted against the full gate list) or is redundant, with overruled gates kept apart;
+  context that changes no outcome; and stuck work. Each cut carries its evidence and a short note on the owning
+  role's record. Hades never adds a check or context. Governance checks are cut only with Sri's approval. Closing a
+  request is a proposal to Sri, not a Hades action. Rollback and restart recovery are out of scope. Hestia reports
+  leftover branches, worktrees and caches and deletes nothing: `hestia.md` loses its fold-in, its split trigger and
+  its deletion allow-list job. Deletion of a job's build folder stays with `crates/athena-core/src/disk.rs`, and any
+  other deletion is an ordinary request that Sri approves. The rules are prose-only until the build plan of
+  `hades.md` section 11 lands. D204 (evidence first) and D203's queue order stand.
+- **Alternatives:**
+  - (a) Keep Hades folded into Hestia with the split trigger: rejected, a report that never gates would hide
+    retirement.
+  - (b) Hades gates work: rejected, that is the scope guard's role (D127).
+  - (c) Leave `hestia.md` as it was: rejected, two designs would disagree about who deletes.
+- **Tradeoff:** A second role adds a prompt and a budget once built, and nothing improves until the build plan jobs
+  land. The design costs two documents and keeps retirement reviewable one cut at a time.
+- **Reversal cost:** Low; restore the folded text of `hestia.md` and delete this entry and the links.
+- **Provenance:** Amends D129 (Hestia's fold-in and split trigger are withdrawn; the sweep stands) and amends D203
+  where it conflicts (Hades's first duty is one cut per job with evidence, and the five cuts become candidates of
+  `hades.md` section 5.4). Read: `docs/design/hestia.md`, `docs/design/hades.md`, D129, D203 and D204,
+  `crates/athena-core/src/gate_counts.rs`, `crates/athena-core/src/admission.rs`,
+  `crates/athena-core/src/reading/checks.rs` (`check_reading_acceptance`), `crates/athena-core/src/steward.rs`,
+  `crates/athena-core/src/disk.rs` and `crates/athena-core/src/manage.rs`. Number: the retried job was asked to add
+  D204, but D204 and D205 were already taken, so this entry is D206. Not measured: every relayed figure.
