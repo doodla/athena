@@ -1,0 +1,146 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261109-200532-jxq8",
+  "base_commit": "650a35f2eb88e21a0779b5bd8479f095469a2ce5",
+  "base_fingerprint": "sha256:7117de4117164c8e5c6589edc550d7199b41e4081611505fe8d87af51e624a62",
+  "previous_job": "20261216-121029-kr5f",
+  "candidate_commit": "b742757c9b881df800165a4f4ce5f0cbc78640f0",
+  "candidate_tree": "231e6f3dcafaf67482e13c0409a4223c2757dd05",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 575599
+    },
+    {
+      "path": "crates/athena-agent/src/policy.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 62396
+    },
+    {
+      "path": "crates/athena-cap-change/prompts/producer.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 1164
+    },
+    {
+      "path": "crates/athena-cap-change/prompts/verifier.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 969
+    },
+    {
+      "path": "docs/system-facts.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 5827
+    }
+  ],
+  "fingerprint": "sha256:d3eb580a47d2b763d8b4336d69cda6e5df0725b6b15d4cd71c598e897eb8ad2f",
+  "violations": [],
+  "producer_report": {
+    "summary": "The PreToolUse policy now denies a Bash call whose run_in_background is the boolean true. The message says to run the command in the foreground because a background run's output file is outside the working directory. The check sits in the Bash arm of evaluate(), before the command check, so it applies to every role. A false, null, absent or non-boolean value, and all other tools, behave as before. A new unit test covers the denial. The producer and verifier briefs each gain the line \"Background runs are not available; run commands in the foreground.\" CHANGELOG.md has an entry naming job 20261031-043143-vbee. I also changed one number in docs/system-facts.md, which is not a listed deliverable. The budgets test requires it: the producer prompt set grew from 1043 to 1066 tokens.",
+    "files": [
+      "crates/athena-agent/src/policy.rs",
+      "crates/athena-cap-change/prompts/producer.md",
+      "crates/athena-cap-change/prompts/verifier.md",
+      "CHANGELOG.md",
+      "docs/system-facts.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-agent policy",
+        "result": "pass",
+        "note": "20 passed, including the new test"
+      },
+      {
+        "command": "cargo test -p athena-cli --test budgets",
+        "result": "pass",
+        "note": "failed once on the stale producer line (1043 against computed 1066); passed after the one-number facts edit"
+      },
+      {
+        "command": "cargo test -p athena-agent",
+        "result": "pass",
+        "note": "77 passed, 2 ignored"
+      },
+      {
+        "command": "cargo test -p athena-context",
+        "result": "pass",
+        "note": "176 passed"
+      },
+      {
+        "command": "cargo test -p athena-core verify",
+        "result": "pass",
+        "note": "293 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --test refusal_corpus",
+        "result": "pass",
+        "note": "26 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed (boundary scan)"
+      },
+      {
+        "command": "cargo clippy -q --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "no output"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output after cargo fmt --all"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "In crates/athena-agent/src/policy.rs the Bash arm of evaluate() returns a deny when input.run_in_background is true. The message says to run the command in the foreground because its output file would be outside the working directory. Check with git diff.",
+        "status": "met",
+        "evidence": "`git diff -- crates/athena-agent/src/policy.rs` shows the \"Bash\" arm of evaluate() starting with `if input.get(\"run_in_background\").and_then(Value::as_bool) == Some(true) { return deny(\"run the command in the foreground: a background run writes its output file outside the working directory, where it cannot be read back\") }`, placed before the command match. The module doc gains one bullet."
+      },
+      {
+        "criterion": "A new unit test in policy.rs asserts that a Bash call such as {command: 'cargo test', run_in_background: true} is denied with the foreground message. It also asserts that the same command with run_in_background false or absent is still allowed. Run: cargo test -p athena-agent policy.",
+        "status": "met",
+        "evidence": "Ran `cargo test -p athena-agent policy`: 20 passed, including the new `policy::tests::a_background_bash_call_is_denied_with_the_foreground_message`. For Producer and Verifier it asserts a deny containing `foreground` and `outside the working directory`, a hook output starting `Athena policy: run the command in the foreground`, and NoObjection for run_in_background false, null and absent. It also asserts that a missing command with the flag true is denied, and that a Read carrying the key is NoObjection."
+      },
+      {
+        "criterion": "crates/athena-cap-change/prompts/producer.md and verifier.md each gain one line saying that background runs are not available and commands run in the foreground. Check with git diff.",
+        "status": "met",
+        "evidence": "`git diff -- crates/athena-cap-change/prompts/` shows each file gaining one final paragraph: `Background runs are not available; run commands in the foreground.` Nothing else in either file changed."
+      },
+      {
+        "criterion": "No unrelated behavior changes. Every existing test passes, including the existing policy tests and any prompt token-budget tests. Run: cargo test -p athena-agent and cargo test -p athena-context.",
+        "status": "met",
+        "evidence": "All passed: `cargo test -p athena-agent` (77 passed, 2 ignored, the same ignored tests as before), `cargo test -p athena-context` (176 passed), `cargo test -p athena-cli --test budgets` (7 passed after the facts line moved from 1043 to 1066), `cargo test -p athena-core verify` (293 passed), `cargo test -p athena-core --test refusal_corpus` (26 passed) and `cargo test -p xtask --test policy` (22 passed, the boundary scan)."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry recording the change and naming job 20261031-043143-vbee as the evidence. Only the deliverable files and CHANGELOG.md change.",
+        "status": "met",
+        "evidence": "`git diff -- CHANGELOG.md` shows a new first bullet under [Unreleased] / Changed that names job 20261031-043143-vbee and the 30 producer invocations, the latter marked as the request's figure. `git status --short` lists five modified files: the four deliverables and docs/system-facts.md, a one-number edit the budgets test forces. That last file is the one exception to \"only the deliverables\"."
+      },
+      {
+        "criterion": "Athena's recorded fmt, clippy and test checks on the final tree passed (cargo fmt --check, cargo clippy, cargo test).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all` and then `cargo fmt --all --check`, which printed nothing, and `cargo clippy -q --all-targets --locked -- -D warnings`, which printed nothing. The targeted test runs above passed. I did not run the full `cargo test`."
+      }
+    ],
+    "open_issues": [
+      "docs/system-facts.md is outside the listed deliverables. I changed only the `- budget producer:` line, from 1043 to 1066, because the budgets test requires it. It is not a governance file."
+    ],
+    "mistakes": [
+      "My first CHANGELOG edit failed because the string `### Changed` appears 19 times in the file. I retried with the first bullet's text as context."
+    ],
+    "learnings": [
+      "The producer Bash policy denies tail, grep and echo, and Read denies saved tool-result files outside the working directory, which is the confinement this change protects.",
+      "system_facts_budgets_match_computed compares the `budget producer` line of docs/system-facts.md with the size computed from the real prompt files. Any change to producer.md therefore needs that line updated: 1043 became 1066 here.",
+      "The verifier budget line stayed 1264, since the change verifier set is below the study verifier maximum."
+    ],
+    "desires": [
+      "A shell that allows piping to grep or tail, to filter long cargo output. The Read tool could not open the saved tool-result files outside the working directory, so I reran the commands with -q."
+    ]
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-152932-6mak",
+  "round": 3,
+  "at": "2026-12-17T16:42:06.523501526Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/tests/refusal_corpus.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/tests/refusal_corpus.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-data/src/records.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-data/src/records.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "Path segments count as separate terms, so one shared multi-segment path can keep an outcome on its own. That contradicts the plan's claim that a shared file name alone does not keep an outcome, and it lets a formatting-only reading of the same files pass.",
+      "evidence": "Decision 4: 'skills/review.md' gives the terms skills and review. Take an outcome such as '[content] skills/review.md has a Review section'. Its distinct terms are skill, review and section (n = 3, so ceil(3/2) = 2 are needed). A criterion like 'cargo fmt --check passes for skills/review.md' supplies skill and review, so the outcome counts as kept. With the 4-term fixture outcome 'skills/review.md describes the review steps', the path again gives 2 of 4. Case (h) uses README.md, which yields only one term after 'md' is dropped, so it never tests a multi-segment path. The observed failure was a formatting fix that came out of a skills request, which is exactly the shape where the formatting criterion names the skill files. Fix: Let a path-like token count as at most one matched term, for example the whole path or its file stem, or leave path segments out of the half-of-terms count unless a non-path term also matches. Add a refusing unit case: outcome 'skills/review.md describes the review steps' against the single criterion 'cargo fmt --check passes for skills/review.md'.",
+      "location": "Decision 4 (terms: path-like tokens also yield their segments) / Demonstration 4 case (h)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The Intervention fields listed for the readingless correction leave out `job`, yet the cli test asserts an Intervention 'naming the job', and `interventions_for` (gate/jobs.rs:91-108) selects on `i.job`.",
+      "evidence": "Decision 6 lists what, category, source and class_of_work. The existing branch sets `job: Some(job_id.clone())` (reading.rs:1399), and step 8 asserts an Intervention for the job. Fix: State `job: Some(<retry job id>)` and `why` in the Intervention the helper builds, matching reading.rs:1376-1402.",
+      "location": "Decision 6 / Step 3 (readingless_correction Intervention fields)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves the one major finding left from round 2. When `athena correct` is used on a retry job that has no stored reading, `correct` (reading.rs:1374, which currently writes a Correction only in the `latest_reading` branch) gets an `else` branch. That branch records the user's line as Correction n = 0 plus an Intervention. Later reads take the job's recorded corrections from the records through `with_retry_corrections`, and the cli test covers the path: double refusal, then `correct`, then a second `correct`. I checked that this record is safe:\n- `Correction` has no validate arm and no n ≥ 1 rule; the priority, hold and focus records have such rules, at records.rs:536/578/601.\n- Its path is `correction-{n}.json` (records.rs:1313).\n- The gate's score check (gate/jobs.rs:113-157) and the scorer's `corrected` set (athena-score lib.rs:414-418) key on reading numbers, and readings start at n + 1 = 1.\n- The only consumers are steward.rs:371, status.rs:1466 and retry.rs:72/850, and none breaks on n = 0.\n\nThe round-2 minors are also handled: root outcomes are now printed in the brief and every dropped outcome is named, 'ignore' and 'forget' are gone from the cue list, the run/tests.rs fixtures were read, and the seam reference is fixed. The named functions exist (`retried_job` retry.rs:201, `stopped_as_misread` :622, `earlier_jobs` :588, `JobRecords::class` store.rs:186, `read_once`'s `refusing_check` call reading.rs:737). The plan changes the brief label at its source, puts the check where every reading path goes through it, and gives the demonstrations real seams.\n\nOne soundness weakness remains. Splitting a path into segments lets a shared multi-segment path on its own reach the half-of-terms threshold. That contradicts the plan's claim that a shared file name alone does not keep an outcome. It errs toward accepting (false accepts), not refusing, so it is minor.\n\nAthena's two scope findings, refusal_corpus.rs and records.rs, are justified in the plan and are not repeated here."
+}

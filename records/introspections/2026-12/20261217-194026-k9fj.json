@@ -1,0 +1,44 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261217-194026-k9fj",
+  "at": "2026-12-17T19:40:26.584581255Z",
+  "trigger": "rejection",
+  "job": "20261109-152932-6mak",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "The job to keep the original request's goal when a retry is queued (\"try again on\") was rejected at the final verdict. One of 7 acceptance criteria was unmet: earlier tests keep passing, with Athena's recorded fmt, clippy and test checks passing on the final tree. The producer marked it met. It said fmt and clippy were clean and that `cargo test` passed every target except the existing, unmodified `a_failed_check_retries_from_the_base` (retry.rs:1184). That test saw 2 runs where 3 were expected. The producer said it passed in two solo runs of the retry target. It judged the failure to depend on the pre-verifier check being skipped for a busy build slot, so it left the failure to Athena's checks. The recorded test check failed on that same assertion, and the verifier gave one major finding. The failed check (the test run, which also noted an xtask test-shard that did not finish) is a check that ran, not a criterion. The failed test is not shown to be caused by the job's change.",
+  "failure_class": "20261017-075355-rwrh",
+  "new_class": false,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "A test that may be timing- or load-dependent (it counts runs and depends on a build slot being free) is a required check for every job, and Athena has no baseline or rerun to tell a flaky or pre-existing failure from one the job caused. The producer saw the failure once, ran only solo passes, and reasoned about the cause from memory instead of getting a recorded comparison. The verifier then had to reject on the failed check. The system lets one unexplained red test decide the whole job.",
+  "other_causes": [
+    "The producer ended its run with a known failing test and did not investigate or reproduce it under the full parallel run, and left it to Athena's checks.",
+    "The change touches retry behavior, so it may really alter the number of runs the existing test counts (2 vs 3) without the producer noticing."
+  ],
+  "open_hypotheses": [
+    "The test is flaky under load: it passed in two solo runs and failed in the full run, which fits a busy build slot.",
+    "The job's retry change really altered the run count, and the solo passes were misleading.",
+    "The failure may predate the job, but no baseline run on the base commit is given.",
+    "The unfinished xtask test-shard may have added load or been a separate failure."
+  ],
+  "contradictions": [
+    "The producer says the test passed in both solo runs of the retry target, but the recorded check saw 2 runs where 3 were expected.",
+    "The test is described as existing and unmodified, but the job changes retry behavior, so the job could be the cause."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "When the test check fails, Athena should automatically rerun the failed test on the job's tree and on the base commit before the verdict. It should record whether the test fails on the base, fails only under load, or fails only on the job's tree. Only a test that fails on the tree and passes on the base should count against the job. A test that fails inconsistently should be reported as flaky and sent to the retry flow. The producer should also be told to reproduce any failing existing test under the full parallel run before it ends.",
+  "proposed_request": "When a job's recorded test check fails, make Athena compare the failure with a baseline before the final verdict. Rerun each failed test, alone and in the full suite, on the job's final tree and on the base commit. Record one of three outcomes in the job record: \"fails on base\", \"intermittent\", or \"fails only on this job's tree\". Give the verifier that outcome. Reject the job for a failed test only when it fails on the job's tree and passes on the base. Show the producer the same check output before it ends. Acceptance: a test that fails only on the job's tree is still rejected, and a test that fails on the base or intermittently is reported with its outcome and does not by itself make every criterion unmet. A test covers each of the three outcomes. Investigate whether crates/athena-cli/tests/retry.rs a_failed_check_retries_from_the_base (2 runs seen, 3 expected) is intermittent under load, and if so make it deterministic.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.151994,
+    "input_tokens": 2,
+    "output_tokens": 1559
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

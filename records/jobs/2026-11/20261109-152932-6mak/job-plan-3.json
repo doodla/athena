@@ -1,0 +1,477 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261109-152932-6mak",
+  "round": 3,
+  "at": "2026-12-17T16:40:52.083964577Z",
+  "invocation_seq": 6,
+  "approach": "Fix at both ends. (1) Wording: `retry_cause_section` (crates/athena-context/src/briefs/reader.rs:81-96, label at :92) stops calling the proposal 'the starting point for this retry' and labels it a prevention to add on top of the original request, which stays the goal and deliverables. `earlier_attempt_section` (reader.rs:519-) gains one sentence for every retry (the earlier job's request is the retry's goal; each acceptance criterion it set stays unless a user correction drops it) and now PRINTS the original outcomes the retried job's own reading no longer lists (finding 3). Doc comments of `retry_introspection`/`retry_cause` (retry.rs:84-111), `Athena::retry` (reading.rs:1269-1279) and `commands::retry` carry the same label; commands.rs prints no proposal text. (2) Check: `earlier_attempt_with` (retry.rs:22-82) fills a new field `EarlierAttempt.original_outcomes` (final-reading criteria of the retried job plus those of its chain root, each job skipped when `stopped_as_misread`, retry.rs:622). A new step `check_original_request_kept(reading, attempt)` (one `step!` line after `check_prior_result_and_scope`, checks.rs:535) refuses a reading when an outcome has no match in the union of the reading's `acceptance_criteria`, unless a correction drops it. A correction drops it only with an explicit, non-negated drop cue and at least half of the outcome's terms after the cue in one sentence. Corrections come from `attempt.corrections`, from a new unprinted `EarlierAttempt.retry_corrections` (the retry job's own recorded corrections plus the live line given to `correct`). (3) Recording (finding 2): `correct` on a retry job that has no stored reading now writes the user's line as a Correction record with n = 0 plus its Intervention, so the exemption lives in the records and later reads (a second `correct`, `reread_after_configuration_change`, a retry of this job) find it. Tests: unit tests in reading.rs on fixtures shaped like job 20261108-041939-fqaz, five corpus cases, two cli tests (direct retry with double refusal then `correct` then a second `correct`; retry of a narrowed retry), and a declared-intended test for the 5% share.",
+  "decisions": [
+    {
+      "choice": "Add the rule as a new step `check_original_request_kept(reading, attempt)` in `refusing_check`, taking only the retried job's attempt, and keep crates/athena-core/tests/refusal_corpus.rs in the plan. Answers finding 1 (refusal_corpus.rs is not among the reading's deliverables).",
+      "reason": "`acceptance_check_names` (refusal_corpus.rs:3262-3272) reads every `step!(check_` line of `refusing_check`, and `every_acceptance_check_has_a_refusing_corpus_case` (:3292) fails for a step with no refusing corpus case; `no_check_bypasses_refusing_check` (:3719) forbids a call outside the step list (checks.rs:515-517 says a new check is one `step!` line). So any new check needs a corpus case, and the planner contract requires each input form of a refusal rule to map to a corpus case. The only design that needs no corpus edit is folding the rule into `check_prior_result_and_scope`, which receives `continued_jobs(..)` (topics.rs:512-526), a mix of the retried job and followed-up jobs: a follow-up has a new goal and may drop the followed job's criteria, so the rule would wrongly refuse follow-ups, and its doc and changelog phrases are pinned by `prior_result_refusal_is_declared_intended` (reading.rs:4776). The corpus edit is test data only (one form, five cases); it is listed in files with this reason.",
+      "rejected": [
+        {
+          "option": "Fold the check into `check_prior_result_and_scope`",
+          "why": "It cannot tell a retry from a follow-up, so it would refuse legitimate follow-up readings; no corpus edit would be saved at the price of a wrong rule."
+        },
+        {
+          "option": "Call the check directly from `read_once` after `refusing_check`",
+          "why": "checks.rs:516 and `no_check_bypasses_refusing_check` forbid it; `athena check-reading` and the replay would not see it."
+        },
+        {
+          "option": "Ask the user to add refusal_corpus.rs to the deliverables first",
+          "why": "Not needed: the code settles that the file must change; the plan states why."
+        }
+      ]
+    },
+    {
+      "choice": "Carry the outcomes in a new field `EarlierAttempt.original_outcomes: Vec<String>` (each `[kind] text`), built in `earlier_attempt_with` from the retried job's final-reading criteria plus the chain root's (`earlier_jobs(..).last()`, retry.rs:66-67), skipping any of those two jobs that `stopped_as_misread`. The brief prints the entries not already in `reading_criteria` under 'Acceptance criteria of the original request that the earlier job's own reading no longer lists (this retry keeps each one unless a user correction drops it):'; the refusal names every dropped outcome (each cut at 160 characters, no cap). Answers finding 3.",
+      "reason": "Finding 3: `earlier_attempt_section` printed only `attempt.reading_criteria`, the retried job's own (narrowed) criteria (reader.rs:541-547), so a reader following the brief of a retry of a narrowed retry kept those and was refused for root outcomes it was never shown. Printing the missing ones removes that gap, and naming all dropped outcomes (not 5) lets the one re-read (`read_for`, reading.rs:545-578) see them all. A direct retry has original_outcomes equal to reading_criteria, so its brief gains nothing. Misread skip: `read_again_after_misread` (run/pin.rs:161-205, call at :188) calls `self.retry(stopped.job, ui)`, the same path; the critic stopped that job because its reading misread the request, so its criteria must not bind the re-read; with an empty list the check returns Ok at once. Both jobs named in the request are narrowed retries; `attempt.request` is already the chain root's text (retry.rs:66-76), so adding the root's final criteria makes 'try again on 20261108-041939-fqaz' keep the skills outcome of 20261108-023649-67f6. Documented meaning of the existing `reading_criteria`: 'The final reading's acceptance criteria, each as `[kind] text`' (reader.rs:52-53), printed in the brief; it cannot hold the root's criteria or leave a misread job's out, so a new field is planned.",
+      "rejected": [
+        {
+          "option": "Reuse `reading_criteria` as the outcomes",
+          "why": "Its meaning is the retried job's own final criteria; changing it changes the brief and cannot skip a misread job."
+        },
+        {
+          "option": "Cap the refusal at 5 outcomes and print nothing new",
+          "why": "The reader would be refused for outcomes it was never shown (finding 3)."
+        },
+        {
+          "option": "Leave retries of retries to a follow-up",
+          "why": "Both observed failures were narrowed retries; the next 'try again on' of either would repeat the failure."
+        },
+        {
+          "option": "Decide the misread skip inside the check from the reason text",
+          "why": "The check has no records; `stopped_as_misread` (retry.rs:622-631) reads stored fields and is the one place that decides it."
+        }
+      ]
+    },
+    {
+      "choice": "Outcomes are kept only by the reading's `acceptance_criteria` texts; `out_of_scope`, deliverables, summary and assumptions never keep an outcome. This differs from the accepted reading's assumption that an out_of_scope item matches.",
+      "reason": "Job 20261108-041939-fqaz wrote 'its skill work is dropped and not retried here', an out_of_scope or summary statement. If that kept the outcome, the check would not stop the failure it exists for. Criterion 3 also speaks only of the reading's criteria. A legitimate drop goes through a user correction.",
+      "rejected": [
+        {
+          "option": "An out_of_scope item that names the outcome counts as keeping it",
+          "why": "A reader could pass the check by listing the dropped work as out of scope, the observed failure."
+        }
+      ]
+    },
+    {
+      "choice": "Matching is conservative text overlap. `terms(text)`: lowercase; split on non-alphanumerics (a path-like token, per `is_path_like` at checks.rs:832, also yields its segments, so 'skills/review.md' gives skills and review); keep words of 4+ letters minus a short stop list; stem by dropping one trailing 's' (when the word has more than 4 letters and does not end in 'ss') and then one trailing 'e' (when more than 4 letters remain), so passes/pass, describes/describe, sections/section agree. An outcome is kept when at least ceil(n/2) of its n distinct terms occur in the union of terms of all the reading's criteria. An outcome with no terms counts as kept.",
+      "reason": "A refusal costs one extra reader call (`read_for` re-reads once, reading.rs:545-578), so a false refusal is cheap but not free. The union with a half threshold keeps a reworded criterion and still refuses a different topic. A shared file name alone does not keep an outcome: 'README.md has a Usage section' stays dropped when only 'README.md ends with a greeting line' is present (terms readm/usage/section against readm/end/greeting/line: 1 of 3 < 2).",
+      "rejected": [
+        {
+          "option": "Any shared path token keeps the outcome",
+          "why": "Two outcomes on one file would count as one; job fqaz shaped that way."
+        },
+        {
+          "option": "Semantic or model matching",
+          "why": "Out of scope in the brief; the check makes no model call."
+        }
+      ]
+    },
+    {
+      "choice": "A correction drops an outcome only when one sentence (split on . ; ! ? and newlines) holds a drop cue, the cue is not negated (previous word not/never/without, or ending n't), and at least ceil(n/2) of the outcome's terms occur AFTER the cue in that sentence. Cues: drop, skip, leave out, leave it out, not needed, no longer, out of scope. 'ignore' and 'forget' are removed (finding 4); 'only', 'do not', 'instead' and 'remove' are not cues either. Sources: `attempt.corrections` and `attempt.retry_corrections`.",
+      "reason": "Finding 4: 'ignore the clippy warnings in skills/review.md' states a constraint, yet would carry a cue and the outcome's terms, so ignore and forget are dropped from the list, and a corpus case (e) and a unit case pin it. Requiring the terms after the cue is the tightest text-only form: 'drop <the outcome's words>'. Residual false exemption ('skip the clippy warnings in skills/review.md') is named as a limit. Documented meaning of `EarlierAttempt.corrections`: 'The corrections and answers the user gave to the job's readings, oldest first.' (reader.rs:62); it is chain-wide (retry.rs:64-79) and criterion 3 names it, so it is the right source for the chain root's outcomes, whose drop the user recorded on an intermediate job. The strict cue closes the gap that a constraint ('only touch skills/x.md; do not change README') exempts nothing. The refusal text tells the user to write a line with `drop` that quotes the outcome; a short line such as 'drop the skills work' that shares fewer than half of a long outcome's terms does not exempt it (cost: one more line; safe direction).",
+      "rejected": [
+        {
+          "option": "Keep ignore and forget",
+          "why": "They state constraints about warnings or errors as often as they drop work (finding 4)."
+        },
+        {
+          "option": "Broad cue list (only, do not, instead, remove)",
+          "why": "These words appear in most constraint corrections and would exempt the observed formatting-only reading."
+        },
+        {
+          "option": "Count only corrections made after the retried job's final reading",
+          "why": "After a job is dispatched no later correction exists (`correct` needs a proposed or declined job, reading.rs:1350-1357), and the drops of a chain root's outcomes sit in intermediate jobs' corrections."
+        }
+      ]
+    },
+    {
+      "choice": "Record the user's line whenever `correct` uses it, including a retry job with no stored reading (finding 2). In `correct`, the branch `if let Some(previous) = job.latest_reading()` (reading.rs:1374) gets an `else` that calls a new helper `readingless_correction(records, job, request_text, line)` (retry.rs). When the request is 'try again on <job>' (`retried_job`, retry.rs:201), the retried job's class is known (`JobRecords::class`, store.rs:186) and the job holds no Correction with n = 0, the helper returns a `Correction { n: 0, kind: Correction, text: line, intervention: id }` and an `Intervention { what: 'Corrected the retry of job <X> before it had a reading: <line>', category: CorrectedOutput, source: Observed, class_of_work: retried job's class }`. `correct` writes both and sets `intervention_id`, so the trailer and `introspect_intervention` run as in the reading branch. The live line is also pushed to `attempt.retry_corrections` for the current read. When nothing is recorded (n = 0 already taken, class unknown), `correct` prints a `ui.line` note that the line was used for this read only.",
+      "reason": "Read: `Correction` has no `validate` arm (records.rs:1226-1273 lists the validated kinds), its path is `<job>/correction-<n>.json` (records.rs:1313), the gate checks append-only (content.rs:54, gate/lib.rs:101), valid records, and the job's score against the recomputed score (gate/jobs.rs:113-157), and nothing in athena-gate reads `Correction.intervention` (grep of crates/athena-gate/src). Consumers tolerate n = 0: the scorer builds `corrected` from `c.n` (athena-score/src/lib.rs:414) and only readings with that n are affected, none has n = 0 (readings start at 1: reading.rs:1228, 1443); `reread_changed_scope` compares with `previous.n` (steward.rs:371); `correct` maps by n (reading.rs:1419-1431); status prints 'reading 0: <text>' (status.rs:1463-1466, cosmetic). `event_of_intervention` reads only the intervention record (introspect.rs:1709-1733), so introspection needs no reading. Two of the critic's routes are then covered by records: `reread_after_configuration_change` (run/pin.rs:212-264) passes `None` corrections in `history` but `read_once` reads `records.jobs.get(job).corrections` (loaded at head), and a later `correct` re-reads with the recorded line. A second readingless line collides with `correction-0.json` (append-only), so it is live only and the note says so. Documented meaning of `Correction.n`: 'The reading this line corrects.' (records.rs:508): n = 0 extends it to 'no reading was stored yet'; the plan updates that one doc line (comment only) instead of adding a field or a record version.",
+      "rejected": [
+        {
+          "option": "Keep the line on the in-memory attempt only and list it as a limit (the previous plan)",
+          "why": "The stored reading would then drop an outcome with nothing in the records to show why, and later reads would refuse it again (finding 2)."
+        },
+        {
+          "option": "Tie the Correction to the reading it produced (n = n + 1)",
+          "why": "The scorer treats a corrected reading as not accepted (athena-score/src/lib.rs:417-418), so the accepted reading would be mis-scored, and the line would claim to correct a reading it did not correct."
+        },
+        {
+          "option": "A new record kind or a field on Correction",
+          "why": "Needs a schema change and version for one rare path; n = 0 is valid under every consumer I read."
+        },
+        {
+          "option": "Bail when `correction-0.json` exists",
+          "why": "Blocks the user; a note and a live line keep the command working."
+        }
+      ]
+    },
+    {
+      "choice": "`read_once` supplies the recorded corrections, `correct` supplies the live line. In `read_once` (reading.rs:737) the attempt passed to `refusing_check` is `with_retry_corrections(a, records, job)`, a clone whose `retry_corrections` hold the texts of `records.jobs.get(job).corrections` (none when the job has no records yet); the brief still gets the original attempt. In `correct` (reading.rs:1434-1435) the attempt is made mutable and `line` is pushed to `retry_corrections`.",
+      "reason": "`first_reading`, `correct` and `reread_after_configuration_change` all reach `read_once` through `read_for` and only the attempt reaches `refusing_check`, so a field on the attempt leaves every `refusing_check` and `read_for` signature (tens of test callers) unchanged. The records loaded by `correct` do not yet hold the new line, hence the live push.",
+      "rejected": [
+        {
+          "option": "Change the signature of `refusing_check` or `read_for`",
+          "why": "Tens of callers in tests and the corpus."
+        },
+        {
+          "option": "Read only `attempt.corrections` and the records",
+          "why": "The retry job's own corrections are not in `attempt.corrections` (it is built from the retried job), and the line just given is not yet in the records."
+        }
+      ]
+    },
+    {
+      "choice": "The wording lives in Rust brief code and doc comments. READING_RULES and every prompt file are unchanged. README.md:66, README.md:81 and the `retry` help at crates/athena-cli/src/main.rs:53-54 are left as they are.",
+      "reason": "The reader prompt set is 1998 of 2000 tokens (docs/system-facts.md), so no prompt line can be added. The test at briefs.rs:4873-4887 names the checks that need a rule line and does not include every `step!`. A grep of .rs/.md/.toml/.txt files finds the old label only at reader.rs:92. README and help list what the record holds and claim nothing about scope.",
+      "rejected": [
+        {
+          "option": "Relabel README and the help text",
+          "why": "They state no scope claim and are outside the deliverables."
+        },
+        {
+          "option": "Edit READING_RULES or the reader prompt",
+          "why": "No budget headroom; the rules table is pinned at 15 lines of at most 220 bytes (briefs.rs:4855-4888)."
+        }
+      ]
+    },
+    {
+      "choice": "Input forms the rule handles, each mapped to a corpus case (the corpus has no 'try again on' case today; grep of refusal_corpus.rs finds none). Add the form `try-again-on-job` (INPUT_FORMS 77 to 78, refusal_corpus.rs:96) and five cases in `request_citing_cases` (refusal_corpus.rs:2277) with request 'try again on 20261030-060751-5389', built with `case(..)` and `earlier(RETRIED_JOB, ..)` (:288): (a) formatting-only reading -> `try-again-on-reading-drops-an-original-outcome`, Refuse('check_original_request_kept'); (b) reading with both outcomes -> `try-again-on-reading-keeps-every-original-outcome`, Accept; (c) formatting-only reading with `attempt.corrections` 'Drop the skills review work, only fix formatting.' -> `try-again-on-outcome-dropped-by-a-correction`, Accept; (d) formatting-only reading with 'Only touch skills/review.md; do not change README.' -> `try-again-on-constraint-correction-is-not-a-drop`, Refuse; (e) formatting-only reading with 'Ignore the clippy warnings in skills/review.md.' -> `try-again-on-ignore-correction-is-not-a-drop`, Refuse. Existing cases stay: `follow-up-on-a-job-the-reading-ignores` (:2293, no attempt), `retry-complaint-reading-names-the-job` (:2310), `retry-complaint-reading-omits-the-job` (:2327): `earlier()` leaves `original_outcomes` empty, so the new step skips them.",
+      "reason": "Forms the hand-built corpus attempts cannot reach are covered by unit tests in reading.rs that call the production `earlier_attempt` on records: misread job's retry (accepted with criteria dropped), chain retry of a narrowed retry (root outcome kept or refused), out_of_scope-only drop (refused), negated drop (refused), 'drop the skills work' sharing too few terms (refused), a correction recorded on the retry job's own record (accepted), follow-up prior (never checked), retry with no stored reading (accepted). The producer runs `cargo test -p athena-core --test refusal_corpus`; I cannot run it and cite only case ids I read.",
+      "rejected": [
+        {
+          "option": "Add only one refusing corpus case",
+          "why": "The accepted forms (b), (c) guard against refusing a covered or corrected reading; (d) and (e) pin the strict cue list."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow, one line each. (1) Accepted: `refusing_check` returns None, `read_once` returns Ok(reading) (reading.rs:744) and `first_reading`/`correct`/`reread_after_configuration_change` store it unchanged. (2) First refusal: Some(('check_original_request_kept', e)) becomes Err((rule, text)) (:745), then `ReadError::Refused` (:776); the invocation record carries `ReadingRefusal{rule, text}` (:769-775); `read_for` (:542-578) reads once more with the text. (3) Second refusal: no reading, the text as the error; `first_reading` stores the invocation and no reading and sets `Proposal.reader_error` (reading.rs:1259-1266); the job is Proposed (store.rs:157-159); the drain read (drain.rs:5121-5136) drops the table row and reports the error without running; the next reader is `athena correct`. (4) Reader error or no output: returned before the check (reading.rs:699-714), unchanged. (5) Interrupt: impossible in the check (pure, no file or process); `commit_records` is unchanged. (6) No attempt, empty `original_outcomes` (misread job, no stored reading), no capability, or a question reading: the step returns Ok at once, as checks.rs:34-36 does for `check_prior_result_and_scope`. (7) `correct` on a retry job with no reading: Correction n = 0 and Intervention written with the new reading under n + 1 (new), then `introspect_intervention` (reading.rs:1469-1471) as for a reading job; n = 0 already taken or class unknown: nothing recorded, note printed, line live for this read. (8) `correct` on a job with readings: unchanged writes (reading.rs:1374-1416), same live line on the attempt. (9) Commit refused by the gate: `commit_records_in` returns the gate error (commits.rs:255-276), as for any record; the new records pass append-only, valid-record and score checks per the first decision of this group.",
+      "reason": "The change adds one early-return refusal inside the existing read flow and one record write in an existing branch of `correct`. No stage or state is added; every exit is one that other checks and the existing correction record already use.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "purpose": "Relabel the doc comments of `retry_introspection` and `retry_cause` (a prevention to add, not a replacement). In `earlier_attempt_with` set `original_outcomes` (retried job's and chain root's final criteria as `[kind] text`, redacted in one `redact_all` pass, deduplicated, each job skipped when `stopped_as_misread`) through a small helper. Set both new fields empty in the literal at :857. Add `pub(super) fn with_retry_corrections(&EarlierAttempt, &Records, &JobId) -> EarlierAttempt` and `pub(super) fn readingless_correction(&Records, &JobRecords, &str, &str) -> Option<(Correction, Intervention)>`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "action": "modify",
+      "purpose": "Add `check_original_request_kept(reading, attempt)` with its helpers (`terms`, union match, drop-cue sentences with negation guard and terms-after-cue rule), the doc comment (root cause, 'This check refuses more readings; the higher refusal rate is intended', 'expected 5% of newly refused readings', replay note) and one `step!(check_original_request_kept(reading, attempt))` line after `check_prior_result_and_scope` in `refusing_check`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "purpose": "Replace 'Proposed next request, the starting point for this retry' (:92) with the prevention-to-add label. Add the generic retry sentence and the printed list of original outcomes missing from `reading_criteria` to `earlier_attempt_section`. Add `pub original_outcomes: Vec<String>` and `pub retry_corrections: Vec<String>` to `EarlierAttempt` with doc comments (the second is never printed).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "`read_once`: pass the check a clone of the attempt built by `with_retry_corrections`. `correct`: make the attempt mutable and push the redacted line to `retry_corrections`; add the `else` branch that writes the readingless Correction n = 0 and Intervention through `readingless_correction`, or prints the note. Relabel the `Athena::retry` doc comment. Add the unit tests (names containing 'original_outcome') and `original_request_refusal_is_declared_intended`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "Doc comment on `retry` stating the label. No behavior change: the file carries no proposal text.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Add the two cli tests (direct retry with double refusal, `correct`, second `correct`, covered scenario and brief label assertions; retry of a narrowed retry with the printed root outcome).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "purpose": "Not in the brief's deliverables but required: `every_acceptance_check_has_a_refusing_corpus_case` (:3292) fails for a new `step!` with no refusing case, and the planner contract maps each input form to a case. Add the form `try-again-on-job` (INPUT_FORMS 77 to 78) and five cases (test data only).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "purpose": "Doc comment only on `Correction.n` (:508): 'The reading this line corrects; 0 when the line was given before any reading was stored.' Not in the brief's deliverables; needed because the plan reuses the field with n = 0 and the rules say to state a changed meaning.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One item under `## [Unreleased]` (Added): request, root cause, fix, declared 'expected 5% of newly refused readings', limits, tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read the style to match: checks.rs:20-60 (doc pattern of `check_prior_result_and_scope`), :150-176 (`names_path_token`), :832-838 (`is_path_like`); reading.rs:1624-1680 (`closed_job`, `records_of_jobs`, `misread_stop`), :4219-4300 (`scoped_reading`, `prior`), :4776-4800 (`prior_result_refusal_is_declared_intended`); refusal_corpus.rs:96-110, 261-296, 2277-2344, 3262-3310; tests/retry.rs:43-111 and :560-575; commands.rs:20-40; records.rs:503-515.",
+    "In reader.rs add `pub original_outcomes: Vec<String>` and `pub retry_corrections: Vec<String>` to `EarlierAttempt` (documented; the second is never printed, the first prints only entries missing from `reading_criteria`). Change the label in `retry_cause_section` to: 'Proposed next request, a prevention to add on top of the original request (the earlier job's request above stays the goal and deliverables), not a replacement for it:'. In `earlier_attempt_section` add, for every retry, one sentence that the earlier job's request is this retry's goal and deliverables and each acceptance criterion it set stays unless a user correction drops it (it must not contain 'Prevention' or 'Proposed next request'), and print the original outcomes missing from `reading_criteria` under the heading of decision 2, outside the `reading_summary` guard.",
+    "In retry.rs set both new fields to `Vec::new()` in the literal at :857. In `earlier_attempt_with`, after the chain handling (:63-79), set `attempt.original_outcomes` from the retried job and, when `earlier.last()` is a different job, from that root: for each job that is not `stopped_as_misread`, its `latest_reading()` criteria as `[kind] text`, redacted in one `redact_all` pass, deduplicated. Add `with_retry_corrections` (clone with `retry_corrections` = texts of `records.jobs.get(job).corrections`, none when absent) and `readingless_correction` (None unless `retried_job(records, request)` is Some, that job's `class()` is Some and `job.corrections` holds no n = 0; otherwise a `Correction` n = 0 kind Correction and an `Intervention` as in decision 6, with a fresh `RecordId`). Relabel the doc comments of `retry_introspection` and `retry_cause`.",
+    "In checks.rs add `check_original_request_kept(reading: &Reading, attempt: Option<&EarlierAttempt>) -> Result<()>`. It returns Ok when `attempt` is None, `original_outcomes` is empty, `reading.capability` is None, or `reading.question` is set. It strips the `[kind] ` prefix, computes terms and stems (decision 4), keeps an outcome when ceil(n/2) of its terms occur in the union of the reading's acceptance-criteria terms, and otherwise looks for a dropping correction in `attempt.corrections` and `attempt.retry_corrections` (decision 5: cue list without ignore and forget, non-negated, terms after the cue in one sentence). The error reads 'the reading was refused because its acceptance criteria drop an outcome of the original request of job <id>: \"<outcome>\"; ...' naming every dropped outcome (each cut at 160 characters), says the introspection's proposed request is a prevention to add on top of the original request and not a replacement, and says to add a criterion for each outcome or have the user correct the reading with a line that says `drop` and quotes the outcome. Add the doc comment (root cause, 'This check refuses more readings; the higher refusal rate is intended', 'expected 5% of newly refused readings', replay note as at checks.rs:28-32). Add `step!(check_original_request_kept(reading, attempt))` right after the `check_prior_result_and_scope` step in `refusing_check`. Do not edit `check_reading_acceptance`.",
+    "In reading.rs `read_once` build `let checked = attempt.map(|a| with_retry_corrections(a, records, job));` and pass `checked.as_ref()` to `refusing_check`; the brief keeps the original `attempt`. In `correct` make the attempt mutable and push `line.clone()` to its `retry_corrections` before `read_for`; add the `else` to `if let Some(previous) = job.latest_reading()` (reading.rs:1374): when `readingless_correction(..)` returns records, push both `NewFile::record`s and set `intervention_id`; otherwise, when the request is a retry, `ui.line` a note that the line was used for this read only and not stored. Relabel the `Athena::retry` doc comment. Keep the edits to a few lines each.",
+    "In records.rs change only the doc comment of `Correction.n` (:508). In refusal_corpus.rs add the form `try-again-on-job` (INPUT_FORMS 77 to 78) and the five cases of decision 8, setting `original_outcomes` (a skills criterion and a formatting criterion) and the reading's criteria; (c), (d), (e) set `attempt.corrections`.",
+    "Add the unit tests (a)-(m) of demonstration 4 in the reading.rs test module, each short; for (j), (k), (l), (m) build records with `closed_job`/`records_of_jobs` and add a stored reading via `scoped_reading` where needed. Add `original_request_refusal_is_declared_intended`.",
+    "Add the two cli tests in tests/retry.rs with the existing `Model`, `Scenario` and `answer`: a test-local script wraps `model.script(scenario.script())` and rewrites only Reader output (full reading without '# Earlier attempt' in the brief, narrow reading with it, a flag switches to both), through `common::reading` and `common::naming_earlier_jobs`. Test 1: original reading 'README.md ends with a greeting line' + 'README.md has a Usage section', original rejected and introspected with a formatting-only `proposed_request`; `athena.retry` returns no reading and a `reader_error` naming the Usage criterion; assert `last_brief()` holds 'prevention to add on top of the original request' and not 'the starting point for this retry'; `correct(job, 'drop the README.md usage section', ..)` is accepted; `Records::load` shows `correction-0` with that text and an Intervention for the job; a second `correct` with an unrelated line is accepted; second scenario with both outcomes is accepted with no correction. Test 2: chain J1 -> J2 (narrow, through a correction) -> 'try again on J2': the brief holds the heading and the Usage outcome, the narrow reading is accepted through J2's recorded correction, and a reading on another topic is refused.",
+    "Add the doc comment to `commands::retry`. Add the CHANGELOG item under `## [Unreleased]` with the phrases `original_request_refusal_is_declared_intended` looks for and the limits listed in demonstration 7.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli --test retry` and `cargo test -p athena-context`. If an existing fixture's retry reading differs in criteria from its original's, align the fixture and never loosen the check."
+  ],
+  "risks": [
+    {
+      "risk": "False refusals: a reader that rewords an original criterion in different words, or a user whose drop line shares fewer than half of a long outcome's terms, stays refused; after a second refusal the job has no reading until the user corrects it.",
+      "mitigation": "Union plus half-of-terms with stemming is permissive for rewording. The refusal text quotes each dropped outcome in full, so the reader can copy it and the user can quote it. The brief now shows the original outcomes the retried job's own reading omits. The declared share is 5%, an estimate; the replay cannot measure it (it passes no earlier attempts, replay.rs:51). A shared file name alone does not keep an outcome, so criteria on one file are told apart."
+    },
+    {
+      "risk": "A correction using 'skip' or 'drop' about a constraint ('skip the clippy warnings in skills/review.md') can still exempt an outcome that shares enough terms after the cue.",
+      "mitigation": "ignore and forget are removed, terms must follow the cue in one non-negated sentence, and cases (g) and (e) pin the constraint forms; the residue is named in the CHANGELOG limits. A false exemption needs an explicit drop word from the user, which is the intent the request names."
+    },
+    {
+      "risk": "A second readingless line collides with `correction-0.json` (records are append-only, content.rs:54), so it is live for that read only and a later read from the records can refuse the reading again.",
+      "mitigation": "`correct` prints a note when it cannot record the line, the first line stays recorded and effective, and the user can repeat the drop on the next `correct` once a reading exists (it is then stored as correction-<n>). Named in the CHANGELOG limits. Rare: it needs two further refusals after a user line."
+    },
+    {
+      "risk": "The new Correction n = 0 and Intervention records could be refused by the gate or break a consumer I did not read.",
+      "mitigation": "I read the validators (records.rs:1226-1273), the gate's record checks (content.rs, jobs.rs:113-157) and every `.corrections` consumer (scoring.rs:171, steward.rs:371, status.rs:1463, retry.rs:72/850). The cli test runs the real `commit_records` gate on both records and reloads them, so a refusal shows as a failing test; if the gate refuses, the producer reports it as blocked rather than dropping the record."
+    },
+    {
+      "risk": "Existing integration tests with scripted readers whose retry criteria differ from the original's become newly refused.",
+      "mitigation": "The run/tests.rs fixtures and the cli harness were read (dependents): none drops a criterion. scope_guard.rs, run/mod.rs, run_pin_tests.rs and lifecycle.rs call sites were not read one by one; `cargo test --locked` runs them and any fixture is aligned, never the check loosened."
+    },
+    {
+      "risk": "reading.rs is a very large file near its function-length limit.",
+      "mitigation": "`correct` is 140 lines of 200; the edits are a dozen lines, logic lives in checks.rs and retry.rs, tests are short; `reading_rs_functions_stay_under_the_function_limit` runs in `cargo test --locked`."
+    },
+    {
+      "risk": "The cli fixtures may not reach the rejected state, because the scenario's verifier may expect fixed criteria for the original reading.",
+      "mitigation": "The producer runs `cargo test -p athena-cli --test retry` and adjusts only the fixture's criteria (README.md only, so `check_reading_references` finds every path at base); the retry reading of the test is what the check judges."
+    },
+    {
+      "risk": "Outcomes use only the retried job and the chain root; a middle job's own criteria are not enforced, and a root missing from the records yields only the retried job's criteria.",
+      "mitigation": "The root is the source of the original request (`attempt.request`, retry.rs:66-76); a middle job's criteria are by construction a rewording or narrowing of it. Noted in the CHANGELOG limits."
+    },
+    {
+      "risk": "The brief wording differs from the accepted reading in two places: out_of_scope never keeps an outcome, and corrections need a strict cue.",
+      "mitigation": "Both are decisions with the observed failure as the reason; the user can drop work through a correction."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "refusing_check step list (new step) and the attempt it receives",
+      "dependent": "crates/athena-core/src/reading.rs:737 `read_once` (calls `refusing_check`; reached from `read_for` :539/:550, which `first_reading` :1221, `correct` :1436 and `reread_after_configuration_change` run/pin.rs:230 call)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry original_outcome and cargo test -p athena-core original_outcome (unit cases (j)-(m) cover first-reading, correct and re-read shaped attempts)",
+      "reason": null
+    },
+    {
+      "name": "refusing_check step list (new step)",
+      "dependent": "crates/athena-core/src/reading/checks.rs:493 `check_reading_acceptance`, crates/athena-core/src/reading/replay.rs:55 `check_reading_text` and its callers crates/athena-cli/src/main.rs:767, crates/athena-core/src/steward.rs:427, crates/athena-cli/tests/drain.rs:5263",
+      "kind": "code",
+      "test": null,
+      "reason": "All pass `attempt = None`, so the new step returns Ok at once. The replay passes no earlier attempts (replay.rs:51), so it neither refuses nor measures the new rule; criterion 6 declares the share as an expectation."
+    },
+    {
+      "name": "check names and input forms listed in the corpus",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs: `every_acceptance_check_has_a_refusing_corpus_case` (3292), `no_check_bypasses_refusing_check` (3719), `corpus_covers_the_listed_input_forms`, `corpus_cases_get_the_expected_outcome` (3168), `the_wrapper_agrees_with_refusing_check_on_every_case` (3188)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus after plan step 6 adds the form `try-again-on-job` (INPUT_FORMS 77 to 78) and five cases",
+      "reason": null
+    },
+    {
+      "name": "refusing_check order and names",
+      "dependent": "crates/athena-core/src/reading.rs:5340-5370 `the_reader_delivery_rule_matches_the_checks_that_enforce_it` and the other `refusing_check(&..)` callers in reading.rs tests",
+      "kind": "code",
+      "test": null,
+      "reason": "They pass `attempt = None`, so the new step (after `check_prior_result_and_scope`, before `check_criteria_evidence`) skips and the first refusing check stays what each test expects."
+    },
+    {
+      "name": "reader brief wording and printed outcomes",
+      "dependent": "crates/athena-context/src/briefs/reader.rs `retry_cause_section` (:81-96) and `earlier_attempt_section` (:519-); tests crates/athena-cli/tests/retry.rs:196-209 and 568-572; crates/athena-context/src/briefs.rs:5523-5760",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry and cargo test -p athena-context",
+      "reason": null
+    },
+    {
+      "name": "reader prompt set and rules table",
+      "dependent": "crates/athena-context/src/briefs.rs:4855-4888 `the_reader_brief_names_each_reading_rule_in_one_short_line` (fixed list of checks needing a rule; READING_RULES = 15) and crates/athena-cli/tests/budgets.rs (`system_facts_budgets_match_computed`; reader 1998 of 2000)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "No prompt file or READING_RULES line changes. The test names its checks by hand and does not include every `step!`, so the new check needs no rule line. The new wording is in Rust brief code, outside the always-loaded set."
+    },
+    {
+      "name": "the automatic re-read of a job the critic stopped as a misread",
+      "dependent": "crates/athena-core/src/run/pin.rs:161-205 `read_again_after_misread` (calls `self.retry` at :188; reached from run/mod.rs:470) with `stopped_as_misread` (retry.rs:622) and `earlier_misread` (retry.rs:636, used at run/mod.rs:1480); run/tests.rs misread tests (2414-2760)",
+      "kind": "code",
+      "test": "New unit case (j) in reading.rs; existing cargo test -p athena-core run::tests",
+      "reason": null
+    },
+    {
+      "name": "a refused retry read in the drain",
+      "dependent": "crates/athena-cli/src/drain.rs:5103-5136 `read` with `ReadOf::Retry` (calls `self.athena.retry` at :5115)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain (existing); the new cli retry test asserts the `reader_error` text",
+      "reason": "A twice-refused retry reading returns Ok(Proposal) with `reader_error` set and no reading (reading.rs:1259-1266); the drain removes the table row and reports it as for any refused reading (:5129-5140). No drain code changes."
+    },
+    {
+      "name": "readings of retries in existing tests (finding 5)",
+      "dependent": "crates/athena-core/src/run/tests.rs fixtures: `base_script` (225-249), `naming_the_retried_job` (2295-2316), `script_editing` (3933-3960), the limit script (5415-5444), `with_behavior_criteria` (6550-6566), `run_hard_mode_job_citing` (11006-11034); other callers of `Athena::retry`: run/mod.rs:3188 and :3253, run_pin_tests.rs, scope_guard.rs:1938-2512, crates/athena-cli/tests/lifecycle.rs, job_plan.rs, tests/drain.rs",
+      "kind": "code",
+      "test": "cargo test --locked",
+      "reason": "I read the run/tests.rs fixtures above: each retry reading repeats or adds to the original's criteria (fixed criterion, or an addition or replacement applied identically on every read), and `naming_the_retried_job` changes only the summary, so none drops an outcome. The cli harness returns one fixed reading (common/mod.rs:345-368). The other core call sites were not read one by one; `cargo test --locked` runs them and a fixture that differs is aligned, never the check loosened."
+    },
+    {
+      "name": "`correct`: live line on the attempt and the new record write for a retry job with no reading",
+      "dependent": "crates/athena-core/src/reading.rs:1341-1448 `correct` and its callers crates/athena-cli/src/commands.rs:238, crates/athena-cli/src/main.rs:1142 and :1220, tests in tests/drain.rs and tests/retry.rs",
+      "kind": "code",
+      "test": "The new cli retry test (double refusal, `correct`, second `correct`) and the existing correct tests in tests/drain.rs and tests/retry.rs",
+      "reason": null
+    },
+    {
+      "name": "Correction records with n = 0 and their Intervention",
+      "dependent": "Consumers of a Correction with n = 0: crates/athena-core/src/scoring.rs:171 and crates/athena-score/src/lib.rs:414 (`corrected` set); crates/athena-core/src/steward.rs:371 (`reread_changed_scope`); crates/athena-core/src/reading.rs:1419-1431; crates/athena-core/src/status.rs:1463-1466 and crates/athena-cli/src/display.rs:1927 (print 'reading 0: <text>'); crates/athena-core/src/reading/retry.rs:72 and :850 (carry the text to later retries); crates/athena-gate/src/content.rs (append-only, valid records) and crates/athena-gate/src/jobs.rs:113-157 (score recomputation)",
+      "kind": "code",
+      "test": "The new cli `correct` step makes `commit_records` run the gate on both records, and `Records::load` plus the scorer read them back",
+      "reason": "Every consumer keys on a reading's n or a text; no reading has n = 0 (readings start at 1: reading.rs:1228, :1443), so none changes a decision. `Correction` has no validate arm (records.rs:1226-1273) and nothing in athena-gate reads `Correction.intervention`. The only visible effect is the cosmetic 'reading 0:' label in the job trace."
+    },
+    {
+      "name": "the Intervention the readingless correction writes (class = the retried job's class)",
+      "dependent": "crates/athena-core/src/introspect.rs:1479-1488 `introspect_intervention`, :1709-1733 `event_of_intervention`; crates/athena-core/src/status.rs:627 and :1007 (count interventions by class); crates/athena-core/src/proposals.rs:340",
+      "kind": "code",
+      "test": "The new cli test: the readingless `correct` introspects with no reply queued and records a failed introspection, as `reject` does for a correction (tests/retry.rs:124-127)",
+      "reason": "`event_of_intervention` reads only the intervention record, so it needs no reading; the class is a real class of the retried job, so by-class counts stay valid."
+    },
+    {
+      "name": "corrections of the retry job read for the check",
+      "dependent": "crates/athena-core/src/run/pin.rs:212-264 `reread_after_configuration_change` (history with `None` corrections, attempt from `earlier_attempt`, records loaded at head)",
+      "kind": "code",
+      "test": "Unit case (l) (a recorded correction on the retry job's own record exempts the outcome) and the cli second `correct` step",
+      "reason": "`read_once` reads `records.jobs.get(job).corrections` for the check, so this path sees the recorded n = 0 line although its `history` passes none. It writes nothing."
+    },
+    {
+      "name": "EarlierAttempt new fields `original_outcomes` and `retry_corrections`",
+      "dependent": "EarlierAttempt (reader.rs:40, derives Debug, Clone, PartialEq, Eq, Default): the full literal at crates/athena-core/src/reading/retry.rs:857 in `carry`; `..Default::default()` literals in briefs.rs, reading.rs and refusal_corpus.rs:288-296; the `referenced_jobs` carry (topics.rs:533-552)",
+      "kind": "code",
+      "test": "cargo test --locked",
+      "reason": "Only retry.rs:857 lists every field and gets both (empty); `earlier_attempt_with` then sets `original_outcomes` for the retried job. Every other literal uses `..Default::default()` and compiles unchanged. Only `original_outcomes` entries missing from `reading_criteria` are printed, so briefs of direct retries, followed-up and cited jobs are byte-identical apart from the new label and sentence; `retry_corrections` is never printed. Followed-up and cited jobs keep both empty, and the check reads only the retried job's attempt."
+    },
+    {
+      "name": "IntrospectionRecord.proposed_request and RetryCause.proposed_request",
+      "dependent": "crates/athena-core/src/evidence_labels.rs:161-173 `retry_vote`, crates/athena-core/src/introspect.rs:905, crates/athena-core/src/status.rs:826, crates/athena-cli/src/display.rs:1622",
+      "kind": "code",
+      "test": null,
+      "reason": "The stored record, the carried value and the request text ('try again on <job>', reading.rs:1324) are unchanged. Only the brief label and the new check change."
+    },
+    {
+      "name": "prior-job accounting (retried plus followed-up jobs)",
+      "dependent": "crates/athena-core/src/reading/topics.rs:512 `continued_jobs` and checks.rs:33 `check_prior_result_and_scope`",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": "Unchanged. The new step takes `attempt` alone, so a 'Follow up on job X' reading (corpus case `follow-up-on-a-job-the-reading-ignores`, refusal_corpus.rs:2293) is still refused only by `check_prior_result_and_scope`."
+    },
+    {
+      "name": "user-facing description of the retry seed",
+      "dependent": "README.md:66, README.md:81 and the `Retry` help text at crates/athena-cli/src/main.rs:53-54",
+      "kind": "code",
+      "test": null,
+      "reason": "Left unchanged by decision 7: they list what the record holds and make no claim that the proposal is the scope. No code reads these strings."
+    },
+    {
+      "name": "documented meaning of `Correction.n`",
+      "dependent": "crates/athena-data/src/records.rs:506-515 `Correction` (doc line 508) and every reader of `AnyRecord::Correction`",
+      "kind": "code",
+      "test": "cargo test -p athena-data and cargo test --locked",
+      "reason": "Only the doc comment changes ('The reading this line corrects; 0 when the line was given before any reading was stored'); field, schema string and serialization are unchanged, and no existing record has n = 0."
+    },
+    {
+      "name": "longest function in reading.rs",
+      "dependent": "crates/athena-core/src/code_health.rs:1903 `reading_rs_functions_stay_under_the_function_limit` (MAX_FN_LINES = 200, code_health.rs:41)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core reading_rs_functions_stay_under_the_function_limit",
+      "reason": "`correct` is 140 lines (reading.rs:1341-1480); the plan adds about 12 lines there (live push, the `else` branch calling the helper, the note) and 3 in `read_once`; logic is in retry.rs and checks.rs and the new tests are short functions or helpers."
+    },
+    {
+      "name": "text of new strings, docs and the CHANGELOG entry",
+      "dependent": "xtask/tests/policy.rs boundary scan and the `[personal_data]` allow-list in athena.toml",
+      "kind": "rule",
+      "test": "cargo test --locked",
+      "reason": "The plan adds no boundary word or email-like text; the policy test runs inside `cargo test --locked`."
+    },
+    {
+      "name": "governance and CI settings",
+      "dependent": "athena.toml, defaults.toml, .github/workflows, xtask/shard-timings.txt",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "None changes: no new config key, test target or workflow; new tests go in existing targets (athena-core lib, refusal_corpus, athena-cli retry)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read `git diff -- crates/athena-context/src/briefs/reader.rs`: the label at reader.rs:92 is replaced by 'Proposed next request, a prevention to add on top of the original request (the earlier job's request above stays the goal and deliverables), not a replacement for it:', `earlier_attempt_section` gains the generic sentence and prints the original outcomes the retried job's reading no longer lists. The cli tests read the brief the fake reader was actually given (`Model::last_brief`, tests/retry.rs:39-41): the seeded retry brief contains 'prevention to add on top of the original request' and not 'the starting point for this retry'; the plain unseeded retry brief holds the generic sentence and none of 'Prevention' or 'Proposed next request' (the existing absence assertion at tests/retry.rs:568-572 stays); the chain test's brief holds the heading and the root's outcome.",
+      "command": "cargo test -p athena-cli --test retry original_outcome",
+      "observes": "The cli tests pass; the diff shows the label replaced and grep finds 'starting point for this retry' nowhere in the repository.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff: the doc comments of `retry_introspection`/`retry_cause` (retry.rs), `Athena::retry` (reading.rs) and `commands::retry` (commands.rs) carry the same label ('a prevention to add on top of the original request, not a replacement for it'). commands.rs:26-40 prints no proposal text (only a fallback note), so only its doc comment changes; the seed carried by `RetryCause.proposed_request` is unchanged data. README.md and the help text are not in the diff (decision 7).",
+      "command": "git diff -- crates/athena-core/src/reading/retry.rs crates/athena-cli/src/commands.rs crates/athena-core/src/reading.rs",
+      "observes": "The same label in each file and no change in what `athena retry` prints or stores.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff of checks.rs: `check_original_request_kept`, its helpers (`terms`, union match, drop-cue sentences with the negation guard), one `step!(check_original_request_kept(reading, attempt))` line right after the `check_prior_result_and_scope` step, and a doc comment with the root cause, 'This check refuses more readings; the higher refusal rate is intended', 'expected 5% of newly refused readings' and the replay note. The corpus run shows the new step has a refusing case and nothing bypasses `refusing_check`. The refusal text names every dropped outcome, says the proposal is a prevention to add, and says a user correction drops an outcome only with a line that says `drop` and quotes it.",
+      "command": "cargo test -p athena-core --test refusal_corpus",
+      "observes": "The corpus tests pass with the new step: `every_acceptance_check_has_a_refusing_corpus_case` (refusal_corpus.rs:3292), `no_check_bypasses_refusing_check` (:3719), `corpus_covers_the_listed_input_forms`, and the new case ids of decision 8 with `check_original_request_kept` as the refusing check in (a), (d), (e). I cannot run it; I cite only the case ids and tests I read or add.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Unit tests in reading.rs (names contain 'original_outcome') on a fixture shaped like job 20261108-041939-fqaz: an `EarlierAttempt` with `original_outcomes` = ['[content] skills/review.md describes the review steps', '[behavior] cargo fmt --check passes'] and a proposal narrower than the original (formatting only). (a) a reading with only the formatting criterion is refused through `refusing_check` as `check_original_request_kept` and the error names the skills outcome; (b) a reading with both is accepted; (c) the skills outcome moved into `out_of_scope` and the summary, with no criterion, is refused; (d) formatting-only accepted when `attempt.corrections` holds 'Drop the skills review work, only fix formatting.'; (e) accepted when only `retry_corrections` holds that line; (f) refused when a correction mentions the skills outcome with no drop cue; 'Drop the skills work' (fewer than half the terms) is refused; (g) refused for 'Only touch skills/review.md; do not change README', for the negated 'Do not drop skills/review.md' and for 'Ignore the clippy warnings in skills/review.md'; (h) 'README.md has a Usage section' stays dropped when only 'README.md ends with a greeting line' is present; (i) a follow-up prior in `referenced` is never checked, and no `original_outcomes`, a declining reading or a question reading pass; (j) records built with `closed_job`/`records_of_jobs` (reading.rs:1624-1679) and a stored reading: a job stopped as a misread gives empty `original_outcomes` from the production `earlier_attempt`, and its retry reading dropping those criteria is accepted; (k) chain A (skills + formatting) -> B (formatting only, with correction 'drop the skills review work') -> 'try again on B': the root's skills outcome is in `original_outcomes`, a formatting-only reading is refused without B's correction and accepted with it; (l) a Correction n = 0 on the retry job's own record is found by `with_retry_corrections` and exempts the outcome; (m) `readingless_correction` returns the Correction and Intervention for a retry job with a known class and no n = 0, and None when n = 0 exists, when the request is not a retry, or when the class is unknown. Two cli tests in tests/retry.rs: `a_retry_that_drops_an_original_outcome_is_refused_until_covered_or_corrected` (original reading has 'README.md ends with a greeting line' and 'README.md has a Usage section'; the original job is rejected and introspected with a formatting-only `proposed_request`; `athena.retry` reads the narrow reading twice (read and re-read), so it returns a proposal with no reading and a `reader_error` naming the Usage criterion; `athena.correct(job, 'drop the README.md usage section', ..)` is accepted and `Records::load` then shows `correction-0` for the job with that text and an Intervention naming the job (the gate accepted both); a second `athena.correct` with an unrelated line is accepted with the narrow reading, so the recorded line, not the live one, exempts it; a second scenario where the reader returns both outcomes is accepted with no correction) and `a_retry_of_a_retry_keeps_the_original_outcomes_and_shows_them` (a retry J2 narrowed through a correction is rejected and introspected; the brief of 'try again on J2' holds the heading and the Usage outcome; its narrow reading is accepted through J2's recorded correction, and refused when the reader returns a reading with a different topic).",
+      "command": "cargo test --workspace --locked original_outcome",
+      "observes": "All pass. Reverting the check (removing the `step!` line or making the function return Ok) makes the refusal assertions fail: the rule-name assertions in (a), (c), (f), (g), (h), (k), the cli `reader_error` assertion and the corpus cases (a), (d), (e).",
+      "fails_without": "With the `step!(check_original_request_kept(..))` line removed or the function returning Ok, the proposal-only reading is accepted: unit (a) `refusing_check` returns None, the cli `retry` returns a proposal with a reading and no `reader_error`, and corpus case (a) expects a refusal that does not come. Adding 'ignore', 'only' or 'do not' to the cue list makes (g) pass wrongly and fail. Dropping the `correct` record write makes the cli second `correct` step refused again and the chain test refused. Dropping the live push makes the first cli `correct` stay refused.",
+      "seam": "Production entry points: `refusing_check` (checks.rs:521), `earlier_attempt` (retry.rs:11), `Athena::retry` (reading.rs:1279), `Athena::correct` (reading.rs:1341), `readingless_correction` (new, plan step 3). Unit tests pass hand-built `EarlierAttempt` and `Reading` through the existing helpers `scoped_reading` (reading.rs:4219) and `prior()` (:4274) and build records with the existing `closed_job`/`records_of_jobs` (:1624-1679); a stored reading for (j), (k), (m) is added in the test module by plan step 7. The cli tests use the existing fake reader `Model::script`/`Scenario` (tests/retry.rs:43-111) with `common::reading` and `common::naming_earlier_jobs` (common/mod.rs:317-357), wrapped by a test-local script that rewrites only the Reader's structured output (full reading when the brief has no '# Earlier attempt', narrow reading when it has, both switched by a flag), injected through `fx.athena(..)`; the check, the record write and the gate are production. All seams exist today; `original_outcomes`, `retry_corrections` and the helper are added by plan steps 2-4."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the three recorded checks, then the targeted suites: `cargo test -p athena-cli --test retry`, `cargo test -p athena-core reading::tests::` (the existing `check_prior_result_and_scope` tests, reading.rs:4312-4975), `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-context`, `cargo test -p athena-cli --test budgets`. Existing retry tests keep passing because their fake reader returns one fixed reading (`default_reading`, common/mod.rs:359-368) for original and retry, so each retry keeps every original criterion, and `naming_earlier_jobs` changes only the summary. The core fixtures were read for finding 5: `base_script` returns one fixed criterion (run/tests.rs:225-249); `naming_the_retried_job` (run/tests.rs:2295-2316) rewrites only `reading['summary']` of later reads; the scripts that vary criteria only add (`script_editing` :3944-3950 on every read; the limit script :5428-5444 adds LIMIT on reads at or after `limit_from`; `with_behavior_criteria` :6558-6566 on every read) or replace criterion 0 identically on every read (:11029), so no retry reading there drops a criterion; the misread re-read tests retry a misread job, whose `original_outcomes` is empty. The remaining core call sites (scope_guard.rs, run/mod.rs, run_pin_tests.rs, lifecycle.rs) are covered by `cargo test --locked`; a fixture whose retry criteria differ is aligned, the check is never loosened. New and old tests keep functions short because `reading_rs_functions_stay_under_the_function_limit` (code_health.rs:1903, MAX_FN_LINES = 200 at :41) measures reading.rs; `correct` is 140 lines today.",
+      "command": "cargo test --locked",
+      "observes": "All pass, with `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` clean.",
+      "fails_without": "If the check refused a retry whose reading repeats the original criteria, existing tests such as `a_retry_brief_carries_the_result_and_scope_and_a_reading_without_them_is_refused` (tests/retry.rs:231) would fail, since their reader returns the same criteria for original and retry. If the misread skip were missing, the pin.rs re-read tests in run/tests.rs would fail. If a Correction n = 0 broke the gate or a consumer, the new cli `correct` step would fail at `commit_records`.",
+      "seam": "Entry points are the real test suites and the existing seams: the cli `Model`/`Script` harness, the `prior()`/`earlier()` fixtures and the records helpers. Nothing new is injected."
+    },
+    {
+      "criterion": 6,
+      "method": "A test modeled on `prior_result_refusal_is_declared_intended` (reading.rs:4776). It calls `replay_declaration` on the text 'The change refuses more readings and the higher refusal rate is intended: expected 5% of newly refused readings' and asserts the share is 5. It reads the doc comment of `check_original_request_kept` with `include_str!(\"reading/checks.rs\")` and asserts it carries 'This check refuses more readings; the higher refusal rate is intended', 'expected 5% of newly refused readings' and the note that the replay passes no earlier attempts (replay.rs:51-55), so the 5% is an expectation, not a measurement. It asserts CHANGELOG.md carries the same phrases.",
+      "command": "cargo test -p athena-core original_request_refusal_is_declared_intended",
+      "observes": "The test passes and the declared share parses as 5.",
+      "fails_without": "If the checks.rs doc loses the sentence or the replay note, or CHANGELOG.md loses the phrases, the test fails; if the criterion text stops parsing as a 5% share, `replay_declaration` returns another share and the assertion fails.",
+      "seam": "Production entry point `replay_declaration` (used at reading.rs:4785) with a hand-built `Criterion`; it exists. The doc and CHANGELOG are read with `include_str!`, as the existing test does; the new test is added in plan step 7."
+    },
+    {
+      "criterion": 7,
+      "method": "Read the diff: one item under `## [Unreleased]` (Added) naming the request, the root cause (the retry seed carried the proposal as the whole scope and no check compared a reading with the original request), the fix (brief wording and printed outcomes, `check_original_request_kept`, `original_outcomes`, `retry_corrections`, the recorded n = 0 correction in `correct`), the declared 'expected 5% of newly refused readings', the limits (text overlap only; a short drop line sharing fewer than half of an outcome's terms does not exempt it; a second line given to a job with no reading is live only, with a printed note; 'skip'/'drop' of a constraint can still exempt; README.md and the help text are unchanged; the replay cannot measure the share) and the tests.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "The entry exists under Unreleased and the criterion 6 test finds its phrases.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "118f8be3e603891b1fdca138cf995802d1455864c0b77ea0c7386dd7194ac2d3"
+}
