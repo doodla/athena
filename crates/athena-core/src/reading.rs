@@ -2103,8 +2103,11 @@ mod tests {
         }
     }
 
+    /// The repository's configuration with the caps pinned to the design's, so the reserve arithmetic below stays
+    /// fixed when the live caps are tuned. The live file is checked against its own reserve in `athena-data`.
     fn shipped_config() -> athena_data::Config {
-        athena_data::Config::parse(include_str!("../../../athena.toml")).unwrap()
+        let pinned = crate::test_support::with_design_caps(include_str!("../../../athena.toml"));
+        athena_data::Config::parse(&pinned).unwrap()
     }
 
     #[test]

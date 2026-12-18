@@ -38,8 +38,11 @@ pub fn test_config() -> String {
     // The repository's own configuration names its cutover job, after which Athena writes no trailers
     // (D111). These tests exercise the trailers, so the demo repository starts before the cutover; the
     // cutover fixture and `tests/trailer_stop.rs` cover the other side.
+    // The caps are pinned to the design's: tests set job caps near them (51.0, 17.00) and replace their text.
     let base = &athena_core::test_support::with_cutover_job(
-        &without_job_plan(include_str!("../../../../athena.toml")),
+        &without_job_plan(&athena_core::test_support::with_design_caps(include_str!(
+            "../../../../athena.toml"
+        ))),
         None,
     );
     // Pin the concurrency: tests drain one job at a time and must not follow the live `[parallel]` value.
