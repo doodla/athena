@@ -1,0 +1,292 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261218-075623-27bm",
+  "round": 1,
+  "at": "2026-12-18T14:28:21.696703229Z",
+  "invocation_seq": 3,
+  "approach": "Change only where `agent_minutes` is made, in `attempt_of` (scope_guard.rs:703-706). Add `scoring::active_seconds(&[Invocation]) -> Option<f64>` (a pure function that merges the `started_at..ended_at` intervals of the job's non-reader invocations, the busy-interval model of `busy_intervals`, status/throughput.rs:418-424). `attempt_of` uses it, rounds to whole minutes as before, and falls back to the old `wall_time_execution` only when the job holds no such invocation. `t5_wall_time`, the 60/120 constants, the message (:984), `RunClock` (run/mod.rs:1563) and `totals` (scoring.rs:112) are untouched, because the stored `wall_time_execution` also feeds the `wall_time_s` forecast score (scoring.rs:42; athena-score lib.rs:162-169, :331-335) and must stay elapsed. Update the doc comments and the T5 row, add tests in the right modules (the rig fixture `rejected_job()` is private to `watcher_tests`, scope_guard.rs:1269-2633, not to `mod tests` at :2636), and add a CHANGELOG entry. Revision: the two findings on criterion 6 are answered by a demonstration that names its seam (the three Athena checks run on the real tree) and what fails without the behavior.",
+  "decisions": [
+    {
+      "choice": "Derive agent_minutes from merged invocation intervals of non-reader roles in `scoring::active_seconds`, with a fallback to `wall_time_execution` only when the job holds no non-reader invocation.",
+      "reason": "The `Invocation` record (athena-data records.rs:749-763) carries `started_at` and `ended_at` for every agent run, set from the driver output (invocation.rs:214-215). Merging counts overlap once, as `busy_intervals` does (throughput.rs:418-424, `ended_at >= started_at` filter at :422). Reader runs are left out because `RunClock::start()` is called inside `dispatch` (run/mod.rs:1345), after reading, so the old figure never held them; planner, critic, producer and verifier runs were inside that window and stay in. The role filter `!= Role::Reader` is the one `cost_execution` already uses (scoring.rs:117). Build, check, queue and landing waits stop counting as agent time, which is the request. The fallback covers old recorded attempts with no invocation data, as the accepted reading says. An interrupted-process record has `started_at == ended_at` (invocation.rs:309-310) and adds 0, which is right: nothing is known to have run.",
+      "rejected": [
+        {
+          "option": "Sum each invocation's `wall_time` quantity",
+          "why": "It double-counts overlap and does not match the busy-time model in status/throughput.rs."
+        },
+        {
+          "option": "Change `RunClock` or `totals` so `wall_time_execution` becomes active time",
+          "why": "The field also feeds the `wall_time_s` forecast score and history (scoring.rs:42, athena-score lib.rs:162-169) and its basis text says 'dispatch to the final verdict' (scoring.rs:124). Changing it would skew forecast scores and alter stored records."
+        },
+        {
+          "option": "Raise T5_PAUSE_MINUTES or T5_FLAG_MINUTES",
+          "why": "Out of scope; the accepted reading keeps 60 and 120."
+        },
+        {
+          "option": "Count the reader's invocations as agent time",
+          "why": "The old measure never included them, so the pause would get stricter. This change must make T5 less strict, not more."
+        }
+      ]
+    },
+    {
+      "choice": "`active_seconds` returns Option<f64>; `attempt_of` rounds each attempt to whole minutes (`(s/60).round()`) into the same `u32`.",
+      "reason": "`AttemptRecord.agent_minutes` (:146) and `MarkNumbers.agent_minutes` (:551, built at :1209) stay u32, so the stored mark JSON, display.rs and every test literal (scope_guard.rs:1617, :2644, :2903; display.rs:3137) keep their shape.",
+      "rejected": [
+        {
+          "option": "Make agent_minutes a float",
+          "why": "It would touch marks, display and test literals for no gain."
+        }
+      ]
+    },
+    {
+      "choice": "Leave crates/athena-core/src/run/mod.rs and crates/athena-cli/tests/drain.rs unedited, although the brief lists them as expected deliverables. The producer must name both in the report's `unchanged_planned_files`, each with a reason.",
+      "reason": "`planned_paths` (run/mod.rs:1799-1817) adds the reading's deliverables to the planned list, and `unchanged_planned_files` (run/mod.rs:1825-1842) sends the producer back for any such path left unchanged with no non-blank reason in the report (run/producer.rs:481-490). So the reasons are required, not optional. Reasons: run/mod.rs holds `RunClock`, which must stay elapsed time for the `wall_time_s` forecast score. drain.rs:750-755 builds `flag_text` and `pause_text` as fixed strings in a `Stub`, so the assertions at :753 and :1074 do not call the guard and still hold because the message at scope_guard.rs:984 is unchanged. The four files that change are all in the deliverable list, so `outside_allowed_paths` (producer.rs:494) finds nothing outside it.",
+      "rejected": [
+        {
+          "option": "Add a touch-only edit to those two files",
+          "why": "It would be churn with a behavior risk and no purpose, and criterion 7 limits the change set."
+        }
+      ]
+    },
+    {
+      "choice": "Put the tests in the module that holds their fixture. Tests built on `rejected_job()` (scope_guard.rs:2198) go in `watcher_tests` next to `attempt_of_records_how_far_a_near_complete_rejection_got` (:2206). Tests built on `att` (:2639) and `facts` go in `mod tests` (:2636). The `active_seconds` unit test goes in a new `#[cfg(test)] mod tests` in scoring.rs, using `crate::status::planning_cost_tests::invocation` (status.rs:2222, `pub(crate)`) and setting `started_at`/`ended_at` with `jiff::Timestamp::from_second`.",
+      "reason": "The earlier plan put the `rejected_job()` tests in `mod tests`, where that private helper is not visible (it is defined inside `watcher_tests`, which closes at :2633). The tests would not have compiled. The fixture is the real rig record, with the drivers faked and the guard code unfaked.",
+      "rejected": [
+        {
+          "option": "Make `rejected_job` visible to `mod tests`",
+          "why": "It would edit an unrelated test helper and widen the diff."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed `attempt_of` agent-minutes step. It adds no stage, so there is no new error, hold or interrupt exit. (1) Success with a non-reader invocation: Some(merged seconds) is rounded and stored in `AttemptRecord.agent_minutes` (scope_guard.rs:712); `t5_wall_time` (:474) and `try_watch_line` (:1209) read it next. (2) An invocation with `ended_at < started_at`: skipped inside `active_seconds`, as throughput.rs:422 skips it; no state is left. (3) No non-reader invocation, reader-only or none: `active_seconds` returns None, so the old `wall_time_execution` minutes are used, or 0 with no totals; the same reads follow. (4) Job interrupted or not yet final: `attempt_of` returns None at :679 before this code, unchanged; the line has no attempt for it. (5) Environment stop: the attempt is still built, and `counted()` drops its minutes in `t5_wall_time` (:474) and in `try_watch_line` (:1197); unchanged. (6) Failed or rejected job: the same measure applies, and T5 still ignores it once `done()` (:471) holds.",
+      "reason": "Each exit above names its handler and the code that reads the state next, as the brief requires for a changed flow.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/scoring.rs",
+      "action": "modify",
+      "purpose": "Add `pub fn active_seconds(invocations: &[Invocation]) -> Option<f64>` after `totals` (:130): merge the `started_at..ended_at` intervals of non-reader invocations, skip `ended_at < started_at`, None when none remain. Add a `#[cfg(test)] mod tests` with the `active_seconds` unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "purpose": "`attempt_of` (:703-706) derives `agent_minutes` from `active_seconds` with the `wall_time_execution` fallback; doc comments (module line 5, consts :66 and :68, field :146, `t5_wall_time` :468, `MarkNumbers` :550) say 'active'; tests t5_ignores_idle_elapsed_time and t5_still_pauses_on_130_active_minutes in `watcher_tests`, and t5_thresholds_are_unchanged and t5_pause_message_keeps_its_wording in `mod tests`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/scope-guard.md",
+      "action": "modify",
+      "purpose": "T5 row (line 120): count active agent time (merged invocation run time, not elapsed time); thresholds and the pause at 120 unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry at the top of `### Changed` under `## [Unreleased]` (line 27).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "scoring.rs: add `active_seconds` after `totals` (:130). Filter `i.role != Role::Reader` and `i.ended_at >= i.started_at`. Sort the (start, end) pairs by start, merge overlapping or touching ones, sum `end.duration_since(start).as_secs_f64()` as `minutes_between` does (throughput.rs:355-357), and return None when no interval remains. `Role` is already imported (scoring.rs:6). Add `#[cfg(test)] mod tests` with `active_seconds_merges_overlap_and_skips_readers_and_bad_intervals`. Build the invocations with `crate::status::planning_cost_tests::invocation(&JobId::parse(\"20261026-000001-aaaa\").unwrap(), seq, role, 0.1)` (status.rs:2222, pub(crate)), then set `started_at` and `ended_at` with `jiff::Timestamp::from_second(min * 60).unwrap()`. Cases: two overlapping runs merge, a reader is excluded, an inverted interval is skipped, an empty or reader-only list gives None.",
+    "scope_guard.rs `attempt_of`: replace :703-706 with `let seconds = crate::scoring::active_seconds(&job.invocations).or_else(|| totals.and_then(|t| t.wall_time_execution.as_ref()).and_then(|q| q.value())); let agent_minutes = seconds.map_or(0, |s| (s / 60.0).round().max(0.0) as u32);`, with a short comment on why active time is used (the elapsed clock counted build, check and queue waits as agent time).",
+    "scope_guard.rs docs: say 'active agent time' (merged invocation run time, reader runs left out) at the module doc line 5, the consts :66 and :68, `AttemptRecord.agent_minutes` :145, the `t5_wall_time` doc :468-469 and `MarkNumbers.agent_minutes` :550. Leave `T5_FLAG_MINUTES`, `T5_PAUSE_MINUTES` and the `facts` message at :984 exactly as they are.",
+    "scope_guard.rs tests. In `watcher_tests`, after `attempt_of_records_how_far_a_near_complete_rejection_got` (:2206-2255), add a helper `with_active(job: &JobRecords, runs: &[(Role, i64, i64)], wall_min: f64) -> JobRecords`. It clones the job, replaces `invocations` with clones of the rig's verifier invocation given distinct seqs, the role, and `started_at`/`ended_at` from `jiff::Timestamp::from_second(min * 60)`, and sets `outcome.totals.as_mut().expect(..).wall_time_execution` to `Some(athena_data::Quantity::measured(wall_min * 60.0, athena_data::Unit::Seconds, \"test\"))`. Then add `t5_ignores_idle_elapsed_time` (criterion 1) and `t5_still_pauses_on_130_active_minutes` (criterion 2). In `mod tests` add `t5_thresholds_are_unchanged` (60, 120) and `t5_pause_message_keeps_its_wording` (criterion 5).",
+    "docs/design/scope-guard.md line 120: change the threshold cell to '60 minutes of active agent time (invocation run time, merged, not elapsed time since dispatch) with no accepted candidate'. Keep the Effect cell 'Flag; pause at 120 minutes'. Do not touch section 5.1 or any other row.",
+    "CHANGELOG.md: add one bullet at the top of `### Changed` under `## [Unreleased]` (line 27), in the neighbours' style: the request, the root cause (elapsed time since dispatch counted as agent time), the fix (merged non-reader invocation intervals, fallback for records with no invocations), what is unchanged (60/120, message, `RunClock`, records, config), '0% of past accepted readings newly refused', the limit that one long invocation still counts, and the test names.",
+    "Run `cargo fmt --all`, `cargo test -p athena-core scope_guard`, `cargo test -p athena-core active_seconds`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.",
+    "Producer report: put `crates/athena-core/src/run/mod.rs` and `crates/athena-cli/tests/drain.rs` in `unchanged_planned_files`, each with a reason. For run/mod.rs: `RunClock` stays elapsed time because `wall_time_execution` feeds the wall_time_s forecast score. For drain.rs: its assertions at :753 and :1074 test a Stub's fixed strings, and the guard message at scope_guard.rs:984 is unchanged."
+  ],
+  "risks": [
+    {
+      "risk": "A stalled agent that sits in one long invocation until its timeout still counts as active time, because an invocation record cannot tell idle from busy inside its interval.",
+      "mitigation": "The change counts time an agent process was running, not time between stages (builds, checks, queue and landing waits). The doc row and CHANGELOG say so. The per-invocation timeout (`InvocationCaps.timeout_s`, invocation.rs:212) already bounds one stall. The request's own phrase 'actually working' is met only to that degree, and the CHANGELOG states the limit."
+    },
+    {
+      "risk": "The fallback to `wall_time_execution` for a job with no non-reader invocation could count a long non-agent wait as agent time.",
+      "mitigation": "Such a job ran no agent after dispatch, so its elapsed time is short. The fallback exists for old records, as the accepted reading says, and the test in criterion 1 pins the fallback arm."
+    },
+    {
+      "risk": "Some lines pause less often, so a line that really is slow might stay unpaused longer.",
+      "mitigation": "This is the stated aim. The 60 and 120 thresholds are kept, T1 to T4 are unchanged, and a test shows 130 active minutes still pauses."
+    },
+    {
+      "risk": "The producer is sent back (producer.rs:481-490) because run/mod.rs and drain.rs are deliverables left unchanged with no reason in its report.",
+      "mitigation": "Step 8 tells the producer to list both paths in `unchanged_planned_files` with the reasons in the decision above. `cargo test -p athena-core unchanged_planned` covers the rule."
+    },
+    {
+      "risk": "A test placed in the wrong module fails to compile (`rejected_job` is private to `watcher_tests`).",
+      "mitigation": "The tests are placed by the module that holds their fixture (decision 4), and the producer runs `cargo test -p athena-core scope_guard` before finishing."
+    },
+    {
+      "risk": "The rig's fake driver may give its invocations identical or default timestamps, so the fixture's own times are not usable.",
+      "mitigation": "The tests set the timestamps they need on clones of the fixture's invocations and assert only on `agent_minutes` and the T5 level."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "AttemptRecord.agent_minutes meaning and source (`attempt_of`, scope_guard.rs:703)",
+      "dependent": "crates/athena-core/src/scope_guard.rs:474 `t5_wall_time` (reads `agent_minutes` via `counted(attempts)`) and :524 `evaluate_before_attempt`",
+      "kind": "code",
+      "test": "New t5_ignores_idle_elapsed_time and t5_still_pauses_on_130_active_minutes (watcher_tests); existing near_complete_rejections_still_pause_through_t4_and_t5 (:2879) sets `agent_minutes = 130` directly and stays valid.",
+      "reason": null
+    },
+    {
+      "name": "MarkNumbers.agent_minutes and the T5 message",
+      "dependent": "crates/athena-core/src/scope_guard.rs:1209 `try_watch_line` sums `agent_minutes` into `MarkNumbers`; the T5 message at :984 prints it",
+      "kind": "code",
+      "test": "New t5_pause_message_keeps_its_wording; `cargo test -p athena-cli --test drain`.",
+      "reason": null
+    },
+    {
+      "name": "Stored pause and flag marks, re-evaluated under the new rule",
+      "dependent": "crates/athena-core/src/scope_guard.rs:999 `line_pause`, :1013 `line_flag`, :1136 `live_marks`, and their callers: crates/athena-cli/src/drain.rs:5157 (`paused`), :5172 (`flagged`), crates/athena-core/src/status.rs:1261, reading.rs:1328, run/mod.rs:1126",
+      "kind": "code",
+      "test": null,
+      "reason": "They recompute the line's level from records on each call (scope_guard.rs:1005-1006 and :1019-1020 call `line_state(..)`), so a pause stored under the elapsed rule stops blocking once the active-time figure is under 120. The plan edits no state or records file, and the drain tests that seed stored pauses (crates/athena-cli/tests/drain.rs:7018-7111) build `AttemptRecord`s, not invocations."
+    },
+    {
+      "name": "AttemptRecord construction shape",
+      "dependent": "crates/athena-core/src/steward.rs:600 `landable_from` via `line_attempts` (scope_guard.rs:216)",
+      "kind": "code",
+      "test": null,
+      "reason": "The fields and types of `AttemptRecord` do not change, only the value of `agent_minutes`; steward.rs does not read `agent_minutes` (a search of crates/ finds the field only in scope_guard.rs and a test literal at display.rs:3137)."
+    },
+    {
+      "name": "AttemptRecord and MarkNumbers test literals",
+      "dependent": "crates/athena-cli/src/display.rs:3137 test literal `agent_minutes: 3`, scope_guard.rs:1617, :2644 and :2903 literals",
+      "kind": "code",
+      "test": null,
+      "reason": "The field names and types (u32) are unchanged, so the literals compile and mean the same."
+    },
+    {
+      "name": "Wording 'minutes of agent time with no accepted candidate'",
+      "dependent": "crates/athena-cli/tests/drain.rs:741-755 (`pause_text`, `flag_text`), asserted at :753 and :1074",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain",
+      "reason": "These are fixed strings returned by a `Stub`, not output of the guard, and scope_guard.rs:984 is not edited. The file stays unedited."
+    },
+    {
+      "name": "Stored `wall_time_execution` (elapsed, dispatch to verdict)",
+      "dependent": "crates/athena-core/src/scoring.rs:112 `totals` (callers: run/close.rs:16, manage.rs:165), :42 `history`, crates/athena-score/src/lib.rs:162-169 and :331-335 (`wall_time_s` forecast), run/mod.rs:1345 `RunClock::start`, written at run/mod.rs:2700 and run/verification.rs:457",
+      "kind": "code",
+      "test": null,
+      "reason": "Not changed. The guard reads it only as a fallback, and the forecast score keeps its elapsed meaning. `active_seconds` is a new function beside `totals` and is not called from it, so run/mod.rs and drain.rs stay unedited."
+    },
+    {
+      "name": "Invocation interval model reused",
+      "dependent": "crates/athena-core/src/status/throughput.rs:418 `busy_intervals` and :452 `time_spent`",
+      "kind": "code",
+      "test": null,
+      "reason": "The plan copies the model into a separate function. throughput.rs is not edited, so landed-job throughput figures do not move."
+    },
+    {
+      "name": "Deliverables the plan leaves unedited (run/mod.rs, crates/athena-cli/tests/drain.rs)",
+      "dependent": "crates/athena-core/src/run/producer.rs:481-490 (`unchanged_planned_files` flag), run/mod.rs:1799 `planned_paths` and :1825 `unchanged_planned_files`",
+      "kind": "rule",
+      "test": "cargo test -p athena-core unchanged_planned (run_pin_tests.rs:1263 `an_unchanged_planned_file_with_a_reason_in_the_report_is_not_flagged_but_a_blank_reason_is`). The plan's step 8 has the producer put both paths, each with a non-blank reason, in `unchanged_planned_files`.",
+      "reason": null
+    },
+    {
+      "name": "Allowed paths of the job (the reading's deliverables)",
+      "dependent": "crates/athena-core/src/run/producer.rs:493-495 `outside_allowed_paths` and the job's `allowed_paths`",
+      "kind": "rule",
+      "test": null,
+      "reason": "The four changed files (scope_guard.rs, scoring.rs, docs/design/scope-guard.md, CHANGELOG.md) are all in the brief's deliverable list, so nothing falls outside the allowed paths."
+    },
+    {
+      "name": "CHANGELOG.md must change",
+      "dependent": "crates/athena-core/src/admission.rs `changelog_required` (called at run/producer.rs:475)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan edits CHANGELOG.md, so the rule is met."
+    },
+    {
+      "name": "Decision-reconcile gate on changed paths",
+      "dependent": "docs/decision-links.toml [[governs]] entries and the decision gate (run/checks.rs:80)",
+      "kind": "rule",
+      "test": null,
+      "reason": "A search of docs/decision-links.toml finds no entry naming scope_guard, scoring, scope-guard.md or CHANGELOG.md; the governed paths are snapshot.rs and candidate.rs only. No decision entry is needed and docs/decisions.md is not edited."
+    },
+    {
+      "name": "Spec measure for the scope guard",
+      "dependent": "docs/spec.toml OLY-2-10 and OLY-8-10 (measure `cargo test -p athena-core scope_guard`; mechanism text at spec.toml:283 and :1363)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core scope_guard",
+      "reason": "The measure is the `scope_guard` test filter, and the new tests live in that module so they are included. The mechanism text names the file and T1 to T5 only, so no spec text changes."
+    },
+    {
+      "name": "T5 thresholds and the stored pause",
+      "dependent": "athena.toml and defaults.toml, and the Hades line's state files (host setting)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "60 and 120 are consts (scope_guard.rs:67, :69), not config keys, and no athena.toml or defaults.toml value is read for T5. The change edits no state file; the Hades pause lifts itself on the next read if the line's active time is under 120 (`line_pause`, :1005-1006)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New unit test `t5_ignores_idle_elapsed_time` in `watcher_tests` (scope_guard.rs), step 4. It starts from `rejected_job()` (:2198), sets `outcome.totals.wall_time_execution` to `Quantity::measured(159.0*60.0, Unit::Seconds, ..)`, and replaces `job.invocations` with clones of the rig's verifier invocation, each given a distinct seq, a role, and `started_at`/`ended_at` from `jiff::Timestamp::from_second(minutes*60)`: a Producer 0 to 30 min, a Planner 20 to 30 min (inside the producer's interval, so merged), a Verifier 100 to 115 min. Merged active time is 30 + 15 = 45 min. It calls `attempt_of(&job, false, false)` and asserts `agent_minutes == 45`, then asserts `t5_wall_time(&[attempt]) == Level::None`. It also asserts that the same job with the invocations removed falls back to 159 and Level::Pause, which pins the fallback arm. It asserts only `agent_minutes` and the T5 level, not `progress`, which the replaced invocations may change.",
+      "command": "cargo test -p athena-core t5_ignores_idle_elapsed_time",
+      "observes": "The attempt carries 45 active minutes although 159 minutes elapsed, and T5 is Level::None.",
+      "fails_without": "If `agent_minutes` still came from `wall_time_execution`, the 159-minute elapsed total would give agent_minutes 159 and `t5_wall_time` would return Level::Pause, so both the `agent_minutes == 45` assertion and the `Level::None` assertion would fail. Fails too if `active_seconds` counted the overlapping planner run twice (it would give 55, not 45).",
+      "seam": "Production entry points: `attempt_of` (scope_guard.rs:677, private, reached from the in-file test module) calling `crate::scoring::active_seconds` (added by plan step 1), then `t5_wall_time` (:470). Guards: `attempt_of` needs `job.job` set and a final state (:678-679), which `rejected_job()` gives (Closed Rejected); `t5_wall_time` returns None early only when `done(attempts)` (:471), and a Rejected attempt is not done. Fixture: `rejected_job()` (:2198, exists, real rig record made with FakeAgentDriver); it is injected by editing the stored `JobRecords` fields directly. No double holds the measure: `active_seconds` is production code from step 1."
+    },
+    {
+      "criterion": 2,
+      "method": "New unit test `t5_still_pauses_on_130_active_minutes` in `watcher_tests`, same fixture and helper as criterion 1. A helper `with_active(job, &[(Role, start_min, end_min)], wall_min)` returns the job with its invocations and `wall_time_execution` replaced. Case A: a Producer 0 to 80 and a Verifier 100 to 150 (not overlapping, 130 active min) with `wall_time_execution` 400 min gives `agent_minutes == 130` and `t5_wall_time == Level::Pause`. Case B: 70 active minutes gives Level::Flag. Case C: 50 gives Level::None. The 60 and 120 boundaries therefore run through the real attempt builder, in the same test.",
+      "command": "cargo test -p athena-core t5_still_pauses_on_130_active_minutes",
+      "observes": "130 active minutes gives Pause, 70 gives Flag, 50 gives None, each with a 400-minute elapsed total beside it.",
+      "fails_without": "If the new measure dropped or truncated invocation time (returned 0, or kept only one invocation), `t5_wall_time` would return Level::None or Flag and the Level::Pause assertion would fail. If it used the 400-minute `wall_time_execution`, the 70-minute case would give Pause instead of Flag and the 50-minute case Pause instead of None.",
+      "seam": "Same as criterion 1: `attempt_of` (:677) then `t5_wall_time` (:470); fixture `rejected_job()` (:2198, exists). The helper `with_active` is added in plan step 4 and only edits record fields; it contains no T5 logic."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff. In `attempt_of`, `agent_minutes` is computed from `crate::scoring::active_seconds(&job.invocations)`, with `wall_time_execution` only in the `or_else` fallback. The doc comments say 'active': module doc line 5, the consts at :66 and :68, the `AttemptRecord.agent_minutes` field at :146, the `t5_wall_time` doc at :468-469 and the `MarkNumbers.agent_minutes` doc at :550. The new scoring.rs test `active_seconds_merges_overlap_and_skips_readers_and_bad_intervals` covers the helper: overlap is merged, a reader is excluded, `ended_at < started_at` is skipped, and an empty list gives None. Run it with `cargo test -p athena-core active_seconds`.",
+      "command": "git diff -- crates/athena-core/src/scope_guard.rs crates/athena-core/src/scoring.rs",
+      "observes": "The diff content above, and the helper's unit test passing.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff. The T5 row (docs/design/scope-guard.md:120) says the threshold is 60 minutes of active agent time (merged invocation run time, not elapsed time since dispatch) with no accepted candidate, and keeps the Effect cell 'Flag; pause at 120 minutes'. The diff has no change to `T5_FLAG_MINUTES = 60` (:67) or `T5_PAUSE_MINUTES = 120` (:69). A new test `t5_thresholds_are_unchanged` in `mod tests` asserts both values (`cargo test -p athena-core t5_thresholds_are_unchanged`). Other rows and section 5.1 are not touched.",
+      "command": "git diff -- docs/design/scope-guard.md crates/athena-core/src/scope_guard.rs",
+      "observes": "The doc row changed, the two constants did not, and the pinning test passes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "New unit test `t5_pause_message_keeps_its_wording` in `mod tests`. It builds `[att(Verdict::Rejected, Some(..), 0.1, 130)]` and calls `evaluate_before_attempt` with a MarkNumbers whose `agent_minutes` is 130, the way `near_complete_t3_detail_says_why_no_pause` does (:2895-2917). It takes the `T5` fact from `facts(..)` and asserts its detail equals '130 minutes of agent time with no accepted candidate (flag at 60, pause at 120)' and its level equals 'pause'. A second assertion does the same for 61 minutes at 'flag'. Also run `cargo test -p athena-cli --test drain` unchanged, which checks that lines 753 and 1074 still hold; `cargo test --locked` in criterion 6 includes it.",
+      "command": "cargo test -p athena-core t5_pause_message_keeps_its_wording",
+      "observes": "The exact T5 detail text and levels; the drain suite still passes with drain.rs unedited.",
+      "fails_without": "If the wording at scope_guard.rs:984 changed (for example 'active minutes' replacing 'minutes of agent time'), the exact-text assertion would fail. The drain suite builds its expected text in `flag_text` (drain.rs:750-755), so it depends on the guard's wording only through that format.",
+      "seam": "Production entry points: `evaluate_before_attempt` (scope_guard.rs:512) and `facts` (:911), both private and reached from the in-file test module. Fixture: `att` (:2639, exists) and a hand-built `MarkNumbers` (:541). No fake or double is used; the test reads the message the production code produces."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks Athena runs on the final tree, each as its own whole command: `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`. All three must exit 0. The new code uses `Vec` sort and merge and `jiff` (already a dependency of athena-core, Cargo.toml:18), so `--locked` holds with no lockfile change. Athena's recorded check on the final tree is the same evidence.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0; the new tests of criteria 1, 2 and 5 are among the tests that ran.",
+      "fails_without": "Each check fails on the matching fault. A missing or misnamed `active_seconds` (or a missing `Role` use) breaks the build, so `cargo test --locked` exits non-zero. If `attempt_of` still read `wall_time_execution`, `t5_ignores_idle_elapsed_time` fails inside that same run. A changed message at :984 fails `t5_pause_message_keeps_its_wording`, and if the guard's real output changed, the drain suite. An unused import or an unneeded cast in the new code fails `cargo clippy --all-targets --locked -- -D warnings`. An unformatted line fails `cargo fmt --all --check`.",
+      "seam": "The production entry points are the three cargo commands of Athena's own check list, run on the real working tree with the diff applied. No fake or fixture stands in for the code. They exist today (named in the brief's check list); the plan adds no check. The tests they run are added by steps 1 and 4."
+    },
+    {
+      "criterion": 7,
+      "method": "Read the diff: one new bullet at the top of `### Changed` under `## [Unreleased]` (CHANGELOG.md:27), in the style of its neighbours. It gives the request, the root cause (the elapsed dispatch-to-verdict clock counted as agent time), the fix (merged invocation intervals, reader excluded, fallback for records with no invocations), what did not change (60/120, the message, `RunClock`, records, `athena.toml`), '0% of past accepted readings newly refused' (no reading rule), limits and the test names. Run `git status` to see the changed-file set: exactly scope_guard.rs, scoring.rs, docs/design/scope-guard.md and CHANGELOG.md.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "One changelog entry; the changed-file set is the four files.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "Host: Do the two Hades attempts behind the T5 pause (159 elapsed minutes, $3.37) hold under 120 minutes of merged non-reader invocation time? The code cannot show this, because `records/` is absent from the snapshot. The plan's tests use constructed fixtures, so no real-records demonstration with an independent range is possible here. If the two attempts really ran over 120 active minutes, the line stays paused, which is the intended behavior. After landing, `athena status` on the real state shows whether the stored pause still holds."
+  ],
+  "producer_section_sha256": "4313df223daa43d0558fd847b7ca45b3c8f18cbbaa322958123158c5424aaa19"
+}

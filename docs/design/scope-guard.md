@@ -117,7 +117,7 @@ be tuned** unless a basis is given.
 | T2 | Growing plan | Accepted plan lists more than 1.5 times the files or steps of the first plan, or a 3rd planning round | `job-planning.md` plans record files and steps; 1.5 is an estimate | Flag; pause if T1 or T4 also holds |
 | T3 | Cost against forecast | Spend on the line over the forecast p90 for its job kind: flag at 1.0 times, pause at 1.5 times; and over $5 on one line regardless of forecast | The $2.50 per landed job ceiling in `job-planning.md` section 9 (read); the rest is estimate | Flag, then pause |
 | T4 | Same criterion rejected twice | 2 rejections of one line whose unmet acceptance criterion text (or its subject) is the same | The speedup case: three rejections for one time target (request) | Pause before the 3rd attempt |
-| T5 | Wall time on one line | 60 minutes of agent time with no accepted candidate | Prompt-budget trap, about 80 minutes (request) | Flag; pause at 120 minutes |
+| T5 | Wall time on one line | 60 minutes of active agent time (merged invocation run time, not elapsed time since dispatch) with no accepted candidate | Prompt-budget trap, about 80 minutes (request) | Flag; pause at 120 minutes |
 
 T4 compares criteria by the verifier's recorded unmet criterion, normalised to lower case, with numbers
 removed. Where the match is unclear the code reports "maybe" and the line is flagged, not paused.

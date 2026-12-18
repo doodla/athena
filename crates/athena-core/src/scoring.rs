@@ -129,6 +129,37 @@ pub fn totals(invocations: &[Invocation], wall_time_execution: Option<f64>) -> T
     }
 }
 
+/// The seconds an agent was running for a job: the `started_at..ended_at` intervals of its non-reader
+/// invocations, merged so that overlapping runs count once (the busy-interval model of the throughput view).
+/// Reader runs come before dispatch and are left out; so are intervals that end before they start. `None` when
+/// no such invocation remains, so the caller can fall back to another measure.
+///
+/// The scope guard's T5 signal reads this, so that build, check, queue and landing waits between agent runs
+/// do not count as agent time.
+pub fn active_seconds(invocations: &[Invocation]) -> Option<f64> {
+    let mut spans: Vec<(jiff::Timestamp, jiff::Timestamp)> = invocations
+        .iter()
+        .filter(|i| i.role != Role::Reader && i.ended_at >= i.started_at)
+        .map(|i| (i.started_at, i.ended_at))
+        .collect();
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort();
+    let mut total = 0.0;
+    let (mut start, mut end) = spans[0];
+    for &(s, e) in &spans[1..] {
+        if s <= end {
+            end = end.max(e);
+        } else {
+            total += end.duration_since(start).as_secs_f64();
+            (start, end) = (s, e);
+        }
+    }
+    total += end.duration_since(start).as_secs_f64();
+    Some(total)
+}
+
 /// What happened, as the closing path tracks it.
 #[derive(Debug, Clone, Default)]
 pub struct Happened {
@@ -187,3 +218,39 @@ pub fn passed(verdict: Verdict) -> bool {
 }
 
 pub use athena_score::rescore;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::planning_cost_tests::invocation;
+
+    fn run(seq: u32, role: Role, from_min: i64, to_min: i64) -> Invocation {
+        let job = JobId::parse("20261026-000001-aaaa").unwrap();
+        let mut i = invocation(&job, seq, role, 0.1);
+        i.started_at = jiff::Timestamp::from_second(from_min * 60).unwrap();
+        i.ended_at = jiff::Timestamp::from_second(to_min * 60).unwrap();
+        i
+    }
+
+    #[test]
+    fn active_seconds_merges_overlap_and_skips_readers_and_bad_intervals() {
+        // Two overlapping runs merge: 0..30 and 20..40 are 40 minutes, then 100..110 adds 10.
+        let runs = [
+            run(1, Role::Producer, 0, 30),
+            run(2, Role::Planner, 20, 40),
+            run(3, Role::Verifier, 100, 110),
+        ];
+        assert_eq!(active_seconds(&runs), Some(50.0 * 60.0));
+        // A reader is left out, and an interval that ends before it starts is skipped.
+        let runs = [
+            run(1, Role::Reader, 0, 500),
+            run(2, Role::Producer, 10, 20),
+            run(3, Role::Verifier, 90, 40),
+        ];
+        assert_eq!(active_seconds(&runs), Some(10.0 * 60.0));
+        // Nothing to count: no invocation, or only a reader, or only an inverted interval.
+        assert_eq!(active_seconds(&[]), None);
+        assert_eq!(active_seconds(&[run(1, Role::Reader, 0, 30)]), None);
+        assert_eq!(active_seconds(&[run(1, Role::Producer, 30, 0)]), None);
+    }
+}
