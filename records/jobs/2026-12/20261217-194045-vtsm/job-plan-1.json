@@ -1,0 +1,482 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261217-194045-vtsm",
+  "round": 1,
+  "at": "2026-12-18T00:11:14.753211302Z",
+  "invocation_seq": 3,
+  "approach": "Root cause: after a check fails, the check stage never reruns the failed tests, so the record cannot tell a failure the job caused from one already on the base, a flaky one, or a clash with a concurrent change. The baseline is a single run taken at admission. `baseline_for` (run/checks.rs:341) drops it when it was taken on another commit, and a reused CI baseline names no tests. `is_pre_existing` (verify.rs:204) can only compare names against that baseline. Fix at the check stage. (1) athena-data adds `RetestClass` (new, on-base, flaky, unknown) and an optional `CheckRun.retest: BTreeMap<String, RetestClass>`, serde-default and skip-if-empty. (2) run/checks.rs adds `retest_checks`, a driver behind a small `Rerun` trait. For each failed, non-pre-existing check that names tests, it reruns only those tests once on the candidate tree and once on a base snapshot, then classifies each test. Candidate rerun passes: flaky. Fails on both: on-base. Fails on the candidate and the base run completed without it failing: new. A '(did not finish)' or other parenthesised marker, a test over the cap, or a rerun that did not complete: unknown. The production `Rerun` runs the check's own command narrowed with `-- --exact <names>` through `SnapExec` (candidate snapshot, and a base snapshot built as `baseline_checks` builds one at run/checks.rs:1294), so slots, disk gate, timeout and kill switch are reused. (3) run/mod.rs calls it right after the routed checks return and before `mark_pre_existing` (mod.rs:2343) and `held_for_timeout` (mod.rs:2348). (4) verify.rs: `is_pre_existing` and `failure_split` read `retest` (new always blocks; flaky and on-base are excused; no retest result gives the old result exactly). `mark_pre_existing` adds a retest note. The Minor finding gains a flaky clause. (5) `check_result_view` and `verifier_check_views` carry the classes into `CheckResultView.retest`, and briefs.rs renders them under the failed check without naming a cause for unknown. No refusal rule is added; the verdict only becomes more informed, so expected newly-refused readings are 0%.",
+  "decisions": [
+    {
+      "choice": "Rerun in the check stage, inside the branch of check_and_verify that owns the `SnapExec`, after `check_runs = runs` and before `mark_pre_existing`.",
+      "reason": "`exec` (mod.rs:2243) is consumed at mod.rs:2307, so the retest must run inside that branch to reuse the slots, disk gate, env and snapshot restore. `mark_pre_existing` (mod.rs:2343) and `held_for_timeout` (mod.rs:2348) read `is_pre_existing`, so the classes must exist first. If they were set later, a check already marked pre-existing could not be corrected to 'new'. This needs a small edit to run/mod.rs (call, `retest_seam`, re-export), which is not in the deliverable list; the compiler requires it, and it is not a governance file.",
+      "rejected": [
+        {
+          "option": "Retest inside `verification_stage` (run/verification.rs)",
+          "why": "It runs after `mark_pre_existing` and `held_for_timeout`, and `Checked` (verification.rs:8) carries no `SnapExec`, check env or slot queue. It would rebuild all of that."
+        },
+        {
+          "option": "Retest in the producer loop (`run_loop_checks`, run/checks.rs:444)",
+          "why": "That run is advisory, skipped for many changes, and not the verdict's record."
+        }
+      ]
+    },
+    {
+      "choice": "Classify by rerun results, not by the baseline alone. Candidate rerun passes: flaky. Candidate fails and base fails: on-base. Candidate fails and the base run completed (exit code present) without that test failing: new. An absent test, such as one the job added, counts as not failing on the base. A base run with no exit code or no named failures despite a failing exit gives unknown.",
+      "reason": "The recorded jobs need both a base failure with no usable baseline and a candidate-only failure after a concurrent config/test change. `run_check` marks a zero-test run as not passed (core/src/checks.rs:684-689), so 'completed' means an exit code was seen, not `passed`. A marker entry ('<binary> (did not finish)', '(log not read)', '(no failing tests listed)'; see core/src/checks.rs:99-108 and gh/client.rs:371-409) cannot be rerun and is unknown. At most 50 tests per check are rerun, and the rest are unknown, to bound the command.",
+      "rejected": [
+        {
+          "option": "Mark a test new whenever it is missing from the baseline",
+          "why": "This is today's behavior and cannot see flaky tests or a stale baseline."
+        },
+        {
+          "option": "Rerun every test of the check",
+          "why": "It costs a whole extra suite run per tree; a filter of the failed names is enough."
+        }
+      ]
+    },
+    {
+      "choice": "Verdict reading of the classes in `is_pre_existing`: any test classed new makes the check not pre-existing, even if the baseline lists that test. Otherwise a check with a non-empty `retest` is excused when every failed test is flaky or on-base, or was already failing in the baseline per test. An empty `retest` follows the old code path unchanged. `failure_split` puts new first, then 'already' (baseline or on-base); flaky tests are listed in a separate clause of the Minor finding.",
+      "reason": "This is what the acceptance criterion states ('new always blocks; flaky and on-base do not block; no retest result behaves exactly as before'). The old finding text 'newly failing: ...; already failing on the base: ...' (asserted at verify.rs:2950) must not change when `retest` is empty.",
+      "rejected": [
+        {
+          "option": "Treat flaky as a blocker or a warning that blocks",
+          "why": "The request asks for a flaky failure to be told apart from the job's own; blocking it repeats the failure class."
+        },
+        {
+          "option": "A new verdict rule that refuses the job on unknown tests",
+          "why": "A refusal rule is allowed only when information cannot prevent the failure; unknown keeps the old behavior (it blocks unless baseline-excused)."
+        }
+      ]
+    },
+    {
+      "choice": "Gate the real rerun in test builds (cfg(test) or feature test-support) behind a thread-local `retest_seam` in run/mod.rs, modelled on `check_seam` (mod.rs:1719) and `demo_seam` (checks.rs:654): with no seam installed, `retest_failed` returns at once.",
+      "reason": "Existing tests in run/tests.rs install `check_seam` fakes that return failing runs with names. Without the gate, a narrowed rerun would also hit the fake, classify on-base, and flip existing rejected-job tests to pass. With the gate, the production driver `retest_checks` is real and only the process runner is replaced.",
+      "rejected": [
+        {
+          "option": "Always run the retest in tests",
+          "why": "It would change the outcome of existing tests that expect a rejection."
+        },
+        {
+          "option": "Put the fake inside `retest_checks`",
+          "why": "It would put the logic under test in the double."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the new retest step, one line per exit. (a) Nothing to do (nested run, resumed checks at mod.rs:2219, all checks passed, a failed check with no names, or already pre-existing): returns before any snapshot is made and leaves `retest` empty; `mark_pre_existing`, `judge` and the brief read the old behavior. (b) Success: `retest` is set on each CheckRun and is read by `mark_pre_existing` (mod.rs:2343), `held_for_timeout` (checks.rs:591), `verifier_check_views` (verification.rs:513), `judge_with_tree` (verification.rs:412) and the stored verification.json. (c) Candidate rerun with no exit code (timeout or could not start): every test of that check is unknown; the check keeps blocking as before. (d) Base snapshot cannot be made or the base rerun has no exit code: candidate-passing tests are still flaky and the rest are unknown. A line is printed and the job goes on. (e) LowDisk or SlotWait from `SnapExec::exec`, or any other error: one `ui` line like `loop_skip_line`, no hold, no classes for that check, and the job goes on with old behavior. A hold for a retest would stop a job whose first checks already ran. (f) Interrupt or kill switch: `exec` calls `refuse_if_stopped` (checks.rs:172); `retest_failed` re-reads it after the loop as `settle_loop_checks` does (checks.rs:432) and returns that error up, as the checks stage does today. (g) Panic or a base run left dirty: the base snapshot is a directory under job_dir, removed with `crate::pin::remove_tree` on every path as `take_baseline` does (checks.rs:903); the candidate snapshot is restored by `SnapExec::exec` (checks.rs:226-228).",
+      "reason": "The brief requires every exit of a new stage to be tabulated. The retest is advisory evidence for the verdict. An environment problem in it must not end or hold a job that has already passed its checks, and it must not hide a real failure.",
+      "rejected": [
+        {
+          "option": "Hold the job on LowDisk or SlotWait during the retest, as for the first checks",
+          "why": "The check results are already recorded; a hold would resume at checks and repeat the build."
+        }
+      ]
+    },
+    {
+      "choice": "The new decision (D204) states that it takes the alternative D186 rejected: rerun the failing test on the base. It does not use the words 'Amends' or 'Supersedes'. It gives the reason: the baseline may be unusable (other base commit), unnamed (reused CI baseline) or flaky, and `failure_path_finding` only cites paths.",
+      "reason": "Those verbs would require a [[link]] in docs/decision-links.toml (not a deliverable), and the decision gate rejects an unmatched phrase (run/checks.rs:51-60). No [[governs]] entry covers a file this change touches (only D08: snapshot.rs and candidate.rs).",
+      "rejected": [
+        {
+          "option": "Write 'Amends D186 in prose only' and add a link",
+          "why": "It needs an edit to docs/decision-links.toml, which is outside the listed deliverables."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "purpose": "Add `RetestClass` (new, on-base, flaky, unknown; kebab-case) and `CheckRun.retest: BTreeMap<String, RetestClass>` (serde default, skip if empty, documented as new). Add round-trip, old-record and `check_record_file` tests. Add the field to the test literals.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "Add `RetestTree`, the `Rerun` trait, `retest_checks` (driver plus classification, narrowing and the 50-test cap) and `Athena::retest_failed` (builds the production `Rerun` from `SnapExec` for the candidate and a base snapshot, makes the test-build gate, prints the skip lines, always removes the base directory).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Call `retest_failed` after `check_runs = runs` (mod.rs:2299) and before `mark_pre_existing`; add `retest_seam`; re-export `Rerun`, `RetestTree` and `retest_checks` as `pub(crate)`; add the field to its CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/verify.rs",
+      "action": "modify",
+      "purpose": "`is_pre_existing` and `failure_split` read `retest`; `mark_pre_existing` appends a retest clause after the unchanged prefix; the Minor finding gets a flaky clause; `check_result_view` copies `retest` into the view; new tests; literals updated.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/verification.rs",
+      "action": "modify",
+      "purpose": "`verifier_check_views` passes the classes into `CheckResultView.retest` for every failed local check, and keeps the path note as before.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Add `CheckResultView.retest: Vec<(String, RetestClass)>`, render it under a failed check (also when no failed_tests list is printed) without a cause for unknown, add tests, and fix the literal at briefs.rs:3896.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "purpose": "Add the fake-`Rerun` tests for criteria 1, 5 and 7 and the `Athena::go` wiring test with `check_seam` and `retest_seam`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Unreleased/Added entry naming the root cause, the fix, limits (extra builds on a failing job, 50-test cap, unknown stays blocking) and the 0% refusal share.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D204 after D203 with Case, Decision, Alternatives, Tradeoff, Reversal cost and Provenance bullets, without 'Amends' or 'Supersedes'; no existing entry edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/checks.rs",
+      "action": "modify",
+      "purpose": "Add `retest` to its CheckRun literals (7 sites) and tests; no behavior change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/send_back.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literals.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literals (3 sites).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/routing.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gate_counts.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal if it lists every field (the compiler decides).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/status_durations.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/introspection.rs",
+      "action": "modify",
+      "purpose": "Add the new field to the CheckRun literal.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read the test-seam helpers `check_seam` (run/mod.rs:1719) and `demo_seam` (run/checks.rs:654), and `baseline_checks` (run/checks.rs:1283), which builds a base snapshot with `Snapshot::create(&self.git, &p, &p, dir, SnapshotRepo::Base)`.",
+    "records.rs: add `RetestClass` (Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, `rename_all = \"kebab-case\"`) with a `label()` and a short `describe()`. Add `retest: BTreeMap<String, RetestClass>` to `CheckRun` with `#[serde(default, skip_serializing_if = \"BTreeMap::is_empty\")]` and a doc comment that says it is new, keyed by the `failed_tests` names. Add the round-trip, old-record and `check_record_file` tests and update the literal at records.rs:3494.",
+    "run/checks.rs: add `RetestTree {Candidate, Base}`, `trait Rerun { fn rerun(&self, tree: RetestTree, spec: &CheckSpec) -> Result<CheckRun>; }` and `pub(crate) fn retest_checks(runs: &mut [CheckRun], specs: &[CheckSpec], rerun: &dyn Rerun, baseline: Option<&Baseline>)`. It picks failed checks that are not `is_pre_existing`, are not reused-without-names and have non-empty `failed_tests`; skips marker entries (a '(did not finish)', '(log not read)' or '(no failing tests listed)' suffix) as unknown; splits a name into binary and test (`doc-tests <crate>` takes two tokens); caps at 50 tests; builds a narrowed spec by adding `--exact <tests>` after the check's own `--` (adding `--` if none); runs it once per tree; and classifies per the decision above. A rerun error is treated as no exit code.",
+    "run/checks.rs: add `Athena::retest_failed(&self, ctx, exec: &SnapExec<'_>, specs, base: &str, baseline, job_dir, runs)`. It returns at once if nothing failed or (test builds) no `retest_seam` is installed. It builds a base snapshot under `job_dir/retest-base` with `Snapshot::create`, mounts the pin as `baseline_checks` does, builds a second `SnapExec` over it (own prepared tree, env, `gated` already true, a slot queue from the same config), and implements `Rerun` with the two `SnapExec`s. It prints a skip line on an error, removes the base directory with `crate::pin::remove_tree` on every path, and re-reads `refuse_if_stopped` at the end.",
+    "verify.rs: make `is_pre_existing` and `failure_split` read `retest` as in the decision; make `mark_pre_existing` append '; retest: <test> <class>, ...' after the unchanged prefix (so a second call stays a no-op); add the flaky clause to the Minor finding only when a flaky test exists, leaving the old finding text byte for byte otherwise; make `check_result_view` copy `retest`. Add tests (criterion 3).",
+    "run/mod.rs: after `check_runs = runs;` (mod.rs:2299) call `self.retest_failed(...)` with `baseline_for(closing.baseline.as_ref(), p.as_str())`. Add `retest_seam` (cfg test or test-support, thread-local `Rc<dyn Rerun>`, per-thread, with install and Guard) next to `check_seam`. Re-export `Rerun`, `RetestTree` and `retest_checks` as `pub(crate)`. Update its CheckRun literal.",
+    "briefs.rs: add `retest: Vec<(String, RetestClass)>` to `CheckResultView` (Default stays); in `failed_check_detail` (briefs.rs:1250) render a 'Per-test rerun' block before the CI-log block, and let it print even with no failed_tests or tail; update the literal at 3896; add the criterion 4 and 6 tests. verification.rs `verifier_check_views` fills `view.retest` from `run.retest` through `check_result_view` (verify.rs).",
+    "run_pin_tests.rs: add the fake-`Rerun` tests (criteria 1, 5, 7) and the wiring test with `Athena::go`, `check_seam` and `retest_seam`, following `run_with` (run_pin_tests.rs:748) and the check_seam use at run/tests.rs:7340.",
+    "Add `retest: Default::default()` (or `BTreeMap::new()`) to every other CheckRun literal in the files listed (the compiler finds any missed one).",
+    "CHANGELOG.md: add the Unreleased/Added entry (root cause, fix location, limits, 0% newly refused, tests). docs/decisions.md: append D204 after D203 with a Provenance bullet that lists what was read (verify.rs `is_pre_existing`, run/checks.rs `take_baseline` and `baseline_for`, run/mod.rs check stage) and what was run; say it takes the base rerun D186 rejected because the baseline can be missing, from another base commit, unnamed or flaky; do not use 'Amends' or 'Supersedes'.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, and fix anything they report."
+  ],
+  "risks": [
+    {
+      "risk": "Each narrowed rerun still compiles every test binary, because the binary name in a failed_tests entry does not map to a cargo package or target. The slot cleans workspace output after each command (checks.rs:221-224), so each rerun is a cold workspace build.",
+      "mitigation": "The cost is bounded to jobs with a failing named test: one narrowed command per tree per failing check, each under the existing check timeout and build-slot queue. A timeout or slot wait ends in unknown or a skip line, never a hold (exit table). Wall time per failing job is an estimate of two extra workspace test builds; this was not measured, so the producer states it in the CHANGELOG as an estimate."
+    },
+    {
+      "risk": "A real regression is excused as flaky if it passes on a single rerun, or as on-base if the base run fails for another reason (for example the base fails to compile).",
+      "mitigation": "A test classed new always blocks, and on-base or flaky need two observed results: the candidate fails again and the base fails too, or the candidate passes on rerun. Anything unclear (marker entries, no exit code, over the cap) is unknown, which keeps the old blocking behavior. Tests cover each class."
+    },
+    {
+      "risk": "A flaky test that fails on the candidate once and passes later is excused after one rerun only.",
+      "mitigation": "The classification says 'passed when rerun on the candidate' and 'also fails on the base' as facts, with no cause for unknown. The CHANGELOG names flaky as a one-rerun result, not proof."
+    },
+    {
+      "risk": "Adding a field to `CheckRun` touches about 25 literal sites in 15 files, so a missed site fails to compile.",
+      "mitigation": "Add `retest` to every literal listed (compiler-driven); the dependents list names each file from a grep of `queued_s:` and `CheckRun {`. `cargo test --locked` and clippy catch any miss."
+    },
+    {
+      "risk": "The test-build gate could hide a missing wiring in production. The wiring test in run_pin_tests.rs installs the seam, so the call site is exercised.",
+      "mitigation": "The gate is by `cfg(test)` or feature `test-support` and only skips; the dependents entry lists the existing seam tests that must still pass unchanged."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "CheckRun.retest read by is_pre_existing",
+      "dependent": "crates/athena-core/src/run/mod.rs:2343 `mark_pre_existing` and :2348 `held_for_timeout`",
+      "kind": "code",
+      "test": "verify::tests::retest (note idempotent and prefix kept) and run_pin_tests retest_recorded_shapes (wiring test: retest set before the mark; a timeout-only failure has no names and still holds)",
+      "reason": null
+    },
+    {
+      "name": "is_pre_existing",
+      "dependent": "crates/athena-core/src/checks.rs:591 `held_for_timeout`",
+      "kind": "code",
+      "test": null,
+      "reason": "A timed-out check has no exit code and no failed_tests (core/src/checks.rs:692 names only for a process with an exit code), so it never gets a `retest` and the function returns what it did."
+    },
+    {
+      "name": "is_pre_existing",
+      "dependent": "crates/athena-core/src/run/checks.rs:520 `run_loop_checks` (producer loop)",
+      "kind": "code",
+      "test": null,
+      "reason": "The loop runs before the retest and its runs have an empty `retest`, so the old rule applies; no change to the loop."
+    },
+    {
+      "name": "blocking_checks / is_pre_existing",
+      "dependent": "crates/athena-core/src/verify.rs:448 `judge` and :809 `failure_path_finding`",
+      "kind": "code",
+      "test": "verify::tests::retest and the existing a_new_failing_test_beside_one_failing_on_the_base_is_not_pre_existing (verify.rs:2856) and the_finding_for_a_failed_check_separates_new_from_base_failures (verify.rs:2925) still pass",
+      "reason": null
+    },
+    {
+      "name": "PRE_EXISTING_NOTE prefix on a check's note",
+      "dependent": "crates/athena-core/src/gate_counts.rs:73, scope_guard.rs:778, introspect.rs:1163 (read PRE_EXISTING_NOTE)",
+      "kind": "code",
+      "test": null,
+      "reason": "They test `starts_with(PRE_EXISTING_NOTE)` only. `mark_pre_existing` keeps the prefix and appends a retest clause after it, so they read the same prefix. A check excused by flaky or on-base now carries the note too, which is the intent: those rejections no longer count as check failures."
+    },
+    {
+      "name": "check_and_verify's flow with a failing fake check",
+      "dependent": "crates/athena-core/src/run/tests.rs `check_seam` fakes (lines 7340, 7777, 7850, 8079, 8417, 9452, 9850, 12828)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core run::tests (unchanged)",
+      "reason": "In test builds `retest_failed` returns at once unless `retest_seam` is installed, so these tests run the same path as before."
+    },
+    {
+      "name": "retest in test-support builds",
+      "dependent": "crates/athena-cli/tests (drain, lifecycle, status_durations, introspection) built with feature test-support",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli",
+      "reason": "The gate also covers `feature = \"test-support\"`: without a seam no real cargo reruns. Two of these files build `CheckRun` literals (status_durations.rs, introspection.rs) and get the new field."
+    },
+    {
+      "name": "CheckRun gains a field",
+      "dependent": "every CheckRun struct literal: crates/athena-core/src/{status.rs,checks.rs,verify.rs,reading.rs,routing.rs,introspect.rs,scope_guard.rs,gate_counts.rs}, run/{mod.rs,close.rs,send_back.rs,tests.rs}, gh/tests.rs, crates/athena-cli/tests/{status_durations.rs,introspection.rs}, crates/athena-data/src/records.rs",
+      "kind": "code",
+      "test": "cargo test --locked (a missed literal does not compile); `retest: Default::default()` or `BTreeMap::new()` at each",
+      "reason": null
+    },
+    {
+      "name": "records schema for baseline.json and verification.json",
+      "dependent": "crates/athena-gate/src/content.rs:81, records.rs:40, records.rs:88 and xtask/src/decisions.rs:289 (all via `check_record_file`)",
+      "kind": "code",
+      "test": "athena-data retest round-trip test: `check_record_file` accepts a baseline.json and a verification record whose check carries `retest`; the field is serde(default) on an existing deny_unknown_fields struct, so no allow-list changes",
+      "reason": null
+    },
+    {
+      "name": "CheckResultView.retest",
+      "dependent": "crates/athena-core/src/verify.rs:62 `check_result_view` and run/verification.rs:513 `verifier_check_views`; callers verification.rs:82 and run/tests.rs:6276",
+      "kind": "code",
+      "test": "verify::tests::retest (view carries the classes for a failed local check) and a_failing_check_citing_a_changed_path_is_marked_changed_in_its_view (run/tests.rs:6276, unchanged)",
+      "reason": null
+    },
+    {
+      "name": "CheckResultView gains a field",
+      "dependent": "crates/athena-context/src/briefs.rs `CheckResultView` literals (3188, 3896, 4061, 4185) and verification.rs:94-134",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-context",
+      "reason": "The three literals at verification.rs use `..Default::default()`. briefs.rs:3896 lists every field and gets `retest: Vec::new()`; the compiler names any other."
+    },
+    {
+      "name": "baseline record",
+      "dependent": "crates/athena-core/src/run/checks.rs:341 `baseline_for`, :867 `take_baseline`, :1283 `baseline_checks` (the baseline run at admission)",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged: the baseline is still taken once at admission with the same checks; the retest reads the baseline only to skip a check already pre-existing, and builds its own base snapshot."
+    },
+    {
+      "name": "decision gate",
+      "dependent": "docs/decision-links.toml [[governs]] (D08: crates/athena-git/src/snapshot.rs and crates/athena-core/src/run/candidate.rs) and the decision gate `unreconciled_decisions` (run/checks.rs:697)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No changed file is a governed path; D204 uses neither 'Amends' nor 'Supersedes', so `link_problems` finds no unmatched phrase (decision-links.toml:224-229 is the only [[governs]] table)."
+    },
+    {
+      "name": "prompt budgets",
+      "dependent": "crates/athena-cli/tests/budgets.rs and docs/system-facts.md (budget lines)",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-cli --test budgets",
+      "reason": "No prompt file or system-facts line changes; the new brief text is built from inputs, not from the always-loaded sets."
+    },
+    {
+      "name": "refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-core --test refusal_corpus (existing cases, unchanged)",
+      "reason": "No parser, stem list, stop list or reading check is added or changed, so no input forms need corpus cases; the expected newly refused share is 0%."
+    },
+    {
+      "name": "configured checks and CI",
+      "dependent": ".github/workflows/ci.yml and athena.toml checks (fmt, clippy, test)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Unchanged. The retest reuses the check's own configured command (athena.toml `test`: cargo test --locked) and adds only `-- --exact <names>` to the narrowed rerun; `--no-fail-fast` is still added by `cargo_test_args` (core/src/checks.rs:57)."
+    },
+    {
+      "name": "check stage under [parallel] max_concurrency",
+      "dependent": "parallel drain paths: crates/athena-cli/src/drain.rs (`run_job`, `drain_concurrent`) into `Athena::go` and `check_and_verify` (run/mod.rs:929, :2063)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test drain (unchanged cases)",
+      "reason": "The retest runs inside `check_and_verify`, which both the serial and the concurrent drain reach through `go`. It uses `SlotQueue` (`[drain.pipeline] max_check_slots`) as the checks do, so concurrent jobs share slots and a wait over `build_wait_s` is a skip line, not a hold. Job state is unchanged; only `Verification.checks[].retest` is added."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A unit test in run_pin_tests.rs calls `crate::run::retest_checks(&mut runs, &specs, &fake, None)`. `runs` holds one failed `test` check with failed_tests ['lib a::x', 'lib b::y', 'cli (did not finish)']. `fake` is a `Rerun` that records each (tree, spec.run) call. It asserts the fake saw exactly one Candidate and one Base call. Each call's args end with `-- --exact a::x b::y` or equivalent narrowing with only the two real names. The marker is classed unknown and never passed to the runner. A passed check, a pre-existing check and a check with no names cause no calls.",
+      "command": "cargo test --locked -p athena-core retest_checks",
+      "observes": "Exactly two calls to the runner (one per tree) with only the named tests, and the marker entry classed unknown.",
+      "fails_without": "Without `retest_checks` the test does not compile. If the step reran whole checks, passed the marker entry to the runner, or ran a tree twice, the recorded-calls assertions fail.",
+      "seam": "Production entry point `crate::run::retest_checks` (new, run/checks.rs, re-exported `pub(crate)` from run/mod.rs by plan steps 3 and 5). The fake is a test-only `impl Rerun` in run_pin_tests.rs, passed as `&dyn Rerun`. The classification and narrowing logic is in the production function, not the fake. The seam does not exist today; steps 3 and 5 add it."
+    },
+    {
+      "criterion": 2,
+      "method": "In records.rs tests, next to `failing_test_names_round_trip_and_are_read_per_check` (records.rs:3681): (a) a baseline and a verification record whose check carries `retest` {'lib a::x': OnBase, 'lib b::y': Flaky, 'lib c::z': New, 'cli (did not finish)': Unknown} round-trip through `AnyRecord::to_json` and `AnyRecord::parse`; the JSON holds `on-base`, `flaky`, `new`, `unknown`; and `check_record_file('records/jobs/<job>/baseline.json'-style path, bytes)` is Ok. (b) A record serialised without `retest` has no `retest` key and parses to an empty map.",
+      "command": "cargo test --locked -p athena-data retest",
+      "observes": "Equal records after the round trip, accepted paths, and old records parse.",
+      "fails_without": "Without the field or `RetestClass` the tests do not compile. A field without `serde(default)` fails the old-record parse. A field that always serialises fails the 'JSON has no retest key' assertion.",
+      "seam": "Production entry points `AnyRecord::to_json`, `AnyRecord::parse` and `check_record_file` (records.rs:1455), all existing. The fixture is the existing `sample_baseline()` helper (records.rs:3493), with a mutated check. The test adds nothing to the production path."
+    },
+    {
+      "criterion": 3,
+      "method": "New tests in verify.rs next to the tests at verify.rs:2832-2967, using the existing helpers `failing()`, `check()`, `baseline_with()` and `judge_against()`. Table-driven. (i) retest {X: Flaky} with no baseline: `is_pre_existing` true and the verdict passes. (ii) {X: OnBase}: same. (iii) {X: New}: false, even when the baseline lists X; the verdict fails with 'check test failed'. (iv) {X: OnBase, Y: New}: false, and `failure_split` gives new [Y], already [X]. (v) {X: Unknown} with no baseline: blocks. (vi) empty retest: every existing assertion keeps passing, including the exact evidence 'newly failing: lib Y; already failing on the base: lib X'. (vii) `mark_pre_existing` twice is idempotent and starts with PRE_EXISTING_NOTE.",
+      "command": "cargo test --locked -p athena-core verify::tests::retest",
+      "observes": "True/false of `is_pre_existing`, the split lists and the final verdicts per class.",
+      "fails_without": "Without the retest read in `is_pre_existing`, the flaky/on-base check with no baseline still blocks and the 'passes' assertions fail. Without the 'new always blocks' branch, a new test the baseline lists would be excused and the 'blocks' assertion fails.",
+      "seam": "Production entry points `is_pre_existing`, `failure_split`, `mark_pre_existing` and `judge` in verify.rs, driven with CheckRun values that carry `retest`. No double. The helpers exist (verify.rs:1993-2036, 2160)."
+    },
+    {
+      "criterion": 4,
+      "method": "In briefs.rs tests, a verifier brief built with `verifier_brief` from VerifierInputs holding a failed `test` check whose `CheckResultView.retest` is [(lib a::x, New), (lib b::y, OnBase), (lib c::z, Flaky), (cli (did not finish), Unknown)]. It asserts that under the check's line each test is listed with its class and a plain fact: new = 'fails on the candidate, passes on the base'; on-base = 'also fails on the base'; flaky = 'passed when rerun'; unknown = 'could not be rerun'. It also asserts the unknown line does not contain 'job caused', 'caused', 'pre-existing' or 'flaky'.",
+      "command": "cargo test --locked -p athena-context retest",
+      "observes": "The rendered brief text.",
+      "fails_without": "Without the field and the rendering, the test does not compile. If the text named a cause for unknown, the 'no cause words' assertion fails.",
+      "seam": "Production entry point `verifier_brief` (briefs.rs; `verifier_brief_with_evidence` at line 1493). The input is a plain `CheckResultView` literal as the existing tests build (briefs.rs:3895). The seam exists."
+    },
+    {
+      "criterion": 5,
+      "method": "In run_pin_tests.rs. A fake `Rerun` is scripted by (tree, test): `lib a::both` fails on Candidate and Base; `lib b::flaky` passes on the Candidate rerun; `lib c::mine` fails on the Candidate and passes on the Base (exit 0). Run `crate::run::retest_checks` on one failed `test` check naming the three, with no baseline. Assert `retest` is {both: OnBase, flaky: Flaky, mine: New}. Then build three single-test checks and assert `is_pre_existing` is true for both and false for `mine`. Last, `judge` with each check: the first two checks give no 'check test failed' reason; `mine` gives it and a Fail verdict. The test asserts per-class results, not one job's.",
+      "command": "cargo test --locked -p athena-core retest_classes",
+      "observes": "Assigned classes and the verdict per case.",
+      "fails_without": "On the old code the test does not compile (no `retest_checks`, no `retest` field). If retest_checks left `retest` empty or `is_pre_existing` ignored it, the first two checks would block and the assertions fail.",
+      "seam": "Production entry points `crate::run::retest_checks`, `crate::verify::is_pre_existing` and `crate::verify::judge`. The fake is a test-only `impl Rerun` returning scripted CheckRuns, injected as `&dyn Rerun`; no logic is in the fake. `retest_checks` is added by step 3, with the `pub(crate)` re-export in run/mod.rs by step 5."
+    },
+    {
+      "criterion": 6,
+      "method": "Two briefs from the same VerifierInputs. One check has `retest` empty and is compared byte for byte with the brief built from the same view with the field's default; the expected text is the old rendering, so a check without a retest is unchanged. The other has a retest. The first has no 'on the candidate' or 'rerun' line; the second has the classification lines, which the first lacks.",
+      "command": "cargo test --locked -p athena-context retest",
+      "observes": "The classification text appears only when a retest exists.",
+      "fails_without": "Without the rendering, the classification assertions fail; if a check without `retest` changed its text, the equality with the old rendering fails.",
+      "seam": "Production entry point `verifier_brief`; the seam exists (see criterion 4)."
+    },
+    {
+      "criterion": 7,
+      "method": "In run_pin_tests.rs, two cases through the same production calls: (A) docs-only candidate: `changed_paths` = ['docs/notes.md'], a `test` check failing 'policy_tests docs_have_toc', no usable baseline (None); the fake Rerun fails it on both trees, so it is classed on-base and `judge` gives no 'check test failed'. (B) concurrent config/test clash: candidate failing 'cli_tests config_key_listed' while the base rerun exits 0 without that test; it is classed new and `judge` fails with the check reason; the verifier brief built from `verifier_check_views` shows the class. Plus a wiring test using `Athena::go` (same pattern as `run_with`, run_pin_tests.rs:748): install `check_seam` (run/mod.rs:1719) to fail the `test` check with named tests, and install `retest_seam` (new) with a scripted Rerun. Assert the stored verification's check has `retest` and the verdict has no 'check test failed' reason.",
+      "command": "cargo test --locked -p athena-core retest_recorded_shapes",
+      "observes": "A: on-base and no blocking reason. B: new and a blocking reason. Wiring: `retest` stored in the verification record before `mark_pre_existing`.",
+      "fails_without": "On the old code the test does not compile. If `is_pre_existing` ignored the retest, the docs-only case would block and fail the 'passes' assertion. If the retest classed a candidate-only failure as on-base, the second case would pass and fail the 'blocks' assertion.",
+      "seam": "Production entry points `crate::run::retest_checks`, `crate::verify::judge_with_tree`, and `Athena::go` through `check_and_verify`. Fakes: `Rerun` impl (test only, `&dyn Rerun`) and `retest_seam::install` (new, run/mod.rs, step 5) next to the existing `check_seam::install`. check_seam exists; retest_seam is added by step 5."
+    },
+    {
+      "criterion": 10,
+      "method": "Run `git diff --stat` and `git status`; list the changed paths. They are only crates/**/*.rs, CHANGELOG.md and docs/decisions.md. None under .github/workflows, nor athena.toml, defaults.toml or docs/decision-links.toml. Search the diff for a new `bail!`, an `admission.rs` or `reading/` change, and for a new refusal in `judge`: none. `cargo test --locked -p athena-core --test refusal_corpus` also runs, for the existing cases only; no new case is added because no refusal or matching rule changes.",
+      "command": "cargo test --locked -p athena-core retest_wiring",
+      "observes": "The changed file list and the absence of a new refusal; expected newly-refused share 0% (the change only adds information).",
+      "fails_without": "Not applicable: this is a content criterion on the diff.",
+      "seam": "No seam. It reads the diff with git; the corpus test is an existing check, unchanged."
+    },
+    {
+      "criterion": 8,
+      "method": "Read the diff. CHANGELOG.md has an Unreleased entry in the Added section that names the root cause (no per-test rerun on base and candidate, so job-caused, already-failing and flaky failures were indistinguishable), the request jobs (20261017-044408-wcwy and the others), the fix at the check stage and its limits (extra builds on a failing job, and the 50-test cap). docs/decisions.md gets a new `## D204 · ...` entry after D203 (decisions.md:6270) with Case, Decision, Alternatives, Tradeoff, Reversal cost and Provenance bullets in the form of D186. No existing line is edited, which `git diff` shows as additions only; D204 does not use 'Amends' or 'Supersedes'.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "Only added lines in both files; the root-cause sentence is present.",
+      "fails_without": "Not applicable: content criterion. The xtask decision policy tests (run by `cargo test --locked`) fail if D204 lacks its bullets or the log's format breaks.",
+      "seam": "No seam; the diff of two prose files."
+    },
+    {
+      "criterion": 9,
+      "method": "The verifier runs `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The records are Athena's own recorded checks on the final tree; the producer runs the same three before the report.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0.",
+      "fails_without": "Not applicable: this is Athena's own check. A missed CheckRun literal, an unformatted file or a clippy lint fails the named check.",
+      "seam": "No seam. These are the configured checks (athena.toml test, clippy and fmt entries)."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "f0c97a5ab6f03514fde7ba6a9370a1e9df159db663685887809d2b818c271500"
+}
