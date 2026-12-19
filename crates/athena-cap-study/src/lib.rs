@@ -117,7 +117,7 @@ impl Capability for Study {
         for p in change.paths() {
             if p.starts_with("target/") || p.contains("/target/") {
                 violations.push(PolicyViolation {
-                    rule: "build-output".into(),
+                    rule: athena_core::admission::RULE_BUILD_OUTPUT.into(),
                     path: Some(p.to_string()),
                     detail: format!(
                         "{p} looks like build output, which never belongs in the repository"
@@ -127,7 +127,7 @@ impl Capability for Study {
                 ids.insert(id);
             } else if p != "CHANGELOG.md" {
                 violations.push(PolicyViolation {
-                    rule: "study-outside-directory".into(),
+                    rule: athena_core::admission::RULE_STUDY_OUTSIDE_DIRECTORY.into(),
                     path: Some(p.to_string()),
                     detail: format!(
                         "{p} is outside the study's directory; a study job changes one studies/<id>/ directory and CHANGELOG.md"
@@ -138,7 +138,7 @@ impl Capability for Study {
         if ids.len() > 1 {
             let named: Vec<&str> = ids.into_iter().collect();
             violations.push(PolicyViolation {
-                rule: "study-one-directory".into(),
+                rule: athena_core::admission::RULE_STUDY_ONE_DIRECTORY.into(),
                 path: None,
                 detail: format!(
                     "the change spans {} study directories ({}); a study job changes one studies/<id>/ directory",

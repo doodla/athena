@@ -831,7 +831,7 @@ impl Athena {
                 config.budget.verifier_timeout_s,
             )
             .map_err(|e| NamedRefusal {
-                rule: "check_reading_size",
+                rule: READING_SIZE_RULE,
                 text: format!("{e:#}"),
             })?;
         }

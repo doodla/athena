@@ -105,7 +105,7 @@ impl Capability for Change {
             .paths()
             .filter(|p| p.starts_with("target/") || p.contains("/target/"))
             .map(|p| PolicyViolation {
-                rule: "build-output".into(),
+                rule: athena_core::admission::RULE_BUILD_OUTPUT.into(),
                 path: Some(p.to_string()),
                 detail: format!(
                     "{p} looks like build output, which never belongs in the repository"
