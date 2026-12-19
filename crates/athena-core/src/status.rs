@@ -1207,7 +1207,7 @@ impl Athena {
             let id = &line.id;
             match line.state.as_str() {
                 "queued" => next.push(format!("athena go {id}   # reads it first, then asks to run it · or: athena close {id} --why \"...\"")),
-                "proposed" if line.set_aside.is_some() => next.push(format!("athena close {id} --why \"needs rewording\"   # then ask again with the request reworded · or: athena go {id}   # reads it again")),
+                "proposed" if line.set_aside.is_some() => next.push(format!("the next drain closes {id} as deemed impossible: its last 3 reads were refused by one rule   # ask again with the request reworded · or: athena close {id} --why \"...\"")),
                 "proposed" => next.push(format!("athena go {id}   # or: athena correct {id} \"<line>\" · athena close {id} --why \"...\"")),
                 "declined" => next.push(format!("athena correct {id} \"<line>\"   # or: athena close {id} --why \"...\"")),
                 "interrupted" => match &line.retried_as {
@@ -1259,6 +1259,8 @@ impl Athena {
             next.push("athena start   # the kill switch is on; new work is blocked".into());
         }
         next.extend(self.open_job_next_lines(&records, &scan.open));
+        // Every open request of a line that stopped shows the retry it is owed or why it ends.
+        next.extend(self.stopped_lines(&records));
         // Marks that no longer hold under the current attempts are not shown.
         let lines = self.live_marks(&records);
         for l in lines.iter().filter(|l| l.is_pause()) {
@@ -3484,6 +3486,162 @@ pub(crate) mod planning_cost_tests {
         assert_eq!(throughput.window_with_landing_record, 1);
         // The wait for the landing record is time spent, so it is not idle time.
         assert_eq!(throughput.idle_minutes, 0.0);
+    }
+
+    /// A 40-character lowercase hex sha made from `n`, so each fixture commit has its own.
+    fn sha(n: u64) -> String {
+        format!("{n:040x}")
+    }
+
+    /// A commit of `kind` for the landing fixtures below, valid under `LandingCommit::validate`: a job landing
+    /// names its job and verification; the other kinds name neither.
+    fn commit_of(
+        kind: athena_data::history::LandingKind,
+        job: Option<&str>,
+        n: u64,
+        at: jiff::Timestamp,
+    ) -> athena_data::history::LandingCommit {
+        athena_data::history::LandingCommit {
+            sha: sha(n),
+            tree: sha(n + 1000),
+            kind,
+            job: job.map(id),
+            verification: job.map(|_| athena_data::RecordId::generate(at)),
+        }
+    }
+
+    /// A landing record written at `created_at` for pull request `pr`, holding `commits`, valid under
+    /// `Landing::validate` (checked here, so a fixture that the real loader would refuse fails at once).
+    fn landing_with(
+        pr: u64,
+        created_at: jiff::Timestamp,
+        commits: Vec<athena_data::history::LandingCommit>,
+    ) -> athena_data::history::Landing {
+        let landing = athena_data::history::Landing {
+            id: athena_data::RecordId::generate(created_at),
+            created_at,
+            pr_number: pr,
+            head_sha: sha(pr * 10),
+            host_commit: sha(pr * 10 + 1),
+            merge_method: athena_data::history::MergeMethod::Squash,
+            commits,
+            intent: athena_data::RecordId::generate(created_at),
+        };
+        landing.validate().expect("the fixture landing is valid");
+        landing
+    }
+
+    /// The case of docs/design/agent-and-build-slots.md 6.1: a job's commit is listed by the record written
+    /// when it merged and again by a record written 35.2 hours later. The job's landing stage ends at the first.
+    #[test]
+    fn the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job() {
+        use athena_data::history::LandingKind::{JobLanding, RecordsOnly};
+        let first = t("2026-10-29T10:21:18Z"); // 4.3 minutes after the verifier ended at 10:17.
+        let again = first
+            .checked_add(jiff::SignedDuration::from_secs_f64(35.2 * 3600.0))
+            .unwrap();
+        let build = |at, pr, n| {
+            landing_with(
+                pr,
+                at,
+                vec![
+                    commit_of(RecordsOnly, None, n, at),
+                    commit_of(JobLanding, Some(LANDED_JOB), 5, at),
+                ],
+            )
+        };
+        let (early, late) = (build(first, 380, 1), build(again, 415, 2));
+        for landings in [vec![early.clone(), late.clone()], vec![late, early]] {
+            let mut records = landed_job_records();
+            records.landings = landings;
+            let landed = landed_jobs(&records);
+            assert_eq!(landed.len(), 1);
+            assert!(landed[0].landing_found);
+            assert_eq!(landed[0].landed_at, first);
+            assert!(
+                (landed[0].stages.landing_and_rebuild - 4.3).abs() < 1e-6,
+                "the stage is {} minutes, not the 35.2 hours to the second record",
+                landed[0].stages.landing_and_rebuild
+            );
+        }
+    }
+
+    #[test]
+    fn a_records_only_or_intervention_commit_does_not_end_the_landing_stage() {
+        use athena_data::history::LandingKind::{DeclaredIntervention, JobLanding, RecordsOnly};
+        const RETRY: &str = "20261029-103000-rty1";
+        const OTHER: &str = "20261029-110000-pth1";
+        const NO_RECORD: &str = "20261029-120000-nxr1";
+        let at = |s: &str| t(s);
+        let (r1, r2, r3) = (
+            at("2026-10-29T10:21:00Z"),
+            at("2026-10-29T10:40:00Z"),
+            at("2026-10-29T11:30:00Z"),
+        );
+        let landings = vec![
+            // R1: a records-only commit and job A's landing.
+            landing_with(
+                1,
+                r1,
+                vec![
+                    commit_of(RecordsOnly, None, 1, r1),
+                    commit_of(JobLanding, Some(LANDED_JOB), 2, r1),
+                ],
+            ),
+            // R2: a declared intervention and a records-only commit, and a job of no interest here.
+            landing_with(
+                2,
+                r2,
+                vec![
+                    commit_of(DeclaredIntervention, None, 3, r2),
+                    commit_of(RecordsOnly, None, 4, r2),
+                    commit_of(JobLanding, Some(OTHER), 5, r2),
+                ],
+            ),
+            // R3: job A listed again, with job B, a retry that has its own id.
+            landing_with(
+                3,
+                r3,
+                vec![
+                    commit_of(JobLanding, Some(LANDED_JOB), 2, r3),
+                    commit_of(JobLanding, Some(RETRY), 6, r3),
+                ],
+            ),
+        ];
+        let mut all = timed_job(
+            LANDED_JOB,
+            t("2026-10-29T10:00:00Z"),
+            minutes(0.0, 0.0, 10.0, 2.0, 5.0, 0.1),
+            OutcomeState::Landed,
+        );
+        all.extend(timed_job(
+            RETRY,
+            t("2026-10-29T10:30:00Z"),
+            minutes(0.0, 0.0, 10.0, 2.0, 5.0, 0.1),
+            OutcomeState::Landed,
+        ));
+        all.extend(timed_job(
+            NO_RECORD,
+            t("2026-10-29T12:00:00Z"),
+            minutes(0.0, 0.0, 10.0, 2.0, 5.0, 0.1),
+            OutcomeState::Landed,
+        ));
+        let mut records = loaded(all);
+        records.landings = landings;
+        let landed = landed_jobs(&records);
+        let by_job = |job: &str| landed.iter().find(|j| j.id == job).unwrap().clone();
+        // Job A ends at R1 (10:17 verifier end, 4 minutes later), not at R3 and not at R2's other commits.
+        assert_eq!(by_job(LANDED_JOB).landed_at, r1);
+        assert!((by_job(LANDED_JOB).stages.landing_and_rebuild - 4.0).abs() < 1e-6);
+        // The retry's verifier ended at 10:47; its first record is R3 at 11:30.
+        assert_eq!(by_job(RETRY).landed_at, r3);
+        assert!((by_job(RETRY).stages.landing_and_rebuild - 43.0).abs() < 1e-6);
+        // A job with no record keeps the outcome time and landing_found false.
+        let none = by_job(NO_RECORD);
+        assert!(!none.landing_found);
+        assert!((none.stages.landing_and_rebuild - 0.1).abs() < 1e-6);
+        // R2 lists only a job whose own records are not in this set; it leaves the others alone.
+        assert_eq!(landed.len(), 3);
     }
 
     #[test]

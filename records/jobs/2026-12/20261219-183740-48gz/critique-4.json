@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-183740-48gz",
+  "round": 4,
+  "at": "2026-12-19T19:23:39.548770569Z",
+  "invocation_seq": 9,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Settle treats a request the user put on hold as making its line wanted, so it queues a retry, closes the line as deemed impossible, or closes it as superseded, against an explicit hold",
+      "evidence": "JobRecords::on_hold says 'Drain never dispatches such a job' (store.rs:127-131). prepare does not even read an on-hold item (drain.rs:2821). Hestia leaves an on-hold request alone because re-queueing it 'would close it and queue a copy with no hold, which drain would dispatch' (hestia.rs:1856-1860). Under Decision 1, an open Queued/Proposed request makes its line wanted, whatever its hold. Take a line at hard 2..3 whose only open request is on hold. Settle's Retry rung queues 'try again on <newest failed>' with no hold, and the drain then runs it and spends budget. At hard >= 4, close_with closes the held request as deemed impossible. Superseded can close a held request too. The plan has no test with a held request. Fix: Do not let an on-hold request make a line wanted. While any open request on a line is on hold, settle does nothing on that line: no queued retry, no deemed-impossible close, no superseded close. The line becomes wanted again only through this drain's worked ids or another open request that is not on hold. stopped_lines shows such a line as 'on hold'. Add a scope_guard unit test, 'a line whose open request is on hold gets no retry and no close', at hard 2 and at hard 4. Extend Test B with an on-hold request on a line at hard 2.",
+      "location": "Decision 1 (wanted line = any open Queued/Proposed/interrupted request), Step 2 (settle_lines), Decisions 3, 5 and 7; crates/athena-core/src/store.rs:127-138; crates/athena-core/src/hestia.rs:1856-1860; crates/athena-cli/src/drain.rs:2821-2824",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Rule (b) as worded does not hold the item at its in-loop retry, so the overshoot bound and the 3(c) assertion depend on a reading the text does not give",
+      "evidence": "At the loop top before an item's second attempt, the item's own request is already Closed: its first job failed. Rule (b) holds only 'every open item'. With three workers starting at hard 3, the first attempts make hard 6. If closed items are not held, each in-loop retry then runs, giving hard 9. The test asserts 4..6, and Decision 8's own rejected option ('a line starting at 3 would reach 5') shows the intent is to hold. The old line_holds holds any job id it is given, whatever its state (scope_guard.rs:1084-1117). Fix: Word (b) as 'every item of the line, open or closed, as asked at the loop top', the same as (a). Add a unit test: a closed retry item asked at hard 4 is held.",
+      "location": "Decision 2 rule (b) ('every open item is held') vs Decision 8 (bound W-1) and Demonstration 3(c); crates/athena-cli/src/drain.rs:2409-2428",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "When a person (or Hestia's or code_health's automatic close) closes the line's newest request while an older fresh request is still open, that request stays held under (c) for ever, and status says a retry is owed that never comes",
+      "evidence": "Rule (c) holds a fresh request at hard 2..3. Settle skips any line whose tail is a Dropped close with a reason that is not deemed-impossible or superseded. Other automatic Dropped closes exist besides a person's: code_health.rs:840 (retired) and hestia.rs:2969. stopped_lines still lists the open request with 'retry of <job> owed'. The request is never worked, retried or closed, which is the 'passed over with no outcome' state that criterion 5 is meant to end. Fix: For this case, show the open request in status as stopped because the line's newest request was closed, with the next step 'athena close' or reword. Or, when the tail was closed, release the hold on older open requests. Add a unit test for the chosen behavior.",
+      "location": "Decision 1 ('never acted on when its newest request is Closed Dropped by a person'), Decision 10 (status), Decision 2 rule (c)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "After the kill switch stops the drain, the after-loop settle's queue_retry is refused, so the retry owed to a line with no open request is lost; the documented limit does not name this case",
+      "evidence": "queue_retry calls queue_to_run, which calls queue_request(text, true), which calls refuse_if_stopped() first (reading.rs:989-998). It bails while `athena stop` is in force. RealSteps::stop_requested reads the stop file (drain.rs:5464-5466). Exit (8) turns the refusal into a note. The line then has no open request, so the next drain does not treat it as wanted. Fix: Name the kill-switch case in the documented limit, in D212 and the drain help, next to process death and panic. Or have record-only settle actions skip the admission check when the stop is a drain stop rather than a refusal of new work. Then say which of the two the plan chose.",
+      "location": "Decision 1 ('only a process death or a worker panic ... loses it'), Decision 11 exits (1), (8) and (15); crates/athena-core/src/reading.rs:995-998; crates/athena-cli/src/drain.rs:5464-5466",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The test does not say how it builds lines at hard 2 and hard 4 with no open request without running the new settle",
+      "evidence": "With the new code, any drain that makes those attempts runs settle on lines it worked. It would queue a retry at hard 2 or write a verdict at hard 4, so the fixture would not have the state the test claims. The plan says only 'build, before the drain'. Fix: State the construction: for example, Athena::go and Athena::retry outside the drain, using rejecting_verdict_for(n) with different words for each attempt, or records written directly. Before the drain under test, assert that the fixture has the expected hard count and no open request.",
+      "location": "Demonstration for criterion 1, Test B (historical_lines_with_no_open_request_are_left_alone)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 4 resolves the round-3 blocker. `settle` now acts only on \"wanted\" lines: lines with an open request, or lines holding an id this drain worked. Historical lines with no open request are left alone, and a drain-level test covers this. The three round-3 minors are also resolved. Settle is never skipped on a stop. Superseded is keyed to the accepted job's landing time and the line's words. The criterion-2 prompt check now looks only at the first invocation of each read. Earlier majors stay answered. I checked the cited seams in the snapshot and they exist: the wave loop and its join at drain.rs:3860-3916; JobLine.item/job at 1338-1342; JobLimit returned before any read at 1878; prepare's fill loop not reading once the job limit is reached at 2828-2836; close_with as one commit at manage.rs:192-216; queue_retry and its guards at reading.rs:1313-1380. One new major remains, in the changed Decision 1: the wanted-line rule counts an open request the user put on hold (`athena hold`). Settle would then queue a retry, close the line as deemed impossible, or close it as superseded, overriding an explicit hold. The drain and Hestia both refuse to do that (drain.rs:2821, hestia.rs:1856-1860). The minor findings are: ambiguous wording in hold rule (b), which the overshoot bound relies on; an older open request held forever after a person closes the line's newest request; a kill-switch case the documented limit misses; and an unstated way to build the fixture for the historical-lines test. Verdict: revise."
+}

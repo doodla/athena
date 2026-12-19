@@ -599,7 +599,9 @@ mod tests {
         let found = link_problems(base_list, &list, base_log, &log);
         assert!(found.is_empty(), "{found:?}");
         // Without its link, the phrase of D187 is held.
-        let found = link_problems(base_list, base_list, base_log, &log);
+        // The log is read up to the entry before D212, whose own phrase (D212 amends D127) has its link.
+        let log = &log[..log.find("\n## D212 · ").expect("D212 is in the log")];
+        let found = link_problems(base_list, base_list, base_log, log);
         assert_eq!(
             found,
             [athena_data::decision_links::LinkProblem::NoLink {

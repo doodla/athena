@@ -308,10 +308,21 @@ so a run is not seen to end here
   reinstall needed  a job landed and its athena.toml needs a newer Athena than the one running (a new key, for \
 instance); the job is landed and not a failure; reinstall Athena (./setup.sh) and run the drain again
 
-A line of work with two attempts that did not land (rejected, failed, or verified but its pull request was not \
-merged) and none accepted is held, awaiting diagnosis: the drain does not retry it, passes its items over and \
-goes on. The diagnosis job is not built yet. The hold is not a file; it lifts when a pull request lands or the \
-request words change.
+Keep at it: a line of work with two attempts that did not land (rejected or failed, none accepted) is owed a \
+retry of its newest failed job. A fresh request on that line waits for the retry, and the drain queues the retry \
+itself (a settle step that runs when no worker runs: before the queue is first listed, after each wave and at the \
+end, a stop included; the report names each retry it queued). At 4 attempts that did not land the line is closed \
+as deemed impossible: each open request of it is closed, or one closed request is recorded when none is open, \
+with the attempts and the last unmet criterion as the reason, and what depends on it stays held. With W workers \
+a line may overshoot 4 by at most W - 1 attempts. A request whose last two reads were refused by one reading \
+rule gets one more read, told which rule and why; a third refusal closes it as deemed impossible, naming the \
+rule. Verified work whose pull request the host has not taken is never retried or closed: it waits. A request \
+the user put on hold keeps the ladder away from its line until `athena release` or `athena close`; a paused \
+line is left alone. The ladder is derived from the records each time; nothing is stored. Limits kept on \
+purpose: a pull request closed unmerged keeps its line waiting; Hestia may queue a deemed-impossible cause \
+again; and a retry owed to a line with no open request is lost when it cannot be queued after the drain ended \
+(the kill switch, the budget check) or when the drain dies or a worker panics before the settle step: the \
+report then names `athena retry <job>`.
 
 Order: planning comes first. Every open request is fleshed out (goal, requirements-ladder rung, acceptance, \
 open questions, dependencies, the paths it touches) and all of them are planned together. Drain works the \

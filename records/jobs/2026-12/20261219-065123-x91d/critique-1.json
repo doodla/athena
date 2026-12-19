@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-065123-x91d",
+  "round": 1,
+  "at": "2026-12-19T16:25:16.75849349Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/main.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/main.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Verified pull requests still waiting to merge count toward GIVE_UP_ATTEMPTS, so the plan re-runs finished work and closes it as 'deemed impossible'",
+      "evidence": "`unlanded_jobs` includes every job closed Landed locally whose link is not `taken_by_host()`, and `taken_by_host` is `state == LinkState::Landed`. A link in state `Open` ('Opened, not yet seen merged') therefore counts as an attempt that did not land, and `line_holds` counts it with Rejected/Failed through `request_records_with`. Today's hold is harmless for such a line: 'It clears when enough of those pull requests land'. Under the plan, a line whose verified pull requests are open gets the Retry stage. That runs a fresh producer and opens competing pull requests for the same work. At 4 the request is closed Dropped as 'deemed impossible'. If one of those pull requests merges later, the records say both 'landed' and 'deemed impossible' for one line. This is a false positive in the rule that decides 'impossible'. Fix: Count only Rejected and Failed attempts, plus MergedUnverified links, toward GIVE_UP_ATTEMPTS. For a line whose unlanded attempts include an Open link, keep a non-terminal state whose status note names the pull request it waits on, or route it to the existing carry/re-land path. Never close it as impossible. Add a test: 4 verified-but-Open attempts are not deemed impossible.",
+      "location": "Decision 1 / scope_guard.rs:1050-1070, 1095-1098; pr.rs:27-36, 68-70",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The status rendering in display.rs is not in the plan: the new note never reaches `athena status`, and adding the field breaks the display.rs literals",
+      "evidence": "The human status line is built by display.rs `plan_suffix` (1154-1162), which joins hold, retried_as, on_hold, set_aside and worker. Nothing would render a new `line_note`. display.rs:2941 and 3040 build `athena_core::status::JobLine { ... }` without `..Default`, so adding a field breaks compilation of those tests. The dependents entry says only that 'display.rs test at 3057 still passes'. The criterion-4 demonstration checks `scan_jobs`, not the rendered output, so 'every stopped request shows a next retry or a terminal reason' in the status output goes unshown. Fix: Add crates/athena-cli/src/display.rs to Files: render `line_note` in `plan_suffix` and update the literals at 2941 and 3040. Add a display test asserting the rendered retry note. List display.rs rendering under the JobLine dependent.",
+      "location": "Files (status.rs) / Dependents (JobLine) / Criterion 4 demonstration; crates/athena-cli/src/display.rs:1140-1162, 2941, 3040",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Hestia reads the new Dropped closes as a person's 'turned down' close, and the dependents list omits it",
+      "evidence": "`closed_by_person` returns true for any Dropped, Declined or Abandoned request whose reason does not start with 're-queued as '. `addressing_request` then keeps treating that request as addressing its introspection cause, so Hestia does not queue the cause again until a newer introspection appears. A Hestia-queued request that cites introspection ids and is closed by the drain as 'deemed impossible' would be counted as a person's turn-down. The dependents entry names only `job_history` and `Plan::build_with`. Fix: Add hestia.rs `closed_by_person`/`addressing_request` to the dependents. State whether a drain 'deemed impossible' close should suppress re-queuing, which is plausibly right ('understood'). Either keep that behavior with a test, or give the close a distinct prefix that `closed_by_person` excludes. Cover it with a hestia.rs test.",
+      "location": "Dependents ('Closing a queued or proposed request as Dropped'); crates/athena-core/src/hestia.rs:826-901",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Writing a phantom same-words request only to close it adds request jobs that every request reader counts, and concurrent workers can each write one",
+      "evidence": "For an item whose own job is already closed Rejected, the plan queues a same-words request with `queue_to_run` and closes it Dropped. `records.request_jobs()` feeds `request_records_with`, `job_history`, Hestia and throughput, so each phantom request is a new request with zero attempts. With 3 workers, two can reach Impossible and each write one. `queue_to_run` also 'refuses what ask refuses' (run/tests.rs:11647), and the plan does not say what refusals are possible here. Fix: Before writing, check that the line has no open request or earlier deemed-impossible close, so at most one phantom request exists per line, and test this with the 3-worker fixture. State the refusal cases of `queue_to_run` that lead to the fallback.",
+      "location": "Decision 5 exit (4) / Step 3 `deem_impossible` for a closed job",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "'Deemed impossible' never lifts, unlike the hold it replaces: the same words stay closed after a root cause elsewhere is fixed",
+      "evidence": "Today's hold note says it clears when pull requests land or the words change. Under the plan, any later ask of the same words joins the line (`same_text_as`, scope_guard.rs:856-860), sees 4 attempts and is closed with no run. The only way back is rewording, which is unnatural for a request that failed because of an Athena-side fault fixed later. Fix: In D212, the close reason and the help text, state how a person reopens a deemed-impossible line, for example by rewording or an explicit retry that starts a fresh line. Consider letting `athena retry <job>` bypass the ladder once.",
+      "location": "Dependents ('A closed deemed-impossible request stays on its line') / D212",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A request stopped by two refusals from a reading rule is labelled 'deemed impossible' though the refusal may come from Athena's own rule",
+      "evidence": "The close reason will read 'deemed impossible: needs rewording: ... refused by reading rule X'. The request may be feasible and the rule over-strict. Fix: Consider wording the reason as 'closed: cannot be read as worded: ...' so readers can tell a reading-rule stop from a work line that failed 4 times.",
+      "location": "Decision 3 / reading.rs:1598-1633",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan matches the accepted reading. It turns the two drain pass-overs into a bounded ladder that ends in a recorded close, and the files and line numbers it cites are accurate: the `HOLD_ATTEMPTS` constant at scope_guard.rs:82, `line_holds` at 1079-1120, `hold_note` at 1126-1141, drain.rs `attempts` at 2394-2537, `set_aside_reason`/`read_ends` at reading.rs:1572-1633 with the `attempt == 2` re-ask, and `close`/`close_with` at manage.rs:74-235. Adding drain.rs and main.rs to the edits is justified. Three problems need fixing before the verdict can be accept. (1) The ladder counts verified jobs whose pull request is still open as attempts that did not land. Those lines would be re-run by the producer and then closed as \"deemed impossible\", although the verified work may still merge. (2) `athena status` output comes from display.rs, which the plan neither changes nor lists. Its `JobLine` literals would stop compiling, and the new line note would never appear in the human status output that criterion 4 is about. (3) Hestia's `closed_by_person` reads exactly the kind of Dropped close the plan writes, and the dependents list leaves it out."
+}

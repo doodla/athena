@@ -1,0 +1,97 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-063257-2pyh",
+  "round": 1,
+  "at": "2026-12-19T14:17:27.230168974Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/status/throughput.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/status/throughput.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/status.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/status.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/common/mod.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/common/mod.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Request-to-main is reported as 'not measured', and a stage-minutes median that cannot see waits stands in for it, although the records can supply the before figure",
+      "evidence": "Criterion 2 requires 'the measured landed jobs per day and median request-to-main time before and after, each labeled as measured or estimated'. The plan says 'Request-to-main is stated as not measured by status (it starts at the reader), with the median per landed job labelled as the nearest measure.' That median is the sum of StageMinutes (throughput.rs:485-492): role_minutes per role plus landing_and_rebuild. It leaves out the queue time before the reader and the wait between planning and producer at the build folder. Section 11 (design note lines 564-572) says that wait 'is not a stage' and is kept out of execution time. Raising max_concurrency from 2 to 3 while the folder count stays at 1 lengthens exactly that wait, so the 'after' re-measure the plan proposes cannot show the change's main cost. The before value can be read from the records: job ids carry their creation time (for example 20261104-054754-b4f5), invocations have start and end times, and Landing records have created_at and host_commit (history.rs:221-238). The request names 'time from request to main' as one of its two yardsticks. Fix: In step 1, compute the median request-to-main for the same window of landed jobs from the evidence records: the first landing record's created_at, or the host_commit's commit time, minus the job's creation time (from the job id or the first reader invocation's start). Label it measured and name its source. In section 12, give the after value as estimated, with a re-measure method that uses this same wall-clock definition. State that the stage-minutes median leaves out queue and build-folder waits, and add the build-folder wait (from the job log line in section 11) to the metrics that must not rise.",
+      "location": "Plan Files: docs/design/agent-and-build-slots.md section 12; Demonstrations: Criterion 2",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The sizing quotes section 7.1's '2 slots' without its preconditions",
+      "evidence": "Section 7.1 (design note line 313) says '1 build at a time today; 2 at a time after build jobs 3 to 5', with slot directories at 5 to 6 GB each. Section 11 then shows that per-job build folders (10 to 12 GB) still exist next to the slot directories. slot_max_gb defaults to 8, and design job 5 says the 5 to 6 GB size is unmeasured. On the stated 17 GB usable, one job folder plus two warm slots (12 + 16) is over budget. Section 11 itself notes that 'free space can still fall under the gate ... because of them'. Fix: In D211 and section 12, state the disk arithmetic as it stands (job folder plus up to two slot directories against 17 GB usable). Say that the second slot fills only when cargo commands overlap, and keep the count of low-disk outcomes as the rollback trigger. Do not cite 7.1's '2' as if its preconditions were met.",
+      "location": "Decision 1 (max_check_slots = 2 rationale); Risks: second warm slot directory",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The after-estimate leaves out the drain's wave barrier and plan-group size",
+      "evidence": "crates/athena-cli/src/drain.rs:3494-3547 (run_batches): a wave holds at most `workers` items of one plan group, and the next wave starts only when every job of the wave is done. drain_concurrent's doc (3697-3702) says the same, and design section 7.3 says group sizes are not measured. The estimate of about 68 jobs per day, and the claim that a third worker 'absorbs a long planning round', both assume a steady pipeline. Fix: Base the estimate on the wave barrier: with one build folder, a wave of k jobs takes about k × 16.6 min plus the longest pre-folder time. Cap k by the observed group sizes (the drain's 'group sizes' line), or label the overlap gain as an upper bound.",
+      "location": "Decision 1 sizing; section 12 'after (estimated)' arithmetic",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The landing-record fixture is built from structs with placeholder shas rather than in the shape of real landing records",
+      "evidence": "The plan itself says the fixture 'builds `Landing` structs with placeholder shas and trees instead of loading `landings/` files'. Landing and LandingCommit have deny_unknown_fields and validation rules (history.rs:170-254). The real-records run in criterion 3 partly makes up for this. Fix: Model the fixture on one real case, the re-listing chain from design §6.1 (the same job commit and tree in records from PR 380 and PR 415, mixed with records-only commits). Build it with values that pass Landing::validate, or load it from JSON in the landings/ format.",
+      "location": "Decision 2 / Step 3 fixture",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The producer's before and after runs use the literal word `evidence`, which only Athena's own real-records run turns into a path",
+      "evidence": "run/records_criteria.rs:11-17: only Athena's real-records run replaces the word after --snapshot with the evidence directory. Inside its snapshot the producer must give the path from its brief (run/mod.rs:1461). Step 1 says this only in a parenthesis. Fix: In steps 1 and 9, write the command with the evidence path from the producer brief, and keep the `evidence` form only in the criterion text.",
+      "location": "Steps 1 and 9",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Two readers of athena.toml's table structure are missing from the dependents list",
+      "evidence": "crates/athena-cli/tests/design_surface.rs:72-94 parses athena.toml at HEAD and asserts that every table path, now including drain and drain.pipeline, is in the inventory built from config.rs (design_surface.rs:371-407). It passes, because DrainConfig and PipelineConfig are walked through Option. crates/athena-core/src/run/mod.rs:3071 `repo()` copies the live config with only [job_plan] stripped, so its tests will now run with 2 check slots. Both are reached by the crate suites the plan runs, but neither is named. Fix: Add both to the dependents list, with `cargo test -p athena-cli --test design_surface` and `cargo test -p athena-core run::` as their tests, and a note on why each holds.",
+      "location": "Dependents: 'athena.toml content' entry",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Relaxing the cli pin to `>= 2` goes against step 8's own 'do not weaken an assertion'",
+      "evidence": "Plan step 7 changes drain.rs:1483 from assert_eq!(..., 2) to >= 2, while step 8 says 'do not weaken an assertion'. The exact pin moves to config.rs, so nothing is lost. Fix: Say in step 8 that this is the one planned relaxation and that the exact pin now lives in config.rs.",
+      "location": "Decision 3 / Step 7",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan's checkable claims match the snapshot. landing_record_time takes .max() at throughput.rs:402. Both ceilings sit where the plan says (config.rs:91, 269, 797, 823). The build-folder queue has a fixed count of 1 with no setting. Every site that appends a [drain.pipeline] table to the live config is listed and covered: run/tests.rs:2663, 4254, 6486, 7022, 7940 and 8120 (through repo_with_config_and_models), drain.rs:3931 and 12427 (through test_config), and the three config.rs tests. The .min() fix matches design build job 2 and design §6.1. One part does not hold up. The reading's criterion 2 asks for the median request-to-main time before and after, labelled measured or estimated. The plan writes that figure up as \"not measured\" and puts the per-job stage-minutes median in its place. Those stage minutes are summed model and check time: they leave out the queue wait and the build-folder wait. The build-folder wait is exactly the wait that raising max_concurrency against a single build folder makes longer, so this stand-in cannot show the change's main cost. The records can supply the real figure: job ids carry their creation time, invocations carry start times, and landing records carry created_at and host_commit. There are also smaller issues. The max_check_slots=2 sizing misquotes section 7.1. The after-estimate ignores the wave barrier and group size. The landing fixture uses hand-built structs. Step 1 runs the literal word `evidence` without mapping it to a path. The dependents list leaves out two readers of the athena.toml structure. Verdict: revise."
+}

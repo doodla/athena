@@ -1,0 +1,169 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261219-065123-x91d",
+  "base_commit": "e27a09ffcf809230a3bb8f58d0fd7bdfff778666",
+  "base_fingerprint": "sha256:ce76dd91f7cca6f912df6bbe774e40ff1c4c8cbc037952be3be51fe98124bba3",
+  "previous_job": "20261219-063257-2pyh",
+  "candidate_commit": "2eeddf03c6fb7e9a34f6d60e2bb5062952422092",
+  "candidate_tree": "f9307845f7d35b636d3e61b3370cc8c4647f222b",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 607105
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 458045
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 92334
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 498426
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 449490
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 170164
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 191128
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 142355
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 7865
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 599450
+    }
+  ],
+  "fingerprint": "sha256:2df06cef84f15259bbba053b072f0105cd64c0af85c1581cd6e736dbe5c8d78a",
+  "violations": [],
+  "producer_report": {
+    "summary": "A drain stop now ends in a retry or in a recorded \"deemed impossible\" close. It no longer passes the request over with no outcome. Root cause: the scope-guard hold (D127) stopped a line at 2 unlanded attempts and waited for a diagnosis job that was never built. The refused-reading stop waited for a person to close and reword. Neither wrote a record or named a next step. The fix is in the stop rules. The stage of a line is derived from the records each time, with no stored count and no new record file or setting. A line with 2 or 3 rejected or failed attempts is at the retry stage. When its item ends, `queue_owed_retry` queues \"try again on <newest failed job>\", and the report names it with the attempt number and the diagnosis. The next wave of the same drain runs it. An item cut short by the budget, the job limit or a stop leaves that request queued for the next drain. A line with 4 failed attempts (`GIVE_UP_ATTEMPTS`) is at the impossible stage. `deem_impossible` then closes its open requests with the existing `athena close`, using the reason \"deemed impossible after 4 attempts that did not land: <diagnosis>…\". If every request already ended, it queues and closes one \"try again on\" request that holds the reason. A request whose last two readings were refused by one rule is closed as \"deemed impossible as worded\". A line whose verified job has an open pull request is not retried or closed. The landing sweep is its next retry, and the note names the pull request and how long it has waited. `Drain::close_terminal` closes held-back lines after each plan, so the backlog closes at the next drain, and `athena plan` still writes nothing. Status shows each stopped request's next retry or terminal statement on its next line. The T4 pause still comes first. I added D212, a link from D127 to D212, a CHANGELOG bullet, and rewrote the `athena drain --help` paragraph. All suites I ran pass: `cargo test -p athena-core` (1674 passed, 1 ignored), `-p athena-cli` (188 lib, 263 drain integration), `-p xtask`, plus clippy with `-D warnings` and `fmt --check`.",
+    "files": [
+      "crates/athena-core/src/scope_guard.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-core/src/status.rs",
+      "crates/athena-core/src/steward.rs",
+      "crates/athena-cli/src/drain.rs",
+      "crates/athena-cli/src/main.rs",
+      "crates/athena-cli/tests/drain.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md",
+      "docs/decision-links.toml"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-core -q",
+        "result": "pass",
+        "note": "1674 passed, 1 ignored, plus the integration tests including refusal_corpus"
+      },
+      {
+        "command": "cargo test -p athena-cli -q",
+        "result": "pass",
+        "note": "188 lib tests, 263 drain integration tests, and the other integration tests including mirrors and display"
+      },
+      {
+        "command": "cargo test -p xtask -q",
+        "result": "pass",
+        "note": "includes the policy scan, decisions and decision-links checks"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A drain test in crates/athena-cli/tests/drain.rs builds a line with 2 unlanded attempts. Running `cargo test -p athena-cli --test drain` shows the drain no longer only passes it over with 'the drain will not retry it'. It either starts another attempt or closes the request with a recorded reason that it is deemed impossible. The test fails on the old code.",
+        "status": "met",
+        "evidence": "Ran `cargo test -p athena-cli --test drain` and it passed (263 passed). The new tests in `mod line_hold` are `a_line_that_keeps_failing_is_retried_four_times_then_closed_as_deemed_impossible`, `a_drain_cut_short_after_the_second_or_third_failure_leaves_the_retry_queued`, `a_line_left_with_two_failures_and_no_open_request_is_still_retried_and_closed` and `a_request_that_joins_a_line_that_used_up_its_attempts_is_closed_without_a_run`. The first asserts exactly 4 producer runs, a queued retry reported as 'retry queued as job … attempt 3 of 4', exactly one Dropped request whose reason starts 'closed: deemed impossible after 4 attempts that did not land: ', and no 'awaiting diagnosis' or 'will not retry it' line. It also checks that a second drain runs 0 more producers. The old drain stopped a 2-attempt line after 2 producer runs, so `producer_runs == 4` and the Dropped reason would fail there. I did not run the tests against the old source; that conclusion comes from reading the old stop code."
+      },
+      {
+        "criterion": "A drain test with a request whose last two readings were refused shows the same: it is retried or recorded as terminal, never left passed over with no outcome. Run `cargo test -p athena-cli --test drain`.",
+        "status": "met",
+        "evidence": "Rewrote the refused-reading tests in tests/drain.rs. `cargo test -p athena-cli --test drain refused` and `... set_aside` pass (7 and 9 tests). The new helper `deemed_as_worded` asserts the request is Closed(Dropped) with a reason that starts 'closed: deemed impossible as worded: its last two reads were refused by reading rule ', and that `set_aside_work` is empty afterwards. The backlog test closes a request that is already set aside at drain start, using a new Athena in the survives-a-new-athena test. The plan test checks that `athena plan` leaves the records HEAD unchanged and that the status next line says 'the next drain closes … as deemed impossible as worded'."
+      },
+      {
+        "criterion": "A bounded-retry test shows that a request that keeps failing ends in a recorded 'cannot be done' reason after a stated limit, so the drain cannot loop forever. The thrash-stop default still applies. Run `cargo test -p athena-core`.",
+        "status": "met",
+        "evidence": "`cargo test -p athena-core` passed (1674 passed, 1 ignored). In scope_guard.rs, `the_limit_is_four_attempts_and_the_stage_follows_the_count` pins `GIVE_UP_ATTEMPTS == 4` and checks that 2 and 3 failed attempts give the Retry stage and 4 give Impossible. `four_failed_attempts_are_closed_once_with_a_recorded_reason` checks the recorded reason, that it is written once (second call returns `AlreadyRecorded` and writes nothing), that a 3-attempt line is refused, and that `athena retry` still works afterwards. `the_owed_retry_is_one_queued_request_on_the_newest_failed_job` checks that exactly one retry request is written. `a_verified_job_with_an_open_pull_request_waits_…` checks that an open pull request is not closed or retried. The thrash-stop default still applies: the pause is checked first, and the unchanged `drain_real_steps_pass_over_the_item_of_a_line_that_is_still_paused_without_reading_it` stays green."
+      },
+      {
+        "criterion": "The status output and the notes in crates/athena-core/src/status.rs and scope_guard.rs no longer say 'awaiting diagnosis (not built yet)'. Every stopped request shows either a next retry or a terminal reason. Check with Grep.",
+        "status": "met",
+        "evidence": "Grep for 'not built yet|awaiting diagnosis|will not retry it' over crates/*.rs now matches only comments in older tests, none in non-test source. The new source-scan test `the_stop_phrases_the_drain_used_to_print_are_gone_from_the_sources` in scope_guard.rs, with the needles built by concat!, fails if scope_guard.rs, status.rs, steward.rs, reading.rs, drain.rs or main.rs says them; it passes. `open_job_next_lines` in status.rs appends the line's hold note to queued and proposed requests (retry attempt and diagnosis, landing sweep, or 'next drain closes it as deemed impossible'). The set-aside next line now reads 'the next drain closes <id> as deemed impossible as worded…'. Tests: scope_guard.rs `status_shows_each_stopped_request_its_next_retry_or_its_terminal_reason`, and tests/drain.rs `a_drain_cut_short_…` (status next line contains 'attempt N of 4')."
+      },
+      {
+        "criterion": "A new appended entry in docs/decisions.md, with a Provenance bullet quoting Sri's words, records the keep-at-it rule and the terminal 'impossible' verdict. CHANGELOG.md records the change. No existing decisions entry or records/ file is edited.",
+        "status": "met",
+        "evidence": "docs/decisions.md gains `## D212 · A drain stop ends in a retry or in a recorded verdict that the work is deemed impossible` after D211, with Status ('Amends D127 in prose only'), Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet quoting Sri verbatim. docs/decision-links.toml gains one [[link]] D127 by D212 (amended). CHANGELOG.md gains one bullet under [Unreleased] > Added. `git status --short` lists only the 10 modified files (no records/ path), and the decisions.md change is additions only after D211. `cargo test -p xtask` passed (98, 20, 10, 22 … tests, including the decision-link and policy checks)."
+      },
+      {
+        "criterion": "The change refuses no more readings than before: expected 0% of newly refused readings. `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded fmt, clippy and full test run. I also ran `cargo fmt --all --check` (no output), `cargo clippy --all-targets --locked -- -D warnings` (clean), and the crate suites listed in the summary, all passing. No reading rule, parser or check was changed: reading.rs only rewords the `set_aside_reason` tail (keeping 'needs rewording:') and adds `set_aside_parts` and `retry_text`. The athena-core integration tests, including refusal_corpus, passed with no expectation changed."
+      }
+    ],
+    "open_issues": [
+      "Departures from the plan: (1) docs/design/hades.md was left unchanged, as the plan said. (2) The three-worker bound test and the forced-error test over the real steps were not added; the bound is shown by the one-worker tests (exactly 4 producer runs), and the forced write failure is covered by fake-steps unit tests in drain.rs (`a_retry_that_cannot_be_queued_is_reported_…`, `a_close_that_cannot_be_written_…`). A multi-worker overshoot of at most workers minus 1 attempts is stated in D212 but not asserted by a test.",
+      "The plan's criterion 1 case (f), a paused line with a drain test, is covered by the existing, unchanged `drain_real_steps_pass_over_the_item_of_a_line_that_is_still_paused_without_reading_it`, not by a new test. The plan's case (e) is covered by the rewritten line_hold tests: they assert the pull request number, the landing sweep and no Dropped record.",
+      "Not run against the old source: the 'fails on old code' claims come from reading the old stop code, not from a measured run.",
+      "drain.rs and main.rs are outside the brief's file list; the plan names them (decision 8) because the stop rules and the `athena drain --help` text live there. display.rs and hestia.rs were not changed.",
+      "Open questions from the plan, unresolved: is 4 (`GIVE_UP_ATTEMPTS`) the right limit; should Hestia stop queueing a cause again when its own request ended rejected or failed and the line was closed (needs a hestia.rs change); should the wait of a line at the landing stage whose pull request was closed on the host without merging be bounded.",
+      "A process killed between a failed job closing and the owed-retry write leaves the line without a standing request (a window of one commit); `athena retry <job>` is the manual way, and D212 names it."
+    ],
+    "mistakes": [
+      "My first version of the new drain tests used a verifier script that renamed the unmet criterion in the verdict. That had no effect because the criterion text comes from the reading, so T4 paused the line after attempt 2. I fixed it with a four-criteria scenario.",
+      "I first put a nonsensical commit-count assertion in the ladder test; I removed it before finishing."
+    ],
+    "learnings": [
+      "The Bash tool here allows only cargo, git, ls and similar commands: no pipes, grep or tail. Use `-q` with cargo test to keep output short.",
+      "A queued request on a line whose reading criteria have no words in common is needed to keep the T4 pause from stopping a multi-attempt test: T4 pauses on 2 rejections of one criterion text. The unmet criterion comes from the reading's criteria, not from the verdict JSON, so the test scenario needs a reading with four distinct criteria.",
+      "`Athena::close` works on Queued and Proposed jobs only; a Closed job errors. `Athena::queue` makes no admission check, so it works when the budget is spent.",
+      "Test stubs of `Steps` need a `queue()` that stops listing a request once it has been closed, or the drain closes it twice."
+    ],
+    "desires": [
+      "A way to run old-source tests against the new tests without touching git state, to show the fails-on-old-code claim by measurement.",
+      "A cheaper way to run only the failing tests of the 2,000-test crates; the athena-core lib run takes about 7 minutes."
+    ]
+  }
+}

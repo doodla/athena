@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A stub world: a scripted queue, outcomes, landings and ratings, and a log of every call in order.
 /// Each read costs 0.1, each run 0.5 and each rating 0.2; their caps are 0.2, 1.0 and 0.3.
@@ -1474,13 +1474,14 @@ fn a_stop_asked_for_before_any_job_starts_runs_nothing() {
     assert_eq!(report.stop, Stop::Requested);
 }
 
-/// The shipped `athena.toml` lets two jobs run at once. The build-folder slot, not a job count of 1, keeps
-/// two build folders off the disk (`docs/design/agent-and-build-slots.md` section 11), so the stopgap of one
-/// job at a time is lifted.
+/// The shipped `athena.toml` lets at least two jobs run at once. The build-folder slot, not a job count of 1,
+/// keeps two build folders off the disk (`docs/design/agent-and-build-slots.md` section 11), so the stopgap of
+/// one job at a time is lifted. The exact live count (3, with 2 build slots) is pinned in
+/// `athena-data` by `the_live_config_raises_agent_and_build_slots` (D211), so this test no longer pins 2.
 #[test]
 fn the_live_config_allows_two_jobs_at_once() {
     let config = athena_data::config::Config::parse(include_str!("../../../athena.toml")).unwrap();
-    assert_eq!(config.parallel.max_concurrency, 2);
+    assert!(config.parallel.max_concurrency >= 2);
 }
 
 #[test]
@@ -4767,13 +4768,28 @@ enum ReadMode {
 fn reader_by_call(
     decide: impl Fn(usize) -> ReadMode + Send + Sync + 'static,
 ) -> (Script, Arc<std::sync::atomic::AtomicUsize>) {
+    let (script, calls, _) = reader_by_call_recording(decide);
+    (script, calls)
+}
+
+/// As [`reader_by_call`], and the prompt of every reader call for that request, in order of the calls.
+fn reader_by_call_recording(
+    decide: impl Fn(usize) -> ReadMode + Send + Sync + 'static,
+) -> (
+    Script,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<String>>>,
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let inner = rated_scenario().script();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = prompts.clone();
     let script: Script = Box::new(move |spec| {
         let mut turn = inner(spec);
         if spec.role == Role::Reader && spec.user_prompt.contains("first demo study") {
+            recorded.lock().unwrap().push(spec.user_prompt.clone());
             match decide(counted.fetch_add(1, Ordering::SeqCst)) {
                 ReadMode::Accept => {}
                 ReadMode::Fail => turn.structured = None,
@@ -4788,7 +4804,7 @@ fn reader_by_call(
         }
         turn
     });
-    (script, calls)
+    (script, calls, prompts)
 }
 
 /// A reader that refuses every reading of the request that says "first demo study".
@@ -4820,10 +4836,10 @@ fn refused_by_references() -> Option<String> {
 }
 
 #[test]
-fn a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_request_runs() {
+fn a_request_refused_by_one_rule_gets_one_seeded_read_then_a_recorded_close() {
     use std::sync::atomic::Ordering;
     let fx = Fixture::new();
-    let (script, reads) = reader_refused_for_first_request();
+    let (script, reads, prompts) = reader_by_call_recording(|_| ReadMode::Refuse);
     let athena = fx.athena(script);
     let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
     let (valid, _) = athena.queue(UNREAD_SECOND).unwrap();
@@ -4834,8 +4850,9 @@ fn a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_reques
     let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
     let text = display::drain(&report);
 
-    // The stale request was read twice (each read is the reading and one read again), then set aside.
-    assert_eq!(reads.load(Ordering::SeqCst), 4, "{text}");
+    // The stale request was read three times (each read is the reading and one read again): two refused
+    // reads, then one diagnosed read, then it is closed.
+    assert_eq!(reads.load(Ordering::SeqCst), 6, "{text}");
     let records = Records::load(&fx.git, &fx.head()).unwrap();
     assert_eq!(
         reader_runs(&records, stale.as_str()),
@@ -4844,9 +4861,44 @@ fn a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_reques
             (2, refused_by_references()),
             (1, refused_by_references()),
             (2, refused_by_references()),
+            (1, refused_by_references()),
+            (2, refused_by_references()),
         ],
         "{text}"
     );
+    // The first invocation of reads 1 and 2 carries no refusal; the first of read 3 carries the diagnosis:
+    // the rule and the stored refusal text. Each second invocation of a read carries that read's refusal.
+    let heading = athena_context::briefs::REFUSAL_HEADING;
+    let prompts = prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 6);
+    assert!(!prompts[0].contains(heading) && !prompts[2].contains(heading));
+    assert!(prompts[1].contains(heading) && prompts[3].contains(heading));
+    assert!(prompts[4].contains(heading), "the seeded first run");
+    assert!(
+        prompts[4].contains("check_reading_references"),
+        "{}",
+        prompts[4]
+    );
+    assert!(prompts[4].contains(MISSING_PATH_REFUSAL), "{}", prompts[4]);
+    // The recorded close names the refusing rule and is terminal: no longer queued, nothing left open.
+    let job = &records.jobs[stale.as_str()];
+    assert_eq!(
+        job.state(),
+        JobState::Closed(OutcomeState::Dropped),
+        "{text}"
+    );
+    let closing = &job.outcome.as_ref().unwrap().reason;
+    assert!(
+        closing.starts_with("closed: deemed impossible")
+            && closing.contains("check_reading_references")
+            && closing.contains(MISSING_PATH_REFUSAL),
+        "{closing}"
+    );
+    assert!(
+        athena_core::steward::queued_work(&records).is_empty(),
+        "{text}"
+    );
+    assert!(athena_core::steward::set_aside_work(&records).is_empty());
     let refusal = records.jobs[stale.as_str()]
         .invocations
         .iter()
@@ -4864,12 +4916,12 @@ fn a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_reques
         .iter()
         .filter(|j| j.item == stale.as_str())
         .collect();
-    assert_eq!(stale_lines.len(), 2, "{text}");
+    assert_eq!(stale_lines.len(), 3, "{text}");
     assert!(
         stale_lines.iter().all(|j| j.outcome == "not read"),
         "{text}"
     );
-    // The stale request is passed over with 'needs rewording' and the refusal's words, once.
+    // The stale request is passed over with 'deemed impossible' and the refusal's words, once.
     let log = lines.0.lock().unwrap().clone();
     let passed: Vec<&String> = log
         .iter()
@@ -4879,34 +4931,61 @@ fn a_request_refused_twice_for_the_same_reason_is_set_aside_and_the_valid_reques
         .collect();
     assert_eq!(passed.len(), 1, "{log:?}");
     assert!(
-        passed[0].contains("needs rewording") && passed[0].contains(MISSING_PATH_REFUSAL),
+        passed[0].contains("deemed impossible") && passed[0].contains(MISSING_PATH_REFUSAL),
         "{passed:?}"
     );
     assert!(
         report.notes.iter().any(|n| n.contains(stale.as_str())
-            && n.contains("set aside")
-            && n.contains("needs rewording")
+            && n.contains("closed")
+            && n.contains("deemed impossible")
             && n.contains(MISSING_PATH_REFUSAL)),
         "{:?}",
         report.notes
     );
 
-    // A later drain reads the stale request no more, and passes it over again with the same reason.
+    // A later drain reads the stale request no more: it is closed.
     let again = Lines::default();
     let steps = real_steps_with(&athena, &lander, &again);
     let report = drain::drain(&steps, limits(100.0), &again).unwrap();
     let text = display::drain(&report);
-    assert_eq!(reads.load(Ordering::SeqCst), 4, "{text}");
+    assert_eq!(reads.load(Ordering::SeqCst), 6, "{text}");
     assert_eq!(landed_jobs(&lander), [valid.as_str()], "{text}");
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert_eq!(reader_runs(&records, stale.as_str()).len(), 4, "{text}");
-    let log = again.0.lock().unwrap().clone();
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 6, "{text}");
+}
+
+#[test]
+fn a_request_refused_twice_is_read_once_more_and_runs_when_that_read_is_accepted() {
+    use std::sync::atomic::Ordering;
+    let fx = Fixture::new();
+    // Calls 0 to 3 are two refused reads; call 4 is the diagnosed read, and it is accepted.
+    let (script, reads, prompts) = reader_by_call_recording(|n| {
+        if n >= 4 {
+            ReadMode::Accept
+        } else {
+            ReadMode::Refuse
+        }
+    });
+    let athena = fx.athena(script);
+    let (job, _) = athena.queue(UNREAD_FIRST).unwrap();
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+
+    let report = drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    let text = display::drain(&report);
+
+    assert_eq!(reads.load(Ordering::SeqCst), 5, "{text}");
+    assert_eq!(landed_jobs(&lander), [job.as_str()], "{text}");
+    let prompts = prompts.lock().unwrap().clone();
+    assert!(!prompts[0].contains(athena_context::briefs::REFUSAL_HEADING));
+    assert!(prompts[4].contains(athena_context::briefs::REFUSAL_HEADING));
     assert!(
-        log.iter().any(|l| l.contains(stale.as_str())
-            && l.contains("passed over")
-            && l.contains("needs rewording")),
-        "{log:?}"
+        prompts[4].contains("check_reading_references"),
+        "{}",
+        prompts[4]
     );
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert!(!records.jobs[job.as_str()].readings.is_empty());
 }
 
 #[test]
@@ -4929,19 +5008,22 @@ fn a_request_refused_twice_for_the_same_reason_by_one_ask_plus_one_drain_read() 
     let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
     let text = display::drain(&report);
 
-    // The drain's one read was the second refused one, so the item is set aside: 4 runs, not 6.
-    assert_eq!(reads.load(Ordering::SeqCst), 4, "{text}");
+    // The drain's one read was the second refused one, so the request is owed one diagnosed read (the third),
+    // which is refused too: 6 runs, then the request is closed.
+    assert_eq!(reads.load(Ordering::SeqCst), 6, "{text}");
     assert_eq!(landed_jobs(&lander), [valid.as_str()], "{text}");
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert_eq!(reader_runs(&records, &stale).len(), 4, "{text}");
-    let set_aside = athena_core::steward::set_aside_work(&records);
-    assert_eq!(set_aside.len(), 1, "{text}");
-    assert_eq!(set_aside[0].0.as_str(), stale);
+    assert_eq!(reader_runs(&records, &stale).len(), 6, "{text}");
+    assert_eq!(
+        records.jobs[&stale].state(),
+        JobState::Closed(OutcomeState::Dropped),
+        "{text}"
+    );
     assert!(
         report
             .notes
             .iter()
-            .any(|n| n.contains(&stale) && n.contains("needs rewording")),
+            .any(|n| n.contains(&stale) && n.contains("deemed impossible")),
         "{:?}",
         report.notes
     );
@@ -4959,26 +5041,23 @@ fn a_request_refused_twice_for_the_same_reason_when_read_for_its_plan() {
     let lines = Lines::default();
     let steps = real_steps_with(&athena, &lander, &lines);
 
-    for expected in [2, 4, 4, 4] {
+    // One read for the plan in each of the first three drains; the third is the diagnosed one and the
+    // request is then closed, so the fourth reads nothing.
+    for expected in [2, 4, 6, 6] {
         let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
         let text = display::drain(&report);
         assert_eq!(reads.load(Ordering::SeqCst), expected, "{text}");
     }
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert_eq!(reader_runs(&records, stale.as_str()).len(), 4);
-    let set_aside = athena_core::steward::set_aside_work(&records);
-    assert_eq!(set_aside.len(), 1);
-    // `athena plan` says so too, and reads nothing.
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 6);
+    assert_eq!(
+        records.jobs[stale.as_str()].state(),
+        JobState::Closed(OutcomeState::Dropped)
+    );
+    // `athena plan` reads nothing and no longer lists the closed request.
     let plan = drain::plan(&steps, 10.0, &Quiet).unwrap();
-    let refusal = plan
-        .plan
-        .refused
-        .iter()
-        .find(|r| r.id == stale.as_str())
-        .unwrap_or_else(|| panic!("{:?}", plan.plan));
-    assert!(refusal.reason.contains("needs rewording"), "{refusal:?}");
-    assert!(refusal.reason.contains(MISSING_PATH_REFUSAL), "{refusal:?}");
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert!(plan.plan.refused.iter().all(|r| r.id != stale.as_str()));
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
 }
 
 #[test]
@@ -4992,21 +5071,23 @@ fn a_request_refused_twice_for_the_same_reason_with_two_workers() {
     let lander = RecordingLander::default();
     let steps = real_steps_with(&athena, &lander, &Quiet);
 
-    // What holds in every interleaving: the valid request lands once, and the stale one is read at most twice.
+    // What holds in every interleaving: the valid request lands once, and the stale one is read at most three
+    // times (the third is the diagnosed one).
     drain::drain_concurrent(&steps, limits(100.0), &Quiet, 2).unwrap();
     assert_eq!(landed_jobs(&lander), [valid.as_str()]);
-    assert!(reads.load(Ordering::SeqCst) <= 4);
+    assert!(reads.load(Ordering::SeqCst) <= 6);
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert!(reader_runs(&records, stale.as_str()).len() <= 4);
+    assert!(reader_runs(&records, stale.as_str()).len() <= 6);
 
     // Only the stale item is left, so this run is serial and its end state is the same in every interleaving.
     drain::drain_concurrent(&steps, limits(100.0), &Quiet, 1).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert_eq!(reader_runs(&records, stale.as_str()).len(), 4);
-    let set_aside = athena_core::steward::set_aside_work(&records);
-    assert_eq!(set_aside.len(), 1);
-    assert_eq!(set_aside[0].0.as_str(), stale.as_str());
+    assert_eq!(reader_runs(&records, stale.as_str()).len(), 6);
+    assert_eq!(
+        records.jobs[stale.as_str()].state(),
+        JobState::Closed(OutcomeState::Dropped)
+    );
 }
 
 /// The scripted reader refuses "first demo study" until `accept` is switched on; a request set aside after two
@@ -5028,7 +5109,7 @@ fn set_aside_world(
 }
 
 #[test]
-fn a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again() {
+fn a_request_deemed_impossible_to_read_is_closed_and_what_depends_on_it_is_held() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (fx, athena, reads) = set_aside_world(Arc::new(AtomicBool::new(false)));
     let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
@@ -5037,7 +5118,7 @@ fn a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again()
     let lines = Lines::default();
     let steps = real_steps_with(&athena, &lander, &lines);
     drain::drain(&steps, limits(100.0), &lines).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
     // A request that says it depends on the set-aside one.
     let (dependent, _) = athena
         .queue(&format!(
@@ -5045,13 +5126,10 @@ fn a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again()
         ))
         .unwrap();
 
-    // The queue listing still has it, unread.
+    // The drain closed it as deemed impossible, so the queue no longer lists it.
     let queue = steps.queue().unwrap();
     assert!(
-        queue
-            .items
-            .iter()
-            .any(|i| i.job == stale.as_str() && !i.read),
+        queue.items.iter().all(|i| i.job != stale.as_str()),
         "{:?}",
         queue.items.iter().map(|i| &i.job).collect::<Vec<_>>()
     );
@@ -5059,63 +5137,29 @@ fn a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again()
     assert!(
         athena_core::steward::queued_work(&records)
             .iter()
-            .any(|w| w.job.as_str() == stale.as_str())
+            .all(|w| w.job.as_str() != stale.as_str())
+    );
+    assert_eq!(
+        athena_core::scope_guard::deemed_impossible_jobs(&records),
+        [stale.as_str().to_string()]
     );
 
-    // `athena plan` holds it with its reason, and holds what depends on it.
+    // `athena plan` holds what depends on it: its work will never land.
     let report = drain::plan(&steps, 10.0, &Quiet).unwrap();
-    let refusal = report
-        .plan
-        .refused
-        .iter()
-        .find(|r| r.id == stale.as_str())
-        .unwrap_or_else(|| panic!("{:?}", report.plan));
-    assert!(refusal.reason.contains("needs rewording"), "{refusal:?}");
-    assert!(refusal.reason.contains(MISSING_PATH_REFUSAL), "{refusal:?}");
     let on = report
         .plan
         .refused
         .iter()
         .find(|r| r.id == dependent.as_str())
         .unwrap_or_else(|| panic!("{:?}", report.plan));
-    assert_eq!(
-        on.reason,
-        format!("depends on {stale}, which needs rewording")
-    );
-    let shown = display::plan(&report);
-    assert!(
-        shown.lines().any(|l| l.starts_with("held")
-            && l.contains(stale.as_str())
-            && l.contains("needs rewording")),
-        "{shown}"
-    );
+    assert!(on.reason.contains(stale.as_str()), "{on:?}");
 
-    // `athena status` lists it as open work with the reason, and the way back.
+    // `athena status` lists no open work for it, and no way back that needs the closed request.
     let view = athena.status().unwrap();
-    let line = view
-        .open
-        .iter()
-        .find(|j| j.id == stale.as_str())
-        .unwrap_or_else(|| panic!("{:?}", view.open));
     assert!(
-        line.set_aside
-            .as_deref()
-            .is_some_and(|r| r.starts_with("needs rewording") && r.contains(MISSING_PATH_REFUSAL)),
-        "{line:?}"
-    );
-    let status = display::status(&view);
-    assert!(
-        status
-            .lines()
-            .any(|l| l.contains(stale.as_str()) && l.contains("needs rewording")),
-        "{status}"
-    );
-    assert!(
-        view.next
-            .iter()
-            .any(|n| n.starts_with(&format!("athena close {stale}"))),
+        view.open.iter().all(|j| j.id != stale.as_str()),
         "{:?}",
-        view.next
+        view.open
     );
     assert!(
         !view
@@ -5126,18 +5170,10 @@ fn a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again()
         view.next
     );
 
-    // Nothing so far, and no later drain, read it again; the report names it.
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
-    let report = drain::drain(&steps, limits(100.0), &lines).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.contains(stale.as_str()) && n.contains("needs rewording")),
-        "{:?}",
-        report.notes
-    );
+    // Nothing so far, and no later drain, read it again.
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
+    drain::drain(&steps, limits(100.0), &lines).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
 }
 
 #[test]
@@ -5151,26 +5187,23 @@ fn a_set_aside_request_survives_a_new_athena_and_is_derived_from_the_records() {
     let lander = RecordingLander::default();
     let steps = real_steps_with(&athena, &lander, &Quiet);
     drain::drain(&steps, limits(100.0), &Quiet).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
     drop(athena);
 
-    // A new process: nothing is remembered but the records.
+    // A new process: nothing is remembered but the records. The close is one of them.
     let (script, reads) = reader_refused_for_first_request();
     let athena = fx.athena(script);
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    let set_aside = athena_core::steward::set_aside_work(&records);
-    assert_eq!(set_aside.len(), 1);
-    assert_eq!(set_aside[0].0.as_str(), stale.as_str());
-    assert_eq!(
-        athena_core::reading::set_aside_reason(&records.jobs[stale.as_str()]).as_ref(),
-        Some(&set_aside[0].1)
-    );
-    assert!(set_aside[0].1.contains(MISSING_PATH_REFUSAL));
-    let stored = records.jobs[stale.as_str()]
+    let job = &records.jobs[stale.as_str()];
+    assert_eq!(job.state(), JobState::Closed(OutcomeState::Dropped));
+    let reason = &job.outcome.as_ref().unwrap().reason;
+    assert!(reason.starts_with("closed: deemed impossible"), "{reason}");
+    assert!(reason.contains(MISSING_PATH_REFUSAL), "{reason}");
+    let stored = job
         .invocations
         .iter()
         .filter_map(|i| i.reading_attempt.as_ref()?.refusal.as_ref())
-        .any(|r| set_aside[0].1.contains(&r.text));
+        .any(|r| reason.contains(&r.text));
     assert!(stored, "the reason carries the stored refusal text");
     let lander = RecordingLander::default();
     let steps = real_steps_with(&athena, &lander, &Quiet);
@@ -5218,13 +5251,9 @@ fn a_set_aside_request_survives_a_new_athena_and_is_derived_from_the_records() {
             parts.join("/").replace(stale.as_str(), "<job>")
         })
         .collect();
-    assert_eq!(
-        kinds,
-        BTreeSet::from([
-            "records/jobs/<job>".to_string(),
-            "records/jobs/<job>/invocations".to_string()
-        ]),
-        "the stale request has its request and its reader invocations, and no other record: {added}"
+    assert!(
+        kinds.contains("records/jobs/<job>") && kinds.contains("records/jobs/<job>/invocations"),
+        "the stale request has its request, its reader invocations and its closing records: {added}"
     );
 }
 
@@ -5272,9 +5301,17 @@ fn a_non_consecutive_repeat_is_not_set_aside() {
         assert_eq!(reads.load(Ordering::SeqCst), expected_reads, "go {go}");
         assert_eq!(set_aside(), [], "go {go}: refused, failed, refused");
     }
-    // The next read is the second consecutive refusal.
+    // The next read is the second consecutive refusal: a diagnosed read is owed, not yet a close.
     let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
     assert_eq!(reads.load(Ordering::SeqCst), 7);
+    assert_eq!(
+        set_aside(),
+        [],
+        "two refused reads are owed one diagnosed read"
+    );
+    // The diagnosed read is the third consecutive refusal.
+    let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
+    assert_eq!(reads.load(Ordering::SeqCst), 9);
     assert_eq!(set_aside().len(), 1);
 }
 
@@ -5310,7 +5347,7 @@ fn a_reader_failure_is_never_set_aside_and_is_read_again_by_the_next_drain() {
 }
 
 #[test]
-fn a_set_aside_request_comes_back_when_reworded_through_the_reader() {
+fn a_request_deemed_impossible_to_read_is_closed_so_a_correction_is_refused() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let accept = Arc::new(AtomicBool::new(false));
     let (fx, athena, reads) = set_aside_world(accept.clone());
@@ -5318,19 +5355,22 @@ fn a_set_aside_request_comes_back_when_reworded_through_the_reader() {
     let lander = RecordingLander::default();
     let steps = real_steps_with(&athena, &lander, &Quiet);
     drain::drain(&steps, limits(100.0), &Quiet).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
-    let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert_eq!(athena_core::steward::set_aside_work(&records).len(), 1);
-
-    // `athena correct` still works on it: it makes a read, and the read is refused again.
-    let _ = athena.correct(stale.as_str(), "name no file that is gone", &Quiet);
     assert_eq!(reads.load(Ordering::SeqCst), 6);
-    // Once the reading is accepted, the request is no longer set aside.
-    accept.store(true, Ordering::SeqCst);
-    let _ = athena.go(stale.as_str(), AcceptedBy::User, &Quiet);
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert!(!records.jobs[stale.as_str()].readings.is_empty());
     assert_eq!(athena_core::steward::set_aside_work(&records), []);
+    assert_eq!(
+        records.jobs[stale.as_str()].state(),
+        JobState::Closed(OutcomeState::Dropped)
+    );
+
+    // The request is closed: a correction makes no read, even once the reader would accept the words.
+    accept.store(true, Ordering::SeqCst);
+    assert!(
+        athena
+            .correct(stale.as_str(), "name no file that is gone", &Quiet)
+            .is_err()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
 }
 
 #[test]
@@ -5342,11 +5382,14 @@ fn a_set_aside_request_comes_back_when_closed_and_asked_again_reworded() {
     let lander = RecordingLander::default();
     let steps = real_steps_with(&athena, &lander, &Quiet);
     drain::drain(&steps, limits(100.0), &Quiet).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
 
-    athena
-        .close(stale.as_str(), "needs rewording", &Quiet)
-        .expect("a set-aside request can be closed");
+    // The drain closed it already; closing it again says so.
+    assert!(
+        athena
+            .close(stale.as_str(), "needs rewording", &Quiet)
+            .is_err()
+    );
     let records = Records::load(&fx.git, &fx.head()).unwrap();
     assert_eq!(athena_core::steward::set_aside_work(&records), []);
     assert!(
@@ -5516,8 +5559,9 @@ fn a_proposed_request_whose_reading_was_refused_once_is_read_again_then_set_asid
     let text = display::drain(&report);
 
     // The batch reads it like a queued request: one read of two reader calls. That read is refused by the
-    // same rule as the person's, so the request is set aside as needing rewording, not read a third time.
-    assert_eq!(readers(&invocations) - setup_reads, 2, "{text}");
+    // same rule as the person's, so it reads once more, told why (two more calls), is refused again, and the
+    // request is closed as deemed impossible, not read a fourth time.
+    assert_eq!(readers(&invocations) - setup_reads, 4, "{text}");
     assert_eq!(report.landed, 0, "{text}");
     assert!(landed_jobs(&lander).is_empty(), "{text}");
     let line = report
@@ -5536,12 +5580,15 @@ fn a_proposed_request_whose_reading_was_refused_once_is_read_again_then_set_asid
         report
             .notes
             .iter()
-            .any(|n| n.contains("set aside") && n.contains("needs rewording") && n.contains(&job)),
+            .any(|n| n.contains("deemed impossible") && n.contains(&job)),
         "{:?}",
         report.notes
     );
     let records = Records::load(&fx.git, &fx.head()).unwrap();
-    assert_eq!(records.jobs[&job].state(), JobState::Proposed);
+    assert_eq!(
+        records.jobs[&job].state(),
+        JobState::Closed(OutcomeState::Dropped)
+    );
     assert!(records.jobs[&job].job.is_none(), "not dispatched");
 }
 
@@ -7332,7 +7379,13 @@ fn rejected_twice(
     let job = queue_steward_request(&athena, "Add a greeting to the README.");
     let lander = RecordingLander::default();
     let steps = real_steps_with(&athena, &lander, &Quiet);
-    let report = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+    // Two jobs only: the ladder queues the retry a line with two failed attempts is owed (a third attempt,
+    // which these tests are not about) and the job limit ends the run before it starts.
+    let limits = Limits {
+        max_jobs: 2,
+        ..work_everything()
+    };
+    let report = drain::drain(&steps, limits, &Quiet).unwrap();
     assert_eq!(report.landed, 0);
     (fx, athena, job, report)
 }
@@ -7393,7 +7446,12 @@ fn drain_real_steps_pass_over_the_item_of_a_line_that_is_flagged_after_two_failu
     let lander = RecordingLander::default();
     let ui = Lines::default();
     let steps = real_steps_with(&athena, &lander, &ui);
-    let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+    // Two jobs only: the third attempt the ladder queues is not what this test is about.
+    let limits = Limits {
+        max_jobs: 2,
+        ..work_everything()
+    };
+    let report = drain::drain(&steps, limits, &ui).unwrap();
 
     assert!(!pause_path(&athena.state, &job).exists(), "not paused");
     let mark: LineMark =
@@ -7433,7 +7491,8 @@ fn drain_real_steps_do_not_hold_an_item_for_a_stored_pause_that_no_longer_holds(
     // Two rejections of different criteria: the line is flagged, and the scope guard writes no pause.
     let (_fx, athena, job, first) =
         rejected_twice(rejecting_verdict(), rejecting_second_criterion());
-    // The flagged line is passed over after its second failure, so the batch does not stop on the item.
+    // The flagged line is passed over after its second failure, so the batch does not stop on the item; the
+    // job limit leaves no room to read the retry the line is owed, which is queued.
     assert_eq!(first.stop, Stop::QueueEmpty);
     assert!(!pause_path(&athena.state, &job).exists());
     let flag: LineMark =
@@ -11557,7 +11616,8 @@ mod line_hold {
 
         // A: its job passed, the lander said no twice (the free landing retry), and the line has one attempt
         // that did not land, so it is failed twice. C joins A's line: its landing fails twice and now the
-        // line has two, so C is awaiting diagnosis. D is never started.
+        // line has two, so C is stopped: nothing is retried or closed while the host may take the pull
+        // requests. D is never started.
         assert_eq!(report.stop, Stop::QueueEmpty, "{}", shown());
         assert_eq!(report.landed, 0);
         assert_eq!(lander.calls(), 4, "A and C asked twice each: {}", shown());
@@ -11567,7 +11627,7 @@ mod line_hold {
         for held in [&ids[1], &ids[2]] {
             let line = ui.passed_over(held).expect("the item is passed over");
             assert!(
-                line.contains("awaiting diagnosis") && !line.contains("failed twice"),
+                line.contains("nothing is retried or closed") && !line.contains("failed twice"),
                 "{line}"
             );
         }
@@ -11591,7 +11651,7 @@ mod line_hold {
             .find(|r| r.id == ids[2])
             .unwrap_or_else(|| panic!("D is held: {:?}", planned.plan.refused));
         assert!(
-            refusal.reason.contains("awaiting diagnosis"),
+            refusal.reason.contains("nothing is retried or closed"),
             "{}",
             refusal.reason
         );
@@ -11619,7 +11679,7 @@ mod line_hold {
         assert_eq!(lander.calls(), 1, "no landing retry for a held line");
         let line = ui.passed_over(&item).expect("the item is passed over");
         assert!(
-            line.contains("awaiting diagnosis") && line.contains("#101"),
+            line.contains("nothing is retried or closed") && line.contains("#101"),
             "{line}"
         );
         assert_eq!(report.stop, Stop::QueueEmpty);
@@ -11647,7 +11707,9 @@ mod line_hold {
         assert_eq!(jobs[0].outcome, "rejected");
         assert_eq!(jobs[1].outcome, "passed");
         assert!(
-            ui.all().iter().all(|l| !l.contains("awaiting diagnosis")),
+            ui.all()
+                .iter()
+                .all(|l| !l.contains("nothing is retried or closed")),
             "{:?}",
             ui.all()
         );
@@ -11675,7 +11737,9 @@ mod line_hold {
         assert_eq!(lander.calls(), 4, "{}", shown());
         assert_eq!(report.landed, 1, "{}", shown());
         assert!(
-            ui.all().iter().all(|l| !l.contains("awaiting diagnosis")),
+            ui.all()
+                .iter()
+                .all(|l| !l.contains("nothing is retried or closed")),
             "{}",
             shown()
         );
@@ -11715,14 +11779,411 @@ mod line_hold {
     }
 
     #[test]
-    fn drain_help_says_a_line_with_two_attempts_that_did_not_land_is_held() {
+    fn drain_help_states_the_retry_ladder_its_limits_and_the_documented_gaps() {
         let out = Command::new(env!("CARGO_BIN_EXE_athena"))
             .args(["drain", "--help"])
             .output()
             .unwrap();
         assert!(out.status.success());
         let help = String::from_utf8_lossy(&out.stdout);
-        assert!(help.contains("awaiting diagnosis"), "{help}");
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "Keep at it",
+            "owed a retry",
+            "At 4 attempts",
+            "closed as deemed impossible",
+            "W - 1",
+            "last two reads were refused",
+            "a third refusal closes it",
+            "athena release",
+            "pull request closed unmerged",
+            "Hestia may queue a deemed-impossible cause again",
+            "the kill switch",
+            "the drain dies or a worker panics",
+            "athena retry <job>",
+        ] {
+            assert!(help.contains(phrase), "{phrase}: {help}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The keep-at-it ladder (D212, which amends D127): a line that keeps failing is retried, then closed as deemed
+// impossible. Real drains over real records; only the fake agent and the lander are doubled. The verifier
+// rejects a different criterion on each turn, so the scope guard's T4 does not pause the line.
+
+mod keep_at_it {
+    use super::*;
+    use athena_core::steward::{interrupted_work, queued_work};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const WORDS: &str = "Add a greeting to the README.";
+
+    /// The script with the verifier rejecting a different criterion on each turn (the first, then the second,
+    /// and so on in turn), so no two attempts in a row are rejected for the same criterion.
+    fn rejecting_in_turn(inner: Script) -> Script {
+        let turns = AtomicUsize::new(0);
+        Box::new(move |spec| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Verifier {
+                let verdict = if turns.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                    rejecting_verdict()
+                } else {
+                    rejecting_second_criterion()
+                };
+                turn.structured = Some(verdict);
+            }
+            turn
+        })
+    }
+
+    fn records(fx: &Fixture) -> Records {
+        Records::load(&fx.git, &fx.head()).unwrap()
+    }
+
+    /// The requests whose words are `text`, in any state.
+    fn asked<'a>(records: &'a Records, text: &str) -> Vec<&'a JobRecords> {
+        records
+            .jobs
+            .values()
+            .filter(|j| j.request.as_ref().is_some_and(|r| r.text == text))
+            .collect()
+    }
+
+    /// The jobs that made an attempt (were dispatched).
+    fn attempts(records: &Records) -> usize {
+        records.jobs.values().filter(|j| j.job.is_some()).count()
+    }
+
+    fn closing_reason(job: &JobRecords) -> String {
+        job.outcome
+            .as_ref()
+            .map(|o| o.reason.clone())
+            .unwrap_or_default()
+    }
+
+    /// `n` rejected attempts on one line, made by `ask` and `go` outside any drain: the first, then each a
+    /// retry of the one before. Returns the jobs, oldest first.
+    fn rejected_line(athena: &Athena, words: &str, n: usize) -> Vec<String> {
+        let mut jobs: Vec<String> = Vec::new();
+        for _ in 0..n {
+            let text = jobs
+                .last()
+                .map_or(words.to_string(), |last| format!("try again on {last}"));
+            let job = athena.ask(&text, &Quiet).unwrap().job;
+            match athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() {
+                GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Rejected),
+                GoResult::Reread(_) => panic!("the job was read again"),
+            }
+            jobs.push(job.as_str().to_string());
+        }
+        jobs
+    }
+
+    #[test]
+    fn a_line_with_two_unlanded_attempts_gets_a_retry_naming_the_newest_failed_job() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        let item = queue_steward_request(&athena, WORDS);
+        let lander = RecordingLander::default();
+        let ui = Lines::default();
+        let steps = real_steps_with(&athena, &lander, &ui);
+        // Two jobs only: the item fails, its own retry fails, and the run ends.
+        let limits = Limits {
+            max_jobs: 2,
+            ..work_everything()
+        };
+        let report = drain::drain(&steps, limits, &ui).unwrap();
+        let shown = format!(
+            "{}\n{}",
+            display::drain(&report),
+            ui.0.lock().unwrap().join("\n")
+        );
+        let newest = report
+            .jobs
+            .iter()
+            .rev()
+            .find(|j| j.item == item)
+            .unwrap()
+            .job
+            .clone();
+        assert_eq!(attempts(&records(&fx)), 2, "{shown}");
+        // The drain queued the retry it owes, naming the newest failed job and the attempt number.
+        let records = records(&fx);
+        let retries = asked(&records, &format!("try again on {newest}"));
+        assert_eq!(retries.len(), 1, "{shown}");
+        assert_eq!(retries[0].state(), JobState::Queued);
+        assert!(
+            report.notes.iter().any(|n| n.starts_with("queued retry")
+                && n.contains(&newest)
+                && n.contains("attempt 3 of at most 4")),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            !shown.contains(&["will", "not", "retry", "it"].join(" ")),
+            "{shown}"
+        );
+        // Settling again queues no second retry: the one standing is the line's.
+        let notes = steps.settle(&[item.clone(), newest.clone()]);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            asked(
+                &super::keep_at_it::records(&fx),
+                &format!("try again on {newest}")
+            )
+            .len(),
+            1
+        );
+        // Status shows a next step for the open retry.
+        let view = athena.status().unwrap();
+        assert!(
+            view.next
+                .iter()
+                .any(|n| n.contains("retry runs next (attempt 3 of at most 4)")),
+            "{:?}",
+            view.next
+        );
+    }
+
+    #[test]
+    fn a_request_that_keeps_failing_ends_in_a_recorded_deemed_impossible_after_four_attempts() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(rejecting_in_turn(scenario.script()));
+        let item = queue_steward_request(&athena, WORDS);
+        // A later request with the same words waits on the line's retry and is closed at the limit.
+        let later = queue_steward_request(&athena, WORDS);
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        let head = fx.head();
+        let report = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{}", display::drain(&report));
+        let records = records(&fx);
+        assert_eq!(
+            attempts(&records),
+            4,
+            "exactly the stated limit: {}",
+            display::drain(&report)
+        );
+        let later = &records.jobs[&later];
+        assert_eq!(later.state(), JobState::Closed(OutcomeState::Dropped));
+        assert!(
+            closing_reason(later).starts_with("closed: deemed impossible after 4 attempts"),
+            "{}",
+            closing_reason(later)
+        );
+        assert!(later.job.is_none(), "no producer ran for it");
+        assert!(queued_work(&records).is_empty());
+        assert_eq!(
+            records.jobs[&item].state(),
+            JobState::Closed(OutcomeState::Rejected)
+        );
+        // Another drain does nothing more: the cause is closed and nothing loops.
+        let producers = || {
+            invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| **r == Role::Producer)
+                .count()
+        };
+        let before = producers();
+        let again = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+        assert_eq!(again.stop, Stop::QueueEmpty);
+        assert_eq!(producers(), before);
+        assert_eq!(attempts(&super::keep_at_it::records(&fx)), 4);
+        let _ = head;
+    }
+
+    #[test]
+    fn a_line_with_no_open_request_gets_its_verdict_in_one_commit_nothing_can_pick_up() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        queue_steward_request(&athena, WORDS);
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        let head = fx.head();
+        drain::drain(&steps, work_everything(), &Quiet).unwrap();
+        // The line has four attempts and no open request: the verdict is a closed request, recorded at once.
+        let end = records(&fx);
+        let verdict: Vec<&JobRecords> = end
+            .jobs
+            .values()
+            .filter(|j| closing_reason(j).starts_with("closed: deemed impossible"))
+            .collect();
+        assert_eq!(verdict.len(), 1);
+        let id = verdict[0].id().as_str().to_string();
+        assert!(verdict[0].job.is_none(), "a verdict is no attempt");
+        let commits = fx
+            .git
+            .run(["rev-list", "--reverse", &format!("{head}..HEAD")])
+            .unwrap();
+        let mut seen = false;
+        for commit in commits.lines() {
+            let at = Records::load(&fx.git, commit).unwrap();
+            match at.jobs.get(&id) {
+                None => assert!(!seen, "the verdict vanished"),
+                Some(job) => {
+                    seen = true;
+                    assert!(
+                        matches!(job.state(), JobState::Closed(_)),
+                        "the request is never open in {commit}"
+                    );
+                }
+            }
+        }
+        assert!(seen);
+        assert!(queued_work(&end).is_empty());
+        assert!(interrupted_work(&end, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn identical_rejections_pause_the_line_and_the_ladder_leaves_it_alone() {
+        let (fx, athena, job, report) = rejected_twice(rejecting_verdict(), rejecting_verdict());
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        assert!(
+            !steps.paused(std::slice::from_ref(&job)).is_empty(),
+            "paused"
+        );
+        let records = records(&fx);
+        assert!(
+            queued_work(&records).is_empty(),
+            "no retry is queued for a paused line"
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.starts_with("queued retry")),
+            "{:?}",
+            report.notes
+        );
+        assert_eq!(attempts(&records), 2);
+    }
+
+    #[test]
+    fn historical_lines_with_no_open_request_are_left_alone() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        // Built outside any drain: two lines that stopped at 2 and 4 attempts and were abandoned, and a line
+        // at 2 attempts whose fresh request the user put on hold.
+        let l2 = rejected_line(&athena, "Describe the first demo in the README.", 2);
+        let l4 = rejected_line(&athena, "Describe the second demo in the README.", 4);
+        let lh = rejected_line(&athena, "Describe the third demo in the README.", 2);
+        let held = athena
+            .queue("Describe the third demo in the README.")
+            .unwrap()
+            .0;
+        athena.set_hold(held.as_str()).unwrap();
+        // The control line: a request the drain works and fails twice.
+        let control = queue_steward_request(&athena, "Describe the fourth demo in the README.");
+        let before = records(&fx);
+        let open: BTreeSet<String> = queued_work(&before)
+            .into_iter()
+            .map(|w| w.job.as_str().to_string())
+            .collect();
+        assert_eq!(
+            open,
+            BTreeSet::from([held.as_str().to_string(), control.clone()])
+        );
+        assert!(before.jobs[held.as_str()].on_hold());
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        let limits = Limits {
+            max_jobs: 2,
+            ..work_everything()
+        };
+        let report = drain::drain(&steps, limits, &Quiet).unwrap();
+        let after = records(&fx);
+        let shown = display::drain(&report);
+        for (name, line) in [("L2", &l2), ("L4", &l4), ("LH", &lh)] {
+            let newest = line.last().unwrap();
+            assert!(
+                asked(&after, &format!("try again on {newest}")).is_empty(),
+                "{name} was settled"
+            );
+        }
+        assert_eq!(after.jobs[held.as_str()].state(), JobState::Queued);
+        assert!(after.jobs[held.as_str()].on_hold());
+        assert!(athena_core::scope_guard::deemed_impossible_jobs(&after).is_empty());
+        // The control line got its retry: the drain does work what it works.
+        let control_newest = after
+            .jobs
+            .values()
+            .filter(|j| j.job.is_some())
+            .filter(|j| {
+                !l2.contains(&j.id().as_str().to_string())
+                    && !l4.contains(&j.id().as_str().to_string())
+                    && !lh.contains(&j.id().as_str().to_string())
+            })
+            .map(|j| j.id().as_str().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(control_newest.len(), 2, "{control_newest:?}\n{shown}");
+        let queued_retries: Vec<&JobRecords> = after
+            .jobs
+            .values()
+            .filter(|j| {
+                j.state() == JobState::Queued
+                    && j.request.as_ref().is_some_and(|r| {
+                        control_newest
+                            .iter()
+                            .any(|c| r.text == format!("try again on {c}"))
+                    })
+            })
+            .collect();
+        assert_eq!(queued_retries.len(), 1, "{control}");
+    }
+
+    #[test]
+    fn a_three_worker_drain_overshoots_the_limit_by_at_most_two() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        // Three attempts that did not land, then three retries of them queued: each worker passes the check
+        // at the top of its loop at three attempts.
+        let line = rejected_line(&athena, WORDS, 3);
+        for job in &line {
+            athena.queue_retry(job, &Quiet).unwrap();
+        }
+        assert_eq!(attempts(&records(&fx)), 3);
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        let report = drain::drain_concurrent(&steps, work_everything(), &Quiet, 3).unwrap();
+        assert_eq!(report.stop, Stop::QueueEmpty, "{}", display::drain(&report));
+        let after = records(&fx);
+        let total = attempts(&after);
+        assert!(
+            (4..=6).contains(&total),
+            "3 + at most W - 1 = 2 more, and at least the fourth: {total}"
+        );
+        assert!(
+            !athena_core::scope_guard::deemed_impossible_jobs(&after).is_empty(),
+            "the line ends deemed impossible"
+        );
+    }
+
+    #[test]
+    fn no_stale_wording_remains_in_the_files_that_state_the_hold() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let old = [
+            ["awaiting", "diagnosis"].join(" "),
+            ["not", "built", "yet"].join(" "),
+            ["will", "not", "retry", "it"].join(" "),
+        ];
+        for file in [
+            "crates/athena-core/src/status.rs",
+            "crates/athena-core/src/scope_guard.rs",
+            "crates/athena-cli/src/drain.rs",
+            "crates/athena-cli/src/main.rs",
+            "crates/athena-cli/tests/drain.rs",
+        ] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            for phrase in &old {
+                assert!(
+                    !text.contains(phrase.as_str()),
+                    "{file} still says {phrase}"
+                );
+            }
+        }
     }
 }
 

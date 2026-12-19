@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-183740-48gz",
+  "round": 5,
+  "at": "2026-12-19T19:32:23.805411215Z",
+  "invocation_seq": 11,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "stopped_lines lists only open Queued or Proposed requests, but decision 1 also counts an interrupted Dispatched request as open",
+      "evidence": "Decision 1 defines an open request as one in steward::queued_work or interrupted_work (Dispatched with no process). Decision 11 adds a `next` line only for open Queued or Proposed requests. An interrupted request on a line that is waiting, or that has an on-hold sibling, therefore gets no stopped-line status, even though criterion 5 asks that every stopped request shows a next step. Fix: Have stopped_lines take its open set from both lists, exactly as decision 1 does, and add a status.rs fixture with an interrupted request on a stopped line. Or state that interrupted requests are covered by the existing open_job_next_lines and cite where.",
+      "location": "Decision 11 (Status); Decision 1 (definition of an open request)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "An on-hold same-words request freezes the ladder for the item this drain just worked, and that item's only visible outcome is a status line",
+      "evidence": "Lines are grouped by normalised request words (scope_guard.rs:170-172, 856). Rule (i) blocks settle on the whole line while any request of it is on hold, including the line of an item this drain worked and failed twice. That item is then closed with no queued retry and no verdict. The drain report shows nothing for it unless settle emits a note. The plan returns notes only for actions and refusals. Fix: When settle skips a worked line because of a hold, have it return a note naming the held request and `athena release <id>`, so the drain report shows why no retry followed. Assert that note in the LH case of drain test B, or in a worked-line variant of it.",
+      "location": "Decision 1 (i); Risk 'A request left on hold keeps the ladder away from its line for ever'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 5 fixes the one major finding from round 4. Settle now leaves alone any line with an on-hold request: no queued retry, no deemed-impossible close and no superseded close. An on-hold request also does not make its line wanted. This matches JobRecords::on_hold (store.rs:127-138), which I read, and the plan tests it with a unit test at hard 2 and hard 4, an on-hold carrier case, and the LH line in drain test B. The four round-4 minors are also answered. Hold rule (b) now covers any item asked at the loop top, open or closed, and has a closed-item test. An open request that is not on hold keeps its line wanted even when the newest request was closed. The kill-switch case is a named, tested limit (queue_request calls refuse_if_stopped first; I read reading.rs:995-998). Test B now says how it builds its lines outside any drain: Athena::queue, go, retry, close and set_hold. I read set_hold at reading.rs:1077; it accepts an open Queued request. The test also checks its preconditions before the drain. Earlier blockers and majors stay resolved: single-commit verdict, held dependents, seeded diagnosed read, settle scoped to wanted lines, settle never skipped on a stop. I found no new blocker or major. Two small gaps remain. Status does not list an interrupted request on a stopped line. Holding a whole line because one same-words request is on hold could leave the drain's own just-worked item with no outcome except the 'on hold' status line."
+}
