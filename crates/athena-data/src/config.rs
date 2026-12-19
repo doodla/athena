@@ -1449,9 +1449,57 @@ pub(crate) mod tests {
         }
     }
 
+    /// REPO_CONFIG without its `[drain.pipeline]` table, so a test can append its own table and see the
+    /// defaults of every key it does not set, whatever values the shipped file holds (D211).
+    fn repo_config_without_pipeline() -> String {
+        let mut skipping = false;
+        let mut kept = String::new();
+        for line in REPO_CONFIG.lines() {
+            if line.trim() == "[drain.pipeline]" {
+                skipping = true;
+                continue;
+            }
+            if skipping && line.starts_with('[') {
+                skipping = false;
+            }
+            if !skipping {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        assert!(!kept.contains("[drain.pipeline]"));
+        assert_ne!(kept.len(), REPO_CONFIG.len(), "the table was removed");
+        kept
+    }
+
+    /// The live agent-slot and build-slot counts (D211, docs/design/agent-and-build-slots.md section 12):
+    /// 3 jobs at once and 2 cargo commands at once, each inside its bound. Setting either back to the old
+    /// value (2 and 1) in athena.toml fails this test.
+    #[test]
+    fn the_live_config_raises_agent_and_build_slots() {
+        let config = Config::parse(REPO_CONFIG).unwrap();
+        assert_eq!(config.parallel.max_concurrency, 3);
+        assert_eq!(config.pipeline().max_check_slots, 2);
+        assert!(config.parallel.max_concurrency <= MAX_CONCURRENCY_CEILING);
+        assert!(config.pipeline().max_check_slots <= MAX_CHECK_SLOTS_CEILING);
+        // Only the slot count is set: every other pipeline key keeps its default, so `max_in_flight` stays 1.
+        let defaults = Config::parse(&repo_config_without_pipeline())
+            .unwrap()
+            .pipeline();
+        let live = config.pipeline();
+        assert_eq!(
+            PipelineConfig {
+                max_check_slots: defaults.max_check_slots,
+                ..live
+            },
+            defaults
+        );
+    }
+
     #[test]
     fn drain_pipeline_defaults_keep_todays_behavior() {
-        let base = Config::parse(REPO_CONFIG).unwrap();
+        let without = repo_config_without_pipeline();
+        let base = Config::parse(&without).unwrap();
         assert!(base.drain.is_none());
         let p = base.pipeline();
         assert_eq!(
@@ -1470,9 +1518,9 @@ pub(crate) mod tests {
         let explicit = "\n[drain.pipeline]\nmax_in_flight = 1\nmax_check_slots = 1\nread_ahead = 1\n\
                         reserve_disk_gb = 10\nmax_conflict_returns = 2\nbuild_wait_s = 1800\n\
                         build_age_promote_s = 600\nslot_max_gb = 8\n";
-        let parsed = Config::parse(&format!("{REPO_CONFIG}{explicit}")).unwrap();
+        let parsed = Config::parse(&format!("{without}{explicit}")).unwrap();
         assert_eq!(parsed.pipeline(), base.pipeline());
-        let empty = Config::parse(&format!("{REPO_CONFIG}\n[drain.pipeline]\n")).unwrap();
+        let empty = Config::parse(&format!("{without}\n[drain.pipeline]\n")).unwrap();
         assert_eq!(empty.pipeline(), base.pipeline());
     }
 
@@ -1488,6 +1536,7 @@ pub(crate) mod tests {
     fn bad_drain_pipeline_settings_are_refused_naming_the_key() {
         let too_many = format!("max_in_flight = {}", MAX_CONCURRENCY_CEILING + 1);
         let too_many_slots = format!("max_check_slots = {}", MAX_CHECK_SLOTS_CEILING + 1);
+        let without = repo_config_without_pipeline();
         for (line, key) in [
             ("max_in_flight = 0", "max_in_flight"),
             (too_many.as_str(), "max_in_flight"),
@@ -1500,7 +1549,7 @@ pub(crate) mod tests {
             ("slot_max_gb = 0", "slot_max_gb"),
             ("surprise = 1", "surprise"),
         ] {
-            let text = format!("{REPO_CONFIG}\n[drain.pipeline]\n{line}\n");
+            let text = format!("{without}\n[drain.pipeline]\n{line}\n");
             let error = Config::parse(&text).expect_err(line).to_string();
             assert!(error.contains(key), "{line}: {error}");
         }
@@ -1508,9 +1557,10 @@ pub(crate) mod tests {
 
     #[test]
     fn reading_inputs_ignore_a_non_default_drain_pipeline() {
-        let base = Config::parse(REPO_CONFIG).unwrap();
+        let without = repo_config_without_pipeline();
+        let base = Config::parse(&without).unwrap();
         let text = format!(
-            "{REPO_CONFIG}\n[drain.pipeline]\nmax_in_flight = 3\nmax_check_slots = 2\nread_ahead = 4\n\
+            "{without}\n[drain.pipeline]\nmax_in_flight = 3\nmax_check_slots = 2\nread_ahead = 4\n\
              reserve_disk_gb = 20\nmax_conflict_returns = 5\nbuild_wait_s = 60\nbuild_age_promote_s = 30\nslot_max_gb = 3\n"
         );
         let set = Config::parse(&text).unwrap();

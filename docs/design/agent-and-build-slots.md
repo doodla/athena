@@ -1,8 +1,13 @@
 # Many agents at once, few builds at once: agent slots, build slots and shared compiled output
 
-Status: design note, proposed. Nothing in `crates/`, `xtask/`, `athena.toml`, `defaults.toml` or
-`.github/workflows/` changes with this note. Written for the maintainer, who decides the concurrency model, and
-for the verifier, who checks every citation against the records.
+Status: implemented, in part (D211). Built: the build-slot queue (build job 3), the producer's cargo shim (job 4),
+slot-owned warm target directories for local checks (job 5), the build-folder slot (section 11), the first-record
+landing stage (job 2, section 12) and the live limits `[parallel] max_concurrency = 3` and `[drain.pipeline]
+max_check_slots = 2` (job 6, section 12). Not built, and so not claimed: the memory, CPU and slot-size measurement
+of build job 1, the landing rebuild behind a build slot (job 7), the peak in-flight and slot-size records of
+jobs 4 to 6, and a build-folder count above 1 (it stays 1, section 11). The note was written as a proposal for the
+maintainer, who decides the concurrency model, and for the verifier, who checks every citation against the
+records; sections 1 to 11 keep that wording and section 12 records what was done and measured.
 
 Request: run dozens of agents in parallel on one machine with 4 CPUs, 15 GB of memory and about 27 GB of free
 disk, where one job's Rust build takes about 10 to 12 GB.
@@ -375,6 +380,16 @@ Each change is one focused job with its own tests, lands on its own, and reads i
    digit, from 4.6 in the sample, an estimate), and the unit test. The throughput review's stored comparison
    (`StageMinutes::median_of`) is recomputed on the new rule, so reviews before and after are not compared directly.
    Depends on: nothing.
+   **Built** (D211). `landing_record_time` in `crates/athena-core/src/status/throughput.rs` takes `.min()`, not
+   `.max()`, and the doc comments say "first landing record". The code is in a file the note did not name, because
+   the function had moved out of `status.rs`. Two tests in `status.rs` hold the case of section 6.1 (a record 4.3
+   minutes after the verifier and another 35.2 hours later, in both vector orders) and a record that mixes
+   records-only and intervention commits with job landings. The "confirm the first record is the merge" step was
+   done on the 20 newest landed jobs and is reported in section 12.3: the first record is written 0.05 to 7.6
+   minutes after the host's commit on main. The `landing and rebuild` median over the last 20 measured jobs is 21.8
+   minutes after the change, from 2845.2 before (section 12.2). The expectation above ("single digit") was too low:
+   the first record is written after the merge, and in the 20 jobs the median from verifier end to the host commit
+   alone is 14.6 minutes.
 3. **Enforce `max_check_slots` as a counting build-slot queue around local checks.**
    Touches: new `crates/athena-core/src/slots.rs` (lock-file semaphore, class order, ageing, `build_wait_s`);
    `crates/athena-core/src/run/checks.rs` (`SnapExec::exec` takes a slot per check); `crates/athena-data/src/config.rs`
@@ -499,8 +514,10 @@ Each change is one focused job with its own tests, lands on its own, and reads i
    while `max_concurrency` goes up. Rollback: set `max_concurrency` to 2.
    Group sizes: **built** in the drain report (`plan_group_sizes`, with `unplanned` for queued items that have no
    plan entry, in `crates/athena-cli/src/drain.rs`) and printed as the `group sizes` line of `athena drain`;
-   it is read from the plan, not from `plan.rs`, which is unchanged. Peak in-flight jobs, the mean group size over
-   many runs and the config change remain to do.
+   it is read from the plan, not from `plan.rs`, which is unchanged. Peak in-flight jobs and the mean group size over
+   many runs remain to do. The config change is **built** (D211): `[parallel] max_concurrency` is 3, not the 12 to
+   16 that section 7.2 estimated, and `[drain.pipeline] max_check_slots` is 2. Section 12 gives the reason (one
+   build folder, section 11), the measured split the values rest on, and the rollback.
    Depends on: 1, 3, 4.
 7. **Put the landing rebuild behind a build slot at the top class.**
    Touches: `crates/athena-cli/src/drain.rs` (`rebuild_if_due` acquires a slot of class 1 before running
@@ -521,7 +538,8 @@ Each change is one focused job with its own tests, lands on its own, and reads i
 
 ## 10. Out of scope
 
-- Any change to `crates/`, `xtask/`, `athena.toml`, `defaults.toml` or the workflows (this note is design only).
+- Any change to `crates/`, `xtask/`, `athena.toml`, `defaults.toml` or the workflows. This was true of the note as
+  proposed; the build jobs in section 8 and section 12 changed `crates/` and `athena.toml` under their own jobs.
 - Editing the existing design notes or re-running any throughput review.
 - Measuring the machine: no tool in this job could read memory, CPU use or the filesystem type, so every such
   figure is labeled **estimate** or **stated** above.
@@ -585,6 +603,198 @@ before the checks leaves the baseline folder and the verifier's build unprotecte
 count of the jobs that hold a real build directory (peak 1); a job that waits is not held for low disk, while a
 job short of disk for its own reasons still is; the folder is free after each way a job ends; a resumed job takes
 the folder before its checks.
+
+## 12. Result of raising the limits
+
+Decision D211. Labels: **measured** (read from a record or a command's output, file or command named),
+**estimated** (reasoned here from measured inputs; no record shows it), **inferred** (a cause read off a pattern, not
+checked). Paths are under the evidence snapshot of job 20261219-063257-2pyh: `records/`, `landings/`,
+`history.json`. The 18 December throughput review is taken here as this note's split of agent slots and build
+slots, with its numbers changed for section 11 (one build folder); I did not open the review's record.
+
+### 12.1 What was set, and why these values
+
+| Key | Before | After | Bound |
+| --- | --- | --- | --- |
+| `[parallel] max_concurrency` (agent slots) | 2 | **3** | 1 to 16 (`MAX_CONCURRENCY_CEILING`) |
+| `[drain.pipeline] max_check_slots` (build slots) | 1 (default; no table) | **2** | 1 to 8 (`MAX_CHECK_SLOTS_CEILING`) |
+
+Why 3 and not the 12 to 16 of section 7.2: section 7.2 sized agents by memory, before section 11 added the
+build-folder slot. A job waits at that slot, holding a worker, until the job before it has finished its checks and
+verifier. Measured medians put about 12.6 minutes (reading 0.5, planning 12.1) before the folder and 32.4 minutes
+(producer 29.3, checks 0.8, verifier 2.3) inside it, so about two to three jobs can read and plan while one holds
+the folder. A fourth would only wait, and would read the repository while `main` moves under it. Why 2 build
+slots: 4 CPUs take two compiles (section 7.1), and 2 lets a job's check overlap a cargo command of its own
+producer or of a replay. It is not a second build folder, and it is not a larger share of the disk by itself:
+a second warm slot directory fills only when two cargo commands overlap.
+
+**Disk (estimate, from stated sizes).** Usable for builds is 27 GB free less the 10 GB reserve, 17 GB (section 7.1).
+One build folder is 10 to 12 GB (stated), and a slot directory is 5 to 6 GB (estimate, section 5.3), up to the
+`slot_max_gb` cap of 8 GB. One folder and two slot directories are 20 to 24 GB at 5 to 6 GB each and up to 28 GB
+at the cap, over the 17 GB. Today's single slot is already 15 to 18 GB. Section 7.1's "2 at a time" assumed the
+slot directories replace per-job build folders; with the build folder kept (section 11) its preconditions are not
+met, so this note does not cite that figure as an answer. What keeps it bounded: the second slot directory fills
+only when two cargo commands overlap, which the single build folder mostly prevents; a directory over `slot_max_gb`
+is deleted before its next use; the real-records run takes a slot only if one is free; and the `[disk] min_free_gb`
+gate and the low-disk holds are unchanged. **Rollback trigger:** any rise in jobs closed or held as "low disk", or
+free space under `min_free_gb` during a drain, sets `max_check_slots` back to 1. To undo the agent count, set
+`max_concurrency` to 2. Both are one line in `athena.toml`, and neither is a reading input
+(`Config::reading_inputs` leaves out `parallel` and `drain`), so a change forces no new reading.
+
+### 12.2 Landed jobs per day and request-to-main, before and after
+
+| Figure | Before | After | Label |
+| --- | --- | --- | --- |
+| Landed jobs per day, 2026-12-14 to 12-18 (five full days) | 3, 4, 7, 8, 7: 29 jobs, **5.8 a day** | not yet run under the new limits | before **measured** (`status --snapshot`, `throughput` line, counted by the landing outcome's UTC day); after **not measured** |
+| Landed jobs per day, 2026-12-13 to 12-19 (seven days, two partial) | 2, 3, 4, 7, 8, 7, 3: 34 jobs, 4.9 a day | not yet run | **measured** |
+| Landed jobs per day, busiest day on record | 37 (2026-10-13) | | **measured** |
+| Upper bound on landed jobs per day if the drain never idled, one build folder | 21.6 (k = 1 job per wave) | k = 3: 32.8 if landings overlap, 24.7 if serialized (k = 2: 29.0 and 23.8) | **estimated** upper bounds, section 12.5 |
+| Median request-to-main, 20 newest landed jobs | **511.5 min (8.5 h)**; middle two of 20: 508.0 and 514.9; shortest 71.3, longest 2137.7 | not yet run | **measured** (section 12.4) |
+| Median request-to-main after | | between 154 and 511.5 min; no point value | **estimated** (see below) |
+| `landing and rebuild`, median over the last 20 measured jobs | 2845.2 min (`.max()` of the matching landing records) | **21.8 min** (first landing record) | both **measured**, `status --snapshot`, same records. The change is to what is measured, not a faster landing |
+| `landing and rebuild`, verifier end to the host's commit on main, 20 jobs | 14.6 min | | **measured** from `history.json` and the invocation files, independent of `status` |
+| `idle between jobs` | 16284.1 min | 27774.9 min | both **measured**; it rises because landing wait no longer counts as busy time, so it is not a loss of throughput |
+
+The per-day lines are the same before and after the `landing_record_time` fix: they count a job by its landing
+outcome's day, not by its landing record. The after-the-limits cells are empty because no job has run under 3 and 2
+here; nothing is claimed for them beyond the bounds in section 12.5.
+
+**Estimate of the median request-to-main after the limits.** The 20 jobs spent 6422.4 of 11555.4 minutes (55.6%)
+between the request and the reader's start (median 231.6 min), 3449.5 (29.9%) from the reader's start to the
+verifier's end (median 139.4 min), and 1683.4 (14.6%) from the verifier's end to the host's commit (median 14.6 min).
+More agent slots can shorten only the first part, and only when the plan group holds independent items; the second
+and third parts do not change. The lowest figure the median could reach is therefore about 139.4 + 14.6 = 154 min
+(a queue that is never waited in; it is a sum of medians, not the median of sums), and the highest is today's 511.5.
+No record gives the share of the queue wait that three slots remove, so no point value is claimed. Of the 20 jobs,
+only four pairs of reader-to-verifier intervals overlap in time (gkya and c5xf, hess and gkya, hess and daqz, 27bm and
+9s4r, **measured** from the invocation files), although `max_concurrency` was 2 at the base commit. Among these 20
+jobs the second slot was rarely used; that is **inferred** to mean the plan groups were mostly one item or the drain
+was not running, and it is the main reason to expect a modest gain from a third.
+
+### 12.3 The first landing record is the merge: measured on 20 jobs
+
+Section 6.1 inferred it. For each job below, C is the host's commit time on main (`history.json` `committed_at` of the
+first record's `host_commit`) less the verifier's `ended_at`; D is the first record's `created_at` less that commit
+time. C comes from commit times only. Result: **D is 0.05 to 7.6 minutes in all 20 jobs (median 5.8; 19 of 20
+between 4.0 and 7.6)**. The records are written 4 to 8 minutes after the host's commit, not at it, and in every case
+within 8 minutes, against hours for a later record (the 35.2 hours of section 6.1). The one value near zero (0.05) is
+the newest job's record, whose shape differs (it lists one job, not a long list of earlier ones). A first limit of 5
+minutes for D, set before the commit times were read, was too tight: 13 of 20 jobs are above it. I widened it to 10
+minutes after seeing the lag, so 10 is not an independent threshold; the evidence is the 20 values, all under 8 and
+none near the hours of a later record. The first record is therefore **measured to be within 8 minutes after the
+merge**, and the stage as printed (verifier end to first record) is C + D: the median of C + D over the 20 is 21.8
+minutes, the same as the 21.8 `status` prints. The 14.6-minute median of C alone is the independent figure for the
+merge. Merge method is `squash` in every record read. In 20 of 20 jobs the host commit is in `history.json`'s
+newest 200 commits, so no `record` fallback was needed.
+
+The `.min()` rule was checked against the kinds of commit a record holds. A records-only commit or a declared
+intervention carries no job, so it never matches a job (`LandingCommit::validate`); a job listed again in a later
+record keeps its earliest; a retry has its own job id and its own first record; a job with no record keeps its
+landing outcome time and `landing_found` false. Tests: `the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job`
+and `a_records_only_or_intervention_commit_does_not_end_the_landing_stage` in `crates/athena-core/src/status.rs`.
+
+### 12.4 Request-to-main: the 20 jobs
+
+**Definition.** Start is `received_at` in the job's `request.json` (all 20 read; none used the job id's time). End is
+the `committed_at` in `history.json` of the `host_commit` of the first `landings/` record that lists the job as a
+`job_landing` commit (end source `commit` for all 20; `record` fallbacks: 0). Window: the 20 jobs with the newest first
+landing records. Median over `commit` jobs alone is the same, 511.5, since all 20 are `commit`. Method check: with
+the start taken as the reader's `started_at`, `20261104-054754-b4f5` gives 05:50:06.3 to 06:22:43.3, 1957.0 s,
+the same as section 2.2. All columns are minutes. Queue is request to the reader's start; Active is the reader's
+start to the verifier's end; C and D are as in section 12.3.
+
+| Job | First record | Queue | Active | C | D | Request to main |
+| --- | --- | --- | --- | --- | --- | --- |
+| `20261219-041740-t1ft` | `20261219-083020-dknh` | 0.0 | 63.9 | 188.7 | 0.05 | 252.6 |
+| `20261218-225245-paxg` | `20261219-043552-8mg1` | 85.2 | 239.3 | 13.7 | 4.9 | 338.2 |
+| `20261217-195421-d78g` | `20261219-001640-w2tm` | 1247.2 | 117.8 | 332.6 | 4.7 | 1697.6 |
+| `20261218-075623-27bm` | `20261218-163803-n8nz` | 141.8 | 358.6 | 14.5 | 6.8 | 514.9 |
+| `20261218-021530-9s4r` | `20261218-141906-m142` | 483.7 | 217.6 | 14.7 | 7.6 | 716.0 |
+| `20261218-085718-q11n` | `20261218-101540-gbhd` | 0.3 | 54.2 | 16.8 | 7.0 | 71.3 |
+| `20261218-000242-e0a0` | `20261218-085443-pdq7` | 360.3 | 148.3 | 16.4 | 7.0 | 525.0 |
+| `20261218-000245-zk4a` | `20261218-060100-xzhv` | 241.3 | 96.1 | 14.1 | 6.7 | 351.5 |
+| `20261217-220842-gk3e` | `20261218-040243-ggqd` | 114.8 | 222.5 | 11.1 | 5.7 | 348.4 |
+| `20261217-162035-bhbx` | `20261218-021434-8t16` | 288.7 | 145.2 | 154.5 | 5.6 | 588.4 |
+| `20261216-121029-kr5f` | `20261217-235300-exas` | 1509.0 | 161.3 | 467.3 | 4.9 | 2137.7 |
+| `20261217-073538-smq1` | `20261217-133807-t2a7` | 141.2 | 127.2 | 88.3 | 5.8 | 356.7 |
+| `20261217-121518-y6pb` | `20261217-133807-t2a7` | 0.0 | 63.7 | 13.3 | 5.8 | 77.0 |
+| `20261217-004254-hess` | `20261217-095306-v47b` | 0.8 | 401.2 | 143.2 | 5.0 | 545.2 |
+| `20261217-004740-jsgr` | `20261217-095306-v47b` | 408.7 | 117.2 | 14.5 | 5.0 | 540.5 |
+| `20261216-222743-daqz` | `20261217-070155-s9bn` | 328.5 | 166.8 | 12.8 | 6.2 | 508.0 |
+| `20261216-203231-gkya` | `20261217-035329-7cj0` | 0.0 | 425.8 | 11.2 | 4.0 | 437.0 |
+| `20261216-121044-dhdz` | `20261216-222400-k8zb` | 344.9 | 133.5 | 128.8 | 6.1 | 607.2 |
+| `20261216-121059-c5xf` | `20261216-222400-k8zb` | 504.1 | 88.8 | 14.0 | 6.1 | 606.9 |
+| `20261216-121040-dkjm` | `20261216-175212-2fxn` | 221.9 | 100.5 | 12.9 | 6.2 | 335.3 |
+| **Median** | | 231.6 | 139.4 | 14.6 | 5.8 | **511.5** |
+
+All values are **measured**. The longest, `20261216-121029-kr5f`, took 2137.7 minutes (35.6 hours): 1509.0 waiting to
+start and 467.3 from the verifier's end to the merge. The 5-hour landing wait in the request is visible here: 7 of
+the 20 jobs waited 88 to 467 minutes after the verifier (1503.4 of the 1683.4 landing minutes), `20261217-195421-d78g`
+332.6 minutes among them. Three pairs of these jobs share one host commit and one landing record (smq1 and y6pb,
+hess and jsgr, dhdz and c5xf); the job that finished first waited 75, 129 and 115 minutes for its partner. That the wait
+is for the partner is **inferred** from the shared host commit, not read from a record. I found no record for the
+other long waits (d78g, kr5f, t1ft, bhbx): the landing code is out of scope for this change and is untouched.
+
+What the stage median leaves out. `status` sums stages, and its per-job median (105.9 min over the last 20) leaves out
+the queue before the reader and the wait for the build folder (section 11: the wait "is not a stage"). Request-to-main
+is the figure that includes them, and it is 511.5 minutes against that stage median of 105.9. The wait for the build
+folder is in no record: it is a line in the drain's job log.
+
+Per-day check against commit times (jobs listed are those of this window and of ids dated 2026-12-13 or later; jobs
+with older ids that landed in the same records were not enumerated):
+
+| UTC day | Printed by `status` (by outcome day) | Jobs whose first-record host commit is that day | First-parent commits of `main` that day (`history.json`) |
+| --- | --- | --- | --- |
+| 2026-12-14 | 3 | 2 | 3 |
+| 2026-12-15 | 4 | 3 | 2 |
+| 2026-12-16 | 7 | 7 | 4 |
+| 2026-12-17 | 8 | 7 | 5 |
+| 2026-12-18 | 7 | 7 | 7 |
+| 2026-12-19 | 3 | 3 | 84 (3 landing host commits; the rest are records and dispatch commits) |
+
+Printed counts agree with the job counts within 1 on every day (12-14: +1, 12-15: +1, 12-17: +1, others equal); one job
+can be a pair that shares a commit, so the commit count is not a bound on jobs. The +1 days may be older-id jobs
+that I did not enumerate, or the day edge between a job's outcome and its commit. I did not resolve which.
+
+### 12.5 Capacity if the drain never idled (estimate)
+
+The drain runs a wave of up to k independent jobs and starts the next only when all of the wave are done
+(`run_batches`), and landing is one at a time behind one lock. Per wave of k jobs, with a = time before the build
+folder, b = time inside it and l = the landing time of one job: W(k) = a + b x k + L(k). Every job in a wave takes the
+folder in turn (b each); L is bracketed by l (each landing overlaps the next job's folder time, except the last) and
+k x l (landings serialized after the last build). Measured inputs: a = 12.6, b = 32.4 and l = 21.8 minutes (medians
+from `status`, section 12.2); the older design medians (a = 4.9, b = 16.6, l = 4.6 from sections 2.4 and 6.1) give
+55.2, 67.3 and 72.7 landed jobs a day for k = 1, 2, 3 if landings overlap and 55.2, 60.9 and 63.1 if serialized.
+
+| k | Minutes per job, landings overlap | Jobs a day (upper bound) | Minutes per job, landings serialized | Jobs a day (upper bound) |
+| --- | --- | --- | --- | --- |
+| 1 | 66.8 | 21.6 | 66.8 | 21.6 |
+| 2 | 49.6 | 29.0 (+34%) | 60.5 | 23.8 (+10%) |
+| 3 | 43.9 | 32.8 (+13% over k = 2; +52% over k = 1) | 58.4 | 24.7 (+4% over k = 2; +14% over k = 1) |
+
+All of this is **estimated**, and an upper bound: it assumes the plan group holds k independent items, that nothing
+waits for CI or the host, and that the drain is running all day. It does not cover a landing that waits for hours
+(the longest in the window, 467 minutes) or a job that waits for the folder across waves. Against it, the measured
+rate is 5.8 jobs a day, which is about 27% of the 21.6 a day that a never-idle single-job drain could do
+(**estimated**: 5.8 x 66.8 / 1440). The records of this window therefore point at idle time and queue waiting, not at
+slots, as the larger loss: 55.6% of request-to-main is waiting to start. They do not say why the drain was not
+running a job (a stop, a restart, a plan group of one, or a held job); the container-restart, stale-build and failing-test
+incidents named in the request are **inferred** to account for some of it and stay follow-up jobs, since no record
+here separates them. A plan group of one item gives no gain from 3 agent slots. The mean group size and peak in-flight
+jobs (build job 6) are not yet recorded, and are what the next review needs.
+
+### 12.6 How to re-measure, and the figures that must not rise
+
+After the limits have run for 20 landed jobs, repeat on the evidence of that run: (1) the 20 jobs with the newest first
+landing records; (2) request-to-main with the same definition (section 12.4), the number of `record` fallbacks and
+the median over `commit` jobs alone; (3) `cargo run -p athena-cli -- status --snapshot <evidence directory>` for the
+per-day counts, the `landing and rebuild` median and the `build wait` line. A gain is shown only if the landed jobs
+per day over several full days and the median request-to-main both move. Figures that must not rise: the wait for
+the build folder (the `disk ... waiting for it before the producer builds` line of the drain log), the `build wait`
+line (0.0 s over 12 checks before), the count of jobs closed or held as "low disk" (6 recorded in section 7.1 as of
+that note), the longest request-to-main of the window (2137.7 min), and free space during a drain against
+`min_free_gb`. A `request-to-main` line in `status --snapshot` is a follow-up: it needs its own tests and a
+demonstration on real records.
 
 ## Questions for the maintainer
 

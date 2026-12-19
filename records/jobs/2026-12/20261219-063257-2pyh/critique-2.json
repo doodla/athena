@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-063257-2pyh",
+  "round": 2,
+  "at": "2026-12-19T14:27:41.942968258Z",
+  "invocation_seq": 9,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/status/throughput.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/status/throughput.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/status.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/status.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/common/mod.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/common/mod.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/tests/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The expected range for the landing time comes from the same landings/ `created_at` that the changed code reads, not from commit times. So it cannot show that the first record is the real merge.",
+      "evidence": "Criterion 3 says the range is 'taken from the commit times in history.json and `git log` on main, which the change does not compute'. Part (b) of the plan's demonstration builds the landing-time spread as 'the first landing record's `created_at` minus the job's last verifier `ended_at`'. After the change, `landing_record_time` (throughput.rs:391-403) returns exactly that value: `.min()` of `created_at` over the matching records. The check is therefore circular: if the first landing record is not the merge, both sides move together and the check still passes. The risk entry's two mitigations have the same flaw. 'First-record minus verifier-end for at least 5 jobs' and the b4f5 reproduction (1957 s, reader start to first record) both measure first-record `created_at`. Design 6.1 (agent-and-build-slots.md:259-261) says that 'the first record is the real merge' is inferred and not checked. Build job 2 (line 371) says to confirm it against the merge time first. The plan only labels it inferred, although step 2 already looks up each first record's `host_commit` in history.json, which gives the squash commit's commit time on main (the merge time). Fix: Take the landing-time range in part (b) from the commit times: for at least 5 landed jobs in the window, use the commit time in history.json (or `git log main --format=%H %cI`) of the first record's `host_commit`, minus the job's last verifier `ended_at`. Also compare each first record's `created_at` with its host commit's time, so the 'first record is the merge' inference becomes a measured fact. Add this comparison to step 10 and to the risk's mitigation. If the two differ by more than a few minutes, the producer stops and reports what the records show.",
+      "location": "Demonstration for criterion 3, part (b); Step 10; Risk '`.min()` picks a record that is not the real merge'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The per-wave estimate counts the landing time (4.6 min) once per wave, but landings run one at a time behind a lock. It also leaves out the time between the verdict and the merge that the request names (the 5-hour wait).",
+      "evidence": "The plan's own dependents entry says landing happens 'one at a time behind one lock' (drain.rs, commands.rs:394-416). In a wave of k jobs, the last job's landing can queue behind the others. The 5-hour merge wait is a long first-record delay that a 4.6-minute median hides. The plan does say the figures are upper bounds. Fix: Either write the per-wave formula with a landing term that grows with k, or state in section 12 that the formula assumes landings do not queue. Cite the longest first-record delay in the window as the case the formula does not cover.",
+      "location": "Decision 1 wave arithmetic (4.9 + k × 16.6 + 4.6)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The end time falls back to the record's `created_at` when the host commit is not in history.json, so one window can mix two definitions.",
+      "evidence": "Decision 4: 'commit time in history.json of the `host_commit` ... or that record's `created_at` when the host commit is not in the newest 200 commits'. Fix: Mark each job in the section 12 list with the end source it used, and give the count of fallbacks next to the median.",
+      "location": "Step 2 / Decision 4 (request-to-main end time)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "This round-2 plan resolves the only earlier major finding (6): request-to-main is now measured by hand from the evidence records, with a named definition, a window of 20 named jobs, the shortest and longest values, a method check against design 2.2, and figures that must not rise, including the build-folder wait. The earlier minor findings 7 to 12 are also answered: the disk arithmetic is stated as it stands, the wave barrier is acknowledged, the fixture records pass `Landing::validate` and follow the section 6.1 chain, the producer's commands use the evidence path from its brief, two more dependents are listed, and the one relaxed assertion is named. I read the code and checked the plan's claims. `landing_record_time` takes `.max()` at throughput.rs:402, and `landing_end` takes the later of it and the outcome time. The Landed outcome is written at close, before the merge (run/close.rs), so `.min()` gives the first-record time. The only test sites that append `[drain.pipeline]` are run/tests.rs (six sites), cli drain.rs:3931 and 12427, and config.rs; the filters in run/tests.rs:309-327 and common/mod.rs:19-31 can be extended as the plan says. The config tests that cut at `[parallel]` are unaffected, and the other readers of athena.toml (gate BUILTIN_CONFIG, env.rs:582, reading.rs:10307) do not append the table. The build-folder slot is a hard-coded 1 (disk.rs:655-662). One major gap remains, in a part that changed this round: the demonstration for criterion 3 takes its landing-time range from landings/ `created_at`, which is the value the changed code computes, rather than from the commit times in history.json that the criterion names. So the check is circular, and the inference that the first record is the merge stays unchecked even though the data to check it is at hand. The fix is small, so the verdict is revise."
+}

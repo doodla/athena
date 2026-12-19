@@ -937,4 +937,37 @@ mod tests {
         assert!(q.try_acquire().unwrap().is_none());
         assert!(temp.path().join("slots").join("slot-1.lock").exists());
     }
+
+    /// The shipped athena.toml (D211): its `[drain.pipeline] max_check_slots` gives a queue that hands out that
+    /// many build slots at once, more than the one slot of the default, and refuses the next request. With
+    /// the old value (no table, so 1 slot) the count assertion fails.
+    #[test]
+    fn the_live_configs_build_slots_all_hold_at_once() {
+        let config =
+            athena_data::config::Config::parse(include_str!("../../../athena.toml")).unwrap();
+        let pipeline = config.pipeline();
+        let wanted = pipeline.max_check_slots as usize;
+        assert!(wanted > 1, "the live config has {wanted} build slot(s)");
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::StateDir::new(temp.path().to_path_buf());
+        let q = SlotQueue::from_config(&state, &pipeline);
+        let held: Vec<Slot> = (0..wanted)
+            .map(|n| {
+                q.try_acquire()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("build slot {n} of {wanted} is free"))
+            })
+            .collect();
+        let mut indexes: Vec<usize> = held.iter().map(|s| s.index).collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        assert_eq!(indexes.len(), wanted, "each held slot is a different one");
+        assert!(
+            q.try_acquire().unwrap().is_none(),
+            "all {wanted} slots are held, so the next request does not get one"
+        );
+        // A freed slot is handed out again.
+        drop(held);
+        assert!(q.try_acquire().unwrap().is_some());
+    }
 }

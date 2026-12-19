@@ -1,0 +1,388 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261219-063257-2pyh",
+  "round": 1,
+  "at": "2026-12-19T14:13:28.297034041Z",
+  "invocation_seq": 6,
+  "approach": "Raise the two live limits the reading names: `[parallel] max_concurrency` 2 to 3, and a new `[drain.pipeline]` table in `athena.toml` with `max_check_slots = 2`. Fix the one fault in the measure that makes criterion 3 unusable: `landing_record_time` (`crates/athena-core/src/status/throughput.rs:402`) takes `.max()`, the newest landing record that lists a job, so the landing stage reads as hours (design note section 6.1: 1069.2 min against 4.6 min to the first record). It becomes `.min()`, with unit tests. Pin the values with a config test and a slots test. The new `[drain.pipeline]` table would duplicate the table that six `run/tests.rs` sites and two cli drain tests append, so their two shared fixture helpers drop the live table (the config.rs tests do the same). One live pin test is relaxed. Record decision D211, a new section 12 in the design note (Status line to implemented, measured and estimated figures labelled), and a CHANGELOG bullet. The doc says plainly that the build-folder count is a hard-coded 1 (`disk.rs:655-662`), so the new limits are bounded by it and the after-effect is an estimate with a re-measure command. The demonstration command for criterion 3 is now the plain form `cargo run -p athena-cli -- status --snapshot evidence`, which is the form Athena maps to the job's evidence directory.",
+  "decisions": [
+    {
+      "choice": "max_concurrency = 3 and max_check_slots = 2 (new `[drain.pipeline]` table). Both inside the bounds MAX_CONCURRENCY_CEILING 16 (config.rs:269, checked at config.rs:797) and MAX_CHECK_SLOTS_CEILING 8 (config.rs:91, checked at config.rs:823).",
+      "reason": "Documented meaning, quoted. `Parallel.max_concurrency` (config.rs:275-280): 'The most jobs a drain runs at the same time, from 1 to [`MAX_CONCURRENCY_CEILING`] ... a second job reads and plans, then waits for the folder before its producer builds. This count bounds jobs, not builds, and the slot count of 1 has no setting.' `PipelineConfig.max_check_slots` (config.rs:113-114): 'Build slots: local checks (and later other cargo commands) running at once, from 1 to [`MAX_CHECK_SLOTS_CEILING`]. Default 1.' This matches the reading's two levers: agent slots are jobs at once, build slots are cargo commands at once. Live values per role: athena.toml:205 sets max_concurrency 2 and no `[drain.pipeline]` exists, so max_check_slots is the default 1 (config.rs:165). Roles affected: every capability's jobs in a drain (commands.rs:395-416 reads max_concurrency from the head athena.toml), and every cargo command of a producer, check and replay (slots.rs:149, env.rs:244, run/mod.rs:2242 and 2543). Sizing from the measured split (agent-and-build-slots.md 2.2: model 35.0%, build 7.2%, waiting 57.8%; 2.4 medians): reading 0.6 + planning 4.3 = 4.9 min happen before the build folder; producer 12.8 + checks 0.7 + verifier 3.1 = 16.6 min happen while one job holds the folder (section 11, disk.rs:655-662, count 1). One extra job hides the 4.9 min inside the 16.6; a third absorbs a long planning round (job_plan max_rounds 5) or a dropped or held neighbour. Two build slots is the answer of section 7.1 (4 CPUs, 17 GB usable disk; a third never fits both). Rollback is one line each: 2 and 1. The in-flight disk bound is untouched: start_hold returns None while max_in_flight <= 1 (disk.rs:909) and athena.toml leaves it at 1.",
+      "rejected": [
+        {
+          "option": "12 to 16 agent slots, as design 7.2 estimates",
+          "why": "Section 7.2 sized agents by memory before section 11 added the build-folder slot of 1. Jobs beyond about 3 only wait at the folder (a waiting job holds a worker, section 11) and read against a moving main, so their readings go stale. More spend, no gain."
+        },
+        {
+          "option": "Leave 2 and 1 and only document",
+          "why": "Criterion 1 requires both raised."
+        },
+        {
+          "option": "max_check_slots above 2",
+          "why": "Section 7.1: 4 CPUs and 17 GB usable fit 2 slots; each warm slot directory can hold up to slot_max_gb 8 (config.rs:153)."
+        }
+      ]
+    },
+    {
+      "choice": "Change `landing_record_time` in throughput.rs from `.max()` to `.min()` (the earliest `landings/` record whose commits hold a `JobLanding` of the job), update the doc comments at throughput.rs:100, 151, 389 and 405, and add two unit tests in status.rs. This is in scope although throughput.rs and status.rs are not listed deliverables (answers findings 2 and 3).",
+      "reason": "Criterion 3 requires the printed landing time to be a few minutes, and the reading says the change includes 'any fix the measurement shows'. The only code that produces that figure is throughput.rs:391-413 (`landing_record_time`, `landing_end`), read by `landed_jobs` (throughput.rs:478), `ranked_landings` (527) and the other stage readers. Design 6.1 measured the cause: one job's commit is listed in 19 of 174 landing records and the newest one is 35.2 hours later; per-job-main-landing.md:44 measured the headline at 1842.1 min. No listed deliverable (a config file, two test sections, docs) can change this figure, so criterion 3 cannot pass on the base. No existing test has two landing records for one job (status.rs:3477, 3492, 3710 each build one), so min equals max for them and they hold. Commit-shape table for the rule (filter at throughput.rs:395-399: kind == JobLanding and job == this job): (1) job landing in its first record: min picks it. (2) The same job commit re-listed in later records: the earliest wins, later ones are ignored. (3) Records-only commit (LandingKind::RecordsOnly, history.rs:154): carries no job, never matched. (4) Declared-intervention or owner-path commit (LandingKind::DeclaredIntervention, history.rs:152): carries no job, never matched; an owner-path commit that fails the landing gate writes no record. (5) Retry-after-block landing: landing records are written after the merge (status.rs:3501 comment), so a blocked attempt leaves none; the retry job has its own id and its own first record. (6) A job with no record: landing_found false, outcome time used, as before (the 0.1 min case, status.rs:3498). The fixture in the new tests holds one record with a records-only commit, an intervention commit and the job landing, a later record that re-lists the job, and a record of another job. It differs from the real branch in that it builds `Landing` structs with placeholder shas and trees instead of loading `landings/` files written by real merges. The landing mechanism (gh.rs, gh/landing.rs, drain landing code) is not touched: this is a status read of its records.",
+      "rejected": [
+        {
+          "option": "Add a second field for the first-record time and keep `.max()`",
+          "why": "Two measures of one thing drift; every reader (landed_jobs, ranked_landings, busy_intervals, time_spent, waste_windows) wants the time the job reached main, and design 8 job 2 asks for exactly `.min()`."
+        },
+        {
+          "option": "Leave status as is and compute the landing time only in the doc",
+          "why": "Criterion 3 judges what `status --snapshot` prints, which would still be hours."
+        },
+        {
+          "option": "Make the fix conditional on the before-measure",
+          "why": "The change is correct and a no-op for jobs with one landing record, so a condition adds a branch with nothing to decide. The before and after runs of step 1 and step 9 show its effect on the real records."
+        }
+      ]
+    },
+    {
+      "choice": "Keep the suite green with three small test-only edits outside the deliverables (answers findings 4, 5 and 6): run/tests.rs `repo_with_config_and_models` skips the live `[drain.pipeline]` table the way it skips `[job_plan]`; cli tests/common/mod.rs `test_config` strips it; cli tests/drain.rs `the_live_config_allows_two_jobs_at_once` asserts `>= 2` instead of `== 2`. The exact pins live in config.rs and slots.rs, which are deliverables.",
+      "reason": "Each is forced by the listed change, and `cargo test --locked` is one of Athena's checks. Once athena.toml holds `[drain.pipeline]`, a test that appends its own table builds a duplicate TOML table and fails to parse. Sites: run/tests.rs:2663, 4254, 6486, 7022, 7940, 8120 (all through `repo_with_config_and_models`, run/tests.rs:309-326, whose filter already skips `[job_plan]`); cli drain.rs:3931 and 12427 (`pipelined`), both through `test_config` (common/mod.rs:37-70, which splices from `[classes]` on, so `[parallel]` and the new table are kept). Stripping the live table keeps each of these tests on the default pipeline (1 slot) it was written for: run/tests.rs:8141 holds 'the only build slot'. drain.rs:1481-1484 asserts max_concurrency == 2, which the criterion-1 change must break; it keeps its name because decisions.md:5576 and CHANGELOG.md:47 cite it by name and an edit there would shift decision-links line numbers (decisions.md:3016), so only its assertion and comment change. A search of crates and xtask for `[drain.pipeline]`, `[drain]` and `max_check_slots =` finds no other append site.",
+      "rejected": [
+        {
+          "option": "Put the table where the helpers already drop it (between the change checks and `[classes]`, which test_config replaces)",
+          "why": "It would leave run/tests.rs broken anyway and place pipeline settings among capability tables, a trap for the next editor."
+        },
+        {
+          "option": "Dotted keys or an inline table under `[drain]`",
+          "why": "A later `[drain.pipeline]` header is still a duplicate or a redefinition of a dotted-key table, so the same failure."
+        },
+        {
+          "option": "Rewrite each of the nine sites to edit a value instead of appending",
+          "why": "More lines touched in more files, and the next appended table breaks again; one helper each is smaller."
+        },
+        {
+          "option": "Strip only at drain.rs:3931 and 12427",
+          "why": "Every other `test_config` user would then run with 2 slots, a behaviour change in tests nobody asked to change."
+        }
+      ]
+    },
+    {
+      "choice": "Do not make the build-folder count a setting in this job, and say so in the design note.",
+      "reason": "It is the real cap on parallel builds: `build_folder_queue` is `SlotQueue::new(.., 1, ..)` (disk.rs:655-662), the holder file names a single job and the dispatch disk credit (disk.rs:751-770, section 11) assumes one holder. Changing it touches the disk gate and its credit, which is outside the listed deliverables, and two 10 to 12 GB build folders do not fit the stated 17 GB usable (section 7.1). The two raised limits therefore hide reading and planning time and allow two cargo commands at once within a job; they cannot start a second build folder. Section 12 states this and labels the after-effect as estimated. The user and host questions carry the follow-up.",
+      "rejected": [
+        {
+          "option": "Make `build_folder_queue` read `max_check_slots`",
+          "why": "A job's own shim and checks take check slots while it holds the folder (section 11), so a shared number would make a job wait on itself, and two folders on about 27 GB free would run the disk under `min_free_gb`."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flows (one line each). Success: a slot or folder is taken and freed as before (slots.rs:190-206), and a landed job's landing stage ends at its first landing record (throughput.rs:402). Fail: a slot wait past `build_wait_s` stays `SlotWait` (slots.rs:209-214) and holds the job, now with 2 slots instead of 1; a job with no landing record keeps landing_found false (throughput.rs:409-412). Error: stop closure errors still end a wait (slots.rs:195); `landing_end` still returns None for a job with no closing outcome (throughput.rs:408). Hold: low-disk and build-slot-wait holds are unchanged (disk.rs:751, run/mod.rs:2548-2549). Interrupt: the kill switch is read on every poll (slots.rs:195). No stage or exit is added; none of these state records changes shape, and the readers of each (drain hold handling, status stage board, Throughput::compute) are as listed in dependents.",
+      "reason": "The plan changes counts (config values) and one selection (min instead of max); it adds no stage, state, record or key. Each exit above already exists and has its reader.",
+      "rejected": [
+        {
+          "option": "A new hold reason for the larger counts",
+          "why": "No new state arises: a wait at the build-folder slot already holds nothing and is not labelled low disk (disk.rs:751)."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 3 runs one plain command, `cargo run -p athena-cli -- status --snapshot evidence`, with `evidence` as the word Athena maps to the job's evidence directory (run/records_criteria.rs:13-16; the same form is in refusal_corpus.rs:375 and reading.rs:8995). No angle-bracket placeholder, no `&&` (answers finding 1).",
+      "reason": "The verifier may run only whole simple commands; `<evidence directory>` reads as a redirection with no target. The independent range comes from `git log main --format=%cI` (one plain command) and from reading `history.json` and the landing records with Read and Grep, never from status itself (surveys.rs:418-420).",
+      "rejected": [
+        {
+          "option": "Keep `<evidence directory>` in the command",
+          "why": "It is the form the finding refused."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "purpose": "Governance file, a listed deliverable. Set `[parallel] max_concurrency = 3` and rewrite the comment above it (still one build-folder slot, so extra jobs read, plan and wait). Add a `[drain.pipeline]` table after `[parallel]` and before `[priority_caps]` with only `max_check_slots = 2` and a comment: meaning, bound 1 to 8, build-folder count of 1, rollback to 2 and 1.",
+      "governance": true,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/config.rs",
+      "action": "modify",
+      "purpose": "Tests only, no schema change. Add `the_live_config_raises_agent_and_build_slots` (3 and 2, each within its ceiling). Add a test helper that returns REPO_CONFIG without its `[drain.pipeline]` table and use it in drain_pipeline_defaults_keep_todays_behavior, bad_drain_pipeline_settings_are_refused_naming_the_key and reading_inputs_ignore_a_non_default_drain_pipeline.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/slots.rs",
+      "action": "modify",
+      "purpose": "Test only: add `the_live_configs_build_slots_all_hold_at_once` over the shipped athena.toml, no production change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status/throughput.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable, needed by criterion 3: `landing_record_time` takes the earliest matching record (`.min()`); update the doc comments at lines 100, 151, 389 and 405 to say first landing record.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable: two tests next to line 3473 for the first-record rule (two records for one job give 6.0 min; records-only and intervention commits and another job's record do not move the stage).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable: `repo_with_config_and_models` (line 309) also skips the live `[drain.pipeline]` table, as it skips `[job_plan]`, so the six `extra` strings that append one still parse.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable: `test_config` strips the live `[drain.pipeline]` table (a sibling of `without_job_plan`) so drain.rs:3931 and `pipelined` still append one, and every cli test keeps one check slot.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable: `the_live_config_allows_two_jobs_at_once` (line 1481) asserts `>= 2` and its comment points to D211; the name stays because decisions.md:5576 and CHANGELOG.md:47 cite it.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "action": "modify",
+      "purpose": "Status line to implemented (naming what is not built: build-folder count, landing rebuild slot). Add `Built` notes to section 8 jobs 2 and 6, mark the section 10 line as true of the proposed note, and add `## 12. Result of raising the limits` before the questions: table of landed per day and median minutes per landed job, before (measured), after the measurement fix (measured), after the limits (estimated); request-to-main stated as not measured; re-measure command, window and the low-disk check; the build-folder finding.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D211 at the end: Status, Case, Decision (the two values and the first-record rule), Alternatives, Tradeoff, Reversal cost, and a Provenance bullet citing agent-and-build-slots.md sections 2.2, 2.4, 6.1, 7 and 11, what was measured and what was not. Do not edit earlier lines.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet under `## [Unreleased]` > `### Added` for this job: the values, the first-record fix, the test-fixture strips, and which figures are measured and which estimated.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Before any edit, run `cargo run -p athena-cli -- status --snapshot evidence` (the evidence directory is in the producer brief) and record: the `throughput N landed (day count ...)` line, `median per landed job over the last N measured: X min (... landing and rebuild Y)`, the landing-basis line and the `build wait` line if present. These are the measured 'before' figures. Also run `git log main --format=%cI` if history is available, and note the per-day commit counts for the independent range.",
+    "Edit crates/athena-core/src/status/throughput.rs: in `landing_record_time` replace `.max()` with `.min()` (line 402); update the doc comments at lines 100, 151, 389 and 405 to say the first landing record, citing agent-and-build-slots.md section 6.1.",
+    "In crates/athena-core/src/status.rs next to line 3473, add two tests reusing `landed_job_records`, `landing_of`, `loaded`, `t` and `id`. `the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job`: two records for LANDED_JOB (10:23 and 18:00, in both orders) give landing_and_rebuild 6.0 and landing_found true. `a_records_only_or_intervention_commit_does_not_end_the_landing_stage`: a record at 10:23 with a RecordsOnly commit and a DeclaredIntervention commit (job None) and the job's JobLanding commit, a later record at 11:00 holding only a records-only commit, and a record of another job at 12:00; the stage stays 6.0.",
+    "Edit athena.toml: set `[parallel] max_concurrency = 3` and rewrite the comment above it (lines 201-203); add `[drain.pipeline]` with `max_check_slots = 2` and a comment (meaning, bound 1 to 8, the build-folder count of 1, rollback to 2 and 1) after `[parallel]` and before `[priority_caps]`. Do not move any table above `[classes]`, because test_config splices that range.",
+    "In crates/athena-data/src/config.rs tests: add helper `repo_config_without_pipeline()` that drops the `[drain.pipeline]` table (its lines to the next line starting `[`) from REPO_CONFIG. Use it in drain_pipeline_defaults_keep_todays_behavior, bad_drain_pipeline_settings_are_refused_naming_the_key and reading_inputs_ignore_a_non_default_drain_pipeline (the base of each). Add `the_live_config_raises_agent_and_build_slots`: max_concurrency == 3 and pipeline().max_check_slots == 2, each within its ceiling. Keep the_repository_config_resolves_max_in_flight_to_one.",
+    "In crates/athena-core/src/slots.rs tests add `the_live_configs_build_slots_all_hold_at_once`: parse `include_str!(\"../../../athena.toml\")`, build `SlotQueue::from_config` over a tempdir StateDir, take `max_check_slots` slots in a row, assert the next `try_acquire` is None and that the count is above 1. In crates/athena-core/src/run/tests.rs `repo_with_config_and_models`, extend the filter so the `[drain.pipeline]` table is skipped as `[job_plan]` is (rename the flag to cover both).",
+    "In crates/athena-cli/tests/common/mod.rs add `without_drain_pipeline` (same loop as `without_job_plan`) and apply it first in `test_config`. In crates/athena-cli/tests/drain.rs change `the_live_config_allows_two_jobs_at_once` (line 1481) to assert `max_concurrency >= 2`, keep the name, and point the comment to D211.",
+    "Run `cargo test -p athena-data`, `cargo test -p athena-core` and `cargo test -p athena-cli`, one after another. Fix any remaining duplicate-table failure by searching for the failing site; do not weaken an assertion.",
+    "Run `cargo run -p athena-cli -- status --snapshot evidence` again on the same records and note the same figures. Compare the landing and rebuild figure with the independent range (commit and landing record times). If it is not within a few minutes, stop and report what the records show.",
+    "Edit docs/design/agent-and-build-slots.md: line 3 to `Status: implemented` with what is not built (build-folder count, landing rebuild slot) and drop the sentence that nothing in crates/ changes; add `Built` notes to section 8 jobs 2 and 6; mark the section 10 first bullet as true of the proposed note; add `## 12. Result of raising the limits` before `## Questions for the maintainer` with the labelled table, the estimate's arithmetic, the re-measure command and window, the low-disk check and the build-folder finding. State that the 18 December review's proposal is taken as the build-slot and agent-slot split of this note, with the numbers changed for section 11.",
+    "Append D211 to docs/decisions.md after D210 in the file's entry shape, including the commit-shape outcomes of the first-record rule and a Provenance bullet; edit no earlier line. Add the CHANGELOG bullet under `## [Unreleased]` > `### Added`.",
+    "Run `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`, then `git status` and `git diff --stat` to confirm nothing under records/ and no landing-mechanism file changed."
+  ],
+  "risks": [
+    {
+      "risk": "The before and after figures cannot be computed from the snapshot alone.",
+      "mitigation": "The producer's snapshot has no records/, so it cannot compute the figures itself. Athena gives it the evidence directory and runs the criterion's `status --snapshot evidence` command in its own process (records_criteria.rs:13-26). The doc labels any figure it could not measure as estimated and says plainly that request-to-reader wait is not in status."
+    },
+    {
+      "risk": "Raising the limits yields little measured gain because one build folder is still the cap.",
+      "mitigation": "The doc says so, labels the after-effect as an estimate, and names the build-folder follow-up and the re-measure command and window. The only gain claimed is the reading and planning overlap (about 4.9 of 21.5 stage-minutes), and max_concurrency is already 2 today (athena.toml:205), so most of that overlap already exists. The plan does not present the limits as a measured throughput gain."
+    },
+    {
+      "risk": "More waiting jobs read and plan against a moving main, so their readings go stale or conflict.",
+      "mitigation": "3 is the smallest count that keeps one job waiting at the folder with slack for planning rounds. reading_inputs ignores `parallel` and `drain` (config.rs:683, 1357), so the change forces no reread. Rollback is one line each (2 and 1)."
+    },
+    {
+      "risk": "`.min()` picks a record that is not the real merge.",
+      "mitigation": "The criterion 3 demonstration compares the printed median with commit and landing record times from git log and history.json for a sample. If the printed figure is outside the range, step 9 stops and reports what the records show instead of finishing. The inference that the first record is the merge is design 6.1's and is labelled inferred in the doc."
+    },
+    {
+      "risk": "A missed test that appends `[drain.pipeline]` to the live config fails with a duplicate-table error.",
+      "mitigation": "Every append site was found by searching crates and xtask for `[drain.pipeline]`, `[drain]`, `max_check_slots =` and `pipelined(`; all are covered in steps 5 to 7. Step 8 runs the three crate suites and fixes any remaining duplicate-table failure by searching for the failing site, without weakening an assertion."
+    },
+    {
+      "risk": "A second warm check-slot directory adds up to 8 GB on a small disk.",
+      "mitigation": "It fills only when two cargo commands overlap, which the single build folder mostly prevents, and slot_max_gb 8 deletes an oversized one before its next use. The `[disk] min_free_gb` gate and the low-disk hold are unchanged; the doc names the count of 'low disk' outcomes as the metric that must not rise."
+    },
+    {
+      "risk": "Five files outside the listed deliverables widen the scope (findings 2 to 6).",
+      "mitigation": "Each of the five files carries a small test-only or one-token change forced by a listed criterion or by `cargo test --locked`, and each is justified in decisions 2 and 3 with file and line. The landing mechanism, the disk gate and records/ are untouched, which step 12 checks with git status."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "[parallel] max_concurrency in athena.toml",
+      "dependent": "crates/athena-cli/tests/drain.rs:1481 the_live_config_allows_two_jobs_at_once (asserts max_concurrency == 2)",
+      "kind": "code",
+      "test": "Changed in step 7 to assert >= 2 and keep its name; the exact pin is config.rs the_live_config_raises_agent_and_build_slots. `cargo test -p athena-cli --test drain the_live_config_allows`.",
+      "reason": null
+    },
+    {
+      "name": "[parallel] max_concurrency in athena.toml",
+      "dependent": "crates/athena-cli/tests/common/mod.rs:45-50 test_config (finds the first `max_concurrency = ` line and pins 1) and drain.rs:4183, 4192-4193, 10655, 10821 (replace the pinned `max_concurrency = 1` text)",
+      "kind": "code",
+      "test": null,
+      "reason": "test_config rewrites the live value to 1 by pattern, so no drain test sees 3. The `[parallel]` header and the `max_concurrency = N` line format are kept, so the pattern still finds it."
+    },
+    {
+      "name": "[parallel] max_concurrency path into drain and landing",
+      "dependent": "crates/athena-cli/src/commands.rs:395-416 drain (reads max_concurrency from the head athena.toml) into drain_concurrent (crates/athena-cli/src/drain.rs:3697-3720), with items of one plan group only (crates/athena-core/src/plan.rs:42) and landing one at a time behind one lock",
+      "kind": "code",
+      "test": "`cargo test -p athena-cli --test drain` parallel drain tests (drain.rs:9622 onward) use explicit values and pass unchanged. 3 is within 1 to 16 (config.rs:797). Landing is not touched: the worker count changes how many jobs read, plan and wait, not how a job lands.",
+      "reason": null
+    },
+    {
+      "name": "[parallel] and [drain.pipeline] values and a stored reading's digest",
+      "dependent": "crates/athena-data/src/config.rs:683 (reading_inputs clears `drain`), config.rs:1357-1360 (toggles the live parallel value) and drain.rs:4183 a_change_to_max_concurrency_alone_does_not_invalidate_a_reading",
+      "kind": "code",
+      "test": "`cargo test -p athena-data reading_inputs` and `cargo test -p athena-cli --test drain a_change_to_max_concurrency`: both values are outside the reading inputs, so landing this change forces no reread.",
+      "reason": null
+    },
+    {
+      "name": "athena.toml now holds a `[drain.pipeline]` table",
+      "dependent": "crates/athena-cli/src/drain.rs:240, 1268, 4012 (after a landing the drain rereads the landed athena.toml with the installed build and stops cleanly if a newer build is needed)",
+      "kind": "code",
+      "test": null,
+      "reason": "Both keys already exist in the schema (config.rs:109-116, 281-282; deny_unknown_fields is satisfied), so an installed build accepts the landed file and no newer-build stop is raised."
+    },
+    {
+      "name": "build-folder slot (count 1, independent of both keys)",
+      "dependent": "crates/athena-core/src/disk.rs:655-662 build_folder_queue and take_build_folder (disk.rs:728), run/mod.rs:1525 take_build_folder_or_hold, disk.rs:751-770 dispatch_disk_gate",
+      "kind": "code",
+      "test": "Not changed. With max_concurrency 3 two jobs can wait at the slot for up to BUILD_FOLDER_WAIT (disk.rs:651) and are not held for disk. `cargo test -p athena-core build_folder` covers the wait, the peak of 1 and the release on every end.",
+      "reason": null
+    },
+    {
+      "name": "[drain.pipeline] max_check_slots",
+      "dependent": "crates/athena-core/src/slots.rs:143-153 SlotQueue::from_config; crates/athena-core/src/run/checks.rs:181-184 SnapExec::exec; run/mod.rs:2242 and 2543 ensure_slot_targets and the replay slot; run/records_criteria.rs:826; crates/athena-agent/src/env.rs:244 CargoShim::new (slots: max_check_slots.max(1))",
+      "kind": "code",
+      "test": "New slots.rs test over the live config; existing slots.rs:927 the_queue_is_made_from_the_pipeline_settings; run/tests.rs a_check_that_waits_past_build_wait_s_holds_the_job (8119, holds 'the only build slot', kept on 1 slot by the helper strip) and the slot_max_gb test (7940). env.rs:578 reads the live config for build_wait_s only, which does not change.",
+      "reason": null
+    },
+    {
+      "name": "[drain.pipeline] max_check_slots in the disk formula",
+      "dependent": "crates/athena-core/src/disk.rs:831-890 in_flight_limit and start_decision, reached by start_hold (disk.rs:901-939), which includes `max_check_slots x T` in the formula",
+      "kind": "code",
+      "test": "`cargo test -p athena-cli --test drain in_flight`.",
+      "reason": "start_hold returns None when max_in_flight <= 1 (disk.rs:909) and athena.toml leaves max_in_flight at 1, so the formula is not reached with the live config. Tests of the formula set their own table (drain.rs:12425-12430 `pipelined`, which keeps 1 check slot because test_config strips the live table)."
+    },
+    {
+      "name": "athena.toml now holds a `[drain.pipeline]` table",
+      "dependent": "crates/athena-data/src/config.rs:1453-1528 tests drain_pipeline_defaults_keep_todays_behavior, bad_drain_pipeline_settings_are_refused_naming_the_key, reading_inputs_ignore_a_non_default_drain_pipeline (append `[drain.pipeline]` to REPO_CONFIG; the first also asserts `base.drain.is_none()` and (1,1,...))",
+      "kind": "code",
+      "test": "Step 5 starts them from a helper that drops the live table. `cargo test -p athena-data drain_pipeline` and `cargo test -p athena-data reading_inputs`. Tests that cut REPO_CONFIG at `[parallel]` (config.rs:1810, 1827, 1838) drop the new table with everything after it, so they are unaffected.",
+      "reason": null
+    },
+    {
+      "name": "athena.toml now holds a `[drain.pipeline]` table",
+      "dependent": "crates/athena-core/src/run/tests.rs:302-330 repo_with_config_and_models and its callers at 2663, 4254, 6486, 7022, 7940, 8120; crates/athena-cli/tests/drain.rs:3931 and 12425-12430 (`pipelined`) through crates/athena-cli/tests/common/mod.rs test_config",
+      "kind": "code",
+      "test": "Both helpers strip the live table (steps 6 and 7). `cargo test -p athena-core run::tests` and `cargo test -p athena-cli --test drain`.",
+      "reason": null
+    },
+    {
+      "name": "athena.toml content",
+      "dependent": "Tests that include_str! athena.toml and parse it without appending pipeline text: run_pin_tests.rs:81, admission.rs:1127, reading.rs:2107, routing.rs:988, hestia.rs:3589, scope_guard.rs:1422, code_health.rs:1263, athena-gate lib.rs:33, cap-change, cap-study, athena-score, cli live.rs:51, job_plan.rs:1335, main.rs:1923, display.rs:3395, xtask",
+      "kind": "code",
+      "test": null,
+      "reason": "A search of crates and xtask for `[drain.pipeline]`, `[drain]`, `max_check_slots =` and `pipelined(` finds only the sites above. These tests parse the file or match other keys; one more valid table does not change them. The workspace run `cargo test -p athena-core` and `cargo test -p athena-cli` covers them."
+    },
+    {
+      "name": "landing_record_time (newest to earliest landing record)",
+      "dependent": "landing_record_time callers in crates/athena-core/src/status/throughput.rs: landing_end (409), landed_jobs (478), ranked_landings (527), busy_intervals, time_spent (452), waste_windows; external users of those: status.rs:1378 status, snapshot.rs:276 (the --snapshot path), class_trend.rs:104, hestia.rs:2369 landed_jobs_among_first, 2548 and 2566 throughput_followups, cli tests/status_snapshot.rs:116",
+      "kind": "code",
+      "test": "status.rs tests at 3473-3499, 3647, 3710 and 3853-4065 use at most one landing record per job (3477, 3492, 3710), so min equals max and they hold. New status.rs tests cover two records and mixed commit kinds. status_snapshot.rs:116 compares two runs of the same function, so it holds. hestia recomputes its stored comparison on the new rule, so reviews before and after are not directly comparable (design 8 job 2 says so); `cargo test -p athena-core hestia status class_trend` and `cargo test -p athena-cli --test status_snapshot`.",
+      "reason": null
+    },
+    {
+      "name": "printed throughput figures",
+      "dependent": "status --snapshot throughput line (throughput.rs:836-844): `throughput N landed (day count ...)`, `median per landed job over the last N measured: X min (... landing and rebuild Y)`, the basis line and `idle between jobs`",
+      "kind": "code",
+      "test": "Step 1 and step 9 runs of `cargo run -p athena-cli -- status --snapshot evidence`; status.rs tests at 3332-3400 and 3647-3711 pin the line shapes.",
+      "reason": "The per-day counts come from the landing outcome's UTC day (basis line, throughput.rs:837), not the landing record, so they do not move. The landing stage, the per-job median and idle minutes change: the stage shrinks and idle time grows because less time counts as landing wait (busy_intervals). That is the intended correction and is shown in section 12 as a measurement change, not a throughput gain."
+    },
+    {
+      "name": "records-measure reading rule (throughput.rs is a measure path)",
+      "dependent": "crates/athena-core/src/reading/surveys.rs:411 RECORDS_MEASURE_PATHS, check_records_measure (538), and crates/athena-core/tests/refusal_corpus.rs:375, 462 (the real-records criterion forms)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The rule runs on a reading, not on a plan, and refuses only when no behavior criterion names real records, an independent source and an expected range. Criterion 3 already holds all three (history.json, git log, expected range). No reading rule, parser or stop list is added or changed, so no refusal_corpus case is added and the corpus is not a demonstration here."
+    },
+    {
+      "name": "design note Status and decision record",
+      "dependent": "docs/design/agent-and-build-slots.md Status line and sections 8, 10, 12; docs/decisions.md D211; the design request of 15 December and the 18 December review's proposal",
+      "kind": "rule",
+      "test": null,
+      "reason": "A search of crates, xtask and defaults.toml for 'design note, proposed', 'Status: proposed' and 'Status: implemented' finds no test or rule that reads a design note's Status line. Nine crates cite the note by path and section number only (config.rs, state.rs, run/checks.rs, run/tests.rs, slots.rs, disk.rs, drain.rs tests, slot_exec.rs, env.rs); no section is renumbered, section 12 is added before the questions. docs/decisions.md is appended at the end (D211 follows D210 at line 6577), so decision-links.toml line numbers do not shift (decisions.md:3016, 3033)."
+    },
+    {
+      "name": "free disk under higher agent and build-slot counts",
+      "dependent": "Host disk (about 27 GB free, stated in the design request) and `[disk] min_free_gb` (not in athena.toml; default 10, config.rs:177)",
+      "kind": "host_setting",
+      "test": "`cargo test -p athena-core build_folder`; the doc names the count of 'low disk' outcomes as the metric that must not rise.",
+      "reason": "The build-folder slot allows one build folder at a time (disk.rs:655-662). A second warm check-slot directory fills only when two cargo commands overlap and is deleted above slot_max_gb 8 before its next use (config.rs:153). The dispatch gate and the low-disk holds are unchanged."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Run the new test, then read `git diff -- athena.toml docs/decisions.md`. The test parses the shipped athena.toml and asserts max_concurrency == 3 and max_check_slots == 2, each at most its ceiling. The diff shows `max_concurrency = 3`, a `[drain.pipeline]` table with `max_check_slots = 2`, and an appended D211 whose Provenance bullet gives both values and cites agent-and-build-slots.md sections 2.2 (35.0 / 7.2 / 57.8%), 2.4 (medians 0.6, 4.3, 12.8, 0.7, 3.1) and 7.",
+      "command": "cargo test -p athena-data the_live_config_raises_agent_and_build_slots",
+      "observes": "The test passes. D211 is the last entry, in the file's shape (Status, Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance), and names rollback to 2 and 1.",
+      "fails_without": "With athena.toml at max_concurrency 2 and no `[drain.pipeline]` table, `max_concurrency == 3` and `pipeline().max_check_slots == 2` fail. A value past a ceiling (17 or 9) is refused by Config::parse at config.rs:797 and 823.",
+      "seam": "Production entry `Config::parse` over `include_str!(\"../../../athena.toml\")` (the test constant `REPO_CONFIG`, used at config.rs:1454 and 1821). Exists today; the new test is added in step 5. No fake: the shipped file is the input."
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff. Line 3 now says implemented and names what is not built (the build-folder count, the landing rebuild slot). Section 8 jobs 2 and 6 gain `Built` notes. A new `## 12` before `## Questions for the maintainer` gives a table: landed jobs per day and median minutes per landed job, before (measured, from step 1's `status --snapshot evidence` output, with window and job count as printed), after the measurement fix (measured, same records, step 9), and after the new limits (estimated, with the arithmetic: pre-folder 4.9 min against folder-held 16.6 min plus about 4.6 landing wait, capacity about 68 jobs per day against the measured daily counts, and the build-folder count of 1 as the cap). Request-to-main is stated as not measured by status (it starts at the reader), with the median per landed job labelled as the nearest measure. It gives the re-measure command, a window of 20 landed jobs after the change, and the check that low-disk outcomes do not rise.",
+      "command": "git diff -- docs/design/agent-and-build-slots.md",
+      "observes": "Every figure carries the label measured or estimated, and the section 10 line 'Any change to crates/ ... (this note is design only)' is marked as true of the proposed note.",
+      "fails_without": "Without the edit line 3 still reads `Status: design note, proposed` and no section holds before and after figures."
+    },
+    {
+      "criterion": 3,
+      "method": "Production entry: the status command with `--snapshot`, which loads the evidence records and calls `Throughput::compute` (status.rs:1378, snapshot.rs:276, throughput.rs `landed_jobs`). Guards: the directory exists and holds a readable history.json and `landings/` (records_criteria.rs:32-35). No fake; the real evidence snapshot is the input. The verifier runs it, then takes the expected range from sources the change does not compute: `git log main --format=%cI` counted per UTC day for job-landing commits, and the landing record timestamps and verification end times in history.json and the job records for a sample of the measured landed jobs (Read and Grep). Compare the `throughput N landed (day count · ...)` line with the per-day counts, with one landing of tolerance at day edges (status counts the outcome time, git the commit time). Compare the `landing and rebuild` figure in the median line with the sampled gap from verifier end to the first landing record (a few minutes; the sample in design 6.1 is 4.6 median, 4.3 to 11.0).",
+      "command": "cargo run -p athena-cli -- status --snapshot evidence",
+      "observes": "Landed per day matches the independent per-day counts. The landing and rebuild median is in single to low double-digit minutes, not hours, not 0.1 and not 273.8; the basis line says 'landing record (landings/) found for each', so the 0.1 not-found case is not in play. If the real figure is not within the range, the producer stops and reports what the records show instead of finishing.",
+      "fails_without": "With `.max()` at throughput.rs:402 the landing and rebuild median is the newest-record figure (1069.2 min in design 2.4, 1842.1 in per-job-main-landing.md:44), hours against a few minutes. Unit test `the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job` also fails: two records for one job at 10:23 and 18:00 give about 463 min with max and 6.0 with min.",
+      "seam": "Real records via the status command (exists). The unit seam is status.rs test helpers `loaded` (3255), `landing_of` (3441), `landed_job_records` (3464), `t` and `id`, which exist; step 3 adds the two tests with the multi-commit fixture (records-only, intervention, job landing, a later re-listing record)."
+    },
+    {
+      "criterion": 4,
+      "method": "Run three plain commands one after another: `cargo test -p athena-core`, `cargo test -p athena-data`, and `cargo test -p athena-cli` (the cli crate holds the test_config helper and drain.rs). New tests: slots.rs `the_live_configs_build_slots_all_hold_at_once` (Config::parse of the shipped athena.toml, `SlotQueue::from_config` over a tempdir StateDir, `max_check_slots` successive `try_acquire` calls succeed, the next returns None, and the count is above 1); config.rs `the_live_config_raises_agent_and_build_slots`; status.rs `the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job` and `a_records_only_or_intervention_commit_does_not_end_the_landing_stage`. The verifier then reverts the two athena.toml values in its own copy and reruns the config test and the slots test, which fail.",
+      "command": "cargo test -p athena-core",
+      "observes": "All three suites pass; the existing slot and pipeline tests pass on the stripped config; after the revert the two new pin tests fail.",
+      "fails_without": "Reverting athena.toml to max_concurrency 2 with no `[drain.pipeline]` table makes the config test (3 and 2 pins) and the slots test fail: the second `try_acquire` returns None with one slot. Dropping the three fixture strips makes the config.rs, run/tests.rs and cli drain sites fail with a TOML duplicate-table parse error.",
+      "seam": "Config::parse over `include_str!` of athena.toml, then `SlotQueue::from_config` (slots.rs:143-153) over a tempdir `StateDir`; the existing `the_queue_is_made_from_the_pipeline_settings` (slots.rs:927) does the same with a hand-built PipelineConfig, so only the source of the config differs and the lock-file queue under test is real. Test-helper changes: step 5 (config.rs helper), step 6 (run/tests.rs filter), step 7 (cli common helper)."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the clippy command on the final tree, then `cargo fmt --all --check` as a second plain command.",
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "observes": "Both are clean; the new helpers are used by the tests that need them.",
+      "fails_without": "An unused strip helper, an unused import or an unformatted line fails clippy -D warnings or `cargo fmt --all --check`, the checks Athena runs.",
+      "seam": "The Rust toolchain; no double."
+    },
+    {
+      "criterion": 6,
+      "method": "Read the stat. CHANGELOG.md has one new bullet under `## [Unreleased]` > `### Added` naming this job, the two values, the first-record fix, the test-fixture strips, and which figures are measured and which estimated.",
+      "command": "git diff --stat",
+      "observes": "CHANGELOG.md is in the stat; no path begins with records/; gh.rs, gh/landing.rs and the drain landing code are not in it.",
+      "fails_without": "Without the changelog edit CHANGELOG.md is absent from the stat; a records/ path in the stat would break the out-of-scope rule."
+    }
+  ],
+  "open_questions": [
+    "User: the build-folder slot is a hard-coded 1 (crates/athena-core/src/disk.rs:655-662) and is what limits parallel builds. Raising it needs the holder file and the dispatch disk credit (disk.rs:690, 751) to handle several holders. Should a follow-up job make it a setting once the disk allows two build folders?",
+    "Host: how many gigabytes are free on the volume that holds the Athena state directory, and how large is one job's build folder in practice? Design 5.1 states 10 to 12 GB with no measurement. The answer decides whether a second build folder fits."
+  ],
+  "producer_section_sha256": "1deedb2a89afe49ed706b136a276f89dd8ed25e01c2a2f2c1e2d84bc9a53050b"
+}
