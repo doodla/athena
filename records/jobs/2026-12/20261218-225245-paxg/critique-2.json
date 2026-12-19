@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-225245-paxg",
+  "round": 2,
+  "at": "2026-12-19T02:25:33.611023086Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Criterion 4 asks for the call literally after `run(d, ...)` and the stop check, but the plan puts it textually before `run`, at the top of the loop.",
+      "evidence": "The plan places `d.sweep_unmerged(Sweep::Between)` after the `batches.is_empty() || d.stopped()` break (3748) and before `let mut now = batches.remove(0)` (3751). That is above `run(d, vec![now], batches)` (3762) in the source. The plan argues the criterion is met in loop order: the call comes after the previous pass's `run` and stop check. That is correct and it fixes the round 1 major. But a verifier reading criterion 4 literally against the diff could judge it unmet. Fix: Keep the placement. Have step 2's code comment, the change description and D208 say in one sentence that the call follows the previous wave's `run(d, ...)` and stop check, and sits at the top of the next pass so it never runs after the last wave. The verifier can then match criterion 4 without guessing.",
+      "location": "Approach / Decision 1 / Demonstration for criterion 4; crates/athena-cli/src/drain.rs:3748-3766",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Unit test (a) relies on an unreadable `Sweeper` item ending with exactly two reads and no pause or hold. No existing test shows this.",
+      "evidence": "`read` returns `job: None` with an error, so `unread` is false (1929-1932) and `run_job` returns `Failed`. `attempts` then loops until `failures >= ATTEMPTS`, but `paused_reason`, `held_reason` and `set_aside_reason` are checked on each pass (2348-2364) and could end the item after one read. The existing test 9479 checks only `calls()[..3]`, so it does not confirm that a second read happens. The expected list [read, read, land_once j-x, read, read, land j-y] is a trace from the code, not something a test has run. Fix: Keep the trace. Have the producer first assert the read count for one unreadable item on its own, or write the expected list as kind-and-job pairs only for the sweep calls (filter out `read`), so a read-count difference cannot hide whether Between ran.",
+      "location": "Decision 6 / Step 5; crates/athena-cli/src/drain.rs:1929-1947, 2340-2464, 9479-9491",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The round labels in the plan do not match the review history.",
+      "evidence": "This is round 2, and no earlier finding was about 'risk 5 left the search to the producer'. Round 1 raised one major (placement) and three minor/nit items. Fix: Drop the round labels or correct them, so a later reader can tell which finding each change answers.",
+      "location": "Approach ('ROUND 3 ANSWER'); Risks, item 5 ('Round 2 left this to the producer')",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round 1 major is fixed: the between-waves sweep ran after the last wave and doubled up with the End sweep. The call now sits at the top of the `drain_with` loop, after the empty-batch/stop break (drain.rs:3748) and guarded by `!wave.is_empty()`. It runs only when one wave has run and another will start. I checked the plan's key claims in the snapshot. `drain` uses `run_serial`, so there is no read-ahead and no extra `read` calls. Job lines are only appended: no remove, retain or truncate of `jobs` exists. `State` has one constructor (3110). An unreadable item's line takes `item.job` (1902), so test (b)'s index filter sees j-1. `parse_supersessions` matches only the three phrases the plan avoids. D207 is the last entry (6425). The traces of the existing tests hold: 11767 is protected by the `wave_from` rule; the line_hold tests and 11675 by the not-landed/wave rule; the `Sweeper` tests have no second wave. Both integration demonstrations run production `drain::drain` over `RealSteps` with the existing `SweepLander` seam. Each would fail without the Between call: the call order and producer counts change, and the `sweep (between)` line is missing. The three round 1 minor/nit items are fixed: line 743 is in the doc list, the CHANGELOG entry goes under Fixed, and the dependents were re-traced. What remains is minor: criterion 4's literal wording against the chosen placement, the unconfirmed two-read assumption in unit test (a), and wrong round labels."
+}

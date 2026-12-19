@@ -6486,3 +6486,49 @@ should replace those estimates with its figures.
   `crates/athena-cli/src/wiring.rs` (`checks_poll`). Ran: `cargo test -p athena-core unmerged_work`,
   `cargo test -p athena-cli --lib unmerged_sweep` and `cargo test -p athena-cli --test drain unmerged::`; the
   drain tests fail when `Steps::unmerged` lists nothing. Not measured: the live count of unmerged verified jobs.
+
+## D208 · The drain sweeps for unmerged verified jobs between waves as well as at the start and end of a run
+
+- **Status:** accepted and built. Code: `crates/athena-cli/src/drain.rs` (`Sweep::Between`, `State::wave_from`,
+  `Drain::sweep_unmerged`, `drain_with`).
+- **Case:** D207 added the sweep of verified jobs with an unmerged pull request at run start and run end only.
+  Pull request 727 had every check green at 18:59 UTC on 18 December and was still unmerged at 22:51 UTC, because
+  the run was working other jobs and the sweep did not look between them. The fix it carried (urgent requests
+  picked up at the next job) was delayed by hours behind unrelated jobs.
+- **Decision:** `drain_with` calls `Drain::sweep_unmerged(Sweep::Between)` at the top of the wave loop, after the
+  check that a batch is left and no stop is set, and only when a wave has run. So it runs before each wave after
+  the first (one job under `drain`, up to `max_concurrency` under `drain_concurrent`), never on the first pass and
+  never after the last wave, which the end sweep covers. It is one non-blocking look at each pull request
+  (`Steps::land_once`, the start sweep's rule), so a pending pull request is a note, never a failure, and never
+  delays the next job. It leaves three kinds of job: a blocked job (its retry runs `Steps::run` and could hold the
+  next job; the start and end sweeps keep it), a job whose line says `landed` or `not landed` in this run, and a
+  job of the wave that just ran, found by the index of its first line against the new `State::wave_from`, because
+  that job's own landing poll ended moments ago. The sweep's output line names only the jobs it looks at. A stop
+  that a landing sets (a rebuild, a reached target, a spent budget, a stop request) ends the loop, as it does for
+  a landing inside a wave. No record, link file, configuration key or reading rule is added or changed: expected
+  share of past accepted readings refused, 0%.
+- **Alternatives:**
+  - (a) Sweep right after every wave, including the last: rejected, the end sweep looks at the same pull request
+    again at once, an extra host look in every run.
+  - (b) Let the between sweep use the full wait for the first job not yet polled, as the end sweep does:
+    rejected, it would hold the next job for up to a poll window, against the request that finished work is not
+    held behind unrelated jobs.
+  - (c) Look at every listed job, the wave's own jobs too: rejected, the landing step has just polled them, so
+    the look repeats one that is moments old and changes the call lists of the existing tests.
+  - (d) Merge in the middle of a job from a timer: rejected, out of scope; the landing lock and the plan are
+    settled at job boundaries.
+- **Tradeoff:** A job whose own landing poll ended pending is first looked at again one wave later. Each wave
+  after the first reads the records and link files once more and makes one host look per waiting pull request;
+  not measured. A pull request found not landed in a between look is not retried by the end sweep, the same rule
+  as for a job this run's own landing found not landed. An urgent request added during the few non-blocking looks
+  of the sweep waits one wave, as one added during any wave's tail does. The ordered landing queue in
+  `docs/design/continuous-landing.md` section 3 is the fuller fix.
+- **Reversal cost:** Low; remove the `Sweep::Between` call, the variant, the `wave_from` field and the filter in
+  `sweep_unmerged`. No record, link or configuration changed.
+- **Provenance:** Extends D207 in prose only; no link in `docs/decision-links.toml`. Request: merge a green
+  waiting pull request between drain jobs (job 20261218-225245-paxg; pull request 727 as the incident). Read:
+  `crates/athena-cli/src/drain.rs` (`drain_with`, `Drain::sweep_unmerged`, `Drain::land`, `Steps::unmerged`,
+  `Steps::land_once`, the `Sweeper` fake), `crates/athena-cli/tests/drain.rs` (`mod unmerged`, `SweepLander`) and
+  `docs/design/continuous-landing.md`. Ran: `cargo test -p athena-cli --lib unmerged_sweep` and
+  `cargo test -p athena-cli --test drain unmerged::`; the four new tests fail when the between-wave call is
+  removed. Not measured: how many host looks the live queue makes per run.
