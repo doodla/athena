@@ -6532,3 +6532,44 @@ should replace those estimates with its figures.
   `docs/design/continuous-landing.md`. Ran: `cargo test -p athena-cli --lib unmerged_sweep` and
   `cargo test -p athena-cli --test drain unmerged::`; the four new tests fail when the between-wave call is
   removed. Not measured: how many host looks the live queue makes per run.
+
+## D209 · The gate list report counts a reading rule's refusals from the reader invocations and prints an unread gate as "not measured"
+
+- **Status:** accepted and built: build plan job 1 of `docs/design/hades.md` section 11. Code:
+  `crates/athena-core/src/gate_counts.rs` (`gate_list`, `GateList`, `GateRow`).
+- **Case:** `hades.md` section 5.1 says a gate "never fires" only against the full gate list, and defines it as
+  ended no job and rejected nothing. `gate_counts` counts ends from job verifications and candidate violations
+  alone. A reading rule refuses before any request job has a candidate, and each refusal is recorded on the reader
+  invocation (`reading_attempt.refusal.rule`), so a list built from `gate_counts` would show every reading rule as
+  never fired, including the one on a "Code survey:" line that refused 89-93 readings (a figure relayed in
+  section 5.1, not re-measured here). An earlier build of this job did exactly that and was rejected.
+- **Decision:** `gate_list(&Records) -> GateList` lists every check (`fmt`, `clippy`, `test`, the verifier), every
+  admission rule (`ADMISSION_RULES` in `admission.rs`) and every reading rule (`READING_RULES` in
+  `reading/checks.rs`, with `check_reading_size`) by name, including a gate with 0 ends, then any other name found
+  in the records. Each row has `ends` and `disagreements` from `gate_counts`, and a reading rule's `refusals`,
+  counted over every recorded reader invocation (not the 50-reading window of `ReadingRuleStats`). A gate is in
+  `never_fired` only when it is measured, ended no job and refused no reading. A reading rule is not measured
+  when no reader invocation recorded a reading attempt, and is then printed `not measured`, never `never fired`.
+  "Overruled" (a later landed try made the same change) and "redundant" (another gate ended exactly the same
+  jobs) are separate groups, and `gate_counts` is not used as a measure of overlap with the verifier. No record,
+  check, refusal rule, prompt line or queue order is added: expected share of past accepted readings refused, 0%.
+- **Alternatives:**
+  - (a) Count a rule's refusals only inside the status window: rejected, the report is evidence for a cut and the
+    window would hide older refusals.
+  - (b) Add a stored per-gate counter: rejected, a new record for a figure the records already hold.
+  - (c) Leave reading rules out of the list: rejected, a gate missing from the list cannot be called silent.
+- **Tradeoff:** The rule names are shared as constants: the admission rule names, including the three used by the
+  capability crates, are one `admission_rules!` list that the capability crates read, so the compiler checks them.
+  A reading rule's name is the name of a function that `stringify!` turns into text, which no list can check, so
+  `READING_RULES` is a written list and a test reads the source of `refusing_check` to fail when a step is not in
+  it; a test also reads the source of `admission.rs` to fail when a violation names its rule by a literal. A rule
+  added by a route those tests do not scan is not caught. A check named in `athena.toml` other than the three in
+  `CHECK_GATES` shows only once it has ended a job. Not every rule is measured: only the gates the report reads
+  are listed as measured.
+- **Reversal cost:** Low; remove `gate_list` and its types, and put the rule name literals back.
+- **Provenance:** Extends D206 in prose only; no link in `docs/decision-links.toml`. Request: build the cut-1 gate
+  list report (job 20261219-041740-t1ft, a retry of 20261218-153423-v6g5, rejected for listing every reading rule
+  as never fired). Reading-rule source: `Invocation.reading_attempt.refusal.rule` on reader invocations, as read
+  by `ReadingRuleStats::compute` in `crates/athena-core/src/status.rs`. The "not measured" rule: a gate whose
+  records are not read is never called silent. Ran: `cargo test -p athena-core gate_counts`. Not measured: the
+  live count per rule over the real records.

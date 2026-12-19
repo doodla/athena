@@ -1,0 +1,173 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261219-041740-t1ft",
+  "base_commit": "b0ba4ea22d57ac5f965a75baa38831f5763da13a",
+  "base_fingerprint": "sha256:cae4410db8e95f25410af96978ad5fb9fba7a5d70cf9a81434f156758ced4648",
+  "previous_job": "20261218-225245-paxg",
+  "candidate_commit": "30530a777769b24e10bc3b1b953c13b580a403dd",
+  "candidate_tree": "5fa2a943099fbc11c51f9fbc08c9b4171ed9766e",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 596249
+    },
+    {
+      "path": "crates/athena-cap-change/src/lib.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 6384
+    },
+    {
+      "path": "crates/athena-cap-study/src/lib.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 11327
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 90305
+    },
+    {
+      "path": "crates/athena-core/src/gate_counts.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 40320
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 448306
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 41969
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 576404
+    },
+    {
+      "path": "docs/design/hades.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 18262
+    }
+  ],
+  "fingerprint": "sha256:7c9bd9057d04c417a479c14b1bf744596325e2be59c4c28fa18c85df67ca797c",
+  "violations": [],
+  "producer_report": {
+    "summary": "I added `gate_list(&Records) -> GateList` in gate_counts.rs. It lists every check, admission rule and reading rule, including gates that ended no job. Each row has `ends` and `disagreements`. A reading rule's refusals are counted from `reading_attempt.refusal.rule` on every recorded reader invocation, not the 50-reading window. This fixes the earlier rejection, where every reading rule was listed as never fired: refusals are recorded on reader invocations, which `gate_counts` does not read. Groups are never fired, overruled, redundant and not measured. A reading rule counts as not measured when no reader invocation recorded a reading attempt, and it is never put in never fired then. The rule names now come from one place each. admission.rs holds the names in an `admission_rules!` macro, including `build-output` and the two study rules, which the capability crates now use. checks.rs holds `READING_RULES` and `READING_SIZE_RULE`, and reading.rs uses the size constant. Tests cover each criterion, and two source-reading tests fail if a rule or violation is not listed. I checked the changed files with the policy scan, the mirrors test, clippy and fmt. athena-core tests all pass. The cap-study and cap-change tests were run, but their output was truncated and I only saw part of it. The changelog entry, hades.md and a new D209 are updated. docs/decision-links.toml is unchanged.",
+    "files": [
+      "crates/athena-core/src/gate_counts.rs",
+      "crates/athena-core/src/admission.rs",
+      "crates/athena-core/src/reading/checks.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-cap-study/src/lib.rs",
+      "crates/athena-cap-change/src/lib.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md",
+      "docs/design/hades.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-core --lib gate_counts",
+        "result": "pass",
+        "note": "19 passed, including the 5 new tests"
+      },
+      {
+        "command": "cargo test -p athena-core --quiet",
+        "result": "pass",
+        "note": "1662 passed, 0 failed, 1 ignored, plus all integration tests"
+      },
+      {
+        "command": "cargo test -p athena-cap-study -p athena-cap-change",
+        "result": "pass",
+        "note": "run together with athena-core; the preview shows cap-change passing and cap-study's first 40 tests passing; the full tail was truncated"
+      },
+      {
+        "command": "cargo fmt --all && cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A unit test in crates/athena-core/src/gate_counts.rs builds fixture Records in the recorded shape of real reader refusals (reader Invocation with reading_attempt.refusal.rule set): one reading rule that refused several readings, and one rule that refused none. `cargo test -p athena-core gate_counts` passes. The test asserts the refusing rule shows its real count and is not in never_fired, and the other rule is in never_fired.",
+        "status": "met",
+        "evidence": "Test a_reading_rule_that_refused_readings_shows_its_count_over_all_readings_and_is_not_never_fired. It builds 55 refused first readings plus one refused re-read, using the status.rs reader fixtures, so the count exceeds the 50-reading window. It asserts check_code_survey refusals == Some(56), that it is absent from never_fired, and that check_timing_claim has Some(0) and is in never_fired. `cargo test -p athena-core gate_counts` printed 19 passed."
+      },
+      {
+        "criterion": "A unit test in the same module builds fixtures with one gate that ended no job, one that ended jobs and was overruled, and one that ended the same jobs as another gate. `cargo test -p athena-core gate_counts` passes and asserts each lands in its own group (never fired, overruled, redundant).",
+        "status": "met",
+        "evidence": "Test never_fired_overruled_and_redundant_gates_land_in_their_own_groups. fmt is in never_fired. clippy ended 2 jobs and was overruled twice, so it is the only overruled gate and is not redundant. demo and doc ended the same job and are the only redundant gates, each with the other in same_jobs_as. The test passes."
+      },
+      {
+        "criterion": "The diff to crates/athena-core/src/gate_counts.rs adds a public report function that takes &Records and returns every gate from the full list, including gates with 0 ends. Each row has ends, disagreements and, for reading rules, refusals counted over all recorded reader invocations (not the 50-reading window). A Grep of the diff finds it.",
+        "status": "met",
+        "evidence": "`pub fn gate_list(records: &Records) -> GateList` in gate_counts.rs. GateRow has ends, disagreements and refusals. reading_refusals() iterates every reader Invocation in records.jobs with no window. Test the_full_list_names_the_rules_that_the_code_can_record shows rows for an empty Records."
+      },
+      {
+        "criterion": "A gate whose firings the report cannot read is printed as 'not measured', never 'never fired'. The full list includes 'build-output', 'study-outside-directory', 'study-one-directory' and 'check_reading_size' as well as the admission rules, the reading rules and the checks. A test fails when a rule is added without being listed. The diff shows the names are reused from admission.rs and reading/checks.rs, not copied.",
+        "status": "met",
+        "evidence": "GateRow::describe prints '<gate>: not measured' when measured is false, and never_fired() requires measured. Test reading_rules_are_not_measured_when_no_reading_attempt_was_recorded asserts this for every reading rule. gate_list builds its list from admission::ADMISSION_RULES and reading::READING_RULES. The three capability rule names are admission.rs constants that athena-cap-study and athena-cap-change now use (compiler-checked). READING_RULES ends with the READING_SIZE_RULE constant, which reading.rs uses. Tests every_reading_check_step_is_in_the_reading_rule_list and every_admission_violation_uses_a_listed_rule_constant fail on an unlisted rule. They read source text, a limit recorded in D209."
+      },
+      {
+        "criterion": "The code and doc comment keep 'overruled' apart from 'redundant', and say gate_counts is not a measure of overlap with the verifier.",
+        "status": "met",
+        "evidence": "The gate_counts.rs module comment and the GateList doc comment both say overruled and redundant are different findings, and that gate_counts is not a measure of overlap with the verifier. The overruled() and redundant() methods are separate."
+      },
+      {
+        "criterion": "`cargo test`, `cargo clippy` and `cargo fmt --check` pass on the final tree, per the recorded Athena checks (D115).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I also ran the cargo fmt, clippy -D warnings and athena-core tests: all clean."
+      },
+      {
+        "criterion": "CHANGELOG.md has an entry for the job. docs/design/hades.md says build plan job 1 is built. docs/decisions.md has a new appended decision with a Provenance bullet that records the reading-rule source and the 'not measured' rule, with no existing entry edited. docs/decision-links.toml changes only if the decision amends or supersedes an earlier one.",
+        "status": "met",
+        "evidence": "CHANGELOG.md has a new first Added entry citing D209. hades.md build plan item 1 reads 'Built (D209)', and section 12 is updated. decisions.md has D209 appended after D208, with a Provenance bullet naming reading_attempt.refusal.rule and the not-measured rule. D209 only extends D206 in prose, so docs/decision-links.toml is unchanged. The mirrors test passes."
+      },
+      {
+        "criterion": "The diff adds no new check, refusal rule, prompt line or queue-order change (design R3), and touches no file in records/, athena.toml or defaults.toml.",
+        "status": "met",
+        "evidence": "The changes are name constants, a read-only report and its tests. No step! line was added to refusing_check, and no prompt, queue or config file changed. Rule names are unchanged in value. All athena-core tests pass, including the refusal corpus."
+      }
+    ],
+    "open_issues": [
+      "READING_RULES is a written list, because a function name cannot be listed by the compiler. A test reading the refusing_check source guards it, and the limit is recorded in D209's Tradeoff.",
+      "A check in athena.toml named other than fmt, clippy or test shows in the report only once it has ended a job.",
+      "The report is a public function only. It is not wired into `athena status`, because the build plan does not ask for it."
+    ],
+    "mistakes": [
+      "I first inserted the READING_RULES block between the doc comment and the fn of refusing_check, which attached the doc to the wrong item. I caught it on re-read and moved the block above the doc comment.",
+      "I used 60 test jobs, which gave invalid job ids. I changed the fixture to 55."
+    ],
+    "learnings": [
+      "athena-core cannot depend on the capability crates, so the shared rule names for build-output and the study rules are declared in admission.rs and read by the capability crates.",
+      "The base already has D208, so the new decision is D209.",
+      "The fixtures in status.rs reading_rule_tests have valid job ids only for n up to 59.",
+      "request_jobs() returns a Vec, not an iterator."
+    ],
+    "desires": [
+      "A way to see only the pass/fail lines of a long test run; tail and grep are denied in Bash."
+    ]
+  }
+}

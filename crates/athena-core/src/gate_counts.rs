@@ -16,10 +16,17 @@
 //! otherwise their sorted, non-empty change lists (path, status, mode, bytes) must be equal. The change list
 //! has no content hash, so two different edits of the same size to the same files read as the same change on
 //! a moved base. That is a known weakness of this signal.
+//!
+//! [`gate_list`] lists every gate by name, with the ends and overrulings above and, for a reading rule, its
+//! refusals. "Overruled" (a later try landed the same change, so the gate may be wrong) is a different finding
+//! from "redundant" (another gate ended exactly the same jobs), and the report keeps them apart. `gate_counts`
+//! is not a measure of overlap with the verifier and is not used as one. A gate whose firings are not read is
+//! `not measured`, never `never fired`.
 
-use crate::reading::retried_job;
+use crate::admission::ADMISSION_RULES;
+use crate::reading::{READING_RULES, retried_job};
 use crate::store::{JobRecords, JobState, Records};
-use athena_data::records::{Candidate, OutcomeState, PRE_EXISTING_NOTE};
+use athena_data::records::{Candidate, OutcomeState, PRE_EXISTING_NOTE, Role};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -158,6 +165,245 @@ pub fn gate_counts(records: &Records) -> Vec<GateCount> {
             .then(a.gate.cmp(&b.gate))
     });
     counts
+}
+
+/// The check gates named in `athena.toml` for the `change` capability, in the order they run. The names come
+/// from the check config, which this module does not read; a check seen in the records under another name is
+/// added to the report as it is found.
+pub const CHECK_GATES: [&str; 3] = ["fmt", "clippy", "test"];
+
+/// What kind of gate a row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum GateKind {
+    /// A check of the check config, or the verifier's own verdict ([`VERIFIER_GATE`]).
+    Check,
+    /// An admission rule ([`crate::admission::ADMISSION_RULES`]).
+    Admission,
+    /// A reading rule ([`crate::reading::READING_RULES`]).
+    Reading,
+    /// A name found in the records that no list names.
+    Seen,
+}
+
+/// One gate of the full gate list, with what the records show about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateRow {
+    pub gate: String,
+    pub kind: GateKind,
+    /// Jobs this gate ended (0 for a gate that ended none).
+    pub ends: u32,
+    /// Ended jobs a later landed try overruled; see the module comment.
+    pub disagreements: u32,
+    /// For a reading rule: how many reader invocations, over all recorded readings and not a window, it
+    /// refused (a first and a second reading each count). `None` for a gate that is not a reading rule, and
+    /// for a reading rule whose records are not read ([`GateRow::measured`] is false).
+    pub refusals: Option<u32>,
+    /// Whether the records that would show this gate firing were read. A reading rule is not measured when no
+    /// reader invocation recorded a reading attempt (records written before the attempt was recorded): its
+    /// refusals cannot be told from none.
+    pub measured: bool,
+    /// The other gates that ended exactly the same jobs; empty when none or when this gate ended no job.
+    pub same_jobs_as: Vec<String>,
+}
+
+impl GateRow {
+    /// The row as one line; a gate that is not measured says `not measured`, never `never fired`.
+    pub fn describe(&self) -> String {
+        if !self.measured {
+            return format!("{}: not measured", self.gate);
+        }
+        let mut line = format!(
+            "{}: ended {} job(s), overruled {} time(s)",
+            self.gate, self.ends, self.disagreements
+        );
+        if let Some(refusals) = self.refusals {
+            line.push_str(&format!(", refused {refusals} reading(s)"));
+        }
+        line
+    }
+}
+
+/// The full gate list: every check, admission rule and reading rule by name, with how many job records and
+/// reader invocations were read.
+///
+/// `overruled` and `redundant` are different findings and stay apart. An *overruled* gate ended a job and a
+/// later try landed the same change, so the gate may be wrong. A *redundant* gate ended exactly the same jobs as
+/// another gate, so removing it would change no outcome. `gate_counts` is not a measure of overlap with the
+/// verifier and the report does not use it as one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateList {
+    pub rows: Vec<GateRow>,
+    /// Job records read for ends.
+    pub jobs_read: usize,
+    /// Reader invocations read for refusals.
+    pub reader_invocations_read: usize,
+}
+
+impl GateList {
+    /// Measured gates that ended no job and refused no reading.
+    pub fn never_fired(&self) -> Vec<&GateRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.measured && r.ends == 0 && r.refusals.unwrap_or(0) == 0)
+            .collect()
+    }
+
+    /// Gates a later landed try overruled at least once. Not "redundant".
+    pub fn overruled(&self) -> Vec<&GateRow> {
+        self.rows.iter().filter(|r| r.disagreements > 0).collect()
+    }
+
+    /// Gates that ended exactly the same jobs as another gate. Not "overruled".
+    pub fn redundant(&self) -> Vec<&GateRow> {
+        self.rows
+            .iter()
+            .filter(|r| !r.same_jobs_as.is_empty())
+            .collect()
+    }
+
+    /// Gates whose firings the report cannot read. They are in no other group.
+    pub fn not_measured(&self) -> Vec<&GateRow> {
+        self.rows.iter().filter(|r| !r.measured).collect()
+    }
+
+    /// The report as text: the figures read, then one group at a time.
+    pub fn text(&self) -> String {
+        let mut out = format!(
+            "gates: {} listed, {} job record(s) and {} reader invocation(s) read\n",
+            self.rows.len(),
+            self.jobs_read,
+            self.reader_invocations_read
+        );
+        let mut group = |title: &str, rows: Vec<&GateRow>, extra: &dyn Fn(&GateRow) -> String| {
+            out.push_str(&format!("{title}:\n"));
+            if rows.is_empty() {
+                out.push_str("  none\n");
+            }
+            for row in rows {
+                out.push_str(&format!("  {}{}\n", row.describe(), extra(row)));
+            }
+        };
+        group("never fired", self.never_fired(), &|_| String::new());
+        group("overruled", self.overruled(), &|_| String::new());
+        group("redundant", self.redundant(), &|r| {
+            format!(" (same jobs as {})", r.same_jobs_as.join(", "))
+        });
+        group("not measured", self.not_measured(), &|_| String::new());
+        out
+    }
+}
+
+/// The refusals of every reading rule over all recorded reader invocations, and how many reader invocations
+/// there are. A reader invocation with a recorded refusal counts once under the rule it names; this is the same
+/// record `ReadingRuleStats` reads, without its window of the newest readings. The second element is `None`
+/// when no reader invocation recorded a reading attempt.
+fn reading_refusals(records: &Records) -> (Option<BTreeMap<String, u32>>, usize) {
+    let mut by_rule: BTreeMap<String, u32> = BTreeMap::new();
+    let (mut readers, mut attempts) = (0, 0);
+    for job in records.jobs.values() {
+        for inv in job.invocations.iter().filter(|i| i.role == Role::Reader) {
+            readers += 1;
+            let Some(attempt) = &inv.reading_attempt else {
+                continue;
+            };
+            attempts += 1;
+            if let Some(refusal) = &attempt.refusal {
+                *by_rule.entry(refusal.rule.clone()).or_default() += 1;
+            }
+        }
+    }
+    ((attempts > 0).then_some(by_rule), readers)
+}
+
+/// The full gate list of `records`: every name of [`CHECK_GATES`], [`VERIFIER_GATE`],
+/// [`crate::admission::ADMISSION_RULES`] and [`crate::reading::READING_RULES`], including a gate with 0 ends,
+/// then any other gate that ended a job or refused a reading. Ends and disagreements come from [`gate_counts`];
+/// a reading rule's refusals are counted from the `reading_attempt.refusal` of every reader invocation.
+///
+/// A gate whose firings cannot be read is `measured: false` and is never in [`GateList::never_fired`]. A
+/// reading rule is measured only when some reader invocation recorded a reading attempt.
+pub fn gate_list(records: &Records) -> GateList {
+    let counts: BTreeMap<String, GateCount> = gate_counts(records)
+        .into_iter()
+        .map(|c| (c.gate.clone(), c))
+        .collect();
+    let mut jobs_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for job in records.request_jobs() {
+        for gate in gates_of(job) {
+            jobs_of
+                .entry(gate)
+                .or_default()
+                .insert(job.id().as_str().to_string());
+        }
+    }
+    let (refusals, reader_invocations_read) = reading_refusals(records);
+
+    let mut listed: Vec<(String, GateKind)> = Vec::new();
+    listed.extend(CHECK_GATES.iter().map(|g| (g.to_string(), GateKind::Check)));
+    listed.push((VERIFIER_GATE.to_string(), GateKind::Check));
+    listed.extend(
+        ADMISSION_RULES
+            .iter()
+            .map(|g| (g.to_string(), GateKind::Admission)),
+    );
+    listed.extend(
+        READING_RULES
+            .iter()
+            .map(|g| (g.to_string(), GateKind::Reading)),
+    );
+    // Gates found in the records that no list names: a check of another name, a rule that was removed, or a
+    // refusal by the reader's own malformed output.
+    let known: BTreeSet<String> = listed.iter().map(|(g, _)| g.clone()).collect();
+    let seen_refusals = refusals.iter().flat_map(|r| r.keys());
+    for gate in counts.keys().chain(seen_refusals) {
+        if !known.contains(gate) && !listed.iter().any(|(g, _)| g == gate) {
+            let kind = if counts.contains_key(gate) {
+                GateKind::Seen
+            } else {
+                GateKind::Reading
+            };
+            listed.push((gate.clone(), kind));
+        }
+    }
+
+    let rows = listed
+        .into_iter()
+        .map(|(gate, kind)| {
+            let count = counts.get(&gate);
+            let (ends, disagreements) = count.map_or((0, 0), |c| (c.ends, c.disagreements));
+            let is_reading = kind == GateKind::Reading;
+            let measured = !is_reading || refusals.is_some();
+            let refusals = (is_reading && measured).then(|| {
+                refusals
+                    .as_ref()
+                    .and_then(|r| r.get(&gate))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            let mut same_jobs_as: Vec<String> = Vec::new();
+            if let Some(mine) = jobs_of.get(&gate).filter(|m| !m.is_empty()) {
+                same_jobs_as = jobs_of
+                    .iter()
+                    .filter(|(other, theirs)| **other != gate && *theirs == mine)
+                    .map(|(other, _)| other.clone())
+                    .collect();
+            }
+            GateRow {
+                gate,
+                kind,
+                ends,
+                disagreements,
+                refusals,
+                measured,
+                same_jobs_as,
+            }
+        })
+        .collect();
+    GateList {
+        rows,
+        jobs_read: records.request_jobs().len(),
+        reader_invocations_read,
+    }
 }
 
 /// The start of a prevention text that names a gate.
@@ -577,6 +823,193 @@ mod tests {
         assert_eq!(gate_of_prevention("no prefix"), None);
         assert_eq!(prevention_without_gate(&marked), "Loosen it.");
         assert_eq!(prevention_without_gate("no prefix"), "no prefix");
+    }
+
+    fn row_of<'a>(list: &'a GateList, gate: &str) -> &'a GateRow {
+        list.rows.iter().find(|r| r.gate == gate).unwrap()
+    }
+
+    fn names(rows: Vec<&GateRow>) -> Vec<&str> {
+        rows.into_iter().map(|r| r.gate.as_str()).collect()
+    }
+
+    #[test]
+    fn a_reading_rule_that_refused_readings_shows_its_count_over_all_readings_and_is_not_never_fired()
+     {
+        use crate::status::reading_rule_tests::{reading_job, records_of};
+        // 55 first readings refused by one rule, more than the 50 the status window covers, one of them read
+        // again and refused again; a second rule refused nothing.
+        let mut all = Vec::new();
+        for n in 1..=55 {
+            let second = (n == 1).then_some(Some(("check_code_survey", "again")));
+            all.extend(reading_job(
+                n,
+                10 * i64::from(n),
+                Some(("check_code_survey", "a Code survey line")),
+                second,
+            ));
+        }
+        all.extend(reading_job(56, 700, None, None));
+        let list = gate_list(&records_of(all));
+        let refusing = row_of(&list, "check_code_survey");
+        assert_eq!(refusing.refusals, Some(56));
+        assert!(refusing.measured);
+        assert_eq!(
+            refusing.describe(),
+            "check_code_survey: ended 0 job(s), overruled 0 time(s), refused 56 reading(s)"
+        );
+        let silent = row_of(&list, "check_timing_claim");
+        assert_eq!(silent.refusals, Some(0));
+        let never = names(list.never_fired());
+        assert!(!never.contains(&"check_code_survey"), "{never:?}");
+        assert!(never.contains(&"check_timing_claim"), "{never:?}");
+        assert_eq!(list.reader_invocations_read, 57);
+    }
+
+    #[test]
+    fn reading_rules_are_not_measured_when_no_reading_attempt_was_recorded() {
+        let list = gate_list(&load(&rejected_by(1, "test", "a", "b", ("src/x.rs", 1))));
+        let not_measured = names(list.not_measured());
+        for rule in READING_RULES {
+            assert!(not_measured.contains(&rule), "{rule}");
+            let row = row_of(&list, rule);
+            assert_eq!(row.refusals, None);
+            assert_eq!(row.describe(), format!("{rule}: not measured"));
+        }
+        let never = names(list.never_fired());
+        assert!(
+            READING_RULES.iter().all(|r| !never.contains(r)),
+            "{never:?}"
+        );
+        // The checks and admission rules are read from the job records, so they are measured.
+        assert!(
+            never.contains(&"fmt") && never.contains(&"secret"),
+            "{never:?}"
+        );
+        assert!(list.text().contains("check_code_survey: not measured"));
+    }
+
+    #[test]
+    fn never_fired_overruled_and_redundant_gates_land_in_their_own_groups() {
+        // clippy ended two jobs and both were retried unchanged; demo and doc ended the same one job.
+        let mut records = chain("clippy", 1, 2, 2);
+        let job = job_id(20);
+        records.extend([
+            request(&job, "Add a thing", 20),
+            candidate(&job, "a", "b", &[("src/z.rs", 3)], &[]),
+            verification(
+                &job,
+                vec![check("demo", false, None), check("doc", false, None)],
+            ),
+            outcome(&job, OutcomeState::Rejected, 20),
+        ]);
+        let list = gate_list(&load(&records));
+        let (never, overruled, redundant) = (
+            names(list.never_fired()),
+            names(list.overruled()),
+            names(list.redundant()),
+        );
+        assert!(never.contains(&"fmt"), "{never:?}");
+        assert!(
+            !never.contains(&"clippy") && !never.contains(&"demo"),
+            "{never:?}"
+        );
+        assert_eq!(overruled, ["clippy"]);
+        assert_eq!(redundant, ["demo", "doc"]);
+        assert_eq!(row_of(&list, "demo").same_jobs_as, ["doc"]);
+        assert_eq!(row_of(&list, "doc").same_jobs_as, ["demo"]);
+        assert_eq!(
+            (
+                row_of(&list, "clippy").ends,
+                row_of(&list, "clippy").disagreements
+            ),
+            (2, 2)
+        );
+        assert_eq!(row_of(&list, "fmt").ends, 0);
+        // The two findings are kept apart: the overruled gate is not redundant, nor the redundant ones overruled.
+        assert!(!redundant.contains(&"clippy") && !overruled.contains(&"demo"));
+        assert_eq!(list.jobs_read, 5);
+    }
+
+    #[test]
+    fn the_full_list_names_the_rules_that_the_code_can_record() {
+        let list = gate_list(&Records::default());
+        let listed = names(list.rows.iter().collect());
+        for name in [
+            "fmt",
+            "clippy",
+            "test",
+            VERIFIER_GATE,
+            "build-output",
+            "study-outside-directory",
+            "study-one-directory",
+            "check_reading_size",
+            "secret",
+            "changelog",
+            "check_code_survey",
+        ] {
+            assert!(listed.contains(&name), "{name} is not in the gate list");
+        }
+        let unique: BTreeSet<&str> = listed.iter().copied().collect();
+        assert_eq!(unique.len(), listed.len(), "a gate is listed twice");
+    }
+
+    /// The names that source text uses inside `body` after `marker`, up to the next `(`.
+    fn names_after<'a>(body: &'a str, marker: &str) -> Vec<&'a str> {
+        body.lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix(marker))
+            .filter_map(|l| l.split('(').next())
+            .collect()
+    }
+
+    // The two tests below read source text, because a Rust function name cannot be listed by the compiler. They
+    // fail when a rule is added without being listed; a rule that is added by a route they do not scan (a name
+    // built at run time) is the limit of this check, recorded in the decision for this report.
+
+    #[test]
+    fn every_reading_check_step_is_in_the_reading_rule_list() {
+        let source = include_str!("reading/checks.rs");
+        let body = source
+            .split("pub fn refusing_check(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        let steps = names_after(body, "step!(");
+        assert!(steps.len() >= 14, "{steps:?}");
+        for step in &steps {
+            assert!(
+                READING_RULES.contains(step),
+                "{step} is not in READING_RULES"
+            );
+        }
+        for rule in READING_RULES {
+            assert!(
+                steps.contains(&rule) || rule == crate::reading::READING_SIZE_RULE,
+                "{rule} has no step in refusing_check"
+            );
+        }
+    }
+
+    #[test]
+    fn every_admission_violation_uses_a_listed_rule_constant() {
+        let source = include_str!("admission.rs");
+        let code = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let mut calls = 0;
+        for part in code.split("push(violation(").skip(1) {
+            calls += 1;
+            let first = part.trim_start();
+            assert!(
+                first.starts_with("RULE_"),
+                "a violation names its rule by literal: {first:.30}"
+            );
+            let constant = first.split(',').next().unwrap();
+            assert!(
+                code.contains(&format!("{constant} = ")),
+                "{constant} is not declared in admission_rules!"
+            );
+        }
+        assert!(calls >= 11, "{calls}");
     }
 
     #[test]
