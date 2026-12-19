@@ -4376,7 +4376,7 @@ pub fn worker_end_code(text: &str, pid: u32) -> Option<u8> {
 }
 
 /// What `drain.pid` holds: who the drain is, and when and as which build it started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PidRecord {
     /// The drain's process id.
     pub pid: u32,
@@ -4387,7 +4387,20 @@ pub struct PidRecord {
     pub build: String,
     /// When the drain started (UTC).
     pub at: String,
+    /// The budget in US dollars the drain was started with, so a notice after its death can name the
+    /// command that resumes it. `None` in a file written by an older build.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+    /// The target rating the drain was started with. `None` in a file written by an older build.
+    #[serde(default)]
+    pub target_rating: Option<u8>,
+    /// The job limit the drain was started with. `None` in a file written by an older build.
+    #[serde(default)]
+    pub max_jobs: Option<u32>,
 }
+
+/// `budget_usd` is a finite number the drain was given on its command line, so equality is reflexive.
+impl Eq for PidRecord {}
 
 /// The one way code asks whether a process is alive: by its pid, never by its name or command line.
 pub trait Procs {
@@ -4517,10 +4530,31 @@ pub fn drain_state(state_root: &Path, procs: &dyn Procs) -> DrainState {
     }
 }
 
+/// The pid record of a drain that is gone (dead or recycled pid), if the file can still be read: it holds the
+/// limits that drain ran with.
+fn gone_record(state_root: &Path) -> Option<PidRecord> {
+    let text = std::fs::read_to_string(pid_file(state_root)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// The notice for a drain that is gone while jobs were left interrupted: `None` while a drain runs or when no job
 /// is interrupted. A job counts as interrupted when it is dispatched with no closing record and no process (and
 /// no job lock holder) works on it, the same test the drain uses to retry it.
 pub fn dead_drain_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<Option<String>> {
+    gone_drain_notice(athena, procs, false)
+}
+
+/// The same notice for `athena drain` itself, printed when it starts over a gone drain: it says this drain
+/// retries the interrupted jobs now.
+pub fn resume_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<Option<String>> {
+    gone_drain_notice(athena, procs, true)
+}
+
+fn gone_drain_notice(
+    athena: &Athena,
+    procs: &dyn Procs,
+    resuming: bool,
+) -> anyhow::Result<Option<String>> {
     let state = drain_state(athena.state.root(), procs);
     if matches!(state, DrainState::Running(_)) {
         return Ok(None);
@@ -4531,7 +4565,13 @@ pub fn dead_drain_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<O
         .into_iter()
         .map(|w| (w.job.as_str().to_string(), w.title))
         .collect();
-    Ok(crate::display::dead_drain_notice(&state, &jobs))
+    let gone = gone_record(athena.state.root());
+    Ok(crate::display::dead_drain_notice(
+        &state,
+        &jobs,
+        gone.as_ref(),
+        resuming,
+    ))
 }
 
 /// Writes `record` as the pid file, replacing any file there. The new file is complete when it appears.
@@ -4574,6 +4614,7 @@ impl PidGuard {
         procs: &dyn Procs,
         pid: u32,
         build: &str,
+        limits: Option<&Limits>,
     ) -> Result<(PidGuard, bool), String> {
         let started = procs
             .start_marker(pid)
@@ -4583,6 +4624,9 @@ impl PidGuard {
             started,
             build: build.to_string(),
             at: jiff::Timestamp::now().to_string(),
+            budget_usd: limits.map(|l| l.budget_usd),
+            target_rating: limits.map(|l| l.target_rating),
+            max_jobs: limits.map(|l| l.max_jobs),
         };
         let guard = || PidGuard {
             state_root: state_root.to_path_buf(),
@@ -4687,11 +4731,25 @@ pub fn guarded<T>(
     stale: &dyn Fn() -> Option<String>,
     run: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    guarded_with(state_root, procs, build, None, stale, run)
+}
+
+/// [`guarded`] that also records the `limits` the drain runs with in the pid file, so a notice after the drain
+/// dies can name the command that resumes it.
+pub fn guarded_with<T>(
+    state_root: &Path,
+    procs: &dyn Procs,
+    build: &str,
+    limits: Option<&Limits>,
+    stale: &dyn Fn() -> Option<String>,
+    run: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     if let Some(line) = stale() {
         anyhow::bail!(stale_refusal(&line));
     }
-    let (guard, carried_over) = PidGuard::acquire(state_root, procs, std::process::id(), build)
-        .map_err(anyhow::Error::msg)?;
+    let (guard, carried_over) =
+        PidGuard::acquire(state_root, procs, std::process::id(), build, limits)
+            .map_err(anyhow::Error::msg)?;
     if !carried_over {
         // A stop asked for before this run started belongs to an earlier run. After an exec into the rebuilt
         // binary the stop belongs to this run, so it stays.
@@ -6577,6 +6635,9 @@ mod tests {
             started: RealProcs.start_marker(pid).expect("the process is alive"),
             build: build.into(),
             at: "2026-11-05T20:00:00Z".into(),
+            budget_usd: None,
+            target_rating: None,
+            max_jobs: None,
         }
     }
 

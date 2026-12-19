@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-053410-76mq",
+  "round": 1,
+  "at": "2026-12-19T05:42:27.405824044Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The planned flake fix waits up to 5 s before calling try_acquire. That loosens the assertion, and the claim that the cause cannot be fixed in production code is wrong.",
+      "evidence": "The test at disk.rs:1405 asserts that the slot is free as soon as the BuildFolder is dropped. The comment at disk.rs:664-666 states the same guarantee: 'only then lets the slot go, so a free slot means no job's build folder is held'. Step 9 turns this into 'free within about 5 s', which criterion 6 rules out ('not by loosening the assertion'). Slot (slots.rs:74-79) has no Drop impl: it frees the lock only by closing _file. A child process created between fork and exec holds a copy of the same open file description, so the flock stays held until that child execs. That is the plan's own hypothesis. flock(LOCK_UN), via std's File::unlock, on any fd that shares the open file description releases the lock for every copy. So an explicit unlock when a Slot is dropped removes the cause, for production waiters and for the test alike. The same pattern applies to Ticket (slots.rs:107-111). Fix: If the race is reproduced, fix it at its cause: give Slot a Drop that calls self._file.unlock() before the file closes, and keep the assertion at disk.rs:1405 immediate. slots.rs is not in the deliverables, so either ask Athena or the user to widen scope to that one file, or name this fix in D210 and the CHANGELOG as the proposed root-cause fix and leave the test unchanged. Do not ship a polling wait in the test, and drop the rejected-alternative claim that the inheritance cannot be removed in production code.",
+      "location": "Plan decision 5 and step 9 (disk.rs:1405); rejected alternative 'Change BuildFolder::drop or SlotQueue'",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The compiled-in config is an unlisted reader of the changed caps. Repositories and commits without an athena.toml will now get the loosened caps as built-in defaults.",
+      "evidence": "crates/athena-gate/src/lib.rs:33 has `pub const BUILTIN_CONFIG: &str = include_str!(\"../../../athena.toml\")`. config_at (lib.rs:178-191) returns builtin_config() when the commit has no athena.toml (`None => Ok(builtin_config())`). The cli falls back to it for read-only commands when the config does not parse (athena-cli/src/wiring.rs:261). The dependents list names the shipped file's test readers but not this production path, so the change also raises job_usd to 3200 and producer_usd to 100 for every repository Athena manages that ships no athena.toml. Fix: Add athena_gate::BUILTIN_CONFIG, config_at and builtin_config to the dependents list, with the reason no test changes: callers there use redaction, history or personal_data fields, and the full cargo test run covers them. In D210 and the CHANGELOG, state that the built-in defaults for repositories without an athena.toml are loosened too, so the user can see that exposure.",
+      "location": "Plan Dependents list; Files (docs/decisions.md D210, CHANGELOG.md)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The check that keeps the two pin-helper copies in step is weaker than the plan says.",
+      "evidence": "Each copy is tested only for a pinned reserve of 47.00 and old values that it rewrites itself. If ci_wait_s or max_readings drift in one copy, neither test fails, because neither enters the reserve and each copy's test only checks its own table. Fix: In each copy's test, assert the exact nine pinned key lines, for example by comparing a sorted list of the pinned lines with a literal. Or have the core test compare its table with a literal that is duplicated in the config.rs test, with a comment naming both places.",
+      "location": "Plan Risks (pin helper drift); steps 2-3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. The cap values and the reserve arithmetic check out against the code: athena.toml lines 44-56 and 222-226 hold the nine keys, and budget_required at config.rs:936-942 gives 20 + 50×60 + 100 + 50 = 3170, so 3200 passes check_budget. Numbering the entry D210 is right, because D208 and D209 already exist (decisions.md:6490, 6536). Pinning old values through a text-rewrite helper is a sound way to keep the hand-calculated test figures meaningful. It fits the callers I read: test_config in cli/tests/common/mod.rs:37-70, repo_with_config_and_models in run/tests.rs:309-328, config.rs tests at 1048-1158, and run_pin_tests' config(). Two things need revising. First, the fallback fix for the build-folder test waits up to 5 s before calling try_acquire. That loosens the very assertion criterion 6 says must not be loosened. It rests on a wrong claim: that a forked child's inherited flock \"cannot be removed from production code\". An explicit unlock when a Slot is dropped (flock LOCK_UN acts on the shared open file description) would free the slot at once, in production and in the test. Second, the dependents list leaves out the compiled-in copy of athena.toml (athena_gate::BUILTIN_CONFIG). config_at (athena-gate/src/lib.rs:178-191) uses it for any commit or repository that has no athena.toml, so the loosened caps also become the built-in defaults. This needs to be listed and documented."
+}

@@ -1,0 +1,154 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-074426-zex7",
+  "n": 1,
+  "at": "2026-12-19T08:39:21.597564831Z",
+  "invocation_seq": 1,
+  "base_commit": "450d11626aaec03b6a31cbbce5b65b44ec14e913",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Close Athena's own dead pull requests automatically",
+  "summary": "Sri approved letting Athena close its own dead PRs (only; not retiring stale requests). I read this as adding a sweep that closes open PRs Athena opened whose job is finished without landing, or whose commits are already in the default branch, with an explanatory comment, so the open count falls.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests for the sweep; cargo test and clippy pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the sweep against the fake host and check which PRs get closed."
+    },
+    {
+      "id": "root-cause",
+      "how": "Sweep covers all dead PRs, not only stacked ones, ending the pile-up."
+    },
+    {
+      "id": "mechanism",
+      "how": "The close rule is enforced in code with tests, not prose."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri and the person running Athena, who see the open-PR count (219/223) on the repository; success is that count falling to only live PRs.",
+    "Dead PR: a PR Athena opened (has a PrLink with state Open) that is still open on the host but whose job is closed/rejected/abandoned without landing, or whose head commits are all reachable from the default branch (as close_carried_prs already tests). Human-authored PRs and PRs of running or retrying jobs are never closed.",
+    "Not covered: retiring stale requests; Sri did not answer that, so it stays out.",
+    "Code survey: read crates/athena-core/src/gh/landing.rs (close_carried_prs, lines 364-430: closes earlier stacked PRs only after a landing, checks pr_status is Open and commits reachable, failures become warnings) and crates/athena-core/src/gh/client.rs (PrHost trait with open_pr, pr_status, close_pr(number, comment)). Entry point is the landing call; no sweep for orphaned PRs exists. I did not read reconcile.rs or the records validation allow-list; the producer must check them and, if a new record kind is added, name check_record_file/AnyRecord coverage. Prefer reusing close_pr and the reachability test over new code.",
+    "Existing code: crates/athena-core/src/gh/landing.rs close_carried_prs, crates/athena-core/src/gh/client.rs PrHost::close_pr and pr_status, tests in crates/athena-core/src/gh/tests.rs (fake host with closed_numbers).",
+    "Environment: the GitHub host via the PrHost client; Athena needs write permission to close PRs on its own repository and reads PR status and links in job state. Tests use the fake host; no real PRs are closed by verification.",
+    "Where the sweep runs (drain or reconcile) is chosen by the producer after reading reconcile.rs; it must be idempotent and failures to close are warnings, not failures of the run.",
+    "Defaults applied: CHANGELOG.md is updated; a new appended decision in docs/decisions.md records the owner approval, with a Provenance bullet citing Sri's words."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test`: a new test in crates/athena-core/src/gh/tests.rs (or beside the sweep) uses the fake host with open PRs for a rejected job, a closed job and a job whose commits are in the default branch, and asserts each is closed with a comment saying why (closed_numbers lists them).",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: a test asserts a PR of a live (running, retrying or awaiting-merge) job, a PR with a commit not in the default branch whose job is not terminal, and a PR already merged or closed are NOT closed; the test fails if the sweep closes everything.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: a test asserts a close failure is returned as a warning, the sweep continues with the next PR, and a second sweep retries it and does not re-close PRs already closed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff reuses PrHost::close_pr and pr_status (crates/athena-core/src/gh/client.rs) and the reachability test of close_carried_prs rather than adding a new host call, and the sweep is called from a named drain or reconcile path visible in the diff.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff does not touch stale-request retiring logic; only PR closing is added.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an entry, and docs/decisions.md has a new appended decision with a Provenance bullet quoting Sri's approval; no existing entry or anything under records/ is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo clippy` and `cargo fmt --check`: both are clean (or Athena's recorded checks on the final tree pass).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/reconcile.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "crates/athena-core/src/gh/client.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Retiring or closing stale requests (Sri did not answer that).",
+    "Closing PRs not opened by Athena.",
+    "Editing records/ or existing decisions.",
+    "Changing athena.toml or defaults.toml."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.5
+      },
+      "wall_time_s": {
+        "p10": 800.0,
+        "p50": 2700.0,
+        "p90": 5800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6877897990726429,
+      "p_user_intervenes": 0.09113573407202216,
+      "cost_usd": {
+        "p10": 0.5591729794694095,
+        "p50": 1.6272965,
+        "p90": 7.619508547464745
+      },
+      "wall_time_s": {
+        "p10": 614.3319181962017,
+        "p50": 2314.132037108916,
+        "p90": 5137.424311059108
+      }
+    }
+  },
+  "departures": "Higher cost and time than reference: the change touches landing and reconcile paths and needs fake-host tests across several PR states.",
+  "hard_reason": "It adds a rule that acts on landing state and PR links in the run pipeline (a sweep that closes pull requests), so a mistake could close a live PR and is hard to undo.",
+  "producer_effort": "high"
+}

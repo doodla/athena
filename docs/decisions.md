@@ -6573,3 +6573,34 @@ should replace those estimates with its figures.
   by `ReadingRuleStats::compute` in `crates/athena-core/src/status.rs`. The "not measured" rule: a gate whose
   records are not read is never called silent. Ran: `cargo test -p athena-core gate_counts`. Not measured: the
   live count per rule over the real records.
+
+## D210 · The drain's pid file keeps the limits it started with, so the notice for a dead drain names the exact resume command
+
+- **Status:** accepted and built. Code: `PidRecord`, `PidGuard::acquire`, `guarded_with`, `resume_notice` in
+  `crates/athena-cli/src/drain.rs`; `display::dead_drain_notice` in `crates/athena-cli/src/display.rs`;
+  `commands::drain` and `start_drain_worker` in `crates/athena-cli/src/commands.rs`.
+- **Case:** The pid file is the drain's custody record, read by every command that asks whether a drain runs. It
+  kept the drain's pid, start marker, build and start time, but not the limits it was started with (budget,
+  target rating, job limit). The notice for a drain that died with jobs interrupted (a reclaimed container, a
+  time-limited launcher) was shown only by `athena status` and `athena drain-status`, and could only say
+  "run `athena drain`", with no budget. `athena drain` itself, the command that resumes the jobs, said nothing
+  about what it found.
+- **Decision:** `PidRecord` gains `budget_usd`, `target_rating` and `max_jobs`, each an `Option` with
+  `#[serde(default)]`, so a file written by an older build still parses (a dead drain, not an unreadable file).
+  `guarded_with` stores the limits when the drain takes the pid file. The notice reads them from the file of the
+  gone drain and prints `athena drain --budget B --rating-threshold R --job-limit N`, or plain `athena drain`
+  when the file has none. `athena drain` prints the same jobs with "this drain retries them now" after the
+  refusals of `refuse_start` (outdated build, live drain) and before it hands the work to the worker, so a refused
+  start prints no such line. No refusal rule is added: expected share of past accepted readings refused, 0%.
+- **Alternatives:**
+  - (a) A supervisor that relaunches the drain at boot: rejected here, a new always-on process.
+  - (b) Show the notice from more commands only: rejected, it still could not name the command.
+  - (c) Store the limits in a second file: rejected, every reader already parses the pid file.
+- **Tradeoff:** The notice suggests the full original budget, because the dead drain's spend is not recorded. A
+  resumed drain can therefore spend more in total than the first limit. The limits are read from a file that a
+  later drain replaces, so only the newest dead drain's limits are shown.
+- **Reversal cost:** Low; remove the three fields and the extra argument. Old files stay readable either way.
+- **Provenance:** Extends the dead-drain notice recorded in CHANGELOG.md for the failure class
+  untracked-long-run-killed-by-container-reclaim; no link in `docs/decision-links.toml`. Request: retry of job
+  20261219-000605-17nx. Ran: `cargo test -p athena-cli --test drain dead_drain`,
+  `cargo test -p athena-cli --lib dead_drain_notice` and `cargo test -p athena-cli --test detach a_second_drain`.

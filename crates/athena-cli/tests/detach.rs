@@ -1294,6 +1294,9 @@ fn a_second_drain_is_refused_while_one_is_live() {
         started: RealProcs.start_marker(own).expect("this process is alive"),
         build: "athena 0.0.0 (commit abcdef123456)".into(),
         at: "2026-12-17T00:00:00Z".into(),
+        budget_usd: None,
+        target_rating: None,
+        max_jobs: None,
     };
     drain::write_record(&state, &record).unwrap();
     let before = std::fs::read_to_string(drain::pid_file(&state)).unwrap();
@@ -1310,6 +1313,10 @@ fn a_second_drain_is_refused_while_one_is_live() {
             "{args:?}\n{stderr}"
         );
         assert!(!stdout.contains("worker pid"), "{stdout}");
+        assert!(
+            !stderr.contains("retries them now"),
+            "a refused start retries nothing: {stderr}"
+        );
         assert!(!drain::log_file(&state).exists(), "nothing was spawned");
         assert_eq!(
             std::fs::read_to_string(drain::pid_file(&state)).unwrap(),

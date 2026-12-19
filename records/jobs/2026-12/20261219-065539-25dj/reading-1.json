@@ -1,0 +1,188 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-065539-25dj",
+  "n": 1,
+  "at": "2026-12-19T08:36:04.114950996Z",
+  "invocation_seq": 2,
+  "base_commit": "547f5f3961ea953abaf17a8473f2ee8540751d5c",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Make Hermes real: mine critic findings for missing context, brief it",
+  "summary": "Reads the owner's question as: build the Hermes context-engineer role's review-round half. A new measure classifies every critic finding (`athena.critique/1`) into context-gap classes and reports findings per round; a short, evidence-cited list of those gaps goes into the reader and planner briefs and into `docs/system-facts.md`. Audience: Sri, who judges whether findings per round fall, and the reader, planner and critic who get the facts.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "A criterion checks the measure's behavior on fixtures, plus the empty-set case, which does not count as success."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criteria run the behavior through cargo test and name the status output."
+    },
+    {
+      "id": "tested",
+      "how": "The criteria require cargo test, clippy and fmt --check to pass."
+    },
+    {
+      "id": "mechanism",
+      "how": "The design doc and a new decision record the call and mark the keyword classifier's limits as prose-only, with figures labeled as the request's."
+    },
+    {
+      "id": "buy-first",
+      "how": "The change reuses existing critique records and the briefs' system-facts path rather than adding a new record type or a store."
+    },
+    {
+      "id": "small",
+      "how": "The change is one measure plus one brief section plus docs, rather than a rebuild of the role."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri asked whether a role examines the context agents get, using review rounds as evidence. The answer is Hermes (D130), part built. The job makes it real by mining critic rounds, briefing agents and measuring findings per round. The audience is Sri, who judges the answer, and the agents who read the briefs.",
+    "Code survey: read crates/athena-data/src/records/plan.rs (`Critique` holds `round`, `findings: Vec<Finding>`, `final_verdict`; `JobPlan` holds rounds); crates/athena-core/src/status/planning.rs (`first_round_accepted`, `PlanningCost`, the keep rule, which already reads `job.critiques`); crates/athena-core/src/introspect.rs lines 1339-1350 (the post-mortem question and its fixed outcomes, asked only after rejected, failed or stopped jobs); crates/athena-data/src/records/introspection.rs line 125 (the outcome list); crates/athena-context/src/briefs.rs (`system_facts_section`, `SYSTEM_FACTS` via include_str!, `history_section`) and briefs/planner.rs (`planner_brief`, the rule constants), plus `reader_brief` in briefs/reader.rs. The entry point is `athena status` assembling `Records`. The new measure reads existing critique records, so it adds no record or data file under crates/ and needs no allow-list or `AnyRecord` change. Findings are measured directly from `Critique.findings`, not through a stand-in such as keep-rule counts. I did not open crates/athena-core/src/status.rs, so the `mod context_gaps;` hook and its printing site are assumed by analogy with `planning`.",
+    "Existing code: extends crates/athena-core/src/status/planning.rs's pattern (per-job critiques, `PlanningGroup`), crates/athena-core/src/context_load.rs (a status line with a MIN_CLASS_JOBS floor), crates/athena-context/src/briefs.rs (`system_facts_section`, `SYSTEM_FACTS`) and docs/design/context-engineer.md sections 5.1, 6 and 7. Reuses them and creates none of them.",
+    "Classification is deterministic keyword matching over finding text, with classes: missing-dependent or file, landing-or-branch belief, unreachable-state test, unproven root cause, other. The request itself called this a rough keyword sort, so the report says counts are approximate and shows `other` openly. A model-read classifier is out of scope; the doc names it as a later step through Jev, in shadow.",
+    "Measurement: the baseline is findings per critique round, from all critiques before the lessons landed. The after figure is computed from critiques of jobs dispatched after the change; the cutover is a constant date taken from the landing commit, not from records. The line is a trend, not a gate. No landed-share claim is made, and no expected range is invented. This is not a records-measure of throughput, keep rule or landing time, so no real-records range from an independent source is required, but the doc states that the December counts come from the request.",
+    "Lessons reach the reader and planner through brief builders. Briefs sit outside the prompt budgets (system-facts.md line 18), so the reader prompt (2 tokens left) and the planner prompt (12 left) are untouched; no file under crates/*/prompts/ changes. The lessons text is a fixed constant with sources, curated from the classes, not generated live from records, because the briefs crate has no records access.",
+    "The post-mortem question already built (introspect.rs) is left as is. Feeding review-round findings into it as a new trigger is not done; the review-round measure replaces that need for now.",
+    "Producer model: the default, because the change needs judgment about the classification rules and the brief text."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A unit test in crates/athena-core/src/status/context_gaps.rs builds fixture `Critique` records. They include a finding that says a dependents list omits a caller, one about landing or branch behavior, one about a test that proves the fix only in an unreachable state, and one unrelated finding. The test asserts each lands in its own gap class, the unrelated one in `other`, and findings per round is computed. Evidence: `cargo test -p athena-core context_gaps`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The measure prints through `athena status` as a context-gaps line. It shows the finding count per class, the count of critique rounds, findings per round, and a split before and after the date the lessons first reached the briefs. It prints nothing when there are no critiques, and it never reports 'no gaps' for an empty set. A test over fixture records in athena-core or athena-cli checks both the printed line and the empty case. Evidence: `cargo test -p athena-core` and `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The planner brief (`planner_brief` in crates/athena-context/src/briefs/planner.rs) and the reader brief (`reader_brief` in crates/athena-context/src/briefs/reader.rs) each contain the context-gaps lessons section. A test in crates/athena-context/src/briefs.rs asserts the section appears in both, that each lesson cites its source class, and that the section stays under a stated byte cap. The critic brief is unchanged apart from the shared system facts. Evidence: `cargo test -p athena-context`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "docs/system-facts.md gains lines for the top recurring gaps: every file a changed function's callers and readers need is listed as a dependent; how landing and branches behave, each citing a source; tests must exercise a state production can reach; a root cause must be shown by evidence. The budget lines stay exact, so `system_facts_budgets_match_computed` in crates/athena-cli/tests/budgets.rs passes with no budget raised and no prompt file over its budget.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/design/context-engineer.md records that the review-round half of the role is built and says how the measure works: the class list, the keyword rules and their known false-match rate, and the December figures from the request. Those figures are labeled as stated by the request, not measured here. The change adds a new appended decision in docs/decisions.md with a Provenance bullet that amends D130, and does not edit an earlier entry.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md records the change. The change touches only the deliverables listed; it changes no athena.toml, defaults.toml or workflow file, and no prompt file under crates/*/prompts/.",
+      "kind": "content"
+    },
+    {
+      "text": "Whole-workspace gates pass on the final tree: `cargo test`, `cargo clippy` and `cargo fmt --check`, as recorded by Athena's checks.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/status/context_gaps.rs",
+      "action": "create",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-context/src/briefs/planner.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "docs/design/context-engineer.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Splitting gh.rs or produce_and_verify, the size report, the doc index and the other build jobs 1-3, 5 and 6 of context-engineer.md.",
+    "Changing the introspection post-mortem question, its triggers or its record schema.",
+    "A model-read classifier for findings, or any gate that refuses a plan.",
+    "Editing prompt files under crates/*/prompts/ or any prompt budget.",
+    "Changing athena.toml, defaults.toml, workflows, or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 1.2,
+        "p50": 3.2,
+        "p90": 9.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 7500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6877897990726429,
+      "p_user_intervenes": 0.09113573407202216,
+      "cost_usd": {
+        "p10": 0.5591729794694095,
+        "p50": 1.6272965,
+        "p90": 7.619508547464745
+      },
+      "wall_time_s": {
+        "p10": 614.3319181962017,
+        "p50": 2314.132037108916,
+        "p90": 5137.424311059108
+      }
+    }
+  },
+  "departures": "Higher than the reference: a new status module, brief changes in three crates and a design doc and decision, on a job that Athena treats as hard.",
+  "hard_reason": "It changes how jobs are planned (planner and reader brief content) and adds a measure that judges planning rounds, so a mistake would be hard to see.",
+  "producer_effort": "high"
+}

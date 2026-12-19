@@ -2392,6 +2392,9 @@ fn a_fresh_drain_and_a_stale_carry_start_at_zero() {
         started: drain::RealProcs.start_marker(me).unwrap(),
         build: "athena test".into(),
         at: "2026-10-27T00:00:00Z".into(),
+        budget_usd: None,
+        target_rating: None,
+        max_jobs: None,
     };
     drain::write_record(root.path(), &record).unwrap();
     drain::store_carry(root.path(), &earlier_pass()).unwrap();
@@ -6633,6 +6636,10 @@ fn a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried() {
 }
 
 fn write_pid(athena: &Athena, pid: u32, started: &str) {
+    write_pid_with(athena, pid, started, None);
+}
+
+fn write_pid_with(athena: &Athena, pid: u32, started: &str, limits: Option<drain::Limits>) {
     drain::write_record(
         athena.state.root(),
         &drain::PidRecord {
@@ -6640,9 +6647,100 @@ fn write_pid(athena: &Athena, pid: u32, started: &str) {
             started: started.into(),
             build: "test build".into(),
             at: "2026-01-01T00:00:00Z".into(),
+            budget_usd: limits.map(|l| l.budget_usd),
+            target_rating: limits.map(|l| l.target_rating),
+            max_jobs: limits.map(|l| l.max_jobs),
         },
     )
     .unwrap();
+}
+
+#[test]
+fn the_dead_drain_notice_names_the_job_and_the_exact_resume_command_with_the_recorded_limits() {
+    use std::sync::atomic::AtomicBool;
+    let fx = Fixture::new();
+    let athena = fx.athena(killing_producer(Arc::new(AtomicBool::new(true))));
+    let (cli, _) = athena.queue(FIRST).unwrap();
+    let cli = cli.as_str().to_string();
+    interrupt(&fx, &athena, &cli);
+    let limits = drain::Limits {
+        budget_usd: 12.5,
+        target_rating: 4,
+        max_jobs: 7,
+    };
+    write_pid_with(&athena, 4_000_000_000, "gone", Some(limits));
+    let notice = drain::dead_drain_notice(&athena, &drain::RealProcs)
+        .unwrap()
+        .expect("a notice for a dead drain with an interrupted job");
+    assert!(notice.contains(&cli), "{notice}");
+    assert!(
+        notice.contains("`athena drain --budget 12.5 --rating-threshold 4 --job-limit 7`"),
+        "{notice}"
+    );
+    // Started over the dead drain, `athena drain` says it retries the same jobs now, and not how to resume.
+    let starting = drain::resume_notice(&athena, &drain::RealProcs)
+        .unwrap()
+        .expect("a notice at the start of a drain over a dead one");
+    assert!(starting.contains(&cli), "{starting}");
+    assert!(starting.contains("retries them now"), "{starting}");
+    assert!(!starting.contains("resume them with"), "{starting}");
+    assert!(!notice.contains("retries them now"), "{notice}");
+}
+
+#[test]
+fn a_drain_over_a_live_drain_or_without_interrupted_jobs_prints_no_retries_them_now_line() {
+    use std::sync::atomic::AtomicBool;
+    let fx = Fixture::new();
+    let athena = fx.athena(killing_producer(Arc::new(AtomicBool::new(true))));
+    write_pid(&athena, 4_000_000_000, "gone");
+    assert_eq!(
+        drain::resume_notice(&athena, &drain::RealProcs).unwrap(),
+        None
+    );
+    let (cli, _) = athena.queue(FIRST).unwrap();
+    interrupt(&fx, &athena, cli.as_str());
+    let me = std::process::id();
+    let marker = drain::Procs::start_marker(&drain::RealProcs, me).expect("own marker");
+    write_pid(&athena, me, &marker);
+    assert_eq!(
+        drain::resume_notice(&athena, &drain::RealProcs).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn the_pid_file_holds_the_limits_and_an_old_file_without_them_is_a_dead_drain_not_unreadable() {
+    let root = tempfile::tempdir().unwrap();
+    let me = std::process::id();
+    let limits = drain::Limits {
+        budget_usd: 3.0,
+        target_rating: 5,
+        max_jobs: 9,
+    };
+    let (guard, _) = drain::PidGuard::acquire(
+        root.path(),
+        &drain::RealProcs,
+        me,
+        "athena test",
+        Some(&limits),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(drain::pid_file(root.path())).unwrap();
+    let record: drain::PidRecord = serde_json::from_str(&text).unwrap();
+    assert_eq!(record.budget_usd, Some(3.0), "{text}");
+    assert_eq!(record.target_rating, Some(5), "{text}");
+    assert_eq!(record.max_jobs, Some(9), "{text}");
+    drop(guard);
+
+    std::fs::write(
+        drain::pid_file(root.path()),
+        r#"{"pid": 4000000000, "started": "1", "build": "athena 0.1.0", "at": "2026-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        drain::drain_state(root.path(), &drain::RealProcs),
+        drain::DrainState::NotRunning(drain::NotRunning::Dead(4_000_000_000))
+    );
 }
 
 #[test]
@@ -6659,6 +6757,7 @@ fn a_dead_drain_with_an_interrupted_job_says_so_and_names_athena_drain_to_resume
         .expect("a notice for a dead drain with an interrupted job");
     assert!(notice.contains("the drain is not running"), "{notice}");
     assert!(notice.contains(&cli), "{notice}");
+    // A pid file with no limits (an older build's) falls back to the plain command.
     assert!(notice.contains("`athena drain`"), "{notice}");
 }
 
