@@ -1,0 +1,289 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261219-053402-nw76",
+  "round": 1,
+  "at": "2026-12-19T12:05:52.269980827Z",
+  "invocation_seq": 3,
+  "approach": "Add the missing check at the point of continuing, not another per-landing flag. Today a rebuild happens only when `Drain::land` sets `rebuild_due` from the job candidate's recorded paths (drain.rs:2150-2154), and only `finish(ItemEnd::Landed)` calls `rebuild_if_due` (drain.rs:3235). `RealSteps::land_with` builds that path list from the records and falls back to an empty list when they cannot be read (5084-5095). In that case no rebuild is due, and nothing compares the installed build with HEAD before `follow_restart` re-execs (3944-3957). I could not find in code the exact path of the 9:15pm incident, so the fix covers every way the flag can miss, not one of them. (1) Add `Steps::build_stale(&self) -> Option<String>` with default `None`. `RealSteps` implements it through one shared free function that `RealLifecycle::installed_stale` (4981-4992) also calls. That function runs the installed binary's `--version`, reads the commit with `commit_in_version`, and calls `athena_core::status::stale_build_line`. It returns `None` when the checkout has no `setup.sh`, the same condition under which `run_setup` builds nothing (4301-4305). (2) `Drain::rebuild_if_due` rebuilds when the flag is set or `steps.build_stale()` is `Some`. It goes through a new `rebuild_current` that calls `Steps::rebuild` at most twice. After each `Installed` it asks `build_stale()` again. Still behind after the second rebuild ends the run with `Stop::RebuildFailed` and a `rebuild_output` that names the stale line. A rebuild `Err` ends it at once as today, with no retry, because a compile error repeats. (3) In `drain_with`, after the end sweeps and before the report takes the state lock (drain.rs:3844), when `st.stop == Some(Stop::Rebuilt)` run the same check and rebuild under the landing lock. That is the last look before `follow_restart`; it covers concurrent workers, sweep landings, and a landing by another process. The start check, `BUILD_PATHS`, the `stale_build_line` text, `setup.sh` and config are untouched. No new record, config key or stop reason is added. Revision note (round 2): the only finding was that criterion 6's demonstration had no `fails_without`. It now names what fails without the behavior (the criteria 1-3 tests go red on a tree with the new tests and the old `rebuild_if_due`; fmt and clippy go red on unformatted code, a never-read new test-stub field, or an unused default-method argument), and every demonstration command is now one whole simple command. The design is otherwise unchanged.",
+  "decisions": [
+    {
+      "choice": "Check the installed build against HEAD with the existing `stale_build_line` at three points: after every landing's finish, inside the rebuild retry, and once before the restart is built.",
+      "reason": "The start check that refused the run is `athena.stale_build()` = `stale_build_line(build commit, HEAD)` (status.rs:1140; commands.rs:392). Running that same test just before the exec makes the refusal impossible by construction, whatever path left the build behind. It removes the dependence on `changed`, which `land_with` empties when records are unreadable (drain.rs:5084-5095), and on `rebuild_due`, which is set only in `Drain::land` (2154).",
+      "rejected": [
+        {
+          "option": "Only fix the one landing path that skipped the flag.",
+          "why": "I could not identify it from code, and the user default root-cause says check the installed build against HEAD before continuing. A path-by-path fix leaves the next unflagged path (sweep, another process's landing, empty `changed`) open."
+        },
+        {
+          "option": "Check only in `follow_restart`.",
+          "why": "`follow_restart` (drain.rs:3944) takes a finished `Report` and has no `Steps`, so it could not rebuild; it would have to fail the run. The check belongs in `drain_with`, which has `steps` and the landing lock."
+        },
+        {
+          "option": "Add a second staleness rule or copy BUILD_PATHS into the drain.",
+          "why": "Out of scope and forbidden by criterion 4; two rules drift. `stale_build_line` is reused."
+        }
+      ]
+    },
+    {
+      "choice": "Add `Steps::build_stale` with a default of `None`, rather than passing a `Lifecycle` into the drain.",
+      "reason": "`Steps` already owns `rebuild()` (drain.rs:779) and the loop already calls the world only through it, so tests stub it. A defaulted method leaves the other `Steps` impls compiling unchanged (tests/drain.rs:1910, 7345, 8271, 9351, 9876, 10548; drain.rs:5893, 5963, 6085, 6172, 6284, 7406, 8005, 9126, 9464). `Lifecycle` (drain.rs:4792-4794) is the drain-restart command's trait and `Drain` holds no `Lifecycle`.",
+      "rejected": [
+        {
+          "option": "Give `Drain` a `Lifecycle`.",
+          "why": "Adds a second world to every constructor (`Drain::new`, `drain`, `drain_concurrent`, `drain_with`) and every test, for one method that `Steps` can carry."
+        },
+        {
+          "option": "Make `build_stale` a required method.",
+          "why": "Breaks every stub in the tests and in the drain.rs unit tests for no gain."
+        }
+      ]
+    },
+    {
+      "choice": "At most two `Steps::rebuild` calls per check: a second only when the first returned `Installed` and the installed build is still behind. A rebuild `Err` stops at once.",
+      "reason": "Matches thrash-stop (the same item failing twice stops the loop) and `restart` (drain.rs:4863-4876), which also rebuilds once more when the installed build is behind and then refuses. A compile failure repeats, so retrying it only spends time. The extra rebuild covers a landing that moved HEAD during the first build: landings are held out of the build by the landing lock (3207), but a landing by another process or the lag of a mirror is not.",
+      "rejected": [
+        {
+          "option": "Loop until fresh.",
+          "why": "Unbounded; it could rebuild forever against a build that never matches HEAD."
+        },
+        {
+          "option": "Retry a failed build once too.",
+          "why": "The existing test `a_failed_rebuild_stops_the_drain_as_rebuild_failed_with_the_build_output` expects one rebuild (tests/drain.rs:2153-2166), and a retry of a deterministic error gains nothing."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed stage (`rebuild_current`, `rebuild_if_due` and the final gate in `drain_with`), one line per exit.",
+      "reason": "(1) Flag set or build stale, rebuild `Installed`, `build_stale()` None: `rebuild_if_due` returns `Some(true)`; `finish` (drain.rs:3259-3261) sets `Stop::Rebuilt`; `drain_with` (3872-3887) builds `Report::restart`; `run_pass`/`follow_restart` (4057-4062, 3944-3957) re-exec. (2) `Installed` but still stale on the first try: log line, second `Steps::rebuild`, then exit (1) or (3). (3) Still stale after the second rebuild: `st.stop = Some(RebuildFailed)` and `rebuild_output` holds the stale line (same fields as 3223-3224); `rebuild_if_due` returns None so `finish` returns without rating (3235-3237); `drain_with` keeps the stop (3864-3866 skips `RebuildFailed`), `restart` stays None (3872 needs `Rebuilt`); `display.rs:845` prints the output; `follow_restart` returns the report as it is (3949-3951). (4) `Steps::rebuild` returns Err: unchanged, one call, `RebuildFailed` with the build output, read as in (3). (5) `Rebuild::NotApplicable` (no setup.sh): `Some(false)`, the run goes on as today, same as 3219. (6) No flag and `build_stale()` None (every stub, and any current real build): returns `Some(false)` before any rebuild; `finish` as today. (7) Final gate, stop is `Rebuilt` and build stale: runs `rebuild_current`; a good result leaves `Rebuilt`, a failure replaces it with `RebuildFailed` as (3); the existing checks at 3875-3881 (stop requested, job limit, budget) still decide whether to restart. (8) Final gate with any other stop: not run, nothing restarts. (9) Interrupt: `Steps::stop_requested` does not cancel a rebuild in progress, as today; it is read at 3875 and wins over the restart. (10) Hold: no exit holds; `sweep_blocked` (2200) already treats both rebuild stops as ending the sweep, and a concurrent worker waits only on the landing mutex (3207), as today.",
+      "rejected": [
+        {
+          "option": "Leave the new stale-then-failed exit as a separate new stop reason.",
+          "why": "`Stop::RebuildFailed` already means 'the build the run needs was not installed' (drain.rs:1244); a new stop would need new readers in display.rs, main.rs help and `sweep_blocked` for no new meaning."
+        }
+      ]
+    },
+    {
+      "choice": "`RealSteps::build_stale` returns None when the checkout has no `setup.sh`.",
+      "reason": "`run_setup` returns `NotApplicable` for such a checkout (drain.rs:4301-4305), so a stale line there could never be acted on. It also keeps the integration tests that drive `RealSteps` against throwaway repositories from starting the machine's installed binary after every landing.",
+      "rejected": [
+        {
+          "option": "Always run the installed binary's `--version`.",
+          "why": "Spawns a process in every `RealSteps` landing test and reads a binary that has nothing to do with the fixture repository."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 6 is demonstrated by the three recorded checks run as separate whole commands on the final tree, each with a named way it goes red; the tests of criteria 1-3 are what make `cargo test --locked` fail without the fix.",
+      "reason": "Answers the round-1 finding (criterion 6 had no `fails_without`). `cargo test --locked` is a behavior check only because the new tests fail on the old `rebuild_if_due`; clippy with `-D warnings` is red on a new stub field that is never read or on an unused default-method argument; fmt is red on any unformatted line. A verifier can show the test half by running `cargo test -p athena-cli --test drain` with the new tests present and the `rebuild_if_due` body reverted to the flag-only form.",
+      "rejected": [
+        {
+          "option": "Chain fmt, clippy and test with `&&` in one demonstration command.",
+          "why": "The verifier may run only whole simple commands; a chained line is not one, and one exit code would hide which check failed."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Steps::build_stale` (default None); a shared `installed_build_stale` used by `RealLifecycle::installed_stale` and `RealSteps::build_stale` (None with no setup.sh); `Drain::rebuild_current` (at most two `Steps::rebuild` calls, `RebuildFailed` with the stale line when still behind); `rebuild_if_due` triggers on the flag or a stale installed build; a final gate in `drain_with` before the report when the stop is `Rebuilt`; reword the module-doc bullet (lines 215-223) to state the guarantee.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add Stub fields (`behind`, `hidden_code`, `stale_rebuilds`, `unmerged`, `moves_head_on_rate`) with their `build_stale`/`unmerged` impls; add `head`, `built`, `hidden_code` to the parallel `Shared` with `land`, `rebuild` and `build_stale`; add the new tests named in the demonstrations.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Doc comment of `stale_build_line` names the drain's pre-restart check as one more caller. No code or `BUILD_PATHS` change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D210 after D209 in the D208 form, with `Amends D140 in prose only` and a Provenance bullet. Edit no existing entry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add one `[[link]]` older D140, newer D210, status amended, with a one-line comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One new bullet at the top of `### Changed` under [Unreleased]: the failure, the root cause, the fix, its limits, and the tests; no existing line edited.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read drain.rs around `Steps::rebuild` (776-781), `rebuild_if_due` (3201-3228), `finish` (3232-3262), the report code in `drain_with` (3840-3888), `RealLifecycle::installed_stale` (4981-4992) and `RealSteps::rebuild` (5703). Confirm line numbers have not moved (I confirmed them in this plan round).",
+    "Add `fn build_stale(&self) -> Option<String> { None }` to `Steps`, documented as the stale-build line when the installed build is behind the checkout, asked after a landing and before a restart. Add one free function `installed_build_stale(athena: &Athena) -> Option<String>` that returns None without `setup.sh` in `athena.git.dir()`, else holds the body of today's `RealLifecycle::installed_stale`; make `RealLifecycle::installed_stale` and `RealSteps::build_stale` both call it. No new copy of BUILD_PATHS or of the stale text.",
+    "Add `const REBUILDS: u32 = 2` and `Drain::rebuild_current(&self) -> Option<bool>` (caller holds the landing lock): loop at most `REBUILDS` times; `Ok(Installed)` then `steps.build_stale()`: None gives `Some(true)`, Some on the first try prints a line and loops, Some on the last try sets `rebuild_output` to a text that names the count and the stale line and `stop = Some(Stop::RebuildFailed)` and returns None; `Ok(NotApplicable)` returns `Some(false)`; `Err(output)` keeps today's lines and stop and returns None at once. Keep the existing 'rebuilding and installing it (setup.sh)' and 'rebuilt and installed' lines.",
+    "Change `rebuild_if_due` to take the flag, and return `Some(false)` only when the flag was clear and `steps.build_stale()` is None; otherwise call `rebuild_current`. Add the final gate in `drain_with` just before `let mut st = d.st();` (3844): when `d.st().stop == Some(Stop::Rebuilt)`, take the landing lock and, if `steps.build_stale()` is Some, call `rebuild_current`; a None result has already set `RebuildFailed`. Reword the module-doc bullet at 215-223 to state the guarantee.",
+    "In tests/drain.rs add to `Stub`: `behind: Cell<bool>`, `hidden_code: Vec<&'static str>`, `stale_rebuilds: Cell<u32>`, `unmerged: Vec<&'static str>`, `moves_head_on_rate: bool`. `land` sets `behind` for `unrelated` and `hidden_code` jobs only when `rebuild.is_some()`, and reports no build path for `hidden_code`. `rebuild` Ok decrements `stale_rebuilds` while it is above 0 and leaves `behind` set, else clears `behind` and sets build `new`. `build_stale()` returns Some(\"stale build: the installed binary is behind the checkout\") while `behind`. `unmerged()` returns the listed jobs. In `mod parallel` add `head`, `built`, `hidden_code` to `Shared` with its `land`, `rebuild` and `build_stale`.",
+    "Write the tests: `a_rebuild_that_leaves_the_installed_build_behind_is_rebuilt_before_the_restart`, `a_landing_that_hides_its_code_change_still_gets_a_rebuild`, `two_code_landings_in_one_pass_end_with_the_installed_build_at_the_last_head` (parallel), `a_swept_landing_that_changes_build_paths_is_rebuilt_before_the_restart` (both the reported and the hidden case), `a_rebuild_that_stays_behind_ends_the_run_as_rebuild_failed_after_two_rebuilds`, `the_last_look_before_a_restart_rebuilds_when_the_head_moved`, `a_checkout_with_no_setup_script_is_never_stale`. Run each once against the old `rebuild_if_due` body (change nothing but the `build_stale` default) to confirm criteria 1-3 fail without the fix, then restore.",
+    "Add a doc line to `stale_build_line` in status.rs. Append D210 to docs/decisions.md (Status, Case with the incident and the queue's $50.94 left, Decision, Alternatives including the three rejected designs, Tradeoff, Reversal cost, Provenance with the files read and the tests run, noting the exact incident path was not found in code). Add the D140 to D210 link. Add the CHANGELOG bullet at the top of `### Changed`.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, each as its own command, and Grep drain.rs for `BUILD_PATHS` and `stale build` to confirm no second copy."
+  ],
+  "risks": [
+    {
+      "risk": "I could not find from code the exact path that skipped the rebuild in the incident (9:15pm). Candidates I read: an empty `changed` from `land_with` when records or the candidate cannot be read (drain.rs:5084-5095); a landing by another process after the rebuild; a rebuild that installed a build behind HEAD. The producer cannot reproduce it from the code alone either.",
+      "mitigation": "The check compares the installed build with HEAD directly, so it covers any of those paths; the tests model each by the stub's `hidden_code`, `stale_rebuilds` and head-move fields. The decision text says the exact incident path is not shown and names these three paths."
+    },
+    {
+      "risk": "After a successful `setup.sh` the installed binary's `--version` might still name an older commit (a dirty tree or a cache-restored build), so the new check would see 'stale' after every rebuild and end runs as `RebuildFailed` where they used to continue.",
+      "mitigation": "`restart` already relies on the same installed-version check after a rebuild (drain.rs:4863-4876) and `commit_in_version` ignores the `dirty` flag (4953-4957). The retry is bounded at two rebuilds and the failure names the stale line. The producer must keep the stale-line text in `rebuild_output`."
+    },
+    {
+      "risk": "Extra cost: one `athena --version` process and one `git diff` after every landing.",
+      "mitigation": "Run only after a landing inside the landing lock, and only when the checkout has a setup.sh; not measured, estimated at well under a second against a job that runs minutes."
+    },
+    {
+      "risk": "The final gate takes the landing lock after workers have joined; taking `st` at the same time would deadlock (`let mut st = d.st()` at drain.rs:3844 is held to the end of the report).",
+      "mitigation": "The plan puts the gate before line 3844 and reads `d.st().stop` in a short scope; the parallel-module two-landing test shows no hang."
+    },
+    {
+      "risk": "Adding D210 might disturb counted or enumerated decision ids in other tests or in docs/spec.toml.",
+      "mitigation": "The producer Greps for `D209` and `D210` before writing and runs `cargo test --locked` (the check test); D209 is the current last id (decisions.md:6536)."
+    },
+    {
+      "risk": "A new `Stub` or `Shared` test field that no production-facing test reads would fail `cargo clippy --all-targets -- -D warnings` (criterion 6) as dead code.",
+      "mitigation": "Add each field only with the test that reads it (step 5 and 6 together); run clippy on the final tree."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "rebuild_if_due now also rebuilds when `Steps::build_stale()` is Some",
+      "dependent": "`Drain::finish` and `Drain::rebuild_if_due` (crates/athena-cli/src/drain.rs:3206, 3235), reached from `attempts` -> `ItemEnd::Landed` (2485), the unmerged sweep (2336), and the serial and concurrent workers",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain: the existing `a_landing_that_changes_athenas_code_rebuilds_once_and_the_next_item_runs_under_the_new_build` (2092), `a_landing_that_changes_only_docs_or_records_rebuilds_nothing_and_the_run_goes_on` (2132), `a_failed_rebuild_stops_the_drain_as_rebuild_failed_with_the_build_output` (2153), `a_rebuilt_run_with_no_job_limit_left_or_a_stop_asked_for_does_not_restart` (2179), and the new tests. In every existing stub `build_stale` stays at its default None, so the extra call changes nothing.",
+      "reason": null
+    },
+    {
+      "name": "New defaulted trait method `Steps::build_stale`",
+      "dependent": "Every `impl Steps`: tests/drain.rs:130, 1910, 7345, 8271, 9351, 9876, 10548; drain.rs:5213 (RealSteps), 5893, 5963, 6085, 6172, 6284, 7406, 8005, 9126, 9464",
+      "kind": "code",
+      "test": null,
+      "reason": "The method has a default body returning None, so no implementor needs a change. Only `RealSteps` (new impl) and the test `Stub` and `Shared` (new fields) override it; the other stubs keep today's behavior."
+    },
+    {
+      "name": "Concurrent workers landing and finishing while a rebuild runs",
+      "dependent": "`drain_concurrent` (drain.rs:3631) with `[parallel] max_concurrency` from commands.rs:395-399 into `drain_with`, `Drain::run_serial` and the worker threads; `rebuild_if_due` and the final gate both run under the landing mutex (drain.rs:3207)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain two_code_landings_in_one_pass_end_with_the_installed_build_at_the_last_head, plus the existing parallel tests that already rebuild (tests/drain.rs:10200, 10391, 10411; the `Stop::Rebuilt` assertion at 10398).",
+      "reason": null
+    },
+    {
+      "name": "The installed-build staleness function, now shared with `RealSteps`",
+      "dependent": "`restart` and `RealLifecycle::installed_stale` (drain.rs:4831-4892, 4981-4992), used by `athena drain-restart` (commands.rs:564), and the unit tests `Rec` (drain.rs:7159) and `refuse_start_refuses_a_stale_build_and_any_live_drain_and_writes_nothing` (6970)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib (the drain-restart unit tests using `Rec`) and cargo test -p athena-cli --test drain.",
+      "reason": "`RealLifecycle::installed_stale` keeps its signature and its body moves unchanged into the shared function that it calls; it returns the same values for the same inputs. `refuse_start` and its closure (`athena.stale_build()`, commands.rs:392, 447) are not touched."
+    },
+    {
+      "name": "The 'stale build: run ./setup.sh' refusal",
+      "dependent": "The drain's start check `refuse_start` (drain.rs:4663), `guarded` (commands.rs:388-392) and `Athena::stale_build` (status.rs:1140)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Unchanged in text and in rule (out of scope). The plan only makes the drain run the same test before it exits to a new process, so a restart no longer reaches this refusal. A stale start by a person is still refused, as before. The existing test `status_prints_the_stale_build_line_after_a_crates_change_and_none_after_docs_or_records_changes` (tests/drain.rs:2544) keeps covering the line itself."
+    },
+    {
+      "name": "`Stop::RebuildFailed` now also arises when the installed build is still behind after two rebuilds; `rebuild_output` carries the stale line then (`Stop::Rebuilt` and `Stop::RebuildFailed` readers)",
+      "dependent": "`Drain::sweep_blocked` (drain.rs:2200), `drain_with` (3864-3888), `run_pass`/`follow_restart` (4046-4062), `display::drain` (display.rs:845), the `athena drain --help` text (main.rs:304), `Report::rebuild_output` (drain.rs:1380)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain a_rebuild_that_stays_behind_ends_the_run_as_rebuild_failed_after_two_rebuilds (asserts the printed `stopped     rebuild failed` and the output through `display::drain`).",
+      "reason": "Same stop, same fields and same meaning given in drain.rs:1244 ('the rebuild failed and the run ends with the build output'): the build the run needs was not installed. Every reader above reads only the stop and the output text, and none depends on the output being compiler text."
+    },
+    {
+      "name": "The `rebuild_due` flag stays as the first trigger",
+      "dependent": "`Drain::land` (drain.rs:2137) and `RealSteps::land_with` (5062): the path-based `rebuild_due` flag and the records-based `changed` list",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain only_changes_to_code_and_the_files_that_build_it_touch_the_build",
+      "reason": "Not removed or changed: a flagged landing still rebuilds even when `build_stale()` is None (stubs, or a checkout with no setup.sh). The staleness check is an addition that catches the paths the flag misses, so the existing `touches_build` test (tests/drain.rs:2438-2452) and its callers are unaffected."
+    },
+    {
+      "name": "`BUILD_PATHS` and the CI cache key",
+      "dependent": "The records, the host and CI: records/ allow-list, `athena.toml`, `defaults.toml`, and the `.github/workflows/ci.yml` athena-bin cache key mirrored against `BUILD_PATHS` (crates/athena-core/src/mirrors.rs:62, 544)",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-core mirrors; cargo test -p athena-cli --test mirrors",
+      "reason": "Not changed: status.rs gets only a doc-comment edit to `stale_build_line`, and `mirrors.rs` reads the `pub const BUILD_PATHS` text, which is untouched. No record, config key or CI file changes."
+    },
+    {
+      "name": "A new decision entry D210 and its link",
+      "dependent": "docs/decisions.md and docs/decision-links.toml: the decision-log checks (D187 link resolution; a phrase `Amends D140` needs a link), and `[[governs]] D08` paths",
+      "kind": "rule",
+      "test": "cargo test -p athena-core mirrors; cargo test -p athena-cli --test mirrors; the pre-verifier decision-link check.",
+      "reason": "The entry says `Amends D140 in prose only` and the new `[[link]]` older D140, newer D210, `amended` resolves it. D140 (decisions.md:3637) is not under any `[[governs]]` table, which lists only D08's two files, so no governed-path rule fires. D209 (decisions.md:6536) is the current last id. No existing entry is edited."
+    },
+    {
+      "name": "`stale_build_line` doc comment (the only status.rs change)",
+      "dependent": "crates/athena-core/src/status.rs: `stale_build_line` (status.rs:54) and its one production caller `RealLifecycle::installed_stale` (drain.rs:4991) plus `Athena::stale_build` (status.rs:1140)",
+      "kind": "code",
+      "test": "cargo test -p athena-core; cargo test -p athena-cli --test drain status_prints_the_stale_build_line_after_a_crates_change_and_none_after_docs_or_records_changes",
+      "reason": "Only a doc comment naming the drain's pre-restart check as one more caller; no signature, text or `BUILD_PATHS` change, so every caller returns the same values."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Two new tests in crates/athena-cli/tests/drain.rs. (a) `a_rebuild_that_leaves_the_installed_build_behind_is_rebuilt_before_the_restart`: Stub `unrelated: [\"a\"]` (landing reports crates/athena-cli/src/drain.rs), `rebuild: Some(Ok(()))`, `stale_rebuilds: Cell::new(1)` so the first rebuild installs a build that is still behind HEAD. Drive `drain::run_pass`/`whole_run` (tests/drain.rs:2227) with a restart closure that first plays the start check (`if let Some(line) = stub.build_stale() { bail!(line) }`, standing in for `refuse_start`) and then runs the next pass. (b) `a_landing_that_hides_its_code_change_still_gets_a_rebuild`: Stub `hidden_code: [\"a\"]`: the landing reports only README.md (the empty or unreadable `changed` that `land_with` gives, 5084-5095) but marks the installed build behind; `rebuild: Some(Ok(()))`.",
+      "command": "cargo test -p athena-cli --test drain",
+      "observes": "(a) The pass ends `Stop::Rebuilt` after exactly 2 `rebuild` log entries, the start check finds no stale line, the restarted pass runs item b under build `new`, and the whole run ends `QueueEmpty` with no error. (b) The pass ends `Stop::Rebuilt` with 1 rebuild, `restart` is Some, and the next pass's start check passes.",
+      "fails_without": "Old code: (a) the one rebuild leaves the stub behind and the restart closure's start check fails with the stale line, so `whole_run` returns Err and the test fails; (b) a landing that reports no build path sets no `rebuild_due`, no rebuild is logged, the stop is `QueueEmpty` and `restart` is None, so the assertions on `Stop::Rebuilt` and the logged rebuild fail.",
+      "seam": "Production entry points: `drain::drain` -> `Drain::finish` -> `Drain::rebuild_if_due` -> `rebuild_current`, then `drain::run_pass` and `drain::follow_restart` (drain.rs:3944). Fixture: the existing `Stub` (tests/drain.rs:41, `impl Steps` at 130) injected as `&dyn Steps`. Plan step 1 adds the trait method `Steps::build_stale` and step 5 adds the `Stub` fields `stale_rebuilds`, `hidden_code`, `behind: Cell<bool>` and its `build_stale()`. The decision logic (when to rebuild, how often, when to stop) stays in drain.rs; the stub only reports whether the pretend installed build is behind and what a rebuild leaves behind."
+    },
+    {
+      "criterion": 2,
+      "method": "(a) `two_code_landings_in_one_pass_end_with_the_installed_build_at_the_last_head` in `mod parallel` (tests/drain.rs:9295): extend `Shared` with `head: AtomicUsize`, `built: AtomicUsize` and `hidden_code: Vec<&str>`. A landing of a `build_jobs` or `hidden_code` job adds 1 to `head`; `rebuild` sets `built = head`; `build_stale()` is Some while `head > built`. Run `drain::drain_concurrent` with max_concurrency 2 over items a and b: a is in `build_jobs`, b is in `hidden_code` and its run uses `wait_for: (b, rebuild)` so it lands after a's rebuild. (b) `a_swept_landing_that_changes_build_paths_is_rebuilt_before_the_restart`: add `unmerged: Vec<&str>` to `Stub` with `fn unmerged()` returning them (the `Steps::unmerged` default is empty, drain.rs:758-760), and `queued_work` empty. Case 1: the swept job's landing reports a `crates/` path. Case 2: it is in `hidden_code`. Both with `rebuild: Some(Ok(()))`.",
+      "command": "cargo test -p athena-cli --test drain",
+      "observes": "(a) 2 `rebuild` entries in the log, `report.stop == Stop::Rebuilt`, `restart` is Some, and `head == built == 2` at the end, so the build installed at the restart matches the last landed head. (b) The start sweep lands the swept job, the log shows `land u` then `rebuild`, the report's stop is `Rebuilt`, and `build_stale()` is None; no queued item has started before the rebuild.",
+      "fails_without": "Old code: in (a) b's landing is hidden, so b adds no flag; the pass restarts with `built` 1 and `head` 2, so the assertion `head == built == 2` fails. In (b) case 2 no rebuild runs (stop is `QueueEmpty`), so the `Rebuilt` assertion fails. (b) case 1 passes on old code; it is the regression guard for the sweep path.",
+      "seam": "Production entry points: `drain::drain_concurrent` (drain.rs:3631) and `drain::drain` -> `drain_with` -> `Drain::sweep_unmerged(Sweep::Start)` (3705) -> `Drain::land` -> `Drain::finish` -> `rebuild_if_due`, then the final gate in `drain_with`. Fixtures: `Shared` (exists, tests/drain.rs:9351) and `Stub` (exists, 130), injected as `&(dyn Steps + Sync)` / `&dyn Steps`; plan step 5 adds the fields and the `unmerged()` and `build_stale()` impls. The `landing` mutex and the worker threads are the production ones."
+    },
+    {
+      "criterion": 3,
+      "method": "(a) `a_rebuild_that_stays_behind_ends_the_run_as_rebuild_failed_after_two_rebuilds`: Stub with `unrelated: [\"a\"]`, `rebuild: Some(Ok(()))`, `stale_rebuilds: Cell::new(2)` (both rebuilds leave the installed build behind), driven through `drain::drain` and then `drain::follow_restart` with a closure that panics. (b) `the_last_look_before_a_restart_rebuilds_when_the_head_moved`: a Stub whose `rate()` marks the build behind (the head moved after the rebuild, as a landing by another process does), run through `drain::drain` and `drain::run_pass`; the first check passes and the final gate finds it behind. A variant with `stale_rebuilds` large ends as in (a). The existing `a_failed_rebuild_stops_the_drain_as_rebuild_failed_with_the_build_output` (tests/drain.rs:2153) is kept and still asserts 1 rebuild for a build error.",
+      "command": "cargo test -p athena-cli",
+      "observes": "(a) `report.stop == Stop::RebuildFailed`, `rebuilds(&stub) == 2` (never 3), `report.rebuild_output` contains the stale line, `report.restart` is None, no `rate` entry after the failure, `display::drain` prints `stopped     rebuild failed` and the output, and `follow_restart` does not call the restart closure. (b) 2 rebuilds in all and a `Rebuilt` stop with `restart` Some when the second fixes it; `RebuildFailed` when it does not.",
+      "fails_without": "Old code has no second rebuild and no stale check: (a) one rebuild is logged, the stop is `Rebuilt`, and `follow_restart` calls the closure, so the closure's panic fires and the test fails; (b) the run restarts after one rebuild with the build behind, so the `RebuildFailed` and rebuild-count assertions fail.",
+      "seam": "Production entry points: `Drain::rebuild_if_due` / `rebuild_current`, the final gate in `drain_with`, `follow_restart`. Fixture: the same `Stub` (exists), with the `rebuild`/`build_stale` stub fields added by plan step 5. The two-rebuild bound and the stop are production code in drain.rs; the stub only counts rebuilds and reports behind or not."
+    },
+    {
+      "criterion": 4,
+      "method": "Grep `BUILD_PATHS|stale build` over crates/athena-cli/src/drain.rs and read the diff. Then run the test command, which is new and uses `Fixture::new()` and a `RealSteps` literal as in the existing test at tests/drain.rs:2468-2478 (a repository with no `setup.sh`) and asserts `steps.build_stale()` is None. `RealSteps::build_stale` and `RealLifecycle::installed_stale` both call the one shared function.",
+      "command": "cargo test -p athena-cli --test drain a_checkout_with_no_setup_script_is_never_stale",
+      "observes": "The only `BUILD_PATHS` matches in drain.rs are the existing `pub use` (370), doc links and prose. There is no `[&str; N]` path list and no `format!` of the stale-build text; the production text comes only from `athena_core::status::stale_build_line`. The only `stale build` strings in drain.rs are the existing test fixtures (6853, 7180). `build_stale()` is None for the repository with no `setup.sh`.",
+      "fails_without": "A second copy of the BUILD_PATHS list or of the stale-build text in drain.rs would show as an extra match in the Grep over drain.rs; `build_stale` missing from `RealSteps` fails to compile in the test; a `build_stale` that ran the installed binary for a checkout with no `setup.sh` would not return None and the test would fail.",
+      "seam": "Production entry: `RealSteps::build_stale`, which calls the shared `installed_build_stale` and `stale_build_line`. Fixture: the existing `Fixture` and `RealSteps` literal (exists, tests/drain.rs:2468-2478). A Grep over the diff is the check for the no-second-copy part."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff. docs/decisions.md gains a new final entry `## D210 · ...` after D209 (decisions.md:6536), in the form of D208 (6490: Status, Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance), with `Amends D140 in prose only`. docs/decision-links.toml gains `[[link]] older = \"D140\" newer = \"D210\" status = \"amended\"`. CHANGELOG.md gets one new bullet at the top of `### Changed` under [Unreleased]. The module-doc bullet at drain.rs:215-223 is reworded to state that, before every continue or restart, the installed build is compared with HEAD, rebuilt at most twice, and `RebuildFailed` ends the run if it is still behind. Then Grep `^## D210` in docs/decisions.md and `D140` in docs/decision-links.toml, and run `cargo test -p athena-core mirrors` and `cargo test -p athena-cli --test mirrors`.",
+      "command": "git diff --stat",
+      "observes": "`git diff` shows only added lines in docs/decisions.md and CHANGELOG.md, no edited existing lines; the link resolves (D187's check) and the mirrors tests still pass.",
+      "fails_without": "Not a behavior criterion. Without the change the diff has no new D210 entry, no D140 to D210 link and no CHANGELOG bullet, and the D187 link check fails if prose says `Amends D140` with no link."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks Athena records on the candidate as three separate commands on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` (the command above); then compare with the checks Athena recorded on the same candidate. To show the test check is not vacuous, run `cargo test -p athena-cli --test drain` once with the body of `Drain::rebuild_if_due` reverted to the flag-only form (only that function changed): the tests of criteria 1-3 must fail; restore it and they pass.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0 on the final tree and match Athena's recorded fmt, clippy and test checks for the candidate. With `rebuild_if_due` reverted the new tests fail, each with the message of the missing behavior (stop is `QueueEmpty` where `Rebuilt` is asserted; 1 rebuild logged where 2 are asserted; restart closure reached where it must not be).",
+      "fails_without": "On a tree that has the new tests of criteria 1-3 but the old flag-only `rebuild_if_due` and no final gate, `cargo test --locked` fails in tests/drain.rs: the tests named in criteria 1-3 go red (no second rebuild, no rebuild of a hidden-code landing, restart onto a behind build). `cargo clippy --all-targets --locked -- -D warnings` fails if a new `Stub` field is never read, if the default `build_stale` has an unused argument, or on a needless `&String`; `cargo fmt --all --check` fails on any unformatted new line. So all three exit 0 only when the fix and its tests are both present and tidy.",
+      "seam": "Production entry points: cargo's own fmt, clippy and test runs over the whole workspace, which are the commands in athena.toml's recorded checks (fmt `cargo fmt --all --check`, clippy `cargo clippy --all-targets --locked -- -D warnings`, test `cargo test --locked`). No fixture or double is involved; the fixtures are the new tests of criteria 1-3 (`Stub` and `Shared` in crates/athena-cli/tests/drain.rs, which exist and are extended by plan steps 5 and 6). The only thing injected is the reverted `rebuild_if_due` body for the negative run."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "d20b160c023dfce6ee1b8b9055395aa255b862d707409124ca433ed8a5a502eb"
+}

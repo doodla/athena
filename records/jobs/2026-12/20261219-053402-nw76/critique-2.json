@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-053402-nw76",
+  "round": 2,
+  "at": "2026-12-19T12:21:29.629195774Z",
+  "invocation_seq": 6,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The planned scan test fails on the base and on the final tree, because the production half of drain.rs already has an \"xtask/\" string literal that has nothing to do with BUILD_PATHS.",
+      "evidence": "drain.rs:601 `pub const OUTCOME_PATHS: [&str; 3] = [\"studies/\", \"xtask/\", \".github/workflows/pages.yml\"];` sits before the first `#[cfg(test)]` (5802) and is code, not a comment, so dropping comment lines does not remove it. The plan's test asserts no `\"xtask/\"` literal in that half, so it panics. `cargo test --locked` then fails and criterion 6 cannot be shown. The plan's claim that 'the only BUILD_PATHS text in the production half is the pub use and doc links' is true, but the assertion is broader than that claim. Fix: Narrow the scan to what would really be a second copy of the rule. For example, assert there is no literal `\"Cargo.lock\"` and no `\"crates/\"`, no array literal that holds both `\"crates/\"` and `\"xtask/\"`, no `stale build` text, and exactly one `stale_build_line(` call. Alternatively, exempt the `OUTCOME_PATHS` line by name. Run the scan once on the base tree to confirm it passes there.",
+      "location": "Decision 11 / Demonstration for criterion 4 / Step 4 (scan test `the_production_half_of_drain_rs_holds_no_second_copy_of_the_stale_build_rule`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The reading asked the producer to reproduce the path that skipped the rebuild first. The plan has no reproduction step. If the incident was the 'rebuild installs a binary naming an old commit' case, the fix only turns the stale restart into a RebuildFailed stop, and the queue still ends with budget left.",
+      "evidence": "The reading says: 'I did not find the exact path that skipped the rebuild, so the producer must reproduce it first.' Plan step 1 only re-reads code. Risk 2 names the case where setup.sh succeeds but `--version` still names an older commit. For that case the new check ends the run as RebuildFailed after two builds (Decision 4), which does not meet the request's 'so it never stops itself' for that cause. The producer snapshot has no records or drain log (system facts), so a log-based reproduction is not possible inside the job. Fix: Say in D210 and the changelog that for the risk-2 cause the queue still stops, now with a RebuildFailed message and build output, and that this is the bounded outcome. Name the drain log of the 19 December run as the evidence a person should check to tell the candidate causes apart.",
+      "location": "Approach / Risks (first two) / Step 1",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The last look can run a build for a run that drain_with will report as NeedsReinstall anyway.",
+      "evidence": "drain.rs:3864-3868 turns any stop other than RebuildFailed into NeedsReinstall when `unreadable_config` is set. The last look checks only that the stop is `Rebuilt` and no stop was asked for, so it may rebuild with no restart to follow. The job-limit and budget cases at 3877-3880 are accepted in the plan, but this one is not named. Fix: Skip the last look when `st.unreadable_config` is Some, or name the case in Decision 6 as accepted.",
+      "location": "Decision 6 / Step 3 (`last_look_before_restart`)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The approach says 'Round 3 answers', but this is round 2.",
+      "evidence": "The approach text reads 'Round 3 answers: the real `installed_build_stale` ...' while the brief marks this plan as round 2. Fix: Relabel it as the answers to round 1.",
+      "location": "Approach, last sentences",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-2 plan fixes the fault where the drain decides to continue. It runs the start check's own predicate (`stale_build_line`, status.rs:54) on the installed binary after every landing, after each rebuild, and once more before a restart. It bounds rebuilds at two and reuses `Stop::RebuildFailed`. Every round-1 finding is resolved. The major one (the real check was untested) is now covered by a direct test of `installed_build_stale` with a fake binary, and by a child test that re-execs the test binary with ATHENA_HOME set. That pattern exists at tests/live.rs:28, and the run_setup (drain.rs:4301-4321) and commit_in_version (4953) code the child test relies on behave as the plan assumes. Negative runs N1-N3 are defined per mechanism. D210 uses 'Amends D140'. The dirty-tree effect is named, and the other RealSteps call sites are listed. I checked the named functions and lines in the snapshot (rebuild_if_due 3206, finish 3232-3261, Drain::land 2137-2158, drain_with 3840-3888, RealLifecycle::installed_stale 4981-4992, Unmerged 682-689, Shared::wait_for 9327/9410) and they match. One new defect blocks acceptance. The criterion-4 scan test (Decision 11, changed in this round) forbids an \"xtask/\" string literal in the production half of drain.rs, but `OUTCOME_PATHS` at drain.rs:601 already holds one. That test would fail on a correct tree and break criterion 6. The other findings are minor or nits."
+}

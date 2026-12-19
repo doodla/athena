@@ -50,7 +50,9 @@ pub fn touches_build(paths: &[String]) -> bool {
 /// The one line that says the binary built from `build_commit` is older than `head` for [`BUILD_PATHS`], or
 /// None when it is not: the build commit is not in this repository (a build that names no commit, or another
 /// repository's) or is not an ancestor of `head`, or none of those paths changed since it. Changes to
-/// anything else, such as `docs/` or `records/`, never make a build stale.
+/// anything else, such as `docs/` or `records/`, never make a build stale. The start check applies it to the
+/// running build; the drain applies the same rule to the installed binary after a landing and before a restart
+/// (`drain::installed_build_stale`), so a restart never meets the refusal this line makes.
 pub fn stale_build_line(git: &Git, build_commit: &str, head: &str) -> Option<String> {
     if !git.commit_exists(build_commit).ok()? {
         return None;

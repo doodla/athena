@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-053402-nw76",
+  "round": 3,
+  "at": "2026-12-19T12:30:14.384446371Z",
+  "invocation_seq": 8,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The criterion 2(a) parallel test gives no plan entries for a and b. Without them the two items run one at a time, so b never starts after a's Rebuilt stop and the test cannot show a second landing.",
+      "evidence": "drain.rs:5837-5841 (batches_for test): 'An item with no plan entry comes first, alone'. The existing parallel tests that need two jobs in flight set `plan: independent(&[...])` (tests/drain.rs:10389, 10407; helper at 9483). The plan's setup lists only items, build_jobs, hidden_code, wait_for, run_ms and rebuild. Without plan entries, a runs alone, its rebuild stores Rebuilt, b is never started, and `head == built == 2` and `rebuilds == 2` fail on the fixed code as well. Fix: Add `plan: independent(&[\"a\", \"b\"])` to the Shared setup, as the test at tests/drain.rs:10405-10416 does, so that both items are in flight with bound 2.",
+      "location": "Demonstrations, criterion 2(a) `two_code_landings_in_one_pass_end_with_the_installed_build_at_the_last_head`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 3(b) test does not say that item a must be a code landing. The expected count of one per-landing rebuild plus the last look depends on it.",
+      "evidence": "`finish` sets `Stop::Rebuilt` only when `rebuilt` is true (drain.rs:3259-3261). The last look runs only on a stored Rebuilt. If a is not in `unrelated` (the Stub's code-path list, tests/drain.rs:286-287), no rebuild runs and nothing stores Rebuilt. The last look then does nothing and variant 1 expects 2 rebuilds but sees 0. Fix: State the setup as `rebuilding(Ok(()))` (unrelated [a]) plus `moves_head_on_rate`, as criterion 3(a) does with criterion 1(a)'s stub.",
+      "location": "Demonstrations, criterion 3(b) `the_last_look_before_a_restart_rebuilds_when_the_head_moved`",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "In the hidden-code and last-look cases, the rebuild log line says the landing changed Athena's own code. That is not what triggered the rebuild.",
+      "evidence": "drain.rs:3211-3213 prints this line before every rebuild. Under the plan, `rebuild_current` also runs when the flag is clear and `build_stale()` is Some, and in the last look. Decision 12(iv) tells a person to use these log lines to tell the incident's causes apart. Fix: When the trigger is staleness, print a different line, e.g. 'the installed build is behind the checkout; rebuilding and installing it (setup.sh)'. Keep the old line for flagged landings so the decision-12 log reading stays exact.",
+      "location": "Plan step 4 (keeps the 'the landing changed Athena's own code; rebuilding and installing it (setup.sh)' line)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 review, based on reading the snapshot. All earlier blocker and major findings are resolved. The round-2 major was the scan test failing on the base because of the `\"xtask/\"` literal. The scan is now narrowed to `\"crates/\"`, `\"rust-toolchain.toml\"`, `\"defaults.toml\"`, `\"docs/system-facts.md\"`, `stale build`, and exactly one `stale_build_line(`. I grepped the base drain.rs: before the first `#[cfg(test)]` at line 5802, none of those literals or that text appears, and `stale_build_line(` is called once, at line 4991. The production half says only \"stale-build\" with a hyphen. So the scan passes on the base and on the final tree. The round-1 major on the untested real path is still answered by the direct test plus the re-executed child test. `installed_binary()` reads ATHENA_HOME (wiring.rs:85, paths.rs:25), `write_executable` exists in testkit, and the `current_exe --exact` pattern exists at live.rs:28. The minors and nits from round 2 (the reproduction step, the unreadable-config last look, the round label) are addressed. The code claims hold: `rebuild_if_due` is called only through `finish(Landed)` (lines 3206-3235). Both `Drain::land` callers end in `finish(Landed)` (lines 2336 and 2485). `drain_with` is shared by the serial and concurrent paths (lines 3619 and 3640). The last look before line 3844 avoids the `st` deadlock. `reexec` runs `installed_binary()` (main.rs:809), which is the same binary the check reads. Two minor gaps remain in the test setups, and the producer would hit both on the first run. I found no new blocker or major."
+}

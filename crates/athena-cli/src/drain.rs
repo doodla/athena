@@ -221,6 +221,13 @@
 //!   [`Report::restart`] holds what is left of the budget and job limit; [`follow_restart`] hands those to the
 //!   new binary (`athena drain` again, see [`reexec_args`]), which carries on with the queue. A stop asked for
 //!   meanwhile wins, and a run with no budget or no job limit left ends as such instead of restarting.
+//!   The installed build is compared with the checkout before the loop continues or restarts, not only when
+//!   a landing's path list names a build path: after every landing, after each rebuild and once more before
+//!   the restart, [`Steps::build_stale`] asks the start check's own rule
+//!   ([`athena_core::status::stale_build_line`]) of the installed binary. A build that is behind is rebuilt
+//!   (at most twice per check), so a restart never meets the start check's refusal; a build still behind
+//!   after the second rebuild ends the run as [`Stop::RebuildFailed`] with the reason in
+//!   [`Report::rebuild_output`], and nothing restarts.
 //!   The closing summary covers the whole run, not the last pass: [`run_pass`] writes the run's tallies so
 //!   far (landed, spend, job lines, notes, rebases, improvement turns, the rating; see [`Carried`]) to
 //!   `drain.carry` in the state directory ([`carry_file`]) before the re-exec, and the continuing process
@@ -386,6 +393,10 @@ pub const DEFAULT_MAX_JOBS: u32 = 5;
 
 /// How many times one item is tried before the loop gives up on it.
 const ATTEMPTS: u32 = 2;
+
+/// How many times one check of the installed build builds it ([`Drain::rebuild_current`]): a second build
+/// covers a head that moved during the first, and a build still behind after that ends the run.
+const REBUILDS: u32 = 2;
 
 /// What the user set.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -774,10 +785,19 @@ pub trait Steps {
     /// loop asks the budget for this much before it calls the check.
     fn check_cap(&self) -> f64;
     /// Builds and installs Athena from the tree a landing just advanced, the steps of `./setup.sh`. It is asked
-    /// once after a landing that touched [`BUILD_PATHS`]. An error is the build output. The default builds
-    /// nothing, as for a repository that is not Athena's own source.
+    /// after a landing that touched [`BUILD_PATHS`] or that left the installed build behind the checkout
+    /// ([`Steps::build_stale`]), and a second time when the first build left it behind. An error is the build
+    /// output. The default builds nothing, as for a repository that is not Athena's own source.
     fn rebuild(&self) -> Result<Rebuild, String> {
         Ok(Rebuild::NotApplicable)
+    }
+    /// The stale-build line when the installed build is behind the checkout for [`BUILD_PATHS`], the same
+    /// rule the start check applies ([`athena_core::status::stale_build_line`]), here applied to the installed
+    /// binary. The drain asks it after a landing and before a restart, so a run never carries on, or
+    /// restarts, onto a build older than the code it landed. The default is None: nothing can be built, so
+    /// nothing is stale.
+    fn build_stale(&self) -> Option<String> {
+        None
     }
     /// The plan entry of `job` as the records stand now. The planning pass asks for it after it has read an
     /// unread request, because a reading gives the entry its goal, acceptance and touched paths. None (the
@@ -1240,8 +1260,9 @@ pub enum Stop {
     /// A landing changed Athena's own code and Athena was rebuilt and installed. The pass ends so that the new
     /// binary can carry on with what is left ([`Report::restart`]); [`follow_restart`] does that.
     Rebuilt,
-    /// A landing changed Athena's own code and the rebuild failed. Nothing more starts, and
-    /// [`Report::rebuild_output`] holds the build output.
+    /// A landing changed Athena's own code and the rebuild failed, or it ran twice and the installed build is
+    /// still behind the checkout. Nothing more starts, and [`Report::rebuild_output`] holds the build output
+    /// or the reason the installed build is still behind.
     RebuildFailed,
     /// A job landed and its `athena.toml` can no longer be read by the running build, because the landing
     /// added something only a newer build understands. The job stays landed and no failure is counted; nothing
@@ -1419,7 +1440,8 @@ struct State {
     rating: Option<RatingLine>,
     held_back: Option<String>,
     notes: Vec<String>,
-    /// Set by a landing that touched [`BUILD_PATHS`] and cleared by the rebuild that follows it.
+    /// Set by a landing that touched [`BUILD_PATHS`] and cleared by the rebuild that follows it. One of two
+    /// triggers: the other is an installed build behind the checkout ([`Steps::build_stale`]).
     rebuild_due: bool,
     /// The build output of a failed rebuild.
     rebuild_output: Option<String>,
@@ -3198,32 +3220,85 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
     }
 
-    /// Rebuilds and installs Athena when a landing touched [`BUILD_PATHS`] since the last rebuild. Returns
-    /// whether it installed a new build, or None when the rebuild failed (the run is then ended with
-    /// [`Stop::RebuildFailed`], which replaces any other reason: the installed binary is stale, and the build
-    /// output is what the user needs). Landings wait while it builds, because a landing moves the checkout
-    /// the build reads.
+    /// Rebuilds and installs Athena after a landing when one is due: a landing touched [`BUILD_PATHS`] since
+    /// the last rebuild (the flag), or the installed build is behind the checkout ([`Steps::build_stale`]).
+    /// The second trigger catches what the path list misses, such as a landing whose changed paths could not
+    /// be read, or a head another process moved. Returns whether it installed a new build, or None when the
+    /// rebuild failed (the run is then ended with [`Stop::RebuildFailed`], which replaces any other reason: the
+    /// installed binary is stale, and the build output is what the user needs). Landings wait while it builds,
+    /// because a landing moves the checkout the build reads.
     fn rebuild_if_due(&self) -> Option<bool> {
         let _one_at_a_time = self.landing.lock().unwrap_or_else(PoisonError::into_inner);
-        if !std::mem::take(&mut self.st().rebuild_due) {
+        let flagged = std::mem::take(&mut self.st().rebuild_due);
+        if !flagged && self.steps.build_stale().is_none() {
             return Some(false);
         }
-        self.ui.line(
-            "drain      the landing changed Athena's own code; rebuilding and installing it (setup.sh)",
-        );
-        match self.steps.rebuild() {
-            Ok(Rebuild::Installed) => {
-                self.ui.line("drain      Athena rebuilt and installed");
-                Some(true)
+        self.rebuild_current(flagged)
+    }
+
+    /// Builds and installs Athena until the installed build matches the checkout, at most [`REBUILDS`] times,
+    /// and returns as [`Drain::rebuild_if_due`] does. The caller holds the landing lock. A build that fails
+    /// ends the run at once, because the same source fails the same way. A build that installs but leaves the
+    /// installed build behind the checkout is tried once more (the head may have moved while it ran); if it
+    /// is still behind, the run ends with [`Stop::RebuildFailed`] and the output says so, because a restart
+    /// onto that build would meet the start check's refusal. `flagged` says whether a landing touched
+    /// [`BUILD_PATHS`], which only changes the line printed.
+    fn rebuild_current(&self, flagged: bool) -> Option<bool> {
+        self.ui.line(if flagged {
+            "drain      the landing changed Athena's own code; rebuilding and installing it (setup.sh)"
+        } else {
+            "drain      the installed build is behind the checkout; rebuilding and installing it (setup.sh)"
+        });
+        let mut built = 0;
+        loop {
+            built += 1;
+            match self.steps.rebuild() {
+                Ok(Rebuild::Installed) => {
+                    self.ui.line("drain      Athena rebuilt and installed");
+                    let Some(behind) = self.steps.build_stale() else {
+                        return Some(true);
+                    };
+                    if built < REBUILDS {
+                        self.ui.line(
+                            "drain      the installed build is still behind the checkout; rebuilding once more",
+                        );
+                        continue;
+                    }
+                    self.ui.line(
+                        "drain      the installed build is still behind the checkout; stopping",
+                    );
+                    let mut st = self.st();
+                    st.rebuild_output = Some(format!(
+                        "the installed build is still behind the checkout after {built} rebuilds: {behind}"
+                    ));
+                    st.stop = Some(Stop::RebuildFailed);
+                    return None;
+                }
+                Ok(Rebuild::NotApplicable) => return Some(false),
+                Err(output) => {
+                    self.ui.line("drain      rebuild failed; stopping");
+                    let mut st = self.st();
+                    st.rebuild_output = Some(output);
+                    st.stop = Some(Stop::RebuildFailed);
+                    return None;
+                }
             }
-            Ok(Rebuild::NotApplicable) => Some(false),
-            Err(output) => {
-                self.ui.line("drain      rebuild failed; stopping");
-                let mut st = self.st();
-                st.rebuild_output = Some(output);
-                st.stop = Some(Stop::RebuildFailed);
-                None
-            }
+        }
+    }
+
+    /// The last look before a pass that ended as [`Stop::Rebuilt`] hands over to the new binary: the installed
+    /// build is compared with the checkout once more, and rebuilt if it is behind, because the restart would
+    /// otherwise be refused by the start check. A head can move after the per-landing rebuild (another worker's
+    /// landing, another process). Called once the workers have joined, before the report takes the state, as
+    /// the build takes the landing lock and must not hold the state. Nothing is built for a run that does not
+    /// restart: another stop reason, or a stop asked for.
+    fn last_look_before_restart(&self) {
+        let _one_at_a_time = self.landing.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.st().stop != Some(Stop::Rebuilt) || self.steps.stop_requested() {
+            return;
+        }
+        if self.steps.build_stale().is_some() {
+            self.rebuild_current(false);
         }
     }
 
@@ -3840,6 +3915,7 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
     // A pull request that turned green while this run worked is merged before the run ends.
     d.sweep_unmerged(Sweep::End);
     d.sweep(&view, &plan, &wave);
+    d.last_look_before_restart();
     let plan = first_plan;
     let mut st = d.st();
     // A reading made ahead that no job used (the run ended first) was paid for; say so.
@@ -4295,12 +4371,34 @@ pub fn study_text(
     })
 }
 
+/// Whether the checkout at `dir` can build Athena: it has the `setup.sh` that does it.
+fn has_setup_script(dir: &std::path::Path) -> bool {
+    dir.join("setup.sh").is_file()
+}
+
+/// The stale-build line when the build at `binary` (the one `--version` names) is behind the checkout's head
+/// for [`BUILD_PATHS`], else None. It is the start check's rule ([`athena_core::status::stale_build_line`])
+/// applied to the installed binary instead of the running one. None also when the binary cannot run, names no
+/// commit, or the head cannot be read: nothing is known to be behind, so nothing is rebuilt for it.
+pub fn installed_build_stale(athena: &Athena, binary: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new(binary)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let commit = commit_in_version(&String::from_utf8_lossy(&out.stdout))?;
+    athena_core::status::stale_build_line(&athena.git, &commit, &athena.head().ok()?)
+}
+
 /// Builds and installs Athena from the checkout at `dir` by running its `setup.sh`, which is the one command
 /// that does it (`./setup.sh`). A checkout with no `setup.sh` is not Athena's own source: nothing is built.
 /// A failure is the exit status followed by what the script printed.
 pub fn run_setup(dir: &std::path::Path) -> Result<Rebuild, String> {
     let script = dir.join("setup.sh");
-    if !script.is_file() {
+    if !has_setup_script(dir) {
         return Ok(Rebuild::NotApplicable);
     }
     let out = std::process::Command::new("sh")
@@ -4979,16 +5077,7 @@ impl Lifecycle for RealLifecycle<'_> {
     }
 
     fn installed_stale(&self) -> Option<String> {
-        let out = std::process::Command::new(crate::wiring::installed_binary())
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let commit = commit_in_version(&String::from_utf8_lossy(&out.stdout))?;
-        athena_core::status::stale_build_line(&self.athena.git, &commit, &self.athena.head().ok()?)
+        installed_build_stale(self.athena, &crate::wiring::installed_binary())
     }
 
     fn spawn(&self) -> Result<Spawned, String> {
@@ -5704,6 +5793,14 @@ impl Steps for RealSteps<'_> {
         run_setup(self.athena.git.dir())
     }
 
+    fn build_stale(&self) -> Option<String> {
+        // With no `setup.sh` nothing can be built, so a stale line could not be acted on.
+        if !has_setup_script(self.athena.git.dir()) {
+            return None;
+        }
+        installed_build_stale(self.athena, &crate::wiring::installed_binary())
+    }
+
     fn check_cap(&self) -> f64 {
         let studies = self
             .athena
@@ -5859,6 +5956,44 @@ mod tests {
     use super::*;
     use athena_core::Quiet;
     use std::cell::RefCell;
+
+    /// The drain asks whether the installed build is behind through `athena_core::status::stale_build_line`,
+    /// called once, in `installed_build_stale`. A second copy of the rule would drift from the start check, so
+    /// the production half of this file may hold none: no literal of the build paths that no other rule here
+    /// names (`xtask/` and `Cargo.lock` are also the explainer-outcome and rebase re-check rules' paths, so
+    /// they are not scanned), no text of the stale-build line, and a single call of the function.
+    #[test]
+    fn the_production_half_of_drain_rs_holds_no_second_copy_of_the_stale_build_rule() {
+        let source = include_str!("drain.rs");
+        let split = source
+            .find("\n#[cfg(test)]\n")
+            .expect("the file has a test module");
+        let production: String = source[..split]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for literal in [
+            "\"crates/\"",
+            "\"rust-toolchain.toml\"",
+            "\"defaults.toml\"",
+            "\"docs/system-facts.md\"",
+        ] {
+            assert!(
+                !production.contains(literal),
+                "a second copy of a build path: {literal}"
+            );
+        }
+        assert!(
+            !production.contains("stale build"),
+            "a second copy of the stale-build text"
+        );
+        assert_eq!(
+            production.matches("stale_build_line(").count(),
+            1,
+            "the stale-build rule is called once, in installed_build_stale"
+        );
+    }
 
     #[test]
     fn room_tells_waiting_for_a_running_call_from_a_real_shortfall() {

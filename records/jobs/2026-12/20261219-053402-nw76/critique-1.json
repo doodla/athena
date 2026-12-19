@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-053402-nw76",
+  "round": 1,
+  "at": "2026-12-19T12:09:59.248422645Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The real staleness check is never tested. Every behaviour test gets 'build is behind' from the test stub, and the only RealSteps test (no setup.sh, expects None) passes even with the trait's default `None`.",
+      "evidence": "Plan decision 2 gives `Steps::build_stale` a default body returning None, so the claim that 'build_stale missing from RealSteps fails to compile in the test' is false: `steps.build_stale()` on RealSteps compiles and returns None, and `a_checkout_with_no_setup_script_is_never_stale` passes. Criteria 1-3 use `Stub`/`Shared`, whose `build_stale` is a bool or counter. The end-to-end guarantee that a restart never meets the start check's 'stale build' refusal (commands.rs:392 `athena.stale_build()`, status.rs:1140) depends on the real function (installed binary `--version` -> `commit_in_version` -> `stale_build_line`, drain.rs:4981-4992) returning Some when the installed build is behind. No test shows that. If the producer leaves the RealSteps override out or wires it wrongly, every planned test still passes and the real drain behaves as today for the hidden-landing and final-gate paths. `installed_binary()` reads ATHENA_HOME (wiring.rs:85, paths.rs:25), and no athena-cli test sets it, so the plan as written cannot test the real path. Fix: Make the shared function take the installed binary path (e.g. `installed_build_stale(athena, binary: &Path)`), called by RealLifecycle and RealSteps with `wiring::installed_binary()`. Add a test that writes a fake executable script printing `athena 0.1.0 (commit <old sha>)` in a test repository that has setup.sh and a later commit under crates/. Assert the result equals `stale_build_line(git, old, head)` (Some), and None when the script prints HEAD's sha. Also make sure the `RealSteps` impl calls it, e.g. via a test-visible constructor or path field, so a missing override fails a test.",
+      "location": "Demonstrations, criterion 4 and criteria 1-3 test seam; Files: drain.rs `RealSteps::build_stale` / shared `installed_build_stale`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'goes red without the fix' recipe reverts only `rebuild_if_due` and keeps the new final gate. Test 1(a) and test 3(b) would then still pass, because the gate does the second rebuild.",
+      "evidence": "Plan step 4 adds a final gate in `drain_with` before drain.rs:3844 that runs `rebuild_current` whenever the stop is `Rebuilt` and `build_stale()` is Some. With `rebuild_if_due` reverted to flag-only, 1(a) (stale_rebuilds=1, flag set) rebuilds once, stores Rebuilt, then the gate rebuilds again and clears `behind`, so the restart passes. 3(b) also gets its second rebuild from the gate. Only the hidden-code and sweep-hidden tests would fail. Criterion 6 says 'the tests of criteria 1-3 must fail'. Fix: Define the negative run as the base drain.rs with the new tests (no final gate, flag-only `rebuild_if_due`, `build_stale` default only), or revert both `rebuild_if_due` and the final gate. State which tests are expected to fail.",
+      "location": "Demonstrations, criterion 6 (negative run); Steps step 6",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "D210 changes what D140 decided, so 'in prose only' is the wrong label.",
+      "evidence": "decision-links.toml:13-14 reserves 'in prose only' for 'a decision that was checked and stands'. D140 decision 1 (decisions.md:3645-3651) makes `touches_build` the rebuild trigger and has one rebuild. The plan adds a staleness trigger, a second rebuild and a new way to reach RebuildFailed. Fix: Write 'Amends D140' (partial revision) in D210, keeping the `amended` link older D140 newer D210.",
+      "location": "Files: docs/decisions.md (D210 'Amends D140 in prose only'); docs/decision-links.toml",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Behaviour change not listed: the per-landing staleness check runs setup.sh after a docs-only landing whenever the installed binary is behind for any reason, and a dirty tree then ends the run as RebuildFailed.",
+      "evidence": "The start check compares the running build (`build.source_commit`, status.rs:1141), not the installed one. So a drain started from a non-installed binary can start with `$ATHENA_HOME/bin/athena` behind. Under the plan, its first landing of any kind triggers `run_setup`. xtask setup bails on uncommitted changes (xtask/src/main.rs:549-553), which becomes RebuildFailed where the run used to continue. Fix: Name this in Risks and D210. Either accept it as intended (the installed binary is brought current) or run the per-landing check only when this pass landed something, leaving the final gate as the guard.",
+      "location": "Approach (2) / Risks",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The dependents list omits other tests that drive landings through RealSteps.",
+      "evidence": "RealSteps is also built in crates/athena-cli/tests/focus.rs:159 and tests/job_plan.rs:173, 766, 821, as well as the many tests/drain.rs sites. With the plan, each landing there now calls `RealSteps::build_stale`. The no-setup.sh guard and the fact that the installed binary's commit is not in a test repository (status.rs:55) should keep them at None, but the list does not name them. Fix: Add these call sites to the dependents and cover them with `cargo test -p athena-cli`.",
+      "location": "Dependents (RealSteps landings)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The reading is right, and the design is sound. It checks the installed build against HEAD with the same `stale_build_line` test the restarted process runs at start (status.rs:1140, commands.rs:392). The re-exec runs `installed_binary()` (main.rs:809), so the check reads the binary that will run. A restart happens only from `Stop::Rebuilt` (drain.rs:3872), so a final check before the report blocks the stale restart whatever path caused it. The trait method has a default, which keeps all 16 `impl Steps` compiling; I confirmed the plan's list by Grep. D140, D209 and the decision-link rules match the snapshot. The main gap: every behaviour test gets 'behind' from the test stub, and the only test of the real `RealSteps::build_stale` expects None, which the trait default also gives. So a missing or wrongly wired real implementation would pass every test while the real drain still restarts stale. Minor issues: the criterion 6 recipe for showing the tests fail without the fix keeps the final check, so some of those tests would still pass. D210 is labelled 'in prose only' although it changes D140's rebuild trigger. A docs-only landing with a stale installed binary can now end a run on a dirty tree. Two test files that build RealSteps are missing from the dependents list. Verdict: revise."
+}
