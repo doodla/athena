@@ -1,0 +1,176 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-183740-48gz",
+  "n": 1,
+  "at": "2026-12-19T18:38:06.934668434Z",
+  "invocation_seq": 1,
+  "base_commit": "d8993f9ed8b998ec00911d6a8e2ff6b936227cb1",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Retry: drain retries stopped requests, then closes as deemed impossible",
+  "summary": "Retry of job 20261219-065123-x91d (rejected only because the unrelated flaky test a_failed_check_retries_from_the_base failed in CI). Re-deliver the keep-at-it drain change: a request stopped by 2 unlanded attempts or two refused readings is retried with a diagnosis, then closed with a recorded \"deemed impossible\" reason after a stated limit. Audience: Sri and the person running Athena, who read the drain and status output.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check a stopped request ending in a retry or a recorded terminal reason, not the code existing."
+    },
+    {
+      "id": "tested",
+      "how": "cargo test, clippy and fmt are required to pass and be cited."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix is in the drain stop rules, not in the single stuck requests."
+    },
+    {
+      "id": "thrash-stop",
+      "how": "A stated retry bound ends in a terminal close."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous job 20261219-065123-x91d: its candidate's drain work is redone from the base (retry starts from base). Findings addressed: (1) failed test a_failed_check_retries_from_the_base in crates/athena-cli/tests/retry.rs:988 is a known flaky test in code the job did not change; the job does not edit it (out of scope), and the producer must run the full cargo test and cite it, and the verifier may cite a pass on the final tree. (2) crates/athena-cli/src/drain.rs and crates/athena-cli/src/main.rs (drain help) were changed by the candidate and are needed; they are now deliverables, so that work is kept. (3) Missing tests are added: a three-worker ladder test for the 'at most workers minus 1' extra attempts, and a case where repeated identical rejections pause the line. (4) The stale 'awaiting diagnosis' comment in tests/drain.rs is fixed. (5) Refused-reading requests get one reworded or diagnosed attempt before a terminal close, rather than closing straight away. (6) The deem_impossible race is closed by recording the verdict and the close as one step, so a parallel worker cannot pick the request up in between. (7) Gaps stay documented limits: a pull request closed unmerged waiting, and Hestia re-queuing a deemed-impossible cause.",
+    "Code survey: read crates/athena-cli/src/drain.rs (drain loop, wave handling, queue_owed_retry), crates/athena-core/src/scope_guard.rs (D127 hold at 2 unlanded attempts, deem_impossible, around lines 1387-1421), crates/athena-core/src/status.rs (status notes), crates/athena-core/src/reading.rs and steward.rs (refused-reading stop), crates/athena-cli/tests/drain.rs and tests/retry.rs. The entry is the drain command; the line stage is derived from existing records each time, so no new record file or AnyRecord variant is added and check_record_file is not affected. The effect is measured directly by drain tests that run the real drain over built lines and check the queued retry or the recorded close.",
+    "Existing code: the criteria extend crates/athena-core/src/scope_guard.rs, crates/athena-cli/src/drain.rs and crates/athena-core/src/status.rs rather than adding a new mechanism; the append-only docs/decisions.md and docs/decision-links.toml are only appended.",
+    "Term ladder: the retry ladder is the ordered attempts on one line: attempt 1, then retry with diagnosis, then at most a stated number of further attempts, then a terminal 'deemed impossible' close.",
+    "Environment: none beyond local cargo; CI results of the candidate are read only as recorded checks. No workflow, push or PR change; athena.toml and defaults.toml are not changed.",
+    "The bound on retries is a constant in athena-core, not a config key, so no governance file changes; Consumers: none found."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A drain test in crates/athena-cli/tests/drain.rs builds a line with 2 unlanded attempts. `cargo test -p athena-cli --test drain` shows the drain no longer only passes it over with 'the drain will not retry it': it queues a retry naming the newest failed job and the attempt number, or closes the request with a recorded 'deemed impossible' reason. The test fails on the old code.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A drain test with a request whose last two readings were refused shows it gets one diagnosed or reworded attempt, then a recorded terminal close naming the refusing rule, never left passed over with no outcome. Run `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A bounded-retry test shows that a request that keeps failing ends in a recorded 'deemed impossible' reason after a stated limit, so the drain cannot loop forever, and a three-worker test shows at most workers minus 1 extra attempts. Run `cargo test -p athena-core` and `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A drain test shows that repeated identical rejections pause the line, and that recording the deemed-impossible verdict does not queue a request a parallel worker could pick up. Run `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Grep of crates/ finds no 'awaiting diagnosis' or 'awaiting diagnosis (not built yet)' in crates/athena-core/src/status.rs, scope_guard.rs, crates/athena-cli/src/drain.rs, main.rs or tests/drain.rs; every stopped request in status shows a next retry or a terminal reason.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md, with a Provenance bullet quoting Sri's words, records the keep-at-it rule, the terminal 'impossible' verdict and the documented limits; docs/decision-links.toml links it if it amends D127; CHANGELOG.md records the change. No existing decisions entry, records/ file or crates/athena-cli/tests/retry.rs is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "The change refuses no more readings than before: expected 0% of newly refused readings. The recorded Athena checks `cargo test --locked`, `cargo clippy --all-targets` and `cargo fmt --check` pass on the final tree, and the producer runs the full `cargo test` and cites it.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.6
+    }
+  ],
+  "out_of_scope": [
+    "Fixing the flaky test a_failed_check_retries_from_the_base in crates/athena-cli/tests/retry.rs, or adding a baseline/rerun for failed test checks",
+    "Fixing the build-cache stats permission or building steps 5 to 10 of the async-drain design",
+    "Rewriting job planning or its critic rounds",
+    "The flaky-test cost rule",
+    "Bounding a line whose pull request was closed unmerged, and stopping Hestia from re-queuing a deemed-impossible cause (kept as documented limits)",
+    "Editing records/ or existing decisions entries",
+    "athena.toml, defaults.toml and workflow files"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 1.2,
+        "p50": 3.2,
+        "p90": 9.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 7500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.685099846390169,
+      "p_user_intervenes": 0.09188445667125171,
+      "cost_usd": {
+        "p10": 0.5592034293035874,
+        "p50": 1.6611690641924861,
+        "p90": 7.771675796298895
+      },
+      "wall_time_s": {
+        "p10": 611.5963454255691,
+        "p50": 2327.1698388860004,
+        "p90": 5189.625741728903
+      }
+    }
+  },
+  "departures": "Larger than the reference: the prior attempt added about 650 lines to drain.rs and the flaky retry test has failed in four earlier jobs, so cost, time and the chance of a CI-driven rejection are worse than the reference.",
+  "urgent_reason": "It cuts wasted time from requests that sit passed over by the drain and from rejected retries.",
+  "hard_reason": "It changes the drain's stop and retry rules and what the drain records, so a mistake could loop work or hide failures.",
+  "producer_effort": "high"
+}
