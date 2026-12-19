@@ -310,15 +310,17 @@ mod produce_and_verify_order_tests {
         // Without `[job_plan]` (a job with no planning round) and without a pinned repository, unless
         // `extra` adds them.
         let raw = include_str!("../../../../athena.toml");
-        let mut in_job_plan = false;
+        // The live `[drain.pipeline]` (D211) is dropped too: tests that need a pipeline table append their own,
+        // and the rest keep the single build slot they were written for.
+        let mut in_dropped_table = false;
         let config: String = raw
             .split_inclusive('\n')
             .filter(|line| {
                 let key = line.trim_start();
                 if key.starts_with('[') {
-                    in_job_plan = key.trim_end() == "[job_plan]";
+                    in_dropped_table = matches!(key.trim_end(), "[job_plan]" | "[drain.pipeline]");
                 }
-                !(in_job_plan
+                !(in_dropped_table
                     || key.starts_with("repo_url")
                     || key.starts_with("repo_ref")
                     || key.starts_with("planner_revision_"))

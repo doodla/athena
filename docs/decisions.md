@@ -6654,3 +6654,78 @@ should replace those estimates with its figures.
   look removed, only `the_last_look_before_a_restart_rebuilds_when_the_head_moved` fails; with the `RealSteps`
   override removed, only `real_steps_and_the_restart_command_see_a_stale_installed_binary` fails. Not measured:
   the cost of the check, and which of the three candidates the 19 December run took.
+
+## D211 · The drain runs three jobs and two cargo commands at once, and a job's landing stage ends at its first landing record
+
+- **Status:** accepted and built. Files: `athena.toml` (`[parallel] max_concurrency`, new `[drain.pipeline]`),
+  `crates/athena-core/src/status/throughput.rs` (`landing_record_time`), tests in `crates/athena-data/src/config.rs`,
+  `crates/athena-core/src/slots.rs`, `crates/athena-core/src/status.rs`, `crates/athena-core/src/run/tests.rs` and
+  `crates/athena-cli/tests/`. Design: `docs/design/agent-and-build-slots.md` section 12.
+- **Case:** The owner asked that Athena find where a job's time goes, from request to main, and change what limits how
+  much work lands. Of the 20 newest landed jobs (landed 16 to 19 December), the median request-to-main was 511.5 minutes: 55.6% of
+  the time was spent between the request and the reader's start, 29.9% from the reader's start to the verifier's end,
+  and 14.6% from the verifier's end to the host's commit on main. One job took 2137.7 minutes, and 7 of the 20
+  waited 88 to 467 minutes after the verifier. Landed jobs were 5.8 a day over 14 to 18 December. Only four pairs of
+  these 20 jobs ran at the same time, with `max_concurrency` at 2 and `max_check_slots` at its default 1. Separately,
+  `status --snapshot` printed `landing and rebuild` as 2845.2 minutes, because `landing_record_time` took the newest
+  of the landing records that list the job and later records list the same commit again, so the stage and the
+  throughput review read hours or days that no job waited.
+- **Decision:** (1) `[parallel] max_concurrency` becomes 3 and `[drain.pipeline] max_check_slots` becomes 2, both
+  inside their bounds (1 to 16 and 1 to 8). The build-folder slot stays 1 (D188, no setting), so three jobs can
+  read and plan together while one builds, and two cargo commands can overlap inside a job. (2) `landing_record_time`
+  takes the earliest landing record that lists the job (`.min()`), so the stage ends when the job first reached main.
+  Cases of the rule: a job in its first record ends there; a commit listed again later keeps the earliest; a records-only
+  commit or a declared intervention carries no job and never matches; a retry has its own job id and record; a job
+  with no record keeps its outcome time. (3) The test helpers that copy the live `athena.toml` leave out its
+  `[drain.pipeline]` table, as they leave out `[job_plan]`, so each test keeps the single build slot it was written
+  for, and `the_live_config_allows_two_jobs_at_once` now asserts at least 2; the exact values are pinned by
+  `the_live_config_raises_agent_and_build_slots`. No refusal rule is added or changed.
+- **Alternatives:**
+  - (a) 12 to 16 agent slots, as section 7.2 estimates: rejected, that figure was sized by memory before the
+    build-folder slot; jobs past about three only wait at the folder, hold a worker and read against a moving `main`.
+  - (b) Raise the build-folder count: rejected here, it needs the holder file and the dispatch disk credit to handle
+    several holders, and two 10 to 12 GB folders do not fit 17 GB usable. Named as a follow-up.
+  - (c) `max_check_slots` above 2: rejected, even 2 is over the 17 GB budget if both slot directories fill, and 4
+    CPUs take two compiles.
+  - (d) Keep 2 and 1 and only document: rejected, the request asks for the live limits to change.
+  - (e) Add a second field for the first-record time and keep `.max()`: rejected, two measures of one thing drift.
+  - (f) Add a request-to-main line to `status --snapshot`: deferred, it needs its own tests and a demonstration on real
+    records.
+- **Tradeoff:** The drain runs waves, so a third job gains only when the plan group holds three independent items;
+  landing is one at a time behind one lock; and one build folder remains. The estimated upper bound is 21.6 landed
+  jobs a day at one job per wave and 29.0 or 32.8 at two or three if landings overlap, against 5.8 measured, so
+  slots are not the larger loss; the larger one is waiting to start, whose cause the records do not show. Disk: one
+  build folder (10 to 12 GB, stated) with two warm slot directories (5 to 6 GB each, estimate, up to the 8 GB cap) is
+  20 to 28 GB against 17 GB usable (27 free less the 10 GB reserve). It is bounded because the second directory fills
+  only when two cargo commands overlap, an oversize directory is deleted before use, and the `[disk]` gate is
+  unchanged. The `.min()` change makes `status` and Hestia's stored comparison read a smaller landing stage
+  (21.8 minutes, from 2845.2) and a larger `idle between jobs`; reviews before and after are not comparable, and the
+  change is a correction of what is measured, not a faster landing. The first record is written 0.05 to 7.6 minutes
+  after the host's commit, so the printed stage is the time to the record, 7 minutes or less above the time to the
+  merge.
+- **Reversal cost:** One line each: `max_concurrency = 2` and `max_check_slots = 1` (or remove the table); no record,
+  reading digest or link changes, because `reading_inputs` ignores both. Trigger for the second: any rise in jobs
+  closed or held as "low disk", or free space under `[disk] min_free_gb` during a drain. Reverting `.min()` to
+  `.max()` restores the old figure and fails the two new `status.rs` tests.
+- **Provenance:** Request: raise build and agent concurrency using the measured job-time split (job
+  20261219-063257-2pyh); the proposal is `docs/design/agent-and-build-slots.md`, which cites sections 2.2 (model time
+  35.0%, local build and test 7.2%, waiting 57.8% of five jobs), 2.4 (medians: reading 0.6, planning 4.3, producer
+  12.8, checks 0.7, verifier 3.1), 6.1 (first record 4.6 minutes against 1337.0 to the newest), 7.1 (build slots), 7.2
+  (agent slots) and 11 (the build-folder slot). Read: `athena.toml`, `crates/athena-data/src/config.rs`,
+  `crates/athena-core/src/slots.rs`, `crates/athena-core/src/status/throughput.rs`, and in the evidence snapshot
+  `history.json`, `landings/` (the 24 records dated 14 to 19 December) and, for the 20 jobs, `request.json` and the
+  invocation files. Ran: `cargo run -p athena-cli -- status --snapshot <evidence directory>` before and after the
+  change; `cargo test -p athena-data`, `cargo test -p athena-core` and `cargo test -p athena-cli`. Negative runs: with
+  `max_concurrency = 2` and `max_check_slots = 1` in `athena.toml`,
+  `the_live_config_raises_agent_and_build_slots` and `the_live_configs_build_slots_all_hold_at_once` fail; with
+  `.max()` restored, `the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job` and
+  `a_records_only_or_intervention_commit_does_not_end_the_landing_stage` fail. Measured: the throughput line
+  (3, 4, 7, 8, 7 landed on 14 to 18 December), `landing and rebuild` 2845.2 to 21.8 minutes, request-to-main for 20 jobs
+  (median 511.5; start `request.json` `received_at`, end the host commit's `committed_at`, no fallbacks), the host
+  commit to first record lag D (0.05 to 7.6 minutes, median 5.8), the verifier-to-host-commit time C (median 14.6).
+  The first limit set for D, 5 minutes, was widened to 10 after 13 of 20 were above it. Estimated: the capacity bounds
+  and the disk arithmetic. Inferred: that a job waits for the partner job of its pull request (three pairs share a
+  host commit) and that plan groups of one explain the low overlap. Not measured: landed jobs per day or
+  request-to-main under the new limits (no job has run under them), the build-folder wait, peak in-flight jobs,
+  group sizes, the real size of a slot directory, why the drain was not running a job, and the container-restart,
+  stale-build and base-failing-test incidents, which stay follow-up jobs.

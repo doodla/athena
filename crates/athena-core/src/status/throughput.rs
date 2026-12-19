@@ -96,8 +96,10 @@ pub const THROUGHPUT_WINDOW: usize = 20;
 /// Minutes a job spent in each stage. Reading is the reader's invocations; planning the planner's and the
 /// critic's; producer and verifier their own. Checks is the sum of the durations Athena measured for the
 /// job's checks. Landing and rebuild is one stage: the time from the end of the job's last invocation (the
-/// verifier, which runs after the checks) to the later of the landing outcome and the landing record
-/// (`landings/`, written after the merge), and never below zero. A job with no landing record ends at its outcome.
+/// verifier, which runs after the checks) to the later of the landing outcome and the job's first landing
+/// record (`landings/`, written after the merge), and never below zero. A job with no landing record ends at
+/// its outcome. Later records can list the same job commit again (docs/design/agent-and-build-slots.md 6.1), so
+/// only the first one marks the time the job reached main.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct StageMinutes {
     pub reading: f64,
@@ -148,7 +150,7 @@ impl StageMinutes {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LandedJob {
     pub id: String,
-    /// The end of landing and rebuild: the later of the landing outcome and the landing record.
+    /// The end of landing and rebuild: the later of the landing outcome and the job's first landing record.
     pub landed_at: jiff::Timestamp,
     /// Whether a landing record (`landings/`) was found for the job; when not, `landed_at` is the outcome time.
     pub landing_found: bool,
@@ -386,8 +388,10 @@ fn check_minutes(job: &JobRecords) -> f64 {
     })
 }
 
-/// When the landing record for `job` was written: the newest `landings/` record with a job-landing commit
-/// of the job. None when there is none.
+/// When the first landing record for `job` was written: the earliest `landings/` record with a job-landing
+/// commit of the job. A later record can list the same commit again, so the newest record would date the
+/// job's landing hours or days after the merge (docs/design/agent-and-build-slots.md 6.1). None when there is
+/// no record.
 fn landing_record_time(records: &Records, job: &JobRecords) -> Option<jiff::Timestamp> {
     records
         .landings
@@ -399,10 +403,10 @@ fn landing_record_time(records: &Records, job: &JobRecords) -> Option<jiff::Time
             })
         })
         .map(|l| l.created_at)
-        .max()
+        .min()
 }
 
-/// The end of a landed job's landing and rebuild: the later of the landing outcome and the landing record.
+/// The end of a landed job's landing and rebuild: the later of the landing outcome and the first landing record.
 /// The second value is whether a landing record was found.
 fn landing_end(records: &Records, job: &JobRecords) -> Option<(jiff::Timestamp, bool)> {
     let outcome = closing_outcome(job)?.at;
