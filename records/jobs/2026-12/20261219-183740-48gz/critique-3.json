@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-183740-48gz",
+  "round": 3,
+  "at": "2026-12-19T19:13:51.782376162Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "blocker",
+      "summary": "settle acts on every line in the records, including lines nobody has asked about again, so the first drain re-queues and closes abandoned historical work",
+      "evidence": "Today the hold is asked only for the open items the drain passes in (line_holds iterates `jobs`, scope_guard.rs:1084-1090), so a line with no open request is never touched. Under the plan, settle derives Retry owed from the line alone: hard 2..3, waiting 0, no open retry, no live job. Every historical line where an item failed twice shows exactly that state: both jobs closed rejected or failed, nothing open. That includes lines a person gave up on, closed with `athena close`, or asked again in new words (the reading's own way back, reading.rs:1629-1630). The first drain after this change would call queue_retry (reading.rs:1313) on the newest failed job of each such line and spend the budget on them. It would also write a record_verdict commit for every old line at hard >= 4. Nothing in the plan limits settle to lines that are still wanted, and no test covers an abandoned line. Fix: Act only on lines that are still wanted. For example: lines with an open request, plus lines whose last attempt was made by this drain (from the drain state's jobs of this run). Never act on a line whose request a person closed or replaced with new words. Say how a retry owed from a drain that stopped before settle is picked up (for example, the next drain's status lists it, or the newest failed job is newer than D212's landing). Add a drain test: a line at hard 2 and one at hard 4 with no open request, built before the drain, get no retry and no verdict. Add a unit test: a line whose fresh request a person closed gets no retry.",
+      "location": "Plan Approach ('Settle, per line ... whatever the item kind'), Decision 2, Step 2 (settle_lines loads records at HEAD and walks every line); crates/athena-core/src/scope_guard.rs:1079-1090",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Exit (15) says settle still runs after a job-limit or budget stop, but Step 7 skips settle whenever d.stopped(), and those stops set it",
+      "evidence": "ItemEnd::JobLimit calls set_stop(Stop::JobLimit) (drain.rs:3368), and stopped() is `st().stop.is_some()` (drain.rs:1856-1858). The after-loop settle is therefore skipped on a job-limit or budget stop. That contradicts exit (15). The criterion 1 step-1 fixture (max_jobs = 2) works only because the settle at 3900 runs before the third run_job hits the limit. Fix: Pick one rule. Either skip settle only for Stop::Requested and the rebuild stops, so it runs after a job or budget limit. Or drop the claim in exit (15) and rely on the next drain's first settle. Make the criterion 1 step-1 assertion match the rule you pick.",
+      "location": "Decision 10 exits (1) and (15); Step 7 ('Drain::settle (skip when stopped ...)'); crates/athena-cli/src/drain.rs:1856-1858, 3366-3368",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Superseded is keyed to the accepted request's creation time, not the landing, so a re-ask made while the retry was queued still repeats the landed work",
+      "evidence": "request_records_with orders requests by received_at and ends the line when it reaches the accepted retry R (scope_guard.rs:862-870). A same-words request X received after R was queued but before R landed is held by rule (c) while R runs. Once R is accepted, X is processed after R: either F's text was removed from open_by_text, so X starts a new line, or X sits after R. Either way it is not Superseded, and it runs again, which Decision 3 itself rejects ('It would repeat work that already landed'). This matches today's behavior, so it is a gap, not a regression. Fix: Compare with the time the accepted job landed (its outcome time), not with when its request was created. Or state the gap in D212. Add a unit test for a request received between R's queueing and R's landing.",
+      "location": "Decision 3; Approach 'Superseded'; crates/athena-core/src/scope_guard.rs:829-834, 862-870",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 2 assertion 'the prompts of reads 1 and 2 do not carry the refusal' fails as written, because each read's second invocation carries one",
+      "evidence": "read_for runs the reader a second time with the refusal as its correction whenever the first run is refused (reading.rs:550-562). So reads 1 and 2 each have an invocation whose prompt holds the refusal section. Fix: Assert only on the FIRST reader invocation of each read (attempt 1): reads 1 and 2 carry no refusal, and read 3 carries the seed text naming the rule.",
+      "location": "Demonstrations, Criterion 2; crates/athena-core/src/reading.rs:539-563",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves the round-2 majors. Retry items and interrupted items are no longer held by other open retries, so the three-worker overlap is possible (finding 2). A line-level settle step between waves queues the owed retry whatever kind the last item was (finding 3). Superseded is narrowed to requests older than the first accepted request (finding 4). reading/retry.rs is left alone by mapping deemed-impossible jobs in RealSteps::job_history (Athena finding). I checked the drain loop (drain.rs:3764-3917), the attempts loop (2400-2535), read_for/read_once and read_ends (reading.rs:525-579, 756, 1572-1596) and request_records_with/line_holds (scope_guard.rs:825-879, 1079-1120); the settle call sites, the seeded-read attempt numbering and the hold order hold up against them. The new settle step, however, is not scoped. It derives Retry owed and Impossible from every line in the records, not just lines with an open request (today's line_holds looks only at the items passed in). So the first drain would re-queue retries for every abandoned, person-closed or reworded historical line with 2-3 failures, and write verdict commits for old lines at 4 or more. That is harmful and untested: a blocker. Smaller issues: exit (15) contradicts the rule to skip settle when stopped (a job limit sets stop); Superseded misses a re-ask made while the retry was queued; and the criterion 2 prompt assertion needs to target first invocations only. Verdict: revise."
+}

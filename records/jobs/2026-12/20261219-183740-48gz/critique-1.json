@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-183740-48gz",
+  "round": 1,
+  "at": "2026-12-19T18:50:58.729078163Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The \"diagnosed\" third read is a plain re-read with no diagnosis, so criterion 2 is not met in substance",
+      "evidence": "read_for starts every read with read_once(..., None, ...) (reading.rs:539-541). The refusal is passed as a correction only to the second run inside the same read (reading.rs:550-562). Reads 1 and 2 already had that inner second pass, so read 3 starts exactly like them, with no knowledge of the two earlier refusals. The plan itself says 'a read that fails on the words will usually fail again'. Criterion 2 and reading assumption (5) ask for a 'diagnosed or reworded' attempt, not a third identical one. Fix: Seed the first reader run of the owed read with the latest stored refusal (rule and text, from read_ends) as its correction, or give it the earlier refusals in some other way. Make the criterion 2 test check that the third read's reader brief or invocation carries that refusal, so the test fails if the read is a plain re-read.",
+      "location": "Plan Approach (refused-reading ladder), Risks bullet 6; crates/athena-core/src/reading.rs:539-541",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "deem_impossible case (4) queues a request and closes it in two commits, so a parallel worker can pick it up in between",
+      "evidence": "queue_retry commits the queued request through queue_to_run (reading.rs:1315). close_with then makes a second commit (manage.rs:192). Between the two, queue() (steward.rs:408-446) lists an open queued retry. Criterion 4 says recording the verdict must not 'queue a request a parallel worker could pick up', and reading assumption (6) says the verdict and the close are one step. The plan accepts the gap ('a worker that picks it up in the gap derives the same Impossible rung'). Fix: Write the Request, Score and Outcome of the verdict-carrying job in one commit_records_in call. Or record the terminal reason without making a new queued request at all. Make the criterion 4 test check every commit in the range and assert that none leaves an open queued request on the line.",
+      "location": "Plan Approach and Decision 6 exit (4); Step 3 (Athena::deem_impossible); crates/athena-core/src/reading.rs:1313-1316; crates/athena-core/src/manage.rs:192-216",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Closing a superseded or deemed-impossible request as Dropped releases the requests that depend on it",
+      "evidence": "unmet_dependency treats Ending::Other (dropped, declined, abandoned) as met (plan.rs:381-383, 407). hestia.rs:1857 already warns that 'the closed original would count as a met dependency'. owe_retry closes a fresh item as Dropped before its retry has landed, and deem_impossible closes an item as Dropped. Either way, a request that names that item as a dependency becomes runnable at once. The dependents list does not name plan.rs or the dependency rule. Fix: Keep dependents waiting. For example, make unmet_dependency follow a superseded item to its queued retry, and treat a 'deemed impossible' close as a failed ending. Or hold such dependents in prepare. Add plan.rs as a deliverable and dependent (say so if it is outside the expected list), and add a drain test where a dependent of a superseded item does not run.",
+      "location": "Decisions 1 and 3; Dependents list; crates/athena-core/src/plan.rs:381-408; crates/athena-core/src/hestia.rs:1856-1857",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Verified work whose pull request is still open counts toward 'deemed impossible'",
+      "evidence": "attempt_of turns a job that closed landed but was not taken by the host into Verdict::Failed (scope_guard.rs:686-690), and line_holds counts it as did_not_land. The old hold was reversible: it 'clears when enough of those pull requests land' (scope_guard.rs:1138). The new close at n>=4 is permanent. A line of four verified attempts that lost landing races (open PRs that may still merge) would be closed as 'deemed impossible' even though the work passed verification. Fix: Count only rejected or failed attempts toward GIVE_UP_ATTEMPTS. Treat attempts whose pull request is still open as 'waiting on the host', not as impossible: either exclude them from the count or give them a different, non-terminal status line. Add a test where four unlanded but verified attempts are not closed as impossible.",
+      "location": "Decision 2 and Step 1 (n counted as line_holds counts it); crates/athena-core/src/scope_guard.rs:683-690, 1095-1101, 1138",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The criterion 1 test setup assumes a state the new code never leaves",
+      "evidence": "The test says 'the first drain leaves a line with 2 rejected attempts', then queues a third request and runs a second drain. Under the plan, the item's own second failure calls owe_retry (Step 8), and the next wave of the same drain lists and runs that retry (exit 2: 'next wave's queue() lists the retry'). So the first drain runs on to attempts 3 and 4 and the terminal close. It does not stop at n=2, and the assertions about the third request would see a different state. Fix: Say how the n=2 state is built. For example, run the first drain with a job limit (Limits max_jobs) so it stops after two attempts, or build the records directly. Then assert that the queued retry names the newest failed job and 'attempt 3 of at most 4'.",
+      "location": "Demonstrations, Criterion 1; crates/athena-cli/src/drain.rs:2517-2535; plan Step 8 and exit (2)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The three-worker test can pass without any parallel attempts on one line, so the workers-minus-1 bound goes unshown",
+      "evidence": "The plan says the planner groups same-words requests into serial groups 'so the overshoot may be 0; the test asserts the bound, not that overshoot occurs'. If the six same-words items run one after another, drain_concurrent(..., 3) behaves like a serial drain. The bound GIVE_UP_ATTEMPTS <= attempts <= GIVE_UP_ATTEMPTS+2 then holds trivially, and the race the criterion is about is never exercised. Fix: Build a fixture in which items on one line really do run at the same time. For example, retries of different jobs on the same line with disjoint touches, or a fake agent that waits at a barrier. Assert that at least two attempts on the line overlapped, then assert the bound. Or, if the scheduler guarantees one line runs serially, test that guarantee and state that the overshoot is 0.",
+      "location": "Demonstrations, Criterion 3 (b)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The Provenance quote has no source the producer can read",
+      "evidence": "The producer snapshot has no records/ (System facts, 'Producer snapshot'). This job's request is only 'try again on 20261219-065123-x91d'. The plan gives a paraphrase ('the request to keep at it and call it impossible after a limit'), not words to quote, so the producer may invent a quote. Fix: Put the exact text to quote into the plan, for example the verbatim request of this job and of the earlier job if the planner can obtain it. Otherwise tell the producer to quote only the verbatim request text it is given.",
+      "location": "Step 13; Demonstrations, Criterion 6",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "A cited line range for the refusal fixture is off",
+      "evidence": "The a_request_refused_twice_for_the_same_reason_* tests begin at tests/drain.rs:4824, not 4924. Fix: Cite tests/drain.rs:4824-5008.",
+      "location": "Demonstrations, Criterion 2",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot directly: scope_guard.rs, drain.rs attempts and prepare, reading.rs read_for, set_aside_reason and queue_retry, manage.rs close_with, steward.rs, plan.rs and hestia.rs. The plan reads the request correctly: redo the keep-at-it drain change, with a retry ladder derived from the records and closed by a constant limit. The files, functions and most line numbers it names exist. It finds the right places to change: the hold in attempts and prepare, and set_aside_reason. Its dependents list covers every reader of line_holds, hold_note and set_aside_reason. Four design problems stand. (1) The 'diagnosed' third read is a plain re-read: read_for gives each new read no earlier refusal (reading.rs:539-541), so criterion 2's 'diagnosed or reworded' attempt is not really delivered. (2) deem_impossible case (4) queues and then closes a request in two commits, which is the race that criterion 4 and reading assumption (6) say must not exist. (3) Closing superseded or impossible requests as Dropped releases their dependents, because plan.rs:381-408 treats a dropped dependency as met; plan.rs is missing from the dependents list. (4) Verified attempts whose pull requests are still open count toward a permanent 'deemed impossible' verdict. Two demonstrations also fall short. The criterion 1 setup assumes the first drain stops at n=2, but under the new ladder the same drain goes on. The three-worker test allows zero parallel attempts on the line, so the workers-minus-1 bound goes unshown. All of these can be fixed in the plan, so the verdict is revise."
+}

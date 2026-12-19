@@ -400,8 +400,9 @@ pub fn improvement_requests(records: &Records) -> Vec<String> {
 ///   check of the deliverable paths against the repository is not repeated here) is marked
 ///   [`QueuedWork::read`], so it runs without a second reading;
 /// - no stored reading (the reader gave none) is listed unread, so the drain reads it like a queued request
-///   (one whose last two reads were refused by the same rule is still listed, and [`set_aside_work`] says the
-///   drain does not read it again);
+///   (one whose last two reads were refused by the same rule is still listed: its next read is told which rule
+///   refused the last two, and after a third refusal [`set_aside_work`] says the drain does not read it again
+///   and closes it as deemed impossible);
 /// - a stored reading that fails a check is left out until a person runs `athena go`;
 /// - a re-read after a settings change that changed the scope is left out until a person runs `athena go`
 ///   (a reading made by `athena correct` is not held back).
@@ -446,10 +447,11 @@ pub fn queued_work(records: &Records) -> Vec<QueuedWork> {
     found.into_iter().map(|(_, work)| work).collect()
 }
 
-/// The requests of the drained channels that are set aside as needing rewording, oldest first, ties by job id,
-/// each with its reason ([`crate::reading::set_aside_reason`]): no stored reading, and the last two reads
-/// refused by the same reading rule. [`queued_work`] still lists them; the drain does not read them again
-/// until a person closes one and asks again with the request reworded.
+/// The requests of the drained channels that are deemed impossible to read, oldest first, ties by job id,
+/// each with its reason ([`crate::reading::set_aside_reason`]): no stored reading, the last three reads
+/// refused by the same reading rule, and not on hold. [`queued_work`] still lists them; the drain does not read
+/// them again, and its settle step closes each ([`crate::Athena::settle_lines`]). A person asks again with the
+/// request reworded.
 pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)> {
     let mut found: Vec<(Timestamp, JobId, String)> = records
         .jobs
@@ -3195,7 +3197,7 @@ mod tests {
     }
 
     #[test]
-    fn set_aside_work_lists_refused_twice_requests_oldest_first_and_queued_work_keeps_them() {
+    fn set_aside_work_lists_requests_refused_three_times_oldest_first_and_queued_work_keeps_them() {
         use crate::status::reading_rule_tests::{job_id, reading_invocation};
         const RULE: (&str, &str) = ("check_reading_references", "relies on repo paths");
         let mut records = Records::default();
@@ -3248,7 +3250,7 @@ mod tests {
             "Do three.",
             "2026-10-16T12:00:00Z",
             false,
-            2,
+            3,
         );
         add(
             2,
@@ -3256,30 +3258,31 @@ mod tests {
             "try again on 20261001-000009-bbbb",
             "2026-10-15T12:00:00Z",
             false,
-            2,
+            3,
         );
-        add(4, "web", "Do four.", "2026-10-14T12:00:00Z", false, 2);
+        add(4, "web", "Do four.", "2026-10-14T12:00:00Z", false, 3);
         add(
             5,
             USER_QUEUE_CHANNEL,
             "Do five.",
             "2026-10-13T12:00:00Z",
             true,
-            2,
+            3,
         );
+        // Refused twice is owed one diagnosed read, not set aside.
         add(
             6,
             USER_QUEUE_CHANNEL,
             "Do six.",
             "2026-10-12T12:00:00Z",
             false,
-            1,
+            2,
         );
         let set_aside = set_aside_work(&records);
         let ids: Vec<&str> = set_aside.iter().map(|(j, _)| j.as_str()).collect();
         assert_eq!(ids, ["20261001-000002-aaaa", "20261001-000003-aaaa"]);
         assert!(
-            set_aside[0].1.starts_with("needs rewording:"),
+            set_aside[0].1.starts_with("deemed impossible:"),
             "{}",
             set_aside[0].1
         );

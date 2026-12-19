@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-183740-48gz",
+  "round": 2,
+  "at": "2026-12-19T19:02:19.960433603Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/retry.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/retry.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Rule order makes each queued retry wait for the others, so the three-worker test cannot overlap and criterion 3(c) goes unshown",
+      "evidence": "Step 1 lists 'an open retry on the line gives Wait for any other item' before 'retry, interrupted or own_run items at hard < 4 give Run'. The Approach also lists 'a retry of the line is already open' under Wait. The criterion 3(c) fixture is 'a line of 3 failed earlier attempts plus 3 queued try again on retries of different failed jobs'. At the start of its loop, each of those three items sees the other two as open retries on the line, so it gets Wait and ends Stopped. No producer runs, max_overlap stays 0, and the 'max_overlap >= 2' assert fails. If the producer instead lets retry items skip the Wait, the plan never says so, and the open-retry Wait no longer protects anything when two retries are open. Fix: State the order explicitly. For example: a 'try again on' item is never made to wait by another open retry on its own line; only fresh items are. Or rebuild the 3(c) fixture so the rules as written still let three attempts on one line run at once. Add a line_rung unit test for 'two open retries on one line: both Run'.",
+      "location": "Plan Step 1 (line_rung rules) and Approach 'Wait'; Demonstrations, Criterion 3 (c)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "No rung is defined for the point after an item fails twice (all its jobs closed), so a line can stop at 2–3 failed attempts with no retry and no recorded reason",
+      "evidence": "After the second failure (drain.rs:2517), both of the item's jobs are closed. The Approach defines Retry only for 'a fresh open item'. Step 1 gives Run to 'retry, interrupted or own_run items at hard < 4', and Step 8 sets own_run = failures > 0, which is true at that point. Under the rules as written, the tail would therefore get Run and end Failed, with nothing queued. Yet the criterion-1 demonstration relies on 'the tail queues the owed retry' in the first drain, and criterion 3(b) relies on a serial drain reaching 4. There is also a concrete gap: a retry item (for example one queued with `athena retry --yes`) that starts at hard 1 and fails twice leaves hard 3. It gets Run at the tail, ends Failed, and the line has no open request. stopped_lines (Step 6) lists only open requests, so status shows nothing for it. That contradicts criterion 5 ('every stopped request in status shows a next retry or a terminal reason'). Fix: Define the rung for this point after two failures separately from the start-of-loop rung. Whatever the item kind (fresh, retry, interrupted) and ignoring own_run: Wait if waiting > 0; Retry of the newest failed job if hard is 2 or 3 and no retry is open; Impossible if hard >= 4. Say which own_run value owe_retry re-derives with inside the lock. Add line_rung unit tests for a closed fresh item and a closed retry item at hard 2, 3 and 4, and a drain test where a retry item that started at hard 1 ends with a queued retry.",
+      "location": "Plan Approach (Retry: 'a fresh open item'), Step 1, Step 8 (own_run = failures > 0; tail ladder), Decision 7 exit (12); crates/athena-cli/src/drain.rs:2516-2535",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The new Superseded rung closes a legitimate re-ask with the same words after the line has landed",
+      "evidence": "A request joins a line through same_text_as, which links to 'the nearest earlier request with the same request text that had not been accepted' (scope_guard.rs:170-172; group_lines 195-205). Take a request asked again with the same words after a line with 2 failed attempts and a later landed attempt, for example a recurring task. It links to one of the failed requests, so it joins a done line. Today line_holds skips done lines (scope_guard.rs:1092-1094) and the request runs. Under the new rule it is closed 'superseded' and never runs. That is a false positive, and the rule is broader than what it was added for: closing the request that was kept open while its retry ran. Fix: Apply Superseded only to a request that was the open carrier when the landed retry was queued. For example, the request was created before the landed attempt's request, or before the retry linked to the line's failed job. Any newer request on a done line gets Run, as today. Add a unit test: a same-words request created after the landing is Run, not Superseded.",
+      "location": "Plan Approach ('Superseded'), Step 1 ('done after >= 2 hard failures with an open fresh item gives Superseded'); crates/athena-core/src/scope_guard.rs:170-172, 177-205, 1092-1094",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "prepare and `athena plan` still read requests at the Retry rung and requests refused twice, so readings are wasted and Decision 6's 'free of writes' is inaccurate",
+      "evidence": "prepare's fill loop skips only paused, awaiting and rewording items (drain.rs:2810), and it calls steps.read (2842), which commits a reading. Under the plan, Retry-rung requests are not held, so they are read (and paid for) and then never run, because attempts queues a retry instead. A request refused twice is no longer set aside at 2, so `athena plan` (which calls prepare, drain.rs:4168) makes the seeded third read itself. If that read is refused, the request is left at 3 until a later drain closes it. Fix: Skip Retry-rung requests and requests owed a seeded read in prepare's fill loop without holding them, so they still reach attempts. Or accept the cost and say so in Decision 6, which should then not claim prepare writes nothing.",
+      "location": "Plan Decision 6 and Step 9; crates/athena-cli/src/drain.rs:2804-2863, 4155-4168",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-2 plan fixes most of round 1. The third read is now seeded with the refusal, and the seeded run is stored as attempt 1, so read_ends counts it correctly (checked at reading.rs:539-579, 756, 1572-1596). The verdict is written in one commit, either through close_with or the new record_verdict. Dependents stay held: the fresh request stays open while its retry runs, and a 'deemed impossible' close counts as a failed ending in job_history. Only hard failures count toward the limit, so verified work whose pull request is still open is never closed as impossible. The criterion-1 setup uses max_jobs, and the Provenance quotes only text the producer is given. Three defects in the new ladder rules remain, so the verdict is revise. (1) As Step 1 orders its rules, an open retry on the line makes every other item wait. In the three-worker fixture, each of the three queued retries would then wait on the other two, so nothing overlaps and criterion 3(c) goes unshown. (2) No rule covers the point after an item has failed twice, when all of its jobs are closed. As written, that case gives Run: there is no Retry for a retry item or for a closed request, so a line can stop at 2 or 3 failed attempts with no retry and no recorded reason. That breaks criteria 1, 3(b) and 5. (3) The new Superseded rule closes a legitimate re-ask with the same words after the line has landed. Lines join re-asks to earlier requests that were not accepted, and today such a re-ask runs."
+}

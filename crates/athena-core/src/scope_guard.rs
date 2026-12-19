@@ -30,6 +30,12 @@
 //! whether the named gaps are all that rejected it), and [`t3_cost`] flags instead of pausing once for a
 //! near-complete rejection ([`near_complete`]).
 //!
+//! The keep-at-it ladder (decision D212, which amends D127) is derived from the same records each time and
+//! stores nothing. A line with [`HOLD_ATTEMPTS`] attempts that did not land is owed a retry; a line with
+//! [`GIVE_UP_ATTEMPTS`] is closed as deemed impossible; verified work that the host has not taken waits.
+//! [`Athena::line_holds`] says which items the drain must not run, and [`Athena::settle_lines`] does what the
+//! ladder owes, in one serial step that the drain runs when no worker runs.
+//!
 //! Every threshold is an **estimate, to be tuned** (section 5); the basis for each is in that section's table.
 
 use crate::introspect::normalise;
@@ -77,20 +83,93 @@ pub const PRODUCER_SHARE: f64 = 0.7;
 /// the forecast p90, not the whole of it. Together with [`PRODUCER_SHARE`] it makes 1.
 pub const VERIFIER_SHARE: f64 = 0.3;
 
-/// The hold: the drain stops retrying a line once it has this many attempts that did not land
-/// ([`Athena::line_holds`]). The owner-approved loop change names the second attempt that does not land.
+/// The first rung of the keep-at-it ladder: a line with this many attempts that did not land stops the drain's
+/// fresh requests and is owed a retry ([`Athena::line_holds`], [`Athena::settle_lines`]). The owner-approved
+/// loop change names the second attempt that does not land.
 pub const HOLD_ATTEMPTS: usize = 2;
+
+/// The last rung of the keep-at-it ladder: a line with this many rejected or failed attempts, none accepted and
+/// none waiting for the host, is closed as deemed impossible ([`Athena::settle_lines`]). A constant, not a
+/// config key. With W workers a line can overshoot it by at most W - 1 attempts: each worker passes the check
+/// at the top of its loop once before any attempt of the others finishes.
+pub const GIVE_UP_ATTEMPTS: usize = 4;
+
+/// The start of the reason of an outcome that closes an open request because the work it asked for already
+/// landed (the close writes `closed: <why>`).
+pub const SUPERSEDED_PREFIX: &str = "closed: superseded";
+
+/// Why the drain holds a line ([`LineHold::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldKind {
+    /// Verified work of the line waits for the host to take its pull request: nothing is retried or closed.
+    Waiting,
+    /// The line has [`GIVE_UP_ATTEMPTS`] rejected or failed attempts: it is closed as deemed impossible.
+    Limit,
+    /// The line has [`HOLD_ATTEMPTS`] to [`GIVE_UP_ATTEMPTS`] - 1 attempts that did not land: a retry is owed
+    /// and a fresh request waits for it.
+    RetryOwed,
+}
 
 /// A line the drain holds: it has [`HOLD_ATTEMPTS`] or more attempts that did not land and none accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineHold {
     /// The line, named by its first request id (as a pause is).
     pub line: String,
-    /// Attempts on the line that did not land.
+    /// Attempts on the line that did not land: rejected or failed attempts and unlanded pull requests.
     pub attempts: usize,
     /// The jobs of the line that closed landed locally but that the host did not take, each with its pull
     /// request number and the link's state, oldest id first.
     pub unlanded: Vec<(String, u64, LinkState)>,
+    /// Why the line is held.
+    pub kind: HoldKind,
+    /// The newest failed job of the line, the one the owed retry names.
+    pub owed_job: Option<String>,
+    /// An open retry request of the line, when there is one: the owed retry is then queued.
+    pub open_retry: Option<String>,
+    /// A request of the line that the user put on hold: the ladder does nothing on the line until it is
+    /// released or closed.
+    pub on_hold: Option<String>,
+}
+
+/// What the keep-at-it ladder reads of one line each time, derived from the records and nothing stored.
+#[derive(Debug, Clone)]
+struct Stage {
+    /// Indices into the request records.
+    line: Vec<usize>,
+    /// The line, named by its first request id.
+    first: String,
+    /// Attempts rejected or failed, not counting those whose verified work waits for the host.
+    hard: usize,
+    /// Verified attempts that landed locally and that the host has not taken.
+    waiting: usize,
+    /// The unlanded pull requests of the line.
+    unlanded: Vec<(String, u64, LinkState)>,
+    /// The requests of the line the drain's queue lists: queued, proposed or interrupted.
+    open: Vec<String>,
+    /// The requests of the line that the user put on hold.
+    on_hold: Vec<String>,
+    /// A retry request of the line that has not run yet.
+    open_retry: Option<String>,
+    /// A job of the line was dispatched and no process works on it: the queue resumes it.
+    interrupted: bool,
+    /// A process works on a job of the line, or a job of the line is blocked.
+    busy: bool,
+    /// The newest rejected, failed, timed out or stale job of the line.
+    owed_job: Option<String>,
+    /// A job of the line was closed as deemed impossible.
+    impossible: bool,
+    /// The newest request of the line was closed by someone other than the ladder.
+    closed_by_other: bool,
+    /// The criterion the newest rejected attempt left unmet.
+    last_unmet: Option<String>,
+    /// An attempt of the line was accepted.
+    done: bool,
+    /// The newest request of the line.
+    newest: String,
+    /// The job the host took and when it landed, for a line that is done.
+    accepted: Option<(String, jiff::Timestamp)>,
+    /// The normalised words of the line's first request.
+    first_text: String,
 }
 
 /// How a finished attempt ended.
@@ -879,6 +958,68 @@ pub(crate) fn request_records_with(
         .collect()
 }
 
+/// The jobs of `records` the ladder closed as deemed impossible: closed, with an outcome reason that starts with
+/// [`crate::reading::DEEMED_IMPOSSIBLE_PREFIX`]. The drain treats a job that depends on one as held: the work
+/// will never land.
+pub fn deemed_impossible_jobs(records: &Records) -> Vec<String> {
+    records
+        .jobs
+        .values()
+        .filter(|j| matches!(j.state(), JobState::Closed(_)))
+        .filter(|j| {
+            j.later_outcome
+                .as_ref()
+                .or(j.outcome.as_ref())
+                .is_some_and(|o| {
+                    o.reason
+                        .starts_with(crate::reading::DEEMED_IMPOSSIBLE_PREFIX)
+                })
+        })
+        .map(|j| j.id().as_str().to_string())
+        .collect()
+}
+
+/// The open requests whose words repeat work that already landed: a request of the same normalised words as the
+/// first request of a line that landed after at least [`HOLD_ATTEMPTS`] failed attempts, received before that
+/// line's accepted job landed, that has no retry link, is not on hold and has not run. Each is returned with the
+/// job that landed. Asking the words again after the landing is new work and is left alone.
+fn superseded(records: &Records, stages: &[Stage]) -> Vec<(String, String)> {
+    let landed: Vec<(&str, &str, jiff::Timestamp)> = stages
+        .iter()
+        .filter(|s| s.done && s.hard >= HOLD_ATTEMPTS)
+        .filter_map(|s| {
+            let (job, at) = s.accepted.as_ref()?;
+            Some((s.first_text.as_str(), job.as_str(), *at))
+        })
+        .collect();
+    let mut out = Vec::new();
+    if landed.is_empty() {
+        return out;
+    }
+    for s in stages.iter().filter(|s| s.on_hold.is_empty()) {
+        for id in &s.open {
+            let Some(job) = records.jobs.get(id.as_str()) else {
+                continue;
+            };
+            let Some(request) = &job.request else {
+                continue;
+            };
+            if !matches!(job.state(), JobState::Queued | JobState::Proposed)
+                || retried_job(records, &request.text).is_some()
+            {
+                continue;
+            }
+            let text = normalise(&request.text);
+            if let Some((_, landed_job, _)) = landed.iter().find(|(first, _, at)| {
+                !text.is_empty() && *first == text && request.received_at < *at
+            }) {
+                out.push((id.clone(), (*landed_job).to_string()));
+            }
+        }
+    }
+    out
+}
+
 /// The forecast p90 in dollars for a job: the latest reading's `forecasts.reader.cost_usd.p90()`, which
 /// forecasts the job's producer and verifier cost. 0 when there is no reading or the value is not positive;
 /// [`t3_cost`] ignores a forecast of 0.
@@ -1069,50 +1210,203 @@ impl Athena {
             .collect()
     }
 
-    /// For each of `jobs` that belongs to a line the drain must stop retrying, the hold on that line. A line is
-    /// held when none of its attempts was accepted and at least [`HOLD_ATTEMPTS`] attempts did not land: a
-    /// rejected or failed attempt (environment stops are not counted, as for T1), or a job that closed landed
-    /// locally but that the host did not take ([`Athena::unlanded_jobs`]; for example a collision with another
-    /// landing). Lines are those of [`group_lines`]. The hold is derived from the records and the pull-request
-    /// links each time; nothing is written, so it lifts itself when a link turns landed or the request words
-    /// change. Only the drain asks; `go` and `retry` do not.
-    pub fn line_holds(&self, records: &Records, jobs: &[String]) -> Vec<(String, LineHold)> {
+    /// What the keep-at-it ladder reads of every line of `records`, with the request records they index.
+    /// Lines are those of [`group_lines`], where a job whose verified work the host did not take is a failed
+    /// attempt ([`Athena::unlanded_jobs`]). Nothing is stored or written.
+    fn stages(&self, records: &Records) -> (Vec<RequestRecord>, Vec<Stage>) {
         let unlanded = self.unlanded_jobs(records);
         let requests = request_records_with(records, &|j| unlanded.contains_key(j.id().as_str()));
-        let lines = group_lines(&requests);
+        let open: HashSet<String> = crate::steward::queued_work(records)
+            .into_iter()
+            .chain(crate::steward::interrupted_work(records, &|j| {
+                self.worked_on(j)
+            }))
+            .map(|w| w.job.as_str().to_string())
+            .collect();
+        let retryable = |s: JobState| {
+            matches!(
+                s,
+                JobState::Closed(
+                    OutcomeState::Rejected
+                        | OutcomeState::Failed
+                        | OutcomeState::TimedOut
+                        | OutcomeState::Stale
+                )
+            )
+        };
+        let stages = group_lines(&requests)
+            .into_iter()
+            .map(|line| {
+                let attempts = line_attempts(&requests, &line);
+                let did_not_land = attempts
+                    .iter()
+                    .filter(|a| matches!(a.verdict, Verdict::Rejected | Verdict::Failed))
+                    .count();
+                let mut pull_requests: Vec<(String, u64, LinkState)> = line
+                    .iter()
+                    .filter_map(|&i| {
+                        let id = &requests[i].id;
+                        unlanded.get(id).map(|l| (id.clone(), l.pr_number, l.state))
+                    })
+                    .collect();
+                pull_requests.sort_by(|a, b| a.0.cmp(&b.0));
+                let waiting = pull_requests.len();
+                // The line's jobs, oldest request first.
+                let mut jobs: Vec<&JobRecords> = line
+                    .iter()
+                    .filter_map(|&i| records.jobs.get(requests[i].id.as_str()))
+                    .collect();
+                jobs.sort_by_key(|j| {
+                    (
+                        j.request.as_ref().map(|r| r.received_at),
+                        j.id().as_str().to_string(),
+                    )
+                });
+                let reason = |j: &JobRecords| {
+                    j.later_outcome
+                        .as_ref()
+                        .or(j.outcome.as_ref())
+                        .map_or("", |o| o.reason.as_str())
+                        .to_string()
+                };
+                let by_other = jobs.last().is_some_and(|j| {
+                    matches!(
+                        j.state(),
+                        JobState::Closed(
+                            OutcomeState::Dropped
+                                | OutcomeState::Abandoned
+                                | OutcomeState::Declined
+                        )
+                    ) && !reason(j).starts_with(crate::reading::DEEMED_IMPOSSIBLE_PREFIX)
+                        && !reason(j).starts_with(SUPERSEDED_PREFIX)
+                });
+                Stage {
+                    first: requests[line[0]].id.clone(),
+                    hard: did_not_land.saturating_sub(waiting),
+                    waiting,
+                    unlanded: pull_requests,
+                    open: jobs
+                        .iter()
+                        .map(|j| j.id().as_str().to_string())
+                        .filter(|id| open.contains(id))
+                        .collect(),
+                    on_hold: jobs
+                        .iter()
+                        .filter(|j| j.on_hold())
+                        .map(|j| j.id().as_str().to_string())
+                        .collect(),
+                    open_retry: line
+                        .iter()
+                        .filter(|&&i| requests[i].retry_of.is_some())
+                        .filter_map(|&i| records.jobs.get(requests[i].id.as_str()))
+                        .find(|j| {
+                            matches!(
+                                j.state(),
+                                JobState::Queued | JobState::Proposed | JobState::Declined
+                            )
+                        })
+                        .map(|j| j.id().as_str().to_string()),
+                    interrupted: jobs.iter().any(|j| {
+                        j.state() == JobState::Dispatched && !self.worked_on(j.id().as_str())
+                    }),
+                    busy: jobs.iter().any(|j| {
+                        j.state() == JobState::Blocked
+                            || (j.state() == JobState::Dispatched
+                                && self.worked_on(j.id().as_str()))
+                    }),
+                    owed_job: jobs
+                        .iter()
+                        .rev()
+                        .find(|j| retryable(j.state()) && j.job.is_some())
+                        .map(|j| j.id().as_str().to_string()),
+                    impossible: jobs.iter().any(|j| {
+                        matches!(j.state(), JobState::Closed(_))
+                            && reason(j).starts_with(crate::reading::DEEMED_IMPOSSIBLE_PREFIX)
+                    }),
+                    closed_by_other: by_other,
+                    last_unmet: attempts
+                        .iter()
+                        .rev()
+                        .find_map(|a| a.unmet_criterion.clone()),
+                    done: done(&attempts),
+                    newest: jobs
+                        .last()
+                        .map_or(String::new(), |j| j.id().as_str().to_string()),
+                    accepted: jobs
+                        .iter()
+                        .find(|j| {
+                            j.state() == JobState::Closed(OutcomeState::Landed)
+                                && !unlanded.contains_key(j.id().as_str())
+                        })
+                        .and_then(|j| {
+                            let at = j.later_outcome.as_ref().or(j.outcome.as_ref())?.at;
+                            Some((j.id().as_str().to_string(), at))
+                        }),
+                    first_text: records
+                        .jobs
+                        .get(requests[line[0]].id.as_str())
+                        .and_then(|j| j.request.as_ref())
+                        .map_or(String::new(), |r| normalise(&r.text)),
+                    line,
+                }
+            })
+            .collect();
+        (requests, stages)
+    }
+
+    /// For each of `jobs` that belongs to a line the drain must not run again now, the hold on that line. A
+    /// line is held when none of its attempts was accepted and at least [`HOLD_ATTEMPTS`] attempts did not
+    /// land: a rejected or failed attempt (environment stops are not counted, as for T1), or a job that closed
+    /// landed locally but that the host did not take ([`Athena::unlanded_jobs`]; for example a collision with
+    /// another landing). Lines are those of [`group_lines`]. The rules, by [`HoldKind`]:
+    /// - the line waits for the host to take a pull request ([`HoldKind::Waiting`]): every job asked is held,
+    ///   nothing is retried or closed, as the host may still take the pull request;
+    /// - the line has [`GIVE_UP_ATTEMPTS`] rejected or failed attempts ([`HoldKind::Limit`]): every job asked
+    ///   is held, open or closed, so no worker starts a fifth attempt;
+    /// - in between ([`HoldKind::RetryOwed`]): only a fresh request that has not run, one with no retry link
+    ///   and in state queued or proposed, is held, until the retry the line is owed has run. A retry, an
+    ///   interrupted job and a request that already ran are not held.
+    ///
+    /// The hold is derived from the records and the pull-request links each time; nothing is written, so it
+    /// lifts itself when a link turns landed or the request words change. Only the drain asks; `go` and
+    /// `retry` do not.
+    pub fn line_holds(&self, records: &Records, jobs: &[String]) -> Vec<(String, LineHold)> {
+        let (requests, stages) = self.stages(records);
         let mut out = Vec::new();
         for job in jobs {
             let Some(at) = requests.iter().position(|r| r.id == *job) else {
                 continue;
             };
-            let Some(line) = lines.iter().find(|l| l.contains(&at)) else {
+            let Some(s) = stages.iter().find(|s| s.line.contains(&at)) else {
                 continue;
             };
-            let attempts = line_attempts(&requests, line);
-            if done(&attempts) {
+            if s.done || s.hard + s.waiting < HOLD_ATTEMPTS {
                 continue;
             }
-            let did_not_land = attempts
-                .iter()
-                .filter(|a| matches!(a.verdict, Verdict::Rejected | Verdict::Failed))
-                .count();
-            if did_not_land < HOLD_ATTEMPTS {
-                continue;
-            }
-            let mut pull_requests: Vec<(String, u64, LinkState)> = line
-                .iter()
-                .filter_map(|&i| {
-                    let id = &requests[i].id;
-                    unlanded.get(id).map(|l| (id.clone(), l.pr_number, l.state))
-                })
-                .collect();
-            pull_requests.sort_by(|a, b| a.0.cmp(&b.0));
+            let kind = if s.waiting > 0 {
+                HoldKind::Waiting
+            } else if s.hard >= GIVE_UP_ATTEMPTS {
+                HoldKind::Limit
+            } else {
+                let fresh = requests[at].retry_of.is_none()
+                    && records.jobs.get(job.as_str()).is_some_and(|j| {
+                        matches!(j.state(), JobState::Queued | JobState::Proposed)
+                    });
+                if !fresh {
+                    continue;
+                }
+                HoldKind::RetryOwed
+            };
             out.push((
                 job.clone(),
                 LineHold {
-                    line: requests[line[0]].id.clone(),
-                    attempts: did_not_land,
-                    unlanded: pull_requests,
+                    line: s.first.clone(),
+                    attempts: s.hard + s.waiting,
+                    unlanded: s.unlanded.clone(),
+                    kind,
+                    owed_job: s.owed_job.clone(),
+                    open_retry: s.open_retry.clone(),
+                    on_hold: s.on_hold.first().cloned(),
                 },
             ));
         }
@@ -1121,7 +1415,7 @@ impl Athena {
 
     /// One line about a held line: which line, how many attempts did not land, the pull requests that were not
     /// taken (`pull_requests`, one description for each entry of [`LineHold::unlanded`], worded by the
-    /// caller from the link's state), that a diagnosis is awaited (it is not built yet) and what clears the
+    /// caller from the link's state), what the line is owed or that it will be closed, and what clears the
     /// hold.
     pub fn hold_note(&self, hold: &LineHold, pull_requests: &[String]) -> String {
         let mut note = format!(
@@ -1134,10 +1428,290 @@ impl Athena {
                 pull_requests.join(", ")
             ));
         }
-        note.push_str(
-            "; it is awaiting diagnosis (not built yet) and the drain will not retry it. It clears when enough of those pull requests land, or the request words change",
-        );
+        if let Some(held) = &hold.on_hold {
+            note.push_str(&format!(
+                "; request {held} is on hold, so the ladder waits: `athena release {held}` lets it go on, or `athena close {held}`"
+            ));
+            return note;
+        }
+        match hold.kind {
+            HoldKind::Waiting => note.push_str(
+                "; nothing is retried or closed while the host may still take those pull requests. It clears when enough of them land, or the request words change",
+            ),
+            HoldKind::Limit => note.push_str(&format!(
+                "; that is the most the drain makes ({GIVE_UP_ATTEMPTS}), so it is closed as deemed impossible"
+            )),
+            HoldKind::RetryOwed => match (&hold.open_retry, &hold.owed_job) {
+                (Some(retry), _) => note.push_str(&format!("; it waits on retry {retry}")),
+                (None, Some(job)) => note.push_str(&format!(
+                    "; retry of {job} owed (attempt {} of at most {GIVE_UP_ATTEMPTS}); this request waits for it",
+                    hold.attempts + 1
+                )),
+                (None, None) => note.push_str("; it waits for the line's retry"),
+            },
+        }
         note
+    }
+
+    /// Whether the keep-at-it ladder acts on this line now. The user's hold keeps the ladder away (a retry queued
+    /// for a line with a held request would be a copy of the held work with no hold); so do a done, paused or
+    /// already deemed-impossible line, and a line that is neither open nor worked by this drain. A line with no
+    /// open request whose newest request someone else closed is left alone: that is closed history.
+    fn wanted(
+        &self,
+        records: &Records,
+        requests: &[RequestRecord],
+        s: &Stage,
+        worked: &[String],
+    ) -> bool {
+        if s.done || s.impossible || !s.on_hold.is_empty() || s.hard + s.waiting < HOLD_ATTEMPTS {
+            return false;
+        }
+        if s.open.is_empty() {
+            let was_worked = s.line.iter().any(|&i| worked.contains(&requests[i].id));
+            if !was_worked || s.closed_by_other {
+                return false;
+            }
+        }
+        self.line_pause(records, &s.first).is_none()
+    }
+
+    /// The drain's settle step: the keep-at-it ladder for every line that is wanted, acting on the records and
+    /// nothing else. `worked` is the item and job ids the drain worked. It runs when no worker runs.
+    ///
+    /// For a wanted line with none of its work waiting for the host and no job running or blocked:
+    /// - 2 or 3 attempts that did not land: a retry of the newest failed job is queued (`queue_retry`), unless
+    ///   one stands already or an interrupted job is waiting to be resumed. A refusal, such as the kill switch,
+    ///   is a note that names `athena retry <job>`; nothing is written.
+    /// - [`GIVE_UP_ATTEMPTS`] attempts: each open request of the line is closed as deemed impossible, naming
+    ///   the attempts and the last unmet criterion. A line with no open request gets a closed request that
+    ///   records the verdict, written in one commit ([`Athena::record_verdict`]); no state exists in which a
+    ///   worker could pick the line up.
+    ///
+    /// Also, an open request whose words repeat work that landed after at least two failed attempts is closed as
+    /// superseded, and a request whose reads were refused [`crate::reading::REFUSED_READS_GIVE_UP`] times by one
+    /// rule is closed as deemed impossible. The result is the notes for the drain's report.
+    pub fn settle_lines(&self, worked: &[String], ui: &dyn Ui) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            let Some(records) = self.settle_records() else {
+                return notes;
+            };
+            let (requests, stages) = self.stages(&records);
+            let Some(s) = stages
+                .iter()
+                .find(|s| !seen.contains(&s.first) && self.wanted(&records, &requests, s, worked))
+            else {
+                break;
+            };
+            seen.insert(s.first.clone());
+            self.settle_line(s, ui, &mut notes);
+        }
+        let Some(records) = self.settle_records() else {
+            return notes;
+        };
+        let (_, stages) = self.stages(&records);
+        for (id, landed) in superseded(&records, &stages) {
+            let why = format!("superseded: the work it asks for landed as job {landed}");
+            self.settle_close(&id, &why, ui, &mut notes);
+        }
+        for (id, reason) in crate::steward::set_aside_work(&records) {
+            self.settle_close(id.as_str(), &reason, ui, &mut notes);
+        }
+        notes
+    }
+
+    fn settle_records(&self) -> Option<Records> {
+        let head = self.head().ok()?;
+        Records::load(&self.git, &head).ok()
+    }
+
+    /// Closes the open request `id` with `why`. A request already closed is done; another error is a note.
+    fn settle_close(&self, id: &str, why: &str, ui: &dyn Ui, notes: &mut Vec<String>) {
+        match self.close_with(id, why, false, ui) {
+            Ok(_) => notes.push(format!("closed {id}: {why}")),
+            Err(e) if e.to_string().contains("already closed") => {}
+            Err(e) => notes.push(format!("could not close {id} ({why}): {e:#}")),
+        }
+    }
+
+    fn settle_line(&self, s: &Stage, ui: &dyn Ui, notes: &mut Vec<String>) {
+        if s.waiting > 0 || s.busy {
+            return;
+        }
+        if s.hard >= GIVE_UP_ATTEMPTS {
+            let unmet = s
+                .last_unmet
+                .as_deref()
+                .map_or("the last attempt did not finish", |u| u);
+            let why = format!(
+                "deemed impossible after {} attempts: {}",
+                s.hard,
+                crate::truncate_at_word(
+                    &unmet.split_whitespace().collect::<Vec<_>>().join(" "),
+                    200
+                )
+            );
+            if s.open.is_empty() {
+                match self.record_verdict(s, &why) {
+                    Ok(id) => notes.push(format!(
+                        "closed {id} as deemed impossible: line {} failed {} attempts",
+                        s.first, s.hard
+                    )),
+                    Err(e) => notes.push(format!(
+                        "could not record the verdict for line {}: {e:#}",
+                        s.first
+                    )),
+                }
+            }
+            for id in &s.open {
+                self.settle_close(id, &why, ui, notes);
+            }
+        } else if s.open_retry.is_none() && !s.interrupted {
+            let Some(job) = &s.owed_job else {
+                return;
+            };
+            match self.queue_retry(job, ui) {
+                Ok((id, _, _)) => notes.push(format!(
+                    "queued retry {id} of {job} (attempt {} of at most {GIVE_UP_ATTEMPTS})",
+                    s.hard + 1
+                )),
+                Err(e) => notes.push(format!(
+                    "line {} is owed a retry of {job}, which was not queued: {e:#}; `athena retry {job}` queues it",
+                    s.first
+                )),
+            }
+        }
+    }
+
+    /// Records that line `s` is deemed impossible when it has no open request: a request "try again on <job>"
+    /// with its score and a dropped outcome, in one commit, so no commit shows the request open. Returns the id.
+    fn record_verdict(&self, s: &Stage, why: &str) -> Result<String> {
+        use crate::commits::{NewFile, message};
+        use crate::scoring::{Closing, score, totals};
+        use athena_data::records::{AnyRecord, Outcome};
+        let target = s.owed_job.as_deref().unwrap_or(s.newest.as_str());
+        let head = self.head()?;
+        let records = Records::load(&self.git, &head)?;
+        let jc = crate::capability::JobConfig::at(&self.git, &head)?;
+        let words = format!("try again on {target}");
+        let (request, _) = self.new_request(&words, &jc, &records)?;
+        let id = request.job.clone();
+        let job = JobRecords {
+            id: Some(id.clone()),
+            request: Some(request.clone()),
+            ..JobRecords::default()
+        };
+        let at = crate::now();
+        let outcome = Outcome {
+            job: id.clone(),
+            state: OutcomeState::Dropped,
+            reason: format!("closed: {why}"),
+            at,
+            totals: Some(totals(&[], None)),
+            branch: self.git.current_branch().ok().flatten(),
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        };
+        self.commit_records_in(
+            &|head: &str| {
+                let records = Records::load(&self.git, head)?;
+                let score = score(&job, &records, &[], Closing::default(), None, at);
+                Ok(vec![
+                    NewFile::record(&AnyRecord::Request(request.clone())),
+                    NewFile::record(&AnyRecord::Score(Box::new(score))),
+                    NewFile::record(&AnyRecord::Outcome(Box::new(outcome.clone()))),
+                ])
+            },
+            &message(
+                &format!("Dropped: {}", crate::truncate_at_word(&words, 60)),
+                why,
+                &[("Athena-Job", id.as_str().to_string())],
+            ),
+            athena_gate::Scope::Commit,
+        )?;
+        Ok(id.as_str().to_string())
+    }
+
+    /// The next-step lines `athena status` shows for the open requests of lines that stopped: a retry owed,
+    /// work waiting for the host, a request on hold, a paused line, the verdict that will close it, or a diagnosed
+    /// read owed to a request whose reads were refused. A line with no open request is closed history and has
+    /// none: a closed request's terminal reason is its outcome.
+    pub fn stopped_lines(&self, records: &Records) -> Vec<String> {
+        let (_, stages) = self.stages(records);
+        let mut next = Vec::new();
+        for s in stages
+            .iter()
+            .filter(|s| !s.done && s.hard + s.waiting >= HOLD_ATTEMPTS)
+        {
+            for id in &s.open {
+                let state = records.jobs.get(id.as_str()).map(JobRecords::state);
+                let is_retry = records
+                    .jobs
+                    .get(id.as_str())
+                    .and_then(|j| j.request.as_ref())
+                    .is_some_and(|r| retried_job(records, &r.text).is_some());
+                let step = if !s.on_hold.is_empty() {
+                    let held = &s.on_hold[0];
+                    format!(
+                        "on hold: `athena release {held}` lets the ladder go on, or `athena close {held}`"
+                    )
+                } else if s.impossible {
+                    "closed as deemed impossible".to_string()
+                } else if s.waiting > 0 {
+                    let numbers: Vec<String> =
+                        s.unlanded.iter().map(|(_, n, _)| format!("#{n}")).collect();
+                    format!(
+                        "waiting for the host to take pull request {}",
+                        numbers.join(", ")
+                    )
+                } else if self.line_pause(records, &s.first).is_some() {
+                    format!("its line {} is paused (see above)", s.first)
+                } else if s.hard >= GIVE_UP_ATTEMPTS {
+                    format!(
+                        "will be closed as deemed impossible after {} attempts",
+                        s.hard
+                    )
+                } else if s.busy {
+                    "waiting on a running job of its line".to_string()
+                } else if is_retry && matches!(state, Some(JobState::Queued | JobState::Proposed)) {
+                    format!(
+                        "retry runs next (attempt {} of at most {GIVE_UP_ATTEMPTS})",
+                        s.hard + 1
+                    )
+                } else if let Some(retry) = s.open_retry.as_ref().filter(|r| *r != id) {
+                    format!("waiting on retry {retry}")
+                } else if let Some(job) = &s.owed_job {
+                    format!(
+                        "retry of {job} owed (attempt {} of at most {GIVE_UP_ATTEMPTS})",
+                        s.hard + 1
+                    )
+                } else {
+                    "its line will be retried".to_string()
+                };
+                next.push(format!(
+                    "request {id}: line {} has {} attempts that did not land; {step}",
+                    s.first,
+                    s.hard + s.waiting
+                ));
+            }
+        }
+        for job in records.request_jobs() {
+            let id = job.id();
+            match crate::reading::refusal_rung(job) {
+                crate::reading::RefusalRung::Diagnose => next.push(format!(
+                    "request {id}: its last two reads were refused by one rule; a diagnosed read is owed, then it is closed as deemed impossible if refused again"
+                )),
+                crate::reading::RefusalRung::Impossible if !job.on_hold() => next.push(format!(
+                    "request {id}: will be closed as deemed impossible by the next drain; ask again with the request reworded"
+                )),
+                _ => {}
+            }
+        }
+        next
     }
 
     /// The marks `athena status` shows: the stored marks ([`list_lines`]) that still hold. A pause is shown
@@ -1820,9 +2394,10 @@ mod watcher_tests {
             ]
         );
         let note = r.athena.hold_note(hold, &["pull request #11".to_string()]);
+        assert_eq!(hold.kind, HoldKind::Waiting);
         assert!(
             note.contains("2 attempts that did not land")
-                && note.contains("awaiting diagnosis")
+                && note.contains("nothing is retried or closed")
                 && note.contains("not taken by the host: pull request #11"),
             "{note}"
         );
@@ -1916,6 +2491,391 @@ mod watcher_tests {
         assert_eq!(holds.len(), 1);
         assert_eq!(holds[0].1.attempts, 2);
         assert_eq!(holds[0].1.unlanded.len(), 1);
+    }
+
+    const WORDS: &str = "describe the demo in the readme";
+
+    /// A rig whose first `n` verifier calls each reject a different criterion (so no line is paused), then pass.
+    fn ladder_rig(n: usize) -> Rig {
+        let mut verdicts: Vec<Option<usize>> = (0..n).map(Some).collect();
+        verdicts.extend([None, None]);
+        rig_build(
+            0.8,
+            0.01,
+            &verdicts,
+            crate::test_support::plenty_of_space,
+            true,
+            5,
+        )
+    }
+
+    /// `n` rejected attempts on one line, the first through `ask` and the others as retries. Returns the jobs.
+    fn rejected_line(r: &Rig, n: usize) -> Vec<JobId> {
+        let mut jobs: Vec<JobId> = Vec::new();
+        for _ in 0..n {
+            let text = jobs
+                .last()
+                .map_or(WORDS.to_string(), |last| format!("try again on {last}"));
+            let job = r.ask(&text);
+            assert_eq!(r.go(&job).unwrap(), OutcomeState::Rejected);
+            jobs.push(job);
+        }
+        jobs
+    }
+
+    fn commits(r: &Rig) -> usize {
+        r.athena
+            .git
+            .run(["rev-list", "--count", "HEAD"])
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// The request jobs of the records whose words start with `prefix`.
+    fn requests_starting(r: &Rig, prefix: &str) -> Vec<JobRecords> {
+        r.records()
+            .jobs
+            .values()
+            .filter(|j| {
+                j.request
+                    .as_ref()
+                    .is_some_and(|q| q.text.starts_with(prefix))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn settle(r: &Rig, worked: &[&JobId]) -> Vec<String> {
+        r.athena.settle_lines(&ids(worked), &Quiet)
+    }
+
+    #[test]
+    fn a_fresh_request_is_held_by_rung_and_a_closed_item_is_held_only_at_the_limit() {
+        let r = ladder_rig(4);
+        let line = rejected_line(&r, 1);
+        let carrier = r.athena.queue(WORDS).unwrap().0;
+        let held = |r: &Rig, jobs: &[&JobId]| r.athena.line_holds(&r.records(), &ids(jobs));
+        assert!(
+            held(&r, &[&line[0], &carrier]).is_empty(),
+            "one failed attempt holds nothing"
+        );
+        let more = rejected_line_from(&r, &line, 1);
+        let all: Vec<&JobId> = line.iter().chain(more.iter()).collect();
+        // Two attempts: only the fresh request that has not run is held; the retry and the closed items are not.
+        let holds = held(&r, &[all[0], all[1], &carrier]);
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        assert_eq!(holds[0].0, carrier.as_str());
+        assert_eq!(holds[0].1.kind, HoldKind::RetryOwed);
+        assert_eq!(holds[0].1.owed_job.as_deref(), Some(all[1].as_str()));
+        let note = r.athena.hold_note(&holds[0].1, &[]);
+        assert!(
+            note.contains(&format!(
+                "retry of {} owed (attempt 3 of at most 4)",
+                all[1]
+            )),
+            "{note}"
+        );
+        // Three attempts: the same.
+        let third = rejected_line_from(&r, &[all[1].clone()], 1);
+        assert_eq!(held(&r, &[all[0], all[1], &third[0], &carrier]).len(), 1);
+        // Four: every item asked is held, open or closed, so no worker starts a fifth.
+        let fourth = rejected_line_from(&r, &third, 1);
+        let jobs = [all[0], all[1], &third[0], &fourth[0], &carrier];
+        let holds = held(&r, &jobs);
+        assert_eq!(holds.len(), 5, "{holds:?}");
+        assert!(
+            holds
+                .iter()
+                .all(|(_, h)| h.kind == HoldKind::Limit && h.attempts == 4)
+        );
+        let note = r.athena.hold_note(&holds[0].1, &[]);
+        assert!(note.contains("deemed impossible"), "{note}");
+    }
+
+    /// `n` more rejected retries after the last of `after`.
+    fn rejected_line_from(r: &Rig, after: &[JobId], n: usize) -> Vec<JobId> {
+        let mut jobs: Vec<JobId> = Vec::new();
+        for _ in 0..n {
+            let last = jobs.last().or(after.last()).unwrap();
+            let job = r.ask(&format!("try again on {last}"));
+            assert_eq!(r.go(&job).unwrap(), OutcomeState::Rejected);
+            jobs.push(job);
+        }
+        jobs
+    }
+
+    #[test]
+    fn settle_queues_a_retry_of_the_newest_failed_job_once() {
+        let r = ladder_rig(4);
+        let line = rejected_line(&r, 2);
+        let carrier = r.athena.queue(WORDS).unwrap().0;
+        let notes = settle(&r, &[]);
+        let want = format!("(attempt 3 of at most {GIVE_UP_ATTEMPTS})");
+        assert!(
+            notes.iter().any(|n| n.starts_with("queued retry")
+                && n.contains(&line[1].to_string())
+                && n.contains(&want)),
+            "{notes:?}"
+        );
+        let retries = requests_starting(&r, &format!("try again on {}", line[1]));
+        assert_eq!(retries.len(), 1, "the one retry settle queued");
+        let queued: Vec<_> = retries
+            .iter()
+            .filter(|j| j.state() == JobState::Queued)
+            .collect();
+        assert_eq!(queued.len(), 1);
+        // Idempotent: the retry stands, so a second settle writes nothing.
+        let before = commits(&r);
+        assert!(settle(&r, &[]).is_empty());
+        assert_eq!(commits(&r), before);
+        // The fresh request waits on it, and status says so.
+        let next = r.athena.stopped_lines(&r.records());
+        assert!(
+            next.iter()
+                .any(|l| l.contains(carrier.as_str()) && l.contains("waiting on retry")),
+            "{next:?}"
+        );
+        assert!(
+            next.iter()
+                .any(|l| l.contains("retry runs next (attempt 3 of at most 4)")),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn settle_closes_an_open_request_at_the_limit_and_records_the_reason() {
+        let r = ladder_rig(4);
+        let line = rejected_line(&r, 4);
+        let carrier = r.athena.queue(WORDS).unwrap().0;
+        let next = r.athena.stopped_lines(&r.records());
+        assert!(
+            next.iter()
+                .any(|l| l.contains("will be closed as deemed impossible after 4 attempts")),
+            "{next:?}"
+        );
+        let notes = settle(&r, &[]);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("deemed impossible after 4 attempts")),
+            "{notes:?}"
+        );
+        let records = r.records();
+        let job = &records.jobs[carrier.as_str()];
+        assert_eq!(job.state(), JobState::Closed(OutcomeState::Dropped));
+        let reason = &job.outcome.as_ref().unwrap().reason;
+        assert!(
+            reason.starts_with("closed: deemed impossible after 4 attempts"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(CRITERIA[3]),
+            "the last unmet criterion is named: {reason}"
+        );
+        assert_eq!(
+            deemed_impossible_jobs(&records),
+            vec![carrier.as_str().to_string()]
+        );
+        let before = commits(&r);
+        assert!(settle(&r, &[]).is_empty(), "nothing more to do");
+        assert_eq!(commits(&r), before);
+        assert_eq!(line.len(), 4);
+    }
+
+    #[test]
+    fn a_line_with_no_open_request_gets_its_verdict_in_one_commit_only_when_worked() {
+        let r = ladder_rig(4);
+        let line = rejected_line(&r, 4);
+        let before = commits(&r);
+        assert!(
+            settle(&r, &[]).is_empty(),
+            "history nobody works is left alone"
+        );
+        assert_eq!(commits(&r), before);
+        let notes = settle(&r, &[&line[3]]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            commits(&r),
+            before + 1,
+            "request, score and outcome are one commit"
+        );
+        let verdicts = requests_starting(&r, &format!("try again on {}", line[3]));
+        assert_eq!(verdicts.len(), 1);
+        let reason = &verdicts[0].outcome.as_ref().unwrap().reason;
+        assert!(
+            reason.starts_with("closed: deemed impossible after 4 attempts"),
+            "{reason}"
+        );
+        assert_eq!(verdicts[0].state(), JobState::Closed(OutcomeState::Dropped));
+        assert!(verdicts[0].job.is_none(), "no job, so no attempt is added");
+        assert!(
+            settle(&r, &[&line[3]]).is_empty(),
+            "the verdict is recorded once"
+        );
+        assert_eq!(commits(&r), before + 1);
+        let records = r.records();
+        assert_eq!(group_lines(&request_records(&records)).len(), 1);
+        assert!(r.athena.stopped_lines(&records).is_empty());
+    }
+
+    #[test]
+    fn a_worked_line_at_two_attempts_gets_a_retry_but_one_whose_newest_request_a_person_closed_does_not()
+     {
+        let r = ladder_rig(2);
+        let line = rejected_line(&r, 2);
+        let closed = r.athena.queue(WORDS).unwrap().0;
+        r.athena
+            .close(closed.as_str(), "not wanted", &Quiet)
+            .unwrap();
+        let before = commits(&r);
+        assert!(settle(&r, &[&line[1]]).is_empty());
+        assert_eq!(commits(&r), before, "closed history: no retry");
+        // An older open request keeps the line wanted whatever the newest request is.
+        let r = ladder_rig(2);
+        let line = rejected_line(&r, 2);
+        let open = r.athena.queue(WORDS).unwrap().0;
+        let closed = r.athena.queue(WORDS).unwrap().0;
+        r.athena
+            .close(closed.as_str(), "not wanted", &Quiet)
+            .unwrap();
+        let notes = settle(&r, &[]);
+        assert!(
+            notes.iter().any(|n| n.starts_with("queued retry")),
+            "{notes:?} {open} {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_with_a_request_on_hold_gets_no_retry_and_no_close() {
+        for attempts in [2, 4] {
+            let r = ladder_rig(attempts);
+            let line = rejected_line(&r, attempts);
+            let held = r.athena.queue(WORDS).unwrap().0;
+            let open = r.athena.queue(WORDS).unwrap().0;
+            r.athena.set_hold(held.as_str()).unwrap();
+            let before = commits(&r);
+            assert!(settle(&r, &[&line[attempts - 1], &open]).is_empty());
+            assert_eq!(commits(&r), before, "{attempts} attempts");
+            let records = r.records();
+            assert_eq!(records.jobs[held.as_str()].state(), JobState::Queued);
+            assert_eq!(records.jobs[open.as_str()].state(), JobState::Queued);
+            let holds = r.athena.line_holds(&records, &ids(&[&open]));
+            assert!(
+                r.athena
+                    .hold_note(&holds[0].1, &[])
+                    .contains(&format!("athena release {held}"))
+            );
+            let next = r.athena.stopped_lines(&records);
+            assert!(
+                next.iter()
+                    .any(|l| l.contains("on hold") && l.contains("athena release")),
+                "{next:?}"
+            );
+            // Released, the ladder goes on.
+            r.athena.release_hold(held.as_str()).unwrap();
+            assert!(!settle(&r, &[]).is_empty(), "{attempts} attempts");
+        }
+    }
+
+    #[test]
+    fn the_kill_switch_stops_the_retry_and_the_note_names_athena_retry_but_a_close_still_happens() {
+        let r = ladder_rig(2);
+        let line = rejected_line(&r, 2);
+        let _carrier = r.athena.queue(WORDS).unwrap().0;
+        r.athena.stop().unwrap();
+        let before = commits(&r);
+        let notes = settle(&r, &[]);
+        assert_eq!(
+            commits(&r),
+            before,
+            "no retry is queued under the kill switch"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("kill switch")
+                    && n.contains(&format!("athena retry {}", line[1]))),
+            "{notes:?}"
+        );
+        let r = ladder_rig(4);
+        rejected_line(&r, 4);
+        let carrier = r.athena.queue(WORDS).unwrap().0;
+        r.athena.stop().unwrap();
+        settle(&r, &[]);
+        assert_eq!(
+            r.records().jobs[carrier.as_str()].state(),
+            JobState::Closed(OutcomeState::Dropped)
+        );
+    }
+
+    #[test]
+    fn waiting_work_is_never_retried_or_closed_and_a_paused_line_is_skipped() {
+        let r = rig_counting(0.8, 0.01, &[None, None, None, None]);
+        let (a, b) = two_collisions(&r);
+        store_pr(&r, &a, 11, crate::pr::LinkState::Open);
+        store_pr(&r, &b, 12, crate::pr::LinkState::Open);
+        let _open = r.athena.queue(WORDS).unwrap().0;
+        let before = commits(&r);
+        assert!(settle(&r, &[&a, &b]).is_empty());
+        assert_eq!(commits(&r), before);
+        let next = r.athena.stopped_lines(&r.records());
+        assert!(
+            next.iter()
+                .any(|l| l.contains("waiting for the host to take pull request #11")),
+            "{next:?}"
+        );
+        // A paused line: the same criterion rejected twice.
+        let r = rig(0.8, 0.01, &[Some(0), Some(0)]);
+        let (_, b) = r.two_rejections();
+        let _open = r.athena.queue(WORDS).unwrap().0;
+        let before = commits(&r);
+        assert!(settle(&r, &[&b]).is_empty());
+        assert_eq!(commits(&r), before);
+        let next = r.athena.stopped_lines(&r.records());
+        assert!(next.iter().any(|l| l.contains("is paused")), "{next:?}");
+    }
+
+    #[test]
+    fn a_request_asked_before_a_retry_landed_is_superseded_and_one_asked_after_is_not() {
+        let r = rig_counting(0.8, 0.01, &[Some(0), Some(1), None, None, None]);
+        let a = r.ask(WORDS);
+        assert_eq!(r.go(&a).unwrap(), OutcomeState::Rejected);
+        let b = r.ask(&format!("try again on {a}"));
+        assert_eq!(r.go(&b).unwrap(), OutcomeState::Rejected);
+        let carrier = r.athena.queue(WORDS).unwrap().0;
+        let c = r.ask(&format!("try again on {b}"));
+        assert_eq!(r.go(&c).unwrap(), OutcomeState::Landed);
+        let after = r.athena.queue(WORDS).unwrap().0;
+        let notes = settle(&r, &[]);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("superseded") && n.contains(c.as_str())),
+            "{notes:?}"
+        );
+        let records = r.records();
+        assert_eq!(
+            records.jobs[carrier.as_str()].state(),
+            JobState::Closed(OutcomeState::Dropped)
+        );
+        assert!(
+            records.jobs[carrier.as_str()]
+                .outcome
+                .as_ref()
+                .unwrap()
+                .reason
+                .starts_with(SUPERSEDED_PREFIX)
+        );
+        assert_eq!(
+            records.jobs[after.as_str()].state(),
+            JobState::Queued,
+            "asked after the landing"
+        );
+        // A superseded close is not someone else's close, and on hold is left alone.
+        r.athena.set_hold(after.as_str()).unwrap();
+        assert!(settle(&r, &[]).is_empty());
     }
 
     #[test]

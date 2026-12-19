@@ -6729,3 +6729,65 @@ should replace those estimates with its figures.
   request-to-main under the new limits (no job has run under them), the build-folder wait, peak in-flight jobs,
   group sizes, the real size of a slot directory, why the drain was not running a job, and the container-restart,
   stale-build and base-failing-test incidents, which stay follow-up jobs.
+
+## D212 · A request that keeps failing is retried with a diagnosis, then closed as deemed impossible (the keep-at-it ladder)
+
+- **Status:** accepted and built. Amends D127. Files: `crates/athena-core/src/scope_guard.rs` (`GIVE_UP_ATTEMPTS`,
+  `line_holds`, `settle_lines`, `stopped_lines`), `crates/athena-core/src/reading.rs` (`REFUSED_READS_GIVE_UP`,
+  `refusal_rung`, `refusal_seed`, `read_seeded`), `crates/athena-core/src/steward.rs`,
+  `crates/athena-core/src/status.rs`, `crates/athena-cli/src/drain.rs`, `crates/athena-cli/src/main.rs` and
+  `crates/athena-cli/tests/drain.rs`.
+- **Case:** D127 holds a line once it has two attempts that did not land and says the line is "awaiting
+  diagnosis". The diagnosis was never built, so the drain only passed the line over with a note that it would not
+  retry it, and a request whose last two reads were refused by one reading rule was set aside the same way. Neither
+  had a retry, a limit or a recorded end, so such a request stayed open for ever and the person had to find it in
+  the report. This is the second delivery of the change: the first was rejected only because an unrelated test,
+  `a_failed_check_retries_from_the_base`, failed in CI; that test is not edited here.
+- **Decision:** The ladder is derived from the records each time; no record, config key or stored mark is added.
+  (1) A line with 2 or 3 attempts that did not land (rejected or failed, none accepted, none verified and
+  waiting for the host) is owed a retry of its newest failed job. The drain's settle step, `Drain::settle`, queues
+  it with `athena retry`, between waves with no worker running: before the queue is first listed, after each wave
+  has joined and once after the loop, a stop included, so a job-limit or budget stop does not lose it. A fresh
+  request that has not run waits on that retry. (2) With 4 attempts (`GIVE_UP_ATTEMPTS`, a constant in
+  athena-core) the line is deemed impossible: each open request of the line is closed with the reason `deemed
+  impossible after 4 attempts: <last unmet criterion>`, or, when none is open, one closed request recording that
+  reason is written in one commit with its score and outcome, so no state exists that a worker could pick up. What
+  depends on such a job stays held. With W workers a line can overshoot 4 by at most W - 1 attempts, because the
+  check at the top of each worker's loop holds any item of a line at 4. (3) Verified work whose pull request the
+  host has not taken is never retried or closed; it waits. (4) A request whose last two reads were refused by one
+  named reading rule gets one more read whose first run is told the rule and the refusal text; a third refusal by
+  that rule closes it as deemed impossible, naming the rule (`REFUSED_READS_GIVE_UP` = 3). (5) A request the user put
+  on hold keeps the ladder away from its whole line, and a paused line is left alone; a line with no open request
+  whose newest request someone else closed is closed history. (6) An open request with the words of work that
+  landed after at least two failed attempts, received before that work landed, is closed as superseded. (7) A
+  limit-and-reason line is shown in `athena status` for every open request of a stopped line. Documented limits,
+  kept on purpose: a pull request closed unmerged keeps its line waiting; Hestia may queue a deemed-impossible
+  cause again, and a request with the same words joins the line and is closed again until the words change; a
+  refused-read count is per request and alternating rules never reach 3 in a row; and a retry owed to a line with no
+  open request is lost when it cannot be queued after the drain ended (the kill switch, the budget check) or when
+  the drain dies or a worker panics before settle runs, with `athena retry <job>` as the way back, named in the
+  report.
+- **Alternatives:**
+  - (a) A diagnosis job per line, as D127 imagined: rejected, a retry that reads the earlier failure is a diagnosis
+    that already exists (`athena retry` carries the failed job's reason and findings into the reading).
+  - (b) Close at 3 attempts: rejected, T1 flags at 3 and the in-loop retry already makes the second; 4 gives two
+    attempts after the first owed retry.
+  - (c) Queue the retry for the line inside each worker: rejected, three workers would each queue one; a serial step
+    after the wave is one writer.
+  - (d) Count unlanded pull requests toward the limit: rejected, verified work that the host may still merge must
+    not be closed, and the close is not reversible.
+  - (e) A config key for the limits: rejected, it needs `athena.toml` and the limits are not tuned per repository.
+- **Tradeoff:** Up to W - 1 extra attempts past 4 with W workers; one more reader call for a request refused
+  twice; a line with a request on hold is never settled until it is released or closed; and the limits, 4 and 3, are
+  estimates from the trailer jobs of D127, not measured.
+- **Reversal cost:** Set `GIVE_UP_ATTEMPTS` and `REFUSED_READS_GIVE_UP` back and drop the `settle` calls of
+  `drain_with`; the hold of D127 returns with `line_holds`' old rule. No record shape changes, so closed requests
+  stay closed.
+- **Provenance:** Request of this job: "try again on 20261219-065123-x91d". Accepted reading: "Retry of job
+  20261219-065123-x91d (rejected only because the unrelated flaky test a_failed_check_retries_from_the_base failed in
+  CI). Re-deliver the keep-at-it drain change: a request stopped by 2 unlanded attempts or two refused readings is
+  retried with a diagnosis, then closed with a recorded \"deemed impossible\" reason after a stated limit." Sri's own
+  earlier wording is not in this job's working copy (it has no records), so none is quoted. Read: `scope_guard.rs`,
+  `reading.rs`, `steward.rs`, `status.rs`, `drain.rs`. Ran: `cargo test -p athena-core`, `cargo test -p athena-cli
+  --test drain`. Not measured: how often a request reaches the limit on real records; the figures 4 and 3 are
+  estimates.

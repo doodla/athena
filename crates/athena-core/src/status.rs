@@ -1207,7 +1207,7 @@ impl Athena {
             let id = &line.id;
             match line.state.as_str() {
                 "queued" => next.push(format!("athena go {id}   # reads it first, then asks to run it · or: athena close {id} --why \"...\"")),
-                "proposed" if line.set_aside.is_some() => next.push(format!("athena close {id} --why \"needs rewording\"   # then ask again with the request reworded · or: athena go {id}   # reads it again")),
+                "proposed" if line.set_aside.is_some() => next.push(format!("the next drain closes {id} as deemed impossible: its last 3 reads were refused by one rule   # ask again with the request reworded · or: athena close {id} --why \"...\"")),
                 "proposed" => next.push(format!("athena go {id}   # or: athena correct {id} \"<line>\" · athena close {id} --why \"...\"")),
                 "declined" => next.push(format!("athena correct {id} \"<line>\"   # or: athena close {id} --why \"...\"")),
                 "interrupted" => match &line.retried_as {
@@ -1259,6 +1259,8 @@ impl Athena {
             next.push("athena start   # the kill switch is on; new work is blocked".into());
         }
         next.extend(self.open_job_next_lines(&records, &scan.open));
+        // Every open request of a line that stopped shows the retry it is owed or why it ends.
+        next.extend(self.stopped_lines(&records));
         // Marks that no longer hold under the current attempts are not shown.
         let lines = self.live_marks(&records);
         for l in lines.iter().filter(|l| l.is_pause()) {
