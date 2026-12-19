@@ -1,0 +1,143 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261219-103436-ka16",
+  "base_commit": "538bdcfcf0fdc2509476579c947e3a262054d45d",
+  "base_fingerprint": "sha256:7c9bd9057d04c417a479c14b1bf744596325e2be59c4c28fa18c85df67ca797c",
+  "previous_job": "20261219-041740-t1ft",
+  "candidate_commit": "70a74531e7cfa4ad5234e4c32c7cbf541da1abef",
+  "candidate_tree": "33f858aca8a13d18b751b26a4f02e5abc6a6906d",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 597567
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 38998
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 130872
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 428925
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 50568
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 470028
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 579285
+    }
+  ],
+  "fingerprint": "sha256:cf43c2316239fe14362e697caedda374095a99341f5d5ff79e836f313a753dae",
+  "violations": [],
+  "producer_report": {
+    "summary": "The pid file (`drain.pid`) now stores the limits the drain started with. That fixes the root cause: the custody record kept no limits, and only `status` and `drain-status` showed the dead-drain notice. `PidRecord` gains `budget_usd`, `target_rating` and `max_jobs` as `Option` fields with `#[serde(default)]`. Old four-field files still parse as a dead drain. `guarded_with` and `PidGuard::acquire` record the limits when a drain starts. `display::dead_drain_notice` reads the dead drain's record and prints `athena drain --budget B --rating-threshold R --job-limit N`, or plain `athena drain` when the file has no limits. The budget is the full original one, because the dead drain's spend is not recorded. `athena drain` now prints the interrupted jobs with 'this drain retries them now'. It does this after `refuse_start` and before the worker spawns, so a refused start prints no such line. I added tests in `tests/drain.rs`, `tests/detach.rs` and a display unit test. The CHANGELOG entry and decision D210 are in. fmt, clippy, the retry test file and the full workspace test run all passed. Criterion 3 is only partly covered, as noted in `open_issues`. `retry.rs` needed no change.",
+    "files": [
+      "crates/athena-cli/src/drain.rs",
+      "crates/athena-cli/src/display.rs",
+      "crates/athena-cli/src/commands.rs",
+      "crates/athena-cli/tests/detach.rs",
+      "crates/athena-cli/tests/drain.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "clean after cargo fmt --all"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "no warnings"
+      },
+      {
+        "command": "cargo test -p athena-cli --test retry",
+        "result": "pass",
+        "note": "29 passed, including a_failed_check_retries_from_the_base; no steadying needed"
+      },
+      {
+        "command": "cargo test --locked --quiet",
+        "result": "pass",
+        "note": "whole workspace, every result line ok, 0 failed (includes the policy and mirrors tests)"
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain -- dead_drain the_pid_file the_dead; cargo test -p athena-cli --test drain a_drain_over; cargo test -p athena-cli --test detach a_second_drain; cargo test -p athena-cli --lib dead_drain",
+        "result": "pass",
+        "note": "new and changed tests pass"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A test in crates/athena-cli/tests/detach.rs or tests/drain.rs writes a pid record with limits for a dead pid, leaves a job interrupted, and asserts the notice text names the job and the exact `athena drain --budget <recorded budget> ...` resume command. It fails on an assertion, not on a compile error, against the old notice wording. Run `cargo test`.",
+        "status": "met",
+        "evidence": "left to Athena's checks. Test the_dead_drain_notice_names_the_job_and_the_exact_resume_command_with_the_recorded_limits in crates/athena-cli/tests/drain.rs asserts the job id and `athena drain --budget 12.5 --rating-threshold 4 --job-limit 7`. It ran and passed here. Old wording printed plain `athena drain`, so it fails on assertion. Display unit test the_dead_drain_notice_names_jobs_and_repeats_the_recorded_limits also asserts the wording."
+      },
+      {
+        "criterion": "A test starts a drain via PidGuard::acquire and asserts the pid file holds the limits; a second test reads an old pid file without the new fields and gets DrainState::NotRunning(Dead), not Unreadable. Run `cargo test`.",
+        "status": "met",
+        "evidence": "left to Athena's checks. the_pid_file_holds_the_limits_and_an_old_file_without_them_is_a_dead_drain_not_unreadable (tests/drain.rs) calls PidGuard::acquire with Some(&limits), reads drain.pid back and asserts the three fields, then writes a four-field file and asserts DrainState::NotRunning(NotRunning::Dead(4000000000)). It passed. The brief asks for two tests, but both checks sit in this one."
+      },
+      {
+        "criterion": "A test shows `athena drain` started over a dead drain with interrupted jobs prints the notice naming those jobs before resuming them, and that a start refused by refuse_start (outdated build) prints no 'retries them now' line. Run `cargo test`.",
+        "status": "unmet",
+        "evidence": "left to Athena's checks. Partly met. commands::start_drain_worker prints drain::resume_notice only after refuse_start returns Ok, before the worker spawns. Tests/drain.rs the_dead_drain_notice_names_the_job_and_the_exact_resume_command... asserts resume_notice names the job and says 'retries them now'. a_drain_over_a_live_drain_or_without_interrupted_jobs_prints_no_retries_them_now_line asserts None for a live drain. detach.rs a_second_drain_is_refused_while_one_is_live asserts no 'retries them now' in stderr on a refused start. Not met: no test runs the CLI binary over a dead drain with an interrupted job, and none covers the outdated-build refusal. Both would need an interrupted job in the scratch repository."
+      },
+      {
+        "criterion": "The root cause (the custody record keeps no limits and the dead-worker notice is shown only by status and drain-status) is named in a CHANGELOG.md entry and in a new appended decision at the end of docs/decisions.md with a Provenance bullet; existing decision entries are unchanged.",
+        "status": "met",
+        "evidence": "CHANGELOG.md: new first bullet under Unreleased/Added begins 'The notice for a dead drain now names the interrupted jobs...' and has 'Root cause: the custody record (drain.pid) kept no limits ... shown only by athena status and athena drain-status'. docs/decisions.md: D210 appended after D209 with a Provenance bullet; no earlier line changed."
+      },
+      {
+        "criterion": "PidRecord in crates/athena-cli/src/drain.rs carries budget_usd, target_rating and max_jobs as Option fields with #[serde(default)]; the diff touches only the listed deliverables.",
+        "status": "met",
+        "evidence": "drain.rs PidRecord has budget_usd: Option<f64>, target_rating: Option<u8>, max_jobs: Option<u32>, each preceded by #[serde(default)]. Files changed: drain.rs, display.rs, commands.rs, tests/detach.rs, tests/drain.rs, CHANGELOG.md, docs/decisions.md. retry.rs is untouched."
+      },
+      {
+        "criterion": "Run `cargo test` and `cargo test -p athena-cli --test retry`: all pass, including a_failed_check_retries_from_the_base, with no flakiness. Also `cargo clippy` and `cargo fmt --check` pass; the verifier cites those commands or the recorded checks on the same final tree (D115).",
+        "status": "met",
+        "evidence": "Ran `cargo test --locked --quiet`: all results ok, 0 failed. Ran `cargo test -p athena-cli --test retry`: 29 passed, including a_failed_check_retries_from_the_base. Ran `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`: clean. One run each, so flakiness is not ruled out."
+      }
+    ],
+    "open_issues": [
+      "Criterion 3 is only partly covered. The ordering of resume_notice after refuse_start is in commands::start_drain_worker, but no test runs the CLI over a dead drain with an interrupted job, and none covers the outdated-build refusal.",
+      "The resume command suggests the full original budget; the dead drain's spend is not recorded (stated in D210).",
+      "The foreground `athena drain --foreground` path prints no resume notice; only the detached start does."
+    ],
+    "mistakes": [
+      "The first PidRecord edit dropped Eq and broke compilation in four enums; fixed with a marker impl.",
+      "I did not add a test that runs the CLI binary over a dead drain with an interrupted job, or one for the outdated-build refusal. Criterion 3 is only partly covered."
+    ],
+    "learnings": [
+      "PidRecord derived Eq, which f64 breaks; it now derives PartialEq and has a marker `impl Eq`, because DrainState, StopOutcome and RestartReport derive Eq.",
+      "guarded keeps its old signature and forwards to the new guarded_with, which takes the limits; this avoids editing about ten callers.",
+      "a_failed_check_retries_from_the_base passed in the retry test target and in the full suite on this tree, so retry.rs was not changed."
+    ],
+    "desires": [
+      "A way to build an interrupted job inside the scratch repository that the CLI binary uses, so an end-to-end `athena drain` test over a dead drain is cheap."
+    ]
+  }
+}
