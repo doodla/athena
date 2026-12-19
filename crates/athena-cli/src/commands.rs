@@ -385,10 +385,15 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
     // One drain per state directory: this refuses a build older than the landed code and a second
     // live drain, and clears a stop left by an earlier run (unless this is the same drain carrying on
     // after its own rebuild). The pid file is removed when the run ends.
-    let report = drain::guarded(
+    let report = drain::guarded_with(
         athena.state.root(),
         &drain::RealProcs,
         &build,
+        Some(&drain::Limits {
+            budget_usd: budget,
+            target_rating: rating_threshold,
+            max_jobs: job_limit,
+        }),
         &|| athena.stale_build(),
         || {
             // `[parallel] max_concurrency` from the head commit's athena.toml; 1 is one job at a time.
@@ -445,6 +450,11 @@ pub(crate) fn drain_reexec_args(left: &drain::Limits, json: bool) -> Vec<String>
 fn start_drain_worker(athena: &Athena, build: &str, limits: &drain::Limits) -> Result<u8> {
     let root = athena.state.root();
     drain::refuse_start(root, &drain::RealProcs, &|| athena.stale_build())?;
+    // Only after the refusals: a refused start retries nothing. The old pid file is still there, so this
+    // names the jobs the dead drain left, before the new worker takes the file and retries them.
+    if let Some(notice) = drain::resume_notice(athena, &drain::RealProcs)? {
+        eprint!("{notice}");
+    }
     let log = drain::log_file(root);
     // This drain's lines start here: an older run's lines for a reused pid are not read as its own.
     let offset = drain::log_len(&log);
