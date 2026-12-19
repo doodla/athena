@@ -1,0 +1,172 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-041740-t1ft",
+  "n": 1,
+  "at": "2026-12-19T04:18:09.235401294Z",
+  "invocation_seq": 1,
+  "base_commit": "7c76a93e15fac31e44f7c29faeb8d76b0b78948f",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Build Hades cut 1 gate list report that counts reading-rule refusals",
+  "summary": "Retry of job 20261218-153423-v6g5 (rejected for its gate list marking reading rules 'never fired'). It builds the cut-1 gate list report in gate_counts.rs from the base, counting each reading rule's refusals from the recorded reading_attempt.refusal, with 'not measured' where a gate's records are not read. The audience is Sri and the Hades design, which needs a true list of silent gates before any cut.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Unit tests plus cargo test, clippy and fmt criteria."
+    },
+    {
+      "id": "verified",
+      "how": "Behavior criteria name cargo test runs on fixtures in the recorded shape."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Tests assert a refusing rule shows a non-zero count, not that fields exist."
+    },
+    {
+      "id": "root-cause",
+      "how": "Counts reading refusals from their real record source, not a patch for one rule."
+    },
+    {
+      "id": "strangers",
+      "how": "Doc comments and decision written for an outside reader."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Job 20261218-153423-v6g5 addressed: its candidate is discarded and this retry starts from base, so it rebuilds job 1 of docs/design/hades.md section 11 with every finding fixed. Major (reading rules always 'never fired'): fixed by counting refusals from reading_attempt.refusal.rule. Minor 1 (known_gate_names omitted 'build-output', 'study-outside-directory', 'study-one-directory', 'check_reading_size'): fixed by listing them. Minor 2 (drift tests read source text): fixed by a compiler-checked single source of names where feasible, otherwise the limit is recorded in the decision's Tradeoff.",
+    "Files that candidate changed, all kept as deliverables: CHANGELOG.md, crates/athena-core/src/admission.rs, crates/athena-core/src/gate_counts.rs, crates/athena-core/src/reading/checks.rs, docs/decision-links.toml, docs/decisions.md, docs/design/hades.md. crates/athena-core/src/status.rs was in the old scope and is kept as a possible deliverable.",
+    "Code survey: read crates/athena-core/src/gate_counts.rs (gate_counts and gates_of count ends only from job verification checks and candidate.violations; GateCount has gate, ends and disagreements) and crates/athena-core/src/status.rs (ReadingRuleStats::compute reads Invocation.reading_attempt.refusal.rule for reader invocations but only over the newest READING_WINDOW=50 first readings). The report needs all-time refusal counts, so it adds a reader that is not windowed, or it reuses a shared helper in status.rs. No new record or data file is added, so no records allow-list change is needed. The entry point is a new public function in gate_counts.rs taking &Records.",
+    "Existing code: extends crates/athena-core/src/gate_counts.rs and reuses the rule names in crates/athena-core/src/admission.rs, crates/athena-core/src/reading/checks.rs and crates/athena-core/src/status.rs (RuleRefusals, ReadingRuleStats); docs/design/hades.md section 5.1 defines 'never fires' as 'ended no job and rejected nothing'.",
+    "Records measure: this is a read-only report over records, so no refusal rule changes. The expected output is checked against the records by reading counts back from the fixture shapes.",
+    "Report groups: never_fired (0 ends and 0 refusals, measured), overruled (disagreements > 0), redundant (ended exactly the same jobs as another gate), and not_measured (a gate whose firings come from a source the report does not read). A gate with recorded firings is never in never_fired.",
+    "Decision numbering: the new decision is appended after the highest existing number in docs/decisions.md. It has a Provenance bullet, and amends the earlier Hades design decision, with a link in docs/decision-links.toml only if it amends or supersedes.",
+    "Out of scope in effect: no new refusal rule, no queue-order change and no prompt change, so prompt headroom is untouched."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A unit test in crates/athena-core/src/gate_counts.rs builds fixture Records in the recorded shape of real reader refusals (reader Invocation with reading_attempt.refusal.rule set): one reading rule that refused several readings, and one rule that refused none. `cargo test -p athena-core gate_counts` passes. The test asserts the refusing rule shows its real count and is not in never_fired, and the other rule is in never_fired.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A unit test in the same module builds fixtures with one gate that ended no job, one that ended jobs and was overruled, and one that ended the same jobs as another gate. `cargo test -p athena-core gate_counts` passes and asserts each lands in its own group (never fired, overruled, redundant).",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff to crates/athena-core/src/gate_counts.rs adds a public report function that takes &Records and returns every gate from the full list, including gates with 0 ends. Each row has ends, disagreements and, for reading rules, refusals counted over all recorded reader invocations (not the 50-reading window). A Grep of the diff finds it.",
+      "kind": "content"
+    },
+    {
+      "text": "A gate whose firings the report cannot read is printed as 'not measured', never 'never fired'. The full list includes 'build-output', 'study-outside-directory', 'study-one-directory' and 'check_reading_size' as well as the admission rules, the reading rules and the checks. A test fails when a rule is added without being listed. The diff shows the names are reused from admission.rs and reading/checks.rs, not copied.",
+      "kind": "content"
+    },
+    {
+      "text": "The code and doc comment keep 'overruled' apart from 'redundant', and say gate_counts is not a measure of overlap with the verifier.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo test`, `cargo clippy` and `cargo fmt --check` pass on the final tree, per the recorded Athena checks (D115).",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry for the job. docs/design/hades.md says build plan job 1 is built. docs/decisions.md has a new appended decision with a Provenance bullet that records the reading-rule source and the 'not measured' rule, with no existing entry edited. docs/decision-links.toml changes only if the decision amends or supersedes an earlier one.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff adds no new check, refusal rule, prompt line or queue-order change (design R3), and touches no file in records/, athena.toml or defaults.toml.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/gate_counts.rs",
+      "action": "modify",
+      "p": 0.99
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/design/hades.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.5
+    }
+  ],
+  "out_of_scope": [
+    "Build plan jobs 2 to 8 (unowned check finder, stuck-work finder, cut-adds-nothing check, cut note check, error review cut, filer in queue order, role registration)",
+    "Making any actual cut or removing any gate",
+    "New refusal rules, queue-order changes or prompt changes",
+    "Rollback and restart recovery",
+    "Deleting caches or worktrees",
+    "Edits to records/, athena.toml or defaults.toml"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.62,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.5,
+        "p90": 5.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2200.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6873065015479877,
+      "p_user_intervenes": 0.089875173370319,
+      "cost_usd": {
+        "p10": 0.5591668897015439,
+        "p50": 1.6270095246958143,
+        "p90": 7.621379494029825
+      },
+      "wall_time_s": {
+        "p10": 613.4685958832613,
+        "p50": 2307.3261221029993,
+        "p90": 5140.92644729396
+      }
+    }
+  },
+  "departures": "Slightly lower verification pass rate: the previous attempt was rejected on soundness, and this one also touches several record sources."
+}
