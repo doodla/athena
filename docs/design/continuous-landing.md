@@ -1,6 +1,7 @@
 # Continuous landing inside the drain: design for the landing and rebuild stage
 
-Status: proposed (D155). Nothing here is built. Nothing in `crates/`, `xtask/`, `athena.toml`, `defaults.toml` or
+Status: proposed (D155). Nothing here is built, except the sweeps of waiting pull requests described as **existing**
+in section 3 (D207 and D208). Nothing in `crates/`, `xtask/`, `athena.toml`, `defaults.toml` or
 `.github/workflows/` changes with this note. Written for the Athena maintainers and for the next throughput review,
 which scores the prediction in section 5.
 
@@ -54,8 +55,9 @@ What today's code does after the verifier passes (read in `drain.rs` and `wiring
 1. `Drain::land` takes the `landing` lock and holds it for the whole land call, which includes the wait on the
    pull request's checks: up to thirty looks, twenty seconds apart (10 minutes).
 2. A poll that ends with the pull request open and its checks pending is `Landing::Waiting`. The job is marked
-   "waiting to merge", the item is passed over, and the drain goes on. A later, separate `athena land --pr` merges
-   it. Nothing in the drain brings the job back.
+   "waiting to merge", the item is passed over, and the drain goes on. A later `athena land --pr` merges it, or
+   the drain's sweeps of unmerged verified jobs (**existing**, section 3) look at it once before each later wave,
+   at the end of the run and at the start of the next run. The drain does not poll it again inside a wave.
 3. After each landing that touched the build paths (`touches_build`), `finish` calls `rebuild_if_due`, which takes
    the same `landing` lock and runs `setup.sh`. Every landing waits while it runs.
 
@@ -85,6 +87,15 @@ Landing becomes a continuous step of the drain. The unit of work is the same; wh
    under its repository rules is mapped to `Waiting` today (`landing_from_report`); a build job tells it apart from
    pending checks by the report's `checks` field and sends it to the user at once, without waiting H. This limit
    is what keeps one stuck job from blocking every later landing (section 7, head-of-line blocking).
+
+   **Existing** (D207, D208; `crates/athena-cli/src/drain.rs`, `Drain::sweep_unmerged`), until the ordered queue
+   above is built: the drain sweeps the verified jobs whose pull request is unmerged at the start of a run, before
+   each wave after the first, and at the end of the run. The sweep before a wave is one non-blocking look at each
+   waiting pull request (`Steps::land_once`), so a pull request that turned green while a job ran is merged before
+   the next job starts and a pending one delays nothing and is not a failure. It leaves a blocked job, a job landed
+   or not landed in this run, and the jobs of the wave that just ran. It is a stopgap for items 1 to 3, not a
+   replacement: the worker still waits for its own landing poll, and a job whose poll ended pending is looked at
+   again one wave later. The proposal in items 1 to 3 is unchanged.
 4. **The landing record is written at merge confirmation**, as today. The review's span still ends at the later of
    the outcome and that record.
 5. **The rebuild keeps its lock and runs less often.** `rebuild_if_due` holds the `landing` lock because a landing

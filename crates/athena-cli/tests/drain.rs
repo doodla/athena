@@ -11787,6 +11787,146 @@ mod unmerged {
         assert!(landable(&fx, &athena).is_empty());
     }
 
+    /// Drains B (the pull request that waits) alone, with `answers` for it, so it is left unmerged and verified;
+    /// then queues A and C, two requests that each take one wave. Returns the ids as (b, a, c).
+    fn leave_b_waiting_then_queue_a_and_c(
+        athena: &Athena,
+        steps: &RealSteps<'_>,
+        ui: &Lines,
+        lander: &SweepLander,
+        b_answers: &[Answer],
+    ) -> (String, String, String) {
+        let b = queue_steward_request(athena, WORDS);
+        lander.script(&b, b_answers);
+        // Run 1 is one wave: the item's own landing waits (`land`), the end sweep looks once.
+        let first = drain::drain(steps, work_everything(), ui).unwrap();
+        assert_eq!(first.landed, 0, "{}", display::drain(&first));
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land", &b), pair("land_once", &b)]
+        );
+        let a = queue_steward_request(athena, "Add the first greeting to the README.");
+        let c = queue_steward_request(athena, "Add the second greeting to the README.");
+        (b, a, c)
+    }
+
+    #[test]
+    fn a_pull_request_that_turns_green_while_a_job_runs_is_merged_before_the_next_job() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        // B waited on its checks (two looks in run 1), is pending at the start of run 2 and green by the time
+        // job A has run.
+        let (b, a, c) = leave_b_waiting_then_queue_a_and_c(
+            &athena,
+            &steps,
+            &ui,
+            &lander,
+            &[Waiting, Waiting, Waiting, Landed],
+        );
+        lander.script(&a, &[Landed]);
+        lander.script(&c, &[Landed]);
+
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let shown = || format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+        let calls = lander.take();
+        // B is merged between A and C: the look before C's wave, not the end of the run.
+        assert_eq!(
+            SweepLander::how_and_job(&calls),
+            [
+                pair("land_once", &b),
+                pair("land", &a),
+                pair("land_once", &b),
+                pair("land", &c)
+            ],
+            "{}",
+            shown()
+        );
+        assert!(calls[1].2 > calls[0].2, "A's producer ran before A landed");
+        assert_eq!(calls[2].2, calls[1].2, "B merged right after A's job ended");
+        assert!(
+            calls[3].2 > calls[2].2,
+            "B was merged before C's producer ran"
+        );
+        assert!(
+            ui.all().iter().any(
+                |l| l.starts_with("drain      sweep (between): 1 verified job(s)")
+                    && l.contains(&b)
+            ),
+            "{}",
+            shown()
+        );
+        assert_eq!(report.landed, 3, "{}", shown());
+        assert!(landable(&fx, &athena).is_empty());
+    }
+
+    #[test]
+    fn a_pending_pull_request_gets_one_look_between_jobs_and_is_not_a_failure() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        // B stays pending for every look.
+        let (b, a, c) = leave_b_waiting_then_queue_a_and_c(
+            &athena,
+            &steps,
+            &ui,
+            &lander,
+            &[Waiting, Waiting, Waiting, Waiting, Waiting],
+        );
+        lander.script(&a, &[Landed]);
+        lander.script(&c, &[Landed]);
+
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let shown = || format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+        let calls = lander.take();
+        // One look at the start, one between A and C, one at the end; none after C's wave but the end sweep's.
+        assert_eq!(
+            SweepLander::how_and_job(&calls),
+            [
+                pair("land_once", &b),
+                pair("land", &a),
+                pair("land_once", &b),
+                pair("land", &c),
+                pair("land_once", &b)
+            ],
+            "{}",
+            shown()
+        );
+        // The look between the jobs did not wait: C's producer ran after it, with no other call between.
+        assert_eq!(calls[2].2, calls[1].2, "{}", shown());
+        assert!(calls[3].2 > calls[2].2, "{}", shown());
+        // A pending pull request is not a failure and does not end the run.
+        assert!(
+            report.jobs.iter().all(|j| j.outcome == "passed"),
+            "{}",
+            shown()
+        );
+        assert_eq!(report.landed, 2, "{}", shown());
+        assert_eq!(report.stop, Stop::QueueEmpty, "{}", shown());
+        let line = report.jobs.iter().find(|j| j.job == b).unwrap();
+        assert!(line.landing.starts_with("waiting to merge"), "{}", shown());
+        let notes = report
+            .notes
+            .iter()
+            .filter(|n| n.contains(&b) && n.contains("still unmerged"))
+            .count();
+        assert_eq!(notes, 1, "{:?}", report.notes);
+        let between = ui
+            .all()
+            .iter()
+            .filter(|l| l.starts_with("drain      sweep (between)"))
+            .count();
+        assert_eq!(between, 1, "{}", shown());
+        // B is still listed for a later run.
+        assert_eq!(landable(&fx, &athena).len(), 1);
+    }
+
     #[test]
     fn a_job_not_landed_in_this_run_is_not_swept_again_at_its_end() {
         let fx = Fixture::new();
