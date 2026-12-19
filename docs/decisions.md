@@ -6654,3 +6654,151 @@ should replace those estimates with its figures.
   look removed, only `the_last_look_before_a_restart_rebuilds_when_the_head_moved` fails; with the `RealSteps`
   override removed, only `real_steps_and_the_restart_command_see_a_stale_installed_binary` fails. Not measured:
   the cost of the check, and which of the three candidates the 19 December run took.
+
+## D211 · The drain runs three jobs and two cargo commands at once, and a job's landing stage ends at its first landing record
+
+- **Status:** accepted and built. Files: `athena.toml` (`[parallel] max_concurrency`, new `[drain.pipeline]`),
+  `crates/athena-core/src/status/throughput.rs` (`landing_record_time`), tests in `crates/athena-data/src/config.rs`,
+  `crates/athena-core/src/slots.rs`, `crates/athena-core/src/status.rs`, `crates/athena-core/src/run/tests.rs` and
+  `crates/athena-cli/tests/`. Design: `docs/design/agent-and-build-slots.md` section 12.
+- **Case:** The owner asked that Athena find where a job's time goes, from request to main, and change what limits how
+  much work lands. Of the 20 newest landed jobs (landed 16 to 19 December), the median request-to-main was 511.5 minutes: 55.6% of
+  the time was spent between the request and the reader's start, 29.9% from the reader's start to the verifier's end,
+  and 14.6% from the verifier's end to the host's commit on main. One job took 2137.7 minutes, and 7 of the 20
+  waited 88 to 467 minutes after the verifier. Landed jobs were 5.8 a day over 14 to 18 December. Only four pairs of
+  these 20 jobs ran at the same time, with `max_concurrency` at 2 and `max_check_slots` at its default 1. Separately,
+  `status --snapshot` printed `landing and rebuild` as 2845.2 minutes, because `landing_record_time` took the newest
+  of the landing records that list the job and later records list the same commit again, so the stage and the
+  throughput review read hours or days that no job waited.
+- **Decision:** (1) `[parallel] max_concurrency` becomes 3 and `[drain.pipeline] max_check_slots` becomes 2, both
+  inside their bounds (1 to 16 and 1 to 8). The build-folder slot stays 1 (D188, no setting), so three jobs can
+  read and plan together while one builds, and two cargo commands can overlap inside a job. (2) `landing_record_time`
+  takes the earliest landing record that lists the job (`.min()`), so the stage ends when the job first reached main.
+  Cases of the rule: a job in its first record ends there; a commit listed again later keeps the earliest; a records-only
+  commit or a declared intervention carries no job and never matches; a retry has its own job id and record; a job
+  with no record keeps its outcome time. (3) The test helpers that copy the live `athena.toml` leave out its
+  `[drain.pipeline]` table, as they leave out `[job_plan]`, so each test keeps the single build slot it was written
+  for, and `the_live_config_allows_two_jobs_at_once` now asserts at least 2; the exact values are pinned by
+  `the_live_config_raises_agent_and_build_slots`. No refusal rule is added or changed.
+- **Alternatives:**
+  - (a) 12 to 16 agent slots, as section 7.2 estimates: rejected, that figure was sized by memory before the
+    build-folder slot; jobs past about three only wait at the folder, hold a worker and read against a moving `main`.
+  - (b) Raise the build-folder count: rejected here, it needs the holder file and the dispatch disk credit to handle
+    several holders, and two 10 to 12 GB folders do not fit 17 GB usable. Named as a follow-up.
+  - (c) `max_check_slots` above 2: rejected, even 2 is over the 17 GB budget if both slot directories fill, and 4
+    CPUs take two compiles.
+  - (d) Keep 2 and 1 and only document: rejected, the request asks for the live limits to change.
+  - (e) Add a second field for the first-record time and keep `.max()`: rejected, two measures of one thing drift.
+  - (f) Add a request-to-main line to `status --snapshot`: deferred, it needs its own tests and a demonstration on real
+    records.
+- **Tradeoff:** The drain runs waves, so a third job gains only when the plan group holds three independent items;
+  landing is one at a time behind one lock; and one build folder remains. The estimated upper bound is 21.6 landed
+  jobs a day at one job per wave and 29.0 or 32.8 at two or three if landings overlap, against 5.8 measured, so
+  slots are not the larger loss; the larger one is waiting to start, whose cause the records do not show. Disk: one
+  build folder (10 to 12 GB, stated) with two warm slot directories (5 to 6 GB each, estimate, up to the 8 GB cap) is
+  20 to 28 GB against 17 GB usable (27 free less the 10 GB reserve). It is bounded because the second directory fills
+  only when two cargo commands overlap, an oversize directory is deleted before use, and the `[disk]` gate is
+  unchanged. The `.min()` change makes `status` and Hestia's stored comparison read a smaller landing stage
+  (21.8 minutes, from 2845.2) and a larger `idle between jobs`; reviews before and after are not comparable, and the
+  change is a correction of what is measured, not a faster landing. The first record is written 0.05 to 7.6 minutes
+  after the host's commit, so the printed stage is the time to the record, 7 minutes or less above the time to the
+  merge.
+- **Reversal cost:** One line each: `max_concurrency = 2` and `max_check_slots = 1` (or remove the table); no record,
+  reading digest or link changes, because `reading_inputs` ignores both. Trigger for the second: any rise in jobs
+  closed or held as "low disk", or free space under `[disk] min_free_gb` during a drain. Reverting `.min()` to
+  `.max()` restores the old figure and fails the two new `status.rs` tests.
+- **Provenance:** Request: raise build and agent concurrency using the measured job-time split (job
+  20261219-063257-2pyh); the proposal is `docs/design/agent-and-build-slots.md`, which cites sections 2.2 (model time
+  35.0%, local build and test 7.2%, waiting 57.8% of five jobs), 2.4 (medians: reading 0.6, planning 4.3, producer
+  12.8, checks 0.7, verifier 3.1), 6.1 (first record 4.6 minutes against 1337.0 to the newest), 7.1 (build slots), 7.2
+  (agent slots) and 11 (the build-folder slot). Read: `athena.toml`, `crates/athena-data/src/config.rs`,
+  `crates/athena-core/src/slots.rs`, `crates/athena-core/src/status/throughput.rs`, and in the evidence snapshot
+  `history.json`, `landings/` (the 24 records dated 14 to 19 December) and, for the 20 jobs, `request.json` and the
+  invocation files. Ran: `cargo run -p athena-cli -- status --snapshot <evidence directory>` before and after the
+  change; `cargo test -p athena-data`, `cargo test -p athena-core` and `cargo test -p athena-cli`. Negative runs: with
+  `max_concurrency = 2` and `max_check_slots = 1` in `athena.toml`,
+  `the_live_config_raises_agent_and_build_slots` and `the_live_configs_build_slots_all_hold_at_once` fail; with
+  `.max()` restored, `the_landing_stage_ends_at_the_first_landing_record_that_lists_the_job` and
+  `a_records_only_or_intervention_commit_does_not_end_the_landing_stage` fail. Measured: the throughput line
+  (3, 4, 7, 8, 7 landed on 14 to 18 December), `landing and rebuild` 2845.2 to 21.8 minutes, request-to-main for 20 jobs
+  (median 511.5; start `request.json` `received_at`, end the host commit's `committed_at`, no fallbacks), the host
+  commit to first record lag D (0.05 to 7.6 minutes, median 5.8), the verifier-to-host-commit time C (median 14.6).
+  The first limit set for D, 5 minutes, was widened to 10 after 13 of 20 were above it. Estimated: the capacity bounds
+  and the disk arithmetic. Inferred: that a job waits for the partner job of its pull request (three pairs share a
+  host commit) and that plan groups of one explain the low overlap. Not measured: landed jobs per day or
+  request-to-main under the new limits (no job has run under them), the build-folder wait, peak in-flight jobs,
+  group sizes, the real size of a slot directory, why the drain was not running a job, and the container-restart,
+  stale-build and base-failing-test incidents, which stay follow-up jobs.
+
+## D212 · A drain stop ends in a retry or in a recorded verdict that the work is deemed impossible
+
+- **Status:** accepted and built. Amends D127 in prose only (its hold stays for a line that waits for the landing
+  sweep). Files: `crates/athena-core/src/scope_guard.rs` (`GIVE_UP_ATTEMPTS`, `HoldStage`, `Athena::queue_owed_retry`,
+  `Athena::deem_impossible`), `crates/athena-core/src/reading.rs` (`set_aside_reason` wording, `retry_text`),
+  `crates/athena-core/src/status.rs` and `steward.rs` (next lines and docs), `crates/athena-cli/src/drain.rs`
+  (`Steps::impossible`, `deem_impossible`, `owe_retry`, `Drain::close_terminal`) and `main.rs` (the drain help),
+  tests in `crates/athena-core/src/scope_guard.rs`, `crates/athena-cli/src/drain.rs` and
+  `crates/athena-cli/tests/drain.rs`.
+- **Case:** Sri's rule is that no job fails by arbitrary stop: it is kept at until it works or is deemed impossible.
+  The person running Athena relayed where work stopped without being understood: requests whose line had 2 attempts
+  that did not land were passed over as "awaiting diagnosis (not built yet); the drain will not retry it", and
+  requests whose last two readings were refused were passed over as "needs rewording", dozens of them from October and
+  November. Neither stop wrote a record, named a next step or ended; a request stayed in the queue listing for ever.
+  Root cause: D127 held a line at its second attempt that did not land and assumed a diagnosis job that was never
+  built; the refused-reading stop assumed a person would close and reword. The relayed planning, flaky-test cost and
+  build-cache stops are the same family but are not changed here; the figures of the relay are not re-measured.
+- **Decision:** (1) A line's stage is derived from the records each time, with no stored count and no new record
+  file. An attempt that did not land is a rejected or failed job, or a verified job whose pull request merged with
+  other content; environment stops are not counted (as for T1). A verified job whose pull request is still open is
+  waiting, not failed. A line with a waiting job is at the landing stage; else a line with 4 failed attempts
+  (`GIVE_UP_ATTEMPTS`, one code constant, the hold's 2 plus 2 more tries) is at the impossible stage; else a line with
+  2 or 3 is at the retry stage. (2) Retry: when an item ends with its line at the retry stage, a request "try again on
+  <newest failed job>" is queued (or the line's open request is named as the next retry), the report names it, the
+  attempt number and the diagnosis, and the drain reads its queue before each wave, so the next wave runs it. An item cut
+  short by the budget, the job limit or a stop writes the same request, so the retry stands for the next drain.
+  The thrash stop (a pause) still comes first and owes no retry; a flag does not stop a retry. (3) Terminal: at the
+  impossible stage the drain closes every open request of the line with the existing close, with the reason "deemed
+  impossible after 4 attempts that did not land: <diagnosis>. To try again anyway ask it again and run `athena go <new
+  job>` (go does not ask the limit), or reword it". When every request of the line already ended, one "try again on"
+  request is queued and closed with that reason (no model call, no new record type), once. A request whose last two
+  readings were refused by one rule is closed the same way with "deemed impossible as worded", the rule and its text.
+  `Drain::close_terminal` closes held-back lines and set-aside requests after each plan, so the backlog is closed by
+  the next drain; `athena plan` writes nothing. (4) Landing: a line with an open pull request is not retried (that opens
+  a competing pull request) and is not closed; the landing sweep is its next retry, and its note gives the pull request
+  number and how long it has waited. (5) `athena status` shows each stopped request's next retry or its terminal
+  statement on its next line.
+- **Alternatives:**
+  - (a) Count every attempt that did not land, open pull requests included: rejected, a finished job whose pull
+    request is waiting would be run again and closed as impossible.
+  - (b) A stored retry counter record: rejected, it needs a new record file and can drift from the records.
+  - (c) Unbounded retry: rejected, Sri's rule has the second ending, "deemed impossible", and the limit must be stated.
+  - (d) A model-run diagnosis job before each retry: rejected here, the introspection record already holds the cause,
+    and the retry request is seeded from it; the async-drain design's steps 5 to 10 are separate work.
+  - (e) A new verdict or outcome type for impossible: rejected, the existing close is the mechanism.
+  - (f) Close only at drain start: rejected, a line can reach the limit during a drain.
+- **Tradeoff:** Each stopped line now costs up to 4 attempts, not 2 (in dollars, up to twice the earlier spend on a
+  line that never lands; not measured). With several workers one line can pass the limit by at most workers minus 1
+  attempts, because each worker reads the stage at its own job boundary. A process killed between a failed job and the
+  retry write leaves the line with no standing request (a window of one commit): `athena retry <job>` is the manual
+  way, and the drain reports a failed write with that command. A pull request closed on the host without merging
+  stays open in the link, so its line waits at the landing stage for ever; the note shows the pull request and the
+  wait, and bounding that wait is open. Asking the same words again after the verdict joins the closed line and is
+  closed again without a run; the way back is in the reason (reword, or ask again and `athena go <new job>`). Hestia
+  reads the drain's close of an open request as a person's close (`closed_by_person`), so it does not queue that
+  cause again until a newer introspection exists; when the Hestia request itself ended rejected or failed, only the
+  "try again on" request holds the reason, and Hestia may queue the cause again as a new line with its own 4
+  attempts. A request closed as impossible as worded is closed even if the reading rule was too strict; the reason
+  names the rule.
+- **Reversal cost:** Remove the `GIVE_UP_ATTEMPTS` handling and the two Steps methods and restore `Steps::held` to
+  all lines; the records the drain wrote stay valid (ordinary queued and dropped requests). No setting, record shape or
+  reading rule changes, so no reading is refused that was not before: expected 0% of newly refused readings.
+- **Provenance:** Request: Sri, the owner, word for word: "I think what we need to do, is keep at it. No arbitrary
+  job failures. If something fails, keep at it till it works, or is deemed impossible. Then that's understood."
+  Relayed by the person running Athena (not re-measured here): the two pass-over stops, planning stopped after its
+  last revise round, a cost pause after a flaky test failure, and a build cache with 0 hits whose cause was never
+  found. Read: `crates/athena-core/src/scope_guard.rs`, `reading.rs`, `status.rs`, `steward.rs`, `manage.rs`,
+  `crates/athena-cli/src/drain.rs`, `main.rs` and `tests/drain.rs`. Ran: `cargo test -p athena-core scope_guard`,
+  `cargo test -p athena-cli --lib` and `cargo test -p athena-cli --test drain`; a drain over real records with a
+  fake agent ran 4 producer runs and wrote one close, and with the job limit at 2 and at 3 left the retry queued.
+  Not measured: the live backlog of passed-over requests, the dollar cost of the extra attempts, the effect on
+  Hestia's queue.

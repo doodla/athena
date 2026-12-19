@@ -1,0 +1,173 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-070243-0nmx",
+  "n": 1,
+  "at": "2026-12-19T16:16:00.43999576Z",
+  "invocation_seq": 6,
+  "base_commit": "d19a76eaf98709aebbb349609728951971de7c09",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Fix plan ordering and add a frontier view of ready/blocked work",
+  "summary": "Make the drain plan's dependency handling correct (no guessed dependencies from prose, held items retried or closed, new requests visible before reading) and add a frontier view showing ready, blocked-on-what, and what each item unlocks, tied to Sri's requests. Audience: Sri, who reads the plan. setup.sh is only cited as a bad guessed dependency; this job does not change it.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New unit and integration tests; cargo test and clippy must pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the plan and frontier command on fixtures."
+    },
+    {
+      "id": "mechanism",
+      "how": "Dependency and hold rules are enforced in code, not prose."
+    },
+    {
+      "id": "root-cause",
+      "how": "The change fixes how dependencies are derived, not just the 223 items."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read-only grep found plan/hold logic and 'awaiting diagnosis'/'needs rewording' in crates/athena-core/src/status.rs, steward.rs, reading.rs, crates/athena-cli/src/drain.rs, display.rs and main.rs, with tests in crates/athena-cli/tests/drain.rs. The producer must read the entry point in main.rs, the order in which dependency resolution, path overlap and priority run in drain.rs, and what records validation accepts. If a new record or data file is added under crates/, it must be covered by check_record_file, AnyRecord or the round-trip test. Dependencies are measured directly from the plan output, not through a stand-in.",
+    "Existing code: the job extends crates/athena-cli/src/drain.rs, crates/athena-cli/src/display.rs, crates/athena-core/src/status.rs and crates/athena-core/src/steward.rs, and creates no parallel planner.",
+    "Goal and audience: Sri, the owner, wants to see the frontier from the plan. Each item is shown as ready or blocked, blocked on what, and what finishing it unlocks, tied to the originating request.",
+    "Term: 'frontier' means the set of open items whose declared dependencies are all done (ready), with the blocked items and their blockers listed beside it.",
+    "Dependencies come only from declared links. Paths or tokens guessed from prose, such as a web address, 'facts/framing' or './setup.sh', must not become dependencies or touched paths. This is a reading of the root cause in the relay note, not a change to setup.sh.",
+    "Held items need an exit: a step blocked on a rejected step either retries it, or the dependent is closed or reworded. Items awaiting diagnosis or needing rewording since October are cleared or finished by this change's mechanism. Records stay append-only, so closing means appending a new record.",
+    "A new request appears in the plan order (as unread or pending) before it is read.",
+    "Improvement turns no longer favour old requirement items; the selection rule is changed and tested.",
+    "Environment: none. The job reads local plan and records data only, with no CI workflow, push or PR. No athena.toml, defaults.toml or workflow change is expected. Consumers: none found, because no config key is added."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test` for athena-cli and athena-core: a new drain test builds a fixture with requests that mention a URL, 'facts/framing' and './setup.sh' and no declared dependency. It asserts none of them gets a guessed dependency or touched path. The test fails on the old code.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: a new test runs the frontier view on a fixture. It asserts the output lists ready items, blocked items with the blocking item id, and for each item what finishing it unlocks, with the originating request, including a request from Sri.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: a fixture where step A9 depends on a step rejected earlier with no retry. It asserts the dependent is not held indefinitely: it is retried, or closed with an appended record and a reason.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: a fixture with an item 'awaiting diagnosis' or 'needs rewording' past a staleness limit is cleared, finished or closed by a rule, not left held. The test fails without the rule.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: a newly filed, unread request appears in the plan order and in the frontier view before it is read.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test`: the improvement-turn selection test shows old requirement-mechanism and self-filed root-cause items do not take most turns when newer or owner requests are ready.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new decision is appended to docs/decisions.md with a Provenance bullet that records the dependency, hold and frontier rules. No existing entry or file under records/ is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "setup.sh, athena.toml, defaults.toml and .github/workflows/ do not appear in `git diff`. CHANGELOG.md records the change.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check` and `cargo clippy` pass, and `cargo test` passes on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Changing setup.sh, athena.toml, defaults.toml or .github/workflows/",
+    "Editing or deleting existing records/ entries or docs/decisions.md entries",
+    "Rewriting Sri's requests in BRIEF.md"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.45,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 1.0,
+        "p50": 3.5,
+        "p90": 10.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 3000.0,
+        "p90": 7200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6861538461538461,
+      "p_user_intervenes": 0.09201101928374655,
+      "cost_usd": {
+        "p10": 0.5591973392041026,
+        "p50": 1.6556539,
+        "p90": 7.749085575762849
+      },
+      "wall_time_s": {
+        "p10": 611.5217371726959,
+        "p50": 2324.0618578120843,
+        "p90": 5169.26959180247
+      }
+    }
+  },
+  "departures": "The job touches drain planning, a new view and stale-item rules across several crates, so cost and time are higher and verification is less likely to pass than the reference.",
+  "urgent_reason": "It cuts wasted time: items held for weeks behind rejected steps, and improvement turns spent on stale requirement items.",
+  "hard_reason": "It changes the drain pipeline's ordering and hold rules, which decide which work runs or is held, so mistakes are costly and hard to see.",
+  "producer_effort": "high"
+}

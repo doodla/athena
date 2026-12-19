@@ -1609,6 +1609,17 @@ fn read_ends(job: &JobRecords) -> Vec<Option<(String, String)>> {
 /// The reason names the rule and the latest refusal text, and the person's way back: close it and ask again with
 /// the request reworded.
 pub fn set_aside_reason(job: &JobRecords) -> Option<String> {
+    let (rule, text) = set_aside_parts(job)?;
+    Some(format!(
+        "needs rewording: its last two reads were refused by reading rule {rule}: {text}. \
+         The drain closes it as deemed impossible as worded; ask again with the request reworded."
+    ))
+}
+
+/// The reading rule and the latest refusal text (on one line, without its final full stop) that set `job`
+/// aside as needing rewording; `None` when it is not set aside. [`set_aside_reason`] words them for the
+/// drain's report and `Athena::deem_impossible` words them for the record it writes.
+pub(crate) fn set_aside_parts(job: &JobRecords) -> Option<(String, String)> {
     if job.state() != JobState::Proposed || !job.readings.is_empty() {
         return None;
     }
@@ -1624,12 +1635,15 @@ pub fn set_aside_reason(job: &JobRecords) -> Option<String> {
         return None;
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = text.trim_end_matches('.');
-    Some(format!(
-        "needs rewording: its last two reads were refused by reading rule {rule}: {text}. \
-         Close it (athena close {} --why \"needs rewording\") and ask again with the request reworded.",
-        job.id().as_str()
-    ))
+    let text = text.trim_end_matches('.').to_string();
+    Some((rule.clone(), text))
+}
+
+/// The request text that retries `job`: "try again on <job>", the one form [`retried_job`] reads back, so the
+/// new request joins the line of the job it retries. The drain's owed retry and the record of a terminal verdict
+/// both use it.
+pub(crate) fn retry_text(job: &str) -> String {
+    format!("{RETRY_PREFIX}{job}")
 }
 
 /// A reading's title: the first line of the reader's text, cut at a word boundary.
@@ -1918,8 +1932,19 @@ mod tests {
         assert!(reason.contains("check_reading_references"), "{reason}");
         assert!(reason.contains("crates/other/new.rs is gone"), "{reason}");
         assert!(
-            reason.contains("athena close 20261001-000001-aaaa"),
-            "{reason}"
+            reason.contains("deemed impossible as worded") && reason.contains("reworded"),
+            "the reason says what the drain does and the way back: {reason}"
+        );
+        assert_eq!(
+            set_aside_parts(&two),
+            Some((
+                "check_reading_references".to_string(),
+                "crates/other/new.rs is gone".to_string()
+            ))
+        );
+        assert_eq!(
+            retry_text("20261001-000001-aaaa"),
+            "try again on 20261001-000001-aaaa"
         );
     }
 

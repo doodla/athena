@@ -51,16 +51,32 @@
 //!   queued item. Nothing is written. A T3 flag can also mean a near-complete rejection over the spend limit
 //!   (the guard withholds its pause once, for a targeted retry), so that item gets its second attempt and is
 //!   passed over after two failures. A flag alone does not stop the next item, but a flagged line that also
-//!   has two attempts that did not land is held (next bullet).
-//! - **A line with two attempts that did not land is held, awaiting diagnosis.** [`Steps::held`] says which
-//!   queued items are on such a line: none of its attempts was accepted and two did not land (rejected,
-//!   failed, or verified but not taken by the host: a job whose pull-request link state is not landed and that
-//!   has no landing record). `Drain::prepare` holds those items back like a paused line's, and
-//!   [`Drain::attempts`] asks before each attempt that has no passed job yet, and again after the item's last
-//!   failed attempt ([`ItemEnd::Awaiting`]). It is never asked between a passed job and its landing, so an
-//!   item's own landing retry is not refused. Not a failed attempt; the batch goes on. Nothing is written
-//!   and no diagnosis job is queued (the diagnosis job is not built yet); the hold is derived from the
-//!   records each time and lifts when a pull request lands or the request words change.
+//!   is owed a retry, which is written down before the flag is looked at (next bullet).
+//! - **A line that keeps failing is retried, then deemed impossible.** The owner's rule is to keep at it till
+//!   it works, or is deemed impossible. A line's stage is derived from the records each time (nothing is
+//!   stored): two or three attempts that did not land (rejected, or failed) leave it at the retry stage; four
+//!   (`GIVE_UP_ATTEMPTS`) leave it at the impossible stage. Each item makes at most two attempts. When it
+//!   ends with the line at the retry stage, [`Steps::owe_retry`] queues the request "try again on <the newest
+//!   failed job>" (or names the open request that already is the next retry), the report says which attempt
+//!   it is with the diagnosis ([`ItemEnd::Retrying`]), and the drain reads its queue again before each wave,
+//!   so the next wave of this drain runs it. The same is done for an item that is cut short by the budget,
+//!   the job limit or a stop, so the retry stays queued for the next drain. [`Drain::attempts`] asks
+//!   [`Steps::impossible`] before each attempt that has no passed job yet, and again after the item's last
+//!   failed attempt: a line at the impossible stage is closed with the recorded reason "deemed impossible
+//!   after 4 attempts that did not land" and the diagnosis ([`Steps::deem_impossible`], which uses the
+//!   ordinary close; [`ItemEnd::Impossible`]). `Drain::prepare` holds such items back without writing, so
+//!   `athena plan` stays read-only, and [`Drain::close_terminal`] closes them right after each plan, which is
+//!   how the backlog of lines left standing is closed.
+//! - **A line that waits for the landing sweep is held.** [`Steps::held`] says which queued items are on a line
+//!   with two attempts that did not land, none accepted, and a verified job whose pull request is open (a job
+//!   whose pull-request link state is open and that has no landing record). The landing sweep
+//!   ([`Drain::sweep_unmerged`]) is that line's next retry, and running the line again would open a
+//!   competing pull request, so it is held, not retried: `Drain::prepare` holds those items back like a
+//!   paused line's, and [`Drain::attempts`] asks before each attempt that has no passed job yet, and again
+//!   after the item's last failed attempt ([`ItemEnd::Awaiting`]). It is never asked between a passed job and
+//!   its landing, so an item's own landing retry is not refused. Not a failed attempt; the batch goes on.
+//!   Nothing is written; the reason names the pull request and how long it has waited, and the hold lifts when
+//!   the pull request lands or the request words change.
 //! - **An item that fails twice is passed over, not a reason to stop.** An item whose line is neither flagged
 //!   nor paused and whose second attempt fails ([`ItemEnd::Failed`]) is passed over for the rest of the batch
 //!   with the reason `failed twice; left for the scope guard and Hestia: <last reason>`, and the batch goes
@@ -134,9 +150,10 @@
 //!   when the reading is accepted, and skips it after two empty reads in one drain. A request whose last two
 //!   reads were refused by the same reading rule (no read that ended otherwise between them) is set aside as
 //!   needing rewording instead ([`Steps::set_aside`], derived from the stored reader invocations): it is
-//!   not read in this drain or a later one, stays in the queue listing and in `athena plan` with the
-//!   refusal reason, and the drain goes on to the next item. A person closes it and asks again with the
-//!   request reworded; a request therefore has at most two refused reads over its whole life. Two kinds of proposed request wait
+//!   not read in this drain or a later one, and the drain closes it with the recorded reason "deemed
+//!   impossible as worded" ([`Steps::deem_impossible`]; `athena plan` lists it with the refusal reason and
+//!   writes nothing), and goes on to the next item. A person asks again with the request reworded; a request
+//!   therefore has at most two refused reads over its whole life. Two kinds of proposed request wait
 //!   for a person to run `athena go` and are left out of the queue: one whose stored reading fails a
 //!   reading check, and one that was read again after a settings change with a changed scope (a reading
 //!   from `athena correct` is not held back). Only a request that was declined, is running, or has ended,
@@ -373,6 +390,7 @@ use athena_core::gh::{Checks, GhCli, PrReport};
 use athena_core::land::{Dispatched, StaleChanges};
 use athena_core::plan::{JobEnd, Plan, PlanEntry, Refusal, shared_path};
 use athena_core::pr::LinkState;
+use athena_core::scope_guard::{Deemed, HoldStage};
 use athena_core::state::{Stage, StageSink};
 pub use athena_core::status::{BUILD_PATHS, touches_build};
 use athena_core::store::Records;
@@ -931,22 +949,47 @@ pub trait Steps {
     fn flagged(&self, _jobs: &[String]) -> Vec<(String, String)> {
         Vec::new()
     }
-    /// Which of `jobs` are on a line the drain must stop retrying, each with the reason to show: the line has
-    /// two attempts that did not land (rejected, failed, or verified but not taken by the host) and none
-    /// accepted. Asked before an item is read or run, and after its last failed attempt (after the paused and
-    /// flagged checks), but never between an item's verified job and its landing, so an item's own landing
-    /// retry is not refused. The item is passed over as awaiting diagnosis ([`ItemEnd::Awaiting`]); it is not
-    /// a failure. The diagnosis job is not built yet. The default holds nothing, as for steps that have no scope
-    /// guard.
+    /// Which of `jobs` are on a line that waits for the landing sweep, each with the reason to show: the line
+    /// has two attempts that did not land and none accepted, and a verified job of it has an open pull
+    /// request, so its next retry is the sweep and running the line again would open a competing pull request.
+    /// Asked before an item is read or run, and after its last failed attempt (after the paused check), but
+    /// never between an item's verified job and its landing, so an item's own landing retry is not refused.
+    /// The item is passed over ([`ItemEnd::Awaiting`]); it is not a failure. A line that failed twice or three
+    /// times is not held: it is retried ([`Steps::owe_retry`]), and one that failed `GIVE_UP_ATTEMPTS` (4) times
+    /// is [`Steps::impossible`]. The default holds nothing, as for steps that have no scope guard.
     fn held(&self, _jobs: &[String]) -> Vec<(String, String)> {
         Vec::new()
+    }
+    /// Which of `jobs` are on a line that used up its attempts (`GIVE_UP_ATTEMPTS` that were rejected or
+    /// failed), each with the reason to show. The drain closes such a line as deemed impossible
+    /// ([`Steps::deem_impossible`]) and does not run it. Asked at the same places as [`Steps::held`]. The
+    /// default has none, as for steps that have no scope guard.
+    fn impossible(&self, _jobs: &[String]) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Closes the line of `job`, or the set-aside request `job`, with a recorded reason that it is deemed
+    /// impossible, and says what was written. An error is a failed write; the drain then passes the item over
+    /// with the error shown. The default writes nothing and fails, as for steps that write no records.
+    fn deem_impossible(&self, _job: &str) -> anyhow::Result<String> {
+        anyhow::bail!("these steps write no records")
+    }
+    /// Queues the retry the line of `job` is owed, when the line has two or three attempts that did not land
+    /// and no open request, and says what it wrote (the new request, which attempt it is, the diagnosis); when
+    /// the line already has an open request, names it as the next retry and writes nothing. `None` when the
+    /// line is not at the retry stage. The drain reads its queue again before each wave, so the next wave runs
+    /// the request, and a run that ends first leaves it standing for the next drain. An error is a failed
+    /// write. The default owes nothing, as for steps that have no scope guard.
+    fn owe_retry(&self, _job: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
     /// Which of `jobs` are requests set aside as needing rewording, each with the reason to show: no stored
     /// reading, and the last two reads were refused by the same reading rule. The answer is derived from the
     /// stored records each time, so it holds across drains. Asked before an item is read, and after each of
-    /// its reads that gave no reading, so a request is read at most twice over its whole life. The item is
-    /// passed over ([`ItemEnd::SetAside`]) and stays in the queue listing with the reason; the batch goes on to
-    /// the next item. The default sets nothing aside, as for steps that read no records.
+    /// its reads that gave no reading, so a request is read at most twice over its whole life. The drain
+    /// closes the request as deemed impossible as worded ([`Steps::deem_impossible`]), which ends it as
+    /// [`ItemEnd::Impossible`]; when the close fails, the item is passed over ([`ItemEnd::SetAside`]), stays
+    /// in the queue listing with the reason, and the batch goes on to the next item. The default sets nothing
+    /// aside, as for steps that read no records.
     fn set_aside(&self, _jobs: &[String]) -> Vec<(String, String)> {
         Vec::new()
     }
@@ -1497,6 +1540,10 @@ struct State {
     /// The items in `pause_held` that are held because their request is set aside as needing rewording, or
     /// wait on one (the dependents' reasons are in `pause_held`), with the set-aside reason. Replaced by each plan.
     set_aside_held: BTreeMap<String, String>,
+    /// The items in `pause_held` whose line used up its attempts ([`Steps::impossible`]), with the reason. The
+    /// drain closes each as deemed impossible ([`Drain::close_terminal`]) right after a plan; a plan that is
+    /// only asked for (`athena plan`) writes nothing. Replaced by each plan.
+    impossible_held: BTreeMap<String, String>,
     /// What each new plan of this run needs to remember from the ones before.
     carry: Carry,
     /// Workers whose run passed and whose job is not landed yet, in the order the runs passed.
@@ -1665,14 +1712,25 @@ enum ItemEnd {
     /// The item failed twice on a line the scope guard has flagged but not paused, with the flag reason. It is
     /// passed over for the rest of the batch, and the batch goes on to the next item.
     Flagged(String),
-    /// The item's line has two attempts that did not land and none accepted ([`Steps::held`]), with the reason.
-    /// It is passed over, unread and unrun when the hold was found before an attempt, and when its own second
-    /// failed attempt made the hold. Not a failed attempt; the batch goes on to the next item.
+    /// The item's line waits for the landing sweep ([`Steps::held`]): it has two attempts that did not land
+    /// and none accepted, and a verified job of it has an open pull request. The reason names the pull request
+    /// and how long it has waited. It is passed over, unread and unrun when the hold was found before an
+    /// attempt, and when its own failed attempt made the hold. Not a failed attempt; the batch goes on to the
+    /// next item.
     Awaiting(String),
+    /// The item's line failed twice or three times and is at the retry stage ([`Steps::owe_retry`]). The text
+    /// names the request that is the next retry (new, or already open) and the diagnosis. Passed over like
+    /// [`ItemEnd::Failed`], with the same stop for an environment cause; the batch goes on to the next item,
+    /// and a later wave runs the retry.
+    Retrying(String),
+    /// The item's line used up its attempts, or the item is set aside as needing rewording, and the drain
+    /// closed it as deemed impossible ([`Steps::deem_impossible`]). The text is what was recorded. Not a failed
+    /// attempt; the batch goes on to the next item.
+    Impossible(String),
     /// The item is set aside as needing rewording ([`Steps::set_aside`]), with the reason: its last two reads
-    /// were refused by the same reading rule, so it is not read again. It is passed over, unread when the
-    /// state was found before a read, and when its own second refusal made it. Not a failed attempt; it stays
-    /// in the queue listing, and the batch goes on to the next item.
+    /// were refused by the same reading rule, so it is not read again. It is passed over because the close as
+    /// deemed impossible could not be written (the error is in the reason); it stays in the queue listing, and
+    /// the batch goes on to the next item.
     SetAside(String),
     /// The item is a structural pass that code health retired ([`Steps::retired`]), with the reason: its file
     /// is under every limit, so `go` closed it and did not dispatch it. Not a failed attempt and not read
@@ -2382,6 +2440,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     fn work(&self, item: &Item, ahead: Option<Ahead>) -> ItemEnd {
         let mut last_job = item.job.clone();
         let end = self.attempts(item, ahead, &mut last_job);
+        self.settle_cut_short(item, &last_job, &end);
         // Whatever the end, the item's table row goes with it: the job it last had, and the item's own.
         self.steps.item_over(&last_job);
         if last_job != item.job {
@@ -2417,20 +2476,25 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 if let Some(reason) = self.paused_reason(item) {
                     return ItemEnd::Paused(reason);
                 }
-                // A line with two attempts that did not land is held, not retried. This is checked only here,
-                // while no job of this item has passed: once one has, the loop skips this block, so the
-                // item's own landing retry is never refused.
-                // The one carry of a stale job skips only this check, once.
-                if !std::mem::take(&mut carrying)
-                    && let Some(reason) = self.held_reason(item)
-                {
-                    return ItemEnd::Awaiting(reason);
+                // A line that used up its attempts is closed as deemed impossible, and one that waits for the
+                // landing sweep is passed over. A line with two or three attempts that did not land is neither:
+                // it is retried, so the loop goes on to the next attempt. This is checked only here, while no
+                // job of this item has passed: once one has, the loop skips this block, so the item's own
+                // landing retry is never refused. The one carry of a stale job skips these checks, once.
+                if !std::mem::take(&mut carrying) {
+                    if let Some(reason) = self.impossible_reason(item) {
+                        return self.deem(&item.job, reason, false);
+                    }
+                    if let Some(reason) = self.held_reason(item) {
+                        return ItemEnd::Awaiting(reason);
+                    }
                 }
                 // A request whose last two reads were refused by the same rule is not read a third time,
-                // here or in a later drain: it waits to be reworded. This catches an item that was set aside
-                // before its turn, so a request has at most two refused reads over its whole life.
-                if let Some(reason) = self.set_aside_reason(item, last_job) {
-                    return ItemEnd::SetAside(reason);
+                // here or in a later drain: the drain closes it as deemed impossible as worded. This catches
+                // an item that was set aside before its turn, so a request has at most two refused reads over
+                // its whole life.
+                if let Some((job, reason)) = self.set_aside_reason(item, last_job) {
+                    return self.deem(&job, reason, true);
                 }
                 let from = if retry {
                     ReadOf::Retry(last_job.as_str())
@@ -2456,8 +2520,8 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         }
                         // The read that just ended may be the second refusal by one rule. That ends the item
                         // as set aside, with the reason, not as skipped: the next drain would not read it.
-                        if let Some(reason) = self.set_aside_reason(item, last_job) {
-                            return ItemEnd::SetAside(reason);
+                        if let Some((job, reason)) = self.set_aside_reason(item, last_job) {
+                            return self.deem(&job, reason, true);
                         }
                         unread += 1;
                         if unread >= 2 {
@@ -2523,10 +2587,26 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 if let Some(reason) = self.paused_reason(item) {
                     return ItemEnd::Paused(reason);
                 }
+                // The item's own failures may have used up the line's attempts: it is then closed as deemed
+                // impossible, with the diagnosis, and not "failed twice".
+                if let Some(reason) = self.impossible_reason(item) {
+                    return self.deem(&item.job, reason, false);
+                }
+                // A line with two or three attempts that did not land is owed a retry. It is written down as a
+                // queued request before the flag is looked at, so a flagged line still retries: the next wave
+                // of this drain runs it, and a drain that ends first leaves it for the next one.
+                match self.steps.owe_retry(last_job) {
+                    Ok(Some(note)) => return ItemEnd::Retrying(note),
+                    Ok(None) => {}
+                    Err(e) => self.note(format!(
+                        "item {} did not land and its retry could not be queued: {e:#}; run `athena retry {last_job}` to retry it",
+                        item.job
+                    )),
+                }
                 if let Some(reason) = self.flagged_reason(item) {
                     return ItemEnd::Flagged(reason);
                 }
-                // The item's own second failure may have made the hold: it is then awaiting diagnosis and
+                // The item's own failure may have made the landing hold: it is then waiting for the sweep and
                 // not "failed twice".
                 return match self.held_reason(item) {
                     Some(reason) => ItemEnd::Awaiting(reason),
@@ -2536,13 +2616,80 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
     }
 
-    /// The reason the line of `item` is held for two attempts that did not land, if it is.
+    /// The reason the line of `item` waits for the landing sweep, if it does.
     fn held_reason(&self, item: &Item) -> Option<String> {
         self.steps
             .held(std::slice::from_ref(&item.job))
             .into_iter()
             .next()
             .map(|(_, reason)| reason)
+    }
+
+    /// The reason the line of `item` used up its attempts, if it did.
+    fn impossible_reason(&self, item: &Item) -> Option<String> {
+        self.steps
+            .impossible(std::slice::from_ref(&item.job))
+            .into_iter()
+            .next()
+            .map(|(_, reason)| reason)
+    }
+
+    /// Closes `job` (the item's line, or a set-aside request when `set_aside`) as deemed impossible and says
+    /// so as the item's end. A write that fails leaves the item passed over with the old reason and the error:
+    /// nothing is closed, and the next drain asks again.
+    fn deem(&self, job: &str, reason: String, set_aside: bool) -> ItemEnd {
+        match self.steps.deem_impossible(job) {
+            Ok(text) => ItemEnd::Impossible(text),
+            Err(e) => {
+                let shown = format!(
+                    "{reason}; it could not be closed as deemed impossible: {}",
+                    one_line(&format!("{e:#}"))
+                );
+                if set_aside {
+                    ItemEnd::SetAside(shown)
+                } else {
+                    ItemEnd::Awaiting(shown)
+                }
+            }
+        }
+    }
+
+    /// An item that ended before its attempts did (the budget, the job limit, a stop, a held dispatch and the
+    /// like) may leave its line with two or three attempts that did not land and no open request: nothing
+    /// would then run the line again. The retry it is owed is queued, or, when the line used up its attempts,
+    /// the line is closed as deemed impossible, and the report says so. A line whose own request is still open
+    /// writes nothing: that request is the retry. A write that fails is shown, with the way to retry by hand.
+    fn settle_cut_short(&self, item: &Item, last_job: &str, end: &ItemEnd) {
+        if !matches!(
+            end,
+            ItemEnd::Budget
+                | ItemEnd::JobLimit
+                | ItemEnd::Stop
+                | ItemEnd::Idle
+                | ItemEnd::Held
+                | ItemEnd::NeedsAccepting
+                | ItemEnd::Skipped
+        ) {
+            return;
+        }
+        if self.impossible_reason(item).is_some() {
+            match self.steps.deem_impossible(last_job) {
+                Ok(text) => self.note_once(format!("item {} was cut short: {}", item.job, one_line(&text))),
+                Err(e) => self.note(format!(
+                    "item {} was cut short and its line could not be closed as deemed impossible: {e:#}",
+                    item.job
+                )),
+            }
+            return;
+        }
+        match self.steps.owe_retry(last_job) {
+            Ok(Some(text)) => self.note_once(format!("item {} was cut short: {}", item.job, one_line(&text))),
+            Ok(None) => {}
+            Err(e) => self.note(format!(
+                "item {} was cut short and its retry could not be queued: {e:#}; run `athena retry {last_job}` to retry it",
+                item.job
+            )),
+        }
     }
 
     /// Decides whether the verified job `job`, which went stale, is carried: `true` when
@@ -2576,18 +2723,14 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         true
     }
 
-    /// The reason `item` is set aside as needing rewording, if it is: asked for its own job and for the job it
-    /// last had (a retry job made in this drain is read in place of an interrupted one).
-    fn set_aside_reason(&self, item: &Item, last_job: &str) -> Option<String> {
+    /// The request that `item` is set aside as needing rewording, if it is, with the reason: asked for its own
+    /// job and for the job it last had (a retry job made in this drain is read in place of an interrupted one).
+    fn set_aside_reason(&self, item: &Item, last_job: &str) -> Option<(String, String)> {
         let mut jobs = vec![item.job.clone()];
         if last_job != item.job {
             jobs.push(last_job.to_string());
         }
-        self.steps
-            .set_aside(&jobs)
-            .into_iter()
-            .next()
-            .map(|(_, reason)| reason)
+        self.steps.set_aside(&jobs).into_iter().next()
     }
 
     /// The reason `item` is a structural pass that code health retired, if it is: asked for its own job and
@@ -2779,8 +2922,9 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             let ids: Vec<String> = view.items.iter().map(|i| i.job.clone()).collect();
             self.steps.paused(&ids).into_iter().collect()
         };
-        // Items on a line with two attempts that did not land are held the same way, unless the line is also
-        // paused (the pause reason wins).
+        // Items on a line that waits for the landing sweep are held the same way, unless the line is also
+        // paused (the pause reason wins). Nothing is written here: `athena plan` calls this too, and the
+        // lines that used up their attempts are closed by `close_terminal`, which only the drain calls.
         let awaiting: BTreeMap<String, String> = {
             let ids: Vec<String> = view.items.iter().map(|i| i.job.clone()).collect();
             self.steps
@@ -2789,15 +2933,29 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 .filter(|(id, _)| !paused.contains_key(id))
                 .collect()
         };
+        // Items on a line that used up its attempts are held back too: the drain closes them as deemed
+        // impossible, and they are never read to fill a plan.
+        let impossible: BTreeMap<String, String> = {
+            let ids: Vec<String> = view.items.iter().map(|i| i.job.clone()).collect();
+            self.steps
+                .impossible(&ids)
+                .into_iter()
+                .filter(|(id, _)| !paused.contains_key(id) && !awaiting.contains_key(id))
+                .collect()
+        };
         // Items set aside as needing rewording (their last two reads were refused by the same rule) are held
-        // back the same way, and never read to fill a plan. A line that is paused or held for two attempts
-        // that did not land keeps its own reason.
+        // back the same way, and never read to fill a plan. A line that is paused, waits for the landing
+        // sweep or used up its attempts keeps its own reason.
         let rewording: BTreeMap<String, String> = {
             let ids: Vec<String> = view.items.iter().map(|i| i.job.clone()).collect();
             self.steps
                 .set_aside(&ids)
                 .into_iter()
-                .filter(|(id, _)| !paused.contains_key(id) && !awaiting.contains_key(id))
+                .filter(|(id, _)| {
+                    !paused.contains_key(id)
+                        && !awaiting.contains_key(id)
+                        && !impossible.contains_key(id)
+                })
                 .filter(|(id, _)| !forced.iter().any(|f| &f.id == id))
                 .collect()
         };
@@ -2807,7 +2965,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 continue;
             }
             let id = view.items[idx].job.clone();
-            if paused.contains_key(&id) || awaiting.contains_key(&id) || rewording.contains_key(&id)
+            if paused.contains_key(&id)
+                || awaiting.contains_key(&id)
+                || impossible.contains_key(&id)
+                || rewording.contains_key(&id)
             {
                 continue;
             }
@@ -2882,11 +3043,18 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         let mut held: BTreeMap<String, String> = paused
             .into_iter()
             .chain(awaiting.iter().map(|(id, r)| (id.clone(), r.clone())))
+            .chain(impossible.iter().map(|(id, r)| (id.clone(), r.clone())))
             .chain(rewording.iter().map(|(id, r)| (id.clone(), r.clone())))
             .filter(|(id, _)| !forced.iter().any(|f| &f.id == id))
             .collect();
-        // The held items, and what depends on them, whose line is held for the hold and not paused.
+        // The held items, and what depends on them, whose line waits for the landing sweep and is not paused.
         let mut awaiting_ids: BTreeSet<String> = awaiting
+            .keys()
+            .filter(|id| held.contains_key(*id))
+            .cloned()
+            .collect();
+        // The held items, and what depends on them, whose line used up its attempts.
+        let mut impossible_ids: BTreeSet<String> = impossible
             .keys()
             .filter(|id| held.contains_key(*id))
             .cloned()
@@ -2918,7 +3086,10 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 } else {
                     let why = if awaiting_ids.contains(&on) {
                         awaiting_ids.insert(id.clone());
-                        "awaiting diagnosis"
+                        "waiting for the landing sweep"
+                    } else if impossible_ids.contains(&on) {
+                        impossible_ids.insert(id.clone());
+                        "deemed impossible"
                     } else {
                         "paused"
                     };
@@ -2927,10 +3098,17 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 held.insert(id, reason);
             }
         }
-        self.st().set_aside_held = rewording
-            .into_iter()
-            .filter(|(id, _)| rewording_ids.contains(id))
-            .collect();
+        {
+            let mut st = self.st();
+            st.set_aside_held = rewording
+                .into_iter()
+                .filter(|(id, _)| rewording_ids.contains(id))
+                .collect();
+            st.impossible_held = impossible
+                .into_iter()
+                .filter(|(id, _)| impossible_ids.contains(id))
+                .collect();
+        }
         let entries: Vec<PlanEntry> = view
             .plan
             .iter()
@@ -3012,6 +3190,37 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     dispatch,
                     moved: turn.moved,
                 });
+            }
+        }
+    }
+
+    /// Closes, as deemed impossible, the items the last plan held back because their line used up its attempts
+    /// or because their request is set aside as needing rewording ([`Steps::deem_impossible`]). An item held
+    /// back never reaches [`Drain::attempts`], so this is where the backlog is closed. What was recorded
+    /// replaces the plan's reason for the item, so the report shows it once. A close that fails leaves the item
+    /// passed over with its old reason, and the error is noted; the next plan asks again. Only the drain calls
+    /// this: `athena plan` writes nothing.
+    fn close_terminal(&self) {
+        let (impossible, set_aside) = {
+            let st = self.st();
+            (st.impossible_held.clone(), st.set_aside_held.clone())
+        };
+        for (id, _) in impossible.iter().chain(set_aside.iter()) {
+            match self.steps.deem_impossible(id) {
+                Ok(text) => {
+                    self.note_once(format!(
+                        "item {id} is deemed impossible: {}",
+                        one_line(&text)
+                    ));
+                    let mut st = self.st();
+                    st.pause_held.insert(id.clone(), text);
+                    st.set_aside_held.remove(id);
+                    st.impossible_held.remove(id);
+                }
+                Err(e) => self.note_once(format!(
+                    "item {id} could not be closed as deemed impossible: {}",
+                    one_line(&format!("{e:#}"))
+                )),
             }
         }
     }
@@ -3209,6 +3418,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 passed_over: BTreeSet::new(),
                 pause_held: BTreeMap::new(),
                 set_aside_held: BTreeMap::new(),
+                impossible_held: BTreeMap::new(),
                 carry: Carry::default(),
                 queue: LandingQueue::default(),
                 rebases: RebaseTally::default(),
@@ -3302,6 +3512,17 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
     }
 
+    /// Ends the run when `reason`, the last failure of an item, was caused by the environment (the login or the
+    /// disk), not by the item: the next item would fail the same way.
+    fn stop_for_environment(&self, reason: &str) {
+        if matches!(
+            StopCause::of(reason),
+            StopCause::ProducerAuth | StopCause::LowDisk
+        ) {
+            self.set_stop(Stop::Environment);
+        }
+    }
+
     /// What a worker does when its item has ended: a landed item is followed by a rating, and a reason to
     /// stop ends the run for every worker. One item's failure stops no job already in flight.
     fn finish(&self, item: &Item, end: ItemEnd) {
@@ -3349,12 +3570,23 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     &format!("failed twice; left for the scope guard and Hestia: {shown}"),
                 );
                 // (A usage limit never gets here: `run_job` ends the run at its first job, [`Stop::UsageLimit`].)
-                if matches!(
-                    StopCause::of(&reason),
-                    StopCause::ProducerAuth | StopCause::LowDisk
-                ) {
-                    self.set_stop(Stop::Environment);
-                }
+                self.stop_for_environment(&reason);
+            }
+            ItemEnd::Retrying(note) => {
+                // The item failed and its line is owed a retry, which is queued: a later wave runs it. A cause
+                // in the environment is still not about this item, so the run ends as for a plain failure.
+                let reason = self.last_reason(&item.job, "its last attempt did not pass");
+                self.pass_over(&item.job, &format!("failed; {}", one_line(&note)));
+                self.note_once(format!("item {} failed: {}", item.job, one_line(&note)));
+                self.stop_for_environment(&reason);
+            }
+            ItemEnd::Impossible(text) => {
+                self.note_once(format!(
+                    "item {} is deemed impossible: {}",
+                    item.job,
+                    one_line(&text)
+                ));
+                self.pass_over(&item.job, &text);
             }
             ItemEnd::Budget => {
                 self.pass_over(
@@ -3817,6 +4049,9 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
     // is incomplete, or that wait on each other in a loop, are not worked.
     let reserve = d.caps.read + d.caps.run;
     let plan = d.prepare(&mut view, reserve);
+    // Lines that used up their attempts and requests set aside as needing rewording are closed as deemed
+    // impossible before anything is printed about them, so the report shows what was recorded.
+    d.close_terminal();
     // Items on a paused line get their one "passed over" line now, so nothing else prints their reason.
     d.pass_over_paused();
     // The requests set aside as needing rewording are named in the report, with the reason, as the ones set
@@ -3902,6 +4137,7 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
                 next.waiting = std::mem::take(&mut view.waiting);
                 view = next;
                 plan = d.prepare(&mut view, reserve);
+                d.close_terminal();
                 d.pass_over_paused();
             }
             Err(error) => {
@@ -5147,6 +5383,15 @@ impl<'a> RealSteps<'a> {
         Records::load(&self.athena.git, &self.athena.head()?)
     }
 
+    /// The reason the close of `id` recorded, without the "closed: " the close adds.
+    fn deemed_reason(&self, id: &str) -> String {
+        self.records()
+            .ok()
+            .and_then(|r| r.jobs.get(id)?.outcome.as_ref().map(|o| o.reason.clone()))
+            .map(|r| r.trim_start_matches("closed: ").to_string())
+            .unwrap_or_default()
+    }
+
     /// Lands `job` through the lander: with `once`, one look at the checks and no wait.
     fn land_with(&self, job: &str, once: bool) -> Landing {
         // `go` does not land a verified job; this is where the drain enters the landing stage.
@@ -5330,10 +5575,11 @@ impl Steps for RealSteps<'_> {
             .collect()
     }
 
-    /// Asks [`Athena::line_holds`], which derives the hold from the records and the pull-request links each
-    /// time: a line with two attempts that did not land (a job whose link state is not landed and that has no
-    /// landing record counts) and none accepted. Nothing is stored, so the hold lifts when a link turns landed.
-    /// Records that cannot be loaded report nothing held.
+    /// Asks [`Athena::line_holds`], which derives the stage from the records and the pull-request links each
+    /// time, and reports the lines at the landing stage: two attempts that did not land (a job whose link state
+    /// is not landed and that has no landing record counts), none accepted, and a verified job whose pull
+    /// request is open. Nothing is stored, so the hold lifts when a link turns landed. Records that cannot be
+    /// loaded report nothing held.
     fn held(&self, jobs: &[String]) -> Vec<(String, String)> {
         let Ok(records) = self.records() else {
             return Vec::new();
@@ -5341,6 +5587,7 @@ impl Steps for RealSteps<'_> {
         self.athena
             .line_holds(&records, jobs)
             .into_iter()
+            .filter(|(_, hold)| hold.stage == HoldStage::Landing)
             .map(|(job, hold)| {
                 let pull_requests: Vec<String> = hold
                     .unlanded
@@ -5360,6 +5607,43 @@ impl Steps for RealSteps<'_> {
                 (job, self.athena.hold_note(&hold, &pull_requests))
             })
             .collect()
+    }
+
+    /// Asks [`Athena::line_holds`] for the lines at the impossible stage: `GIVE_UP_ATTEMPTS` attempts that
+    /// did not land and none waiting for the landing sweep. Records that cannot be loaded report none.
+    fn impossible(&self, jobs: &[String]) -> Vec<(String, String)> {
+        let Ok(records) = self.records() else {
+            return Vec::new();
+        };
+        self.athena
+            .line_holds(&records, jobs)
+            .into_iter()
+            .filter(|(_, hold)| hold.stage == HoldStage::Impossible)
+            .map(|(job, hold)| (job, self.athena.hold_note(&hold, &[])))
+            .collect()
+    }
+
+    /// Writes the terminal record with [`Athena::deem_impossible`] and words what it wrote.
+    fn deem_impossible(&self, job: &str) -> anyhow::Result<String> {
+        Ok(match self.athena.deem_impossible(job, self.ui)? {
+            Deemed::Closed(ids) => format!(
+                "closed {} as deemed impossible: {}",
+                ids.join(", "),
+                self.deemed_reason(&ids[0])
+            ),
+            Deemed::Recorded(id) => format!(
+                "the line had no open request, so request {id} was recorded and closed as deemed impossible: {}",
+                self.deemed_reason(&id)
+            ),
+            Deemed::AlreadyRecorded => {
+                "already recorded as deemed impossible; nothing written".to_string()
+            }
+        })
+    }
+
+    /// Queues the owed retry with [`Athena::queue_owed_retry`].
+    fn owe_retry(&self, job: &str) -> anyhow::Result<Option<String>> {
+        self.athena.queue_owed_retry(job)
     }
 
     /// Asks [`steward::set_aside_work`], which derives the state from the stored reader invocations each time.
@@ -6093,6 +6377,9 @@ mod tests {
         asked: std::cell::Cell<u32>,
         after_reads: u32,
         silent_asks: u32,
+        /// Whether `deem_impossible` can write; the jobs it was asked to close.
+        can_close: bool,
+        closed: RefCell<Vec<String>>,
     }
 
     impl Steps for Refused {
@@ -6104,8 +6391,14 @@ mod tests {
             })
         }
         fn queue(&self) -> anyhow::Result<QueueView> {
+            // A closed request is no longer queued.
+            let items = if self.closed.borrow().is_empty() {
+                vec![Item::queued("j1", "t")]
+            } else {
+                Vec::new()
+            };
             Ok(QueueView {
-                items: vec![Item::queued("j1", "t")],
+                items,
                 ..QueueView::default()
             })
         }
@@ -6149,6 +6442,15 @@ mod tests {
                 .map(|j| (j.clone(), "needs rewording: refused twice".to_string()))
                 .collect()
         }
+        fn deem_impossible(&self, job: &str) -> anyhow::Result<String> {
+            if !self.can_close {
+                anyhow::bail!("the records are locked");
+            }
+            self.closed.borrow_mut().push(job.to_string());
+            Ok(format!(
+                "closed {job} as deemed impossible as worded: refused twice"
+            ))
+        }
     }
 
     fn refused(after_reads: u32, silent_asks: u32) -> Refused {
@@ -6157,7 +6459,207 @@ mod tests {
             asked: std::cell::Cell::new(0),
             after_reads,
             silent_asks,
+            can_close: false,
+            closed: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Steps with one queued item whose every attempt is rejected, and a line that is owed a retry: `owe`
+    /// answers what `owe_retry` says (an error when `None`), `impossible` says whether the line used up its
+    /// attempts.
+    struct Owing {
+        runs: std::cell::Cell<u32>,
+        owe: Option<String>,
+        impossible: bool,
+        owed: RefCell<Vec<String>>,
+        closed: RefCell<Vec<String>>,
+    }
+
+    impl Steps for Owing {
+        fn caps(&self) -> anyhow::Result<Caps> {
+            Ok(Caps {
+                read: 0.5,
+                run: 1.0,
+                rate: 0.5,
+            })
+        }
+        fn queue(&self) -> anyhow::Result<QueueView> {
+            // A closed request is no longer queued.
+            let items = if self.closed.borrow().is_empty() {
+                vec![Item::queued("j1", "t")]
+            } else {
+                Vec::new()
+            };
+            Ok(QueueView {
+                items,
+                ..QueueView::default()
+            })
+        }
+        fn approve(&self, _: &str) -> Approval {
+            Approval::default()
+        }
+        fn previous_rating(&self) -> Option<u8> {
+            None
+        }
+        fn read(&self, _: ReadOf<'_>) -> Read {
+            Read {
+                job: Some("j1".into()),
+                cost: 0.1,
+                runnable: true,
+                error: None,
+                held: false,
+            }
+        }
+        fn run(&self, _: &str) -> Run {
+            self.runs.set(self.runs.get() + 1);
+            Run {
+                outcome: Some(OutcomeState::Rejected),
+                reason: "the verdict is fail".into(),
+                cost: 0.1,
+                ..Run::default()
+            }
+        }
+        fn land(&self, _: &str) -> Landing {
+            unreachable!("nothing passes")
+        }
+        fn check_page(&self) -> Check {
+            Check::pass("stub")
+        }
+        fn check_cap(&self) -> f64 {
+            0.5
+        }
+        fn rate(&self) -> Rate {
+            unreachable!("nothing landed")
+        }
+        fn impossible(&self, jobs: &[String]) -> Vec<(String, String)> {
+            if self.impossible && self.runs.get() >= 2 {
+                return jobs
+                    .iter()
+                    .map(|j| (j.clone(), "limit".to_string()))
+                    .collect();
+            }
+            Vec::new()
+        }
+        fn deem_impossible(&self, job: &str) -> anyhow::Result<String> {
+            self.closed.borrow_mut().push(job.to_string());
+            Ok("closed as deemed impossible".into())
+        }
+        fn owe_retry(&self, job: &str) -> anyhow::Result<Option<String>> {
+            self.owed.borrow_mut().push(job.to_string());
+            match &self.owe {
+                Some(text) => Ok(Some(text.clone())),
+                None => anyhow::bail!("the records are locked"),
+            }
+        }
+    }
+
+    fn owing(owe: Option<&str>, impossible: bool) -> Owing {
+        Owing {
+            runs: std::cell::Cell::new(0),
+            owe: owe.map(str::to_string),
+            impossible,
+            owed: RefCell::new(Vec::new()),
+            closed: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn an_item_that_failed_twice_on_a_line_owed_a_retry_ends_with_the_retry_written_down() {
+        let steps = owing(Some("retry queued as job j2, attempt 3 of 4"), false);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.runs.get(), 2, "the item's own two attempts");
+        assert_eq!(*steps.owed.borrow(), ["j1"]);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item j1 failed: retry queued as job j2, attempt 3 of 4")),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.contains("failed twice")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_retry_that_cannot_be_queued_is_reported_with_the_command_that_retries_it_by_hand() {
+        let steps = owing(None, false);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.runs.get(), 2);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item j1 did not land")
+                    && n.contains("could not be queued: the records are locked")
+                    && n.contains("athena retry")),
+            "{:?}",
+            report.notes
+        );
+        // The item still ends as before: nothing is lost, and it is named.
+        assert_eq!(report.jobs.iter().filter(|j| j.item == "j1").count(), 2);
+    }
+
+    #[test]
+    fn an_item_whose_line_used_up_its_attempts_is_closed_instead_of_owed_a_retry() {
+        let steps = owing(Some("never asked"), true);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(steps.runs.get(), 2);
+        assert_eq!(*steps.closed.borrow(), ["j1"]);
+        assert!(
+            steps.owed.borrow().is_empty(),
+            "no retry is owed at the limit"
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item j1 is deemed impossible: closed as deemed impossible")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_set_aside_item_is_closed_as_deemed_impossible_when_the_steps_can_write() {
+        let steps = Refused {
+            can_close: true,
+            ..refused(2, 0)
+        };
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert_eq!(*steps.closed.borrow(), ["j1"], "{:?}", report.notes);
+        assert!(
+            report.notes.iter().any(|n| n.contains(
+                "item j1 is deemed impossible: closed j1 as deemed impossible as worded"
+            )),
+            "{:?}",
+            report.notes
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.contains("is set aside")),
+            "the close is the outcome, not a pass-over: {:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn a_close_that_cannot_be_written_leaves_the_item_passed_over_with_the_error() {
+        let steps = refused(2, 0);
+        let report = drain(&steps, limits(5.0), &Quiet).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("item j1 is set aside")
+                    && n.contains(
+                        "could not be closed as deemed impossible: the records are locked"
+                    )),
+            "{:?}",
+            report.notes
+        );
     }
 
     #[test]

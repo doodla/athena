@@ -198,11 +198,22 @@ email_allow = ["noreply@", "@example.com", "@example.org", "@example.net", ".inv
 [landing]
 merge_via_rest = true
 
-# How many jobs `athena drain` runs at once: the independent items of one plan group (no dependency, disjoint
-# touched paths). 1 is one job at a time, as before; the schema allows 1 to 16. Set to 2 here. Two jobs read and
-# plan together, but one build-folder slot lets only one build at a time; the other waits, not held for disk.
+# How many jobs `athena drain` runs at once (agent slots): the independent items of one plan group (no dependency,
+# disjoint touched paths). 1 is one job at a time, as before; the schema allows 1 to 16. Set to 3 here (D211).
+# Three jobs read, plan and produce together, but there is still one build-folder slot, so only one job builds
+# at a time; the others wait for it, not held for disk. A fourth job would only wait at that folder.
+# To go back, set 2.
 [parallel]
-max_concurrency = 2
+max_concurrency = 3
+
+# How many cargo commands (build slots) run at once across all jobs: local checks, the producer's cargo shim and
+# the real-records run. The schema allows 1 to 8; the default is 1. Set to 2 here (D211, docs/design/agent-and-build-slots.md
+# section 12), so a job's check and a cargo command of its producer or replay overlap instead of queueing. This is
+# not a second build folder: the build-folder slot stays 1 (crates/athena-core/src/disk.rs). A second warm slot
+# directory is 5 to 8 GB, so if jobs are closed or held as "low disk", or free space falls under [disk]
+# min_free_gb during a drain, set it back to 1.
+[drain.pipeline]
+max_check_slots = 2
 
 # How many queued items `athena plan` and `athena drain` treat as urgent and as high. An item over a cap is
 # demoted one tier, in memory, for that plan only: no request or priority record is rewritten, and an item whose
