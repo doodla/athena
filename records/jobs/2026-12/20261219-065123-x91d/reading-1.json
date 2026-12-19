@@ -1,0 +1,157 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-065123-x91d",
+  "n": 1,
+  "at": "2026-12-19T16:16:48.905248124Z",
+  "invocation_seq": 1,
+  "base_commit": "4ad9a9680036d93242fa7b898f4cd247d19b3875",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Make drain stops end in a retry or a recorded impossible verdict",
+  "summary": "Per Sri's \"keep at it\" rule, change the drain so a request stopped by 2 unlanded attempts on its line, or by two refused readings, is retried with a diagnosis step. If that fails, it is closed with a recorded \"deemed impossible\" reason. It no longer sits passed over silently. The audience is Sri and the person running Athena, who read the drain and status output.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Tests and clippy criteria"
+    },
+    {
+      "id": "verified",
+      "how": "The behavior criteria run the drain tests"
+    },
+    {
+      "id": "mechanism",
+      "how": "The retry and terminal rule is enforced in code"
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix targets the stop rules, not single stuck requests"
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: I grepped crates/athena-core/src/{scope_guard,reading,status,steward}.rs and crates/athena-cli/tests/drain.rs. They hold the 'awaiting diagnosis' and 'needs rewording' pass-over rules and their tests. I did not read the drain entry point or the records allow-list. The producer must read both and add no new record file. If it adds one, it must be covered by check_record_file, AnyRecord and the round-trip test.",
+    "Scope: I read the request as covering the two drain pass-over stops. Planning stops, the flaky-test cost pause and the build-cache measurement are the same family. I assume they are follow-up jobs, so they are out of scope here.",
+    "The 'deemed impossible' outcome is a recorded close with a reason, using the existing close mechanism, not a new verdict type.",
+    "Environment: no CI workflow, push or records-branch reach is needed. athena.toml and defaults.toml are not changed, and any retry limit is a code constant."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A drain test in crates/athena-cli/tests/drain.rs builds a line with 2 unlanded attempts. Running `cargo test -p athena-cli --test drain` shows the drain no longer only passes it over with 'the drain will not retry it'. It either starts another attempt or closes the request with a recorded reason that it is deemed impossible. The test fails on the old code.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A drain test with a request whose last two readings were refused shows the same: it is retried or recorded as terminal, never left passed over with no outcome. Run `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A bounded-retry test shows that a request that keeps failing ends in a recorded 'cannot be done' reason after a stated limit, so the drain cannot loop forever. The thrash-stop default still applies. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The status output and the notes in crates/athena-core/src/status.rs and scope_guard.rs no longer say 'awaiting diagnosis (not built yet)'. Every stopped request shows either a next retry or a terminal reason. Check with Grep.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md, with a Provenance bullet quoting Sri's words, records the keep-at-it rule and the terminal 'impossible' verdict. CHANGELOG.md records the change. No existing decisions entry or records/ file is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "The change refuses no more readings than before: expected 0% of newly refused readings. `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` pass.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.3
+    }
+  ],
+  "out_of_scope": [
+    "Fixing the build-cache stats permission or building steps 5 to 10 of the async-drain design",
+    "Rewriting job planning or its critic rounds",
+    "The flaky-test cost rule",
+    "Editing records/ or existing decisions entries"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.5,
+      "p_verification_passes": 0.45,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.0,
+        "p90": 10.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 7500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6861538461538461,
+      "p_user_intervenes": 0.09201101928374655,
+      "cost_usd": {
+        "p10": 0.5591973392041026,
+        "p50": 1.6556539,
+        "p90": 7.749085575762849
+      },
+      "wall_time_s": {
+        "p10": 611.5217371726959,
+        "p50": 2324.0618578120843,
+        "p90": 5169.26959180247
+      }
+    }
+  },
+  "departures": "A hard drain-rule change across several modules with large tests, so cost and time are higher and pass odds lower than the reference.",
+  "urgent_reason": "It cuts wasted time from failed attempts and silent stops: dozens of requests sit passed over and are never retried.",
+  "hard_reason": "It changes drain rules that hold work (the awaiting-diagnosis and needs-rewording passes), the stop rule and the thrash-stop behavior, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
