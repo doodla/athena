@@ -1,0 +1,327 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261219-000605-17nx",
+  "round": 2,
+  "at": "2026-12-19T09:08:26.187928897Z",
+  "invocation_seq": 5,
+  "approach": "Revision note, one answer per finding. (1) Major, no test ran `athena drain` over a dead drain: criterion 3 is now shown by two tests that run the real binary (`CARGO_BIN_EXE_athena`, nested marker, persistent scratch directory). The test process leaves a job interrupted in the scratch repo (the `interrupt` recipe at tests/drain.rs:6353 over `Git::at(scratch/repo)`, with a producer-killing script injected into an in-process `Athena`). It writes a dead pid record with limits through `drain::write_record`, then runs `drain`. Stderr must show the notice before the first `drain      <job> →` line, which `Drain::push` prints (drain.rs:1750), and a `try again on <job>` retry must exist afterwards. If the `announce_dead_drain` call in `commands::drain` is removed, or moved after `guarded`, the tests fail. Moving it after `guarded` fails because `PidGuard::acquire` replaces the dead file with a live record (drain.rs:4612-4616), so `dead_drain_notice` sees `Running` and prints nothing. A second test covers the default detached start: the launcher's stderr holds the notice and the worker's `drain.log` does not, so removing the `!in_worker` guard fails it. The in-process `Lines` test is kept only for the notice wording, and it no longer claims to prove order. (2) Minor, line-0 assertion: dropped. The tests assert the header, job line and command text anywhere in the notice, and order against the first drain line, never \"line 0\". `announce_dead_drain` prints each notice line through `ui.line`. (3) Minor, job limit 3: the kill test now uses `--budget 1000 --rating-threshold 5 --job-limit 9` over 8 queued items. The limit is above the item count, and 5 is not the default of 4, so a non-default value is stored and checked. (4) Minor, notice wording at drain start: `display::dead_drain_notice` takes a context, `Status` (for `status` and `drain-status`) or `DrainStart(current limits)` (for `athena drain` itself). At drain start it says \"this drain retries them now, each from where it stopped\", shows the dead drain's recorded limits next to the limits this drain runs with, and says the spend is not recorded. It does not tell the user to run the command they are running. `Status` keeps the exact resume command.\n\nRoot cause: the custody record of a drain (`drain.pid`, `PidRecord`, drain.rs:4378-4390) holds only pid, start marker, build and start time. `PidGuard::acquire` (drain.rs:4572) and `guarded` (drain.rs:4683) are never given the drain's limits. After a container reclaim, `dead_drain_notice` (drain.rs:4523, display.rs:2100) can say only \"resume them with `athena drain`\". A bare `athena drain` is refused, because `--budget` has no default (main.rs:357-358). The notice appears only on `status` and `drain-status` (commands.rs:539, 611), never on the command that resumes the work. The fix is in the record every reader uses.\n1. Add `budget_usd`, `target_rating` and `max_jobs` to `PidRecord` as `Option` fields with `#[serde(default)]`. Old pid files still parse and still give `NotRunning(Dead)`.\n2. `PidGuard::acquire` and `guarded` take `&Limits` and write it. `commands::drain` already holds the values (commands.rs:364-414).\n3. A new `read_record` (shared with `drain_state`) gives `dead_drain_notice` the dead record's limits. `display::dead_drain_notice` builds the exact command from `reexec_args(limits, false)` (drain.rs:647), the same function that builds the worker's argv (commands.rs:461).\n4. A new `drain::announce_dead_drain(athena, procs, current_limits, ui)` prints the notice. `commands::drain` calls it with `Terminal` (stderr, main.rs:619) on every start that is not a detached worker. It runs before the detach decision, before `refuse_start`, and before the pid file is replaced.\nNo supervisor, no auto-relaunch, no refusal rule and no athena.toml change is added.",
+  "decisions": [
+    {
+      "choice": "Store the limits as three optional `#[serde(default)]` fields on `PidRecord`: `budget_usd: Option<f64>`, `target_rating: Option<u8>`, `max_jobs: Option<u32>`. Derive `Default`, add a manual `impl Eq for PidRecord {}` with a comment, and add `PidRecord::limits() -> Option<Limits>`, which is Some only when all three are present.",
+      "reason": "`PidRecord` is the one custody record that every reader parses: `drain_state` (drain.rs:4499), `wait_for_start` (4914), `PidGuard::drop` (4632), `already_running` (4646) and the stop and restart code (4735-4823). Serde defaults keep an old four-field file parsing, so it gives `NotRunning(Dead)` and not `Unreadable` (criterion 2). `f64` blocks the derived `Eq`, but `DrainState`, `StopOutcome` and `RestartReport` derive `Eq` over `PidRecord`, so a manual `Eq` is the smaller change. The budget is the clap `parse_budget` value, which is finite and above zero (main.rs:780-785), so it is never NaN; a code comment states this. `Limits` already derives `Debug, Clone, Copy, PartialEq` (drain.rs:391). `drain.pid` is state-directory data outside `records/`, so no `AnyRecord` or `check_record_file` change is needed.",
+      "rejected": [
+        {
+          "option": "A new record kind under crates/athena-data",
+          "why": "Out of scope. `drain.pid` is not in `records/`, and the brief lists no athena-data file."
+        },
+        {
+          "option": "Store the budget as a string or in cents to keep the derived Eq",
+          "why": "Needs conversion code in the notice. A manual Eq with a comment is smaller."
+        },
+        {
+          "option": "A separate `drain.limits` file",
+          "why": "A second file can disagree with `drain.pid`, and `publish_record` hard-links only one file (drain.rs:4551)."
+        }
+      ]
+    },
+    {
+      "choice": "`PidGuard::acquire` and `guarded` take `&Limits` as a required argument. Update the production caller (commands.rs:388) and the test callers: drain.rs 6857, 6874, 6892, 7013, 7024, and tests/drain.rs 2358.",
+      "reason": "A defaulted or optional overload would leave an entry point that writes a record with no limits, which is the original fault. `acquire`'s only production caller is `guarded` (drain.rs:4693), and `guarded`'s only production caller is `commands::drain` (commands.rs:388). The rebuild re-exec keeps its pid and rewrites the record in `acquire`'s carried-over branch (drain.rs:4604-4610), now with the remaining limits it was started with.",
+      "rejected": [
+        {
+          "option": "Keep `guarded` and add `guarded_with_limits`",
+          "why": "Leaves a path that records no limits."
+        },
+        {
+          "option": "Have the worker re-read its limits from its own argv",
+          "why": "Duplicates the clap parse. `commands::drain` already holds the values and the worker is started with `reexec_args(limits)` (commands.rs:461)."
+        }
+      ]
+    },
+    {
+      "choice": "Build the resume command with `drain::reexec_args(&limits, false)`, with `athena` in front. `display::dead_drain_notice(state, jobs, recorded: Option<&Limits>, context: NoticeFor)` has two contexts. `NoticeFor::Status` ends with ``resume them with `athena drain --budget B --rating-threshold R --job-limit N` ``, says these are the limits the dead drain was started with, and says its spend is not recorded, so the whole budget is available again. `NoticeFor::DrainStart(current)` ends with a line saying this drain retries the listed jobs now, each from where it stopped. It shows the dead drain's recorded flags next to this drain's flags and says the spend is not recorded. With no recorded limits, both contexts say so. `Status` keeps the existing sentence ``resume them with `athena drain`, which starts a detached worker that retries each from where it stopped.`` and appends that the limits were not recorded. `drain::dead_drain_notice(athena, procs)` keeps its signature and means `Status`. A new `dead_drain_notice_for(athena, procs, context)` is shared by both.",
+      "reason": "`reexec_args` (drain.rs:647-660) is what `start_drain_worker` (commands.rs:461) and the rebuild re-exec (commands.rs:419, 435) run, so the printed command cannot drift from the real one. The context answers finding 4: at drain start the drain is the resume, so telling the user to run `athena drain` again would be wrong, and the limits it runs with may differ from the recorded ones. The two existing tests (tests/drain.rs:6649, 6666) assert only the phrases `the drain is not running`, the job id and ``athena drain`` with backticks. The first is kept by the `Status` fallback; the second has no interrupted job or a live drain, and returns None. The status callers (commands.rs:539, 611) are unchanged.",
+      "rejected": [
+        {
+          "option": "Hand-formatted flag text in display.rs",
+          "why": "Could drift from the flags the code actually runs."
+        },
+        {
+          "option": "Say how much budget is left",
+          "why": "Spend is not stored in `drain.pid`, and a fresh drain starts its tallies at zero (guarded, drain.rs:4695-4700). The notice says the spend is not recorded and does not guess."
+        },
+        {
+          "option": "One wording for both contexts",
+          "why": "At drain start it would tell the user to run the command they are already running (finding 4)."
+        }
+      ]
+    },
+    {
+      "choice": "Print the notice with `drain::announce_dead_drain(athena, procs, current, ui: &dyn Ui)`. `commands::drain` calls it right after `open(true)` and after `Limits` is built once, only when `!in_worker`, with `&drain::RealProcs` and `&Terminal`. This is before the `detach_wanted` branch, so the detached launcher, `--foreground` and `--json` all print it. It prints each notice line through `ui.line`. If the notice cannot be built (the records fail to load), it prints one line saying the check could not be made, and the drain goes on.",
+      "reason": "`PidGuard::acquire` replaces a stale pid file (drain.rs:4612-4616), so the dead record's limits must be read before the guard is taken. The user's terminal is the launcher's, not the detached worker's: the worker's output goes to `drain.log` (commands.rs:448-463). The worker skips the call so the notice is not printed twice. `Terminal` writes to stderr (main.rs:619-621), so `--json` stdout stays one JSON value. The notice is information, not a gate, and the drain loads records itself right after (drain_with, drain.rs:3694-3706) and reports its own error.",
+      "rejected": [
+        {
+          "option": "Print inside the worker only",
+          "why": "Its output goes to `drain.log`, which the user does not see."
+        },
+        {
+          "option": "Refuse to start over a dead drain",
+          "why": "That is a refusal rule. The drain already retries interrupted jobs (drain.rs:3694-3706), so giving the information is enough."
+        },
+        {
+          "option": "Fail the drain when the notice cannot be built",
+          "why": "The notice is information. The drain reports its own load error right after."
+        },
+        {
+          "option": "Move the non-worker start sequence into a drain.rs function and test it in process (the critic's first fix)",
+          "why": "A function that `commands::drain` calls would still leave the call itself unproven. The nested-binary tests run the whole `commands::drain` path, so removing or reordering the call fails them."
+        }
+      ]
+    },
+    {
+      "choice": "Show criterion 3 with the real binary. A helper in tests/detach.rs builds an in-process `Athena` over the scratch repo and state of a nested run: `Git::at(scratch/repo)`, `StateDir::new(scratch/state)` with `.with_free_space(plenty_of_space)`, and `FakeAgentDriver::new(script)` with a script that kills the producer. It leaves a queued job interrupted by the recipe of `interrupt` (go twice, then `git reset --hard HEAD~1` until the job is Dispatched). The scratch repo exists after one nested `ask --later` (wiring.rs:233-254, nested.rs:24-45).",
+      "reason": "The nested scratch repo and state persist across nested commands (nested.rs:24-45), and detach.rs `scratch_athena` (452-471) already builds an in-process Athena over them. So an interrupted job can be built deterministically before the binary runs. `Fixture::athena` (tests/common/mod.rs:179-200) shows the injection: a script goes into `FakeAgentDriver::new`. The drain's retry reads the job with the deterministic fake driver, the same driver that runs the 8 queued items in `a_drain_survives_the_death_of_its_launcher`.",
+      "rejected": [
+        {
+          "option": "An in-process test that calls `announce_dead_drain` and then `drain::drain` itself",
+          "why": "The test, not production code, would set the order, so it would pass even if the call were absent from `commands::drain` (finding 1)."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for `announce_dead_drain`, `dead_drain_notice_for` and the changed start flow in `commands::drain`, one line per exit.",
+      "reason": "(1) Live drain (`DrainState::Running`, drain.rs:4525): no notice and the record is untouched. `refuse_start` (4663) or `guarded` refuses the second drain as today, exit 1, covered by `a_second_drain_is_refused_while_one_is_live` (detach.rs:1285). (2) No pid file (`Missing`): a notice only if jobs are interrupted, with no limits and the fallback text; nothing is printed otherwise. (3) Unreadable file (`read_record` fails): same as (2). (4) Dead or Recycled pid with all three limits recorded: the notice names each job and, per context, the exact command or the retry-now line with both limit sets. This is criteria 1 and 3. After it, `guarded` replaces the stale file (drain.rs:4612) and `drain_with` retries the interrupted jobs (3694-3706). (5) Dead pid with an old four-field record: the fallback text plus the note that the limits were not recorded. (6) No interrupted jobs: None and nothing printed (`no_dead_drain_notice_with_a_live_drain_or_with_no_interrupted_job`, tests/drain.rs:6666, and the nested negative test). (7) `Records::load` or `athena.head()` fails inside `dead_drain_notice_for` (drain.rs:4528-4529): `status` and `drain-status` keep `?` (commands.rs:539, 611); `announce_dead_drain` prints one line saying the check could not be made and the drain goes on. (8) Stale build (`stale()` is Some): the notice may print first, then `refuse_start` (drain.rs:4668) or `guarded` (4690) ends the start with exit 1 and nothing is dispatched; no record changes. (9) Detached start, `--foreground` and `--json`: the notice goes to stderr and stdout is unchanged. (10) Worker (`in_worker`): no notice; `guarded` writes the limits it was given, so the next notice can name them. (11) Rebuild re-exec (commands.rs:419): the pid file names the same live pid, so the state is `Running` and there is no notice; `acquire`'s carried-over branch rewrites the record with the remaining limits.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add the three limit fields to `PidRecord` (`#[serde(default)]`, derive `Default`, manual `Eq`) and `PidRecord::limits()`. Add `read_record`, used by `drain_state`. `PidGuard::acquire` and `guarded` take `&Limits` and write it. Add `dead_drain_notice_for(athena, procs, context)` (with `dead_drain_notice` as the Status case) and `announce_dead_drain`. Add the unit tests `pid_record_holds_the_limits_the_guard_was_given` and `pid_record_from_an_old_file_is_dead_not_unreadable`, and update the `guarded` and `PidRecord` call sites in the test module.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Add `NoticeFor { Status, DrainStart(Limits) }`. `dead_drain_notice` takes the recorded `Option<&Limits>` and the context and prints the exact command or the retry-now line with both limit sets, plus the spend-not-recorded sentence. The no-limits fallback is kept. Update the two `PidRecord` literals in its tests and add a wording test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "`drain` builds `Limits` once and passes `&limits` to `start_drain_worker`, `guarded` and `drain_concurrent`. It calls `drain::announce_dead_drain(&athena, &drain::RealProcs, &limits, &Terminal)` when not in a worker, before the detach decision.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "New in-process tests: the notice with limits, the notice without limits, the drain-start wording and the live-drain negative. Extend `write_pid` with a limits argument and update `guarded_drain` (2351-2358) and the `PidRecord` literal at 2390.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "modify",
+      "purpose": "New tests that run the real binary: `pid_record_keeps_the_drain_limits_after_the_worker_is_killed`, the two dead-drain start tests (foreground, and detached launcher versus worker) and the nothing-interrupted negative. Add helpers `killing_scratch_athena` and `scratch_with_an_interrupted_job`. Update the `PidRecord` literal at 1292.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet at the top of `### Added` under `## [Unreleased]`, naming the root cause and the failure class.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D210 after D209 with a Provenance bullet. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "drain.rs: add `budget_usd: Option<f64>`, `target_rating: Option<u8>` and `max_jobs: Option<u32>` to `PidRecord`, each `#[serde(default)]` with a doc comment. Derive `Default`. Add `impl Eq for PidRecord {}` with a comment that the budget is clap-parsed, finite and above zero, so never NaN. Add `PidRecord::limits(&self) -> Option<Limits>`, Some only when all three are present.",
+    "drain.rs: extract `read_record(state_root) -> Result<PidRecord, NotRunning>` from `drain_state` (4499-4510). `drain_state` uses it with the same `Missing` and `Unreadable` variants and messages.",
+    "drain.rs: `PidGuard::acquire(.., build, limits: &Limits)` fills the three fields. `guarded(.., build, limits: &Limits, stale, run)` forwards them. Update the drain.rs test callers (6857, 6874, 6892, 7013, 7024).",
+    "drain.rs: add `dead_drain_notice_for(athena, procs, context: NoticeFor)`, which reads the dead record with `read_record(root).ok().and_then(|r| r.limits())`. Keep `dead_drain_notice(athena, procs)` as the `Status` case. Add `pub fn announce_dead_drain(athena: &Athena, procs: &dyn Procs, current: &Limits, ui: &dyn Ui)`, which prints each notice line through `ui.line`. On a records-load error it prints one line saying the check could not be made and returns.",
+    "display.rs: add `NoticeFor`. `dead_drain_notice(state, jobs, recorded: Option<&Limits>, context)`. `Status` with limits ends with the exact backticked command from `reexec_args` and the spend-not-recorded sentence. `DrainStart` ends with the retry-now line and the recorded and current flags. Without limits, keep the existing sentence and add a sentence saying the limits were not recorded. Update its `PidRecord` literals (2306, 2579) and add the wording test.",
+    "commands.rs `drain`: build `drain::Limits` once right after `open(true)`. Add `if !in_worker { drain::announce_dead_drain(&athena, &drain::RealProcs, &limits, &Terminal); }` before the `detach_wanted` branch. Pass `&limits` to `start_drain_worker` and `guarded`, and use `limits` (it is Copy) for `drain_concurrent`.",
+    "drain.rs tests module: add `pid_record_holds_the_limits_the_guard_was_given` (acquire, then read the raw JSON) and `pid_record_from_an_old_file_is_dead_not_unreadable` (four-field JSON gives `NotRunning(Dead)`). Update `record_of` (6574) and the literal at 6811.",
+    "tests/detach.rs: add `killing_scratch_athena(scratch)` and `scratch_with_an_interrupted_job(fx)`, per the demonstration for criterion 3. Add `pid_record_keeps_the_drain_limits_after_the_worker_is_killed`, `drain_over_a_dead_drain_prints_the_notice_before_it_resumes_the_jobs`, `a_detached_start_over_a_dead_drain_prints_the_notice_in_the_launcher_not_the_worker` and `announce_dead_drain_prints_nothing_for_a_dead_pid_file_with_nothing_interrupted`. Update the literal at 1292.",
+    "tests/drain.rs: extend `write_pid` (6635) with a limits argument and update its callers (6656, 6671, 6681). Add `dead_drain_notice_with_recorded_limits_names_the_job_and_the_exact_resume_command`, `dead_drain_notice_without_recorded_limits_keeps_the_plain_command_and_says_so`, `announce_dead_drain_for_a_drain_start_says_this_drain_retries_the_jobs_and_shows_both_limit_sets` and `announce_dead_drain_prints_nothing_for_a_live_drain`. Update `guarded_drain` (2351-2358) and the literal at 2390.",
+    "CHANGELOG.md: add the bullet at the top of `### Added` under `## [Unreleased]`. docs/decisions.md: append D210 after D209 in the D209 format, ending with a Provenance bullet. Edit no existing entry.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Fix every failure at its cause."
+  ],
+  "risks": [
+    {
+      "risk": "A `PidRecord` literal or a `guarded` or `acquire` call in a deliverable file is missed, so the workspace does not build.",
+      "mitigation": "The sites are listed in dependents. The record derives `Default` and test literals use `..Default::default()`. `cargo clippy --all-targets --locked` compiles every test target and finds any missed site, and criterion 6 runs it."
+    },
+    {
+      "risk": "A manual `impl Eq` on a record holding an `f64`: a NaN budget would break the `Eq` contract.",
+      "mitigation": "The budget comes from `parse_budget` (main.rs:780-785), which accepts only finite values above zero, so it is never NaN. A code comment says so. If a path could store NaN, the producer stores the budget as a string instead."
+    },
+    {
+      "risk": "After a rebuild re-exec the record holds the remaining limits, not the original ones, so a later notice shows the limits of the last pass.",
+      "mitigation": "The notice says `started with` and D210 records this. Spend across passes is not stored, and the notice says so. Nothing guesses the remaining budget."
+    },
+    {
+      "risk": "The kill test is timing-sensitive: a drain that ends before the kill leaves no live worker.",
+      "mitigation": "Copy the 8 queued items and the `Workers` cleanup from `a_drain_survives_the_death_of_its_launcher` (detach.rs:1095-1112). The job limit is 9, above the item count, so the drain runs longest. Assert only on the pid file, never on a job state. Poll up to 10 s for `Dead` after the SIGKILL, because process death is asynchronous."
+    },
+    {
+      "risk": "The nested tests build an interrupted job in the scratch repo, which may behave differently from the `Fixture` repo (the branch is `nested`, state is `scratch/state`).",
+      "mitigation": "The helper copies the `interrupt` recipe (tests/drain.rs:6353-6364), which loops until the job is Dispatched and panics with a clear message otherwise. The assertions are on the notice, its order against the first `drain      <job> →` line, and the existence of a `try again on <job>` request, not on a landing or an outcome. If the nested retry's reading is refused, the `drain      <job> → ... (not read)` line is still printed by `push` (drain.rs:1744-1753), so the order assertion still holds."
+    },
+    {
+      "risk": "The new stderr notice collides with existing tests that assert exact stderr.",
+      "mitigation": "It is printed only with interrupted jobs and no live drain, and no existing nested drain test leaves one. `cargo test -p athena-cli --test detach` runs them."
+    },
+    {
+      "risk": "The notice itself fails (records cannot load) and blocks the drain.",
+      "mitigation": "`announce_dead_drain` prints one line saying the check could not be made, and the drain goes on. The notice is information, not a gate, and the drain reports its own load error right after."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "the `guarded` and `PidGuard::acquire` signature (new `&Limits` argument)",
+      "dependent": "`PidGuard::acquire` (drain.rs:4572) and `guarded` (drain.rs:4683) callers: commands.rs:388 (production); tests/drain.rs:2358; drain.rs tests at 6857, 6874, 6892, 7013, 7024",
+      "kind": "code",
+      "test": "cargo test -p athena-cli guarded; `a_fresh_drain_and_a_stale_carry_start_at_zero` (tests/drain.rs:2370, same-pid carry-over rewrites the record); `the_pid_file_is_written_at_start_removed_on_exit_and_a_second_live_start_is_refused` (drain.rs near 6892); `a_stale_binary_start_is_refused_and_dispatches_no_job` (drain.rs near 6857). All six non-production callers are test code, updated in plan steps 3, 7 and 9; the single production caller passes the limits it already holds.",
+      "reason": null
+    },
+    {
+      "name": "the `PidRecord` fields (three new optional limit fields)",
+      "dependent": "every `PidRecord { .. }` literal: drain.rs:4581 (inside `acquire`), 6575 (`record_of`), 6811; display.rs:2306, 2579; tests/drain.rs:2390, 6638; tests/detach.rs:1292",
+      "kind": "code",
+      "test": "cargo test --locked compiles and runs every one of these literals' tests; cargo clippy --all-targets --locked -- -D warnings compiles every test target. Test literals use `..Default::default()` (the record derives `Default`), or explicit `None`s where a test needs them; `acquire` fills the real values.",
+      "reason": null
+    },
+    {
+      "name": "the pid file's JSON shape (adds three keys)",
+      "dependent": "readers of the pid record: `drain_state` (drain.rs:4499), `wait_for_start` (4914), `PidGuard::drop` (4632), `already_running` (4646), `RealLifecycle` and the stop, wait and restart code (4735-4823, 4961)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli wait_for_start; `a_missing_dead_or_recycled_pid_file_is_not_running_and_signals_nothing` (drain.rs near 6767); `pid_record_from_an_old_file_is_dead_not_unreadable`. All of them read `pid`, `started`, `build` or `at` and ignore the new keys. Serde defaults make `drain_state` return the same variants (`Running`, `Dead`, `Recycled`) for old and new files, and `PidGuard::drop` parses with `PidRecord`, which tolerates both shapes.",
+      "reason": null
+    },
+    {
+      "name": "the dead-drain notice text and the `display::dead_drain_notice` signature (adds recorded limits and a context)",
+      "dependent": "`display::dead_drain_notice` (display.rs:2100), called only from `drain::dead_drain_notice` (drain.rs:4534); `drain::dead_drain_notice` is called from commands.rs:539 (`drain_status`), 611 (`status`) and tests/drain.rs:6657, 6673",
+      "kind": "code",
+      "test": "cargo test -p athena-cli dead_drain. The public `drain::dead_drain_notice(athena, procs)` keeps its signature and means the `Status` context, so commands.rs:539, 611 and the two existing tests need no change. The Status text keeps its first line, the job lines and the phrase ``athena drain``, so the only assertions on the text (tests/drain.rs:6660-6662) stay valid.",
+      "reason": null
+    },
+    {
+      "name": "`drain-status --json` and the human drain-status, stop and restart text",
+      "dependent": "`drain_status_json` (main.rs:830-845) and `display::drain_status` (display.rs:2075), `drain_stop` (2123), `drain_restart` (2146), and the display test near 2579",
+      "kind": "code",
+      "test": null,
+      "reason": "`drain_status_json` builds its object field by field from `pid`, `build`, `at` and the reason, and does not serialize `PidRecord`, so the new keys do not reach the JSON (main.rs:832-838). The display functions print only `pid`, `build` and `at`. main.rs is not edited. Only the display tests' `PidRecord` literals need `..Default::default()`."
+    },
+    {
+      "name": "the `athena drain` start flow, which gains one call to `announce_dead_drain` and builds `Limits` once",
+      "dependent": "commands.rs `drain` (364), `start_drain_worker` (445), the worker mode `in_worker` (367), `--foreground` and `--json`, `drain_reexec_args` (434) and the `[parallel] max_concurrency` path through `drain_concurrent` (commands.rs:395-399, 408-417)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach: `drain_starts_a_detached_session_leader_worker_and_returns`, `a_drain_survives_the_death_of_its_launcher`, `foreground_json_and_the_worker_marker_run_the_drain_in_process`, `a_second_drain_is_refused_while_one_is_live`, and the new dead_drain tests; and `a_landing_that_changes_athenas_code_rebuilds_once_and_the_next_item_runs_under_the_new_build` (tests/drain.rs:2110). The call is skipped when `in_worker`. On a rebuild re-exec the pid file names this live pid (`Running`), so no notice is printed. The same `Limits` value is passed to `start_drain_worker`, `guarded`, `drain_concurrent` and `reexec_args`, so the record matches the run. `max_concurrency` is read from the head commit's athena.toml and never touches the pid file.",
+      "reason": null
+    },
+    {
+      "name": "a new stderr notice at `athena drain` start",
+      "dependent": "detach.rs tests that read the launcher's stderr: `drain_starts_a_detached_session_leader_worker_and_returns` (counts `in a detached worker`), `foreground_json_and_the_worker_marker_run_the_drain_in_process`, `a_second_drain_is_refused_while_one_is_live` (detach.rs:1285)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach",
+      "reason": "The notice is printed only when a job is interrupted and no live drain exists. None of these tests leaves a job interrupted before its drain starts. The refusal test has a live record (this process), so `dead_drain_notice_for` returns None and its stderr assertions are unchanged."
+    },
+    {
+      "name": "the reap of dead registry entries done while building the notice",
+      "dependent": "`Athena::state.registry().reap()`, called by `dead_drain_notice` (drain.rs:4528); `a_job_with_a_dead_registered_process_is_listed_and_retried_by_the_drain` (tests/drain.rs:6421)",
+      "kind": "code",
+      "test": null,
+      "reason": "`reap` only drops registry entries whose process is gone, and the drain does the same when it reads its queue. It is idempotent and live entries are kept. The test at 6421 does not call the notice, so its pre-check that the dead entry is present is unaffected."
+    },
+    {
+      "name": "README text about `drain.pid`",
+      "dependent": "main.rs:1880-1900 (a test that reads README.md for the needles `drain.pid` and `refuses to start`); README.md:182",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --bin athena stopping",
+      "reason": "README.md is not changed, and no needle depends on the record's fields."
+    },
+    {
+      "name": "records and gates",
+      "dependent": "records/ checks, `check_record_file` and `AnyRecord` in crates/athena-data, docs/system-facts.md, athena.toml and the workflows",
+      "kind": "rule",
+      "test": null,
+      "reason": "`drain.pid` lives in the state directory, outside `records/` and git. No record kind is added or changed and no check, refusal rule, athena.toml key or workflow is read or changed, so no refusal_corpus case applies. The expected share of past accepted readings newly refused is 0%."
+    },
+    {
+      "name": "`Limits` and `drain::reexec_args`",
+      "dependent": "commands.rs:435 (`drain_reexec_args`), commands.rs:461 (`start_drain_worker`), drain.rs `follow_restart` (3956), `RealLifecycle` (4961)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli a_landing_that_changes_athenas_code_rebuilds_once_and_the_next_item_runs_under_the_new_build",
+      "reason": "They are only read, never changed. `Limits` already derives `Debug, Clone, Copy, PartialEq` (drain.rs:391), so it can be built once and passed to several callers."
+    },
+    {
+      "name": "the interrupted-job detection the notice reuses",
+      "dependent": "`steward::interrupted_work` (crates/athena-core/src/steward.rs:474-507) and `Athena::worked_on` (crates/athena-core/src/status.rs:1114-1119), used by `drain_with` (drain.rs:3694-3706) and by `dead_drain_notice`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twice (tests/drain.rs:6689) and the new `drain_over_a_dead_drain_prints_the_notice_before_it_resumes_the_jobs`.",
+      "reason": "The notice calls the same `interrupted_work` with the same `worked_on` test the drain uses, so the jobs it names are the jobs the drain retries. Both are read, not changed."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New tests in crates/athena-cli/tests/drain.rs next to the existing dead-drain tests (6649, 6666). (a) `dead_drain_notice_with_recorded_limits_names_the_job_and_the_exact_resume_command`: build `Fixture::new()` and `fx.athena(killing_producer(Arc::new(AtomicBool::new(true))))`; call `athena.queue(FIRST)` and `interrupt(&fx, &athena, &cli)`; write a dead record (pid 4_000_000_000, marker `gone`) with `budget_usd: Some(12.5), target_rating: Some(4), max_jobs: Some(7)` through `drain::write_record`; call the production `drain::dead_drain_notice(&athena, &drain::RealProcs)`. Assert it holds the job id, the title, the exact string ``athena drain --budget 12.5 --rating-threshold 4 --job-limit 7`` in backticks, and a sentence saying the spend is not recorded. (b) `dead_drain_notice_without_recorded_limits_keeps_the_plain_command_and_says_so`: a record with no limits gives ``athena drain`` plus a sentence saying the limits were not recorded. (c) `announce_dead_drain_for_a_drain_start_says_this_drain_retries_the_jobs_and_shows_both_limit_sets`: call `drain::announce_dead_drain(&athena, &drain::RealProcs, &current, &lines)` with a `common::Lines` recorder (tests/common/mod.rs:308); assert the joined lines name the job, the dead drain's recorded flags and this drain's flags, say the jobs are retried now, and do not tell the user to run `athena drain` again. (d) `announce_dead_drain_prints_nothing_for_a_live_drain`: a pid file with this process's own pid and marker (as test 6666 does) leaves the recorder empty. A unit test in display.rs, `dead_drain_notice_wording_by_context_and_limits`, checks both contexts with and without limits. The two existing dead-drain tests stay unchanged and must pass.",
+      "command": "cargo test -p athena-cli dead_drain",
+      "observes": "The status-context notice names the interrupted job and the exact command with the recorded budget 12.5, rating 4 and job limit 7. The drain-start notice says the drain retries the jobs now, with the recorded and current limits side by side. The no-limits case keeps the old sentence and says the limits were not recorded. Nothing is printed for a live drain. The two existing tests (tests/drain.rs:6649, 6666) still pass.",
+      "fails_without": "On the old code the new tests do not compile: `PidRecord` has no `budget_usd`, `target_rating` or `max_jobs`, and `write_pid` has no limits argument. With the fields stubbed in, the old `display::dead_drain_notice` prints only the plain ``athena drain`` command, so the assertion on `athena drain --budget 12.5 --rating-threshold 4 --job-limit 7` fails. If `acquire` or `read_record` dropped the limits, the same assertion fails. The old notice says nothing about limits, so the `not recorded` assertion fails too.",
+      "seam": "Production entries `drain::dead_drain_notice` (drain.rs:4523, kept as the Status case) and the new `drain::announce_dead_drain` (plan step 4). Guards: `drain_state` is NotRunning and `steward::interrupted_work` lists the job. Fixture: the existing `Fixture`, `killing_producer` (tests/drain.rs:6339) injected through `fx.athena(script)`, `interrupt` (6353), a real pid file written by `drain::write_record` with `RealProcs` judging pid 4_000_000_000 dead, and `common::Lines` injected as `&dyn Ui`. All of these exist today (read at tests/drain.rs:6339-6686 and common/mod.rs:308-314). Plan steps 1, 4 and 5 add the fields, the function and the notice text; step 9 gives `write_pid` its limits argument."
+    },
+    {
+      "criterion": 2,
+      "method": "The filter `pid_record` matches three tests. Part A is a lib test in the drain.rs tests module, `pid_record_holds_the_limits_the_guard_was_given`. It calls `PidGuard::acquire(root, &RealProcs, std::process::id(), BUILD, &Limits { budget_usd: 12.5, target_rating: 4, max_jobs: 7 })` on a tempdir. It reads `drain.pid` as raw JSON and asserts `budget_usd` is 12.5, `target_rating` is 4 and `max_jobs` is 7. Part B is `pid_record_from_an_old_file_is_dead_not_unreadable`. It writes the old four-field JSON (pid 4_000_000_000, started, build, at) and asserts `drain_state` equals `NotRunning(Dead(4_000_000_000))`, not `Unreadable`. Part C is `pid_record_keeps_the_drain_limits_after_the_worker_is_killed` in tests/detach.rs. It queues 8 items, then starts the real binary detached with `drain --budget 1000 --rating-threshold 5 --job-limit 9`, copying the setup of `a_drain_survives_the_death_of_its_launcher` (detach.rs:1095-1112). The job limit exceeds the 8 items and 5 is not the default of 4, so the drain outlasts the check and a non-default value is checked. `drain_state_of(&state)` (detach.rs:1191) must give `Running(record)` with `budget_usd == Some(1000.0)`, `target_rating == Some(5)` and `max_jobs == Some(9)`. The test then sends SIGKILL to the worker's process group with `rustix::process::kill_process_group`, as detach.rs:1168 does, and polls up to 10 s until the state is `NotRunning(Dead(pid))`. It reads the pid file from disk and asserts it still holds the three limits. It asserts nothing about a job state.",
+      "command": "cargo test -p athena-cli pid_record",
+      "observes": "The pid file written by the real guard holds the three limits. The file the real binary writes holds the limits it was started with, and keeps them after the worker is killed. An old file without the fields is read as Dead, not Unreadable.",
+      "fails_without": "Without the new fields, part A reads null for `budget_usd` and fails, and part C does not compile because `record.budget_usd` does not exist. If the fields lacked `#[serde(default)]`, part B returns `Unreadable` and fails. If `commands::drain` did not pass its limits to `guarded`, part C reads `None` and fails.",
+      "seam": "Production entries `PidGuard::acquire` (drain.rs:4572) and `drain_state` (4499) for A and B, on a tempdir with `RealProcs` (both exist). For C, the real `athena drain` binary through `commands::drain` -> `start_drain_worker` -> worker -> `guarded`, with the existing `nested_command`, `queue`, `Workers`, `drain_worker_line`, `wait_for_worker_start` and `drain_state_of` helpers and the deterministic fake agent (wiring.rs:242). All exist today. Plan step 3 adds the `&Limits` argument that A and C rely on."
+    },
+    {
+      "criterion": 3,
+      "method": "Two tests in tests/detach.rs run the real binary. A shared helper `scratch_with_an_interrupted_job(fx)` does the setup: it queues one request with a nested `ask --later` (so the scratch repo exists), builds an in-process `Athena` over `scratch/repo` and `scratch/state` with a script that kills the producer, and runs the `interrupt` recipe so the job is Dispatched with no closing record. Then it writes a dead pid record (pid 4_000_000_000, marker `gone`, limits 12.5, 5, 9) with `drain::write_record(&state_of(scratch), ..)`. Test A is `drain_over_a_dead_drain_prints_the_notice_before_it_resumes_the_jobs`. It runs `nested(.., [\"drain\",\"--budget\",\"1000\",\"--rating-threshold\",\"4\",\"--job-limit\",\"3\",\"--foreground\"])` and asserts: exit code 0 or 2; stderr contains `the drain is not running`, the job id, the recorded flags `--budget 12.5 --rating-threshold 5 --job-limit 9`, the current flags `--budget 1000 --rating-threshold 4 --job-limit 3` and the phrase this drain retries them; stderr has the notice before the first line starting `drain      <job> →` (the line `Drain::push` prints, drain.rs:1750); stdout does not contain the notice; `scratch_records` holds a request `try again on <job>`; and the pid file is gone after the run. Test B is `a_detached_start_over_a_dead_drain_prints_the_notice_in_the_launcher_not_the_worker`. It runs the same fixture with a detached `drain --budget 1000`, notes the worker in `Workers`, waits with `wait_for_drain_end`, and asserts: the launcher's stderr holds the notice once; the worker log (`drain::log_file`) does not contain `the drain is not running`; the log holds a `drain      <job> →` line; and a retry request exists. A negative test, `announce_dead_drain_prints_nothing_for_a_dead_pid_file_with_nothing_interrupted`, runs `drain --foreground` over a dead pid file with no interrupted job and asserts stderr has no `the drain is not running` line.",
+      "command": "cargo test -p athena-cli --test detach dead_drain",
+      "observes": "The foreground drain prints the notice, naming the interrupted job, the recorded and current limits, and that this drain retries the job, before its first job line, and then retries the job. The detached launcher prints the notice and the worker's log does not. Nothing is printed when no job is interrupted.",
+      "fails_without": "Without `announce_dead_drain`, or with its call removed from `commands::drain`, no notice reaches stderr and test A fails. If the call is moved after `guarded`, the dead file has been replaced by a live record, `dead_drain_notice_for` returns None, and test A fails. If the call is moved after `start_drain_worker`, the launcher's stderr lacks the notice and test B fails. If the `!in_worker` guard is removed, the worker prints into `drain.log` and test B's log assertion fails. If the notice were printed after the drain's first line, the order assertion fails.",
+      "seam": "Production entry: the real `athena drain` binary (`CARGO_BIN_EXE_athena`) through `commands::drain` -> `drain::announce_dead_drain` (plan steps 4 and 6). Guards: `!in_worker`, a dead or missing pid file, and `steward::interrupted_work` listing the job. Fixture: `nested_command` with `ATHENA_NESTED` and `ATHENA_SCRATCH_DIR` (detach.rs:106-121, exists); the in-process `Athena` over the scratch repo and state, modelled on `scratch_athena` (detach.rs:452-471, exists) and `Fixture::athena` (common/mod.rs:179-200, exists), with a producer-killing script injected into `FakeAgentDriver::new`; `drain::write_record` (exists); `Workers` (detach.rs:249, exists). The scratch-athena-with-script helper and `scratch_with_an_interrupted_job` are added by plan step 8. No Ui is injected: the real `Terminal` writes real stderr, which the test captures. Limit: the retry in the nested run uses the deterministic fake reader, so the test asserts on the retry request and the notice order, not on a landing."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff of both files. CHANGELOG.md gets one new bullet at the top of `### Added` under `## [Unreleased]` (CHANGELOG.md:8-10). docs/decisions.md gets a new `## D210 · ...` entry appended after D209 (decisions.md:6536), in the format of D209. Both state the root cause: the custody record `drain.pid` keeps no limits, and the dead-drain notice is shown only by `status` and `drain-status`, not by `athena drain`. Both name the failure class `untracked-long-run-killed-by-container-reclaim` and the introspections that recorded it. The bullet also says no refusal rule is added (0% of past accepted readings refused), no supervisor and no auto-relaunch, that spend is not recorded, and names the tests. D210 ends with a Provenance bullet naming the request (job 20261219-000605-17nx), the sources read and the `cargo test` filters run, and saying what was not measured. D210 extends the earlier dead-drain notice decision in prose only.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "The diff shows only added lines in both files. The CHANGELOG bullet and D210 each name the root cause. D210 ends with a Provenance bullet.",
+      "fails_without": "Without the entries the diff is empty for both files. If an existing decision entry were edited, the diff would show removed lines or a change above the new entry."
+    },
+    {
+      "criterion": 5,
+      "method": "Run `git status` to list the changed paths, then `git diff -- crates/athena-cli/src/drain.rs` and read the `PidRecord` definition.",
+      "command": "git status",
+      "observes": "The changed files are only crates/athena-cli/src/drain.rs, display.rs, commands.rs, tests/detach.rs, tests/drain.rs, CHANGELOG.md and docs/decisions.md. `PidRecord` carries `budget_usd: Option<f64>`, `target_rating: Option<u8>` and `max_jobs: Option<u32>`, each with `#[serde(default)]`.",
+      "fails_without": "If any other file were changed, `git status` lists it, and the criterion fails. If a field lacked `#[serde(default)]`, the PidRecord diff shows it, and `pid_record_from_an_old_file_is_dead_not_unreadable` also fails."
+    },
+    {
+      "criterion": 6,
+      "method": "The verifier runs the three checks Athena runs on the result, each as its own whole command on the final tree: `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test --locked`. The test run includes the new tests of criteria 1-3 and every existing test of the workspace, including the `PidRecord` and `guarded` call sites that plan steps 3, 7, 8 and 9 update.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0 on the final tree. fmt reports no diff. clippy reports no warning, including none for the manual `impl Eq for PidRecord` or the extra `acquire` argument. test reports 0 failures, including the new tests named in criteria 1-3.",
+      "fails_without": "Without the change, `cargo test --locked` fails to compile the new tests of criteria 1-3, which call `PidGuard::acquire(.., &Limits)`, `drain::announce_dead_drain` and `PidRecord { budget_usd, .. }`. A partial change also fails. A `PidRecord` literal or a `guarded` or `acquire` call left unchanged (drain.rs 6575, 6811, 6857, 6874, 6892, 7013, 7024; display.rs 2306, 2579; tests/drain.rs 2358, 2390, 6638; tests/detach.rs 1292) is compile error E0063 or E0061 under `cargo clippy --all-targets` and `cargo test`. A field without `#[serde(default)]` fails `pid_record_from_an_old_file_is_dead_not_unreadable`. Unformatted code fails `cargo fmt --all --check`. A lint on the manual `Eq` or the extra argument fails clippy under `-D warnings`.",
+      "seam": "Production entry points: the three checks Athena runs on the result (`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, as listed in the brief). Precondition: `Cargo.lock` is unchanged, since no dependency is added, so `--locked` holds. Fixture: the final working tree itself, with nothing injected. The tests it runs use the existing fixtures: the lib test modules in drain.rs and display.rs, tests/drain.rs (`Fixture`, `Lines`, `killing_producer`), tests/detach.rs (nested binary, `Workers`) and the fake agent (wiring.rs:242). The checks and test targets exist today; plan step 11 runs them and no step adds a seam."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "07752abbfb2e98bf9111ddc0c11aab6553756cb22882a36f3d1d9d4f7abe40ae"
+}
