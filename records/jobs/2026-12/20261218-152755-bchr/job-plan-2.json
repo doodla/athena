@@ -1,0 +1,420 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261218-152755-bchr",
+  "round": 2,
+  "at": "2026-12-18T19:05:37.867090288Z",
+  "invocation_seq": 4,
+  "approach": "Revision of round 1. Raise the nine caps in athena.toml (values below) and add comments saying the limits are loosened so durations and costs can be observed and tuned later. No production code and no config key changes. Because tests read the live athena.toml and assert or text-replace the old numbers, add one test-support helper `with_design_caps` (core `test_support.rs`) that rewrites the nine cap lines to the old design values by key, and use it where a test takes the live file as a fixture. Add a private copy in the config.rs tests, plus a config.rs test that the live caps are not below the design values and cover their own reserve. New for this revision: (1) finding 8's blocker is answered from code. `Budget::fits` (drain.rs:448-450) starts any call when nothing is in flight and spend is below the budget, so one job, `athena plan` (default 2.0) and the rating still start at reader_usd 20 and job_usd 5000. The real effect is that a second concurrent job waits (`Room::Wait`, drain.rs:1845-1851) unless `--budget` is at least 2 x (reader_usd + job_usd) = 10040, so `[parallel] max_concurrency = 2` runs serially below that. A new test in crates/athena-cli/tests/drain.rs checks this against the live file, so the pinned fixtures cannot hide it, and D208 and the CHANGELOG state the figure. (2) Spend of roles outside jobs is named (finding 10). (3) The other tests that read the live file are listed (finding 11). (4) ci_wait_s stays at 15000 as criterion 1 requires, with a user question (finding 9). (5) Each out-of-deliverable test file is justified by the failing line it fixes (findings 1-7). Then CHANGELOG.md and an appended D208 in docs/decisions.md. No refusal or matching rule is added or changed, so the refusal corpus does not apply, and no stage or core flow is added or changed, so no exit table applies.",
+  "decisions": [
+    {
+      "choice": "Set reader_usd 20.00, producer_usd 100.00, verifier_usd 50.00, planner_usd 30.00, critic_usd 30.00, max_rounds 50, max_readings 50, ci_wait_s 15000 and job_usd 5000.00.",
+      "reason": "Each is 10 times the live value (athena.toml:44-48, 56, 222-226). job_usd must be about 100 times, not 10: the admission reserve is reader + max_rounds x (planner + critic) + producer + verifier = 20 + 50 x 60 + 150 = 3170 (config.rs:902-905, 928-942), and `check_budget` (config.rs:948-957) refuses a job_usd below it. 5000 clears 3170 with room for repeated readings. Validation only needs positive finite caps and nonzero counts (config.rs:754-766, 800-811), so nothing else changes.",
+      "rejected": [
+        {
+          "option": "job_usd 500.00 (10 times)",
+          "why": "Below the 3170 reserve: admission and `preflight` (reading.rs:503-514) would refuse every job."
+        },
+        {
+          "option": "Add an explicit unlimited value to config validation",
+          "why": "Out of scope and adds a code path."
+        },
+        {
+          "option": "Keep max_rounds, planner_usd and critic_usd small so job_usd stays small",
+          "why": "Criterion 1 lists all three as raised at least 10 times."
+        }
+      ]
+    },
+    {
+      "choice": "Keep check_timeout_s = 14400 and say so in an athena.toml comment, in D208 and in the CHANGELOG.",
+      "reason": "It guards against a hung test (athena.toml:49; used at run/mod.rs:2250 as the check executor's timeout). Raising it adds no completion, only a longer hang, and no job is shown to have failed on it. The 24-hour stage timeouts (athena.toml:50-52, 224-225) already do not stop work. Criterion 5 asks for kept or changed to be explicit.",
+      "rejected": [
+        {
+          "option": "Raise check_timeout_s to 24 hours",
+          "why": "A hung check would hold a build slot for a day."
+        }
+      ]
+    },
+    {
+      "choice": "Findings 1-7 (files outside the reading's deliverables): keep each test-only edit and give each file's failing line. One shared helper `with_design_caps` goes in crates/athena-core/src/test_support.rs (compiled for tests and the `test-support` feature only, lib.rs:164-165; cli tests already import `athena_core::test_support`, tests/common/mod.rs:41). config.rs gets a private copy because athena-data cannot reach core.",
+      "reason": "Criterion 3 needs `cargo test --locked` to pass, and these tests fail on the new values. Per file: run_pin_tests.rs:974-977, 1001 and 1032 text-replace 'job_usd = 50.00', 'producer_usd = 10.00', 'verifier_usd = 5.00' and 'reader_usd = 2.00', so a replace that no longer matches leaves the tight budget unset; admission.rs:2019-2020 replaces 'job_usd = 50.00' and asserts the file changed (assert_ne); reading.rs:2133 asserts a reserve of 47.0 and later tests assert 39.0, 16.0 and 18.0 from `shipped_config` (2106-2108); run/tests.rs:312 builds most run fixtures from the live file and the CI-read tests count 76 reads (earlier read of run/tests.rs:10552; routing.rs:874 asserts ci_polls(1500) == 76); cli tests/common/mod.rs:41-50 builds `test_config()` from the live file and tests set job_usd to 51.0, 17.00 and similar; job_plan.rs:85-86 replaces 'reader_usd = 2.00' and 1335 appends the live planning table; test_support.rs hosts the one helper. Pinning in the fixture constructors keeps working when the caps are tuned later, which editing literals would not, and it follows the existing max_concurrency pin (common/mod.rs:45-50). No file adds a key, a field or a production path. The user is asked in open_questions whether criterion 2 allows this.",
+      "rejected": [
+        {
+          "option": "Edit each literal to the new numbers",
+          "why": "Dozens of sites that break again at the next tuning."
+        },
+        {
+          "option": "Copy the helper into each test file",
+          "why": "Five copies instead of one shared test-support function."
+        },
+        {
+          "option": "Expose a pin function from athena-data",
+          "why": "Adds a code path to a production crate."
+        },
+        {
+          "option": "Leave the fixtures unpinned and fix only the tests that fail",
+          "why": "The producer cannot see which fail without a run, and a missed one fails the final check."
+        }
+      ]
+    },
+    {
+      "choice": "Finding 8 (blocker): change no drain code. Show from the code that the drain still starts jobs at the new caps, add one test in crates/athena-cli/tests/drain.rs that checks this against the live athena.toml, and state the budget needed for two concurrent jobs in D208 and the CHANGELOG. Exits and their code: (1) one job, nothing in flight, spend below budget: `Budget::fits` is true through its second clause (drain.rs:448-450), so `run_job` gets `Room::Fits` for needed = read + run (1825-1829, 1839-1840) and holds it; with a 5.00 budget it still starts, as it did with 52 before (existing test drain.rs:6297-6322 asserts fits(2.01) on a 2.0 budget, 6325-6339 and 6342-6360 cover Room). (2) the budget is spent (spend at or over the total): `Room::Short` (455-462), `run_job` returns `RunStep::Budget` (1842), unchanged. (3) a second job beside a held first job: `Room::Wait` (456-461), `run_job` pauses (1845-1851) and goes on when the first ends; this now needs --budget of at least 2 x (20 + 5000) = 10040, where it needed 104 before. (4) rating: `reserve(caps.rate)` at 3025 with the same rule. (5) source check: cap = verifier_usd x studies (5648-5656, 3061-3063), same rule. (6) read-ahead: `pick_ahead` needs `fits(read + run)` (3444), so it runs beside a job only at the same budget. (7) `approve_all` 2615, `prepare` 2761 and `athena plan` (reserve = caps.read, 4032; default --budget 2.0, main.rs:381) use `fits` with nothing held, so they start while spend is below the budget; one reading can cost up to 20 against a 2.0 budget, a soft bound by design (drain.rs:444-447).",
+      "reason": "The critic's premise that a small --budget stops at once with 'budget spent' does not match `fits`: the second clause `idle() && !spent_up()` lets a lone call exceed what is left. What changes is concurrency and read-ahead below a 10040 budget, which is delay, not failure, and a single job or reading can overshoot a small --budget by more than before. The new test builds `Caps` exactly as `RealSteps::caps` does (drain.rs:5249-5256, three field copies), then asserts with the real `Budget`: room(read + run) is Fits at Budget::new(0.01); with one job held, Budget::new(2 x need - 1) gives Wait and Budget::new(2 x need) gives Fits. It is computed from the live values, so later tuning keeps it true, and it fails if the idle clause is removed.",
+      "rejected": [
+        {
+          "option": "Option (b): drop max_rounds from the 10x raise so job_usd can be about 500",
+          "why": "Criterion 1 lists max_rounds, planner_usd and critic_usd as raised at least 10 times; the 3170 reserve follows from that."
+        },
+        {
+          "option": "Option (c): change how the drain reserves budget",
+          "why": "A code change outside the reading, and the existing idle rule already starts single jobs."
+        },
+        {
+          "option": "Only document the budget",
+          "why": "The finding asks for a test on the live file, since the pinned CLI fixtures read old caps."
+        }
+      ]
+    },
+    {
+      "choice": "Finding 9: keep ci_wait_s at 15000 as criterion 1 requires, state in D208 that it only delays local checks, and ask the user whether to keep it.",
+      "reason": "`read_ci` (ci_result.rs:189-213) returns at once on a green or red conclusion or a service error and keeps reading only while the run is absent or unfinished; when the reads run out it returns Missing and the checks run locally (run/mod.rs:2262-2272). So the wait never fails a job; 15000 s is 751 reads (routing.rs:124-126), up to about 4.2 hours when a run never appears or never finishes, while a slow run (over 25 minutes) is now waited for instead of being duplicated locally. A repository with no GitHub origin makes one read with no wait (run/mod.rs:1941-1943). The push trigger covers `athena/ci/**` (ci.yml:66-67), so a run normally appears.",
+      "rejected": [
+        {
+          "option": "Leave ci_wait_s at 1500",
+          "why": "Fails criterion 1 as written; offered to the user as the alternative."
+        }
+      ]
+    },
+    {
+      "choice": "Finding 10: D208's Tradeoff and the CHANGELOG limits name the roles outside job records whose per-call cap rises. Per call: steward (steward.rs:1531), Hestia (hestia.rs:2863), auditor (auditor.rs:379), audience (audience.rs:265) and the source check (pin.rs:459) take verifier_usd, 5 to 50; the introspection reader (introspect.rs:2092) takes reader_usd, 2 to 20. manage.rs:295 only writes producer_usd as the recorded cap on a Missing producer record made by `athena close`; it starts no call.",
+      "reason": "System facts say steward, audience and auditor runs are kept outside job records, so job_usd does not bound them. The earlier plan listed them as passed through without the cost effect. This corrects its manage.rs claim.",
+      "rejected": [
+        {
+          "option": "Leave these roles at their old caps",
+          "why": "They share the verifier_usd and reader_usd keys; a separate key would be a new key, which is out of scope."
+        }
+      ]
+    },
+    {
+      "choice": "Finding 11: the other readers of the live file are unaffected, each for a stated reason, and the full `cargo test --locked` run covers them. run/mod.rs:3070-3085 `repo()` strips the planning table and asserts no cap; code_health.rs:1259-1264 writes the live file to a temporary directory and the file reads no cap key; introspect.rs:2341, 2488, 2539, 2638 and 2702, work_decisions.rs:555, display.rs:3395, reading.rs:1825, cli src/main.rs:1923 and athena-core/tests/model_roster.rs:20-37 use models, capabilities or file text, and a search for the nine cap names finds none of these files; reading.rs:2277 builds a `JobConfig` for `build_reading` tests that read no cap; xtask/tests/setup_repeatable.rs:192-199 reads the gitleaks pins; admission.rs `BASE_CONFIG` (1083) passes `check_budget` with 5000 >= 3170 in every test but the one edited.",
+      "reason": "A higher cap only loosens a fixture that does not assert it. The producer runs the whole suite; a test that does read a cap is fixed by pinning its fixture, not by editing the assertion.",
+      "rejected": [
+        {
+          "option": "Pin every file that includes athena.toml",
+          "why": "Most read no cap, so a pin adds noise without a failing line."
+        }
+      ]
+    },
+    {
+      "choice": "Leave every other numeric bound alone: scope-guard thresholds, the hold attempt count, drain `Limits`, bash timeouts, landing and history guards, the 10-minute early-run wait. D208 names them as untouched and open for a later job.",
+      "reason": "The accepted reading's term ladder lists only the athena.toml budget and job-planning caps. The others are code, outside the deliverables.",
+      "rejected": [
+        {
+          "option": "Raise the scope-guard thresholds too",
+          "why": "Code change outside the reading."
+        }
+      ]
+    },
+    {
+      "choice": "D208 is appended to the end of docs/decisions.md after D207 (heading `## D208 · ...`, a Provenance bullet inside the entry); the CHANGELOG bullet goes at the top of `### Changed` under [Unreleased] (line 25).",
+      "reason": "mirrors.rs:121-126 makes decisions.md append-only (the base text must be a byte prefix) and mirrors.rs:139-144 needs the next id, a well-formed heading and a Provenance bullet in the entry's own text. The mirrors test runs under `cargo test`. The CHANGELOG has no such rule. The entry text avoids banned words and email-like text. No new test target is added, so xtask/shard-timings.txt is unchanged (mirrors.rs:116-120).",
+      "rejected": [
+        {
+          "option": "Revise an older budget entry",
+          "why": "Accepted entries are never rewritten and the mirror rule fails a changed prefix."
+        }
+      ]
+    },
+    {
+      "choice": "Do not edit design prose that quotes 1500 or 76 reads (docs/design/warm-baseline-build.md, the doc comment at config.rs:411-412).",
+      "reason": "Not deliverables; no test reads the prose; the comment at config.rs:411-412 is an example that stays true for 1500. D208 records the new value.",
+      "rejected": [
+        {
+          "option": "Edit the design notes",
+          "why": "Outside the deliverables."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "purpose": "Governance file, a deliverable. Raise the nine caps to the values in decision 1. Replace the comments above the budget keys and above the planning table with text that says the limits are loosened so durations and costs can be observed and tuned later, that job_usd must cover the 3170 reserve, and that the check limit stays as the hung-test guard. Keep the planning table header and its enabled and mode lines unchanged. In comments write no table-header text for the planning table, no name of the CI wait key and no cap key followed by ' = '.",
+      "governance": true,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet at the top of Unreleased / Changed: request, root cause (fixed caps that ended jobs), new values and why job_usd is 5000, check_timeout_s kept, other bounds untouched, limits (drain --budget 10040 for two jobs at once, CI wait delay, spend of roles outside jobs, two jobs at once up to 2 x 5000), tests and D208.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D208 after D207 (append-only): Status, Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance (stated). Holds how Sri tells it worked, check_timeout_s kept, the drain budget figure, the CI-wait caveat and the outside-job roles.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/config.rs",
+      "action": "modify",
+      "purpose": "Tests only (a deliverable). Add a private `design_caps` copy of the pin; run the tests that assert old numbers (about lines 985-1157 and 1698-1714) through it; change the live ci_wait_s assertion (line 1701-1702) to 'at least DEFAULT_CI_WAIT_S'; add `the_repository_caps_are_loosened_and_cover_their_reserve`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "action": "modify",
+      "purpose": "Add `pub fn with_design_caps(config: &str) -> String` and a unit test. Not a deliverable; shared by four core test sites and the cli tests, so there is one copy instead of five (finding 1).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Test-only: pin the included athena.toml in `repo_with_config_and_models` (line 312) so the run fixtures keep the old caps and 76 CI reads (finding 2).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "purpose": "Test-only: pin the included file in `config()` (line 81) so the replaces at 974-977, 1001 and 1032 still match (finding 3).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "action": "modify",
+      "purpose": "Test-only: in `a_job_usd_below_the_stage_caps_is_a_configuration_violation` (2018-2027) pin a copy of BASE_CONFIG, so the old replace and the '$1.00 short' assert hold; the last assertion (2030-2031) stays on the live file (finding 4).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Test-only: `shipped_config` (2106-2108) parses the pinned file, with a comment saying the live file is checked in athena-data (finding 5).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "purpose": "Test-only: pin the included file in `test_config` (line 41) before `without_job_plan` (finding 6).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "action": "modify",
+      "purpose": "Test-only: in `repository_job_plan_config` (1334-1336) pin the raw text before the planning table is found (finding 7).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Test-only: add `the_live_caps_start_one_job_at_any_budget_and_two_jobs_only_beside_both_caps` next to the_live_config_allows_two_jobs_at_once (line 1436), answering finding 8.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Edit athena.toml: set reader_usd 20.00, producer_usd 100.00, verifier_usd 50.00, job_usd 5000.00, max_readings 50, ci_wait_s 15000, planner_usd 30.00, critic_usd 30.00, max_rounds 50. Keep check_timeout_s 14400, the 24-hour stage timeouts and the planning table header with its enabled and mode lines. Rewrite the budget and planning comments: limits are loosened to observe durations and costs and tune later; the job cap must be at least the reserve (reader + rounds x (planner + critic) + producer + verifier = 3170); the check limit stays as the hung-test guard. Comments must not contain the planning table header text, the CI wait key name, or a cap key followed by ' = '.",
+    "Add `with_design_caps(config: &str) -> String` to crates/athena-core/src/test_support.rs. For a line that starts with one of the nine keys followed by ' = ', write the key with its old design value (2.00, 10.00, 5.00, 50.00, 5, 1500, 3.00, 3.00, 5); leave every other line byte for byte, comments included. Assert that reader_usd, producer_usd, verifier_usd, job_usd and max_readings were found; rewrite the CI wait and the three planning keys if present. Add a small unit test next to it (rewrites by key, leaves comments and other tables alone, tolerates a text with no planning table).",
+    "In crates/athena-data/src/config.rs tests add a private `design_caps` with the same behavior. Pass `REPO_CONFIG` through it in the_repository_config_plans_hard_jobs_only_with_the_designs_caps, the_repository_budget_covers_two_reading_and_two_planning_rounds, the_repository_budget_caps_cover_their_sum, planning_and_run_caps_move_by_exactly_the_cap, with_job_usd and the job_usd and rounds tests (about 1111-1158), and the CI wait tests (1698-1714); change the first CI wait test to assert the live value is at least DEFAULT_CI_WAIT_S. Add `the_repository_caps_are_loosened_and_cover_their_reserve`: parse unpinned REPO_CONFIG; assert reader >= 2, producer >= 10, verifier >= 5, planner and critic >= 3, max_rounds >= 5, max_readings >= 5, ci_wait_s >= 1500, check_timeout_s == 14400, job_usd >= budget_required() and check_budget() is Ok.",
+    "Pin the core fixtures with `crate::test_support::with_design_caps`: run/tests.rs `repo_with_config_and_models` (line 312, before its existing filter); run_pin_tests.rs `config()` (line 81); reading.rs `shipped_config` (2106-2108, with a comment saying the live file is checked in athena-data); admission.rs lines 2018-2027 (pin a copy of BASE_CONFIG for the replace and the assert_ne, keep the last assertion on the live file).",
+    "In crates/athena-cli/tests/common/mod.rs `test_config` wrap the included file with `athena_core::test_support::with_design_caps` before `without_job_plan`; keep the max_concurrency pin. In crates/athena-cli/tests/job_plan.rs `repository_job_plan_config` (1334-1336) pin the raw text before it finds the planning table.",
+    "In crates/athena-cli/tests/drain.rs add `the_live_caps_start_one_job_at_any_budget_and_two_jobs_only_beside_both_caps` after line 1439: parse the live file with `athena_data::config::Config::parse(include_str!(\"../../../athena.toml\"))`, build `drain::Caps { read: reader_usd, run: job_usd, rate: verifier_usd }` as `RealSteps::caps` does (drain.rs:5249-5256), let need = read + run, and assert `drain::Budget::new(0.01).room(need) == drain::Room::Fits`; with `hold(need)` on `Budget::new(2.0 * need - 1.0)` assert `Room::Wait`, and on `Budget::new(2.0 * need)` assert `Room::Fits`.",
+    "Add the CHANGELOG.md bullet at the top of `### Changed` under [Unreleased] (line 26). Append D208 to the end of docs/decisions.md, with a Provenance bullet labelled stated and the sentence on how Sri tells it worked. It must also state check_timeout_s kept, the 10040 drain budget, the CI-wait caveat, the outside-job roles and the untouched bounds. Edit nothing above the new text. Use no banned words or email text.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. If a test not listed fails on a live cap value, pin its fixture with with_design_caps instead of editing its assertion, and name it in the report. Report that the extra edits are test-only and ask the user the three open questions."
+  ],
+  "risks": [
+    {
+      "risk": "Spend of a runaway job or call is effectively unbounded; a loop can cost far more than before.",
+      "mitigation": "This is the user's request. D208 and the CHANGELOG state the new worst cases: one job up to 5000, two at once up to 10000, a verifier-cap call outside jobs up to 50, an introspection read up to 20, an `athena plan` read up to 20 against its 2.0 default. Invocation and job records already hold per-job cost. Reverting is one athena.toml edit."
+    },
+    {
+      "risk": "Below --budget 10040 the second concurrent job and read-ahead wait, so max_concurrency 2 runs serially.",
+      "mitigation": "Not a failure: `Room::Wait` ends when the first job ends (drain.rs:1845-1851). The new drain test pins the 2 x (read + run) figure from the live file, D208 and the CHANGELOG state it, and the user is asked in open_questions."
+    },
+    {
+      "risk": "ci_wait_s 15000 can hold a job about 4.2 hours when a CI run never appears or never finishes.",
+      "mitigation": "Criterion 1 requires the raise; D208 names it and the key is flagged for tuning from recorded durations. The wait never fails a job. The user is asked."
+    },
+    {
+      "risk": "A comment in athena.toml that contains the planning table header text, the CI wait key name or a cap key followed by ' = ' breaks tests that search the raw text.",
+      "mitigation": "Step 1 has the producer read each new comment for those strings. The tests that would break are named: job_plan.rs:1335 (first match of the table header text) and config.rs:1707-1712 (asserts no key text remains after the line is removed)."
+    },
+    {
+      "risk": "A test not found by reading breaks on the new values (for example a timing test affected by 751 CI reads).",
+      "mitigation": "The producer runs the full `cargo test --locked` and fixes a failing test by passing its fixture through `with_design_caps`, never by editing its assertion, and names it in the report. A search of every file that includes athena.toml or names the nine keys found none besides those listed."
+    },
+    {
+      "risk": "Pinned fixtures hide what the live file does, so a later tuning could pass the fixtures yet fail admission or the drain.",
+      "mitigation": "The new config.rs test checks the live file against its own reserve, and the new drain test checks the live caps against the drain's gate. Both use unpinned files."
+    },
+    {
+      "risk": "Criterion 2 read literally (three files) conflicts with criterion 3 and with the brief's own deliverable list.",
+      "mitigation": "The text is stated in open_questions, D208 and the final report. The extra edits are test-only and add no key, field or production path."
+    },
+    {
+      "risk": "D208 prose that names an ontology term as a definition could trip the ontology mirror (mirrors.rs:134-138).",
+      "mitigation": "D208 uses no ontology term as a definition or role; the producer runs the mirrors test under `cargo test --locked`."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "the nine cap values in the budget table and the job-planning table",
+      "dependent": "crates/athena-data/src/config.rs:754-766 and 800-811 (Config::validate)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-data (the_repository_caps_are_loosened_and_cover_their_reserve, new; athena_toml_parses_with_this_crates_schema in tests/repo_config.rs:18)",
+      "reason": "Validation only requires positive finite USD caps and nonzero max_readings and max_rounds, with no upper bound, so 20, 100, 50, 5000, 30, 50 and 50 all pass. The key set and schema are unchanged."
+    },
+    {
+      "name": "job_usd must cover the reserve (reader + rounds x (planner + critic) + producer + verifier)",
+      "dependent": "crates/athena-data/src/config.rs:902-959 (planning_usd, budget_required, check_budget); crates/athena-core/src/admission.rs:937-956 (config violation 'job_usd is below the configured stage caps'); crates/athena-core/src/reading.rs:129-151 (budget_reserve) and 503-514 (preflight)",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-core a_job_usd_below_the_stage_caps_is_a_configuration_violation and reading::tests::shipped_budget_covers_the_reserve",
+      "reason": "With the new values the reserve is 20 + 50 x 60 + 150 = 3170 and job_usd is 5000, so a change that carries the new file is admitted and jobs pass preflight. The admission test is edited to 5000.00 and 3169.00 on a pinned copy."
+    },
+    {
+      "name": "per-invocation role caps and the reading count",
+      "dependent": "crates/athena-agent/src/claude.rs:131-132 (--max-budget-usd); crates/athena-core/src/run/planning.rs:545 and 750 (planner and critic caps), run/producer.rs:362, run/verification.rs:221-245, reading.rs:599 and 679 (reader cap), reading.rs:1401-1407 and run/pin.rs:221 (max_readings counts)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core reading::tests",
+      "reason": "Each reads its value from Config at run time and formats it to two decimals (100.00 is valid), so only the values change. Agent-side unit tests set their own budgets and do not read athena.toml."
+    },
+    {
+      "name": "caps of roles outside job records",
+      "dependent": "crates/athena-core/src/steward.rs:1531, hestia.rs:2863, auditor.rs:379, audience.rs:265, pin.rs:459 (verifier_usd per call); introspect.rs:2092 (reader_usd); manage.rs:295 (producer_usd recorded as a cap on a Missing producer record)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core (fake agents; none asserts a cap value from the live file)",
+      "reason": "These calls are not bounded by job_usd (system facts: steward, audience and auditor runs are outside job records). Their per-call cap rises from 5 to 50 (reader 2 to 20) as an intended effect, named in D208 and the CHANGELOG. manage.rs:295 starts no call; it only records a cap."
+    },
+    {
+      "name": "the drain's per-job budget reserve (caps.read + caps.run, caps.rate)",
+      "dependent": "crates/athena-cli/src/drain.rs: Steps::caps 5249-5256; run_job 1825-1852; approve_all 2615; prepare 2761; rate 3025; pick_ahead 3444; drain_with reserve 3695; plan 4032; check_cap 5648-5656; Budget::fits and room 448-463",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test drain the_live_caps_start_one_job_at_any_budget_and_two_jobs_only_beside_both_caps (new) and cargo test --locked -p athena-cli --lib a_call_starts_while_spend_is_below_the_budget_and_not_after",
+      "reason": "Single-job and sequential starts are unchanged: `Budget::fits` starts a call when nothing is in flight and spend is below the budget (drain.rs:448-450). A second job beside a held first one needs --budget of at least 2 x 5020 = 10040 and otherwise waits (Room::Wait), as it needed 104 before; read-ahead needs the same. Delay, not failure; `Room::Short` still needs spend at or over the budget."
+    },
+    {
+      "name": "athena plan's read budget",
+      "dependent": "crates/athena-cli/src/main.rs:381 and src/commands.rs:499-503 (`athena plan --budget`, default 2.0), drain.rs:4022-4047",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test drain (plan tests use a stub with its own caps)",
+      "reason": "`prepare` checks `fits(caps.read)` with nothing held (drain.rs:2761), so a plan still reads while spend is below 2.0; one reading may cost up to 20, a soft bound as drain.rs:444-447 intends. Named in D208. The help text (main.rs:372-373) still reads true: the cap is per call."
+    },
+    {
+      "name": "the max_concurrency path into the drain",
+      "dependent": "athena.toml:204-205 ([parallel] max_concurrency = 2); crates/athena-cli/src/drain.rs run_parallel 3380, run_batches 3411, read_ahead_pump 3471",
+      "kind": "host_setting",
+      "test": "cargo test --locked -p athena-cli --test drain the_live_config_allows_two_jobs_at_once",
+      "reason": "Two workers each hold a per-job reserve. With --budget below 10040 the second waits for the first (run_job 1845-1851), so a drain run behaves serially; at or above it, two jobs run at once and the worst-case job spend is 2 x 5000. The value 2 itself is unchanged and is asserted at tests/drain.rs:1436-1439."
+    },
+    {
+      "name": "ci_wait_s",
+      "dependent": "crates/athena-core/src/run/mod.rs:1930-1970 (with_ci_source_on), 2262-2272; run/checks.rs:1155, 1237-1254; crates/athena-core/src/ci_result.rs:189-213 (read_ci); routing.rs:124-126 (ci_polls)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core routing_ci_polls_is_one_read_then_one_every_twenty_seconds and ci_reuse_falls_back_to_local_checks_when_the_run_gives_no_result",
+      "reason": "ci_polls(15000) is 751 reads at 20 s. The wait ends at once on a green or red run or a service error; when the reads run out the checks run locally, so it is delay and never a failure. Tests that count 76 reads use a literal 1500 (routing.rs:874) or `repo_with_config_and_models`, which is pinned, so they keep 76. A test build with no CI seam makes one read (run/mod.rs:1957-1960)."
+    },
+    {
+      "name": "check_timeout_s",
+      "dependent": "crates/athena-core/src/run/mod.rs:1369, 2250, 2353, 2465, 2585; run/checks.rs:503, 1041, 1316; run/producer.rs:207; status.rs:1298",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-data the_repository_budget_caps_cover_their_sum",
+      "reason": "Unchanged at 14400; config.rs:1028 asserts it and the new live-caps test asserts it again."
+    },
+    {
+      "name": "core fixtures built from the live athena.toml that assert or replace old numbers",
+      "dependent": "crates/athena-core/src/run_pin_tests.rs:80-107 (config) and 969-1044; crates/athena-core/src/run/tests.rs:302-327 (repo_with_config_and_models), 369-388, 12094-12144; crates/athena-core/src/reading.rs:2106-2233; crates/athena-core/src/admission.rs:2018-2031",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core",
+      "reason": "Pinned through `with_design_caps` (steps 4 and 5), so their text replaces and their arithmetic ($21.50, $1.50 short, 47.0, 39.0, 76 reads) hold. admission.rs keeps its last assertion on the unpinned file, so the live file is still checked for admission."
+    },
+    {
+      "name": "CLI fixtures built from the live athena.toml",
+      "dependent": "crates/athena-cli/tests/common/mod.rs:37-70 (test_config), 102-118 (with_job_usd); tests job_plan.rs:85-86 and 1334-1336, lifecycle.rs:1032, drain.rs, detach.rs, introspection.rs:377 and 1351",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli",
+      "reason": "test_config() and the planning-table extraction are pinned (steps 5 and 6), so job_usd values such as 51.0, 17.00 and 15.025 still meet the old reserve. introspection.rs compares a committed file with test_config(), both pinned. Without the pin the unplanned reserve is 170 and 51.0 would be refused."
+    },
+    {
+      "name": "other readers of the live athena.toml",
+      "dependent": "run/mod.rs:3070-3085, code_health.rs:1259-1264, introspect.rs:2341, 2488, 2539, 2638, 2702, work_decisions.rs:555, display.rs:3395, reading.rs:1825 and 2277, cli src/main.rs:1923, athena-core/tests/model_roster.rs:20-37, xtask/tests/setup_repeatable.rs:192-199, admission.rs:1083 and 1774-1806, athena-cap-change lib.rs:141 and 158, athena-cap-study lib.rs:169, athena-agent env.rs:330 and 582, athena-score lib.rs:690, invocation.rs:378, routing.rs:988, cli tests live.rs:51, athena-gate lib.rs:33 and content.rs:395, xtask/src/main.rs:191",
+      "kind": "code",
+      "test": "cargo test --locked (athena-data/tests/repo_config.rs and the xtask policy tests)",
+      "reason": "A search for the nine cap names finds none of these files except admission.rs and reading.rs, which are handled above. They read models, capabilities, forecast priors, secrets, pins, parallel or the file text. The planning table is stripped in run/mod.rs:3073-3084. Added comments hold no email text or banned words, which the gate and xtask scans read."
+    },
+    {
+      "name": "docs/decisions.md and test targets",
+      "dependent": "crates/athena-core/src/mirrors.rs:121-126 and 139-144 (decision log append-only and entry rules); mirrors.rs:116-120 (shard timings)",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-cli --test mirrors",
+      "reason": "D208 is appended after D207 with the next id and a Provenance bullet, so both decision rules pass. No test target or lib unit is added (only tests inside existing files), so xtask/shard-timings.txt needs no line."
+    },
+    {
+      "name": "live cap values for jobs after the landing",
+      "dependent": "athena.toml:3-5 (governance file: governs only later jobs); history walks that parse every commit's athena.toml (config.rs:944-947)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Schema and keys are unchanged, so old commits still parse and the cutover and exempt-list handling are untouched. The new values apply to jobs whose base commit carries them; a running job keeps its own base commit's caps."
+    },
+    {
+      "name": "prose that quotes the CI wait as 1500",
+      "dependent": "crates/athena-data/src/config.rs:411-412 (doc comment '1500 is 76 reads') and docs/design/warm-baseline-build.md",
+      "kind": "rule",
+      "test": null,
+      "reason": "Prose only; the doc comment is an example that stays correct, no test reads the design note, and D208 records the new value."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the athena.toml diff against the base commit. Compare each of the nine value lines with its old value and read each added comment.",
+      "command": "git diff -- athena.toml",
+      "observes": "Nine value lines changed: reader_usd 2.00 to 20.00, producer_usd 10.00 to 100.00, verifier_usd 5.00 to 50.00, job_usd 50.00 to 5000.00, max_readings 5 to 50, ci_wait_s 1500 to 15000, planner_usd 3.00 to 30.00, critic_usd 3.00 to 30.00, max_rounds 5 to 50; each at least 10 times the old value. check_timeout_s stays 14400 and the 24-hour stage timeouts are unchanged. New comments say the limits are loosened so durations and costs can be observed and tuned later, that the job cap covers the 3170 reserve, and that the check limit is kept as the hung-test guard. The comments hold no table-header text for the planning table, no name of the CI wait key and no cap key followed by ' = ' (config.rs:1707-1712 and job_plan.rs:1335 search the raw text).",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff stat, then `git diff -U0 -- athena.toml` for the key set and the head of the decisions diff for the append.",
+      "command": "git diff --stat",
+      "observes": "athena.toml: only value and comment lines, no key added or removed. CHANGELOG.md: one added bullet. docs/decisions.md: lines added only at the end (D208 with a Provenance bullet), none changed above it. Nothing under records/. The other files in the stat are test-only: config.rs tests, core test_support.rs and the core and cli test fixtures (run/tests.rs, run_pin_tests.rs, admission.rs, reading.rs, cli tests common/mod.rs, job_plan.rs, drain.rs), each needed for criterion 3. No config field, key or production function is added. config.rs is itself in the brief's expected deliverables, so the criterion cannot be read as only three files; the user is asked.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Run the whole suite on the final tree. Focused looks first: `cargo test --locked -p athena-data the_repository_caps_are_loosened_and_cover_their_reserve`, `cargo test --locked -p athena-core reading::tests::shipped_budget_covers_the_reserve` and `cargo test --locked -p athena-cli --test drain the_live_caps_start_one_job_at_any_budget`.",
+      "command": "cargo test --locked",
+      "observes": "All tests pass. The new config.rs test parses the live athena.toml (`REPO_CONFIG`, config.rs:967, unpinned) with `Config::parse` (config.rs:663) and checks every cap is at least its design value, check_timeout_s is 14400, job_usd is at least `budget_required()` (3170) and `check_budget()` is Ok (config.rs:948). The new drain test builds `Caps` from the same three fields as `RealSteps::caps` (drain.rs:5249-5256) and asserts the real `Budget::room`: Fits for one job at Budget::new(0.01), Wait at 2 x (read + run) - 1 with one job held, Fits at 2 x (read + run). Pinned fixtures keep their old arithmetic ($21.50 and $1.50 short in run_pin_tests, 47.0 in reading.rs). athena-data/tests/repo_config.rs, the mirrors test and the xtask policy tests read the new file unchanged.",
+      "fails_without": "Without the pins and literal edits, run_pin_tests `when_the_budget_runs_out_before_the_rerun_the_reason_reports_the_budget` fails: its replace of 'job_usd = 50.00' (run_pin_tests.rs:974) matches nothing, so the tight budget is never set. Admission `a_job_usd_below_the_stage_caps_is_a_configuration_violation` fails its assert_ne (admission.rs:2020). reading `shipped_budget_covers_the_reserve` fails (3170, not 47.0; reading.rs:2133). The config.rs budget tests fail on the old numbers. Without the new athena.toml values, `the_repository_caps_are_loosened_and_cover_their_reserve` fails on the first assert. Without the idle clause in `Budget::fits` (drain.rs:449), the new drain test fails at Budget::new(0.01).",
+      "seam": "Production entry points: `Config::parse` and `Config::check_budget` (exist, config.rs:663 and 948) and `Budget::room` and `Budget::hold` in crates/athena-cli/src/drain.rs (exist, lines 455 and 470, reached through the public `athena_cli::drain` module). The fixture is the real athena.toml by `include_str!` (exists: config.rs:967, tests/drain.rs:1437 already does it). The pin is `with_design_caps`, added in plan step 2 (core test_support.rs) with a private copy in config.rs tests (step 3); it only rewrites the nine cap values before parsing, and the parse and reserve logic under test stay real. The new drain test is added in step 7 and uses no fake: real `Budget`, real parsed config."
+    },
+    {
+      "criterion": 4,
+      "method": "Run clippy, then `cargo fmt --all --check`, on the final tree.",
+      "command": "cargo clippy --all-targets --locked -- -D warnings",
+      "observes": "Both finish with no warning and no formatting diff. `with_design_caps` is a pub function in a pub module compiled for tests and the test-support feature (lib.rs:164-165), so it raises no dead-code warning; the private `design_caps` in config.rs is used by tests only and sits inside the cfg(test) module; `--all-targets` builds the cli test crates, where common/mod.rs already has `#![allow(dead_code)]`.",
+      "fails_without": "Without the formatting and lint fixes in the new test code (unused import, needless borrow, long line, unused helper), `cargo fmt --all --check` or clippy fails; both are the recorded checks (athena.toml:93-102) run on the final tree.",
+      "seam": "The recorded fmt and clippy checks (athena.toml:93-102). They read only the source tree, and nothing is injected; the seam exists."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the added D208 entry and the CHANGELOG bullet.",
+      "command": "git diff -- docs/decisions.md CHANGELOG.md",
+      "observes": "D208 has Status, Case, Decision, Alternatives, Tradeoff, Reversal cost and a `- **Provenance:**` bullet labelled stated (the user's request, job 20261218-152755-bchr). It says: (a) how Sri tells it worked: jobs that used to end on a cost cap, the round cap or a CI-wait expiry now run on, and the recorded duration and cost per job (invocation and job records) are the data for later tuning; (b) the higher caps are intended, and job_usd is 5000 because the reserve is 3170; (c) check_timeout_s stays 14400 as the hung-test guard, named as kept; (d) the untouched bounds (24-hour stage timeouts, bash timeouts, scope-guard thresholds, landing guards); (e) a drain needs --budget of at least 2 x (20 + 5000) = 10040 for two jobs at once, and below that the second waits, a single job still starts, and one job or reading may overshoot a small --budget; (f) the CI wait only delays local checks; (g) the roles outside jobs now cap at 50 (verifier_usd calls: steward, Hestia, auditor, audience, source check) and 20 (introspection reader), two jobs at once can cost up to 2 x 5000. The CHANGELOG bullet repeats the limits and lists the tests.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "User: Criterion 2 says the diff shows only athena.toml, CHANGELOG.md and decisions.md, but the brief's own deliverables add config.rs, and criterion 3 (cargo test passes) needs test-only edits in eight more existing files (test_support.rs, run/tests.rs, run_pin_tests.rs, admission.rs, reading.rs and three cli test files), because they read the live athena.toml and assert or replace the old numbers. No key, field or production path is added. Does that satisfy criterion 2, or should the expected-files list be widened to name them?",
+    "User: ci_wait_s at 15000 only delays the local checks; the code never fails a job on it (ci_result.rs:189-213, run/mod.rs:2262-2272), and a CI run that never appears holds a job for up to about 4.2 hours instead of 25 minutes. A slow run over 25 minutes is now waited for instead of being run again locally. Keep 15000 as criterion 1 reads, or leave this one key at 1500?",
+    "User: With the new caps a drain runs two jobs at once only when --budget is at least 10040 (2 x (reader 20 + job 5000)); below that the second job waits for the first, so concurrency 2 acts as 1. A single job still starts at any positive budget, and one job or reading may overshoot a small --budget. Is serial running below that budget acceptable, or should the drain's reserve rule change in a later job?"
+  ],
+  "producer_section_sha256": "904d6c601f5c716ffe44abe801a5180eedaa2f386ad5779099d509bfe3de2529"
+}

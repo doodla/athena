@@ -1,0 +1,176 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261218-152834-4xvn",
+  "n": 1,
+  "at": "2026-12-18T21:58:28.381050479Z",
+  "invocation_seq": 1,
+  "base_commit": "3649f90bf6f34d5d4e748891ade9b7e7f10c9705",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Add an owner-message intake command that stores words verbatim",
+  "summary": "Root cause: Athena's only intake is `athena ask`, so each owner chat message needs a person to copy it in, and that person mixes relay notes and priority guesses into the request text. Add `athena owner` (an intake that records the owner's words verbatim with a source label, a separately labeled optional relay note, and who set the priority and why). Previous jobs 20261218-075623-27bm and 20261218-152755-bchr are addressed below.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "New tests plus cargo test, clippy and fmt as criteria."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check the queued request's contents by running the command."
+    },
+    {
+      "id": "mechanism",
+      "how": "The labeling is built by code in the queue path, not prose."
+    },
+    {
+      "id": "small",
+      "how": "One focused change: a single intake command reusing the queue."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the owner (Sri) and the person running Athena. The owner's message must reach the queue verbatim, without a person rewriting it, and the stage that reads it must be told what is owner's words and what is a relay note.",
+    "The request text is cut off ('The owner talks to the'). I read the cause from the failure-class header and both introspections: no channel links owner chat to the queue.",
+    "Code survey: read crates/athena-cli/src/main.rs (Command enum, `Ask` at ~l.42, dispatch ~l.1272, `Priority` ~l.1308), crates/athena-cli/src/commands.rs (`ask` l.7, `priority` l.271), crates/athena-core/src/reading.rs (`ask` l.952, `queue` l.979, `queue_to_run` l.989, `queue_request`, `queue_subject`), crates/athena-core/src/store.rs (`priority()` l.100, reading the `Priority:` line), crates/athena-core/src/steward.rs l.762-816 (request text builder with an optional `Priority:` line). New records go through the existing request record and priority record; if a new record kind or file is added under crates/, it must be covered by check_record_file, AnyRecord and the round-trip test.",
+    "Existing code: extend `reading::queue_request`, `commands::ask`, the `Priority:` line and priority-record handling in store.rs and plan, and the `Relay note from the person running Athena` convention used in the cited jobs' requests. Do not create a parallel queue.",
+    "Information-first: the failing stage lacked the fact that the text is the owner's own words, who set the priority, and which part is a relay note. The fix gives that to the reader through the request record (a labeled source line, a labeled relay-note section, and a priority provenance), not through a refusal rule. No new refusal rule is added, so the expected refusal share of past accepted readings is 0%, with no new refusal.",
+    "Priority rule: owner messages default to the priority stated by the owner, else normal. The command never infers urgent. A priority given by the operator is recorded as set by the operator with a reason; the owner's own words are never edited.",
+    "Job 20261218-075623-27bm (landed, pass; findings: stall inside one invocation still counts as active, a duplicated interval merge, snapshot nit): its scope_guard.rs, scoring.rs, docs/design/scope-guard.md and CHANGELOG.md changes are kept as landed and not touched. The findings concern T5 internals and are out of scope here. Its out-of-scope list (thresholds, T1-T4, records) still holds.",
+    "Job 20261218-152755-bchr (rejected; a disk.rs test failed in the full suite, the changed athena.toml caps and 11 files): its work is dropped. The athena.toml, CHANGELOG.md, docs/decisions.md, crates/athena-data/src/config.rs, test_support.rs, run/tests.rs, run_pin_tests.rs, admission.rs, reading.rs test-pin and athena-cli tests/common/mod.rs, job_plan.rs, drain.rs edits are not reapplied; reading.rs and the tests/drain.rs appear here only for the new intake. The disk.rs failure was in unchanged code, so I assume it is environmental and not caused by this job. Its findings (cap rises, D208) do not apply to this change.",
+    "Consumers: none found for athena.toml, so it is not a deliverable. No governance file changes."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The CHANGELOG.md entry and a new appended decision in docs/decisions.md (with a Provenance bullet) name the root cause: Athena has only the `ask` intake, nothing links owner chat to the queue, so a person copies each message in by hand and adds relay text and guessed priority; the fix is at the intake in crates/athena-core/src/reading.rs and crates/athena-cli/src/commands.rs, not at one job.",
+      "kind": "content"
+    },
+    {
+      "text": "`athena owner` is a subcommand in crates/athena-cli/src/main.rs (a Command variant plus dispatch in commands.rs) that takes the message, an optional `--relay-note`, an optional `--priority` and `--priority-reason`, and queues it through the existing queue path, not a second queue.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/tests/ (and a unit test in crates/athena-core/src/reading.rs) runs the owner command end to end and shows the queued job's request text holds the owner's words byte-for-byte, a source line marking it as relayed from the owner, the relay note in a separately labeled section, and the priority with who set it and why. The test fails without the change (the command is absent) and passes with it. Run: cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows the reader's input labels owner words and relay note separately and that the priority is parsed from the stored priority record or line, so a relay note containing text like 'Priority: urgent' does not change the priority. Run: cargo test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows an owner message with no priority given is queued at normal, not urgent, and that no new refusal exists: the existing refusal corpus test in crates/athena-core/tests/refusal_corpus.rs still passes unchanged, and expected 0% of newly refused readings.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo fmt --check passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo clippy passes with no warnings.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo test passes, recorded by Athena on the final tree (D115).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/owner_intake.rs",
+      "action": "create",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 1.0
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "README.md",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Any refusal rule or new limit on requests.",
+    "Reapplying job 20261218-152755-bchr's cap changes in athena.toml, config.rs and the test-pin edits (dropped).",
+    "Changing T5 or scope_guard.rs, scoring.rs (job 20261218-075623-27bm stays as landed).",
+    "Editing existing docs/decisions.md entries or anything under records/.",
+    "A chat integration or daemon that reads the owner's chat directly; the intake is a command."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2400.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.687888198757764,
+      "p_user_intervenes": 0.08873435326842836,
+      "cost_usd": {
+        "p10": 0.5591107798691624,
+        "p50": 1.6270095246958143,
+        "p90": 7.606424775381995
+      },
+      "wall_time_s": {
+        "p10": 611.7455892399997,
+        "p50": 2299.2285748519994,
+        "p90": 5111.1828037460045
+      }
+    }
+  },
+  "departures": "Hard job touching the intake and records, with a truncated request, so slightly higher cost and lower acceptance than the reference.",
+  "urgent_reason": "Two jobs failed or were distorted because relayed owner messages were retyped with added text and guessed priority, which caused rework and redo retries.",
+  "hard_reason": "It changes how work enters the run pipeline (the intake and how requests are recorded and prioritized), so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}

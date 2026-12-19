@@ -1,0 +1,46 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261218-215631-1yzg",
+  "at": "2026-12-18T21:56:31.947357462Z",
+  "trigger": "rejection",
+  "job": "20261218-152755-bchr",
+  "intervention": null,
+  "class_of_work": "config",
+  "category": "rejected",
+  "what_happened": "The job to raise Athena's cost and wait caps was rejected. One of five acceptance criteria was unmet: the config must still load and validate, with cargo test --locked passing on the final tree. The test check failed on one test, athena_core disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free. It panicked at disk.rs:1405 on the assertion build_folder_queue(&state).try_acquire().unwrap().is_some(). The verifier reproduced the failure on its own rerun. The producer had marked the criterion met. It said it ran cargo test --locked -q with exit 0, and cargo test -p athena-data passed. The failure is in a disk and build-folder test in athena_core, not a config test. Whether the job caused it is not shown. It could be flaky or order-dependent, or have a shared-state cause. It could also be an existing failure.",
+  "failure_class": "20261017-075355-rwrh",
+  "new_class": false,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "No baseline or flake check separates a failing test from the job's change. The failing test is in the build-folder and disk code, which a cap-only config edit should not touch. The producer's pass and the recorded check's fail disagree, and nothing reconciles them. Possible reasons are that the test is order-dependent or timing-dependent, shares state with other tests, or depends on the environment, for example the disk or slot state of the host where it runs. The test gate then rejects the job on that one failure alone. It never learns whether the job caused it, and neither the producer nor the verifier can tell.",
+  "other_causes": [
+    "The producer cited 'left to Athena's checks' as evidence for the criterion, so the criterion rested on its own cargo run, not on a recorded result.",
+    "The test touches the build-folder queue and slot, which a concurrently running drain or another job may also use."
+  ],
+  "open_hypotheses": [
+    "The test is flaky or order-dependent and would pass on a rerun.",
+    "The test already fails on the unchanged base.",
+    "Host state (disk, build-folder slot or holder file in use by a drain) made try_acquire return None during the recorded run.",
+    "The raised caps changed something the disk test reads, such as a limit that affects slot acquisition."
+  ],
+  "contradictions": [
+    "The producer ran cargo test --locked -q with exit 0, which contradicts the recorded failure and the verifier's rerun.",
+    "The criterion names config tests, and those passed (240 + 3 in athena-data). The failing test is in athena_core disk code, unrelated to the config edit."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "When a check fails, run the same failing test on the unchanged base and rerun it on the candidate. Record both results and the failing test's own output. Treat a test that fails on the base or passes on a rerun as a flaky or pre-existing failure, and report it separately from the job's criteria. If the base passes and the candidate fails, point the failure at the job's diff. Run the build-folder tests in isolation, not alongside other jobs' slot use. The gate counts show no disagreements for the test gate (51 ends, 0), so this is not a case for relax or remove.",
+  "proposed_request": "Diagnose and fix the failing test athena_core disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free (panic at crates/athena-core/src/disk.rs:1405, assertion build_folder_queue(&state).try_acquire().unwrap().is_some()). First run it on the unchanged main, alone and with the full suite, several times, and record whether it fails and how often. Name the root cause, for example shared state with other tests, timing, or host build-folder state. Then fix the cause, not the call site, so the test passes reliably in cargo test --locked. Add a CHANGELOG.md entry. Afterwards, re-queue the original request to raise Athena's per-agent cost and wait caps in athena.toml, with the job budget raised to cover the sum of the stage caps, and change nothing else.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1821505,
+    "input_tokens": 4,
+    "output_tokens": 3357
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [
+    "20261114-022748-gmm5"
+  ],
+  "from_jev": false
+}

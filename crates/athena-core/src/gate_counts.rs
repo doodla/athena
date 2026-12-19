@@ -160,6 +160,164 @@ pub fn gate_counts(records: &Records) -> Vec<GateCount> {
     counts
 }
 
+/// Where a gate name comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateSource {
+    /// A check in a capability of the check config (`fmt`, `clippy`, `test`).
+    Check,
+    /// The verifier's own verdict ([`VERIFIER_GATE`]).
+    Verifier,
+    /// An admission rule ([`crate::admission::ADMISSION_RULES`]).
+    Admission,
+    /// A reading rule ([`crate::reading::READING_RULES`]).
+    Reading,
+    /// A name seen in the records that no source lists (a renamed or removed gate).
+    Unlisted,
+}
+
+/// A gate name and where it comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateName {
+    pub gate: String,
+    pub source: GateSource,
+}
+
+/// Every gate by name, taken from the existing sources and never copied: the checks of every capability in
+/// `config`, the verifier, [`crate::admission::ADMISSION_RULES`] and [`crate::reading::READING_RULES`]. A name
+/// listed twice (the same check in two capabilities) appears once.
+pub fn known_gate_names(config: &athena_data::Config) -> Vec<GateName> {
+    let mut names: Vec<GateName> = Vec::new();
+    let mut add = |gate: &str, source: GateSource| {
+        if !names.iter().any(|n| n.gate == gate) {
+            names.push(GateName {
+                gate: gate.to_string(),
+                source,
+            });
+        }
+    };
+    for capability in config.capabilities.values() {
+        for check in &capability.checks {
+            add(&check.name, GateSource::Check);
+        }
+    }
+    add(VERIFIER_GATE, GateSource::Verifier);
+    for rule in crate::admission::ADMISSION_RULES {
+        add(rule, GateSource::Admission);
+    }
+    for rule in crate::reading::READING_RULES {
+        add(rule, GateSource::Reading);
+    }
+    names
+}
+
+/// One row of the gate list report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateListEntry {
+    pub gate: String,
+    pub source: GateSource,
+    /// Jobs this gate ended; 0 for a gate that never fired.
+    pub ends: u32,
+    /// Ended jobs a later landed try overruled (see the module comment).
+    pub disagreements: u32,
+    /// For a redundant gate: the other gates that ended every job this gate ended. Empty otherwise.
+    pub also_ended_by: Vec<String>,
+}
+
+/// The gate list report: every gate in one or more groups. The groups answer different questions and are kept
+/// apart.
+///
+/// - `never_fired`: ends is 0. No job in the records was ended by it. A gate that cannot show up in the records
+///   at all (a reading rule refuses before any job exists) is listed here too, so its absence is not a
+///   finding by itself.
+/// - `overruled`: disagreements above 0. A later landed try made the same change this gate ended.
+/// - `redundant`: every job it ended was also ended by another gate. A gate can be both overruled and
+///   redundant; the two groups are not merged, because the first says the gate was wrong and the second says
+///   it added nothing the other gate had not already caught.
+///
+/// This is evidence for a cut, not a decision. `gate_counts` is not a measure of overlap with the verifier:
+/// the verifier is named as a gate only when a job was rejected with no failed check, so the counts cannot
+/// say how often the verifier would have caught what a check caught.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct GateList {
+    pub never_fired: Vec<GateListEntry>,
+    pub overruled: Vec<GateListEntry>,
+    pub redundant: Vec<GateListEntry>,
+}
+
+/// The gate list report of `records` for the gates in `names` (see [`known_gate_names`]). Every name is
+/// returned with its ends and disagreements, including 0 ends. A gate that ended a job but is not in `names`
+/// is added with source [`GateSource::Unlisted`], so a renamed gate is not lost.
+pub fn gate_list(records: &Records, names: &[GateName]) -> GateList {
+    let counts: BTreeMap<String, GateCount> = gate_counts(records)
+        .into_iter()
+        .map(|c| (c.gate.clone(), c))
+        .collect();
+    let mut ended: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for job in records.request_jobs() {
+        for gate in gates_of(job) {
+            ended
+                .entry(gate)
+                .or_default()
+                .insert(job.id().as_str().to_string());
+        }
+    }
+    let mut all: Vec<GateName> = names.to_vec();
+    for gate in counts.keys() {
+        if !all.iter().any(|n| &n.gate == gate) {
+            all.push(GateName {
+                gate: gate.clone(),
+                source: GateSource::Unlisted,
+            });
+        }
+    }
+    let mut list = GateList::default();
+    for name in all {
+        let (ends, disagreements) = counts
+            .get(&name.gate)
+            .map_or((0, 0), |c| (c.ends, c.disagreements));
+        let jobs = ended.get(&name.gate);
+        let also_ended_by: Vec<String> = match jobs {
+            Some(jobs) => ended
+                .iter()
+                .filter(|(other, other_jobs)| **other != name.gate && jobs.is_subset(other_jobs))
+                .map(|(other, _)| other.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let entry = GateListEntry {
+            gate: name.gate,
+            source: name.source,
+            ends,
+            disagreements,
+            also_ended_by,
+        };
+        if entry.ends == 0 {
+            list.never_fired.push(entry);
+            continue;
+        }
+        if entry.disagreements > 0 {
+            list.overruled.push(entry.clone());
+        }
+        if !entry.also_ended_by.is_empty() {
+            list.redundant.push(entry);
+        }
+    }
+    for group in [
+        &mut list.never_fired,
+        &mut list.overruled,
+        &mut list.redundant,
+    ] {
+        group.sort_by(|a, b| {
+            b.disagreements
+                .cmp(&a.disagreements)
+                .then(b.ends.cmp(&a.ends))
+                .then(a.gate.cmp(&b.gate))
+        });
+    }
+    list
+}
+
 /// The start of a prevention text that names a gate.
 const GATE_PREFIX: &str = "[gate: ";
 
@@ -577,6 +735,121 @@ mod tests {
         assert_eq!(gate_of_prevention("no prefix"), None);
         assert_eq!(prevention_without_gate(&marked), "Loosen it.");
         assert_eq!(prevention_without_gate("no prefix"), "no prefix");
+    }
+
+    fn name(gate: &str) -> GateName {
+        GateName {
+            gate: gate.into(),
+            source: GateSource::Check,
+        }
+    }
+
+    fn gates(group: &[GateListEntry]) -> Vec<&str> {
+        group.iter().map(|e| e.gate.as_str()).collect()
+    }
+
+    #[test]
+    fn the_gate_list_puts_never_fired_overruled_and_redundant_gates_in_their_own_groups() {
+        // Job 1: `fmt` ended it and a landed retry made the same change, so `fmt` is overruled.
+        let mut records = rejected_by(1, "fmt", "a", "b", ("src/x.rs", 7));
+        records.extend(retry(2, 1, OutcomeState::Landed, "a", "b", ("src/x.rs", 7)));
+        // Job 3: `clippy` and `test` both failed, so each ended the same job as the other.
+        let job = job_id(3);
+        records.extend([
+            request(&job, "Add a thing", 3),
+            candidate(&job, "a", "c", &[("src/y.rs", 1)], &[]),
+            verification(
+                &job,
+                vec![check("clippy", false, None), check("test", false, None)],
+            ),
+            outcome(&job, OutcomeState::Rejected, 3),
+        ]);
+        let names = ["unused", "fmt", "clippy", "test"].map(name);
+        let list = gate_list(&load(&records), &names);
+
+        assert_eq!(gates(&list.never_fired), ["unused"]);
+        assert_eq!(list.never_fired[0].ends, 0);
+        assert_eq!(gates(&list.overruled), ["fmt"]);
+        assert_eq!(
+            (list.overruled[0].ends, list.overruled[0].disagreements),
+            (1, 1)
+        );
+        assert_eq!(gates(&list.redundant), ["clippy", "test"]);
+        assert_eq!(list.redundant[0].also_ended_by, ["test"]);
+        assert_eq!(list.redundant[1].also_ended_by, ["clippy"]);
+    }
+
+    #[test]
+    fn a_gate_in_the_records_but_not_in_the_names_is_listed_as_unlisted() {
+        let mut records = rejected_by(1, "old-name", "a", "b", ("src/x.rs", 7));
+        records.extend(retry(2, 1, OutcomeState::Landed, "a", "b", ("src/x.rs", 7)));
+        let list = gate_list(&load(&records), &[name("fmt")]);
+        assert_eq!(gates(&list.never_fired), ["fmt"]);
+        assert_eq!(gates(&list.overruled), ["old-name"]);
+        assert_eq!(list.overruled[0].source, GateSource::Unlisted);
+        assert!(list.redundant.is_empty());
+    }
+
+    /// The text of `source` before its test module.
+    fn production_part(source: &str) -> &str {
+        source.split("#[cfg(test)]\nmod tests").next().unwrap()
+    }
+
+    fn sorted(names: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn every_admission_rule_a_violation_names_is_in_the_list_and_every_listed_rule_is_named() {
+        let source = production_part(include_str!("admission.rs"));
+        let used = source.split("violation(").skip(1).filter_map(|rest| {
+            let rest = rest.trim_start().strip_prefix('"')?;
+            Some(rest.split('"').next()?.to_string())
+        });
+        assert_eq!(
+            sorted(used),
+            sorted(crate::admission::ADMISSION_RULES.map(String::from)),
+            "ADMISSION_RULES in admission.rs must list exactly the rules `violation(..)` names"
+        );
+    }
+
+    #[test]
+    fn every_reading_check_run_by_refusing_check_is_in_the_list_and_every_listed_one_is_run() {
+        let source = production_part(include_str!("reading/checks.rs"));
+        // Code lines only: a doc comment line starts with `///`, so it never matches.
+        let used = source.lines().filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("step!(")?;
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            rest[name.len()..].starts_with('(').then_some(name)
+        });
+        assert_eq!(
+            sorted(used),
+            sorted(crate::reading::READING_RULES.map(String::from)),
+            "READING_RULES in reading/checks.rs must list exactly the `step!` checks of refusing_check"
+        );
+    }
+
+    #[test]
+    fn the_known_gate_names_cover_the_configured_checks_the_verifier_and_both_rule_lists() {
+        let config = athena_data::Config::parse(include_str!("../../../athena.toml")).unwrap();
+        let names = known_gate_names(&config);
+        let of = |source| -> Vec<&str> {
+            names
+                .iter()
+                .filter(|n| n.source == source)
+                .map(|n| n.gate.as_str())
+                .collect()
+        };
+        assert_eq!(of(GateSource::Check), ["fmt", "clippy", "test"]);
+        assert_eq!(of(GateSource::Verifier), [VERIFIER_GATE]);
+        assert_eq!(of(GateSource::Admission), crate::admission::ADMISSION_RULES);
+        assert_eq!(of(GateSource::Reading), crate::reading::READING_RULES);
     }
 
     #[test]

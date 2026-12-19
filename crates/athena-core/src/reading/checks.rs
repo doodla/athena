@@ -503,6 +503,26 @@ pub fn check_reading_acceptance(
     }
 }
 
+/// The name of every reading rule, in the order [`refusing_check`] runs them. The gate list report
+/// (`crate::gate_counts::gate_list`) reads this list. A test in `gate_counts` fails when a `step!` line in
+/// [`refusing_check`] names a check that is not listed here, or a listed name has no `step!` line.
+pub const READING_RULES: [&str; 14] = [
+    "check_prior_result_and_scope",
+    "check_criteria_evidence",
+    "check_code_survey",
+    "check_history_fixture",
+    "check_records_measure",
+    "check_timing_claim",
+    "check_design_existing_code",
+    "check_governance_coverage",
+    "check_outcome_state",
+    "check_environment_reach",
+    "check_defined_terms",
+    "check_scope_limit",
+    "check_boundary_and_repo_files",
+    "check_reading_references",
+];
+
 /// Runs the checks of [`check_reading_acceptance`], in its order, and returns the name of the first one that
 /// refuses together with its error; `None` when the reading is accepted.
 ///
