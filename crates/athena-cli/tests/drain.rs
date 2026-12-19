@@ -111,6 +111,19 @@ struct Stub {
     /// Runs that end on another job, as a job the plan critic stopped as a misread does: running the first
     /// job reads the request again as the second, and that job is the one that lands or fails.
     reread_as: Vec<(&'static str, &'static str)>,
+    /// Whether the installed build is behind the checkout. A landing that changes Athena's own code (a job in
+    /// `unrelated` or `hidden_code`) sets it when a rebuild is modelled; a rebuild that installs clears it.
+    behind: Cell<bool>,
+    /// How many rebuilds still leave the installed build behind: each takes one off and installs nothing new.
+    stale_rebuilds: Cell<u32>,
+    /// Jobs whose landing changes Athena's own code but reports no build path, as a landing does when its
+    /// changed paths could not be read.
+    hidden_code: Vec<&'static str>,
+    /// Verified jobs whose pull request is unmerged: the sweep lands them.
+    unmerged: Vec<&'static str>,
+    /// When set, the next rating finds the checkout moved on by a landing of another process: the installed
+    /// build is behind again, and this many rebuilds leave it so.
+    moves_head_on_rate: Cell<Option<u32>>,
 }
 
 impl Stub {
@@ -283,7 +296,13 @@ impl Steps for Stub {
         if self.unlandable.contains(&job) {
             Landing::NotLanded("checks failed".into())
         } else {
-            let paths = if self.unrelated.contains(&job) {
+            let hidden = self.hidden_code.contains(&job);
+            if (hidden || self.unrelated.contains(&job)) && self.rebuild.is_some() {
+                self.behind.set(true);
+            }
+            let paths = if hidden {
+                vec!["README.md"]
+            } else if self.unrelated.contains(&job) {
                 vec!["README.md", "crates/athena-cli/src/drain.rs"]
             } else {
                 vec!["README.md", "studies/demo/claims.json"]
@@ -313,7 +332,13 @@ impl Steps for Stub {
             None => Ok(Rebuild::NotApplicable),
             Some(Ok(())) => {
                 self.log.borrow_mut().push("rebuild".into());
-                *self.build.borrow_mut() = "new".into();
+                if self.stale_rebuilds.get() > 0 {
+                    // The script ran and installed a build, but not one that matches the checkout.
+                    self.stale_rebuilds.set(self.stale_rebuilds.get() - 1);
+                } else {
+                    self.behind.set(false);
+                    *self.build.borrow_mut() = "new".into();
+                }
                 Ok(Rebuild::Installed)
             }
             Some(Err(output)) => {
@@ -322,8 +347,28 @@ impl Steps for Stub {
             }
         }
     }
+    fn build_stale(&self) -> Option<String> {
+        self.behind
+            .get()
+            .then(|| "stale build: the installed binary is behind the checkout".to_string())
+    }
+    fn unmerged(&self) -> Vec<drain::Unmerged> {
+        self.unmerged
+            .iter()
+            .map(|job| drain::Unmerged {
+                job: job.to_string(),
+                title: format!("title of {job}"),
+                blocked: false,
+                also: Vec::new(),
+            })
+            .collect()
+    }
     fn rate(&self) -> Rate {
         self.log.borrow_mut().push("rate".into());
+        if let Some(count) = self.moves_head_on_rate.take() {
+            self.behind.set(true);
+            self.stale_rebuilds.set(count);
+        }
         let mut ratings = self.ratings.borrow_mut();
         Rate {
             rating: (!ratings.is_empty()).then(|| ratings.remove(0)),
@@ -2200,6 +2245,140 @@ fn a_rebuilt_run_with_no_job_limit_left_or_a_stop_asked_for_does_not_restart() {
 }
 
 #[test]
+fn a_rebuild_that_leaves_the_installed_build_behind_is_rebuilt_before_the_restart() {
+    let root = tempfile::tempdir().unwrap();
+    // The first rebuild ran but installed a build that does not match the checkout.
+    let stub = Stub {
+        stale_rebuilds: Cell::new(1),
+        ..rebuilding(Ok(()))
+    };
+    let seen = RefCell::new(Vec::new());
+    // `whole_run` plays the start check before each restart, and panics on a stale build.
+    let report = whole_run(&stub, root.path(), limits(9.0), &seen).unwrap();
+    assert_eq!(rebuilds(&stub), 2, "{:?}", stub.log());
+    assert_eq!(seen.borrow().len(), 1, "one restart");
+    assert_eq!(report.stop, Stop::QueueEmpty);
+    assert_eq!(report.landed, 2);
+    assert_eq!(
+        *stub.ran_under.borrow(),
+        [
+            ("a".to_string(), "old".to_string()),
+            ("b".to_string(), "new".to_string())
+        ]
+    );
+}
+
+#[test]
+fn a_landing_that_hides_its_code_change_still_gets_a_rebuild() {
+    // The landing reports only README.md (its changed paths could not be read), yet the installed build is
+    // behind the checkout: the path list alone would not trigger a rebuild.
+    let stub = Stub {
+        unrelated: Vec::new(),
+        hidden_code: vec!["a"],
+        ..rebuilding(Ok(()))
+    };
+    let first = drain::drain(&stub, limits(9.0), &Quiet).unwrap();
+    assert_eq!(first.stop, Stop::Rebuilt, "{:?}", stub.log());
+    assert_eq!(rebuilds(&stub), 1);
+    assert!(first.restart.is_some());
+    let report = drain::follow_restart(first, &Quiet, &|limits| {
+        assert_eq!(stub.build_stale(), None, "the restart meets no refusal");
+        drain::drain(&stub, limits, &Quiet)
+    })
+    .unwrap();
+    assert_eq!(report.stop, Stop::QueueEmpty);
+    assert_eq!(
+        *stub.ran_under.borrow(),
+        [
+            ("a".to_string(), "old".to_string()),
+            ("b".to_string(), "new".to_string())
+        ]
+    );
+}
+
+#[test]
+fn a_swept_landing_that_changes_build_paths_is_rebuilt_before_the_restart() {
+    // Case 1: the landing reports its crates path. Case 2: it reports no build path.
+    for hidden in [false, true] {
+        let stub = Stub {
+            unmerged: vec!["u"],
+            rebuild: Some(Ok(())),
+            unrelated: if hidden { vec![] } else { vec!["u"] },
+            hidden_code: if hidden { vec!["u"] } else { vec![] },
+            ratings: RefCell::new(vec![1]),
+            ..Stub::old_build()
+        };
+        let report = drain::drain(&stub, limits(9.0), &Quiet).unwrap();
+        let log = stub.log();
+        let at = |entry: &str| log.iter().position(|e| e == entry);
+        assert!(
+            at("land u") < at("rebuild") && at("rebuild").is_some(),
+            "{log:?}"
+        );
+        assert_eq!(report.stop, Stop::Rebuilt, "hidden {hidden}: {log:?}");
+        assert!(report.restart.is_some(), "hidden {hidden}");
+        assert_eq!(stub.build_stale(), None, "hidden {hidden}");
+        assert!(stub.ran_under.borrow().is_empty(), "no job ran");
+    }
+}
+
+#[test]
+fn a_rebuild_that_stays_behind_ends_the_run_as_rebuild_failed_after_two_rebuilds() {
+    // Both builds leave the installed build behind the checkout.
+    let stub = Stub {
+        stale_rebuilds: Cell::new(2),
+        ..rebuilding(Ok(()))
+    };
+    let report = drain::drain(&stub, limits(9.0), &Quiet).unwrap();
+    assert_eq!(report.stop, Stop::RebuildFailed, "{:?}", stub.log());
+    assert_eq!(rebuilds(&stub), 2, "at most two builds: {:?}", stub.log());
+    assert!(report.restart.is_none());
+    let output = report.rebuild_output.clone().expect("the output is kept");
+    assert!(output.contains("after 2 rebuilds"), "{output}");
+    assert!(
+        output.contains("stale build: the installed binary is behind the checkout"),
+        "{output}"
+    );
+    // The landing stands, but nothing more starts: no second item, no rating.
+    assert_eq!(report.landed, 1);
+    assert_eq!(stub.ran_under.borrow().len(), 1);
+    assert!(!stub.log().iter().any(|e| e == "rate"), "{:?}", stub.log());
+    let text = display::drain(&report);
+    assert!(text.contains("stopped     rebuild failed"), "{text}");
+    assert!(text.contains("after 2 rebuilds"), "{text}");
+    // No re-exec: follow_restart returns the report as it is.
+    let same = drain::follow_restart(report.clone(), &Quiet, &|_| panic!("no restart")).unwrap();
+    assert_eq!(same, report);
+}
+
+#[test]
+fn the_last_look_before_a_restart_rebuilds_when_the_head_moved() {
+    // A landing by another process moves the checkout after the per-landing rebuild, while the pass is
+    // rating: the installed build is behind again when the pass is about to restart.
+    let stub = Stub {
+        moves_head_on_rate: Cell::new(Some(0)),
+        ..rebuilding(Ok(()))
+    };
+    let report = drain::drain(&stub, limits(9.0), &Quiet).unwrap();
+    assert_eq!(report.stop, Stop::Rebuilt, "{:?}", stub.log());
+    assert_eq!(rebuilds(&stub), 2, "{:?}", stub.log());
+    assert!(report.restart.is_some());
+    assert_eq!(stub.build_stale(), None);
+
+    // The same, but the builds in the last look leave it behind: the run ends and does not restart.
+    let stub = Stub {
+        moves_head_on_rate: Cell::new(Some(2)),
+        ..rebuilding(Ok(()))
+    };
+    let report = drain::drain(&stub, limits(9.0), &Quiet).unwrap();
+    assert_eq!(report.stop, Stop::RebuildFailed, "{:?}", stub.log());
+    assert_eq!(rebuilds(&stub), 3, "one per landing, two in the last look");
+    assert!(report.restart.is_none());
+    let output = report.rebuild_output.expect("the output is kept");
+    assert!(output.contains("after 2 rebuilds"), "{output}");
+}
+
+#[test]
 fn the_new_binary_is_started_with_the_remaining_budget_and_job_limit() {
     let left = Limits {
         budget_usd: 8.25,
@@ -2234,6 +2413,12 @@ fn whole_run(
         assert!(
             drain::carry_file(root).exists(),
             "the carry is written before the exec"
+        );
+        // The start check of the continuing process: it refuses a build behind the checkout.
+        assert_eq!(
+            stub.build_stale(),
+            None,
+            "the restart must not meet the stale-build refusal"
         );
         seen.borrow_mut().push(next);
         whole_run(stub, root, next, seen)
@@ -2514,6 +2699,150 @@ fn stale_lines(text: &str) -> usize {
     text.lines()
         .filter(|l| l.starts_with("stale build"))
         .count()
+}
+
+/// A script that stands in for the installed `athena`: it prints the version line naming `commit`.
+fn version_script(commit: &str) -> String {
+    format!("#!/bin/sh\necho 'athena 0.1.0 (commit {commit})'\n")
+}
+
+#[test]
+fn installed_build_stale_is_some_only_for_a_binary_naming_a_commit_behind_head() {
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let old = fx.head();
+    commit_files(
+        &fx,
+        &[("crates/demo/src/lib.rs", "pub fn two() {}\n")],
+        "Change the code",
+    );
+    let head = fx.head();
+    let bin = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = bin.path().join(name);
+        athena_testkit::write_executable(&path, body);
+        path
+    };
+
+    // Behind: exactly the line the start check prints for those two commits.
+    let expected = athena_core::status::stale_build_line(&fx.git, &old, &head).unwrap();
+    assert_eq!(
+        drain::installed_build_stale(&athena, &script("behind", &version_script(&old))),
+        Some(expected)
+    );
+    // Not behind, or nothing to compare: no line.
+    for (name, body) in [
+        ("current", version_script(&head)),
+        ("unnamed", version_script("unknown")),
+        ("fails", "#!/bin/sh\nexit 1\n".to_string()),
+        ("silent", "#!/bin/sh\n".to_string()),
+    ] {
+        assert_eq!(
+            drain::installed_build_stale(&athena, &script(name, &body)),
+            None,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        drain::installed_build_stale(&athena, &bin.path().join("missing")),
+        None
+    );
+}
+
+/// The real check, through a binary that names the commit `setup.sh` built it from. The installed binary is
+/// found through `ATHENA_HOME`, which a test cannot set in its own process (`unsafe_code` is denied), so the
+/// test runs itself again with that variable set and the child does the work.
+#[test]
+fn real_steps_and_the_restart_command_see_a_stale_installed_binary() {
+    const CHILD: &str = "ATHENA_TEST_REAL_BUILD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "real_steps_and_the_restart_command_see_a_stale_installed_binary",
+                "--test-threads=1",
+            ])
+            .env("ATHENA_HOME", home.path())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "the child ran the test: {text}");
+        return;
+    }
+
+    let home = std::path::PathBuf::from(std::env::var_os("ATHENA_HOME").unwrap());
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let lander = RecordingLander::default();
+    let steps = RealSteps {
+        athena: &athena,
+        ui: &Quiet,
+        page: &StubPage,
+        lander: &lander,
+    };
+    let restart = drain::RealLifecycle {
+        athena: &athena,
+        limits: limits(9.0),
+        json: false,
+    };
+    // The build script records the commit it builds from; the installed binary reports it.
+    commit_files(
+        &fx,
+        &[(
+            "setup.sh",
+            "git rev-parse HEAD > \"$ATHENA_HOME/built-from\"\n",
+        )],
+        "Add the build script",
+    );
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    athena_testkit::write_executable(
+        home.join("bin/athena"),
+        "#!/bin/sh\necho \"athena 0.1.0 (commit $(cat \"$ATHENA_HOME/built-from\"))\"\n",
+    );
+    let first = fx.head();
+    assert_eq!(steps.rebuild(), Ok(Rebuild::Installed));
+    assert_eq!(steps.build_stale(), None);
+
+    // A landing changes the code: the installed build is behind, and both ask the same question.
+    commit_files(
+        &fx,
+        &[("crates/demo/src/lib.rs", "pub fn two() {}\n")],
+        "Change the code",
+    );
+    let second = fx.head();
+    let line = athena_core::status::stale_build_line(&fx.git, &first, &second).unwrap();
+    assert_eq!(steps.build_stale().as_deref(), Some(line.as_str()));
+    assert!(
+        line.contains(&first[..12]) && line.contains(&second[..12]),
+        "{line}"
+    );
+    assert_eq!(drain::Lifecycle::installed_stale(&restart), Some(line));
+
+    // The rebuild installs the checkout's head, and then nothing is behind.
+    assert_eq!(steps.rebuild(), Ok(Rebuild::Installed));
+    assert_eq!(steps.build_stale(), None);
+    assert_eq!(drain::Lifecycle::installed_stale(&restart), None);
+
+    // A change to docs alone leaves the build current.
+    commit_files(&fx, &[("docs/notes.md", "notes\n")], "Change the docs");
+    assert_eq!(steps.build_stale(), None);
+
+    // With no `setup.sh` nothing can be built, so the loop is not told the build is behind.
+    commit_files(
+        &fx,
+        &[("crates/demo/src/lib.rs", "pub fn three() {}\n")],
+        "Change the code again",
+    );
+    assert!(drain::Lifecycle::installed_stale(&restart).is_some());
+    std::fs::remove_file(fx.root().join("setup.sh")).unwrap();
+    assert_eq!(steps.build_stale(), None);
 }
 
 #[test]
@@ -9320,8 +9649,13 @@ mod parallel {
         unreadable_error: &'static str,
         /// Jobs whose landing changes a path that needs Athena rebuilt.
         build_jobs: Vec<&'static str>,
+        /// Jobs whose landing changes Athena's own code but reports no build path.
+        hidden_code: Vec<&'static str>,
         /// Whether a rebuild installs a new build (logged as `rebuild`); otherwise nothing is rebuilt.
         rebuild: bool,
+        /// How many landings changed Athena's own code, and how many of them the installed build holds.
+        head: AtomicUsize,
+        built: AtomicUsize,
         /// A run of the job waits, for up to five seconds, until the log holds the entry, then a little
         /// longer, so the worker that wrote it has stored its stop before this job lands.
         wait_for: Vec<(&'static str, &'static str)>,
@@ -9441,6 +9775,10 @@ mod parallel {
             let mut changed = vec!["README.md".to_string()];
             if self.build_jobs.contains(&job) {
                 changed.push("Cargo.toml".into());
+                self.head.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.hidden_code.contains(&job) {
+                self.head.fetch_add(1, Ordering::SeqCst);
             }
             Landing::Landed { changed }
         }
@@ -9460,7 +9798,13 @@ mod parallel {
                 return Ok(Rebuild::NotApplicable);
             }
             self.log.lock().unwrap().push("rebuild".into());
+            self.built
+                .store(self.head.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(Rebuild::Installed)
+        }
+        fn build_stale(&self) -> Option<String> {
+            (self.rebuild && self.head.load(Ordering::SeqCst) > self.built.load(Ordering::SeqCst))
+                .then(|| "stale build: the installed binary is behind the checkout".to_string())
         }
         fn check_page(&self) -> Check {
             Check::pass("stub")
@@ -10377,6 +10721,39 @@ mod parallel {
                 .all(|(p, b, _)| *b != Before::Nothing && *p != Path::Shared(2)),
             "{skipped:?}"
         );
+    }
+
+    #[test]
+    fn two_code_landings_in_one_pass_end_with_the_installed_build_at_the_last_head() {
+        // `a` lands a code change and the pass rebuilds. `b` lands another code change after that rebuild,
+        // and its landing reports no build path, so only the installed build shows it is behind.
+        let shared = Shared {
+            items: vec!["a", "b"],
+            plan: independent(&["a", "b"]),
+            build_jobs: vec!["a"],
+            hidden_code: vec!["b"],
+            rebuild: true,
+            wait_for: vec![("b", "rebuild")],
+            run_ms: 5,
+            ..Shared::default()
+        };
+        let report = run_with(&shared, 2, 9.0);
+        let log = shared.log();
+        assert_eq!(report.stop, Stop::Rebuilt, "{log:?}");
+        assert!(report.restart.is_some(), "{log:?}");
+        assert!(
+            shared.position("land a") < shared.position("rebuild")
+                && shared.position("rebuild") < shared.position("land b"),
+            "{log:?}"
+        );
+        assert_eq!(log.iter().filter(|e| *e == "rebuild").count(), 2, "{log:?}");
+        assert_eq!(shared.head.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            shared.built.load(Ordering::SeqCst),
+            2,
+            "the build installed at the restart is the last landed head: {log:?}"
+        );
+        assert_eq!(shared.build_stale(), None);
     }
 
     #[test]
