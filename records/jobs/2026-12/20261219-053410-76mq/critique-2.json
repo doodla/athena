@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-053410-76mq",
+  "round": 2,
+  "at": "2026-12-19T05:47:42.954524432Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Two more per-call cap readers are missing from the dependents list and from D210's side-effect list: introspect (reader_usd) and hestia (verifier_usd).",
+      "evidence": "crates/athena-core/src/introspect.rs:2092 `max_budget_usd: config.budget.reader_usd` and crates/athena-core/src/hestia.rs:2863 `jc.config.budget.verifier_usd`. The plan names only steward, auditor, audience and pin as getting the larger per-call cap. Grep found no test asserting a max_budget_usd of 2.0, 5.0 or 10.0, so nothing breaks; the gap is in the documentation. Fix: Add introspect.rs:2092 (reader_usd 2 → 20) and hestia.rs:2863 (verifier_usd 5 → 50) to the dependents entry, and name both in D210's tradeoff and the CHANGELOG bullet.",
+      "location": "Plan Dependents 'Per-role USD caps passed to each agent run and written to records'; Decision 4 / Step 11 (D210 side effects)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Several readers of the shipped athena.toml are not listed, including fixtures that strip [job_plan] but do not pin the caps.",
+      "evidence": "Grep for include_str of athena.toml also finds reading.rs:2277 and 10307 (a fixture that drops [job_plan] but keeps the live [budget], so ci_wait_s becomes 15000), admission.rs:1818, crates/athena-core/tests/model_roster.rs:20, crates/athena-data/tests/repo_config.rs:19, xtask/src/main.rs:191, athena-cli/src/main.rs:1923, display.rs:3395 and gate content.rs:395. None that I read asserts a cap value. Without planning, the reserve is 170, below 3200, so they still parse and pass preflight. A test that polls CI on the reading.rs:10307 or run/mod.rs:3071 fixture would make 10 times as many polls (not measured). Fix: List these readers with the reason the full `cargo test --locked` covers them. If a test on an unpinned fixture slows because of ci_wait_s, pin that fixture through with_pinned_caps as well.",
+      "location": "Plan Dependents 'Shipped athena.toml parsed by other tests'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The flake can still fail criterion 4's final test run, and the plan only reports it and leaves the fix to a follow-up job.",
+      "evidence": "Criterion 4 requires the disk test to pass in the final `cargo test --locked`. The plan changes neither disk.rs nor slots.rs. That is correct for scope (criterion 3 and the deliverables), but a recurrence fails the job's test check. slots.rs:74-75 confirms Slot holds a private `_file` and has no Drop; the only Drop is on Ticket (slots.rs:107). Fix: Keep the approach. Optionally ask the user before producing whether slots.rs can be added to the deliverables for the one-line `impl Drop for Slot` if the stress run reproduces the held slot, so the cause is fixed in this job instead of a follow-up.",
+      "location": "Plan Risk 'The build-folder flake is left unfixed'; Open question 2",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves all three earlier findings. Finding 1 (major): the polling wait is gone and the assertion at disk.rs:1405 stays immediate. The plan names the cause and proposes the root-cause fix (`impl Drop for Slot` calling File::unlock) for a follow-up job. I confirmed the cause in slots.rs: Slot has a private `_file` (74-75) and no Drop, and the lock is a plain try_lock (232), so disk.rs alone cannot release the lock. Finding 2 (major): the compiled-in copy is now a listed dependent. JobConfig::at (capability.rs:33-37) fails when athena.toml is missing, so I found no production path that takes a cap from the built-in copy, and D210 and the CHANGELOG will say so. Finding 3 (minor): each pin-helper copy now asserts the exact nine pinned lines, and each key appears exactly once in athena.toml (lines 44-48, 56, 222-223, 226). The reserve arithmetic holds (3170, below job_usd 3200). Unpinned tests stay valid because preflight compares the reserve with job_usd minus spend (reading.rs:503-516). Three minor findings remain. D210's side-effect list misses introspect (reader_usd) and hestia (verifier_usd). Several readers of the shipped file are not listed. And the flake could still fail the final test run, because its fix is outside this job's deliverables. No blocker or major remains."
+}
