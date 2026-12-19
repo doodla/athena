@@ -356,3 +356,6 @@ Athena's decision log, not here. Newest last.
   goals and outcomes; leave mechanisms to Athena.
 - Sri's goal, not urgent, relayed: Athena should always have a concrete understanding of the environments it works
   in, from observation and information, not assumption.
+- Sri, 2026-12-19: "always keep the bitter lesson in mind. Models will only get better. Don't let out harness hobble
+  Athena. The roles are kinda just there to make sure we're thinking of stuff". Relayed. For the operator: judge
+  every rule, role and rescue by whether it helps the model or hobbles it; roles are prompts to think, not walls.
