@@ -365,6 +365,18 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
     let athena = open(true)?;
     let build = format!("athena {}", wiring::version_string(&athena.build));
     let in_worker = drain_worker();
+    let limits = drain::Limits {
+        budget_usd: budget,
+        target_rating: rating_threshold,
+        max_jobs: job_limit,
+    };
+    // A drain that died (a reclaimed container, a time-limited launcher) left its jobs interrupted, and its
+    // pid record holds the limits it ran with. Say so here, on the command that resumes the work, before the
+    // pid file is replaced and before the detached worker (whose output goes to the log) starts. The worker
+    // itself says nothing: the launcher has already said it.
+    if !in_worker {
+        drain::announce_dead_drain(&athena, &drain::RealProcs, &limits, &Terminal);
+    }
     if detach_wanted(
         foreground(),
         json,
@@ -372,11 +384,6 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
         athena_agent::nested_marker().is_some(),
         scratch_dir_set(),
     ) {
-        let limits = drain::Limits {
-            budget_usd: budget,
-            target_rating: rating_threshold,
-            max_jobs: job_limit,
-        };
         return start_drain_worker(&athena, &build, &limits);
     }
     if !in_worker {
@@ -389,6 +396,7 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
         athena.state.root(),
         &drain::RealProcs,
         &build,
+        &limits,
         &|| athena.stale_build(),
         || {
             // `[parallel] max_concurrency` from the head commit's athena.toml; 1 is one job at a time.
@@ -407,11 +415,7 @@ pub(crate) fn drain(budget: f64, rating_threshold: u8, job_limit: u32, json: boo
                 || {
                     drain::drain_concurrent(
                         &drain::RealSteps::live(&athena, &Terminal),
-                        drain::Limits {
-                            budget_usd: budget,
-                            target_rating: rating_threshold,
-                            max_jobs: job_limit,
-                        },
+                        limits,
                         &Terminal,
                         max_concurrency,
                     )

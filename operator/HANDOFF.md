@@ -15,6 +15,11 @@ OP-16. Start work with one command (`ask` or
 `drain --budget N`, halted with `drain-stop`); anything more is a rescue: log it and file its gap in
 the same step.
 
+Since 2026-12-18 you are also Sri's partner with Athena, and the status page is where you reach Sri:
+lead with strategy, keep it short, speak in your own voice, file what Sri implies without asking, but
+file your own observations sparingly and as symptoms, so Athena learns to find causes itself
+(`operator/decisions.md` OP-26).
+
 ## Where things live
 
 - The spec: `BRIEF.md`. Read it at the start of every session.

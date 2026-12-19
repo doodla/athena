@@ -6573,3 +6573,55 @@ should replace those estimates with its figures.
   by `ReadingRuleStats::compute` in `crates/athena-core/src/status.rs`. The "not measured" rule: a gate whose
   records are not read is never called silent. Ran: `cargo test -p athena-core gate_counts`. Not measured: the
   live count per rule over the real records.
+
+## D210 · The drain's pid record keeps the limits it was started with, and `athena drain` prints the dead-drain notice before it resumes the jobs
+
+- **Status:** accepted and built. It extends the dead-drain notice that `athena status` and `athena drain-status`
+  print (CHANGELOG, failure class `untracked-long-run-killed-by-container-reclaim`) and D197 (the detached drain
+  worker); it rewrites neither. Code: `crates/athena-cli/src/drain.rs` (`PidRecord`, `read_record`,
+  `PidGuard::acquire`, `guarded`, `dead_drain_notice_for`, `announce_dead_drain`),
+  `crates/athena-cli/src/display.rs` (`dead_drain_notice`, `NoticeFor`) and `crates/athena-cli/src/commands.rs`
+  (`drain`).
+- **Case:** The class was recorded 10 times in 9 jobs (introspections 20261026-104733-r58t, 20261215-011111-n8cw,
+  20261215-071011-ysdb, 20261215-234428-b7jc, 20261216-010055-st70, 20261216-034255-9snq, 20261216-034321-yd4n,
+  20261217-004724-dzy9, 20261218-000225-sc1a and 20261219-000546-mqbk). Each proposed a custody model: record the
+  drain and its in-flight job, find a drain that died, and resume with the budget it had. The detached worker, the
+  pid file and the drain's retry of interrupted jobs already exist. What was missing is information, in two
+  places. First, the custody record, `drain.pid`, held only the pid, the start marker, the build and the start
+  time, so the notice for a dead drain could say only "resume them with `athena drain`", and a bare `athena drain`
+  is refused because `--budget` has no default. Second, the notice was printed only by `status` and `drain-status`,
+  not by `athena drain`, the command that resumes the work, and taking the pid file replaced the dead drain's
+  record before anything could read it.
+- **Decision:** `PidRecord` gains `budget_usd`, `target_rating` and `max_jobs`, each an `Option` with
+  `#[serde(default)]`, so an older four-field file still parses and still reads as a dead drain, not as an
+  unreadable file. `PidGuard::acquire` and `guarded` take the drain's `Limits` as a required argument, so no entry
+  point writes a record without them. The notice reads the dead record before it is replaced. In `status` and
+  `drain-status` it ends with the exact command, built by `reexec_args` (the function that builds the worker's own
+  arguments, so the text cannot drift from what runs): `athena drain --budget B --rating-threshold R --job-limit N`.
+  In `athena drain` itself, `announce_dead_drain` prints it first, on stderr, before the detach decision and
+  before the pid file is taken; it says this drain retries the listed jobs now, each from where it stopped, and
+  shows the dead drain's limits next to this drain's. The detached worker prints nothing, because the launcher
+  has already said it. A record with no limits gets the old sentence and a note that the limits were not recorded.
+  No refusal rule, no supervisor, no auto-relaunch, no `athena.toml` key and no record kind is added: the share of
+  past accepted readings newly refused is 0%.
+- **Alternatives:**
+  - (a) A supervisor or watchdog that relaunches the drain at container start: out of scope, and it needs a
+    process that is itself not tracked.
+  - (b) A separate `drain.limits` file: it could disagree with `drain.pid`, and the pid file is published with one
+    hard link.
+  - (c) Refuse `athena drain` over a dead drain: a refusal rule, and the drain already retries interrupted jobs,
+    so giving the information is enough.
+  - (d) Say how much budget is left: the spend is not stored in `drain.pid`, so any figure would be a guess.
+- **Tradeoff:** The spend of the dead drain is not recorded, so a resumed drain counts its budget from zero and the
+  notice says so. After a rebuild re-exec the record holds the limits the new image was started with, which are the
+  remaining ones, so a later notice shows the last pass. `PidRecord` holds an `f64` and has a written `Eq`; the
+  budget is the `--budget` value, which is finite and above zero, so it is never NaN.
+- **Reversal cost:** Low; remove the three fields, the extra argument and `announce_dead_drain`.
+- **Provenance:** Stated: the request of job 20261219-000605-17nx (fix the root cause of the class
+  `untracked-long-run-killed-by-container-reclaim`; give the stage the information it lacked; no refusal rule
+  unless information cannot prevent the failure). Inferred: that the notice belongs on the resuming command and
+  that the dead record must be read before it is replaced. Read: `crates/athena-cli/src/drain.rs`,
+  `display.rs`, `commands.rs` and the tests of `tests/drain.rs` and `tests/detach.rs`. Ran:
+  `cargo test -p athena-cli dead_drain`, `cargo test -p athena-cli pid_record`; the detach tests fail when the
+  `announce_dead_drain` call is removed from `commands::drain`. Not measured: how often a person reads the notice,
+  or how many resumes it saves.

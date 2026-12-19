@@ -1,0 +1,163 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-085152-gm3f",
+  "n": 1,
+  "at": "2026-12-19T08:54:01.405916878Z",
+  "invocation_seq": 3,
+  "base_commit": "7e5f8417eef1c79e4a4050752b225f9c934081b7",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Update behind-base green PRs so the drain's sweep can merge them",
+  "summary": "Retry of job 20261218-225320-4p14: the cause is that a verified job's green pull request that is behind its base is never brought up to date, because the real drain has no update-branch path (D207). It is therefore only noted and stays unmerged, even though the end sweep runs when later items are held for disk. The change adds that update step to the sweep/land path and tests it on a real-records shape.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Final criterion names fmt, clippy and test recorded on the final tree."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Tests exercise the real drain on the incident shape and fail on the base code."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fix is at the landing path where the behind-base PR is dropped, not for one job."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Job 20261218-225320-4p14 addressed: its critic finding (major) that a disk hold sets no stop (drain.rs:2007-2032, 3309-3315; tests/drain.rs:3634-3638) is accepted, so the Stop::Environment skip in sweep_blocked is NOT the named root cause and is left alone; the behind-base blocker replaces it. Finding (major) that the real-records test was optional: fixed, the test is unconditional. Finding (minor) on merge-only skipping the owing guard: no longer applies, there is no merge-only mode, and a job in `owing` is never landed without its re-check. Finding (minor) on local disk: stated as an assumption below. Finding (nit) on step numbers: no longer applies, the old plan is dropped. Earlier attempt left no candidate, so no changed files are kept or dropped.",
+    "Goal and audience: whoever runs `athena drain` and judges whether main is left behind; after a drain that held later jobs for low disk, a verified job's green PR behind main is brought up to date and merged by the end sweep.",
+    "Code survey: read crates/athena-cli/src/drain.rs (Drain::land at 2137, recheck_after_rebase 2087, sweep_blocked 2200, sweep_unmerged 2238; Steps::rebase default Rebased::Unchanged at 875, RealSteps does not override it) and crates/athena-core/src/gh/landing.rs (land_pr 180; rebase_job_branch 762 returns Unchecked for an already-published work branch, so it cannot update an open PR). Entry point: the three sweep_unmerged calls in the drain loop, then Drain::land, then Steps::land_once/land, then gh::land_pr. No new record or data file under crates/ is added, so no record allow-list or AnyRecord change.",
+    "Existing code: extends crates/athena-cli/src/drain.rs (Drain::land, Steps), crates/athena-core/src/gh/landing.rs (land_pr, PrReport) and crates/athena-core/src/steward.rs (landable_work); the sweep and the re-check/owing rule are reused, not rebuilt.",
+    "Environment: GitHub host via the gh client used by land_pr, with write permission to update the PR branch (a host update-branch call or an equivalent merge of the base into the head). Tests use the existing fake runner and the real-records fixtures in tests/drain.rs, with no network. The update needs no producer login. Assumption: it needs little local disk because the host does the work; a failure of the update or of the after-merge step shows as a note naming the job, not as a drain failure.",
+    "Field meaning: no field, key or config key is reused or added.",
+    "Hold semantics: a low-disk hold ends the item as Held and sets no stop; this change does not treat a hold as an environment stop and does not change disk thresholds.",
+    "Not a refusal rule: the change adds an update step, so no newly-refused share applies (expected 0% of newly refused readings)."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new unconditional test in crates/athena-cli/tests/drain.rs runs the real drain on the recorded shape (a verified job with a green PR behind main, later items held for low disk, using the existing unmerged::Fixture and SweepLander style) and asserts the PR is brought up to date and landed by the end sweep, and that the held items are still reported held. Run `cargo test -p athena-cli`; the test is named in the diff and fails on the base code, where the PR is only noted.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Tests show what happens when the update is refused or conflicts: the job is not landed, a note names the job id and the reason, the drain does not fail, and the next run lists it again. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a job that owes a re-check (in `owing`) is not landed without it after the update, and that a requested stop still blocks the sweep. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test in crates/athena-core/src/gh/tests.rs or crates/athena-core/src/gh/landing.rs shows the update step on a PR behind the base needs no producer login and issues only the update call. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry naming the root cause: a green verified PR behind its base was never updated, so no sweep could merge it, regardless of the drain run. docs/decisions.md gets a new appended decision with a Provenance bullet that amends D207 (no edit to an existing entry), and docs/decision-links.toml gets an amends link if the change touches a [[governs]] path; the decision states the disk and after-merge assumption.",
+      "kind": "content"
+    },
+    {
+      "text": "The doc comments on Drain::sweep_unmerged, Drain::land and the changed landing function describe the update step and match the code (check with `git diff`).",
+      "kind": "content"
+    },
+    {
+      "text": "Outcome-check: `cargo fmt --check`, `cargo clippy` and `cargo test` pass as recorded by Athena on the final tree (D115).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.3
+    }
+  ],
+  "out_of_scope": [
+    "Treating a disk hold as Stop::Environment, or changing sweep_blocked's stop list",
+    "Editing existing entries of docs/decisions.md or anything under records/",
+    "Changing athena.toml, defaults.toml or .github/workflows",
+    "Changing disk-hold thresholds or what counts as an environment reason",
+    "Adding a new refusal rule",
+    "Files changed by earlier candidates of jobs 20261216-121029-kr5f, 20261217-162035-bhbx and 20261218-085718-q11n: left as landed"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2800.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6877897990726429,
+      "p_user_intervenes": 0.09100968188105117,
+      "cost_usd": {
+        "p10": 0.5591790693035974,
+        "p50": 1.641413962619226,
+        "p90": 7.617638060191982
+      },
+      "wall_time_s": {
+        "p10": 611.2979670181169,
+        "p50": 2307.3261221029993,
+        "p90": 5133.924560572899
+      }
+    }
+  },
+  "departures": "Wider than reference: the change adds a new host-facing update step and a real-records test, and a prior attempt failed in planning.",
+  "urgent_reason": "It cuts a repeated failure class (4 jobs) and a failed planning attempt that wasted spend.",
+  "hard_reason": "It changes landing and the drain run pipeline (the sweep and land path that merges verified jobs), where a mistake is costly.",
+  "producer_effort": "high"
+}

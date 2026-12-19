@@ -4375,8 +4375,10 @@ pub fn worker_end_code(text: &str, pid: u32) -> Option<u8> {
         .and_then(|code| code.trim().parse().ok())
 }
 
-/// What `drain.pid` holds: who the drain is, and when and as which build it started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What `drain.pid` holds: who the drain is, when and as which build it started, and the limits it was given.
+/// This is the custody record of a drain: when a reclaimed container or a time-limited launcher ends the
+/// drain, it is all that is left to say what the drain was doing, so the limits are kept here with the pid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PidRecord {
     /// The drain's process id.
     pub pid: u32,
@@ -4387,6 +4389,31 @@ pub struct PidRecord {
     pub build: String,
     /// When the drain started (UTC).
     pub at: String,
+    /// The budget the drain was started with, in US dollars (`--budget`). `None` in a file written before the
+    /// limits were kept, which still parses.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+    /// The rating threshold the drain was started with (`--rating-threshold`). `None` in an older file.
+    #[serde(default)]
+    pub target_rating: Option<u8>,
+    /// The job limit the drain was started with (`--job-limit`). `None` in an older file.
+    #[serde(default)]
+    pub max_jobs: Option<u32>,
+}
+
+// The budget is the value of `--budget`, which `parse_budget` accepts only when it is finite and above zero,
+// so it is never NaN and equality on the record is reflexive.
+impl Eq for PidRecord {}
+
+impl PidRecord {
+    /// The limits the drain was started with: `Some` only when all three were recorded.
+    pub fn limits(&self) -> Option<Limits> {
+        Some(Limits {
+            budget_usd: self.budget_usd?,
+            target_rating: self.target_rating?,
+            max_jobs: self.max_jobs?,
+        })
+    }
 }
 
 /// The one way code asks whether a process is alive: by its pid, never by its name or command line.
@@ -4494,19 +4521,24 @@ impl DrainState {
     }
 }
 
+/// The record in the pid file, whether or not the process it names is alive. `Missing` when there is no file and
+/// `Unreadable` when it cannot be read or is not a pid record. A file written before the limits were kept
+/// still parses (the limit fields default to `None`).
+pub fn read_record(state_root: &Path) -> Result<PidRecord, NotRunning> {
+    let text = match std::fs::read_to_string(pid_file(state_root)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NotRunning::Missing),
+        Err(e) => return Err(NotRunning::Unreadable(e.to_string())),
+    };
+    serde_json::from_str(&text).map_err(|e| NotRunning::Unreadable(e.to_string()))
+}
+
 /// Reads the pid file and checks the process it names by pid and start marker. A missing, unreadable, dead or
 /// recycled entry is reported as not running, and no process is touched.
 pub fn drain_state(state_root: &Path, procs: &dyn Procs) -> DrainState {
-    let text = match std::fs::read_to_string(pid_file(state_root)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return DrainState::NotRunning(NotRunning::Missing);
-        }
-        Err(e) => return DrainState::NotRunning(NotRunning::Unreadable(e.to_string())),
-    };
-    let record: PidRecord = match serde_json::from_str(&text) {
+    let record = match read_record(state_root) {
         Ok(record) => record,
-        Err(e) => return DrainState::NotRunning(NotRunning::Unreadable(e.to_string())),
+        Err(why) => return DrainState::NotRunning(why),
     };
     match procs.start_marker(record.pid) {
         None => DrainState::NotRunning(NotRunning::Dead(record.pid)),
@@ -4520,18 +4552,59 @@ pub fn drain_state(state_root: &Path, procs: &dyn Procs) -> DrainState {
 /// The notice for a drain that is gone while jobs were left interrupted: `None` while a drain runs or when no job
 /// is interrupted. A job counts as interrupted when it is dispatched with no closing record and no process (and
 /// no job lock holder) works on it, the same test the drain uses to retry it.
+/// It is the notice `athena status` and `athena drain-status` print ([`crate::display::NoticeFor::Status`]).
 pub fn dead_drain_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<Option<String>> {
+    dead_drain_notice_for(athena, procs, &crate::display::NoticeFor::Status)
+}
+
+/// [`dead_drain_notice`] for a given reader: the status commands, or an `athena drain` that is starting over
+/// the dead drain. The limits the dead drain was started with come from its pid record, so the notice can give
+/// the exact command that resumes the work with the same budget.
+pub fn dead_drain_notice_for(
+    athena: &Athena,
+    procs: &dyn Procs,
+    context: &crate::display::NoticeFor,
+) -> anyhow::Result<Option<String>> {
     let state = drain_state(athena.state.root(), procs);
     if matches!(state, DrainState::Running(_)) {
         return Ok(None);
     }
+    // The record of the dead drain, read before anything replaces the file.
+    let recorded = read_record(athena.state.root())
+        .ok()
+        .and_then(|record| record.limits());
     athena.state.registry().reap();
     let records = Records::load(&athena.git, &athena.head()?)?;
     let jobs: Vec<(String, String)> = steward::interrupted_work(&records, &|j| athena.worked_on(j))
         .into_iter()
         .map(|w| (w.job.as_str().to_string(), w.title))
         .collect();
-    Ok(crate::display::dead_drain_notice(&state, &jobs))
+    Ok(crate::display::dead_drain_notice(
+        &state,
+        &jobs,
+        recorded.as_ref(),
+        context,
+    ))
+}
+
+/// Prints the dead-drain notice at the start of `athena drain`, through `ui`, before the pid file is replaced
+/// (taking the file overwrites the record of the dead drain) and before any job is retried. `current` is the
+/// limits this drain runs with. Nothing is printed while a drain runs or when no job is interrupted. The notice
+/// is information and not a gate: when the records cannot be read, one line says the check could not be made
+/// and the drain goes on (it reports its own error when it loads the records).
+pub fn announce_dead_drain(athena: &Athena, procs: &dyn Procs, current: &Limits, ui: &dyn Ui) {
+    let context = crate::display::NoticeFor::DrainStart(*current);
+    match dead_drain_notice_for(athena, procs, &context) {
+        Ok(Some(notice)) => {
+            for line in notice.lines() {
+                ui.line(line);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => ui.line(&format!(
+            "could not check whether an earlier drain left jobs interrupted: {error:#}"
+        )),
+    }
 }
 
 /// Writes `record` as the pid file, replacing any file there. The new file is complete when it appears.
@@ -4574,6 +4647,7 @@ impl PidGuard {
         procs: &dyn Procs,
         pid: u32,
         build: &str,
+        limits: &Limits,
     ) -> Result<(PidGuard, bool), String> {
         let started = procs
             .start_marker(pid)
@@ -4583,6 +4657,9 @@ impl PidGuard {
             started,
             build: build.to_string(),
             at: jiff::Timestamp::now().to_string(),
+            budget_usd: Some(limits.budget_usd),
+            target_rating: Some(limits.target_rating),
+            max_jobs: Some(limits.max_jobs),
         };
         let guard = || PidGuard {
             state_root: state_root.to_path_buf(),
@@ -4679,19 +4756,22 @@ pub fn refuse_start(
 /// landed). It then takes the pid file (a second live drain is refused) and, unless this is a drain carrying on
 /// after its own rebuild, removes a stop file left by an earlier run and any carry file ([`carry_file`]): a
 /// carry belongs only to the drain that replaced its own image, so a fresh drain starts its tallies at zero.
-/// The pid file is removed when `run` ends, however it ends.
+/// The pid file is removed when `run` ends, however it ends. The pid file records `limits`, the limits this drain
+/// was started with, so the notice for a drain that dies can name the exact command that resumes its work.
 pub fn guarded<T>(
     state_root: &Path,
     procs: &dyn Procs,
     build: &str,
+    limits: &Limits,
     stale: &dyn Fn() -> Option<String>,
     run: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(line) = stale() {
         anyhow::bail!(stale_refusal(&line));
     }
-    let (guard, carried_over) = PidGuard::acquire(state_root, procs, std::process::id(), build)
-        .map_err(anyhow::Error::msg)?;
+    let (guard, carried_over) =
+        PidGuard::acquire(state_root, procs, std::process::id(), build, limits)
+            .map_err(anyhow::Error::msg)?;
     if !carried_over {
         // A stop asked for before this run started belongs to an earlier run. After an exec into the rebuilt
         // binary the stop belongs to this run, so it stays.
@@ -6577,6 +6657,7 @@ mod tests {
             started: RealProcs.start_marker(pid).expect("the process is alive"),
             build: build.into(),
             at: "2026-11-05T20:00:00Z".into(),
+            ..PidRecord::default()
         }
     }
 
@@ -6854,7 +6935,7 @@ mod tests {
                     .to_string(),
             )
         };
-        let error = guarded(root, &RealProcs, BUILD, &stale, || {
+        let error = guarded(root, &RealProcs, BUILD, &limits(5.0), &stale, || {
             drain(&stub, limits(5.0), &Quiet)
         })
         .unwrap_err()
@@ -6871,7 +6952,7 @@ mod tests {
         assert!(stop_file(root).exists(), "a refused start changes nothing");
 
         // The same start with a build that is not stale goes ahead.
-        guarded(root, &RealProcs, BUILD, &|| None, || {
+        guarded(root, &RealProcs, BUILD, &limits(5.0), &|| None, || {
             drain(&stub, limits(5.0), &Quiet)
         })
         .unwrap();
@@ -6889,7 +6970,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let run = |root: &Path, f: &mut dyn FnMut()| {
-            guarded(root, &RealProcs, BUILD, &|| None, || {
+            guarded(root, &RealProcs, BUILD, &limits(5.0), &|| None, || {
                 f();
                 Ok(())
             })
@@ -6967,6 +7048,55 @@ mod tests {
     }
 
     #[test]
+    fn pid_record_holds_the_limits_the_guard_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let given = Limits {
+            budget_usd: 12.5,
+            target_rating: 4,
+            max_jobs: 7,
+        };
+        let (guard, carried) =
+            PidGuard::acquire(root, &RealProcs, std::process::id(), BUILD, &given).unwrap();
+        assert!(!carried);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(pid_file(root)).unwrap()).unwrap();
+        assert_eq!(raw["budget_usd"], 12.5, "{raw}");
+        assert_eq!(raw["target_rating"], 4, "{raw}");
+        assert_eq!(raw["max_jobs"], 7, "{raw}");
+        let DrainState::Running(record) = drain_state(root, &RealProcs) else {
+            panic!("this process is the drain");
+        };
+        assert_eq!(record.limits(), Some(given));
+        drop(guard);
+        assert!(!pid_file(root).exists());
+    }
+
+    #[test]
+    fn pid_record_from_an_old_file_is_dead_not_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // What an older build wrote: no limit fields.
+        std::fs::write(
+            pid_file(root),
+            r#"{"pid": 4000000000, "started": "gone", "build": "athena old", "at": "2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_state(root, &RealProcs),
+            DrainState::NotRunning(NotRunning::Dead(4_000_000_000))
+        );
+        let record = read_record(root).unwrap();
+        assert_eq!(record.limits(), None);
+        // A record with only some of the limits gives none of them.
+        let partial = PidRecord {
+            budget_usd: Some(3.0),
+            ..record
+        };
+        assert_eq!(partial.limits(), None);
+    }
+
+    #[test]
     fn refuse_start_refuses_a_stale_build_and_any_live_drain_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -7010,7 +7140,7 @@ mod tests {
             "{error}"
         );
         // The drain itself still takes that file over (its own rebuild).
-        guarded(root, &RealProcs, BUILD, &|| None, || Ok(())).unwrap();
+        guarded(root, &RealProcs, BUILD, &limits(5.0), &|| None, || Ok(())).unwrap();
 
         // A stale build is refused first, with the drain's own text, and nothing is written.
         std::fs::remove_file(pid_file(root)).ok();
@@ -7021,7 +7151,8 @@ mod tests {
             "refusing to start the drain, so nothing was dispatched: older than the landed code"
         );
         assert!(!pid_file(root).exists() && !stop_file(root).exists());
-        let guarded_error = guarded(root, &RealProcs, BUILD, &stale, || Ok(())).unwrap_err();
+        let guarded_error =
+            guarded(root, &RealProcs, BUILD, &limits(5.0), &stale, || Ok(())).unwrap_err();
         assert_eq!(guarded_error.to_string(), error.to_string());
     }
 

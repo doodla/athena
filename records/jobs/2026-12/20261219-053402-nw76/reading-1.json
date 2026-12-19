@@ -1,0 +1,151 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-053402-nw76",
+  "n": 1,
+  "at": "2026-12-19T08:33:04.611398633Z",
+  "invocation_seq": 1,
+  "base_commit": "f16fcb4bc8743da173c8d85c5a796358b837a54a",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Rebuild after every self-code landing so the drain never restarts stale",
+  "summary": "The drain restarted onto an installed binary older than the landed code, and its own start check then refused with \"stale build\". I read it as: check the installed build against the landed head before every continue or restart, rebuild when it is behind, and fix the landing path that skipped the rebuild. The audience is Sri, who runs long unattended queues.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require new tests plus cargo fmt, clippy and test passing."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix checks the installed build against HEAD before continuing, not only the one landing path that failed."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Tests drive the drain loop with stubbed Steps and fail without the fix."
+    },
+    {
+      "id": "thrash-stop",
+      "how": "A bounded rebuild retry that ends in RebuildFailed."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri's unattended queue (`athena drain`) must never end on 'stale build: run ./setup.sh' after a landing that changed Athena's own code. The queue itself, and the verifier who runs cargo test, are the judges.",
+    "Code survey: I read crates/athena-cli/src/drain.rs and crates/athena-core/src/status.rs. In drain.rs, `Worker::land` (about line 2137) sets `rebuild_due |= touches_build(&changed)`. `rebuild_if_due` (about 3206) runs `Steps::rebuild`, which runs setup.sh. It is called only from `finish` on `ItemEnd::Landed` (about 3235). The pass report turns a stored `Stop::Rebuilt` into a `Restart` (about 3872). `follow_restart` (about 3944) prints 'continuing with the new build' and re-execs. `refuse_start` (about 4663) and `stale_build_line` in status.rs refuse a start whose installed build is behind HEAD for BUILD_PATHS. The existing `Lifecycle::installed_stale` and `RealLifecycle` read the installed binary's `--version` commit. I did not find the exact path that skipped the rebuild, so the producer must reproduce it first.",
+    "Root-cause reading: the rebuild is driven by a per-landing flag (`rebuild_due`) and only at `finish`. Nothing compares the installed build with the landed head before the re-exec. The fix is a direct check at the point of continuing: before `follow_restart` re-execs, and before a pass ends, compare the installed build with HEAD (`stale_build_line`). If it is behind, rebuild first, retry a bounded number of times, and on repeated failure stop with the existing `Stop::RebuildFailed` and its build output, not a stale restart. Per thrash-stop, one retry at most. The producer should also fix any landing path found to skip the flag, such as a sweep landing or a landing whose `changed` list misses build paths.",
+    "Existing code: extend `drain::rebuild_if_due`, `follow_restart`, `Steps::rebuild`, `Lifecycle::installed_stale` and `athena_core::status::{BUILD_PATHS, touches_build, stale_build_line}`. Do not add a parallel staleness rule.",
+    "Field meaning: `Stop::Rebuilt`, `Stop::RebuildFailed`, and `Report::restart` are reused with their documented meanings in drain.rs: a rebuild installed a new build and the run carries on, or the rebuild failed and the run ends with the build output. No new record or config key is added.",
+    "Environment: none. No CI, push or PR is touched. The tests use the stub `Steps` in crates/athena-cli/tests/drain.rs and the unit tests in drain.rs. No records are added, so the records allow-list is unaffected.",
+    "This is a bug fix that makes the drain refuse fewer runs, not more. The start check itself is unchanged, so no refusal-rate criterion applies.",
+    "Defaults applied: tested (cargo test, clippy and fmt pass), outcome-check, and the changelog entry. The change is recorded in a new appended docs/decisions.md decision with a Provenance bullet."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs scripts a drain in which a landing changes a path under crates/ and the installed build is still behind HEAD when the pass ends in `Stop::Rebuilt`. The scripted rebuild runs before the restart, and the restarted run never meets the stale-build refusal. It fails on the old code. Run `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test covers a run with several landings in one pass: one code landing, then another code landing after the first rebuild. The run rebuilds again, so the build installed at restart matches the last landed head. Also covered: a sweep landing of an unmerged job that changes BUILD_PATHS. Run `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows that when the rebuild still leaves the installed build stale, or fails, the run ends with `Stop::RebuildFailed` and the build output and does not re-exec. The rebuild is tried at most twice. Run `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "In crates/athena-cli/src/drain.rs the staleness check before a restart reuses `Steps`/`Lifecycle` and `athena_core::status::stale_build_line`. A Grep shows no second copy of the BUILD_PATHS list or of the stale-build text.",
+      "kind": "content"
+    },
+    {
+      "text": "A new decision is appended to docs/decisions.md with a Provenance bullet, and CHANGELOG.md has an entry. The existing entries are untouched. The module doc in drain.rs (the 'Athena rebuilds itself after landing its own code' bullet) states the new guarantee.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree, as Athena's recorded checks on the same candidate show.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Changing the start check or the text of the stale-build refusal.",
+    "Changing BUILD_PATHS or the CI athena-bin cache key.",
+    "Changing setup.sh, athena.toml or defaults.toml.",
+    "Editing any existing entry in docs/decisions.md or anything under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.0,
+        "p90": 11.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 7500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6877897990726429,
+      "p_user_intervenes": 0.09113573407202216,
+      "cost_usd": {
+        "p10": 0.5591729794694095,
+        "p50": 1.6272965,
+        "p90": 7.619508547464745
+      },
+      "wall_time_s": {
+        "p10": 614.3319181962017,
+        "p50": 2314.132037108916,
+        "p90": 5137.424311059108
+      }
+    }
+  },
+  "departures": "drain.rs is a very large file (over 9000 lines of tests included) and the exact cause of the skipped rebuild is not pinned down. I expect higher cost and lower verification odds than the reference.",
+  "urgent_reason": "It cuts a failed run: the queue stopped itself with $50.94 unspent and exit code 1, which wastes the run and forces a manual restart.",
+  "hard_reason": "It changes the drain's run pipeline: when it rebuilds, restarts and stops, and the start check that can refuse a run.",
+  "producer_effort": "high"
+}
