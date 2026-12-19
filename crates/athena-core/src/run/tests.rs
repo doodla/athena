@@ -309,7 +309,9 @@ mod produce_and_verify_order_tests {
     fn repo_with_config_and_models(models_lines: &str, extra: &str) -> tempfile::TempDir {
         // Without `[job_plan]` (a job with no planning round) and without a pinned repository, unless
         // `extra` adds them.
-        let raw = include_str!("../../../../athena.toml");
+        // The numeric caps are pinned at their values before D210: the tests below carry hand-calculated
+        // figures (a $47.00 reserve, 76 CI polls) that the loosened shipped caps would change.
+        let raw = crate::test_support::with_pinned_caps(include_str!("../../../../athena.toml"));
         let mut in_job_plan = false;
         let config: String = raw
             .split_inclusive('\n')

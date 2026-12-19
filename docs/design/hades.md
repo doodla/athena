@@ -216,10 +216,11 @@ One record of level urgent on the Hades job orders it ahead.
 Each job is one producer run: a focused change of a few files with a test. All are not queued. Order is by
 dependency.
 
-1. **Gate list report.** A function that lists every check, admission rule and reading rule by name with its
-   `ends` and `disagreements` (extends `crates/athena-core/src/gate_counts.rs`). Check: a test over a fixture where
-   one gate never ended a job, one ended jobs and was overruled, and one ended the same jobs as another; the report
-   names each in its own group.
+1. **Gate list report. Built** (D209). A function, `gate_list` in `crates/athena-core/src/gate_counts.rs`, that
+   lists every check, admission rule and reading rule by name with its `ends` and `disagreements`, and for a reading
+   rule its refusals counted from `reading_attempt.refusal` over all recorded reader invocations. A gate whose records
+   are not read is `not measured`, never `never fired`. Check: a test over a fixture where one gate never ended a job,
+   one ended jobs and was overruled, and one ended the same jobs as another; the report names each in its own group.
 2. **Unowned check finder.** Compares the check config with the `mechanism` and `owner` fields of
    `docs/spec.toml`. Check: a fixture check named in no requirement is listed; a named one is not.
 3. **Stuck-work finder.** Lists lines with two failed attempts and no introspection cause, requests from
@@ -242,6 +243,6 @@ deletes nothing, and job 10 is budget enforcement only.
 
 ## 12. Not done
 
-No code, no refusal rule, no queue change, and no cut is made. Expected 0% of newly refused readings. Whether each
+Only build plan job 1 is built (the gate list report, which reads records and changes none); no refusal rule, no queue change, and no cut is made. Expected 0% of newly refused readings. Whether each
 cut will work is not measured; the checks above are what a later job measures. The disk-test flakiness seen in an
 earlier run of this change is out of scope, and so is any baseline-rerun mechanism.

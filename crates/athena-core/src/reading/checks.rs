@@ -503,6 +503,31 @@ pub fn check_reading_acceptance(
     }
 }
 
+/// The rule name recorded when a reading's forecast does not fit the job deadlines. It is raised while the
+/// reading is built, not in [`refusing_check`].
+pub const READING_SIZE_RULE: &str = "check_reading_size";
+
+/// Every reading rule's name as the reader invocation records it in `reading_attempt.refusal.rule`: the
+/// steps of [`refusing_check`] in order, then [`READING_SIZE_RULE`]. The gate report (`crate::gate_counts`)
+/// lists these. A test there fails when a `step!` line of [`refusing_check`] is missing from this list.
+pub const READING_RULES: [&str; 15] = [
+    "check_prior_result_and_scope",
+    "check_criteria_evidence",
+    "check_code_survey",
+    "check_history_fixture",
+    "check_records_measure",
+    "check_timing_claim",
+    "check_design_existing_code",
+    "check_governance_coverage",
+    "check_outcome_state",
+    "check_environment_reach",
+    "check_defined_terms",
+    "check_scope_limit",
+    "check_boundary_and_repo_files",
+    "check_reading_references",
+    READING_SIZE_RULE,
+];
+
 /// Runs the checks of [`check_reading_acceptance`], in its order, and returns the name of the first one that
 /// refuses together with its error; `None` when the reading is accepted.
 ///

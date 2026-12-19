@@ -9952,8 +9952,8 @@ mod parallel {
 
     #[test]
     fn a_refused_reading_beside_a_running_job_does_not_end_the_run_as_budget_spent() {
-        // The live caps (athena.toml: read 2.00, run 50.00; rating 5.00) against a $100 budget with two
-        // workers. `stale`'s reading is refused each time; `ok` is a good item. While one worker reads
+        // This fixture sets its own caps (read 2.00, run 50.00; rating 5.00), not the shipped ones, against
+        // a $100 budget with two workers. `stale`'s reading is refused each time; `ok` is a good item. While one worker reads
         // `stale` it holds 52, so the other cannot start `ok` beside it (104 > 100) yet, though $1 is spent.
         // It must wait, not end the run; `stale` is passed over and `ok` is read and run.
         let steps = Priced {

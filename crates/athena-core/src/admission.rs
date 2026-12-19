@@ -32,6 +32,50 @@ use athena_git::Git;
 use athena_git::attrs::{PathClass, classification_changes, classify};
 use std::collections::BTreeSet;
 
+/// Declares the rule names a candidate's policy violations carry, each as a constant, and
+/// [`ADMISSION_RULES`], the list of all of them. The names live here once: the code that records a violation
+/// and the gate report (`crate::gate_counts`) both read these constants, so the report cannot list a name the
+/// code does not use. The three capability rules are declared here and used by the capability crates, which
+/// depend on this crate.
+macro_rules! admission_rules {
+    ($($(#[$meta:meta])* $id:ident = $name:expr;)*) => {
+        $($(#[$meta])* pub const $id: &str = $name;)*
+        /// Every rule that can refuse a candidate, from the core's admission and from the capabilities.
+        pub const ADMISSION_RULES: &[&str] = &[$($id),*];
+    };
+}
+
+admission_rules! {
+    /// A secret was found in the change.
+    RULE_SECRET = "secret";
+    /// A path under `records/`.
+    RULE_RECORDS = "records";
+    /// A path marked `athena-exclude`.
+    RULE_OWNER_PRIVATE = "owner-private";
+    /// A path marked `athena-readonly`.
+    RULE_OWNER_MAINTAINED = "owner-maintained";
+    /// A submodule or gitlink.
+    RULE_GITLINK = "gitlink";
+    /// A file over the size limit.
+    RULE_SIZE = "size";
+    /// An added line with personal data.
+    RULE_PERSONAL_DATA = "personal-data";
+    /// A change to how a path is classified.
+    RULE_CLASSIFICATION = "classification";
+    /// A configuration file that does not parse.
+    RULE_CONFIGURATION = "configuration";
+    /// A governance file changed without being listed.
+    RULE_GOVERNANCE = "governance";
+    /// A change with no changelog entry where one is required.
+    RULE_CHANGELOG = "changelog";
+    /// Build output in the change (the `change` and `study` capabilities).
+    RULE_BUILD_OUTPUT = "build-output";
+    /// A study job changed a path outside its directory (the `study` capability).
+    RULE_STUDY_OUTSIDE_DIRECTORY = "study-outside-directory";
+    /// A study job changed more than one study directory (the `study` capability).
+    RULE_STUDY_ONE_DIRECTORY = "study-one-directory";
+}
+
 /// Root files that govern how Athena works in this repository.
 const ROOT_GOVERNANCE: [&str; 4] = [
     "athena.toml",
@@ -797,7 +841,7 @@ pub fn admit(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolation>> {
         input.candidate,
     )? {
         violations.push(violation(
-            "secret",
+            RULE_SECRET,
             finding.path.as_deref(),
             finding.detail.clone(),
         ));
@@ -840,17 +884,17 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
         let path = change.path.as_str();
         match classes.get(path).copied().unwrap_or(PathClass::Governed) {
             PathClass::Records => violations.push(violation(
-                "records",
+                RULE_RECORDS,
                 Some(path),
                 format!("{path} is under records/, which only Athena writes"),
             )),
             PathClass::Excluded => violations.push(violation(
-                "owner-private",
+                RULE_OWNER_PRIVATE,
                 Some(path),
                 format!("{path} is private to the repository owner"),
             )),
             PathClass::Readonly => violations.push(violation(
-                "owner-maintained",
+                RULE_OWNER_MAINTAINED,
                 Some(path),
                 format!("{path} is the owner's own document; no job may change it"),
             )),
@@ -858,14 +902,14 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
         }
         if change.mode == "160000" {
             violations.push(violation(
-                "gitlink",
+                RULE_GITLINK,
                 Some(path),
                 format!("{path} is a submodule or gitlink"),
             ));
         }
         if change.size > input.max_file_bytes {
             violations.push(violation(
-                "size",
+                RULE_SIZE,
                 Some(path),
                 format!(
                     "{path} is {} bytes, over the limit of {}",
@@ -881,7 +925,7 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
         if !disallowed_emails(&line, input.personal_data).is_empty() && flagged.insert(path.clone())
         {
             violations.push(violation(
-                "personal-data",
+                RULE_PERSONAL_DATA,
                 Some(&path),
                 format!("{path} adds an email address outside the allow-list"),
             ));
@@ -899,7 +943,7 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
     let moved = classification_changes(git, input.base, input.candidate, &all)?;
     if !moved.is_empty() {
         violations.push(violation(
-            "classification",
+            RULE_CLASSIFICATION,
             moved.first().map(String::as_str),
             format!("the candidate changes how {} path(s) are classified (athena-* declarations), starting with {}", moved.len(), moved[0]),
         ));
@@ -944,14 +988,14 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
         };
         if let Some(problem) = problem {
             violations.push(violation(
-                "configuration",
+                RULE_CONFIGURATION,
                 Some(path),
                 format!("{path} does not parse: {problem}. Repair it: remove or correct the offending field so the file parses"),
             ));
         }
         if let Some(problem) = budget_problem {
             violations.push(violation(
-                "configuration",
+                RULE_CONFIGURATION,
                 Some(path),
                 format!("{path} job_usd is below the configured stage caps: {problem}"),
             ));
@@ -979,7 +1023,7 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
         };
         if governance && !governance_change_is_listed(input.reading, path) {
             violations.push(violation(
-                "governance",
+                RULE_GOVERNANCE,
                 Some(path),
                 format!(
                     "{path} is a governance file{}; a job may change it only when the accepted reading lists it as a deliverable and names it in an acceptance criterion",
@@ -994,7 +1038,7 @@ fn admit_without_secrets(input: &AdmissionInput<'_>) -> Result<Vec<PolicyViolati
     // only at the final verdict. This is the first code that holds the reading and the change list together.
     if changelog_required(git, input.base, input.reading, &paths)? {
         violations.push(violation(
-            "changelog",
+            RULE_CHANGELOG,
             Some("CHANGELOG.md"),
             "CHANGELOG.md is a deliverable of this change reading (the changelog default applies) but the candidate does not change it; add the entry".into(),
         ));
@@ -2016,8 +2060,10 @@ mod tests {
 
     #[test]
     fn a_job_usd_below_the_stage_caps_is_a_configuration_violation() {
-        let text = BASE_CONFIG.replace("job_usd = 50.00", "job_usd = 46.00");
-        assert_ne!(text, BASE_CONFIG, "athena.toml sets job_usd = 50.00");
+        // The shipped caps are pinned at their values before D210 (reserve 47.00), so the figures hold.
+        let pinned = crate::test_support::with_pinned_caps(BASE_CONFIG);
+        let text = pinned.replace("job_usd = 50.00", "job_usd = 46.00");
+        assert_ne!(text, pinned, "the pinned athena.toml sets job_usd = 50.00");
         let found = configuration(admit_files(&[("athena.toml", &text)]));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].path.as_deref(), Some("athena.toml"));
@@ -2027,7 +2073,7 @@ mod tests {
         assert!(detail.contains("raise job_usd or lower a cap"), "{detail}");
         assert!(!detail.contains("does not parse"), "{detail}");
         // The shipped budget, and the same file edited, are not refused.
-        let edited = format!("# edited\n{BASE_CONFIG}");
+        let edited = format!("# edited\n{pinned}");
         assert!(configuration(admit_files(&[("athena.toml", &edited)])).is_empty());
     }
 
