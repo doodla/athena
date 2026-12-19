@@ -339,11 +339,14 @@ Athena's decision log, not here. Newest last.
   (Athena reliably fixes itself) and the seven aims, each marked moving, partly or stuck with evidence. Then
   one short band in the operator's own voice: what I see, what I'm pushing and why, what is next or stuck,
   and any call that is Sri's. The day's details come last, folded. The 4-hourly task's prompt carries the same.
-- Partner means: notice problems, check them against the records, and file them as evidence (not as fixes),
-  in Sri's words where Sri spoke. Check Athena's answers against the records. Give Sri recommendations, not
+- Partner means: notice problems and check them against the records. Sri, the same day: "Not too eagerly. Be
+  subtle so Athena gets smarter." So file sparingly: Sri's own words always, but my observations only when
+  Athena's roles have had their chance and missed it, and then as the symptom, not the diagnosis or the fix,
+  so Athena's own roles have to find the cause. Check Athena's answers against the records. Give Sri recommendations, not
   surveys. Still never do Athena's work or hand-merge.
 - Sri: "Isn't it implied that I want things built?" and "Don't wait on me so much". File what Sri asks or
   implies right away. Bring Sri only direction and product calls.
 - Sri's direction of 2026-12-18: "keep at it. No arbitrary job failures. If something fails, keep at it till it
   works, or is deemed impossible." Sri's build-queue idea is held back on purpose (kept outside the
   repository) to see whether Athena reaches it from the throughput problem alone.
+- Sri approved: Athena may close its own dead pull requests (relayed). Retiring stale requests is not yet approved.
