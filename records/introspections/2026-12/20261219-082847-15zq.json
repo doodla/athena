@@ -1,0 +1,44 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261219-082847-15zq",
+  "at": "2026-12-19T08:28:47.887448212Z",
+  "trigger": "rejection",
+  "job": "20261219-053410-76mq",
+  "intervention": null,
+  "class_of_work": "config",
+  "category": "rejected",
+  "what_happened": "The retry of the job to loosen Athena's numeric caps was rejected. One of six acceptance criteria was unmet: cargo test --locked must pass on the final tree, as recorded by Athena's test check. That criterion covers the budget-sum tests, the drain tests with pinned caps and the disk test dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free. The producer marked it met. It ran the full suite and the disk tests on their own, and both passed. The verifier found one major finding: the build-folder test is still flaky (disk.rs:1405), and it traced the cause to Slot having no Drop (slots.rs:74-79). The retry could therefore fail the same way the original job did. No failed check is listed in the event, only the unmet criterion and the finding.",
+  "failure_class": "20261017-075355-rwrh",
+  "new_class": false,
+  "earlier_cases": [
+    "20261218-215631-1yzg"
+  ],
+  "decisions_matched": [],
+  "cause": "Athena has a flaky test in the build-folder and slot code, and the job rejected on it is a config job that does not touch that code. The test passes in the producer's run and fails in the recorded check. This time the verifier names a likely root cause: Slot has no Drop, so the slot is not released reliably. Nothing separates a known flaky or pre-existing test failure from a failure the job caused, and no baseline or repeat run of the test on main exists. The first attempt hit the same test at the same line, and the retry did not address it. The job is gated on a flake it cannot fix inside its allowed scope.",
+  "other_causes": [
+    "The retry kept the original cap-only scope and did not carry the earlier failure's diagnosis, so it could not fix the flaky test.",
+    "The producer's passing run and the recorded check's failing run disagree, and nothing reconciles them."
+  ],
+  "open_hypotheses": [
+    "Whether the flake comes from Slot having no Drop, as the verifier states, or from order, timing or host disk state.",
+    "Whether the failure in this retry's recorded check was the same assertion at disk.rs:1405. The event gives only the verifier's finding, not the check output."
+  ],
+  "contradictions": [
+    "The producer ran the full suite and the disk tests on the final tree and both passed, which points against the job causing a failure.",
+    "The failing test is in disk and slot code, which a cap-only config edit should not touch."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Fix the flaky test at its root before any job relies on the full test gate. Give Slot a Drop that releases it, then show the disk test is stable over many repeated runs. Also add a baseline step to the test gate. When the only failing test also fails on unchanged main, or flakes on repeat, the gate should record that and not count it against a job that did not touch that code. That would prevent the whole class, in which an unrelated or flaky failure rejects a job with every criterion unjudged. I do not recommend relax or remove for the test gate. It has 0 disagreements in 51 ends, so the data does not show it is wrong.",
+  "proposed_request": "Fix the flaky build-folder test so that cargo test --locked passes reliably. The test is disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free (assertion at crates/athena-core/src/disk.rs:1405). The verifier traced the flake to crates/athena-core/src/slots.rs:74-79, where Slot has no Drop. Outcome: the slot is released reliably when the build folder is dropped, whether the folder is dropped normally or the holder exits early. First show the root cause by reproducing the flake, for example by running the test repeatedly and in parallel with the other disk tests and recording failure counts before and after the change. Acceptance: (1) the disk tests pass in at least 50 repeated runs with no failure, shown by ran-command evidence; (2) cargo test --locked passes on the final tree; (3) CHANGELOG.md has an entry; (4) only slots.rs, disk.rs and their tests change. After this lands, re-queue the cap-loosening job (raise Athena's cost and wait caps, keeping each job budget at or above the sum of its stage caps) as a config-only change.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1499924,
+    "input_tokens": 2,
+    "output_tokens": 1647
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
