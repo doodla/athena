@@ -448,8 +448,9 @@ pub fn queued_work(records: &Records) -> Vec<QueuedWork> {
 
 /// The requests of the drained channels that are set aside as needing rewording, oldest first, ties by job id,
 /// each with its reason ([`crate::reading::set_aside_reason`]): no stored reading, and the last two reads
-/// refused by the same reading rule. [`queued_work`] still lists them; the drain does not read them again
-/// until a person closes one and asks again with the request reworded.
+/// refused by the same reading rule. [`queued_work`] still lists them until the drain closes each one as deemed
+/// impossible as worded ([`crate::Athena::deem_impossible`]); the drain does not read them again, and a person
+/// asks again with the request reworded.
 pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)> {
     let mut found: Vec<(Timestamp, JobId, String)> = records
         .jobs
@@ -3279,7 +3280,8 @@ mod tests {
         let ids: Vec<&str> = set_aside.iter().map(|(j, _)| j.as_str()).collect();
         assert_eq!(ids, ["20261001-000002-aaaa", "20261001-000003-aaaa"]);
         assert!(
-            set_aside[0].1.starts_with("needs rewording:"),
+            set_aside[0].1.starts_with("needs rewording:")
+                && set_aside[0].1.contains("deemed impossible as worded"),
             "{}",
             set_aside[0].1
         );

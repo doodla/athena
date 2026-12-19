@@ -113,7 +113,8 @@ pub struct JobLine {
     /// Why the drain no longer reads this request: "needs rewording: its last two reads were refused by reading
     /// rule ...", for a proposed request whose last two reads were refused by the same rule
     /// ([`crate::reading::set_aside_reason`]); absent otherwise. This is not [`JobLine::hold`], the disk-space
-    /// hold: a set-aside request is not run until it is closed and asked again with its words changed.
+    /// hold: the drain closes a set-aside request as deemed impossible as worded, and it is run only when asked
+    /// again with its words changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set_aside: Option<String>,
     /// "worker ended, exit code 1: error: ... (log PATH)" for a proposed or queued job that no process holds and
@@ -1203,12 +1204,28 @@ impl Athena {
     /// The next-step lines for the open jobs, one per job that has a next step, in the order of `open`.
     fn open_job_next_lines(&self, records: &Records, open: &[JobLine]) -> Vec<String> {
         let mut next = Vec::new();
+        // A queued or proposed request on a line that has two or more attempts that did not land shows where the
+        // line stands: its next retry, or why the drain will close it. Derived from the records, as the drain does.
+        let waiting: Vec<String> = open
+            .iter()
+            .filter(|l| matches!(l.state.as_str(), "queued" | "proposed"))
+            .map(|l| l.id.clone())
+            .collect();
+        let holds: std::collections::HashMap<String, String> = self
+            .line_holds(records, &waiting)
+            .into_iter()
+            .map(|(job, hold)| (job, self.hold_note(&hold, &[])))
+            .collect();
+        let with_hold = |id: &str, text: String| match holds.get(id) {
+            Some(note) => format!("{text} · {note}"),
+            None => text,
+        };
         for line in open {
             let id = &line.id;
             match line.state.as_str() {
-                "queued" => next.push(format!("athena go {id}   # reads it first, then asks to run it · or: athena close {id} --why \"...\"")),
-                "proposed" if line.set_aside.is_some() => next.push(format!("athena close {id} --why \"needs rewording\"   # then ask again with the request reworded · or: athena go {id}   # reads it again")),
-                "proposed" => next.push(format!("athena go {id}   # or: athena correct {id} \"<line>\" · athena close {id} --why \"...\"")),
+                "queued" => next.push(with_hold(id, format!("athena go {id}   # reads it first, then asks to run it · or: athena close {id} --why \"...\""))),
+                "proposed" if line.set_aside.is_some() => next.push(format!("the next drain closes {id} as deemed impossible as worded   # ask again with the request reworded · or: athena go {id}   # reads it again")),
+                "proposed" => next.push(with_hold(id, format!("athena go {id}   # or: athena correct {id} \"<line>\" · athena close {id} --why \"...\""))),
                 "declined" => next.push(format!("athena correct {id} \"<line>\"   # or: athena close {id} --why \"...\"")),
                 "interrupted" => match &line.retried_as {
                     Some(new) => {

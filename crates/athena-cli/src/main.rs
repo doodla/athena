@@ -308,10 +308,17 @@ so a run is not seen to end here
   reinstall needed  a job landed and its athena.toml needs a newer Athena than the one running (a new key, for \
 instance); the job is landed and not a failure; reinstall Athena (./setup.sh) and run the drain again
 
-A line of work with two attempts that did not land (rejected, failed, or verified but its pull request was not \
-merged) and none accepted is held, awaiting diagnosis: the drain does not retry it, passes its items over and \
-goes on. The diagnosis job is not built yet. The hold is not a file; it lifts when a pull request lands or the \
-request words change.
+A line of work that keeps failing is retried, then closed with a recorded reason. A line with two or three \
+attempts that did not land (rejected or failed) and none accepted is retried with the diagnosis of those attempts: \
+the item's request \"try again on <job>\" is queued (the report names it and which attempt it is), and the next \
+wave of the drain, or the next drain when this one ends first, runs it. After 4 attempts that did not land the \
+drain closes the line's requests as deemed impossible, with the reason and the diagnosis recorded in the outcome \
+(`athena close` is the mechanism); to try again anyway, ask it again and run `athena go <new job>`, which does \
+not ask the limit, or reword it. A request whose last two readings were refused by one reading rule is closed \
+the same way, as deemed impossible as worded; ask it again with the words changed. A line whose verified job \
+has an open pull request is not retried, because that would open a competing one: it waits for the landing \
+sweep, and the report names the pull request and how long it has waited. Nothing is stored for the count; it is \
+read from the records each time. `athena plan` writes nothing.
 
 Order: planning comes first. Every open request is fleshed out (goal, requirements-ladder rung, acceptance, \
 open questions, dependencies, the paths it touches) and all of them are planned together. Drain works the \
