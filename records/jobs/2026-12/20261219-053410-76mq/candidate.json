@@ -1,0 +1,181 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261219-053410-76mq",
+  "base_commit": "fbc32b96d9f12d04b3b978a479befa407a2b0a6d",
+  "base_fingerprint": "sha256:7c9bd9057d04c417a479c14b1bf744596325e2be59c4c28fa18c85df67ca797c",
+  "previous_job": "20261219-041740-t1ft",
+  "candidate_commit": "722a8584322c8902b8623efd0dbfc1e5af66aacf",
+  "candidate_tree": "bb5c1b16ee7bcd107462979d55f800e6313135bf",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 599552
+    },
+    {
+      "path": "athena.toml",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 13243
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 30560
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 466269
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 70586
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 90479
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 448718
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 561141
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 89360
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 39874
+    },
+    {
+      "path": "crates/athena-data/src/config.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 82668
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 582917
+    }
+  ],
+  "fingerprint": "sha256:7d52e116563a320f0dc65f9684150734da82fa3564720123900cf5adb1c51cd3",
+  "violations": [],
+  "producer_report": {
+    "summary": "I raised the nine caps in athena.toml and backed out the production change in slots.rs that the send-back flagged. The full workspace test run passes, as do clippy and fmt. The build-folder test passes alone and in the full athena-core lib suite.\n\n- **Caps:** reader_usd 20, producer_usd 100, verifier_usd 50, planner_usd 30, critic_usd 30, max_readings 50, max_rounds 50, ci_wait_s 15000. job_usd is 3200, above the 3170 reserve the config check requires. check_timeout_s stays 14400.\n- **Test pins:** tests with hand-calculated figures keep the old numbers through `with_pinned_caps` in test_support.rs. A private copy of it sits in the config.rs tests. A test in each place compares the nine pinned lines with the same literal.\n- **Records:** D210 is appended to docs/decisions.md with a Provenance bullet. A bullet is added to CHANGELOG.md. D210 covers the reserve effect on `Budget::fits` and `pick_ahead`, the verifier_usd side effect and the compiled-in copy of athena.toml.\n- **Send-back:** an earlier round had added an `impl Drop for Slot` and a test in slots.rs. That is a production path outside the allowed files, so I removed both and slots.rs matches the base. disk.rs is also unchanged.\n- **Build-folder test:** it is not fixed here. D210 and the CHANGELOG name the likely cause: a child process's copy of the slot's lock keeps the slot held after the drop. They propose the `Drop for Slot` fix with `File::unlock` for a follow-up job, since this job may not add a production path. The cause is likely but not proved. The test can still flake until that lands.",
+    "files": [
+      "athena.toml",
+      "CHANGELOG.md",
+      "docs/decisions.md",
+      "crates/athena-data/src/config.rs",
+      "crates/athena-core/src/test_support.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "crates/athena-core/src/run_pin_tests.rs",
+      "crates/athena-core/src/admission.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-cli/tests/common/mod.rs",
+      "crates/athena-cli/tests/job_plan.rs",
+      "crates/athena-cli/tests/drain.rs"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean"
+      },
+      {
+        "command": "cargo test --locked -q --no-fail-fast",
+        "result": "pass",
+        "note": "whole workspace, every target ok, including athena-core lib (1663 passed, 1 ignored) and disk::tests"
+      },
+      {
+        "command": "cargo test --locked -p athena-core --lib disk::tests",
+        "result": "pass",
+        "note": "37 passed, including the build-folder test"
+      },
+      {
+        "command": "cargo test --locked -q -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test --locked -q -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "git diff athena.toml shows reader_usd, producer_usd, verifier_usd, planner_usd, critic_usd, max_readings, max_rounds and ci_wait_s each at least 10 times the old values (2, 10, 5, 3, 3, 5, 5, 1500). job_usd is at least the admission reserve for the new caps. The comments say the limits are loosened so durations and costs can be observed and tuned later.",
+        "status": "met",
+        "evidence": "git diff athena.toml: reader_usd 20.00, producer_usd 100.00, verifier_usd 50.00, planner_usd 30.00, critic_usd 30.00, max_readings 50, max_rounds 50, ci_wait_s 15000, job_usd 3200.00 (reserve 20+50x60+100+50=3170). Comments above [budget] and [job_plan] were rewritten to say the limits are loosened for measurement and tuning. check_timeout_s is not in the diff. Config budget tests pass in the full cargo test --locked run."
+      },
+      {
+        "criterion": "git diff shows a new appended docs/decisions.md entry with a Provenance bullet. It says how the user can tell it worked: jobs that previously ended on a cost cap, round cap or CI-wait expiry now run on, and per-job duration and cost in records are the data for tuning. It names check_timeout_s as kept (or changed). No existing decisions entry or records/ file is edited. CHANGELOG.md has a new entry.",
+        "status": "met",
+        "evidence": "git diff docs/decisions.md is additions only after D209: new D210 with a Provenance bullet holding the how-to-tell-it-worked sentence, and the Decision bullet says check_timeout_s is kept at 14400. CHANGELOG.md has one new bullet at the top of [Unreleased] / Added. No records/ path in the diff. cargo test -p athena-cli --test mirrors passes (4) and cargo test -p xtask --test policy passes (22)."
+      },
+      {
+        "criterion": "No new config keys or production code paths are added. Changes outside athena.toml, CHANGELOG.md and docs/decisions.md are limited to test pins and test support (the listed test files), config.rs tests and, only if the build-folder test proves flaky, the fix in crates/athena-core/src/disk.rs.",
+        "status": "met",
+        "evidence": "Fixed after the send-back: a stray production change in crates/athena-core/src/slots.rs (an impl Drop for Slot and its test) was removed, so slots.rs is back to the base. git diff --stat now lists only athena.toml, CHANGELOG.md, docs/decisions.md and the listed test files: cli tests common/mod.rs, drain.rs, job_plan.rs, core test_support.rs, run/tests.rs, run_pin_tests.rs, and admission.rs, reading.rs and config.rs, whose hunks are tests only (pin helper, shipped-value tests, pinned-lines tests). No Config field is added, and neither disk.rs nor slots.rs appears in the diff. The Drop-for-Slot fix is proposed in D210 for a follow-up job instead."
+      },
+      {
+        "criterion": "cargo test --locked passes on the final tree, recorded by Athena's test check. This covers the config budget-sum tests, the admission and drain tests with pinned caps, and disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free. The test also passes when run on its own (cargo test --locked -p athena-core --lib disk::tests).",
+        "status": "met",
+        "evidence": "Ran on the final tree: cargo test --locked -q --no-fail-fast, every target ok (athena-core lib 1663 passed, 1 ignored; athena-cli drain, job_plan and lifecycle ok). cargo test --locked -p athena-core --lib disk::tests printed 37 passed, including dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free. Athena's own recorded test check is the verdict."
+      },
+      {
+        "criterion": "cargo clippy --all-targets --locked -- -D warnings is clean, and cargo fmt --all --check passes, on the final tree.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran both on the final tree: clippy finished clean and fmt --check printed nothing."
+      },
+      {
+        "criterion": "If disk.rs changes, the decisions entry or CHANGELOG names the root cause of the build-folder test's failure (for example shared state or timing). The fix is in the cause, not by loosening the assertion.",
+        "status": "met",
+        "evidence": "disk.rs does not change (absent from git diff --stat), so the condition does not apply. D210's Provenance bullet and the CHANGELOG bullet still name the likely root cause (a forked child's copy of the slot's lock file description keeps the lock after the drop; Slot has no Drop) and propose the fix impl Drop for Slot calling File::unlock for a follow-up job. The assertion is untouched and still immediate."
+      }
+    ],
+    "open_issues": [
+      "The build-folder test can still flake until a follow-up job adds impl Drop for Slot calling File::unlock in crates/athena-core/src/slots.rs. D210 proposes it, and the user should decide whether to schedule that job. A rerun is the remedy meanwhile.",
+      "The cause is likely but not proved. Earlier failures in this job were seen with a different tree, and the first job's log was not available."
+    ],
+    "mistakes": [
+      "An earlier round of this job added impl Drop for Slot and a test in slots.rs. That is a production code path outside the allowed files and broke criterion 3. It is now removed and slots.rs is back to the base. D210 and the CHANGELOG now propose the fix for a follow-up job instead."
+    ],
+    "learnings": [
+      "Bash in this environment rejects pipes, loops and redirects, so each cargo run is one plain command.",
+      "git checkout is denied, so reverting a file means editing it back by hand.",
+      "The build-folder test passed alone and in the full athena-core lib suite on the final tree. Earlier in this job it failed in 2 of 3 runs while an impl Drop for Slot was not yet in place. That is consistent with a forked child's copy of the lock keeping the slot held, but it was not shown directly."
+    ],
+    "desires": [
+      "A way to read cargo output files or pipe to a filter, to count flake rates over many runs of the disk tests."
+    ]
+  }
+}
