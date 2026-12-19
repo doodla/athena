@@ -2096,10 +2096,14 @@ pub fn drain_status(state: &crate::drain::DrainState, stop_asked: bool) -> Strin
 
 /// The line printed when no drain runs and jobs were left interrupted, as after a reclaimed container or a
 /// launcher that ended the drain: it says the work was cut off, names each job, and names the way to resume.
-/// `None` while a drain runs or when `jobs` (job id, title) is empty.
+/// `None` while a drain runs or when `jobs` (job id, title) is empty. `recorded` is the limits the dead drain's
+/// pid record holds (`None` for a record written before they were kept, or no record), and `context` says who
+/// reads the notice.
 pub fn dead_drain_notice(
     state: &crate::drain::DrainState,
     jobs: &[(String, String)],
+    recorded: Option<&crate::drain::Limits>,
+    context: &NoticeFor,
 ) -> Option<String> {
     use crate::drain::DrainState;
     if jobs.is_empty() || matches!(state, DrainState::Running(_)) {
@@ -2113,10 +2117,46 @@ pub fn dead_drain_notice(
     for (job, title) in jobs {
         let _ = writeln!(out, "  {job}  {title}");
     }
-    out.push_str(
-        "resume them with `athena drain`, which starts a detached worker that retries each from where it stopped.\n",
-    );
+    let flags =
+        |limits: &crate::drain::Limits| crate::drain::reexec_args(limits, false)[1..].join(" ");
+    match (context, recorded) {
+        (NoticeFor::Status, Some(limits)) => {
+            let _ = writeln!(
+                out,
+                "resume them with `athena {}` (the limits the dead drain was started with); its spend is not recorded, so the whole budget is available again. Each job is retried from where it stopped.",
+                crate::drain::reexec_args(limits, false).join(" ")
+            );
+        }
+        (NoticeFor::Status, None) => out.push_str(
+            "resume them with `athena drain`, which starts a detached worker that retries each from where it stopped. The limits the dead drain was started with were not recorded, so give `--budget`, `--rating-threshold` and `--job-limit` again.\n",
+        ),
+        (NoticeFor::DrainStart(current), Some(limits)) => {
+            let _ = writeln!(
+                out,
+                "this drain retries them now, each from where it stopped. The dead drain was started with `{}`; this one runs with `{}`. The dead drain's spend is not recorded, so this drain counts its budget from zero.",
+                flags(limits),
+                flags(current)
+            );
+        }
+        (NoticeFor::DrainStart(current), None) => {
+            let _ = writeln!(
+                out,
+                "this drain retries them now, each from where it stopped, with `{}`. The limits the dead drain was started with were not recorded, and its spend is not recorded, so this drain counts its budget from zero.",
+                flags(current)
+            );
+        }
+    }
     Some(out)
+}
+
+/// Who reads the dead-drain notice, which decides how its last line is worded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NoticeFor {
+    /// `athena status` and `athena drain-status`: the notice names the command that resumes the work.
+    Status,
+    /// `athena drain` itself, starting over a dead drain with these limits: it is the resume, so the notice
+    /// says it retries the jobs now and shows both sets of limits.
+    DrainStart(crate::drain::Limits),
 }
 
 /// `athena drain-stop`: what was asked and what was found.
@@ -2291,6 +2331,57 @@ mod tests {
     }
 
     #[test]
+    fn dead_drain_notice_wording_by_context_and_limits() {
+        use crate::drain::{DrainState, Limits, NotRunning};
+        let dead = DrainState::NotRunning(NotRunning::Dead(7));
+        let jobs = vec![("20261201-000000-abcd".to_string(), "Fix it".to_string())];
+        let recorded = Limits {
+            budget_usd: 12.5,
+            target_rating: 4,
+            max_jobs: 7,
+        };
+        let current = Limits {
+            budget_usd: 1000.0,
+            target_rating: 5,
+            max_jobs: 9,
+        };
+        let status = dead_drain_notice(&dead, &jobs, Some(&recorded), &NoticeFor::Status).unwrap();
+        assert!(status.contains("20261201-000000-abcd  Fix it"), "{status}");
+        assert!(
+            status.contains("`athena drain --budget 12.5 --rating-threshold 4 --job-limit 7`"),
+            "{status}"
+        );
+        assert!(status.contains("spend is not recorded"), "{status}");
+        let plain = dead_drain_notice(&dead, &jobs, None, &NoticeFor::Status).unwrap();
+        assert!(plain.contains("`athena drain`"), "{plain}");
+        assert!(plain.contains("were not recorded"), "{plain}");
+        let start = dead_drain_notice(
+            &dead,
+            &jobs,
+            Some(&recorded),
+            &NoticeFor::DrainStart(current),
+        )
+        .unwrap();
+        assert!(start.contains("this drain retries them now"), "{start}");
+        assert!(
+            start.contains("--budget 12.5 --rating-threshold 4 --job-limit 7"),
+            "{start}"
+        );
+        assert!(
+            start.contains("--budget 1000 --rating-threshold 5 --job-limit 9"),
+            "{start}"
+        );
+        assert!(!start.contains("resume them with"), "{start}");
+        let start_plain =
+            dead_drain_notice(&dead, &jobs, None, &NoticeFor::DrainStart(current)).unwrap();
+        assert!(start_plain.contains("were not recorded"), "{start_plain}");
+        assert_eq!(
+            dead_drain_notice(&dead, &[], None, &NoticeFor::Status),
+            None
+        );
+    }
+
+    #[test]
     fn the_drain_foreground_notice_names_the_caution_and_the_drain_restart_line_names_the_session()
     {
         let text = drain_foreground_notice(4242);
@@ -2308,6 +2399,7 @@ mod tests {
                 started: "1".into(),
                 build: "athena 0.1.0".into(),
                 at: "2026-12-17T00:00:00Z".into(),
+                ..crate::drain::PidRecord::default()
             },
             log: "/state/drain.log".into(),
         });
@@ -2581,6 +2673,7 @@ mod tests {
             started: "123".into(),
             build: "athena 0.1.0 (commit abcdef123456)".into(),
             at: "2026-11-05T20:00:00Z".into(),
+            ..PidRecord::default()
         };
         let running = drain_status(&DrainState::Running(record(41)), true);
         assert!(running.contains("drain running: pid 41"), "{running}");

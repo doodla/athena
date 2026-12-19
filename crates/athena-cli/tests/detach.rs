@@ -9,10 +9,10 @@ mod common;
 
 use athena_agent::fake::FakeAgentDriver;
 use athena_cli::drain::{self, DrainState, PidRecord, Procs, RealProcs, Stop};
-use athena_core::Athena;
 use athena_core::run::GoResult;
 use athena_core::state::{StateDir, WORKER_END, WORKER_START};
 use athena_core::store::{JobState, Records};
+use athena_core::{Athena, Quiet};
 use athena_data::records::{
     AcceptedBy, AnyRecord, Build, OutcomeState, OwnerBrief, Reference, Request, WorkItem,
     WorkItemKind,
@@ -1193,6 +1193,271 @@ fn drain_state_of(state: &Path) -> DrainState {
 }
 
 #[test]
+fn pid_record_keeps_the_drain_limits_after_the_worker_is_killed() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    // More items than the job limit, so the drain is still at work when it is looked at and killed.
+    for n in 1..=8 {
+        queue(fx.root(), scratch.path(), &format!("write down note {n}"));
+    }
+    let state = state_of(scratch.path());
+    let mut workers = Workers::default();
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &[
+            "drain",
+            "--budget",
+            "1000",
+            "--rating-threshold",
+            "5",
+            "--job-limit",
+            "9",
+        ],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    let (pid, log) = drain_worker_line(&stdout);
+    workers.note(pid, Path::new(&log));
+
+    // The pid file the real worker wrote holds the limits it was started with.
+    let DrainState::Running(record) = drain_state_of(&state) else {
+        panic!("the drain ended before the check; queue more items so it outlasts it");
+    };
+    assert_eq!(record.pid, pid);
+    assert_eq!(record.budget_usd, Some(1000.0));
+    assert_eq!(record.target_rating, Some(5));
+    assert_eq!(record.max_jobs, Some(9));
+
+    // A reclaimed container kills the worker: nothing removes the file, and it still holds the limits.
+    rustix::process::kill_process_group(Pid::from_raw(pid as i32).unwrap(), Signal::KILL).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while matches!(drain_state_of(&state), DrainState::Running(_)) {
+        assert!(
+            Instant::now() < deadline,
+            "the killed worker still shows as running"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        drain_state_of(&state),
+        DrainState::NotRunning(drain::NotRunning::Dead(pid))
+    );
+    let left: PidRecord =
+        serde_json::from_str(&std::fs::read_to_string(drain::pid_file(&state)).unwrap()).unwrap();
+    assert_eq!(left.pid, pid);
+    assert_eq!(
+        left.limits(),
+        Some(drain::Limits {
+            budget_usd: 1000.0,
+            target_rating: 5,
+            max_jobs: 9
+        })
+    );
+}
+
+/// An `Athena` over a nested run's scratch repository and state whose producer is killed, so a job it runs
+/// is left dispatched with no outcome.
+fn killing_scratch_athena(scratch: &Path) -> Athena {
+    use athena_data::records::{InvocationOutcome, Role};
+    let state = StateDir::new(scratch.join("state"))
+        .with_free_space(athena_core::test_support::plenty_of_space);
+    let script: athena_agent::fake::Script = Box::new(|spec| {
+        let mut turn = athena_agent::fake::deterministic_turn(spec);
+        if spec.role == Role::Producer {
+            turn.outcome = InvocationOutcome::Killed;
+            turn.structured = None;
+        }
+        turn
+    });
+    let driver = FakeAgentDriver::new(script).with_registry(state.registry());
+    Athena {
+        git: Git::at(scratch.join("repo")),
+        driver: std::sync::Arc::new(driver),
+        state,
+        capabilities: athena_cli::wiring::capabilities(),
+        build: Build {
+            version: "0.1.0".into(),
+            source_commit: "0".repeat(40),
+            dirty: false,
+        },
+        athena_bin: PathBuf::from("/bin/false"),
+        nested: None,
+        pinner: Box::new(athena_core::fake::CountingPinner::new(&"a".repeat(40))),
+        jev: None,
+    }
+}
+
+/// A nested run's scratch directory with one queued request left interrupted (dispatched, no closing record,
+/// no process), as a killed drain leaves a job. Returns the job id.
+fn scratch_with_an_interrupted_job(fx: &Fixture, scratch: &Path) -> String {
+    queue(fx.root(), scratch, "write down a note");
+    let git = Git::at(scratch.join("repo"));
+    let records = scratch_records(scratch);
+    let job = records
+        .request_jobs()
+        .first()
+        .expect("the queued request")
+        .id()
+        .as_str()
+        .to_string();
+    let athena = killing_scratch_athena(scratch);
+    athena.go(&job, AcceptedBy::Flag, &Quiet).unwrap();
+    athena.go(&job, AcceptedBy::Flag, &Quiet).unwrap();
+    for _ in 0..6 {
+        let records = Records::load(&git, &git.head().unwrap().unwrap()).unwrap();
+        if records.jobs[&job].state() == JobState::Dispatched {
+            return job;
+        }
+        git.run(["reset", "-q", "--hard", "HEAD~1"]).unwrap();
+    }
+    panic!("the job never was dispatched without an outcome");
+}
+
+/// The pid file of a drain that is gone (its pid is not a process), started with the limits `12.5`, `5`, `9`.
+fn write_dead_drain(scratch: &Path) {
+    drain::write_record(
+        &state_of(scratch),
+        &PidRecord {
+            pid: 4_000_000_000,
+            started: "gone".into(),
+            build: "athena 0.0.0 (commit abcdef123456)".into(),
+            at: "2026-12-18T00:00:00Z".into(),
+            budget_usd: Some(12.5),
+            target_rating: Some(5),
+            max_jobs: Some(9),
+        },
+    )
+    .unwrap();
+}
+
+/// The jobs whose request is `try again on <job>`, in the scratch repository.
+fn retries_in(scratch: &Path, job: &str) -> usize {
+    let again = format!("try again on {job}");
+    scratch_records(scratch)
+        .request_jobs()
+        .into_iter()
+        .filter(|j| j.request.as_ref().is_some_and(|r| r.text == again))
+        .count()
+}
+
+/// The line number of the first stderr line that starts with `prefix`.
+fn first_line_starting(stderr: &str, prefix: &str) -> Option<usize> {
+    stderr.lines().position(|l| l.starts_with(prefix))
+}
+
+#[test]
+fn drain_over_a_dead_drain_prints_the_notice_before_it_resumes_the_jobs() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let job = scratch_with_an_interrupted_job(&fx, scratch.path());
+    write_dead_drain(scratch.path());
+    assert_eq!(retries_in(scratch.path(), &job), 0);
+
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &[
+            "drain",
+            "--budget",
+            "1000",
+            "--rating-threshold",
+            "4",
+            "--job-limit",
+            "3",
+            "--foreground",
+        ],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "{stderr}\n{stdout}"
+    );
+    for needle in [
+        "the drain is not running",
+        job.as_str(),
+        "this drain retries them now",
+        "--budget 12.5 --rating-threshold 5 --job-limit 9",
+        "--budget 1000 --rating-threshold 4 --job-limit 3",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "{needle:?} missing from:\n{stderr}"
+        );
+    }
+    // The notice comes before the drain's first line about a job, and the notice is not on stdout.
+    let notice = first_line_starting(&stderr, "the drain is not running").expect("the notice");
+    let first_job = first_line_starting(&stderr, "drain      ")
+        .unwrap_or_else(|| panic!("the drain printed no job line:\n{stderr}"));
+    assert!(notice < first_job, "{notice} !< {first_job}:\n{stderr}");
+    assert!(
+        stderr.contains(&format!("drain      {job} →")),
+        "the interrupted job is the drain's item:\n{stderr}"
+    );
+    assert!(!stdout.contains("the drain is not running"), "{stdout}");
+    // And the jobs are then resumed: a retry of the interrupted job is recorded.
+    assert_eq!(retries_in(scratch.path(), &job), 1, "{stderr}");
+    assert!(!drain::pid_file(&state_of(scratch.path())).exists());
+}
+
+#[test]
+fn a_detached_start_over_a_dead_drain_prints_the_notice_in_the_launcher_not_the_worker() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let job = scratch_with_an_interrupted_job(&fx, scratch.path());
+    write_dead_drain(scratch.path());
+    let mut workers = Workers::default();
+
+    let out = nested(fx.root(), scratch.path(), &["drain", "--budget", "1000"]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    let (pid, log) = drain_worker_line(&stdout);
+    let log = PathBuf::from(log);
+    workers.note(pid, &log);
+    assert_eq!(
+        stderr.matches("the drain is not running").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(&job), "{stderr}");
+    assert!(
+        stderr.contains("--budget 12.5 --rating-threshold 5 --job-limit 9"),
+        "{stderr}"
+    );
+
+    wait_for_drain_end(&log, pid);
+    let log_text = read_log(&log);
+    assert!(
+        !log_text.contains("the drain is not running"),
+        "the worker says nothing: the launcher has said it:\n{log_text}"
+    );
+    assert!(
+        log_text.contains(&format!("drain      {job} →")),
+        "the worker retries the job:\n{log_text}"
+    );
+    assert_eq!(retries_in(scratch.path(), &job), 1, "{log_text}");
+}
+
+#[test]
+fn announce_dead_drain_prints_nothing_for_a_dead_pid_file_with_nothing_interrupted() {
+    let fx = Fixture::new();
+    let scratch = tempfile::tempdir().unwrap();
+    queue(fx.root(), scratch.path(), "write down a note");
+    write_dead_drain(scratch.path());
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &["drain", "--budget", "1000", "--foreground"],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "{stderr}\n{stdout}"
+    );
+    assert!(!stderr.contains("the drain is not running"), "{stderr}");
+}
+
+#[test]
 fn foreground_json_and_the_worker_marker_run_the_drain_in_process() {
     let fx = Fixture::new();
     let scratch = tempfile::tempdir().unwrap();
@@ -1294,6 +1559,7 @@ fn a_second_drain_is_refused_while_one_is_live() {
         started: RealProcs.start_marker(own).expect("this process is alive"),
         build: "athena 0.0.0 (commit abcdef123456)".into(),
         at: "2026-12-17T00:00:00Z".into(),
+        ..PidRecord::default()
     };
     drain::write_record(&state, &record).unwrap();
     let before = std::fs::read_to_string(drain::pid_file(&state)).unwrap();
