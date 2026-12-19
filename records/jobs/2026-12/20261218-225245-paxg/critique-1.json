@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261218-225245-paxg",
+  "round": 1,
+  "at": "2026-12-19T02:09:51.99798895Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The between-waves sweep also runs after the last wave, just before the end sweep. Criterion 2's expected call list is wrong, so its test fails as written.",
+      "evidence": "In `drain_with`, the loop runs the wave, checks `d.stopped()` and re-reads the queue (3766). On the next pass `batches_for` comes back empty and the loop breaks (3748). After that, `Sweep::End` runs (3782). Placing the Between call after the stop check at 3763 means it also runs after the final wave, and End then looks at the same job again. End's `once` is true because the line says `waiting to merge` (2277). In criterion 2, B is still pending in run 2, so the looks are: land_once B (start), land A, land_once B (between), land C, land_once B (between, after the last wave), land_once B (end). That is six looks, not the five the plan asserts. B's script `[Waiting x5]` uses two answers in run 1 (land, then the end land_once). The sixth answer runs out, and `SweepLander::answer` then returns `NotLanded` (tests/drain.rs:11435). B's line becomes `not landed`, so the `waiting to merge` assertion and the five-call assertion both fail. Even if the test were rewritten, the design spends a redundant host look every run. The unit test (a) lists `[[], [j-x], [], []]` already count four asks, so the plan's own two traces disagree about whether a sweep follows the last wave. Fix: Run the Between sweep only when another wave will follow. One way: put the call at the top of the loop, after the `batches.is_empty() || d.stopped()` break, guarded by `!wave.is_empty()` (a wave has already run). Another way: re-read the queue, rebuild the plan, and sweep only when `batches_for` is non-empty. Then recount the expected call lists and scripted answers in both new integration tests and in the unit-test list sequence. Also state in the demonstration how the order relative to the queue re-read affects which item runs next.",
+      "location": "Plan step 2 / Demonstrations, criterion 2; crates/athena-cli/src/drain.rs:3762-3782",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A stale doc line on `Steps::unmerged` is not in the doc-update list.",
+      "evidence": "The doc comment of `Steps::unmerged` says 'Asked by the sweeps at the start and the end of a run.' Plan step 4 updates lines 190-200, the `sweep_unmerged` doc and line 662, but not 743. Criterion 5 asks that the docs say jobs are swept between waves as well. Fix: Add drain.rs:743 to step 4 and to the criterion 5 check.",
+      "location": "crates/athena-cli/src/drain.rs:743",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The dependents reasoning for the existing tests rests on a wrong premise.",
+      "evidence": "The plan says single-item runs 'have no job to look at between waves'. Under the plan as written, Between does run after a single wave (see the major finding). The existing tests still pass only because the candidates in those runs are wave jobs, already landed, or `not landed` (checked against tests/drain.rs:11506-11840 and the `Sweeper` tests at drain.rs:9478-9617). The conclusion holds by luck, not for the stated reason. Fix: Once the placement is fixed, re-trace the existing tests against the real call position and state the actual reason each one is unaffected.",
+      "location": "Dependents: 'exact lander call lists'; Demonstrations, criterion 3",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The CHANGELOG section choice is open to question.",
+      "evidence": "The request describes a delay (a defect). The plan files the change under `### Added`. Fix: Use the section that existing Unreleased entries use for behavior fixes, if the file has one.",
+      "location": "Plan step 7",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The reading matches the request. The fix point is correct: the only sweep calls are at drain.rs:3657 (start) and 3782 (end). The named functions and fakes exist: `Sweep` at 1656, `sweep_unmerged` at 2208, the `this_run` skip at 2247, `once` at 2277, `SweepLander` at tests/drain.rs:11380 and `Sweeper` at drain.rs:9351. The seams are real and the skip rules are sound. I traced the existing `unmerged::` and `unmerged_sweep` tests, and they should still pass. However, the call is placed right after `run(...)` and the stop check, so it also runs after the final wave, immediately before the end sweep. A pending pull request then gets two back-to-back looks. The criterion 2 demonstration expects five lander calls with five scripted Waiting answers. The real sequence has six calls; the sixth runs out of answers and returns NotLanded. So the test would fail as written, and the design wastes a host look every run. The fix is to sweep only when another wave follows, and then recount the expected call lists. Two smaller points: the stale doc at drain.rs:743 is not in the update list, and the reasoning about existing tests is off. Verdict: revise."
+}

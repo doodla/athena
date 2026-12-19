@@ -1,0 +1,331 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261218-225245-paxg",
+  "round": 2,
+  "at": "2026-12-19T02:23:33.875251292Z",
+  "invocation_seq": 5,
+  "approach": "Add a third sweep of unmerged verified jobs to `drain_with` (crates/athena-cli/src/drain.rs): a new `Sweep::Between` variant, called as `d.sweep_unmerged(Sweep::Between)` at the top of the wave `loop`, after the existing `if batches.is_empty() || d.stopped() { break; }` (drain.rs:3748-3750) and inside `if !wave.is_empty()`. It runs only when a wave has run and another is about to be dispatched, never after the last wave (End at 3782 covers that) and never on the first pass (`wave` is empty, 3736). Root cause, read from the code: the only sweep calls are `Sweep::Start` (drain.rs:3657) and `Sweep::End` (3782, the whole of `grep sweep_unmerged`), so a pull request that turns green while later jobs run is looked at only inside its own job's landing step and then waits for the run's end (PR 727). Between reuses `Steps::unmerged`, `Drain::land` and `Steps::land_once` (one non-blocking look, drain.rs:739-741, 4081-4093) and adds no record or file. Rules: (1) `once` is true for Between: `once = phase != Sweep::End || waited || this_run(\"waiting to merge\")`. (2) Between skips a `blocked` job (its retry runs `Steps::run`, 2252, and could hold the next job), a job whose line says `landed` or `not landed`, and a job whose line index is >= a new `State::wave_from`, set just before `run(...)`, because that wave's own landing poll ended moments ago. (3) Between filters first and prints its `sweep (between)` line only for jobs it will look at. (4) After the sweep `if d.stopped() { break; }`. ROUND 3 ANSWER to the finding (risk 5 left the search to the producer): I did the search. `Drain::sweep_unmerged` has two callers (drain.rs:3657, 3782) and `Steps::unmerged` has one call (2212) and three implementations (default 745, `RealSteps` 5552, `Sweeper` 9449); every other `Steps` fake lists nothing, so Between returns at 2213 before any print or host call. Of the tests that reach a multi-wave drain over real records, only `SweepLander` (tests/drain.rs:11380) and `ScriptedLander` (11046) write an open link; each of their tests, and each of the eight `Sweeper` unit tests (drain.rs:9478-9617), is traced in `dependents` and decision 6 (single wave, or the listed job is skipped by the wave or not-landed rule, so no call, line or `unmerged()` pop changes). Every file that reads CHANGELOG.md, docs/decisions.md or continuous-landing.md is listed with line numbers. That search found a DEFECT IN THE EARLIER PLAN, fixed here: D208 must not say \"amends D207\". `parse_supersessions` (crates/athena-data/src/decision_links.rs:254-258, 305-353) reads the words \"amends\", \"supersedes\" and \"superseded by\" followed by an id as a hit, and `decision_gate` (crates/athena-core/src/run/checks.rs:67-110) holds a job that edits docs/decisions.md with a hit that has no [[link]] in docs/decision-links.toml, which is not a deliverable. D207 itself wrote \"Extends D194 ... in prose only; no link in docs/decision-links.toml\" (docs/decisions.md:6479-6480); D208 does the same and uses none of the three phrases. No refusal, matching or parsing rule is added or changed, so the refusal corpus is untouched; no landing, history-check or attribution classification function changes (the sweep calls the existing `Drain::land`), so no commit-shape table applies.",
+  "decisions": [
+    {
+      "choice": "Call the Between sweep at the top of the loop, after the `batches.is_empty() || d.stopped()` break (drain.rs:3748), guarded by `!wave.is_empty()`, and break if the sweep set a stop.",
+      "reason": "Exit table of the new stage, one line per exit:\n- Landed: `Drain::land` (drain.rs:2128-2162) sets the line to `landed`, may set `rebuild_due` and, through `config_after_landing` (2149), `Stop::NeedsReinstall`; `st.landed.push` (2288) and `finish(Landed)` (2289; 3184-3214) rebuild via `rebuild_if_due` (3158), rate (3022; a rating stops the run only with outcome landings, 3048-3058, and the test lander reports none) and may set Rebuilt, RebuildFailed or TargetMet. The next reader is the new `if d.stopped() { break; }` after the sweep, then End through `sweep_blocked` (2180), then `Report.stop` (3800).\n- Waiting: drain.rs:2169-2173 sets the line to `waiting to merge: why`; 2291-2296 adds a `note_once` (deduped by text, so repeated looks add no second note) and `waited |= !once` stays false because `once` is true. The next readers are the next Between sweep and the End sweep (`this_run(\"waiting to merge\")`, 2277) and the Report notes. No failure, no stop.\n- NotLanded: 2164-2167 sets `not landed: why`; 2298-2301 adds a note. Later Between sweeps skip it (pre-filter) and End skips it (2247), as for a job this run's own landing found not landed. Not a failure.\n- Budget: `LandStep::Budget` (2302-2305) calls `finish(Budget)`, which sets Stop::BudgetSpent (3241) and ends the sweep; the post-sweep `stopped()` check breaks the loop.\n- Interrupt: `steps.stop_requested()` (2234) sets Stop::Requested (2235); the loop breaks at 2237; the post-sweep `stopped()` check breaks; End is blocked by `sweep_blocked`. A stop file set while the filtered list is empty is seen at the next job boundary as today (`attempts`, 2343).\n- Environment/rebuild stops: a stop set before the sweep makes `sweep_blocked` return at once (2209); one set by a Between landing is the Landed line above.\n- Error: `RealSteps::unmerged` returns an empty list when the records cannot load (drain.rs:5552-5555), so the sweep does nothing and the following `steps.queue()` reports the error as today.\n- Blocked retry (`Steps::run`, 2252): cannot happen in Between, because the pre-filter drops blocked jobs.\n- Empty list after filtering: returns before any print or host call (2213 pattern).",
+      "rejected": [
+        {
+          "option": "Call it right after `run(...)` and the stop check (the round 1 placement).",
+          "why": "It also runs after the final wave, where End (3782) looks at the same pending pull request again: an extra host look every run."
+        },
+        {
+          "option": "Guard it with the old view's untried items and call it before the `steps.queue()` re-read.",
+          "why": "A request added during the wave would not be seen, so no sweep would precede the wave that takes it, and an item that left the queue would give a redundant sweep."
+        },
+        {
+          "option": "Sweep after every wave including the last, and drop End.",
+          "why": "End also carries the one full wait for the first unpolled job and runs after a final wave; removing it changes the existing end-sweep tests, which must stay unchanged."
+        }
+      ]
+    },
+    {
+      "choice": "Keep `Sweep::Between` a unit variant and carry the wave boundary in a new `State::wave_from: usize`, set from `d.st().jobs.len()` just before `run(...)` (`let from = d.st().jobs.len(); d.st().wave_from = from;`). Between skips a job whose first line index is >= `wave_from`.",
+      "reason": "The brief fixes the call as `d.sweep_unmerged(Sweep::Between)`. Job lines are only appended (`Drain::push`, drain.rs:1724-1737; the other push of a JobLine in a sweep is 2268), and `prepare` and `queue` push none, so after the queue re-read a line at index >= `wave_from` still belongs to the wave that just ran. This covers retry jobs (JobLine.item differs from .job, 1900-1903) and concurrent waves (`run_parallel` and `run_batches` join their workers with `thread::scope`, 3398 and 3419, before `run` returns). A job first listed in a sweep gets its line pushed during that sweep, before the next `wave_from` is set, so the following Between sweep looks at it. This keeps `a_job_a_landed_pull_request_carries_is_not_swept_again` (tests/drain.rs:11767) at the calls [land A, land C]. `State` has one constructor, `Drain::new` (drain.rs:3119-3121 hold the neighbouring initializers), where `wave_from: 0` goes.",
+      "rejected": [
+        {
+          "option": "Pass the wave's item ids into the sweep.",
+          "why": "A retry job has a different id from its item, and the call signature would change."
+        },
+        {
+          "option": "Skip every job whose landing text starts `waiting to merge`.",
+          "why": "This would skip the incident case: a job that waited in an earlier wave or in the Start sweep."
+        },
+        {
+          "option": "Track only the most recent landing poll in a new field.",
+          "why": "It must be set only by an item's own landing and not by sweeps, or a job looked at in one Between sweep would be skipped in the next; more state for a small gain."
+        }
+      ]
+    },
+    {
+      "choice": "Between skips blocked jobs and always uses `land_once`; it prints the `sweep (between)` line from the filtered list; the inner skip rule (`this_run(\"landed\") || (phase == Sweep::End && this_run(\"not landed\"))`, 2247) and the Start and End output stay unchanged.",
+      "reason": "A blocked job has no pull request waiting on checks; its retry runs `Steps::run` (2252) and could hold the next job, so Start and End keep that work. `land_once` (drain.rs:739-741; `PrLander::land_once` is one attempt with zero delay, 4081-4093) keeps a pending pull request from delaying the next job or being polled for a full window. The pre-filter already drops `not landed` jobs for Between, so the inner rule needs no change. Printing the filtered list avoids repeating the same list of pending jobs after every wave.",
+      "rejected": [
+        {
+          "option": "Let Between use the full wait (`Steps::land`) for the first unpolled job, as End does.",
+          "why": "It would block the next job for up to a poll window, against the request that finished work is not held behind unrelated jobs."
+        },
+        {
+          "option": "Print the unfiltered list every wave.",
+          "why": "One noise line per pending pull request per wave."
+        }
+      ]
+    },
+    {
+      "choice": "Update every stale statement of the two sweep points: module docs bullet (drain.rs:190-200), the `Landing::Waiting` comment (662-663), the `Steps::unmerged` doc (742-744), the `sweep_unmerged` doc (2193-2207) and the `Sweeper` fake's doc (9350). File the CHANGELOG entry as the first bullet of `### Fixed` under `## [Unreleased]` (CHANGELOG.md:55-57).",
+      "reason": "The request describes a delay defect; the neighbouring Unreleased `### Fixed` entry about urgent items (CHANGELOG.md:57) uses the Request, Root cause, Fix, Trade-off, Tests shape this change follows. Line 743 says 'Asked by the sweeps at the start and the end of a run' and 9350 says 'one list per ask (the start sweep's, then the end sweep's)'; both become untrue once a wave sits between the two asks. Readers of CHANGELOG.md look for needles and not for position (listed in dependents), so a new first bullet breaks none; the entry must not contain the phrase '3 of the 3 cited jobs' (negative assertions at crates/athena-core/tests/refusal_corpus.rs:1454 and 1535).",
+      "rejected": [
+        {
+          "option": "File the entry under `### Added`.",
+          "why": "The change corrects a delay; `### Added` is for new capabilities."
+        }
+      ]
+    },
+    {
+      "choice": "Word D208 so the decision-link parser finds no phrase in it: the Provenance says 'Extends D207 in prose only; no link in `docs/decision-links.toml`', and D208 contains none of the words amends, supersedes or superseded by. Do not edit docs/decision-links.toml.",
+      "reason": "D208 does not reverse D207: it adds a third sweep point and leaves the start and end sweeps as built. `parse_supersessions` (crates/athena-data/src/decision_links.rs:305-353) turns 'Amends D207' into a hit D207 to D208, and `decision_gate` (crates/athena-core/src/run/checks.rs:67-110, `LinkProblem::NoLink`) holds a job that edits docs/decisions.md and adds a hit with no [[link]]; docs/decision-links.toml is a governance file and not a deliverable. D207 used the same 'Extends ... in prose only; no link' wording (docs/decisions.md:6479-6480). The only [[governs]] table covers D08's two files (docs/decision-links.toml:236-241), so a change to drain.rs and the tests needs no reconciling entry. The entry is appended after D207 (the highest id, line 6425; heading shape `## D208 · title` and a `- **Provenance:**` bullet, crates/athena-core/src/mirrors.rs:354-402); the pinned prefix is PINNED_LEN 359622 (crates/athena-cli/src/decisions.rs:203) and stays untouched.",
+      "rejected": [
+        {
+          "option": "Write 'Amends D207 in prose only' and add an `amended` [[link]] to docs/decision-links.toml.",
+          "why": "That file is governance and not a deliverable of this job; the link is not needed because nothing of D207 is revised."
+        }
+      ]
+    },
+    {
+      "choice": "Settle the number of `unmerged()` asks of every `Sweeper` test now, from the code, and write the two new unit tests against it.",
+      "reason": "`Sweeper::unmerged` pops one list per ask and returns an empty list when the lists run out (drain.rs:9449-9451). Asks per run: Start (3657), one Between per pass that follows a wave and still has a batch, End (3782). Existing tests, traced against the new call position: 9479 (queue [j-new], lists [[blocked]]): the second pass finds `tried` holding j-new, so `batches.is_empty()` breaks at 3748 before Between; asks Start, End; calls[..3] unchanged. 9494 (no queue), 9511, 9526, 9576, 9584, 9605 (queue [j-new] with a stop set: the stop is seen in `attempts` at 2343, the loop breaks at 3763) and 9535 (no queue): no second wave, so Between is never asked and each list is popped by the same ask as today. The new tests need two items: an unreadable item is read twice, because the fake `read` returns `job: None` and an error, so `run_job` returns `RunStep::Failed` (drain.rs:1929-1947), and `attempts` tries again until `failures >= ATTEMPTS` (2447-2448; ATTEMPTS = 2 at 377), pushing one 'not read' JobLine per read (1937); `finish(Failed)` sets no stop for the reason 'not read here' (3215-3235). Test (a) queue [j-1, j-2], lists [[], [j-x], [j-y]], answers [waiting, waiting]: Start pops [], j-1 reads twice, Between pops [j-x] (no line yet, kept) and looks once, j-2 reads twice, the second pass has no batch, End pops [j-y] and, with no line and no wait, uses full `land`: calls [read, read, land_once j-x, read, read, land j-y]. Without Between: End would pop [j-x] and call `land j-x`, so the test fails. Test (b) queue [j-1, j-2], lists [[j-n], [blocked j-b, j-1, j-n], []], answers [NotLanded]: Start lands j-n once (line 0, `not landed`); wave 1 sets `wave_from` = 1 and j-1 pushes lines 1 and 2; Between pops three, drops j-b (blocked), j-1 (index 1 >= 1) and j-n (`not landed`), so no print and no call; j-2 reads twice; End pops []: calls [land_once j-n, read, read, read, read].",
+      "rejected": [
+        {
+          "option": "Leave the count to the producer to find by running the tests.",
+          "why": "The critic's finding: the plan must state the answer with file and line."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Sweep::Between` (variant, doc, `name`), `State::wave_from` (field, doc, `Drain::new` initializer), the guarded call `d.sweep_unmerged(Sweep::Between)` with the post-sweep `d.stopped()` break at the top of the `drain_with` loop, `wave_from` set before `run(...)`, the Between pre-filter and `once` rule in `sweep_unmerged`; update the five stale docs (190-200, 662-663, 742-744, 2193-2207, 9350); add two unit tests in `mod unmerged_sweep`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add two integration tests to `mod unmerged`, using `SweepLander`: `a_pull_request_that_turns_green_while_a_job_runs_is_merged_before_the_next_job` and `a_pending_pull_request_gets_one_look_between_jobs_and_is_not_a_failure`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New first bullet under `## [Unreleased]` / `### Fixed`: request, root cause (the sweep ran only at run start and run end), fix, limits, tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D208 after D207 (line 6488) with Status, Case, Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet that says 'Extends D207 in prose only; no link in docs/decision-links.toml'; no existing entry edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/continuous-landing.md",
+      "action": "modify",
+      "purpose": "Add a short paragraph labelled existing to section 3 on the one look per waiting pull request before each later wave (interim before the ordered landing queue) and adjust the Status line and the stale sentence in section 2 item 2.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-cli/src/drain.rs add `Between` to `enum Sweep` (1656-1661) with a doc comment ('before each wave after the first'), and `Sweep::Between => \"between\"` in `Sweep::name` (1663-1670). Add `wave_from: usize` with a doc comment ('index in `jobs` of the first line of the wave being dispatched; the Between sweep leaves lines at or after it') to `State` (1399) and `wave_from: 0` to its only constructor in `Drain::new` (3110-3147, next to `unreadable_config: None` at 3121).",
+    "In `drain_with`, after `if batches.is_empty() || d.stopped() { break; }` (3748-3750) and before `let mut now = batches.remove(0);`, add `if !wave.is_empty() { d.sweep_unmerged(Sweep::Between); if d.stopped() { break; } }` with a comment that a pull request which turned green while the last wave ran is merged before the next job starts, and that the call is skipped on the first pass and after the last wave. Just before `run(d, vec![now], batches)` (3762) set the boundary as two statements: `let from = d.st().jobs.len(); d.st().wave_from = from;` so the lock is not held twice.",
+    "In `sweep_unmerged` (2208) change `let list = self.steps.unmerged();` to `let mut list`, and for `Sweep::Between` run `list.retain(...)` inside a block that holds `self.st()` (no `Steps` call inside), keeping a job only when it is not `blocked` and either has no job line yet or its first line index is below `wave_from` and its landing does not start with `landed` or `not landed`. Keep the `if list.is_empty() { return; }` and the print after it, so Between prints only for jobs it looks at. Change `once` (2277) to `phase != Sweep::End || waited || this_run(\"waiting to merge\")`. Leave the inner skip rule (2247), the `blocked` branch and the match unchanged.",
+    "Update the docs: the module bullet (190-200: three sweeps, start, between waves and end; root cause that the sweep ran only at run start and run end, as pull request 727 showed; Between is one look, skips blocked, not-landed and the wave's own jobs, and does not run after the last wave), the `Landing::Waiting` comment (662-663), the `Steps::unmerged` doc (742-744), the `sweep_unmerged` doc (2193-2207) and the `Sweeper` doc (9350). Grep drain.rs for 'twice' and 'start and the end' near the sweep to find any left.",
+    "Add the two unit tests to `mod unmerged_sweep` (drain.rs:9345) with `sweeper(...)`, `work(...)`, `steps.queue = vec![Item::queued(\"j-1\",\"t\"), Item::queued(\"j-2\",\"t\")]` and `Quiet`: `a_waiting_pull_request_is_looked_at_once_between_waves_and_not_after_the_last_wave` (lists [[], [j-x], [j-y]], answers [waiting(), waiting()], expected calls [read, read, land_once j-x, read, read, land j-y]) and `the_between_sweep_leaves_a_blocked_job_a_failed_job_and_the_waves_own_job` (lists [[j-n], [blocked j-b, j-1, j-n], []], answers [NotLanded], expected calls [land_once j-n, read, read, read, read]). Comment why each item is read twice (decision 6).",
+    "Add the two integration tests to `mod unmerged` in crates/athena-cli/tests/drain.rs after the 11767 test, built as in the demonstrations: texts B = WORDS, A = 'Add the first greeting to the README.', C = 'Add the second greeting to the README.'; `lander.script`; `drain::drain(&steps, work_everything(), &ui)`; `SweepLander::how_and_job` and `take` for calls and producer counts; `ui.all()` for the sweep line; `landable(&fx,&athena)`.",
+    "Add the CHANGELOG.md entry as the first bullet under `## [Unreleased]` / `### Fixed` (CHANGELOG.md:55-57), in the Request, Root cause, Fix, Trade-off, Tests shape: root cause the sweep ran only at run start and run end; fix the Between sweep with its rules; limits (a wave's own job is looked at one wave later, blocked jobs are left to Start and End, no sweep after the last wave); tests by name. Do not write '3 of the 3 cited jobs' or 'newly refused readings'; say that no refusal rule is added.",
+    "Append D208 to docs/decisions.md after line 6488 in the shape of D207, titled for the between-waves sweep, with Provenance saying 'Extends D207 in prose only; no link in `docs/decision-links.toml`' and listing the files read and the commands run; use none of the words amends, supersedes or superseded by anywhere in D208 and grep the diff for them. Do not edit docs/decision-links.toml. Add the paragraph labelled existing to docs/design/continuous-landing.md section 3 (after item 3), amend the Status line and the stale sentence of section 2 item 2. Check that no person, machine or address is named.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo test -p athena-cli --lib unmerged_sweep`, `cargo test -p athena-cli --test drain unmerged::` and `cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to`. Then remove the `d.sweep_unmerged(Sweep::Between)` call temporarily, confirm the four new tests fail, and restore it. Run `git status` to confirm only the five deliverables changed."
+  ],
+  "risks": [
+    {
+      "risk": "Host calls: the Between sweep reads the records and link files before every wave after the first, and each pending pull request costs one `land_once` look per wave. A long queue with several waiting pull requests makes many calls. Not measured.",
+      "mitigation": "The drain already re-reads the queue each wave (drain.rs:3766). The look is single and non-blocking; a job that landed, is `not landed` this run or was in the wave that just ran is skipped; a stop ends the sweep. If the call count proves high, a later change can skip a pull request looked at in the last N minutes."
+    },
+    {
+      "risk": "One-wave delay for a wave's own job: a job whose own landing poll ended pending in wave N is skipped by the Between sweep before wave N+1 and first looked at before wave N+2. Under `[parallel] max_concurrency` above 1 (the live setting is two), a job that waited early in a long wave also waits for the next wave.",
+      "mitigation": "This is 'at least between jobs' and what keeps the existing exact call lists (tests/drain.rs:11767). The End sweep still looks at it. The ordered landing queue in docs/design/continuous-landing.md section 3 item 3 is the fuller fix; the CHANGELOG entry and D208 state the limit."
+    },
+    {
+      "risk": "The sweep sits between the queue re-read and the dispatch, so an urgent request added during the sweep's few host looks waits one wave. Not measured.",
+      "mitigation": "The window is the time of the non-blocking looks; the wave-to-wave re-read has the same shape (a request added during `prepare` also waits). Placing the sweep before the re-read would need the next wave to be known, which is the round 1 defect."
+    },
+    {
+      "risk": "A pull request found `not landed` in a Between look (for example behind its base) is not retried by the End sweep, because End skips `not landed` this run (drain.rs:2247).",
+      "mitigation": "Same rule as for a job this run's own landing found not landed; a note names the job (2298-2301) and the next run lists it again (it stays in `Steps::unmerged`)."
+    },
+    {
+      "risk": "The two new `Sweeper` unit tests depend on the exact number of `unmerged()` asks and on an unreadable item being read twice. Round 2 left this to the producer; the finding asked for the answer in the plan.",
+      "mitigation": "Answered in decision 6 with file and line: asks are Start (3657), one per later wave, End (3782); the fake `read` returns `job: None` plus an error, so `run_job` returns `Failed` (1929-1947) and `attempts` retries once (2447-2448, ATTEMPTS = 2 at 377); the eight existing `Sweeper` tests have no second wave. The producer writes the expected call lists as comments and confirms the new tests fail with the Between call removed (step 9)."
+    },
+    {
+      "risk": "Text added to docs/decisions.md could be read as a supersession phrase (the words amends, supersedes, superseded by) and hold the job at `decision_gate` with a missing [[link]] in a file that is not a deliverable; text in CHANGELOG.md, docs/decisions.md or the design note could also trip the boundary-word scan (xtask/tests/policy.rs) or the personal-data allow-list.",
+      "mitigation": "D208 uses 'Extends D207 in prose only; no link in docs/decision-links.toml' and none of the three words; step 8 greps the diff for them. Refer to the incident only as pull request 727 with its times and to job id 20261218-225245-paxg; name no person, machine or address. `cargo test --locked` runs the scan and the decision-log tests."
+    },
+    {
+      "risk": "Between's pre-filter is the only thing that keeps a wave's own job and a `not landed` job from a second look; if `State::wave_from` were set in the wrong place the existing exact call lists (11767, 11155) would change.",
+      "mitigation": "Both tests are in the run of `cargo test --locked` and are the first thing to fail; the producer sets `wave_from` as two statements just before `run(...)` and the unit test (b) pins the index rule."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "the wave loop gains a sweep call before each later wave",
+      "dependent": "crates/athena-cli/src/drain.rs `drain_with` (3638-3782), called by `drain` (3568-3571), `drain_concurrent` (3583-3592) and the unit test at drain.rs:8765; the CLI reaches them from crates/athena-cli/src/commands.rs:408 and :426; `drain_concurrent` is chosen by `[parallel] max_concurrency` in athena.toml",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain unmerged::",
+      "reason": "Both modes call `drain_with` with a `wave_size` (1, or `max_concurrency`). The sweep runs on the calling thread after `run(...)` returned and after the queue re-read: `run_parallel` and `run_batches` join their workers with `thread::scope` (drain.rs:3398, 3419), so no worker or read-ahead thread runs, and `Drain::land` takes the landing lock as in a wave (2118). A wave of N jobs counts as one wave. No config key is added or changed."
+    },
+    {
+      "name": "multi-wave drains in the existing tests",
+      "dependent": "every caller of `drain::drain` and `drain::drain_concurrent`: crates/athena-cli/tests/drain.rs (197 calls; the `whole_run` helper at 2227-2241), crates/athena-cli/tests/job_plan.rs:185, crates/athena-cli/tests/focus.rs:165 (`drain::plan`, not a drain), the drain.rs unit tests at 8131, 8730, 8739, 9162 and the `Sweeper` tests (9478-9617); crates/athena-core/src/run/tests.rs:1609-1656 only holds the names as text in a fixture string",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain",
+      "reason": "Between does something only when `Steps::unmerged` lists a job. The only implementations are the default (drain.rs:745, empty), `RealSteps` (5552) and `Sweeper` (9449), and the only call is drain.rs:2212 (grep of `.unmerged()` and `fn unmerged`). So every fake `Steps` that does not override it, and every test over `RealSteps` whose lander writes no open link (RecordingLander tests/drain.rs:2655 and tests/job_plan.rs:128, ConfigLander 3735, NoLander tests/focus.rs:134), sees no print and no host call from Between; a blocked job can be listed, and Between drops it."
+    },
+    {
+      "name": "call order and counts of the Start and End sweeps",
+      "dependent": "crates/athena-cli/tests/drain.rs `mod unmerged` (11359-11841) with `SweepLander` (11380) and `mod line_hold` (11034-11350) with `ScriptedLander` (11046): the only fakes that leave an open pull-request link (`LinkState::Open` at 11082 and 11445)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain unmerged::",
+      "reason": "Traced one test at a time (see demonstration 3): a single-item or empty-queue run has no later wave (11507, 11553, 11616, 11737, 11791, 11817 and the second runs of 11675 and 11698); in the two-wave tests the listed job is the wave's own job (11767, index >= `wave_from`) or a job whose line says `not landed` (11675, 11698, 11155, 11225, 11280, 11315), so no extra call, output line or note appears. Nothing in them is edited."
+    },
+    {
+      "name": "the number and order of `unmerged()` asks",
+      "dependent": "crates/athena-cli/src/drain.rs `mod unmerged_sweep` (9345-9618): `Sweeper::unmerged` pops one list per ask (9449-9451) and the eight existing tests at 9478, 9494, 9511, 9526, 9535, 9576, 9584, 9605",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib unmerged_sweep",
+      "reason": "Traced in decision 6: every existing test has an empty queue or one queue item, so the second pass breaks at drain.rs:3748 (or the stop at 3763) before the Between call and the lists are popped by the same Start and End asks as today; 9605 sets a stop, so End is blocked and the second list stays unread as it asserts. The two new tests add two items and are written against the traced ask order."
+    },
+    {
+      "name": "the `athena drain` binary and its help text",
+      "dependent": "crates/athena-cli/tests/detach.rs binary tests that run `athena drain` (1045, 1209, 1225, 1236, 1254, 1302) and tests/drain.rs:2612 (`drain` with no budget, refused) and the help tests at 2590, 2633, 8932, 11343",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test detach",
+      "reason": "The detach tests queue one request (detach.rs:1010) or none, so a single wave: Between is not reached; they assert exit codes, worker markers and logs, not sweep lines. The help tests read the clap text in crates/athena-cli/src/main.rs, which does not mention the sweeps (grep for 'sweep' in main.rs and commands.rs finds nothing); this change does not edit it."
+    },
+    {
+      "name": "drain State and records read by the Between sweep",
+      "dependent": "State fields and records the Between sweep reads and writes: `jobs` and each line's `landing`, `stop`, `landed`, `rebuild_due`, `unreadable_config`, `budget`, `landings`, `notes` (drain.rs:1399-1474); `Steps::unmerged` -> `Athena::landable_work` (drain.rs:5552, crates/athena-core/src/steward.rs:643-666, `landable_from` 565-636), which reads the records and the PR link files; new `State::wave_from`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib unmerged_sweep",
+      "reason": "Every field is read and written by the same code in the Start and End sweeps. The only new state is `wave_from`, written once per wave in `drain_with` before `run` and read only by Between; `State` is built in one place (`Drain::new`, drain.rs:3110-3147), where the initializer is added. The records are read once more per wave, and the loop already re-reads the queue each wave (3766). No record, link file or report field changes shape."
+    },
+    {
+      "name": "landings recorded between waves",
+      "dependent": "`Drain::vet` and the read-ahead's `made.seen`, which index into `State::landings` (drain.rs:2571-2585, 3497)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib stale_reading",
+      "reason": "A landing in the Between sweep pushes its changed paths to `State::landings` (drain.rs:2138), so a reading made ahead during the previous wave counts it as a landing since it began and is re-checked when its job starts, exactly as for a landing inside a wave. No change to `vet`."
+    },
+    {
+      "name": "stop reasons a landing sets (Rebuilt, RebuildFailed, NeedsReinstall, TargetMet, BudgetSpent, Requested)",
+      "dependent": "Stop handling: `sweep_blocked` (drain.rs:2180), `Drain::finish` and `rebuild_if_due` (3158-3214), `follow_restart` (3897), `run_pass` (3987), `Report.stop` (3800)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test drain a_landing_that_changes_athenas_code_rebuilds_once_and_the_next_item_runs_under_the_new_build",
+      "reason": "A Between landing that touches Athena's own code rebuilds in `finish`, sets Stop::Rebuilt, and the loop breaks on the new post-sweep `d.stopped()` check, as for a landing inside a wave; End is then blocked by `sweep_blocked`, and `run_pass` hands the run on to the restart as today. A TargetMet or BudgetSpent stop ends the loop the same way and End still runs, as after a stopping wave today."
+    },
+    {
+      "name": "which item runs next",
+      "dependent": "Plan order and dependency rules: crates/athena-core/src/plan.rs (dependency met when the job landed, lines 24-26, 674-677), `Drain::prepare` and `batches_for` (drain.rs:3606, 3696)",
+      "kind": "code",
+      "test": null,
+      "reason": "The Between sweep runs after the queue re-read and plan rebuild of the previous pass, and a dependency counts as met from the job's recorded state (landed locally by `go`), not from the host merge, so landing a pull request cannot change which item `batches_for` returns. The only effects on the next job are the time the sweep takes and a stop it sets (handled in the stop row). An item added during that window waits one wave, as one added during any wave's tail does."
+    },
+    {
+      "name": "job-line landing text, sweep notes and the `sweep (between)` output line",
+      "dependent": "Report output readers: `display::drain` (crates/athena-cli/src/display.rs:839-842) and the `Report.jobs[].landing` and `Report.notes` consumers",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib display",
+      "reason": "Between uses the same landing strings (`landed`, `waiting to merge: ...`, `not landed: ...`) and the same note texts as Start and End; `note_once` dedups identical text. The new line `drain      sweep (between): N verified job(s) ...` appears only when Between looks at a job. A grep of the repository for 'sweep (' found only drain.rs:2218 (the format) and docs/decisions.md:6474 (D207's text, which stays as written); no test matches those lines except the two new ones."
+    },
+    {
+      "name": "docs/decisions.md gets a new entry D208",
+      "dependent": "Append-only decision log: crates/athena-cli/src/decisions.rs:203-262 (`PINNED_LEN`, `PINNED_SHA256`, `check_log`) and `athena_core::mirrors::decision_log_problems` (crates/athena-core/src/mirrors.rs:354-402); crates/athena-core/tests/buy_first.rs:105-149 (reads D36); crates/athena-core/tests/refusal_corpus.rs:1540, 2125, 3701 (read D164, D165, D190 by id); crates/athena-cli/src/decisions.rs:513-534 (D156)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to",
+      "reason": "D208 is appended after D207 (highest id, line 6425; a grep of `## D20` found D205, D206 and D207), with a Provenance bullet; the readers above look up fixed ids or the pinned prefix, so an appended entry changes none of them."
+    },
+    {
+      "name": "phrases in docs/decisions.md that need a [[link]]",
+      "dependent": "Decision-link parser and gate: `parse_supersessions` (crates/athena-data/src/decision_links.rs:254-258, 305-353), `decision_gate` (crates/athena-core/src/run/checks.rs:67-110), `unreconciled` for the [[governs]] table (docs/decision-links.toml:236-241, D08 only)",
+      "kind": "rule",
+      "test": "cargo test -p athena-data decision_links",
+      "reason": "D208 uses 'Extends D207 in prose only' and none of amends, supersedes, superseded by, so the parser records no hit and the gate finds no `NoLink`; the governed paths are D08's two files, which this change does not touch, so no reconciling entry is owed. docs/decision-links.toml is not edited."
+    },
+    {
+      "name": "CHANGELOG.md gains a first bullet under Unreleased / Fixed",
+      "dependent": "Readers of CHANGELOG.md by substring or by section: crates/athena-core/tests/refusal_corpus.rs:1444, 1523, 1556, 2103, 3399, 3446, 3486, 3541, 3600, 3686; crates/athena-core/src/reading.rs:6071, 6413, 7499, 8274, 8929, 10064 (split `## [Unreleased]` into bullet items and find one by needles); crates/athena-cli/src/decisions.rs:526-529 and 632; crates/athena-cli/src/main.rs:1859-1879 (the text up to `## [0.1.0]` must hold fixed needles)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": "Every one of these asserts that fixed needles are present; none depends on position or count of items. The two negative assertions (`!changelog.contains(\"3 of the 3 cited jobs\")`, refusal_corpus.rs:1454 and 1535) and the item finders at reading.rs:8289-8296 (needs both `reading::check_defined_terms` and a share) are avoided by the wording of the new entry, which names none of those phrases."
+    },
+    {
+      "name": "design text on when a pending pull request is polled again",
+      "dependent": "docs/design/continuous-landing.md (section 3, Status line 3); referenced by name from docs/decisions.md (D155), docs/design/async-drain.md, per-job-landing-branches.md, per-job-main-landing.md, direct-main-landing.md, direct-main-merge-tree-landing.md, agent-and-build-slots.md and CHANGELOG.md; no crate, xtask check, toml or workflow reads it (grep of crates, xtask, *.toml, .github)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The paragraph added to section 3 is labelled **existing**: until the ordered landing queue of item 3 exists, the drain looks once at each waiting pull request before every wave after the first, and the proposal in items 1-3 is unchanged. Section 2 item 2 (lines 56-58, 'Nothing in the drain brings the job back') has been stale since D207; the paragraph says what the drain does today. The text is read only by people."
+    },
+    {
+      "name": "host settings the drain reads",
+      "dependent": "athena.toml `[parallel] max_concurrency` and the `[landing]` poll settings read by `checks_poll` (crates/athena-cli/src/wiring.rs)",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli --test drain a_concurrent_drain_sweeps_at_both_ends",
+      "reason": "Neither key is changed or newly read. `max_concurrency` only selects the wave size passed to `drain_with`. Between uses `PrLander::land_once`, which passes `attempts: 1` and zero delay (drain.rs:4081-4093) and so ignores the poll settings. The early-run CI wait of a landing (system facts, up to 10 minutes) applies only while the early commit's run is in progress, the same exposure as the Start sweep."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New test in `mod unmerged` of crates/athena-cli/tests/drain.rs, after the test at 11767. Requests, as distinct texts (distinct lines: `group_lines` joins only retry and same-text links, crates/athena-core/src/scope_guard.rs:181-217): B = WORDS, A = 'Add the first greeting to the README.', C = 'Add the second greeting to the README.'. Script the lander: B [Waiting, Waiting, Waiting, Landed], A [Landed], C [Landed]. Run 1 drains B alone (one wave, so no Between): calls [land B, land_once B], two B answers used (the 11553 pattern). Queue A and C and drain again. Expected run 2 calls from `SweepLander::take`: [land_once B (Start, third answer Waiting), land A, land_once B (Between before C's wave, fourth answer Landed), land C]; the End sweep finds nothing and asks no host. Assert `how_and_job` equals that list; assert with the call's third field (producer runs when asked) that call 1 is greater than call 0 and call 2 equals call 1, and call 3 is greater than call 2 (B merged after A's producer ran and before C's producer ran); assert `ui.all()` has a line starting `drain      sweep (between): 1 verified job(s)` that contains B's id; assert `report.landed == 3` and `landable(&fx,&athena)` is empty. The rating after B's landing does not stop the run: `SweepLander` reports no changed paths, so `outcome_landings` is 0 and `rate` returns None (drain.rs:3048-3058), the same path as the Start-sweep landing in the test at 11507.",
+      "command": "cargo test -p athena-cli --test drain a_pull_request_that_turns_green_while_a_job_runs_is_merged_before_the_next_job",
+      "observes": "A pull request that is green by the time the first queued job ends is merged before the second queued job starts, and the output carries a 'sweep (between)' line.",
+      "fails_without": "With `d.sweep_unmerged(Sweep::Between)` removed, run 2's calls are [land_once B (start), land A, land C, land_once B (end)] and B lands last. The call-order assertion, the 'B landed before C's producer ran' producer-count assertion (call 3 greater than call 2) and the 'sweep (between)' output line assertion all fail. The two unit tests `a_waiting_pull_request_is_looked_at_once_between_waves_and_not_after_the_last_wave` and `the_between_sweep_leaves_a_blocked_job_a_failed_job_and_the_waves_own_job` (run with `cargo test -p athena-cli --lib unmerged_sweep`) fail too: the first would end with `land j-x` where the Between look should be.",
+      "seam": "Production entry `drain::drain` (-> `drain_with` -> `Drain::sweep_unmerged`) over `RealSteps` with the fake agent. Fake: the existing `SweepLander` (tests/drain.rs:11380), injected as `RealSteps.lander` by the existing `steps()` helper (11489); it only answers a script and writes the link file, while the sweep, its skip rules and the call order are production code. Guards: the loop reaches Between only when `batches` is not empty and no stop is set. The seam exists today (read); no step adds it."
+    },
+    {
+      "criterion": 2,
+      "method": "Same fixture and texts as criterion 1, with B scripted [Waiting x5] and A, C [Landed]. Run 1 drains B alone: [land B, land_once B] uses two answers. Run 2 drains A and C: B stays pending. Expected run 2 calls: [land_once B (Start), land A, land_once B (Between, before C), land C, land_once B (End)]: three more answers, five in all. No Between look follows C, the last wave. Assert the exact call list; assert every call about B is `land_once`; assert call 2 (the Between look) has the same producer-run count as call 1 and call 3 (land C) a greater one; assert every `report.jobs` outcome is `passed`, `report.landed == 2` and `report.stop == Stop::QueueEmpty`; assert B's job line landing starts `waiting to merge`; assert exactly one note names B and contains 'still unmerged' (`note_once` text is the same across looks, drain.rs:2292-2295); assert exactly one `ui` line starts `drain      sweep (between)`; assert `landable` still lists B. The two unit tests in `mod unmerged_sweep` (drain.rs:9345) add the call-count checks on the `Sweeper` fake: `cargo test -p athena-cli --lib unmerged_sweep`.",
+      "command": "cargo test -p athena-cli --test drain a_pending_pull_request_gets_one_look_between_jobs_and_is_not_a_failure",
+      "observes": "A still-pending pull request costs one non-blocking look per wave. The next job starts right after it, nothing is counted as a failure, and B stays listed for a later run.",
+      "fails_without": "If Between used the waiting `Steps::land`, a B call in run 2 would have kind `land` and the 'every B call is land_once' assertion fails. If a pending look were counted as a failure or ended the run, the 'all outcomes passed', `report.stop == Stop::QueueEmpty` and `report.landed == 2` assertions fail. If the call ran after the last wave, a sixth B look appears and B's script runs out (`SweepLander` answers NotLanded when its script is empty, tests/drain.rs:11435), so the five-call list and the `waiting to merge` assertion fail. If the sweep were removed, the call list has two B looks and no `sweep (between)` line.",
+      "seam": "Production entry `drain::drain` over `RealSteps` with the existing `SweepLander` and `steps()` helper (tests/drain.rs:11380, 11489); the decision to look once, the notes and the job lines are production code. The `Sweeper` unit tests call `drain` over the fake `Steps` in `mod unmerged_sweep` (drain.rs:9345-9468), which the new tests extend with two `#[test]` functions and no new fake. Both seams exist today (read)."
+    },
+    {
+      "criterion": 3,
+      "method": "Run `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`; no existing test is edited. Each existing test was traced against the real call position (top of the loop, before a second or later wave only, `unmerged()` read at that moment): (a) `mod unmerged` (tests/drain.rs:11506-11840): all drain one item per run or none (11507, 11553, 11616, 11737, 11791, 11817, 11698's second run), so no second wave and Between never runs; 11767: A is in wave 1, index >= `wave_from`, skipped, calls stay [land A, land C]; 11675 and 11698: before the second wave `unmerged()` lists A, whose line says `not landed` and whose index is >= `wave_from`, so skipped. (b) `mod line_hold` with `ScriptedLander` (11155, 11225, 11280, 11315): the second wave's Between lists A's newest job, whose line is `not landed` and in wave 1, so no call is added and `lander.calls()` stays 4 and 1. (c) Every other lander writes no open link (RecordingLander tests/drain.rs:2655 and tests/job_plan.rs:128, ConfigLander 3735, NoLander tests/focus.rs:134), so `landable_work` (crates/athena-core/src/steward.rs:643-666) lists only a blocked job, which Between skips. (d) The binary tests that run `athena drain` (tests/detach.rs:1045, 1209, 1225, 1236, 1254, 1302) queue one request (detach.rs:1010) and assert exit codes and markers. (e) The eight `Sweeper` tests (drain.rs:9478-9617): see decision 6; none has two queue items. (f) All other `Steps` fakes (drain.rs unit tests at 8131, 8730, 8739, 8765, 9162; `Stub` and the rest in tests/drain.rs) use the default `unmerged` (745), an empty list. The decision-log guard `the_decision_log_is_well_formed_and_only_appended_to` (crates/athena-cli/src/decisions.rs:250) and the CHANGELOG and decisions.md readers in crates/athena-core/tests/refusal_corpus.rs and crates/athena-core/src/reading.rs are part of this run.",
+      "command": "cargo test --locked",
+      "observes": "All existing start-sweep and end-sweep tests pass unchanged, clippy is clean and fmt is clean.",
+      "fails_without": "Not a new-behavior check. It would fail if Between looked at the wave's own job: `a_job_a_landed_pull_request_carries_is_not_swept_again` (tests/drain.rs:11767) would gain a `land_once A` call before `land C`. It would fail if Between ran after the last wave: the `Sweeper` lists of the existing tests would be popped one ask early and `the_end_sweep_waits_once_and_a_job_that_waited_this_run_gets_one_look` (drain.rs:9535) would change its call list. It would fail if Between retried a blocked job: the `Sweeper` test (b) and the real-records tests with blocked jobs would show a `run` call.",
+      "seam": "The existing test targets (`cargo test --locked` runs crates/athena-cli/tests/drain.rs, the `unmerged_sweep` unit tests and the core tests that read CHANGELOG.md and docs/decisions.md) and the three checks Athena runs. They exist today."
+    },
+    {
+      "criterion": 4,
+      "method": "The diff shows: the `Sweep::Between` variant; `Sweep::Between => \"between\"` in `Sweep::name`; `d.sweep_unmerged(Sweep::Between)` inside the `loop` in `drain_with`, after the `batches.is_empty() || d.stopped()` break and before `let mut now = batches.remove(0)`, so after the previous `run(d, ...)` and its stop check (3762-3765) and never after the last wave (the criterion's wording 'after run(d, ...)' is met in loop order: the call precedes the next wave and follows the previous `run`); a `once` expression that includes Between (`phase != Sweep::End || waited || ...`). Two new unit tests in `mod unmerged_sweep` drive `drain` with the `Sweeper` fake; run `cargo test -p athena-cli --lib unmerged_sweep`.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs",
+      "observes": "The variant, the name, the call site and the single-look rule exist and are the ones exercised; a blocked job is not retried between waves, a failed job and the wave's own job are not looked at again, and no sweep follows the last wave.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff. The module bullet (drain.rs:190-200) must say the drain sweeps three times (start, between waves, end) and name the cause: the sweep ran only at run start and run end, so a pull request that turned green during a long run waited for the run's end (pull request 727, green at 18:59 and unmerged at 22:51 UTC on 18 December). The same facts, shortened, go in the `sweep_unmerged` doc (2193-2207, with the Between rules: one look, blocked, not landed and the wave's own jobs skipped, not after the last wave), the `Landing::Waiting` comment (662-663), the `Steps::unmerged` doc (742-744) and the `Sweeper` fake's doc (9350). Then run `git diff -- crates/athena-cli/src/drain.rs` and confirm no remaining 'twice' or 'at the start and the end of a run' stands in these places.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs",
+      "observes": "The text names the cause and all three sweep points, and no stale statement of two sweeps remains.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "CHANGELOG.md gains one new first bullet under `## [Unreleased]` / `### Fixed` (CHANGELOG.md:55-57) in the Request, Root cause, Fix, Trade-off, Tests shape of its neighbour, without the phrase '3 of the 3 cited jobs'. docs/decisions.md gains only added lines after the end of D207 (line 6488): `## D208 · ...` with Status, Case, Decision, Alternatives, Tradeoff, Reversal cost and a `- **Provenance:**` bullet naming the files read and the tests run, written 'Extends D207 in prose only; no link in docs/decision-links.toml' and with none of the words amends, supersedes, superseded by (grep the diff for them). Run `cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to` (crates/athena-cli/src/decisions.rs:250, the pinned prefix and the Provenance rule) and `cargo test -p athena-core --test refusal_corpus`, which reads CHANGELOG.md and docs/decisions.md; I cite no result from it. No existing entry, no docs/decision-links.toml line and nothing under records/ changes.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "The CHANGELOG entry and D208 exist, D208 has Provenance and no link-needing phrase, and the pinned prefix of the log is unchanged.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "`git status` and `git diff --stat` list only crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs, CHANGELOG.md, docs/decisions.md and docs/design/continuous-landing.md. No athena.toml, defaults.toml, .github/workflows, prompt file, docs/decision-links.toml or records/ path appears. The text added to CHANGELOG.md, docs/decisions.md and the design note names no person, machine or address (the boundary scan in xtask/tests/policy.rs fails a tracked file that does).",
+      "command": "git diff --stat",
+      "observes": "The change set equals the deliverable list.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "4ce5ecc1cf559ca5eaf6106042b0a43deca1cdbcc38036d6a678020b6dbcbb5e"
+}

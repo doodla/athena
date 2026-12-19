@@ -191,13 +191,24 @@
 //!   cause of verified jobs left unmerged: the work list a run builds when it starts ([`Steps::queue`], from
 //!   `approved_work`, `queued_work` and `interrupted_work`) lists only jobs that still have something to
 //!   run, so a job that passed verification and then waited on its pull request was in no later run's list.
-//!   [`drain_with`] now sweeps ([`Drain::sweep_unmerged`]) twice, with the jobs [`Steps::unmerged`] lists
-//!   (`athena_core::steward::landable_work`, built from the job's state and pull-request link, never from the
-//!   queue): at the start, before any new work, and after the last item. Each job goes through the ordinary
-//!   landing step and is never run again; one that stays unlanded is a note with its job id. The start sweep
-//!   looks once at each pull request; the end sweep waits for the first pull request that was not polled in
-//!   this run, once, and looks once at the rest. `queue()` is unchanged: it feeds the plan that orders new
-//!   work, and a verified job needs no plan.
+//!   [`drain_with`] now sweeps ([`Drain::sweep_unmerged`]) three times, with the jobs [`Steps::unmerged`]
+//!   lists (`athena_core::steward::landable_work`, built from the job's state and pull-request link, never
+//!   from the queue): at the start, before any new work; between waves, before each wave after the first;
+//!   and after the last item. Each job goes through the ordinary landing step and is never run again; one
+//!   that stays unlanded is a note with its job id. The start sweep looks once at each pull request; the end
+//!   sweep waits for the first pull request that was not polled in this run, once, and looks once at the
+//!   rest. `queue()` is unchanged: it feeds the plan that orders new work, and a verified job needs no plan.
+//! - **A pull request that turns green during a run is merged between jobs, not at the end of the run.** Root
+//!   cause of the delay (pull request 727 had every check green at 18:59 UTC on 18 December and was still
+//!   unmerged at 22:51 UTC): the sweep ran only at run start and run end, so a pull request that turned green
+//!   while the queue worked other jobs waited for the whole run to end, and the fix it carried (urgent
+//!   requests picked up at the next job) was held behind unrelated jobs. The between sweep runs before each
+//!   wave after the first (one job under `drain`, up to `max_concurrency` under `drain_concurrent`), never
+//!   after the last wave (the end sweep follows it). It is one look at each pull request
+//!   ([`Steps::land_once`]): a pending one is left for the next sweep, is not a failure and delays no job. It
+//!   leaves a blocked job (its retry runs [`Steps::run`]), a job already landed or not landed in this run, and
+//!   the jobs of the wave that just ran (their own landing poll ended moments ago); the next between sweep
+//!   and the end sweep look at those.
 //! - **Stop at a job boundary.** [`Steps::stop_requested`] is asked before every job. A job that has started
 //!   is finished (landed and rated) and no further job starts: [`Stop::Requested`]. Nothing is killed.
 //!
@@ -659,8 +670,9 @@ pub enum Landing {
     /// The pull request is still open with its checks pending when the land step's poll ends: not a failure.
     /// A poll that turns green merges in the same locked step and is [`Landing::Landed`], never this. The
     /// drain reports the job as waiting to merge, does not retry the item, and goes on to the next item. The
-    /// merge is not tied to this run: the end-of-run sweep ([`Drain::sweep_unmerged`]) looks once more, and
-    /// the next run's start sweep lands the job once every check has finished, as does `athena land --pr`.
+    /// merge is not tied to this run: the sweeps ([`Drain::sweep_unmerged`]) before each later wave and at the
+    /// end of the run look once more, and the next run's start sweep lands the job once every check has
+    /// finished, as does `athena land --pr`.
     Waiting(String),
 }
 
@@ -740,7 +752,8 @@ pub trait Steps {
         self.land(job)
     }
     /// The verified jobs whose pull request is unmerged, oldest first ([`Unmerged`]): the work a run
-    /// started earlier left. Asked by the sweeps at the start and the end of a run. The default lists
+    /// started earlier left. Asked by the sweeps at the start of a run, before each wave after the first, and
+    /// at the end of the run. The default lists
     /// none, as for steps with no records.
     fn unmerged(&self) -> Vec<Unmerged> {
         Vec::new()
@@ -1472,6 +1485,9 @@ struct State {
     /// passes. The landing retry asks `Steps::rebase` again, and a branch already moved answers `Unchanged`,
     /// so without this a candidate whose re-check failed would land unchecked on the second try.
     owing: BTreeSet<String>,
+    /// The index in `jobs` of the first line of the wave being dispatched. The between-waves sweep leaves the
+    /// lines at or after it, because that wave's own landing step looked at its pull request moments ago.
+    wave_from: usize,
 }
 
 /// What a drain keeps from one plan to the next, merged into each fresh queue view by `Drain::prepare`. A
@@ -1656,6 +1672,9 @@ enum LandStep {
 enum Sweep {
     /// Before the queue is read, so before any new work.
     Start,
+    /// Before each wave after the first: one look at each waiting pull request, so one that turned green
+    /// while the last wave ran is merged before the next job starts.
+    Between,
     /// After the last item.
     End,
 }
@@ -1664,6 +1683,7 @@ impl Sweep {
     fn name(self) -> &'static str {
         match self {
             Sweep::Start => "start",
+            Sweep::Between => "between",
             Sweep::End => "end",
         }
     }
@@ -2190,18 +2210,28 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         )
     }
 
-    /// Lands the verified jobs whose pull request is unmerged ([`Steps::unmerged`]), before new work (`Start`)
-    /// and after the last item (`End`). Root cause this closes: a merge was tied to the run that opened the
-    /// job's pull request, so a verified job whose pull request was pending when that run's poll ended was in
-    /// no later run's work list and stayed unmerged.
+    /// Lands the verified jobs whose pull request is unmerged ([`Steps::unmerged`]), before new work (`Start`),
+    /// before each wave after the first (`Between`) and after the last item (`End`). Root cause this closes:
+    /// a merge was tied to the run that opened the job's pull request, so a verified job whose pull request
+    /// was pending when that run's poll ended was in no later run's work list and stayed unmerged; and the
+    /// sweep ran only at run start and run end, so a pull request that turned green while a long run worked
+    /// waited for the whole run to end (pull request 727: every check green at 18:59 UTC and unmerged at
+    /// 22:51 UTC on 18 December).
     ///
     /// Each job goes through [`Drain::land`], the ordinary landing step, and is never run again. A blocked job
     /// first has its landing retried through [`Steps::run`]; it is landed only if that lands it locally. The
-    /// start sweep looks once at each pull request ([`Steps::land_once`]), so a pending one cannot hold up new
-    /// work. The end sweep waits for the checks once ([`Steps::land`]) for the first job this run did not poll,
-    /// and looks once at every other, so a sweep waits at most one full window. Only the newest verified job of a line is
-    /// landed (the older ones are noted), so a second copy of the same work cannot merge. The end sweep leaves
-    /// a job this run's own landing step found not landed, which would only repeat it.
+    /// start and between sweeps look once at each pull request ([`Steps::land_once`]), so a pending one cannot
+    /// hold up new work. The end sweep waits for the checks once ([`Steps::land`]) for the first job this run
+    /// did not poll, and looks once at every other, so a sweep waits at most one full window. Only the newest
+    /// verified job of a line is landed (the older ones are noted), so a second copy of the same work cannot
+    /// merge. The end sweep leaves a job this run's own landing step found not landed, which would only
+    /// repeat it.
+    ///
+    /// The between sweep also leaves three kinds of job, because a look would only repeat work or could hold
+    /// the next job: a blocked job (its retry runs [`Steps::run`], which `Start` and `End` keep), a job whose
+    /// line says `landed` or `not landed`, and a job of the wave that just ran (its own landing poll ended
+    /// moments ago; the next between sweep and the end sweep look at it). Only the jobs it looks at are
+    /// listed in its output line.
     ///
     /// A job that stays unmerged is not a failure: it is a note with its job id, and the next run lists it
     /// again. The sweep ends at a stop request, at a stop that ends the run, and at a spent budget.
@@ -2209,7 +2239,24 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         if self.sweep_blocked() {
             return;
         }
-        let list = self.steps.unmerged();
+        let mut list = self.steps.unmerged();
+        if phase == Sweep::Between {
+            let st = self.st();
+            list.retain(|work| {
+                if work.blocked {
+                    return false;
+                }
+                match st.jobs.iter().position(|l| l.job == work.job) {
+                    None => true,
+                    Some(at) => {
+                        let landing = &st.jobs[at].landing;
+                        at < st.wave_from
+                            && !landing.starts_with("landed")
+                            && !landing.starts_with("not landed")
+                    }
+                }
+            });
+        }
         if list.is_empty() {
             return;
         }
@@ -2274,7 +2321,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     landing: "not attempted".into(),
                 }),
             };
-            let once = phase == Sweep::Start || waited || this_run("waiting to merge");
+            let once = phase != Sweep::End || waited || this_run("waiting to merge");
             let item = Item::queued(&work.job, &work.title);
             let step = self.land(&work.job, at, once);
             let shown = self.st().jobs[at].landing.clone();
@@ -3144,6 +3191,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 queue: LandingQueue::default(),
                 rebases: RebaseTally::default(),
                 owing: BTreeSet::new(),
+                wave_from: 0,
             }),
             landing: Mutex::new(()),
             wake: Condvar::new(),
@@ -3748,6 +3796,15 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
         if batches.is_empty() || d.stopped() {
             break;
         }
+        // A wave has run and another is about to start: a pull request that turned green while the last wave
+        // ran is merged now, not at the end of the run. Not on the first pass (no wave has run) and not after
+        // the last wave (the end sweep follows it).
+        if !wave.is_empty() {
+            d.sweep_unmerged(Sweep::Between);
+            if d.stopped() {
+                break;
+            }
+        }
         let mut now = batches.remove(0);
         // At most `wave_size` items of the group run now. The rest of the group is not dispatched (a later
         // wave takes it, after the queue is read and the plan built again, so an item added meanwhile can
@@ -3759,6 +3816,8 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
         wave = now.iter().map(|i| i.job.clone()).collect();
         d.st().tried.extend(wave.iter().cloned());
         d.note_dispatch(&wave, &plan, &view.plan);
+        let from = d.st().jobs.len();
+        d.st().wave_from = from;
         run(d, vec![now], batches);
         if d.stopped() {
             break;
@@ -9347,7 +9406,8 @@ mod unmerged_sweep {
     use athena_core::Quiet;
     use std::cell::{Cell, RefCell};
 
-    /// `unmerged` answers one list per ask (the start sweep's, then the end sweep's) and nothing after.
+    /// `unmerged` answers one list per ask (the start sweep's, one per between sweep, then the end sweep's) and
+    /// nothing after.
     struct Sweeper {
         lists: RefCell<VecDeque<Vec<Unmerged>>>,
         answers: RefCell<VecDeque<Landing>>,
@@ -9614,5 +9674,66 @@ mod unmerged_sweep {
             1,
             "the end list was never asked"
         );
+    }
+
+    #[test]
+    fn a_waiting_pull_request_is_looked_at_once_between_waves_and_not_after_the_last_wave() {
+        // Asks of `unmerged`: start (empty), one before the second wave, then the end sweep. The fake `read`
+        // returns no job, so each item is read twice (one retry) and is not run.
+        let mut steps = sweeper(
+            vec![
+                vec![],
+                vec![work("j-x", false, &[])],
+                vec![work("j-y", false, &[])],
+            ],
+            vec![waiting(), waiting()],
+        );
+        steps.queue = vec![Item::queued("j-1", "t"), Item::queued("j-2", "t")];
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        // j-x is looked at once between the waves (no wait); j-y, listed only after the last wave, gets the
+        // end sweep's full wait. Without the between sweep the end sweep would take j-x with a full wait.
+        assert_eq!(
+            steps.calls(),
+            ["read", "read", "land_once j-x", "read", "read", "land j-y"]
+        );
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.stop, Stop::QueueEmpty);
+        // Waiting is a note, not a failure of the job that looked.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("j-x") && n.contains("still unmerged")),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn the_between_sweep_leaves_a_blocked_job_a_failed_job_and_the_waves_own_job() {
+        // Asks of `unmerged`: start (j-n is not landed), before the second wave (a blocked job, the first
+        // wave's own job j-1 and j-n), then the end sweep (empty). Each unreadable item is read twice.
+        let mut steps = sweeper(
+            vec![
+                vec![work("j-n", false, &[])],
+                vec![
+                    work("j-b", true, &[]),
+                    work("j-1", false, &[]),
+                    work("j-n", false, &[]),
+                ],
+                vec![],
+            ],
+            vec![Landing::NotLanded(
+                "another landing changed the same lines".into(),
+            )],
+        );
+        steps.queue = vec![Item::queued("j-1", "t"), Item::queued("j-2", "t")];
+        let report = drain(&steps, limits(), &Quiet).unwrap();
+        // j-b is not retried (no `run`), j-1 belongs to the wave that just ran, and j-n was not landed.
+        assert_eq!(
+            steps.calls(),
+            ["land_once j-n", "read", "read", "read", "read"]
+        );
+        assert_eq!(report.landed, 0);
     }
 }
