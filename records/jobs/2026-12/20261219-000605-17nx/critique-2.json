@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-000605-17nx",
+  "round": 2,
+  "at": "2026-12-19T09:09:57.853603411Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The status notice says the dead drain's whole budget is available again. That is a guess, and records the code can read could narrow it.",
+      "evidence": "Decision 3 says the Status notice \"says its spend is not recorded, so the whole budget is available again\", and its command repeats the original `--budget`. drain.pid does not hold spend, but the invocation records do (`Records::all_invocations`, per the system facts), and the pid record holds the drain's start time `at` (drain.rs:4389). So 'the whole budget is available again' is stated as fact, not read. It also invites the user to spend the full budget a second time. Fix: Drop 'so the whole budget is available again'. Say only that the command repeats the limits the dead drain was started with, and that money it spent before it died is not subtracted. Alternatively, add a small spend estimate from invocations recorded since `at`, labelled as an estimate.",
+      "location": "Decision 3 (NoticeFor::Status wording); Risk 3",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "detach.rs has no producer-killing script. The helper `killing_scratch_athena` must build one from `common::Scenario`.",
+      "evidence": "`killing_producer` (tests/drain.rs:6339) and `rated_scenario` (tests/drain.rs:7141) are private to the drain test binary. detach.rs imports only `FakeAgentDriver` and `common::*` (detach.rs:8-28). `common::Scenario` with `.script()` (common/mod.rs:418, 563) and `test_support::plenty_of_space` (common/mod.rs:181) are what detach.rs can reach. Fix: State in step 8 that the helper wraps `Scenario::default().script()` (or a rated Scenario built in detach.rs). It should set the producer turn to `InvocationOutcome::Killed` with no structured output, as `killing_producer` does. Do not import the helper from tests/drain.rs.",
+      "location": "Plan step 8; Demonstration for criterion 3 (Test seam)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "After a rebuild re-exec the recorded limits are the ones left, but the notice calls them the limits the drain was started with.",
+      "evidence": "`acquire`'s carried-over branch rewrites the record (drain.rs:4604-4610), and the re-exec passes `left` (commands.rs:419). A notice after a reclaim that follows a rebuild would therefore show the remaining budget under 'started with'. Fix: Word it as 'the limits this drain last started with' (or 'last ran with'), so it is true in both cases.",
+      "location": "Decision 2 / Risk 3 (rebuild re-exec)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I accept the round 2 plan. I checked it against the snapshot with Read and Grep; I ran no commands. The round 1 major finding is resolved. Criterion 3 is now shown by two tests that run the real `athena drain` binary over a dead pid file and an interrupted job. Those tests would fail if the `announce_dead_drain` call were removed, moved after `guarded`, or moved after `start_drain_worker`, or if the `!in_worker` guard were dropped. The facts these tests rely on hold in the code:\n- `nested::prepare` reuses `ATHENA_SCRATCH_DIR/repo` across nested commands (nested.rs:24-45).\n- `PidGuard::acquire` replaces a dead pid file before `run` (drain.rs:4612-4616).\n- `Terminal::line` writes to stderr (main.rs:619-622).\n- `Drain::push` prints `drain      <item> → …` through the same Ui (drain.rs:1750).\n\nThe three round 1 minor findings are also addressed: the line-0 assertion is gone, the kill test now uses job limit 9 and rating threshold 5, and the notice has a separate wording for drain start. The dependents list matches every `PidRecord`, `guarded`, `acquire` and `dead_drain_notice` site in the workspace. `drain_status_json` builds its JSON field by field, so the new keys do not reach it (main.rs:830-845). The plan adds no athena.toml field and no refusal rule. Three minor points remain, none blocking: the status-context wording says the whole budget is available again; the detach.rs helper needs its own producer-killing script; and after a rebuild re-exec the recorded limits are the ones left, not the original ones."
+}

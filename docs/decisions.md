@@ -6573,3 +6573,84 @@ should replace those estimates with its figures.
   by `ReadingRuleStats::compute` in `crates/athena-core/src/status.rs`. The "not measured" rule: a gate whose
   records are not read is never called silent. Ran: `cargo test -p athena-core gate_counts`. Not measured: the
   live count per rule over the real records.
+
+## D210 · The drain compares the installed build with the checkout before it continues or restarts, and rebuilds when it is behind
+
+- **Status:** accepted and built. Code: `crates/athena-cli/src/drain.rs` (`Steps::build_stale`,
+  `installed_build_stale`, `Drain::rebuild_if_due`, `Drain::rebuild_current`, `Drain::last_look_before_restart`,
+  `drain_with`).
+- **Case:** On 19 December, around 9:15pm Pacific, after the job Build Hades cut 1 landed, a drain printed
+  "continuing with the new build" and restarted onto an installed binary built before that landing. The start
+  check of the restarted process (`stale_build_line`, compared with the head for the build paths) refused it with
+  `stale build: run ./setup.sh`, and the run exited with code 1 and $50.94 of its budget unspent. Earlier in the
+  same run another landing had rebuilt correctly. The rebuild was decided by one thing only: the flag
+  `State::rebuild_due`, set by a landing whose reported path list named a build path (D140), and acted on in
+  `finish` after a landing. Nothing compared the installed build with the head before the restart. The exact
+  path that skipped the rebuild is not shown by the code, and the drain log and records of that run were not
+  available to this change. The code has three candidates, each now a test: a landing whose path list was empty
+  or named no build path (`RealSteps::land_with` falls back to an empty list when the candidate cannot be read; a
+  landing by another process moves the head the same way); a rebuild that ran but left the installed build behind
+  the head; and a parallel run whose restart was built before another worker's landing. A person can tell the
+  causes apart from the drain log of that run. If no `drain      the landing changed Athena's own code;
+  rebuilding and installing it (setup.sh)` line came before `drain      continuing with the new build`, a
+  landing was missed by the flag, and the queue now carries on. If a `drain      Athena rebuilt and installed`
+  line came just before the refusal, the build installed an older commit, and the queue now stops with the output
+  (see the tradeoff).
+- **Decision:** Amends D140 (a partial revision): the path list stays a trigger, and the installed build's own
+  state is added. `Steps::build_stale` (default None; `RealSteps` returns None when the checkout has no `setup.sh`)
+  runs the installed binary's `--version`, reads the commit and asks `athena_core::status::stale_build_line`,
+  the start check's rule, in one function, `installed_build_stale`, which `RealLifecycle::installed_stale`
+  also calls. The drain asks it at three points. After every landing, `rebuild_if_due` rebuilds when the flag is
+  set or the installed build is behind. After each build, `rebuild_current` asks again, builds at most twice
+  per check, and a second build that is still behind ends the run as `Stop::RebuildFailed` with the reason in
+  `Report::rebuild_output`; a build that fails ends it at once with the build output, as before, because the same
+  source fails the same way. And once more before a `Rebuilt` pass hands over (`last_look_before_restart`, taken
+  after the workers have joined and before the report takes the state, only when no stop was asked for), so a
+  head that moved after the per-landing rebuild is covered. The restarted process therefore never meets the start
+  check's refusal. No new stop, record or configuration key is added, and `BUILD_PATHS`, the start check and the
+  text of its refusal are unchanged: no refusal rule is added (0% of past accepted readings refused).
+- **Alternatives:**
+  - (a) Fix only the landing path that skipped the flag: rejected, the path is not shown, and the next unflagged
+    path (an empty list, a landing by another process, a rebuild that installs an older commit) would leave the
+    same fault.
+  - (b) Check only inside `follow_restart`: rejected, it takes a finished report and has no `Steps`, so it cannot
+    build.
+  - (c) A second staleness rule in the drain: rejected, two rules drift; the test
+    `the_production_half_of_drain_rs_holds_no_second_copy_of_the_stale_build_rule` fails on a second copy.
+  - (d) Give `Drain` a `Lifecycle`: rejected, `Steps` already owns `rebuild`, and a second world for one method
+    changes every constructor and test.
+  - (e) Loop the build until it matches: rejected, unbounded against a build that never matches the head.
+  - (f) A new stop for "rebuilt but still behind": rejected, `RebuildFailed` already means the build the run needs
+    was not installed, and every reader of it reads only the stop and the text.
+- **Tradeoff:** A run whose installed binary is behind for an unrelated reason (a drain started from a binary that
+  was not installed, or code committed by hand and not installed) now builds at its next landing, and
+  `setup.sh` refuses a dirty working tree, so such a run ends as `RebuildFailed` with that message where it
+  used to carry on until its next restart or start refused it. If `setup.sh` succeeds but the installed binary
+  still names an older commit, or is installed somewhere other than `$ATHENA_HOME/bin/athena`, the queue still
+  stops, now as `RebuildFailed` with the reason and after two builds, instead of as a refused restart; no loop
+  can make that build current, so the stop is bounded and the budget stays unspent. One more `--version` process
+  and one `git diff` run after each landing and before each restart, under the landing lock; not measured, an
+  estimate well under a second against jobs that run for minutes. The last look can build for a run that
+  `drain_with` then reports as `NeedsReinstall` (an earlier worker's stored `Rebuilt`, a later landing of an
+  unreadable config, an install behind at the end); that build is the one the reinstall advice asks for and at
+  most two are spent. `Stop::Rebuilt` keeps its meaning and now also means the installed build was checked
+  against the head.
+- **Reversal cost:** Low; remove the three calls, `Steps::build_stale` and its `RealSteps` override, and
+  put the body of `installed_build_stale` back into `RealLifecycle::installed_stale`. No record, link or
+  configuration changed.
+- **Provenance:** Request: make the queue rebuild after every landing that changes its own code before it
+  continues (job 20261219-053402-nw76; incident: the 19 December drain that ended with $50.94 left). Read:
+  `crates/athena-cli/src/drain.rs` (`Drain::land`, `rebuild_if_due`, `finish`, `drain_with`, `follow_restart`,
+  `RealSteps::land_with`, `RealLifecycle::installed_stale`), `crates/athena-core/src/status.rs`
+  (`BUILD_PATHS`, `stale_build_line`) and `crates/athena-cli/src/wiring.rs` (`installed_binary`). Ran:
+  `cargo test -p athena-cli --test drain` and `cargo test -p athena-cli --lib the_production_half_of_drain_rs`.
+  Negative runs, each with the new tests kept: with the base `rebuild_if_due` and no last look, six tests fail
+  (`a_rebuild_that_leaves_the_installed_build_behind_is_rebuilt_before_the_restart`,
+  `a_landing_that_hides_its_code_change_still_gets_a_rebuild`,
+  `two_code_landings_in_one_pass_end_with_the_installed_build_at_the_last_head`, the hidden case of
+  `a_swept_landing_that_changes_build_paths_is_rebuilt_before_the_restart`,
+  `a_rebuild_that_stays_behind_ends_the_run_as_rebuild_failed_after_two_rebuilds` and
+  `the_last_look_before_a_restart_rebuilds_when_the_head_moved`) and the real-path tests pass; with only the last
+  look removed, only `the_last_look_before_a_restart_rebuilds_when_the_head_moved` fails; with the `RealSteps`
+  override removed, only `real_steps_and_the_restart_command_see_a_stale_installed_binary` fails. Not measured:
+  the cost of the check, and which of the three candidates the 19 December run took.

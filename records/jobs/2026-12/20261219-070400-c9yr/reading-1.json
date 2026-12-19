@@ -1,0 +1,186 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-070400-c9yr",
+  "n": 1,
+  "at": "2026-12-19T08:38:17.946083319Z",
+  "invocation_seq": 1,
+  "base_commit": "127bcdcb4a0758e88b36ba00b5d03739d46d151e",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Close a job's pull request when the job can no longer land it",
+  "summary": "Today a pull request closes only when a later merged one carries all its commits (`close_carried_prs` in gh/landing.rs). So pull requests of rejected, failed, abandoned or stale jobs stay open for good. The goal is that a pull request is open only while its job can still land it: Athena closes it with an explanatory comment when the job closes unlanded, and sweeps the existing leftovers. The audience is Sri, who never sees these leftovers.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require new tests and passing fmt, clippy and test."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Behavior criteria check PRs actually closed through the fake host, not that wiring exists."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix closes at the job closing path and sweeps existing leftovers, not just the named PRs."
+    },
+    {
+      "id": "mechanism",
+      "how": "The rule is enforced by code and tests, not prose."
+    },
+    {
+      "id": "strangers",
+      "how": "Close comments and docs are written for an outside reader."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri (owner) wants the open pull request list to hold only pull requests whose job can still land them; the figure of 219 comes from the relay note, not measured by me.",
+    "Code survey: read crates/athena-core/src/run/close.rs (close_dispatched sets state Rejected/Failed and commits closing records with no host call), crates/athena-core/src/gh/landing.rs (close_carried_prs closes only earlier PRs carried by a merged one, via host.close_pr, returning warnings and never failing), crates/athena-core/src/gh/client.rs (close_pr(number, comment) at line 96, default is an error, real impl PATCHes state closed then comments; PrState Open/Merged/Closed), and grep hits in reconcile.rs, steward.rs and hestia.rs. Entry: Athena::go reaches close_dispatched; the closing state is known there. The new behavior closes the job's PR (found from its PrLink record) after the outcome commit for Rejected/Failed/abandoned, only when the host reports it open, and a failure to close is a warning, never a job failure. No new record type is expected, so check_record_file/AnyRecord need no change; if a record is added, the AnyRecord round trip test must cover it.",
+    "Environment: GitHub host via the existing gh client in crates/athena-core/src/gh (read PR state, write close and comment). Tests use the fake host in gh/tests.rs and the testkit, so no network is needed. Real PRs (#728, #729, #698-#700, #503) are reached only when Athena runs; this job does not close them by hand.",
+    "Design choice: a PR is kept open while the job is retryable (a retry of the same job branch can still land it) and closed when the job closes Rejected, Failed or abandoned. A retried request is a new job, so the earlier job's PR is closed with a comment naming the retry's PR when known. Existing leftovers are handled by a sweep in the reconcile/drain path: any open PR whose job is closed unlanded and not carried is closed, bounded by a stale age for PRs with no closing outcome. The age comes from config with a documented default; no governance file change is expected unless a config key is added.",
+    "Existing code: extend crates/athena-core/src/gh/landing.rs (close_carried_prs, close_pr), crates/athena-core/src/gh/client.rs and crates/athena-core/src/reconcile.rs, rather than add a parallel closer. docs/design/hades.md and docs/design/hestia.md currently leave closing leftovers to Sri; they are updated to say Athena closes them itself.",
+    "Field meaning: if a stale-age config key is added, it is a new key in athena-data config; I assume none is needed and reuse the existing 'never-merged pull request age' wording in hades.md section on never-merged pull requests. Consumers: none found for a new key.",
+    "Scope: the sweep closes only PRs Athena provably opened (head branch from work_branch(job) with a PR record), never other PRs, and never one whose job landed or is still running."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A test in crates/athena-core (gh/tests.rs or run/tests.rs) using the fake host closes a job as Rejected through close_dispatched and the host then reports its PR closed with a comment; run `cargo test -p athena-core` and the test fails if the new close call is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a PR whose job is still retryable or running, or whose job landed, is not closed, and a PR the host reports as already merged or closed gets no close call; run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a failure of host.close_pr yields a warning and the job's outcome and records are unchanged; run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A sweep test over fixture records with open PRs of rejected, failed, abandoned and stale jobs (like #728, #729, #698-#700, #503) closes each once, leaves open the PR of a live job, and a second run closes nothing; run `cargo test -p athena-core` and `cargo test -p athena-cli`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy --all-targets and cargo test pass on the final tree (recorded checks count).",
+      "kind": "behavior"
+    },
+    {
+      "text": "docs/design/hades.md and docs/design/hestia.md no longer say closing leftover pull requests is left to Sri; they state Athena closes the pull request of an unlanded job and name the rule for when a pull request stays open.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md with a Provenance bullet records the rule 'a PR is open only while its job can land it' and the choice of retry handling; no existing entry is edited. CHANGELOG.md records the change.",
+      "kind": "content"
+    },
+    {
+      "text": "The close comment text names the job, its outcome and reason, and the retry's PR when one exists, so a reader of a closed PR can tell why it closed (checked in the diff of landing.rs or close.rs).",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/reconcile.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/gh/client.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "docs/design/hades.md",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "docs/design/hestia.md",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Closing the existing 219 open pull requests by hand or with a one-off script outside Athena's own code path.",
+    "Changing how merged pull requests carry earlier ones (close_carried_prs behavior stays).",
+    "Deleting remote branches or worktrees (Hestia's leftover reporting).",
+    "Editing records/ or existing docs/decisions.md entries."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 1.0,
+        "p50": 3.0,
+        "p90": 9.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 8000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6877897990726429,
+      "p_user_intervenes": 0.09113573407202216,
+      "cost_usd": {
+        "p10": 0.5591729794694095,
+        "p50": 1.6272965,
+        "p90": 7.619508547464745
+      },
+      "wall_time_s": {
+        "p10": 614.3319181962017,
+        "p50": 2314.132037108916,
+        "p90": 5137.424311059108
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the change touches the closing path, a sweep and two design docs, and is hard-class, so planner and critic run.",
+  "hard_reason": "It changes the run pipeline's job closing and landing (PR lifecycle in run/close.rs and gh/landing.rs) and adds a rule that closes work on the host, so a mistake could close a pull request that can still land.",
+  "producer_effort": "high"
+}

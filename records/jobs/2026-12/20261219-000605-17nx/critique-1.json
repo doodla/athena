@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-000605-17nx",
+  "round": 1,
+  "at": "2026-12-19T09:03:53.382340072Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Criterion 3 is about `athena drain`, but no test runs it over a dead drain with interrupted jobs, and the in-process ordering check proves nothing",
+      "evidence": "Criterion 3: \"A test shows `athena drain`, when started over a dead drain with interrupted jobs, prints the notice naming those jobs before it resumes them.\" The planned test `announce_dead_drain_prints_the_notice_before_the_drain_resumes_the_job` calls `drain::announce_dead_drain(..)` and then `drain::drain(..)` itself. The test, not production code, sets the order, so the 'line 0 / every drain line after it' assertion always passes. The behaviour that matters is that `commands::drain` calls `announce_dead_drain` before `guarded` replaces the pid file (drain.rs:4612-4616) and before `drain_concurrent` runs. The plan says that call is 'checked by the diff' and 'not driven positively'. The only binary-level test is a negative one (nothing interrupted). If the call were removed or put after `guarded`, every planned test would still pass. The stated reason, that a nested run cannot be left interrupted deterministically, is not shown. The nested scratch repo and state persist across nested commands (wiring.rs:233-242; detach.rs `queue` and then `drain`), and `interrupt` (tests/drain.rs:6353) already builds an interrupted job in process. Fix: Give the start order a seam that production uses. For example, move the non-worker start sequence out of `commands::drain` into a drain.rs function that takes `&dyn Ui`, `&dyn Procs`, `in_worker`, the limits and the run closure (announce, then `guarded`, then run). `commands::drain` calls it with `Terminal`. Test that function with `Lines`, `interrupt` and a dead pid record with limits. Assert that the notice is recorded before any drain line, that the retried job lands, and that with `in_worker = true` no notice is printed. Alternatively, build the interrupted job inside the nested scratch repo and run the binary `drain --foreground`, asserting the notice on stderr. Either way, the test must fail if the call is removed or moved after `guarded`.",
+      "location": "Demonstrations, criterion 3; plan step 6 (commands.rs `drain`, lines 364-422)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The line-0 assertion contradicts how `announce_dead_drain` prints the notice",
+      "evidence": "Step 4 says `announce_dead_drain` prints each line of the notice through `ui.line`. Line 0 of the notice is the header 'the drain is not running and 1 job was left interrupted ...' (display.rs:2108-2112). The job id is on the next line and the command on the last, so line 0 contains neither. Fix: Assert that the first lines recorded are the notice's lines (header, job line, command line), in that order, and that the first drain line comes after the last of them. Or print the notice as a single `ui.line` call and say so.",
+      "location": "Demonstrations, criterion 3, assertion 'recorded line 0 holds the job id and the exact resume command'; plan step 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The kill test lowers the job limit to 3, so the drain ends sooner than in the setup the plan copies",
+      "evidence": "`a_drain_survives_the_death_of_its_launcher` (detach.rs:1095-1112) queues 8 items with the default job limit of 5 (drain.rs:385), so the drain 'cannot finish before the launcher is killed'. Part C passes `--job-limit 3`. That gives the worker fewer jobs and a shorter run before the `Running(record)` read and the SIGKILL. If the drain ends first, the pid file is gone and the test fails. Fix: Keep a job limit above the number of queued items, for example `--job-limit 9` with 8 items, or queue more items. Use a rating threshold other than the default (for example 5) so the test still checks that a non-default value is stored.",
+      "location": "Demonstrations, criterion 2 part C; Risks (timing of the detach kill test)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "At `athena drain` start, the notice tells the user to run a command they are already running",
+      "evidence": "`display::dead_drain_notice` ends with 'resume them with `athena drain ...`' (display.rs:2116-2118). When `announce_dead_drain` prints it at the start of `athena drain --budget Y`, that same drain resumes the jobs at once (drain.rs:3694-3706). The limits it runs with may differ from the recorded ones, and the notice does not say so. Fix: Have `announce_dead_drain` pass a context flag, or use a separate final line. At drain start, say that this drain retries the listed jobs now, and show the dead drain's recorded limits next to the current ones. Keep the exact resume command for `status` and `drain-status`.",
+      "location": "Plan step 5 and Decision 4 (notice wording when printed by `athena drain` itself)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot with Read and Grep; I ran no code. The plan follows the accepted reading. The root cause, a `PidRecord` that keeps no limits (drain.rs:4378-4390), is fixed in the one record every consumer reads. The named functions and call sites exist as cited: `guarded` at 4683, `acquire` at 4572, `reexec_args` at 647, the notice at display.rs:2100, and the callers at commands.rs:388, 539 and 611. The dependents list matches every `PidRecord`, `guarded` and `dead_drain_notice` reader I found. NaN is ruled out because `parse_budget` (main.rs:780-785) accepts only finite values above zero, so the manual `Eq` is sound. One major gap remains. Criterion 3 requires that `athena drain` prints the notice before it resumes the jobs. The planned test calls `announce_dead_drain` and then `drain::drain` itself, so its ordering assertion always passes. The production call in `commands::drain` is never run by a test with an interrupted job, so deleting or moving it would go unnoticed. The planner should add a seam that production uses for the start sequence, or a nested-binary test with an interrupted job. Three minor issues: the line-0 assertion contradicts printing the notice one line at a time; the kill test's job limit of 3 makes it more likely to be flaky; and the notice printed at drain start tells the user to run the command they are already running. Verdict: revise."
+}

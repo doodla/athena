@@ -331,3 +331,31 @@ Athena's decision log, not here. Newest last.
 - PRs 675, 677 and 678 still wait: `athena land --pr` stops with HTTP 422 because it creates a new pull request
   instead of reusing the open one (intervention 20261213-062156-2rp7). A fresh cloud checkout is shallow, which
   also blocks landing until `git fetch --unshallow` (intervention 20261213-062041-nrqd). Never merge them by hand.
+
+## OP-26. Partner, not only relay; filing is implied; a short strategy page (2026-12-18)
+
+- Sri: "I want it to reflect strategy a bit more. I want you to be more of a partner with Athena. It's your place
+  to reach me", and "It can be shorter. I don't scroll too far down". The status page leads with Sri's goal
+  (Athena reliably fixes itself) and the seven aims, each marked moving, partly or stuck with evidence. Then
+  one short band in the operator's own voice: what I see, what I'm pushing and why, what is next or stuck,
+  and any call that is Sri's. The day's details come last, folded. The 4-hourly task's prompt carries the same.
+- Partner means: notice problems and check them against the records. Sri, the same day: "Not too eagerly. Be
+  subtle so Athena gets smarter." So file sparingly: Sri's own words always, but my observations only when
+  Athena's roles have had their chance and missed it, and then as the symptom, not the diagnosis or the fix,
+  so Athena's own roles have to find the cause. Check Athena's answers against the records. Give Sri recommendations, not
+  surveys. Still never do Athena's work or hand-merge.
+- Sri: "Isn't it implied that I want things built?" and "Don't wait on me so much". File what Sri asks or
+  implies right away. Bring Sri only direction and product calls.
+- Sri's direction of 2026-12-18: "keep at it. No arbitrary job failures. If something fails, keep at it till it
+  works, or is deemed impossible." Sri's build-queue idea is held back on purpose (kept outside the
+  repository) to see whether Athena reaches it from the throughput problem alone.
+- Sri approved: Athena may close its own dead pull requests (relayed). Retiring stale requests is not yet approved.
+- Sri, 2026-12-18: "Feel free to run test with Athena as well. Then tell me how it went and what we should do. I
+  think we should generally work at a high level only." The operator may set up tests of Athena (such as the
+  held-back build-queue idea) without asking, then report the result and a recommendation. Stay at the level of
+  goals and outcomes; leave mechanisms to Athena.
+- Sri's goal, not urgent, relayed: Athena should always have a concrete understanding of the environments it works
+  in, from observation and information, not assumption.
+- Sri, 2026-12-19: "always keep the bitter lesson in mind. Models will only get better. Don't let out harness hobble
+  Athena. The roles are kinda just there to make sure we're thinking of stuff". Relayed. For the operator: judge
+  every rule, role and rescue by whether it helps the model or hobbles it; roles are prompts to think, not walls.
