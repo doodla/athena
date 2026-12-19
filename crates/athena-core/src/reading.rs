@@ -536,8 +536,44 @@ impl Athena {
         redactor: &Redactor,
         ui: &dyn Ui,
     ) -> Result<(Option<Reading>, Vec<Invocation>, Option<String>)> {
-        let (reading, first, error) = self.read_once(
+        self.read_seeded(
             jc, records, job, request, attempt, history, n, seq, spent, None, redactor, ui,
+        )
+    }
+
+    /// As [`Athena::read_for`], where `seed` is a diagnosis given to the first run of the read as its correction
+    /// ([`refusal_seed`]): the request's earlier reads were refused and this one says why. The seeded first run
+    /// is still the first run of its read (stored as attempt 1), so [`read_ends`] counts one read, not two.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_seeded(
+        &self,
+        jc: &JobConfig,
+        records: &Records,
+        job: &JobId,
+        request: &Request,
+        attempt: Option<&EarlierAttempt>,
+        history: &[(Reading, Option<String>)],
+        n: u32,
+        seq: u32,
+        spent: f64,
+        seed: Option<&str>,
+        redactor: &Redactor,
+        ui: &dyn Ui,
+    ) -> Result<(Option<Reading>, Vec<Invocation>, Option<String>)> {
+        let (reading, first, error) = self.read_once(
+            jc,
+            records,
+            job,
+            request,
+            attempt,
+            history,
+            n,
+            seq,
+            spent,
+            seed,
+            seed.is_some(),
+            redactor,
+            ui,
         )?;
         let Some(ReadError::Refused(refusal)) = error else {
             return Ok((reading, vec![first], error.map(ReadError::into_text)));
@@ -558,6 +594,7 @@ impl Athena {
             seq + 1,
             spent_after,
             Some(&refusal),
+            false,
             redactor,
             ui,
         ) {
@@ -579,7 +616,9 @@ impl Athena {
     }
 
     /// One run of the reader: the invocation, and the reading it made or why it made none. `refusal` is the
-    /// text of the refusal of the reading made just before, given to the reader as a correction.
+    /// text of the refusal of the reading made just before, given to the reader as a correction. `seeded` says
+    /// the correction is a diagnosis of earlier reads ([`refusal_seed`]), not the refusal of this read's first
+    /// run: the run is then still the first of its read.
     #[allow(clippy::too_many_arguments)]
     fn read_once(
         &self,
@@ -593,6 +632,7 @@ impl Athena {
         seq: u32,
         spent: f64,
         refusal: Option<&str>,
+        seeded: bool,
         redactor: &Redactor,
         ui: &dyn Ui,
     ) -> Result<(Option<Reading>, Invocation, Option<ReadError>)> {
@@ -752,8 +792,9 @@ impl Athena {
                 Err((rule, format!("the reader's output was invalid: {e:#}")))
             }
         };
-        // The second reading of a run is the one made with a refusal as its correction.
-        let attempt_number = if refusal.is_some() { 2 } else { 1 };
+        // The second reading of a run is the one made with a refusal as its correction. A diagnosis given to
+        // the first run is not a refusal of this read, so that run is still attempt 1.
+        let attempt_number = if refusal.is_some() && !seeded { 2 } else { 1 };
         match judged {
             Ok(reading) => {
                 record.reading_attempt = Some(ReadingAttempt {
@@ -1004,18 +1045,8 @@ impl Athena {
         refuse_banned_input(text)?;
         let jc = JobConfig::at(&self.git, &head)?;
         let records = crate::store::Records::load(&self.git, &head)?;
-        let mut id = RecordId::generate(crate::now());
-        while records.jobs.contains_key(id.as_str()) {
-            id = RecordId::generate(crate::now());
-        }
-        let job = JobId::Id(id);
-        let redactor = self.redactor(&jc.config, Some(&job))?;
-        let request = Request {
-            job: job.clone(),
-            text: redactor.redact(text.trim())?,
-            received_at: crate::now(),
-            channel: "cli".into(),
-        };
+        let (request, redactor) = self.new_request(text, &jc, &records)?;
+        let job = request.job.clone();
         if admission {
             earlier_attempt_with(&records, &request.text, &redactor, &|j| self.running(j))?;
             self.preflight(&jc, 0.0, ReserveStage::Admission)?;
@@ -1030,6 +1061,30 @@ impl Athena {
             ),
         )?;
         Ok((job, commit))
+    }
+
+    /// A new request record for `text`: a job id no job of `records` has, the redacted words, the time now and
+    /// the `cli` channel. Nothing is written. Returns the redactor of the job as well, for a caller that has
+    /// more to redact.
+    pub(crate) fn new_request(
+        &self,
+        text: &str,
+        jc: &JobConfig,
+        records: &Records,
+    ) -> Result<(Request, Redactor)> {
+        let mut id = RecordId::generate(crate::now());
+        while records.jobs.contains_key(id.as_str()) {
+            id = RecordId::generate(crate::now());
+        }
+        let job = JobId::Id(id);
+        let redactor = self.redactor(&jc.config, Some(&job))?;
+        let request = Request {
+            job,
+            text: redactor.redact(text.trim())?,
+            received_at: crate::now(),
+            channel: "cli".into(),
+        };
+        Ok((request, redactor))
     }
 
     /// `athena priority <job> <level>`: appends a priority record for a queued request. The request record
@@ -1242,7 +1297,9 @@ impl Athena {
         let before = prior.map_or(0.0, JobRecords::spent_usd);
         // The whole path must be affordable before the reader spends anything.
         self.preflight(jc, before, ReserveStage::Admission)?;
-        let (reading, invocations, error) = self.read_for(
+        // A request whose last two reads were refused by one rule gets one more read, told why.
+        let seed = prior.and_then(refusal_seed);
+        let (reading, invocations, error) = self.read_seeded(
             jc,
             records,
             &job,
@@ -1252,6 +1309,7 @@ impl Athena {
             1,
             seq,
             before,
+            seed.as_deref(),
             &redactor,
             ui,
         )?;
@@ -1595,20 +1653,27 @@ fn read_ends(job: &JobRecords) -> Vec<Option<(String, String)>> {
         .collect()
 }
 
-/// Why a request is set aside as needing rewording, if it is: it is in state proposed on a drained channel
-/// ([`crate::steward::DRAINED_CHANNELS`]) with no stored reading, and its last two reads were refused by the same
-/// named reading rule, with no read that ended otherwise between them (a reader that failed, or a refusal by
-/// [`OTHER_READING_RULE`], starts the count again). The drain does not read such a request again: another read
-/// of the same words is refused for the same reason, and the request holds up the queue until a person acts.
-///
-/// The state is derived from the stored reader invocations, which hold each refusal's rule and text, so it
-/// survives drains and processes. It ends when a reading is accepted (the job then has a stored reading) and
-/// when the job is closed or dispatched. The key is the rule, not the refusal text: some texts quote figures the
-/// reader forecasts afresh on every read.
-///
-/// The reason names the rule and the latest refusal text, and the person's way back: close it and ask again with
-/// the request reworded.
-pub fn set_aside_reason(job: &JobRecords) -> Option<String> {
+/// The reads of a request that was refused by one rule in a row, which the keep-at-it ladder counts: the
+/// reads that end the request's reads count against it, and a read that ended otherwise starts the count again.
+pub const REFUSED_READS_GIVE_UP: usize = 3;
+
+/// The start of the reason of an outcome that closes a request as deemed impossible (the drain's keep-at-it
+/// ladder): `close` writes `closed: <why>`, and the ladder's why starts `deemed impossible`.
+pub(crate) const DEEMED_IMPOSSIBLE_PREFIX: &str = "closed: deemed impossible";
+
+/// Where a request that its reads keep getting refused is on the ladder ([`refusal_rung`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalRung {
+    /// No refusal streak, or one refusal: the request is read as usual.
+    Read,
+    /// The last two reads were refused by one rule: one more read is made, told which rule and why.
+    Diagnose,
+    /// [`REFUSED_READS_GIVE_UP`] reads in a row were refused by one rule: the request is deemed impossible.
+    Impossible,
+}
+
+/// The rule of the trailing run of reads refused by one named rule, its latest text and the run's length.
+fn refusal_streak(job: &JobRecords) -> Option<(String, String, usize)> {
     if job.state() != JobState::Proposed || !job.readings.is_empty() {
         return None;
     }
@@ -1617,18 +1682,66 @@ pub fn set_aside_reason(job: &JobRecords) -> Option<String> {
         return None;
     }
     let ends = read_ends(job);
-    let [.., Some((earlier, _)), Some((rule, text))] = ends.as_slice() else {
+    let Some(Some((rule, text))) = ends.last() else {
         return None;
     };
-    if earlier != rule {
+    let run = ends
+        .iter()
+        .rev()
+        .take_while(|e| e.as_ref().is_some_and(|(r, _)| r == rule))
+        .count();
+    Some((rule.clone(), text.clone(), run))
+}
+
+/// Where the request of `job` stands on the refused-read ladder: it is in state proposed on a drained channel
+/// ([`crate::steward::DRAINED_CHANNELS`]) with no stored reading, and its trailing reads were refused by the same
+/// named reading rule, with no read that ended otherwise between them (a reader that failed, or a refusal by
+/// [`OTHER_READING_RULE`], starts the count again). Two such reads are [`RefusalRung::Diagnose`], three or more
+/// [`RefusalRung::Impossible`].
+pub fn refusal_rung(job: &JobRecords) -> RefusalRung {
+    match refusal_streak(job) {
+        Some((_, _, run)) if run >= REFUSED_READS_GIVE_UP => RefusalRung::Impossible,
+        Some((_, _, 2)) => RefusalRung::Diagnose,
+        _ => RefusalRung::Read,
+    }
+}
+
+/// The diagnosis given to the reader of the one more read that a request owes ([`RefusalRung::Diagnose`]): the
+/// rule that refused its last two reads and the latest refusal text. `None` at any other rung.
+pub fn refusal_seed(job: &JobRecords) -> Option<String> {
+    let (rule, text, run) = refusal_streak(job)?;
+    (run == 2).then(|| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!(
+            "your last two readings of this request were each refused by reading rule {rule}; the latest refusal: {text}"
+        )
+    })
+}
+
+/// Why a request is deemed impossible to read, if it is: [`RefusalRung::Impossible`], and the user has not put it
+/// on hold. The drain does not read such a request again (another read of the same words is refused for the same
+/// reason, and the request would hold up the queue) and its settle step closes it, with this reason.
+///
+/// The state is derived from the stored reader invocations, which hold each refusal's rule and text, so it
+/// survives drains and processes. It ends when a reading is accepted (the job then has a stored reading) and
+/// when the job is closed or dispatched. The key is the rule, not the refusal text: some texts quote figures the
+/// reader forecasts afresh on every read.
+///
+/// The reason names the rule and the latest refusal text, and the person's way back: ask again with the request
+/// reworded.
+pub fn set_aside_reason(job: &JobRecords) -> Option<String> {
+    if job.on_hold() {
+        return None;
+    }
+    let (rule, text, run) = refusal_streak(job)?;
+    if run < REFUSED_READS_GIVE_UP {
         return None;
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = text.trim_end_matches('.');
     Some(format!(
-        "needs rewording: its last two reads were refused by reading rule {rule}: {text}. \
-         Close it (athena close {} --why \"needs rewording\") and ask again with the request reworded.",
-        job.id().as_str()
+        "deemed impossible: its last {run} reads were refused by reading rule {rule}: {text}. \
+         The drain closes it; ask again with the request reworded."
     ))
 }
 
@@ -1888,39 +2001,64 @@ mod tests {
         "the reading relies on repo paths that are not in the snapshot: crates/gone/old.rs",
     );
 
+    /// `n` reads, each refused by `REFS` after the reading made again with the refusal (two runs).
+    fn refused_reads(n: usize) -> JobRecords {
+        let gone = ("check_reading_references", "crates/other/new.rs is gone");
+        let mut runs: Vec<SetAsideRun> = Vec::new();
+        for i in 0..n {
+            let refusal = if i + 1 == n { gone } else { REFS };
+            runs.push((Some(1), Some(refusal)));
+            runs.push((Some(2), Some(refusal)));
+        }
+        set_aside_job("cli", "Do it.", &runs)
+    }
+
     #[test]
-    fn set_aside_reason_needs_two_reads_refused_by_the_same_rule() {
+    fn the_refusal_rung_counts_reads_refused_by_one_rule_in_a_row() {
         // One read is two runs: the reading, and the reading made again with the refusal.
-        let one = set_aside_job(
-            "cli",
-            "Do it.",
-            &[(Some(1), Some(REFS)), (Some(2), Some(REFS))],
-        );
-        assert_eq!(set_aside_reason(&one), None, "a single refusal");
-        let two = set_aside_job(
-            "cli",
-            "Do it.",
-            &[
-                (Some(1), Some(REFS)),
-                (Some(2), Some(REFS)),
-                (
-                    Some(1),
-                    Some(("check_reading_references", "crates/other/new.rs is gone")),
-                ),
-                (
-                    Some(2),
-                    Some(("check_reading_references", "crates/other/new.rs is gone")),
-                ),
-            ],
-        );
-        let reason = set_aside_reason(&two).expect("two reads refused by one rule");
-        assert!(reason.starts_with("needs rewording:"), "{reason}");
+        for (reads, rung) in [
+            (0, RefusalRung::Read),
+            (1, RefusalRung::Read),
+            (2, RefusalRung::Diagnose),
+            (3, RefusalRung::Impossible),
+            (4, RefusalRung::Impossible),
+        ] {
+            let job = refused_reads(reads);
+            assert_eq!(refusal_rung(&job), rung, "{reads} refused reads");
+            assert_eq!(
+                set_aside_reason(&job).is_some(),
+                rung == RefusalRung::Impossible,
+                "{reads} refused reads"
+            );
+            assert_eq!(
+                refusal_seed(&job).is_some(),
+                rung == RefusalRung::Diagnose,
+                "{reads} refused reads"
+            );
+        }
+        let reason = set_aside_reason(&refused_reads(3)).expect("three reads refused by one rule");
+        assert!(reason.starts_with("deemed impossible:"), "{reason}");
+        assert!(reason.contains("last 3 reads"), "{reason}");
         assert!(reason.contains("check_reading_references"), "{reason}");
         assert!(reason.contains("crates/other/new.rs is gone"), "{reason}");
-        assert!(
-            reason.contains("athena close 20261001-000001-aaaa"),
-            "{reason}"
-        );
+        let seed = refusal_seed(&refused_reads(2)).expect("two reads refused by one rule");
+        assert!(seed.contains("check_reading_references"), "{seed}");
+        assert!(seed.contains("crates/other/new.rs is gone"), "{seed}");
+    }
+
+    #[test]
+    fn a_request_on_hold_is_never_deemed_impossible_to_read() {
+        let mut job = refused_reads(3);
+        assert!(set_aside_reason(&job).is_some());
+        job.holds.push(athena_data::records::HoldRecord {
+            job: job.id().clone(),
+            n: 1,
+            at: "2026-11-01T12:00:00Z".parse().unwrap(),
+            state: athena_data::records::HoldState::OnHold,
+        });
+        assert!(job.on_hold());
+        assert_eq!(set_aside_reason(&job), None, "held by the user");
+        assert_eq!(refusal_rung(&job), RefusalRung::Impossible);
     }
 
     #[test]
@@ -1932,6 +2070,8 @@ mod tests {
             &[
                 (Some(1), size("median wall time of 400s")),
                 (Some(2), size("median wall time of 400s")),
+                (Some(1), size("median wall time of 500s")),
+                (Some(2), size("median wall time of 500s")),
                 (Some(1), size("median wall time of 650s")),
                 (Some(2), size("median wall time of 650s")),
             ],
@@ -1957,6 +2097,7 @@ mod tests {
             ],
         );
         assert_eq!(set_aside_reason(&job), None, "two rules, one read each");
+        assert_eq!(refusal_rung(&job), RefusalRung::Read, "alternating rules");
         let mixed = set_aside_job(
             "cli",
             "Do it.",
@@ -1967,9 +2108,12 @@ mod tests {
                 (Some(2), other_rule),
                 (Some(1), other_rule),
                 (Some(2), other_rule),
+                (Some(1), other_rule),
+                (Some(2), other_rule),
             ],
         );
-        let reason = set_aside_reason(&mixed).expect("the last two reads agree");
+        assert_eq!(refusal_rung(&mixed), RefusalRung::Impossible);
+        let reason = set_aside_reason(&mixed).expect("the last three reads agree");
         assert!(reason.contains("check_code_survey"), "{reason}");
         assert!(!reason.contains("check_reading_references"), "{reason}");
     }
@@ -2031,6 +2175,8 @@ mod tests {
     #[test]
     fn set_aside_reason_is_for_open_unread_requests_on_drained_channels() {
         let runs = [
+            (Some(1), Some(REFS)),
+            (Some(2), Some(REFS)),
             (Some(1), Some(REFS)),
             (Some(2), Some(REFS)),
             (Some(1), Some(REFS)),
