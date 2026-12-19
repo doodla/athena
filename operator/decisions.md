@@ -350,3 +350,9 @@ Athena's decision log, not here. Newest last.
   works, or is deemed impossible." Sri's build-queue idea is held back on purpose (kept outside the
   repository) to see whether Athena reaches it from the throughput problem alone.
 - Sri approved: Athena may close its own dead pull requests (relayed). Retiring stale requests is not yet approved.
+- Sri, 2026-12-18: "Feel free to run test with Athena as well. Then tell me how it went and what we should do. I
+  think we should generally work at a high level only." The operator may set up tests of Athena (such as the
+  held-back build-queue idea) without asking, then report the result and a recommendation. Stay at the level of
+  goals and outcomes; leave mechanisms to Athena.
+- Sri's goal, not urgent, relayed: Athena should always have a concrete understanding of the environments it works
+  in, from observation and information, not assumption.
