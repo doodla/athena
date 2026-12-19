@@ -6573,3 +6573,67 @@ should replace those estimates with its figures.
   by `ReadingRuleStats::compute` in `crates/athena-core/src/status.rs`. The "not measured" rule: a gate whose
   records are not read is never called silent. Ran: `cargo test -p athena-core gate_counts`. Not measured: the
   live count per rule over the real records.
+
+## D210 · The numeric caps in `athena.toml` are raised about ten times so jobs run on and each job's duration and cost can be measured
+
+- **Status:** accepted and built: `athena.toml` and the tests that read it. A retry of job 20261218-152755-bchr,
+  whose entry was numbered D208; D208 and D209 are now taken, so this is D210. No production code changes: the one
+  test that failed there has its cause in `crates/athena-core/src/slots.rs`, which this job may not change, so the
+  fix is proposed below for a follow-up job.
+- **Case:** a job ended on a number chosen early (a reader cap of 2.00, a producer cap of 10.00, five rounds,
+  five readings, a 1500 s CI wait) and not on anything wrong with the work. The user wants jobs to run on, and the
+  duration and cost each job then takes, as the records already hold them, to be the data for tuning the numbers
+  later.
+- **Decision:** nine values in `athena.toml`: `reader_usd` 2.00 to 20.00, `producer_usd` 10.00 to 100.00,
+  `verifier_usd` 5.00 to 50.00, `planner_usd` 3.00 to 30.00, `critic_usd` 3.00 to 30.00, `max_readings` 5 to 50,
+  `max_rounds` 5 to 50 and `ci_wait_s` 1500 to 15000 (each ten times), and `job_usd` 50.00 to 3200.00. `job_usd` is
+  not ten times: `Config::check_budget` refuses a `job_usd` below `reader_usd + max_rounds x (planner_usd +
+  critic_usd) + producer_usd + verifier_usd`, which is 20 + 50 x 60 + 100 + 50 = 3170 for the new caps, and 3200 is
+  the smallest round number above it. `check_timeout_s` is kept at 14400 (it guards one hung test command, and
+  `ci_wait_s` bounds a poll loop, so the two are unrelated), and every stage timeout stays 86400. No key, validator
+  or code path is added or changed for the caps. Tests that carry hand-calculated figures (a reserve of 47.00,
+  76 CI polls, job budgets of 17.00 and 46.99) build their repository from the live file through
+  `athena_core::test_support::with_pinned_caps`, which sets the nine lines back to their old values; the
+  `athena-data` config tests carry a private copy of it, because that crate cannot reach core. Each copy has a
+  test that compares the nine pinned lines with the same literal and asserts a reserve of 47.00, so the copies
+  cannot drift. The tests of the shipped file assert the new values.
+- **Alternatives:**
+  - (a) `job_usd` 500 (ten times): rejected, it is under the 3170 reserve, so every admission check would refuse.
+  - (b) Lower `max_rounds` to keep `job_usd` small: rejected, the request is to loosen the round cap.
+  - (c) An explicit "unlimited" value or a new key: rejected, out of scope and a new validation path.
+  - (d) Rewrite every hand-calculated figure in the tests to the new caps: rejected, hundreds of edits, and the
+    tests would stop exercising tight budgets.
+- **Tradeoff:** Spend per job is now bounded by `job_usd` 3200.00 and, on a drain, by `--budget`. The drain
+  reserves a job's `job_usd` against `--budget` (`Budget::fits` in `crates/athena-cli/src/drain.rs`, with
+  `Caps.run = job_usd`), so a second job starts beside a running one only when `--budget` covers what is spent and
+  held plus 3200, and `pick_ahead` reads ahead on the same rule with `reader_usd` 20; one job alone still starts
+  under the idle clause. With `[parallel] max_concurrency = 2` the user has to raise `--budget` to see two jobs
+  side by side. `drain.rs` is not changed. `verifier_usd` is also the per-call cap of the steward, auditor, audience
+  and pin runs, so each may now spend up to 50.00 a call. The compiled-in copy of `athena.toml` (`BUILTIN_CONFIG` in
+  `athena-gate`) carries the new values too, but no production path takes a cap from it: every reader of `[budget]`
+  and `[job_plan]` goes through `JobConfig::at`, which refuses a commit with no `athena.toml`, and the built-in copy
+  is read only for `claude_version`, `model_name`, `landing.merge_via_rest`, `history.exempt` and the gate's own
+  settings. A looser limit also means a job that is stuck costs more before it ends.
+- **Reversal cost:** Low: nine lines in `athena.toml` and the nine pinned lines in the two test helpers.
+- **Provenance:** Request: "try again on 20261218-152755-bchr". The earlier candidate raised the same nine caps and
+  was rejected because the full test run failed on `disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free`,
+  a test in code that job did not change. Extends the job-planning budget design in prose only; no link in
+  `docs/decision-links.toml`. How the user can tell it worked: jobs that before ended on a cost cap, the round cap,
+  the reading cap or a CI-wait expiry now run on, and each job's duration and cost, in its job and invocation
+  records, are the data for tuning the numbers. Build-folder test, root cause: the test drops the build folder and
+  then asks for the slot at once. `BuildFolder::drop` removes the target and the holder file, and the slot is freed
+  by closing the lock file's handle. A file lock is held by the open file description, not by one handle, and a
+  child process holds a copy of every open handle between its fork and its exec. Other tests in the same binary
+  start `df`, `git` and `cargo` from other threads, so a copy was sometimes open at the moment of the drop, the lock
+  stayed held, and the final `try_acquire` returned none. Not shared state: the test has its own temporary
+  directory. This is the likely cause, seen in earlier runs of this job (the disk tests failed in 2 of 3 runs
+  before the work below was backed out), and not proved by a recorded log of the first job. Proposed fix, at the
+  cause and not by loosening the assertion (it stays immediate): `impl Drop for Slot` in
+  `crates/athena-core/src/slots.rs` calling `File::unlock`, which frees the lock for every copy of the description,
+  with a test that copies the handle with `try_clone` and expects the slot free after the drop. It is not built
+  here: the job may change only `athena.toml`, the docs and test files, and criterion 3 forbids a new production
+  code path, and `crates/athena-core/src/disk.rs` cannot reach the slot's private file. `disk.rs` and `slots.rs`
+  are unchanged. Ran on the final tree: `cargo test --locked -p athena-core --lib disk::tests` passed, and
+  `cargo test --locked -q -p athena-core --lib` passed (1663 passed, 1 ignored). A rerun is the remedy if the test
+  fails again before the follow-up lands. Not measured: the share of past failures this accounts for, and the live
+  duration and cost at the new caps.

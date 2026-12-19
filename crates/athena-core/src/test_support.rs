@@ -173,6 +173,38 @@ pub fn with_cutover_job(config: &str, job: Option<&str>) -> String {
     out
 }
 
+/// The nine numeric caps of `athena.toml` as they were before they were loosened (D210), by key. Tests that
+/// carry hand-calculated figures (a $47.00 reserve, a 76-poll CI wait, a job budget of 17.00) build their
+/// repository from the live file through [`with_pinned_caps`], so the figures keep their meaning when the
+/// shipped caps are tuned. A private copy of this table sits in the `athena-data` config tests, which cannot
+/// reach this crate; each copy's test compares the pinned lines with the same literal.
+const PINNED_CAPS: [(&str, &str); 9] = [
+    ("reader_usd", "reader_usd = 2.00"),
+    ("producer_usd", "producer_usd = 10.00"),
+    ("verifier_usd", "verifier_usd = 5.00"),
+    ("job_usd", "job_usd = 50.00"),
+    ("max_readings", "max_readings = 5"),
+    ("ci_wait_s", "ci_wait_s = 1500"),
+    ("planner_usd", "planner_usd = 3.00"),
+    ("critic_usd", "critic_usd = 3.00"),
+    ("max_rounds", "max_rounds = 5"),
+];
+
+/// `config` with each of the nine numeric caps set back to its value before D210: every line that starts with
+/// the key and ` = ` is replaced by the old line. A key the text does not have (a config without its
+/// `[job_plan]` table) is left absent.
+pub fn with_pinned_caps(config: &str) -> String {
+    let mut out = String::new();
+    for line in config.lines() {
+        let pinned = PINNED_CAPS
+            .iter()
+            .find(|(key, _)| line.strip_prefix(key).is_some_and(|r| r.starts_with(" = ")));
+        out.push_str(pinned.map_or(line, |(_, old)| old));
+        out.push('\n');
+    }
+    out
+}
+
 fn write_files(root: &Path, files: &[(String, String)]) -> Result<()> {
     for (path, content) in files {
         let full = root.join(path);
@@ -930,5 +962,55 @@ fn landed(result: Result<crate::run::GoResult>, what: &str) -> Result<String> {
             }
         }
         crate::run::GoResult::Reread(_) => bail!("{what} was read again instead of run"),
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::with_pinned_caps;
+
+    /// The nine caps as pinned. The same literal is in the `athena-data` config tests
+    /// (`the_pinned_caps_are_the_nine_old_lines_and_reserve_47`), whose private copy of the helper it guards.
+    const PINNED_LINES: [&str; 9] = [
+        "ci_wait_s = 1500",
+        "critic_usd = 3.00",
+        "job_usd = 50.00",
+        "max_readings = 5",
+        "max_rounds = 5",
+        "planner_usd = 3.00",
+        "producer_usd = 10.00",
+        "reader_usd = 2.00",
+        "verifier_usd = 5.00",
+    ];
+
+    #[test]
+    fn the_pinned_caps_are_the_nine_old_lines_and_reserve_47() {
+        let shipped = include_str!("../../../athena.toml");
+        let pinned = with_pinned_caps(shipped);
+        let keys = [
+            "ci_wait_s",
+            "critic_usd",
+            "job_usd",
+            "max_readings",
+            "max_rounds",
+            "planner_usd",
+            "producer_usd",
+            "reader_usd",
+            "verifier_usd",
+        ];
+        let mut lines: Vec<&str> = pinned
+            .lines()
+            .filter(|l| keys.iter().any(|k| l.starts_with(&format!("{k} = "))))
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, PINNED_LINES);
+        // Only those nine lines differ from the shipped text.
+        assert_eq!(pinned.lines().count(), shipped.lines().count());
+        let config = athena_data::Config::parse(&pinned).unwrap();
+        assert!(config.check_budget().is_ok());
+        assert_eq!(config.budget_required(), 47.0);
+        // A text without a [job_plan] table stays without one.
+        let bare = with_pinned_caps("[budget]\njob_usd = 3200.00\n");
+        assert_eq!(bare, "[budget]\njob_usd = 50.00\n");
     }
 }

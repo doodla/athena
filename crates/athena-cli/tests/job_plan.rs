@@ -1330,9 +1330,10 @@ fn with_planning_absent_or_off_the_invocations_are_the_producer_verifier_pair_on
 // ---------------------------------------------------------------------------------------------------------
 // Hard-jobs-only planning (D143): the repository's own `[job_plan]` plans a job whose reading is marked hard.
 
-/// [`test_config`] with the repository's own `[job_plan]` table from `athena.toml`, as the file sets it.
+/// [`test_config`] with the repository's own `[job_plan]` table from `athena.toml`: its mode and switch as the
+/// file sets them, its caps pinned at their values before D210 to match the pinned `job_usd` of `test_config`.
 fn repository_job_plan_config() -> String {
-    let raw = include_str!("../../../athena.toml");
+    let raw = athena_core::test_support::with_pinned_caps(include_str!("../../../athena.toml"));
     let start = raw.find("[job_plan]").expect("athena.toml has [job_plan]");
     let table: String = raw[start..]
         .split_inclusive('\n')

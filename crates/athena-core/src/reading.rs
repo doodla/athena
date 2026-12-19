@@ -2103,8 +2103,13 @@ mod tests {
         }
     }
 
+    /// The shipped file with its numeric caps pinned at their values before D210, for the tests whose
+    /// figures are written out by hand (reserve 47.00, 17.00 without planning).
     fn shipped_config() -> athena_data::Config {
-        athena_data::Config::parse(include_str!("../../../athena.toml")).unwrap()
+        athena_data::Config::parse(&crate::test_support::with_pinned_caps(include_str!(
+            "../../../athena.toml"
+        )))
+        .unwrap()
     }
 
     #[test]
@@ -2127,11 +2132,12 @@ mod tests {
 
     #[test]
     fn shipped_budget_covers_the_reserve() {
-        // Shipped caps: reader 2.00, planner and critic 3.00 over 5 rounds, producer 10.00, verifier 5.00.
-        let config = shipped_config();
+        // Shipped caps (D210): reader 20.00, planner and critic 30.00 over 50 rounds, producer 100.00,
+        // verifier 50.00: 20 + 50 x 60 + 100 + 50 = 3170. The real file, not the pinned one.
+        let config = athena_data::Config::parse(include_str!("../../../athena.toml")).unwrap();
         let reserve = budget_reserve(&config, ReserveStage::Admission);
-        assert!(close(reserve, 47.0), "{reserve}");
-        // The shipped job budget of 50.00 covers it; a recorded 8.00 is $39.00 short.
+        assert!(close(reserve, 3170.0), "{reserve}");
+        // The shipped job budget of 3200.00 covers it; a recorded 8.00 is $3162.00 short.
         assert!(config.budget.job_usd >= reserve);
         // The config-load check and the runtime reserve are one sum, and the shipped file passes the check.
         assert!(close(config.budget_required(), reserve));
@@ -2142,9 +2148,9 @@ mod tests {
             reserve,
             stage: ReserveStage::Admission,
         };
-        assert!(close(short.shortfall(), 39.0));
+        assert!(close(short.shortfall(), 3162.0));
         let text = short.to_string();
-        assert!(text.contains("$39.00 short"), "{text}");
+        assert!(text.contains("$3162.00 short"), "{text}");
         assert!(text.contains("[budget] job_usd"), "{text}");
         assert!(text.contains("budget left"), "{text}");
         // A reserve that left out the critic and later rounds would be smaller than the real one.
