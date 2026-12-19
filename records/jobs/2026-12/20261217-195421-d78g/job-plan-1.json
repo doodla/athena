@@ -1,0 +1,248 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261217-195421-d78g",
+  "round": 1,
+  "at": "2026-12-18T16:49:53.059988523Z",
+  "invocation_seq": 3,
+  "approach": "Root cause: the drain re-reads the queue and re-plans only between waves, and with `max_concurrency` above 1 a wave is the whole first plan group. In `drain_with` (crates/athena-cli/src/drain.rs:3743-3751) `one_at_a_time` is true only for one worker (drain.rs:3567, 3586). Otherwise `now = batches.remove(0)` is the whole group. `groups_in_order` (plan.rs:583-604) puts no limit on group size. `run_batches` and `take_until_done` (drain.rs:3407-3420, 3296-3315) pop every item of that group before `steps.queue()` and `d.prepare` run again (drain.rs:3759-3763). An urgent item added while a group runs therefore waits for the whole group. The live config runs two jobs at once, so the live drain has this gap. A reading made ahead is only a cache keyed by job (`claim`, drain.rs:3320-3326). It never decides dispatch order, so the brief's assumed gap (a stale read-ahead dispatched ahead of an urgent item) does not exist; the CHANGELOG entry says so. Fix: replace the `one_at_a_time: bool` of `drain_with` with `wave_size: usize`. `drain` passes 1 and `drain_concurrent` passes `workers`. The wave is `now.split_off(now.len().min(wave_size))`; the rest of the group goes back as the next batch (`batches.insert(0, rest)`, the path drain.rs:3747-3750 already uses) and is still offered to the read-ahead as `later`. Every full wave then ends at a re-plan point. Held-over items are not in `tried` until dispatched. plan.rs gets a module-doc edit only. Tests live in the drain.rs tests module next to the `World` fake, which gets an `Arrival` seam: an item that appears in `queue()` after a given log entry. Two end-to-end tests run through `drain_concurrent`: one for an urgent arrival and one for a stop with readings made ahead. Both fail on the base tree (see the demonstrations).",
+  "decisions": [
+    {
+      "choice": "Cap each wave at the number of workers (`wave_size`) and re-plan at the end of every wave. Do not change the plan order, the groups or the priority rules.",
+      "reason": "The plan already orders by priority. What the drain lacks is a look at the queue before a whole group ends, and cutting the wave uses the logic `one_at_a_time` already has for one worker (drain.rs:3744-3751). It adds no queue field and no `Steps` method. Exits of the changed wave dispatch (`drain_with` loop, drain.rs:3729-3773), one line each:\n(success) every item of the wave ends; `d.stopped()` is false (3756); `steps.queue()` then `d.prepare` run (3759-3763); the next wave comes from the new plan, so a newly added urgent item is first in it. `tried` holds only dispatched ids and `batches_for` (3600-3630) reads it.\n(fail) an item that fails twice goes through `finish` (3212-3232) to `pass_over` and stays in `tried`; an environment cause sets `Stop::Environment`; the loop breaks at 3756 or 3740. Unchanged by the cut.\n(error) `steps.queue()` returns Err: the note is written and the loop breaks (3766-3771); `sweep` (2974-3016) then lists the held-over items through `batches_for` as 'run ended first'. Unchanged.\n(hold) an item held by a pause, a refusal, a dependency or a cycle is not in the wave; `pass_over_paused` and `sweep` report it (2950-3010). Unchanged.\n(interrupt) a stop file that appears mid-wave is seen by no worker until a job boundary: `attempts` calls `stop_requested` at 2340 and returns `ItemEnd::Stop`, and `finish` sets `Stop::Requested` (3244-3247). When the wave ends first, the loop dispatches the next wave: its items enter `tried`, their readings are claimed, and the first worker's boundary check ends the item with no job started. `report.queued` is `view.items` minus `st.landed` (3842-3846), so those items stay queued, and `sweep` writes 'run ended first: stop requested'. Readings made ahead and never claimed are noted 'made ahead but not used' (3779-3785). This is the same path the one-worker drain takes today. A stop or other stop reason already set makes `d.stopped()` true at 3740 or 3756, and the held-over items are never dispatched. A worker crash or panic still ends through `CrashOnDrop` (3297) and is unchanged. Of these exits only the success exit changes: the wave is shorter.",
+      "rejected": [
+        {
+          "option": "Drop or ignore readings made ahead when the re-planned order changes",
+          "why": "A reading made ahead never decides dispatch order (`claim`, drain.rs:3320-3326), so nothing is misdispatched. Dropping a paid reading wastes money and does not fix the real wait, which is the whole-group wave."
+        },
+        {
+          "option": "A worker re-reads the queue and re-plans before each pop in `take_until_done`, with no barrier",
+          "why": "`prepare` needs `&mut QueueView` and can read and plan requests with model calls, so this is a scheduler rewrite and changes the locking around reads. Too large for one run."
+        },
+        {
+          "option": "Add a priority field to queue items",
+          "why": "Priority tiers already exist in `PlanEntry.priority` and the plan order (plan.rs:66-75, 692-790). The brief says no new queue field."
+        },
+        {
+          "option": "A refusal rule that refuses work while a group is running",
+          "why": "The stage lacked the re-planned order, not a rule. The brief rules out refusal rules, so no refused-reading share applies."
+        }
+      ]
+    },
+    {
+      "choice": "Accept a barrier between waves: a worker that ends early leaves its slot idle until the other jobs of the wave end, but only when the first group is larger than `max_concurrency`. The CHANGELOG entry states this.",
+      "reason": "Without a barrier there is no job boundary at which to re-read the queue. The read-ahead keeps working because the held-over items go to `later`. With one worker nothing changes (wave size 1 is what `drain_with` does today).",
+      "rejected": [
+        {
+          "option": "Keep full-group waves and add a `Steps` method that says the queue changed, then un-try dispatched items",
+          "why": "It adds a trait method, a real implementation and a way to take back dispatched items, and it misses priority records. It adds more surface than cutting the wave."
+        }
+      ]
+    },
+    {
+      "choice": "Tests use the `World` fake with a new `Arrival` seam, and the item that arrives is made to overlap the paths of the held-over items, so the plan puts it alone in the next group.",
+      "reason": "If the arriving item were disjoint from n3 and n4, the new plan would group it with n3 as [u, n3] and the log order of the two starts would race. With u touching `src/shared/`, and n3 and n4 under it, the groups are [u] then [n3, n4] (greedy, plan.rs:583-604), so u is the third start with no race. The fake only reports what is in the queue; ordering, grouping, waves and read-ahead are all production code.",
+      "rejected": [
+        {
+          "option": "Assert that u starts somewhere before n4 with a disjoint u",
+          "why": "Weaker, and it would pass if u were dispatched in the same wave as n3 for the wrong reason."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Fix in `drain_with`: `one_at_a_time: bool` becomes `wave_size: usize`; the wave is cut with `now.split_off(now.len().min(wave_size.max(1)))` and the rest goes back as the next batch. `drain` passes 1 and `drain_concurrent` passes `workers`. Update the module text (line 76), the docs of `drain_concurrent`, `run_parallel` and the comment at 3716. Change the direct call at line 8630 to pass 2. In the tests module add the `Arrival` struct, the `arrivals` field, `World::arriving` and the `World::queue` lines, and the two tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/plan.rs",
+      "action": "modify",
+      "purpose": "Doc comment only (module text lines 41-43): the drain works the groups in sequence, and runs at most `max_concurrency` items of the first group per wave, then re-reads the queue and plans again before the next wave. No code change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under [Unreleased] / Fixed, before the first existing entry (line 57), naming the root cause, `drain_with` and `wave_size` in crates/athena-cli/src/drain.rs, that a reading made ahead never decides dispatch order, the barrier trade-off, the test names, and that no refusal rule is added.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Listed as a deliverable. The two new tests sit in the drain.rs tests module beside the `World` fake, whose log-based seam they need. Change this file only if an existing test there is found to rely on a whole group running at once; I found none. If it stays unchanged, say so with this reason in the producer report.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-cli/src/drain.rs change `drain_with` (line 3632) to take `wave_size: usize` in place of `one_at_a_time: bool`. Replace the `if one_at_a_time { ... }` block (3744-3751) with `let rest = now.split_off(now.len().min(wave_size.max(1))); if !rest.is_empty() { batches.insert(0, rest); }`, keeping the comment that the rest of the group is passed on as `later` for the read-ahead. Pass 1 from `drain` (3567) and `workers` from `drain_concurrent` (3586). Change the direct call in the test at drain.rs:8630 from `false` to `2`.",
+    "Update the comments: the module text at drain.rs:76, the doc of `drain_concurrent` (3570-3576), the doc of `run_parallel` (3374-3375) and the comment at 3716. A wave is at most `max_concurrency` items of the first group, and the drain re-reads the queue and re-plans before the next wave. Say that a reading made ahead never decides dispatch order.",
+    "Update the module doc of crates/athena-core/src/plan.rs (lines 41-43) in the same way. Change no code in plan.rs.",
+    "In the drain.rs tests module add `struct Arrival { after: String, id: String, touches: Vec<String>, priority: athena_core::plan::Priority }`, a field `arrivals: Vec<Arrival>` on `World` (drain.rs:7758) set to empty in `World::new` (7791), and a builder `arriving(mut self, after: &str, id: &str, touches: &[&str], priority: Priority) -> World`. Make `World::queue` (7919) add, after the listed items, an `Item::queued(id, \"t\")` and a `PlanEntry` (the same shape as the other entries, with the arrival's touches and priority) for each arrival whose `after` entry `self.logged(after)` is true.",
+    "Add the test `an_urgent_item_added_while_a_wave_runs_starts_before_the_rest_of_its_group`: `World::new(1, ...)` with n1 `src/n1.rs`, n2 `src/n2.rs`, n3 `src/shared/n3.rs`, n4 `src/shared/n4.rs`; `.gate(\"n1\", &[\"read n3\"])`; `.arriving(\"start n1\", \"u\", &[\"src/shared/\"], Priority::Urgent)`. Run `drain_concurrent(&world, limits(20.0), &Quiet, 2).unwrap()`. Assert as in the criterion 2 demonstration.",
+    "Add the test `a_stop_asked_for_while_readings_are_made_ahead_starts_no_further_job_and_keeps_the_items_queued`: six independent items n1..n6, `World::new(3, ...)`, `world.stop_after = Some(\"n1\".into())`, gate on n1 until 'read n3', 'read n4' and 'read n5'. Run `drain_concurrent(&world, limits(20.0), &Quiet, 2)` with a timer. Assert as in the criterion 3 demonstration.",
+    "Add one entry to CHANGELOG.md under [Unreleased] / Fixed (before line 57), naming the root cause, the location (`drain_with` and `wave_size` in crates/athena-cli/src/drain.rs), that a reading made ahead never decides order, the test names, the barrier trade-off, the follow-up that docs/design/parallel-jobs.md and docs/design/async-drain.md still describe whole-group dispatch, and that no refusal rule is added (0% of past accepted readings refused). Leave docs/ and every governance file untouched.",
+    "Run `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Fix any existing test that relied on a whole group running at once by reading it; do not loosen the rule. If crates/athena-cli/tests/drain.rs stays unchanged, say so with the reason in the producer report."
+  ],
+  "risks": [
+    {
+      "risk": "Throughput: with `max_concurrency` 2 and a group of 3 or more, a slot idles until the other job of the wave ends, where before the idle worker took the next item at once.",
+      "mitigation": "It happens only when the first group is larger than the bound (shipped bound 2, so a group of 3 or more). The read-ahead keeps working across waves because the held-over items go to `later`. The CHANGELOG entry states the trade. It is the price of a re-plan point at each wave end. With one worker nothing changes."
+    },
+    {
+      "risk": "Existing tests with a bound of 2 and a group of 3 or more may assume the whole group runs at once.",
+      "mitigation": "I read the bound-2 callers (see dependents): their groups are two items or fewer, or chains, and none asserts the dispatch width. The producer runs the whole `cargo test --locked`. A test that really relied on full-group waves is fixed in the test after reading it, not by loosening the rule."
+    },
+    {
+      "risk": "The brief's reading assumed a stale read-ahead could be dispatched ahead of an urgent item. I did not find that path: a reading made ahead is only a cache (`claim`, drain.rs:3320-3326).",
+      "mitigation": "The plan states the finding and fixes the whole-group wave, which is the cause that exists. The criterion 2 test also asserts that n3's reading, made before u arrived, is read once and used at n3's own turn, so the read-ahead is shown not to affect the order."
+    },
+    {
+      "risk": "A race in the new tests: n1 and n2 start in the same wave and their log order is not fixed; the gate on n1 depends on the read-ahead thread.",
+      "mitigation": "The test uses the three asserted orderings only where they are fixed: wave 1 is checked as a set; u overlaps n3 and n4, so the plan puts u alone in the next group and its start is third; n3 and n4 are checked as a set. The gate (`World::gate`, drain.rs:7978-7983) waits at most 5 seconds for the read-ahead's 'read n3', and the test follows the pattern of the existing read-ahead tests (drain.rs:8356-8470)."
+    },
+    {
+      "risk": "When the stop is seen only after the wave ends, the next wave's items claim their readings before the job boundary stops them (drain.rs:3310-3311, 2340), so their readings are not reported as unused.",
+      "mitigation": "The test for criterion 3 uses window 3 and six items, so n5's reading is never claimed in the next wave of two; that makes the 'made ahead but not used' note deterministic. It asserts the note for n5, not for n3 or n4."
+    },
+    {
+      "risk": "A stop asked for mid-wave could lose or wrongly dispatch the held-over items of a cut wave.",
+      "mitigation": "The wave cut does not touch the stop path: `d.stopped()` is checked before and after each wave (drain.rs:3740, 3756), and the job-boundary check at drain.rs:2340 is unchanged. The criterion 3 test fails on the base tree and passes with the change, so it guards the cut path."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`drain_with` parameter `one_at_a_time: bool` becomes `wave_size: usize`",
+      "dependent": "crates/athena-cli/src/commands.rs:408 (`athena drain`, which calls `drain::drain_concurrent` with `[parallel] max_concurrency`) and crates/athena-cli/src/drain.rs:3564-3567 (`drain`)",
+      "kind": "code",
+      "test": "`with_one_job_at_a_time_drain_dispatches_exactly_in_plan_order_when_groups_form` (drain.rs:8098) for wave size 1; `a_stop_asked_for_mid_run_finishes_the_current_job_and_starts_no_other` (crates/athena-cli/tests/drain.rs:1398) for `drain`; the two new tests for wave size 2. Run with `cargo test -p athena-cli`.",
+      "reason": null
+    },
+    {
+      "name": "`drain_with` signature",
+      "dependent": "crates/athena-cli/src/drain.rs:8630 (test `a_refused_reading_made_ahead_gives_back_its_cap_and_the_later_item_waits_and_starts` calls `drain_with(&d, &world, false, ...)` directly)",
+      "kind": "code",
+      "test": "The producer changes `false` to `2`, the worker count that test's closure passes to `run_parallel`. Its group [b, c] has two items, equal to the wave size, so it is not cut and the test runs as before.",
+      "reason": null
+    },
+    {
+      "name": "The meaning of 'wave' and the content of `tried`: only the dispatched items are added",
+      "dependent": "crates/athena-cli/src/drain.rs:2922 `note_dispatch`, 2876 `improvement.tried`, 2950 `pass_over_paused`, 2974 `sweep`, 3600 `batches_for`",
+      "kind": "code",
+      "test": "`passed_over_item_is_logged_once_with_its_reason` (crates/athena-cli/tests/drain.rs:7596) and the improvement-turn tests in crates/athena-core/src/plan.rs:2221-2280.",
+      "reason": "Each reader takes the wave or `tried` as handed over. A shorter wave is the same shape as the one-job wave `drain` already produces. Held-over items are not in `tried`, so `sweep` lists them through `batches_for` (drain.rs:3000-3004) with 'run ended first'. Guaranteed improvement turns are counted per dispatched item, so a shorter wave counts them more exactly."
+    },
+    {
+      "name": "`later` now includes the rest of the first group when `max_concurrency` is above 1",
+      "dependent": "crates/athena-cli/src/drain.rs:3376-3405 `run_parallel`, 3429 `pick_ahead`, 3467 `read_ahead_pump`",
+      "kind": "code",
+      "test": "`read_ahead_reads_independent_items_while_a_single_job_runs` (drain.rs:8440), `read_ahead_ends_with_the_drain_when_a_stop_is_requested` (drain.rs:8356), `read_ahead_skips_an_item_that_shares_paths_with_a_job_in_flight` (drain.rs:8303, its group [b, c] is two items so it is not cut), and the new tests. `pick_ahead` already treats an item of a later batch as readable when its paths are disjoint from the running batch (drain.rs:3443-3457). With read-ahead 0, which is what the real steps use today (drain.rs:102-103), `run_parallel` goes to `run_batches` and `later` is unused.",
+      "reason": null
+    },
+    {
+      "name": "The live setting of two jobs at once, which now also sets the wave size",
+      "dependent": "athena.toml `[parallel] max_concurrency` = 2 (read at crates/athena-cli/src/commands.rs:408; checked by tests/drain.rs `the_live_config_allows_two_jobs_at_once`, line 1436)",
+      "kind": "host_setting",
+      "test": "`the_live_config_allows_two_jobs_at_once` (crates/athena-cli/tests/drain.rs:1436). The value is unchanged; the wave size is derived from it; athena.toml is not edited.",
+      "reason": null
+    },
+    {
+      "name": "The report's plan groups are measured from the first plan",
+      "dependent": "`Report` fields `plan_groups` and `plan_group_sizes` (drain.rs:3719-3721, 3848-3849); display and tests at crates/athena-cli/tests/drain.rs:9517-9561",
+      "kind": "code",
+      "test": "`group_sizes_are_recorded_with_a_bound_of_two` (crates/athena-cli/tests/drain.rs:9530) and `the_summary_prints_the_group_sizes_and_the_unplanned_count` (9556). They come from `first_plan` before any wave is cut, so cutting waves does not change them; with bound 2 and groups 3, 1, 2 all six items still land.",
+      "reason": null
+    },
+    {
+      "name": "Tests that run a group with a bound above 1",
+      "dependent": "Every `drain_concurrent` caller with a bound of 2: crates/athena-cli/src/drain.rs unit tests at 8128-8369 and 8595-8744, 9027; crates/athena-cli/tests/drain.rs:4667, 9490, 9971, 10040, 10051, 10827, 10865, 11829",
+      "kind": "code",
+      "test": "`cargo test -p athena-cli` and `cargo test --locked`. I read the unit tests at 8123-8320 and the integration tests at 9504-9541 and 9954-10052: groups there have two items or fewer, or are chains, except `sized_three_one_two` (group of 3, bound 2), whose assertions cover only the first-plan group sizes and the six landings, not the dispatch width.",
+      "reason": null
+    },
+    {
+      "name": "The queue is read and the plan rebuilt more often with a bound above 1 (once per wave of at most `max_concurrency` items, not once per group)",
+      "dependent": "The real `Steps::queue` and `Drain::prepare` (drain.rs:2684-2900, `carry.prepared` at 2961-2967)",
+      "kind": "code",
+      "test": null,
+      "reason": "`prepare` remembers what the planning pass already read (`remember_reading`, drain.rs:2961), so a later plan of the run neither reads nor pays for an item again. The one-worker drain already re-plans after every item, so the path is exercised today. The cost is more `steps.queue()` calls and plan builds, not more model calls."
+    },
+    {
+      "name": "Documented text: 'runs the items of one group at once' and 'the next group starts when the group before it is done'",
+      "dependent": "docs/design/parallel-jobs.md, docs/design/async-drain.md and other docs that describe group dispatch; crates/athena-core/src/plan.rs module doc (lines 41-43) and drain.rs module text (line 76) and the docs of `drain_concurrent` (3570-3576) and `run_parallel` (3374-3375)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The code docs named are updated by the plan to say a wave is at most `max_concurrency` items of the first group and the drain re-plans before the next. docs/ is not a deliverable and no check reads those lines; the CHANGELOG entry records the behavior and names the docs as a follow-up. `Plan::groups` and `Plan::order` code is untouched, so the plan.rs tests (plan.rs:1607-2360) are unaffected."
+    },
+    {
+      "name": "Refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the request-format rules in docs/system-facts.md ('Request format')",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan adds or changes no refusal or matching rule and no parser, so no input form is added and no corpus case maps. No refused-reading share is stated because no rule refuses anything."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of CHANGELOG.md and of drain.rs. The entry is under `[Unreleased]` / `### Fixed`, before the first existing entry at CHANGELOG.md:57. It must name the root cause (the drain re-read the queue and re-planned only after a whole group, so an urgent item added during a group waited for it, and a reading made ahead never decides dispatch order), the place of the fix (`drain_with` and `wave_size` in crates/athena-cli/src/drain.rs), the barrier trade-off, the test names, and that no refusal rule is added.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "One new entry for this job that names the cause, the location, the trade-off and the tests; no other CHANGELOG line changes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "New test in the drain.rs tests module. Fixture: `World::new(1, ...)` with n1 `src/n1.rs`, n2 `src/n2.rs`, n3 `src/shared/n3.rs`, n4 `src/shared/n4.rs` (normal, disjoint, so the first plan is one group of four). `.gate(\"n1\", &[\"read n3\"])` holds n1 until n3's reading is made ahead. `.arriving(\"start n1\", \"u\", &[\"src/shared/\"], Priority::Urgent)` makes u appear in `queue()` once 'start n1' is logged. Run `drain_concurrent(&world, limits(20.0), &Quiet, 2)`. Assert: stop is QueueEmpty; `started()[..2]` sorted is [n1, n2]; `started()[2] == \"u\"`; `started()[3..]` sorted is [n3, n4]; `at(\"read n3\") < at(\"end n1\")` (the reading was made ahead under the old plan); `count(\"read X\") == 1` for n1, n2, n3, n4 and u (n3's reading is used at its own turn, not discarded or used for u); five items landed.",
+      "command": "cargo test -p athena-cli --lib an_urgent_item_added_while_a_wave_runs_starts_before_the_rest_of_its_group",
+      "observes": "Starts are {n1, n2}, u, {n3, n4}. n3 is read once, before n1 ends. All five land.",
+      "fails_without": "On the base tree the wave is the whole group n1..n4, so the log reads start n1, n2, n3, n4 and only then u. `started()[2] == \"u\"` fails because n3 is third. With the change the wave is [n1, n2], the queue is read again, the plan puts u first, and u is the third start.",
+      "seam": "Production entry `drain_concurrent` (drain.rs:3577), which runs `drain_with`, `batches_for`, `run_parallel` and `read_ahead_pump` for real. Fake: the `World` struct (drain.rs:7758) implementing `Steps` (drain.rs:7911), passed as `&world`. `World` exists. Plan step 4 adds the `Arrival` struct, the `arrivals` field, `World::arriving(after, id, touches, priority)` and the extra lines in `World::queue()` (drain.rs:7919), which lists each arrival with its `Item::queued` and `PlanEntry` once `self.logged(after)` is true. Ordering logic is not in the fake."
+    },
+    {
+      "criterion": 3,
+      "method": "New test in the drain.rs tests module. Fixture: six independent items n1..n6 with disjoint paths, `World::new(3, ...)` (window 3), `world.stop_after = Some(\"n1\".into())`, `.gate(\"n1\", &[\"read n3\", \"read n4\", \"read n5\"])`. The stop is asked for while n3..n5 are read ahead and pending. Run `drain_concurrent(&world, limits(20.0), &Quiet, 2)` and time it. Assert: stop is `Stop::Requested`; the log has no 'start n3', 'start n4', 'start n5' or 'start n6'; `report.landed == 2` (n1 and n2); `report.queued` holds n3, n4, n5 and n6; a note contains 'the reading of n5' and 'made ahead but not used' (n3 and n4 claimed their readings in the next wave and ended at the job boundary, drain.rs:2340; n5 is never claimed); the run takes under 2 seconds.",
+      "command": "cargo test -p athena-cli --lib a_stop_asked_for_while_readings_are_made_ahead_starts_no_further_job_and_keeps_the_items_queued",
+      "observes": "n1 and n2 land and nothing else starts. All four other items stay queued and the unused reading of n5 is reported.",
+      "fails_without": "On the base tree the wave is the whole group n1..n6 and nothing is read ahead beside it (pick_ahead skips batch 0, drain.rs:3443). While n1 is gated, the idle worker takes n3, n4, n5 and n6 one after another, so 'start n3' is logged before 'end n1', and the stop file is only seen after that. The assertions that no 'start n3'..'start n6' exists, and that n5 has a 'made ahead but not used' note, fail. With the change the wave is [n1, n2], so nothing else can start before n1 ends and the stop is seen.",
+      "seam": "Production entry `drain_concurrent` (drain.rs:3577). Fake: `World` (drain.rs:7758) with its existing `stop_after` field, which makes `stop_requested()` true once 'end n1' is logged (drain.rs:8044-8048), and its existing `gate` (drain.rs:7866). The seam exists today; same fixture shape as `read_ahead_ends_with_the_drain_when_a_stop_is_requested` (drain.rs:8356). No new fake code is needed for this test."
+    },
+    {
+      "criterion": 4,
+      "method": "Run the repository's own formatter check, with the same arguments as the checks Athena runs on the result. Step 8 first runs `cargo fmt --all` so the tree is formatted.",
+      "command": "cargo fmt --all --check",
+      "observes": "Exit code 0 and no diff output.",
+      "fails_without": "It exits non-zero and prints a diff if the change leaves any edited Rust file unformatted: the `wave_size` edit, the new `Arrival` struct and `World::arriving`, the two new tests, or the doc comments.",
+      "seam": "The production entry point is the check itself, `cargo fmt --all --check` (rustfmt over the workspace). The fixture is the changed source tree in the working directory; nothing is faked or injected. It exists today (the fmt check named in the checks Athena will run)."
+    },
+    {
+      "criterion": 5,
+      "method": "Run clippy over all targets of the workspace, as the check does, so the tests module with the new test code is linted too.",
+      "command": "cargo clippy --all-targets --locked -- -D warnings",
+      "observes": "Exit code 0 and no warnings.",
+      "fails_without": "It exits non-zero if the change leaves any warning, for example a `wave_size` that is unused or shadowed, a `World::arrivals` field or `Arrival` struct that is never read (dead code under `-D warnings`), a type that is too complex, or a call site (drain.rs:3567, 3586, 8630) that still passes a bool where a usize is now required.",
+      "seam": "The production entry point is the check itself, `cargo clippy --all-targets --locked -- -D warnings`. The fixture is the changed source tree, including the cfg(test) module of drain.rs; nothing is faked. It exists today."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the whole suite, as the check does. This covers every `drain_concurrent` caller with a bound above 1 (the callers listed in dependents).",
+      "command": "cargo test --locked",
+      "observes": "All tests pass: exit code 0.",
+      "fails_without": "It exits non-zero on the base tree plus only the new tests, because the two new tests fail there (see criteria 2 and 3). It also fails if the change breaks an existing test: the bound-2 drain tests that run a group of three or more (`sized_three_one_two` at crates/athena-cli/tests/drain.rs:9505, `group_sizes_are_recorded_with_a_bound_of_two` at 9530, the `Priced` tests at 9954-10052) or the direct `drain_with` call at drain.rs:8630, which no longer compiles if it still passes `false`.",
+      "seam": "The production entry point is the check itself, `cargo test --locked` over the workspace. The fixtures are the `World` fake (drain.rs:7758) and the `Shared` and `Priced` fakes in crates/athena-cli/tests/drain.rs, which already exist; the new `Arrival` seam is added by plan step 4. Nothing else is injected."
+    },
+    {
+      "criterion": 7,
+      "method": "Run `git status`, then `git diff` for the stat, and compare the changed paths with the deliverables. CHANGELOG.md must have exactly one new entry, for this job.",
+      "command": "git status",
+      "observes": "Only crates/athena-cli/src/drain.rs, crates/athena-core/src/plan.rs (doc comment only), CHANGELOG.md and, only if an existing test there needed it, crates/athena-cli/tests/drain.rs are changed. athena.toml, defaults.toml, the workflows and docs/ are untouched.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "6ec1a0f377cc9c3afb505a90fddac9e94cde0a9064c8653b11ffcaa60763ab46"
+}
