@@ -1,0 +1,447 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261219-065123-x91d",
+  "round": 3,
+  "at": "2026-12-19T16:49:40.231300232Z",
+  "invocation_seq": 6,
+  "approach": "Make each drain stop end in a written-down retry or a recorded close. The line's stage is derived from the records each time: no stored counter, no new record file, no config key. Retry is a line with 2 or 3 attempts that did not land. Landing is a line whose verified work still has an open pull request. Impossible is a line with 4 attempts that did not land; the limit is one code constant, GIVE_UP_ATTEMPTS. Round 3 changes the retry mechanism to answer finding 5. The owed retry is a queued request 'try again on <newest failed job>', written whenever an item ends on a Retry line that has no open request: failed twice, budget, job limit, stop or any other cut. The drain reads its queue again before every wave (drain.rs:3900-3905), so the next wave of the same drain runs it, and a drain that ends first leaves it standing for the next drain. The item's own loop (ATTEMPTS = 2, drain.rs:2517) is not changed. The Impossible stage is recorded with the existing Athena::close (manage.rs:74); one phantom 'try again' request is queued and closed only when the line has no open request. `athena plan` writes nothing. A line with an open pull request is never retried or closed: the landing sweep is its next retry, and its note gives the pull request number and how long it has waited (finding 8). Status shows each stopped request's next retry or reason on the existing `next` lines (status.rs:541, 1204), so display.rs and hestia.rs leave the file list (findings 3 and 4). drain.rs and main.rs stay because the stop rules and the help text are in them (decision 8; findings 1 and 2).",
+  "decisions": [
+    {
+      "choice": "1. Stage from records. A line's attempts that did not land split into failures and waiting. failures = Rejected or Failed attempts (attempt_of, scope_guard.rs:683-690) whose link is not Open, plus verified jobs whose link is MergedUnverified. waiting = verified jobs whose link state is Open. The hold still starts at failures + waiting >= HOLD_ATTEMPTS = 2 (scope_guard.rs:1095-1101). Stage: waiting > 0 gives Landing; else failures >= GIVE_UP_ATTEMPTS (new pub const, 4) gives Impossible; else Retry. Environment verdicts are not counted (scope_guard.rs:664-676, 1097). LineHold gains stage, failures, waiting, diagnosis (one line per counted attempt), open (requests of the line whose job is not closed) and retry_target (newest request job of the line closed Rejected, Failed, TimedOut or Stale, the set athena retry accepts, reading.rs:1293) and verified_at (job id to the job's outcome time, Outcome.at, records.rs:972). hold_note is rewritten per stage and the old 'awaiting diagnosis (not built yet)' tail (scope_guard.rs:1138) goes. The Landing note names each pull request number and how long it has waited, computed by a pure helper hold_note_at(hold, prs, now) so a test fixes the clock; hold_note calls it with crate::now() (jiff::Timestamp, lib.rs:312). The count is derived, so a hold lifts itself and nothing is stored.",
+      "reason": "Round 2 findings 3 (open pull request) and the new finding 8. unlanded_jobs (scope_guard.rs:1050-1070) lists every job whose link is not Landed, and PrLink::taken_by_host is state == Landed (pr.rs:68-70), so an Open link ('Opened, not yet seen merged', pr.rs:28-30) read as a failed attempt; retrying it would open a competing pull request. The landing sweep already lists Open-link jobs on every drain (steward.rs:643-665, Drain::sweep_unmerged drain.rs:2260), so Landing has a next retry. MergedUnverified is not listed by that sweep, so it counts as a failure. A pull request closed on the host without merging stays Open in the link (LinkState has only Open, Landed, MergedUnverified, pr.rs:27-36), so such a line waits for ever; the note shows the pull request number and the wait so a reader can see it is stuck. The wait itself is not bounded here (open question 3).",
+      "rejected": [
+        {
+          "option": "Count every unlanded attempt, Open links included, toward the limit",
+          "why": "A finished job whose pull request is waiting would be re-run and closed as impossible."
+        },
+        {
+          "option": "A stored retry counter record",
+          "why": "Needs a new record file under check_record_file, AnyRecord and the round-trip test; the brief forbids it, and a stored count can drift."
+        },
+        {
+          "option": "Unbounded retry",
+          "why": "Sri's rule is 'till it works, or is deemed impossible'; criterion 3 needs a stated limit."
+        },
+        {
+          "option": "A config key for the limit",
+          "why": "athena.toml and defaults.toml are not changed; the limit is a code constant."
+        }
+      ]
+    },
+    {
+      "choice": "2. Retry is a queued request. New Athena::queue_owed_retry(job_ref) -> Result<Option<String>> in scope_guard.rs loads records at HEAD, asks line_holds for the line of job_ref, and acts only when the stage is Retry. If the line has an open request it writes nothing and returns a note naming that request as the next retry. If it has none it calls Athena::queue(retry_text(retry_target)) (reading.rs:979, queue_request with admission false, which refuses only an empty or banned text and records or config errors, reading.rs:1000-1012) and returns a note: new job id, 'attempt N+1 of 4', the diagnosis. The channel is 'cli', which queued_work lists (steward.rs:338-342, 414-420). A queued 'try again on <job>' request is an existing supported shape: queue_retry records the same text and 'a drain reads and runs the queued job' (reading.rs:1309-1316; tests/retry.rs:1147), and the retry is seeded from the failed job's introspection record (reading.rs:1296-1299, 1359), which with the printed diagnosis is the diagnosis step. The call is made at three sites: the end of Drain::attempts after paused and impossible and before flagged (drain.rs:2517-2534, so a flagged Retry line still retries and the flag reason goes into the note); a new post-step in Drain::work for every end that cuts an item short (Budget, JobLimit, Stop, Idle, Held, NeedsAccepting, Skipped; drain.rs:2382-2391); and nothing else. The per-line count is bounded because every rung is a request of at most 2 attempts and the boundary check (decision 4) closes a line at 4 before any further attempt.",
+      "reason": "Finding 5. Round 2 kept the third and fourth attempts only in the live loop, so a drain stopped by Limits.max_jobs or a spent budget after attempt 2 or 3 left every job closed Rejected or Failed, no open request, nothing listed by queued_work (steward.rs:414) or interrupted_work (steward.rs:485), and no record. Writing the owed request makes the retry persistent and visible: queued_work lists it, the plan orders it, status shows it. It also removes round 2's loop surgery in attempts. The drain reads the queue again before each wave and tried holds only handed-out ids (drain.rs:3869, 3892, 3900-3905), so the new request is a new item for the next wave of the same drain.",
+      "rejected": [
+        {
+          "option": "Keep attempts 3 and 4 in the live loop (round 2)",
+          "why": "Leaves the line with no open request whenever the item is cut short; it needs this write anyway, so it would be two mechanisms."
+        },
+        {
+          "option": "A derived listing of all Retry-stage lines with no open request, run as retries each drain (finding 5 option b)",
+          "why": "It would revive every historical line that failed twice and was left (the line closed by a person or by age), a flood of unplanned spend; the owed retry is limited to items worked in this drain."
+        },
+        {
+          "option": "Athena::queue_retry or queue_to_run",
+          "why": "They make the admission checks (reading.rs:996-1022) including the budget preflight, which fail exactly when the drain was cut short by budget."
+        },
+        {
+          "option": "A separate model-run diagnosis job before each retry",
+          "why": "The reader prompt is at 1998 of 2000 and the planner at 1188 of 1200 (system facts) and steps 5 to 10 of the async-drain design are out of scope; the introspection record already holds cause and prevention."
+        }
+      ]
+    },
+    {
+      "choice": "3. Terminal record. New Athena::deem_impossible(job_ref, ui) -> Result<Deemed> in scope_guard.rs, with Deemed = Closed(ids) | Recorded(phantom id) | AlreadyRecorded. Guard: records loaded at HEAD, and it writes only if the job's line is at stage Impossible (line_holds) or the job is a set-aside request (reading::set_aside_reason, reading.rs:1611). Line case: it closes every open request of the line (Queued or Proposed) with Athena::close (manage.rs:74; Dropped, outcome reason 'closed: <reason>'). When the line has no open request (every request closed Rejected or Failed) and the newest request of the line is not already a deemed-impossible close, it queues 'try again on <retry_target>' with Athena::queue and closes it (form B, a phantom with zero attempts: attempt_of returns None without a dispatched job, scope_guard.rs:684); a line already holding that close returns AlreadyRecorded and writes nothing. Set-aside case: it closes that one job. The shared prefix constant DEEMED_IMPOSSIBLE = 'deemed impossible' is used to write the reason and to read it back. Work lines read 'deemed impossible after 4 attempts that did not land: <diagnosis>. To try again anyway ask it again and run athena go <new job> (go does not ask the limit), or reword it'. Set-aside requests read 'deemed impossible as worded: its last two reads were refused by reading rule R: <text>. Reword it and ask again'. Any Err (job lock held, manage.rs:96; records or commit error; banned text) is returned and the drain keeps the old pass-over with the error shown. A pub(crate) fn retry_text(job) in reading.rs exposes the 'try again on ' prefix (RETRY_PREFIX is pub(super) in reading/retry.rs:5).",
+      "reason": "Criterion 3 asks for a recorded reason, and Sri says 'deemed impossible. Then that's understood.' The close mechanism is the existing one (close_with, manage.rs:82-190), not a new verdict type. The phantom joins the line by its 'try again on' link (scope_guard.rs:843) and is not 'same words', so a later ask of the words is not changed by it. If form B's close fails after its queue write, the phantom stays an open request and the next drain closes it as the line case. Closing every open request of the line at once collapses duplicate requests, which is the October and November backlog shape. The two wordings let a reader tell a work line that failed 4 times from a reading rule that refused the words.",
+      "rejected": [
+        {
+          "option": "Queue a same-words request and close it",
+          "why": "A same-words request is read as a re-ask (request_records_with, scope_guard.rs:856-860) and would change the line."
+        },
+        {
+          "option": "A new outcome state or verdict type for impossible",
+          "why": "The brief says use the existing close mechanism; Dropped is already an ordinary ending for job_history (retry.rs:215-224)."
+        },
+        {
+          "option": "Derive the terminal verdict and write nothing",
+          "why": "Criterion 3 asks for a recorded reason."
+        },
+        {
+          "option": "Close from inside line_holds",
+          "why": "line_holds is a pure read used by prepare, status and tests."
+        }
+      ]
+    },
+    {
+      "choice": "4. Where each write happens. Drain::prepare (drain.rs:2732) writes nothing, because athena plan also calls it (drain.rs:4168). It holds back Landing lines as now (2784-2791) and Impossible lines and set-aside items with their reason, and stores the held Impossible and set-aside items in a new State map terminal_held (beside set_aside_held, drain.rs:1496-1499). A new Drain::close_terminal() is called after prepare at both sites in drain_with (3819 and 3904): for each item in terminal_held it calls Steps::deem_impossible, notes the result and replaces that item's text in pause_held with the recorded reason, so pass_over_paused (3022) prints the recorded reason once. A held-back item never reaches attempts, so this is the only place the backlog and a line that turns terminal in the middle of a drain can be closed. In Drain::attempts the boundary block (2417-2434) becomes: paused, then impossible (Steps::impossible; deem; ItemEnd::Impossible on Ok), then held (Landing only), then set-aside (deem; ItemEnd::Impossible on Ok), skipping impossible and held while carrying a stale job as today.",
+      "reason": "Keeps athena plan read-only, puts each write where the drain already holds the item (stop check at drain.rs:2412 comes first), and closes lines that turn terminal during a drain, not only at its start.",
+      "rejected": [
+        {
+          "option": "Close inside prepare",
+          "why": "athena plan would write records."
+        },
+        {
+          "option": "Close only in attempts",
+          "why": "Held-back items never reach attempts, so the backlog would stay."
+        },
+        {
+          "option": "Close only at drain start",
+          "why": "prepare runs again before each wave (drain.rs:3904), so a line can turn terminal mid-drain."
+        }
+      ]
+    },
+    {
+      "choice": "5. Exit table for the changed stages (Drain::attempts boundary and end, Drain::work post-step, close_terminal, deem_impossible, queue_owed_retry). E1 Landed: attempts 2505-2507, unchanged; leaves a landed job; read by landing records. E2 Waiting or Budget at landing (2510-2512): unchanged, no failure counted. E3 Paused: paused_reason stays first at both attempts sites (2417, 2523) and in prepare; leaves the pause mark with its lift text; read by status live_marks and the next paused_reason; the thrash stop still applies and no retry is owed. E4 Boundary, line Impossible: deem_impossible Ok returns ItemEnd::Impossible(text), handled in finish (new arm: note_once then pass_over, after 3392-3402); leaves requests closed Dropped 'closed: deemed impossible after 4 attempts...'; read by queued_work (no longer listed), Plan::build_with, job_history, Hestia closed_by_person (decision 6). Err returns ItemEnd::Awaiting(reason + error); the line stays Impossible with its open request; read by the next close_terminal. E5 Landing stage at the boundary or end: ItemEnd::Awaiting(note) as today; the note names pull request, wait and the landing sweep; read by landable_work (steward.rs:643) at the next sweep (drain start, between waves, end). E6 Set-aside at the boundary (2432) or after an unread read (2459): deem Ok returns ItemEnd::Impossible; Err returns ItemEnd::SetAside as today; leaves the request Dropped 'deemed impossible as worded'; set_aside_work then lists nothing. E7 End of attempts after 2 failures, Retry line: queue_owed_retry writes (or names the open request) and returns ItemEnd::Retrying(note), handled in finish like Failed (same environment check) with the retry text; leaves a Queued 'try again on' request; read by steps.queue() before the next wave, else the next drain's queued_work, and status next lines. E8 Same site, line Impossible: ItemEnd::Impossible as E4. E9 Same site, Err from the queue write: the old Flagged, Awaiting or Failed end with the error and the command 'athena retry <job>' added to the note; nothing is left to list, so this is reported and not silent; a test forces it. E10 Cut-short ends in work (Budget, JobLimit, Stop, Idle, Held, NeedsAccepting, Skipped): the end is unchanged, so the run still stops as before; the post-step calls queue_owed_retry (Retry line with no open request) or deem_impossible (Impossible line) and notes it; leaves a Queued retry or a Dropped close; read by the next drain. If the item's own request is still open, nothing is written, because that request is the retry. E11 Environment stops (RunStep::Held, disk, login): not counted (scope_guard.rs:1097), so no ladder step is consumed; a retry is owed only if the line already had 2 counted failures. E12 Flagged: reachable only for failures that were not counted, since the Retry check comes before it. E13 athena plan: prepare writes nothing; the plan lists Landing and Impossible lines as held with the reason. E14 Records cannot be loaded: RealSteps methods return empty (drain.rs:5338, 5368) or Err, so the item is tried as before. E15 Usage limit: ends the run at the first job (drain.rs:3351 comment), before any ladder step. E16 Process killed between a failed job closing and the queue write: the line stays Retry with no open request and is not listed (a window of a commit); named in risks; athena retry <job> is the manual way.",
+      "reason": "The brief requires every exit of a changed flow, each with its handling site, state left and next reader. Each line above has all three.",
+      "rejected": [
+        {
+          "option": "Leave Flagged before the Retry check",
+          "why": "T1 flags a line at its third attempt (scope_guard.rs:53) and a flag alone does not stop a dispatch (drain.rs:927-933), so a flagged Retry line would end Flagged and never retry."
+        }
+      ]
+    },
+    {
+      "choice": "6. Hestia. The drain's close is a person's turn-down for Hestia on purpose. closed_by_person (hestia.rs:891-901) is true for any Dropped, Declined or Abandoned request whose reason, after 'closed: ', does not start with 're-queued as ', and addressing_request (hestia.rs:834-883) then keeps a request that cites the introspection ids as addressing the cause until a newer introspection exists. The drain uses the same Athena::close, so no hestia.rs change and no new hestia.rs test: the existing test a_cause_a_person_closed_is_not_queued_again_until_it_recurs_after_the_close (hestia.rs:5426) pins this reading, and a tests/drain.rs assertion pins that the drain's reason does not start with 're-queued as '. Known limit, stated in D212 (finding 7): when the Hestia request itself ended Rejected or Failed, form B writes only a phantom whose text does not cite the introspection ids, and addressing_request skips a request that is closed but not landed and not closed by a person (hestia.rs:853-865). Hestia may then queue the cause again with new ids as a new line, which gets its own 4 attempts; each cycle now costs up to 4 attempts, not 2. The phantom keeps the plain 'try again on <job>' text because retried_job parses that form (retry.rs:201), so it cannot carry ids.",
+      "reason": "Findings 3, 4 and 7. Without the reading, the 'understood' outcome of a form A close would be undone at the next Hestia pass; with it, form A is pinned by an existing test and form B's gap is named and put to the owner (open question 2).",
+      "rejected": [
+        {
+          "option": "Give the drain close a distinct prefix that closed_by_person excludes",
+          "why": "Needs a hestia.rs code change and makes Hestia re-queue what the drain just deemed impossible."
+        },
+        {
+          "option": "Carry cited introspection ids in the phantom text",
+          "why": "retried_job parses 'try again on <job>' only (retry.rs:201), so extra text would break the line link."
+        },
+        {
+          "option": "Change closed_by_person or addressing_request now",
+          "why": "hestia.rs is outside the deliverables and the rule is the owner's to set (open question 2)."
+        }
+      ]
+    },
+    {
+      "choice": "7. Status without a new field. Each stopped request shows its next retry or reason on the next lines (StatusView.next, status.rs:541; open_job_next_lines, status.rs:1204, 'one per job that has a next step'; printed by display.rs:1576 with no change). For queued and proposed requests, open_job_next_lines asks line_holds once for the open lines and appends hold_note to the request's line: Retry names the attempt number and the diagnosis, Landing the pull request and the landing sweep, Impossible says the next drain closes it as deemed impossible. The set-aside next-step line (status.rs:1210) says the drain closes it as deemed impossible as worded and how to reword it, keeping the 'needs rewording:' prefix of set_aside_reason (reading.rs:1629). A closed deemed-impossible request keeps its reason in its outcome record and in the drain report; JobLine carries no outcome reason (job_line, status.rs:926-941), so status does not repeat it. The JobLine docs at status.rs:96-124 are unchanged because no field is reused.",
+      "reason": "Round 2's new JobLine.line_note field needed display.rs and two literal edits. The existing next lines already carry per-request notes and are printed generically, so the same output needs no new field, no JSON change and no display.rs edit (findings 3 and 4).",
+      "rejected": [
+        {
+          "option": "New JobLine.line_note field",
+          "why": "Needs display.rs plan_suffix and literal edits at display.rs:2941 and 3040 for no extra information."
+        },
+        {
+          "option": "Reuse JobLine.set_aside or hold",
+          "why": "set_aside is documented as 'Why the drain no longer reads this request: needs rewording' (status.rs:113-118) and hold as the disk-space hold (status.rs:96-101); different meaning."
+        }
+      ]
+    },
+    {
+      "choice": "8. Files outside the brief's list: crates/athena-cli/src/drain.rs and crates/athena-cli/src/main.rs (findings 1 and 2). drain.rs holds the stop rules criteria 1 and 2 change: Steps::held (941) and Steps::set_aside (950), RealSteps::held (5337) and set_aside (5367), Drain::attempts (2394-2537), prepare (2732-2930), drain_with (3819-3838) and finish (3338-3417). No change confined to the listed core files can make the drain run an item whose line is held, because Drain::attempts returns ItemEnd::Awaiting on any held line (drain.rs:2424-2428). The brief's own assumption says the drain entry point was not read. main.rs:312-313 is the athena drain help paragraph that says the diagnosis job 'is not built yet' and that the drain does not retry a held line; criterion 4 forbids that text and tests/drain.rs:11719 asserts it, so it must change. display.rs and hestia.rs are dropped (decisions 6 and 7).",
+      "reason": "Each extra edit is the smallest one that keeps the output true; the two files are named so the verifier can check the diff stays inside the list plus these two.",
+      "rejected": [
+        {
+          "option": "Keep the change inside the listed deliverables",
+          "why": "The drain loop and RealSteps are in drain.rs; a core-only change leaves the drain passing the item over."
+        },
+        {
+          "option": "Leave the help text alone",
+          "why": "It would state the opposite of the new behavior."
+        }
+      ]
+    },
+    {
+      "choice": "9. go, retry and the pause keep their meaning. The ladder runs only in the drain: Athena::go and retry do not ask line_holds (scope_guard.rs:1078); retry_request refuses a paused line (reading.rs:1328). The way back for a deemed-impossible line is in the close reason, the help text and D212: reword the request, or ask again and run athena go <new job>. A re-ask of the same words joins the line (scope_guard.rs:856-860) and the drain closes it again without a run; this is stated, not hidden.",
+      "reason": "Finding 7 of round 2 (reopen path). A restart-after-close rule would give every duplicate request of the line a fresh ladder.",
+      "rejected": [
+        {
+          "option": "Restart the count after a deemed-impossible close",
+          "why": "More code and more spend, and it blurs the verdict."
+        },
+        {
+          "option": "Let athena retry bypass the ladder once",
+          "why": "retry already does not ask the hold."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "purpose": "Add GIVE_UP_ATTEMPTS, HoldStage, the new LineHold fields, stage logic in line_holds, hold_note and hold_note_at per stage, DEEMED_IMPOSSIBLE, Athena::deem_impossible, Athena::queue_owed_retry, and the ladder, Landing, phantom and source-scan tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Reword the tail and doc of set_aside_reason (keep the 'needs rewording:' prefix) and add pub(crate) retry_text(job).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "open_job_next_lines appends the line's hold note for queued and proposed requests; update the set-aside next-step line (1210) and add the status tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Update the docs of queued_work and set_aside_work (the drain closes a set-aside request as deemed impossible) and the test near 3282 for the new tail.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Not in the brief's list; it holds the stop rules. Add Steps::impossible, deem_impossible and owe_retry, ItemEnd::Impossible and Retrying, the boundary and end changes in attempts, the post-step in work, terminal_held and close_terminal, the RealSteps implementations, and rewrite the module docs and dependents texts.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Not in the brief's list; rewrite the athena drain help paragraph (312-313) that says the diagnosis job is not built and the drain does not retry a held line.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Rewrite the line_hold tests (11533-11727, 12076-12141), the refused-reading tests (4873-5540), the flagged real-steps test (7384-7437) and the help test; add the ladder tests of criteria 1 to 4 and the distinct-criterion rejecting-script helper.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet under ## [Unreleased]: a held line is retried with its diagnosis, queued if the drain stops first, then closed as deemed impossible after 4 attempts; a request with two refused reads is closed as deemed impossible as worded; open pull requests are left to the landing sweep; status shows the next retry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D212 after D211 with a Provenance bullet quoting Sri; says 'Amends D127 in prose only'. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add one [[link]] older = D127, newer = D212, status = amended. No [[governs]] entry covers a touched file (decision-links.toml:243-248 covers only snapshot.rs and candidate.rs).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read drain.rs Steps (880-961), Drain::work (2382-2391), attempts (2394-2537), held_reason and set_aside_reason (2540-2591), prepare (2732-2989), drain_with (3770-3914), finish (3326-3419), ItemEnd (1637-1681) and RealSteps (5302-5376); scope_guard.rs 30-100, 683-729, 817-880, 1044-1141 and the tests near 1770-1860; manage.rs 74-210; reading.rs 979-1033, 1293-1380 and 1611-1633; status.rs 1203-1262. Grep 'LineHold {', 'JobLine {', 'held_reason', 'ItemEnd::', 'awaiting diagnosis' and 'not built yet' across crates/ and list every site. Add no record file.",
+    "scope_guard.rs: add GIVE_UP_ATTEMPTS = 4 (doc: the hold's 2 plus 2 more tries) and HoldStage. Add stage, failures, waiting, diagnosis, open, retry_target and verified_at to LineHold. In line_holds classify each request of the line by its attempt and by unlanded.get(id).map(|l| l.state) (Open is waiting; MergedUnverified is a failure), keep the start at failures + waiting >= HOLD_ATTEMPTS, and set the stage. Build one diagnosis line per counted attempt (unmet criterion, or the outcome reason cut with crate::truncate_at_word). Rewrite hold_note per stage and add hold_note_at(hold, prs, now); drop the old tail. Share the pull-request wording that RealSteps::held builds (drain.rs:5345-5359) as one pub fn so status.rs and drain.rs use it.",
+    "scope_guard.rs and reading.rs: add DEEMED_IMPOSSIBLE and Athena::deem_impossible (line case closes every open request with Athena::close; form B queues retry_text(retry_target) and closes it only when none is open and the newest request is not already a terminal close; set-aside case closes that one job; Impossible stage or set-aside is the guard), and Athena::queue_owed_retry (Retry stage only; open request means a note and no write; none means Athena::queue). Add pub(crate) fn retry_text(job) in reading.rs and reword the tail and doc of set_aside_reason, keeping 'needs rewording:'.",
+    "steward.rs: update the docs of queued_work and set_aside_work and the test near 3282 for the new tail.",
+    "drain.rs: add Steps::impossible, deem_impossible and owe_retry with defaults and narrow the held and set_aside docs. Add ItemEnd::Impossible(String) and ItemEnd::Retrying(String) with finish arms (Retrying shares Failed's environment-stop check). Change the boundary block (2417-2434) to paused, impossible, held, set-aside. Change the end of attempts (2517-2535) to paused, impossible, owe_retry, flagged, held, failed. Add the post-step in work for the cut-short ends. Add terminal_held to State, fill it in prepare (writing nothing), add close_terminal and call it after both prepare calls in drain_with. Implement the new methods in RealSteps; held returns Landing lines only. Update the dependents texts (2917-2925) and the module docs (55-75).",
+    "status.rs: in open_job_next_lines append the hold note for queued and proposed requests (one line_holds call over the open ids) and update the set-aside next-step line (1210). main.rs: rewrite the athena drain help paragraph (312-313).",
+    "Tests in scope_guard.rs, status.rs, reading.rs and steward.rs as listed in the demonstrations, including the source-scan test built with concat!. Use only the fake agent and ScriptedLander; touch nothing under records/.",
+    "tests/drain.rs: rewrite the pinned tests and add the ladder tests, including the cut-short test with max_jobs 2 and 3, the backlog (form B) and form A tests, Landing, Paused, three-worker, plan-writes-nothing, forced-Err fallback, status and help tests, and the distinct-criterion rejecting-script helper.",
+    "Docs: append D212 to docs/decisions.md (Status, Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance quoting Sri verbatim; 'Amends D127 in prose only'; the repeat-cycle, stuck-Landing, residual-window and overshoot statements); add the CHANGELOG.md bullet under ## [Unreleased]; add the [[link]] D127 by D212 (amended) to docs/decision-links.toml.",
+    "Run cargo fmt --all, then cargo fmt --all --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked, cargo test -p xtask and cargo test -p athena-core --test refusal_corpus. Fix only the test expectations this plan moves."
+  ],
+  "risks": [
+    {
+      "risk": "About 10 refused-reading tests (tests/drain.rs:4873-5540), the line_hold tests (11533-11727, 12076-12141), the help test and the flagged real-steps test (7384) pin the old pass-over, so the change breaks them outside the new tests.",
+      "mitigation": "They are listed by line number in the files entry. cargo test --locked fails on any that is missed, and the producer fixes only the expectations this plan moves."
+    },
+    {
+      "risk": "A close or a queue write is a records write inside a drain; a held job lock or records contention could leave the item neither retried nor closed.",
+      "mitigation": "Any Err keeps the old pass-over with the error text and, for a retry, the command athena retry <job>. For an open request the next close_terminal tries again; if form B's close fails after its queue write, the phantom stays open and is closed as the line case next time. A test forces the Err."
+    },
+    {
+      "risk": "A process killed between a failed job closing and the owed-retry write leaves a Retry line with no open request, which no drain lists (finding 5, residual window of one commit).",
+      "mitigation": "The window is the write itself. A derived listing over all history was rejected because it would revive every old failed line. The line is shown by status only once a request exists, so this is named in D212 with athena retry <job> as the manual way."
+    },
+    {
+      "risk": "With several workers one line can pass the limit, because each worker reads the stage at its own job boundary.",
+      "mitigation": "Each item makes at most 2 attempts and the owed retry is written only when no request is open, so the overshoot is at most workers - 1 attempts; the three-worker test asserts at most 6 producer runs and at most one phantom per worker; D212 states it."
+    },
+    {
+      "risk": "Extra attempts cost budget in a drain where the item already failed twice, and each owed retry reads the request once.",
+      "mitigation": "The stop, budget and job-limit checks still apply (drain.rs:2412, 2445-2446); the cap is 4 attempts per line; environment stops are not counted; the pause comes first; a budget cut leaves the owed request for the next drain."
+    },
+    {
+      "risk": "A request that two refused reads rejected is closed even when the reading rule is over-strict.",
+      "mitigation": "The close reason names the rule, the refusal text and the way back; a reworded ask starts a fresh line and is read (test near 5354). 'As worded' separates it from a work line that failed."
+    },
+    {
+      "risk": "The same words asked again after a fix join the closed line and the drain closes them again without a run.",
+      "mitigation": "The reopen path (reword, or ask again and run athena go <new job>, which does not ask the limit) is in the close reason, the help text and D212."
+    },
+    {
+      "risk": "A Landing-stage line can wait for ever if its pull request was closed on the host without merging.",
+      "mitigation": "The note shows the pull request number and the wait so a reader can see it is stuck; the unbounded wait is open question 3."
+    },
+    {
+      "risk": "A stale phrase may remain somewhere the planner did not read.",
+      "mitigation": "The source-scan test and the producer's Grep for 'awaiting diagnosis' and 'not built yet' over crates/ fail on any occurrence; today's hits are listed in criterion 4."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Steps::held narrowed to Landing lines; new Steps methods impossible, deem_impossible and owe_retry (trait defaults: empty, Err, Ok(None)); new ItemEnd::Impossible and ItemEnd::Retrying",
+      "dependent": "crates/athena-cli/src/drain.rs: Steps trait (934-952), held_reason (2540) and set_aside_reason (2581), attempts (2394-2537), work (2382-2391), prepare (2784-2930), drain_with (3819-3838, 3904), finish (3338-3417), module docs (55-75), RealSteps held and set_aside (5337-5376); stub Steps in tests/drain.rs:92-200 and drain.rs unit tests (near 6143 and 7594)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib && cargo test -p athena-cli --test drain",
+      "reason": null
+    },
+    {
+      "name": "LineHold fields (stage, failures, waiting, diagnosis, open, retry_target, verified_at) and hold_note text",
+      "dependent": "crates/athena-core/src/scope_guard.rs line_holds (1079; LineHold is built only at 1112), its tests near 1806-1860 (1825 asserts 'awaiting diagnosis'), RealSteps::held (drain.rs:5337), status.rs open_job_next_lines",
+      "kind": "code",
+      "test": "cargo test -p athena-core scope_guard (existing two-verified-but-not-landed test updated for the Landing note; new ladder tests)",
+      "reason": null
+    },
+    {
+      "name": "StatusView.next lines for queued and proposed requests",
+      "dependent": "crates/athena-core/src/status.rs open_job_next_lines (1204-1241) and its callers (status.rs:1261); display.rs:1576 prints next lines unchanged; the athena status --json consumers see only different strings in the next array",
+      "kind": "code",
+      "test": "cargo test -p athena-core status && cargo test -p athena-cli display (the existing status tests at status.rs:2095-2173 read next lines and stay green)",
+      "reason": null
+    },
+    {
+      "name": "set_aside_reason tail text (the 'needs rewording:' prefix is kept)",
+      "dependent": "crates/athena-core/src/reading.rs set_aside_reason (1611) and its callers status.rs:1183, steward.rs:458 (set_aside_work), drain.rs:5371 (RealSteps::set_aside); assertions at reading.rs:1917, steward.rs:3282, display.rs:3057",
+      "kind": "code",
+      "test": "cargo test -p athena-core && cargo test -p athena-cli --test drain refused",
+      "reason": null
+    },
+    {
+      "name": "A drain close of a request: Dropped with a 'closed: deemed impossible ...' reason",
+      "dependent": "crates/athena-core/src/hestia.rs closed_by_person (891-901) and addressing_request (834-883)",
+      "kind": "code",
+      "test": "hestia.rs:5426 a_cause_a_person_closed_is_not_queued_again_until_it_recurs_after_the_close and a_cause_whose_request_hestia_closed_to_queue_it_again_is_still_queued (near 5491) stay green; tests/drain.rs asserts the drain's reason does not start with 're-queued as '",
+      "reason": null
+    },
+    {
+      "name": "New queued 'try again on <job>' requests and Dropped phantom requests on a line",
+      "dependent": "crates/athena-core/src/steward.rs queued_work (408-447), interrupted_work (474-490, the retried set), improvement_requests (377, channel steward only); crates/athena-core/src/reading/retry.rs job_history (210-239) and retried_job (201); plan.rs:753 Plan::build_with; code_health.rs:437 is_failure; status/throughput.rs:544 did_not_land; status/planning.rs",
+      "kind": "code",
+      "test": "New scope_guard.rs test that the phantom leaves attempt counts and line grouping unchanged; cargo test -p athena-core",
+      "reason": null
+    },
+    {
+      "name": "The Landing stage relies on the landing sweep as the next retry of an Open-link verified job",
+      "dependent": "crates/athena-core/src/steward.rs landable_work (643-666) and landable_from (565-636); Drain::sweep_unmerged (drain.rs:2260-2360)",
+      "kind": "code",
+      "test": "Criterion 1 case (e) asserts the passed-over text names the pull request and the landing sweep; the steward.rs landable_work tests (2885-2946) stay green",
+      "reason": null
+    },
+    {
+      "name": "Thrash-stop signals and pauses (T1 to T5)",
+      "dependent": "crates/athena-core/src/scope_guard.rs line_pause (1010), line_flag (1024), live_marks (1147), request_records (817); drain paused_reason at both attempts sites (2417, 2523)",
+      "kind": "rule",
+      "test": "tests/drain.rs:7348 and 7399 stay green; the flagged test near 7384 is rewritten because a flagged Retry line now retries; criterion 1 case (f) shows Paused wins",
+      "reason": null
+    },
+    {
+      "name": "[parallel] max_concurrency = 3 in athena.toml (read, not changed): drain_concurrent (drain.rs:3715) and drain_with (3781) run Drain::attempts and the work post-step in several workers",
+      "dependent": "crates/athena-cli/src/drain.rs run_parallel and take_until_done (3422); the owed-retry write reloads records and checks open before it writes",
+      "kind": "host_setting",
+      "test": "New three-worker drain test: at most 6 producer runs, at least one terminal close, at most one phantom per worker",
+      "reason": null
+    },
+    {
+      "name": "Records written by the drain: a queue commit and a close commit",
+      "dependent": "crates/athena-core/src/reading.rs queue_request (995-1033) and crates/athena-core/src/manage.rs close_with (82-190; try_lock_job at 96); the record allow-list (check_record_file, AnyRecord) sees only existing Request and outcome record types",
+      "kind": "code",
+      "test": "scope_guard.rs deem_impossible and queue_owed_retry tests including the Err path with the job lock held; tests/drain.rs fallback test (a Steps wrapper that forces the Err of the write; the fallback is production drain code)",
+      "reason": "Same commit shape and trailer as athena ask --later and athena close; Athena already writes both from the drain (retired passes, interrupted retries). No new record file."
+    },
+    {
+      "name": "athena plan calls prepare",
+      "dependent": "crates/athena-cli/src/drain.rs plan (4157-4180) and crates/athena-cli/src/wiring.rs:236",
+      "kind": "code",
+      "test": "Criterion 2 test: drain::plan leaves the records HEAD unchanged for a line at the limit and for a set-aside request",
+      "reason": null
+    },
+    {
+      "name": "athena drain --help paragraph",
+      "dependent": "crates/athena-cli/src/main.rs:312-313; tests/drain.rs:11719 drain_help_says_a_line_with_two_attempts_that_did_not_land_is_held",
+      "kind": "code",
+      "test": "The help test is rewritten to assert the new words (retried with its diagnosis, closed as deemed impossible after 4 attempts, open pull request left to the landing sweep): cargo test -p athena-cli --test drain drain_help",
+      "reason": null
+    },
+    {
+      "name": "go and retry do not ask the hold",
+      "dependent": "crates/athena-core/src/reading.rs retry (1303), queue_retry (1313), retry_request (1322-1380) and go",
+      "kind": "code",
+      "test": "scope_guard.rs test that a line with a deemed-impossible close still allows retry_request (the pause check at reading.rs:1328 is the only guard); existing pause tests stay green",
+      "reason": "They never read line_holds, so the reopen path works on a deemed-impossible line."
+    },
+    {
+      "name": "Design and decision prose about two failed attempts awaiting diagnosis",
+      "dependent": "docs/design/hades.md:114 and docs/decisions.md D127; xtask decision and link checks",
+      "kind": "rule",
+      "test": "cargo test -p xtask",
+      "reason": "hades.md is a design record outside the deliverables and is left as written; D212 amends D127 in prose only and states the new behavior."
+    },
+    {
+      "name": "Prompt and budget sets",
+      "dependent": "docs/system-facts.md budget lines; crates/athena-cli/tests/budgets.rs; crates/athena-context briefs",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "No brief, prompt or always-loaded set changes; set_aside_reason and hold_note are drain output, not prompt text."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Rewrite the line_hold tests in tests/drain.rs (a_line_with_two_attempts_that_did_not_land_is_held_and_not_retried at 11533, the line_that_was_rejected_once_and_not_landed_once test at 11603, the siblings near 11658 and 11693, and drain_help_says_a_line_with_two_attempts_that_did_not_land_is_held at 11719) and add ladder tests. (a) Fresh line: one queued request; a script that rejects each verification with a different unmet criterion (so T4, scope_guard.rs:258-279, does not pause); drain::drain with one worker and work_everything(). (b) Cut short (finding 5): same script, Limits.max_jobs = 2 and again 3; the first drain stops, the second has no limit. (c) Backlog (finding 6): run (b) with max_jobs = 2, close the standing 'try again' request through Athena::close as a person would so the line has 2 failures and no open request, queue a same-words request, then drain. (d) Form A: after (a), queue the same words again and drain. (e) Landing: ScriptedLander::new(&[]) with three same-words requests, the old test's setup. (f) Paused: two identical unmet criteria so T4 pauses.",
+      "command": "cargo test -p athena-cli --test drain ladder && cargo test -p athena-cli --test drain line_hold",
+      "observes": "(a) producer_runs == 4 exactly; the report notes the owed retry ('retry queued as job N, attempt 3 of 4') with the diagnosis; Records::load shows request jobs closed Rejected and exactly one request job Dropped whose outcome reason starts 'closed: deemed impossible after 4 attempts that did not land'; no printed line contains 'awaiting diagnosis' or 'will not retry it'; a second drain runs 0 producers. (b) after the first drain a Queued 'try again on' request stands and no Dropped close exists; the second drain runs only the missing attempts (4 producer runs in all) and records the close. (c) the original request is closed Rejected, a new 'try again on <job>' request is closed Dropped with the reason (form B), the 4th attempt is the last. (d) 0 producer runs; the new request is closed Dropped 'closed: deemed impossible after 4 attempts...' by close_terminal before any run (form A). (e) the passed-over text contains '#101', the wait and 'landing sweep', no new producer run, no Dropped record. (f) the item is passed over as paused, with the pause text, and no retry is queued.",
+      "fails_without": "On the old code a line of two rejected attempts is passed over as awaiting diagnosis after 2 producer runs (drain.rs:2424-2428 and 2531-2532), so producer_runs == 4, the queued retry after a cut and the Dropped 'deemed impossible' record all fail.",
+      "seam": "Production entry drain::drain (drain.rs:3694) over the real RealSteps { athena, ui, page: &StubPage, lander } built as in tests/drain.rs:11544. Fixtures that exist today: Fixture::new(), fx.athena(script), Scenario, numbered, phased, rejecting_verdict() (tests/drain.rs:6097), queue_steward_request, ScriptedLander (11424), Lines, producer_runs (11523), Limits. One new helper is added in step 9: a copy of rejecting_verdict that takes its unmet-criterion text from a list, so each attempt differs. The stage, queue write, close and records are production code on real records; the doubles only decide verdicts and 'not landed'."
+    },
+    {
+      "criterion": 2,
+      "method": "Update the refused-reading tests in tests/drain.rs (4873-5540: the by_one_ask_plus_one_drain_read test at 4914, the when_read_for_its_plan test at 4952, the with_two_workers test near 5008, a_set_aside_request_stays_in_the_plan_with_its_reason_and_is_not_read_again near 5061, the survives_a_new_athena test near 5166, and a_set_aside_request_comes_back_when_closed_and_asked_again_reworded near 5354). Add a backlog test: a request that already has two refused reads when the drain starts (as the October ones do), then drain::drain, and a drain::plan call that compares the records HEAD before and after.",
+      "command": "cargo test -p athena-cli --test drain refused",
+      "observes": "After the drain the request job is Closed(Dropped) with a reason starting 'closed: deemed impossible as worded: its last two reads were refused by reading rule'; steward::set_aside_work on the new records is empty; the report notes the item with the reason; the reader ran exactly the 4 times the two reads took and a further drain reads nothing (the count pattern near tests/drain.rs:4963); before the drain the status next-step line of the proposed request says the drain closes it as deemed impossible as worded and still starts from set_aside_reason's 'needs rewording:' text; drain::plan leaves the records HEAD unchanged; asking again with different words is read and run as in the 5354 test.",
+      "fails_without": "On the old code the request stays Proposed and set_aside_work still lists it, so the Closed(Dropped) state, the 'deemed impossible as worded' reason and the empty set-aside list all fail.",
+      "seam": "Production entries drain::drain and drain::plan over real_steps_with(&athena, &lander, &lines) with reader_refused_for_first_request() (tests/drain.rs:4796); both exist today. The refusal comes from the real reading checks through the fake reader. The close is production Athena::deem_impossible (added in step 3), which calls the existing Athena::close."
+    },
+    {
+      "criterion": 3,
+      "method": "In scope_guard.rs tests, reuse rig_counting, store_pr and two_collisions (near 1775-1790) and add: GIVE_UP_ATTEMPTS == 4 pinned; lines of 2, 3 and 4 rejected or failed attempts give Retry, Retry, Impossible with one diagnosis line each; four verified Open-link attempts give Landing and deem_impossible writes nothing; a MergedUnverified link counts as a failure; an environment stop does not advance the count; hold_note_at with a fixed clock names pull request #101 and the days waited; queue_owed_retry writes one 'try again on <newest failed job>' request on a Retry line with no open request, writes nothing when a request is open, and writes nothing at the Impossible stage; deem_impossible closes every open request of the line, writes one phantom only when none is open, returns AlreadyRecorded the second time, refuses a Retry-stage line, and returns Err when the job lock is held; the phantom leaves attempt counts and line grouping unchanged. In tests/drain.rs add the bound: one worker runs exactly 4 producers, and three workers (limits as in the two-worker test near 5008) run at most 6, record at least one terminal close and at most one phantom per worker.",
+      "command": "cargo test -p athena-core scope_guard && cargo test -p athena-cli --test drain ladder",
+      "observes": "The stages, counts, diagnosis lines and record writes above. In the drain tests the producer never runs a fifth time for a one-worker line and the drain ends with a recorded reason, so it cannot loop. The pause precedence is shown by the existing drain_real_steps_pass_over_the_item_of_a_line_that_is_still_paused_without_reading_it (tests/drain.rs:7348), which stays green, and by case (f) of criterion 1.",
+      "fails_without": "Without the ladder LineHold has no stage, hold_note says 'awaiting diagnosis' at every count, nothing writes a retry or a terminal reason and the loop has no limit, so these tests do not compile or fail.",
+      "seam": "Production Athena::line_holds, hold_note_at, queue_owed_retry, deem_impossible and the loop in drain::drain. The scope_guard.rs rig writes real jobs through the fake agent and sets pull-request link files with store_pr; only the host's pull-request state is faked, which is the input the hold reads. All exist today except queue_owed_retry, deem_impossible, hold_note_at and the stage fields (steps 2 and 3)."
+    },
+    {
+      "criterion": 4,
+      "method": "(a) status.rs tests: for a queued request on a Retry line the next lines name 'attempt 3 of 4' and the diagnosis; for a Landing line they name the pull request, the wait and the landing sweep; for an Impossible line they say the next drain closes it as deemed impossible; for a proposed request with two refused reads the next-step line (status.rs:1210) says the drain closes it as deemed impossible as worded. (b) A tests/drain.rs status test that calls athena.status() after a cut-short drain and asserts the owed request's next line. (c) A source-scan test in scope_guard.rs that fails if scope_guard.rs, status.rs, steward.rs, drain.rs or main.rs names the phrase 'awaiting diagnosis' or 'not built yet' outside the test itself (the needles are built with concat!). The producer also runs Grep for those two phrases over crates/ and fixes today's hits: scope_guard.rs:1124, 1138 and 1825, drain.rs:55, 62, 938-939, 2529 and 2921, main.rs:312-313, and tests/drain.rs:11561, 11571, 11595, 11623, 11651, 11679 and 11726.",
+      "command": "cargo test -p athena-core status && cargo test -p athena-core scope_guard && cargo test -p athena-cli --test drain status",
+      "observes": "Every queued or proposed stopped request shows a next retry, a landing-sweep note or a terminal statement in StatusView.next; a closed one shows its reason in its outcome record and in the drain report; the scan finds neither phrase in crates/.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Append '## D212 · ...' after D211 (docs/decisions.md:6658) in the house shape (Status, Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance). Provenance quotes Sri verbatim: 'I think what we need to do, is keep at it. No arbitrary job failures. If something fails, keep at it till it works, or is deemed impossible. Then that's understood.' D212 says 'Amends D127 in prose only' (D127 is the scope-guard entry, docs/decisions.md:3173), states the limit of 4, the Landing exception and its stuck case, the owed retry, the reopen path, the two reason wordings, the Hestia reading and its repeat cycle (finding 7), and the overshoot bound with several workers. Add one [[link]] D127 by D212, status amended, to docs/decision-links.toml, and one CHANGELOG.md bullet under '## [Unreleased]'. Write no banned word (xtask/tests/policy.rs boundary_words).",
+      "command": "cargo test -p xtask && git diff --stat",
+      "observes": "The xtask decision, link and policy tests accept D212 and its link; git diff shows additions only in docs/decisions.md and CHANGELOG.md and one new [[link]] in docs/decision-links.toml; no records/ path and no existing decision entry changes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks plus the refusal corpus and the xtask tests. The plan changes no reading check, parser, stem list or stop list: reading.rs changes only the tail text and doc of set_aside_reason (a drain stop reason, reading.rs:1611-1633; its 'needs rewording:' prefix is kept, which reading.rs:1917, steward.rs:3282 and display.rs:3057 assert) and adds retry_text. The owed and phantom requests are Athena's own text, which Athena.queue passes through refuse_banned_input (reading.rs:1004) like any text, and they carry only 'try again on <job id>'. The one new match rule, on the 'deemed impossible' prefix of Athena's own outcome reasons, reads text Athena wrote, not a reading input, so it needs no corpus case; I grepped refusal_corpus.rs for 'try again on' and found no case, and I cite no case id and no result.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three pass. cargo test -p athena-core --test refusal_corpus passes with no changed expectation, so newly refused readings are 0. The only drain tests whose expectation moved are those rewritten for criteria 1 and 2 and the flagged real-steps test near tests/drain.rs:7384, which pinned Flagged for a line that now retries.",
+      "fails_without": "If a reading check were changed, the refusal corpus would show a changed outcome; if the ladder did not stop, the bounded tests of criteria 1 and 3 would fail or hang.",
+      "seam": "The whole workspace test run plus the unchanged reading rules through Athena::first_reading and the fake reader; crates/athena-core/tests/refusal_corpus.rs exists and is the guard that no reading rule moved. The refused-reading tests of criterion 2 show that a request reworded after the close is read as before."
+    }
+  ],
+  "open_questions": [
+    "User: Is 4 attempts that did not land (the hold at 2, then 2 more tries) the limit you want before a line is deemed impossible? It is one code constant, GIVE_UP_ATTEMPTS.",
+    "User: When a Hestia request about a cause ends Rejected or Failed and the line is deemed impossible, should Hestia stop queueing that cause again? Today it may queue it as a new line with new ids (hestia.rs:853-865), which then gets 4 more attempts. Fixing it needs a hestia.rs change this plan leaves out.",
+    "User: A line whose verified pull request stays open, including one closed on the host without merging, waits for ever in the Landing stage and is never closed as impossible. Should a later job bound that wait, for example after N sweeps? This plan only shows the pull request number and the wait."
+  ],
+  "producer_section_sha256": "725f6b0164e6e78f4d979fac13b57c058fb900e215fc7b0245f7efb44f2818ee"
+}

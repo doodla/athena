@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-065123-x91d",
+  "round": 3,
+  "at": "2026-12-19T16:52:12.852514876Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/main.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/main.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "An item cut short after its first counted failure is owed nothing, so it still stops without a retry or a recorded reason",
+      "evidence": "queue_owed_retry acts only at stage Retry, and the hold, and so any stage, starts at failures + waiting >= HOLD_ATTEMPTS = 2 (scope_guard.rs:1099). Take a fresh line whose first attempt is closed Rejected, then a budget or max_jobs cut at the next boundary (RunStep::Budget/JobLimit, drain.rs:2445-2446). The line has 1 failure, no open request and no stage. queued_work does not list it (steward.rs:414) and the post-step writes nothing. The same happens when an environment stop (not counted) plus one Rejected attempt ends as ItemEnd::Failed. This is the same shape as round 2 finding 5, one rung lower. Fix: In the post-step and at the end of attempts, owe a retry whenever the line has 1 to 3 counted failures and no open request, not only at stage Retry. Alternatively, state in D212 that a line with one failure that is cut short is left to `athena retry`, and add it to the exit table.",
+      "location": "Decision 2 / Decision 5 E10; drain.rs:2445-2450; scope_guard.rs:1099-1101",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A line whose counted failures are all MergedUnverified has no retry target, so neither the owed retry nor the form B phantom can be written",
+      "evidence": "retry_target is the newest request job closed Rejected, Failed, TimedOut or Stale. A MergedUnverified failure is a job closed Landed locally (unlanded_jobs filters Closed(Landed), scope_guard.rs:1061). earlier_attempt_with refuses 'try again on' a Landed job (retry.rs:38-53). The plan does not say what queue_owed_retry or deem_impossible do when retry_target is None. Such a line would sit in Retry with no open request, or be Impossible with nothing recorded. Fix: Name the None case. For example, queue the line's original words, or record the terminal close on the newest request with a reason. Add one scope_guard.rs test for a line of two MergedUnverified jobs.",
+      "location": "Decision 1 retry_target / Decision 3 form B; retry.rs:38-53",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The owed-retry write after a requested stop ignores the kill switch",
+      "evidence": "queue_request calls refuse_if_stopped only when admission is set (reading.rs:996-999), and the plan uses Athena::queue (admission false). E10 lists Stop among the ends whose post-step writes a queued retry. So after `athena stop` or a requested stop, the drain still commits a new request. Fix: Skip the write on ItemEnd::Stop when the kill switch is on, or check registry().stopped() before writing. Name the retry command in the note instead.",
+      "location": "Decision 5 E10 (Stop end); reading.rs:995-999",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The T3 and T5 pauses may stop a real line before attempt 3 or 4, so in production the ladder often ends Paused rather than in a retry or an impossible close",
+      "evidence": "T3_PAUSE_RATIO = 1.5 times the forecast p90 and T5_PAUSE_MINUTES = 120 can pause a line that has made 2 to 3 full attempts. A paused line gets no owed retry (E3). This is consistent with criterion 3 ('the thrash-stop default still applies'). However, the fake-agent tests will not show how often real lines reach the limit, and the test fixture must stay under T3 and T5 for producer_runs == 4 to hold. Fix: State in D212 that a paused line is neither retried nor closed by this ladder, and that its lift text is its recorded reason. Make sure the ladder fixture's spend and minutes stay under T3 and T5, not only T4.",
+      "location": "Demonstrations, criterion 1 (a)-(c) / Risks; scope_guard.rs:58-71",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 fixes round 2's one major finding (5). When an item ends on a Retry line that has no open request, the plan now writes the owed retry as a queued 'try again on <job>' request. It does this at the end of the item's attempts and in a new post-step in Drain::work for ends that cut an item short. I checked the drain against this and it works as the plan says. drain_with reads the queue again and runs prepare before each wave (drain.rs:3900-3905). `tried` holds only ids already handed out (3869, 3892). queued_work lists Queued requests on the cli channel (steward.rs:408-420). Athena::queue skips the admission checks (reading.rs:995-1022). A queued 'try again on' text is read as a retry, seeded from the failed job's introspection (retry.rs:22-81). The cited sites exist: the boundary and end blocks of attempts (drain.rs:2409-2535), the finish arms (3338-3418), prepare's hold maps (2778-2803), RealSteps::held (5337-5363), line_holds and hold_note (scope_guard.rs:1079-1141), open_job_next_lines (status.rs:1204-1241), the hestia.rs tests at 5426 and 5491, and the test fixtures in tests/drain.rs. The criterion 4 list of hits for 'awaiting diagnosis' and 'not built yet' matches a Grep of the snapshot. Moving status onto the existing next lines removes the need to change display.rs. The minor findings of round 2 are answered: form B is now expected in demonstration (b), the Hestia repeat cycle is stated in D212 and is an open question, and the Landing note gives the pull request number and how long it has waited. I found no new blocker or major. The remaining gaps are all minor. A cut after one counted failure leaves no owed retry. A line whose only failures are MergedUnverified has no valid retry target. The owed-retry write does not check the kill switch. Under real costs the T3 pause may often stop a line before the ladder runs."
+}

@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-065123-x91d",
+  "round": 2,
+  "at": "2026-12-19T16:37:33.883641322Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/drain.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/drain.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/main.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/main.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/display.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/display.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/hestia.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/hestia.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "A ladder cut short between attempts leaves the line in Retry with no open request: no drain retries it, nothing records it as impossible, and status shows nothing",
+      "evidence": "Under Decision 2, attempts 3 and 4 run only while `Drain::attempts` keeps looping for the live item, and nothing persists that a retry is owed. When `run_job` returns Budget, JobLimit, Requested, Ended or Held (drain.rs:2445-2450), the item ends (finish at 3359-3376 only passes it over). If this happens after the 2nd or 3rd failed attempt, every job on the line is closed Rejected or Failed. `queued_work` keeps only `JobState::Queued | JobState::Proposed` (steward.rs:414) and `interrupted_work` only Dispatched (485), so the next drain has no item for that line. `deem_impossible` never runs because the line stays below 4 failures, and `line_note` is filled only for queued and proposed requests. A `Limits.max_jobs` limit or a spent budget hits this routinely. Exit (8) calls these exits 'untouched' and names no state left or next reader. Criteria 1 and 2 ('never left passed over with no outcome') and criterion 4 ('every stopped request shows either a next retry or a terminal reason') go unshown for this case. Fix: Make the owed retry persistent. Either (a) when an item ends any way other than Landed, Impossible or Paused while its line is in Retry and the line has no open request, queue one 'try again on <last_job>' with `Athena::queue`, as round 1 did, guarded at one per line; or (b) add a derived listing (a steward function used by `prepare`) of Retry-stage lines whose requests are all closed Rejected or Failed and none Dropped, Declined or Abandoned by a person, run as a retry of the newest job, and show it in status `line_note`. Add a row to the exit table naming the state left and its next reader. Add a drain test with `Limits.max_jobs` set so the first drain stops after attempt 2 or 3, then a second drain that resumes the ladder to attempt 4 and records the deemed-impossible close.",
+      "location": "Decision 2 / Decision 5 exit (8); crates/athena-cli/src/drain.rs:2445-2450, 3359-3376; crates/athena-core/src/steward.rs:408-416, 474-486",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 1(b) demonstration expects form A, but the queued request is dispatched and closed Rejected before the limit, so form B applies",
+      "evidence": "At the start of the second drain the line has 2 failures, so it is in Retry, not Impossible, and is not held back by `prepare`. The queued same-words request is itself read and run (`ReadOf::Queued(last_job)`, drain.rs:2438) and its job closes Rejected. Attempt 4 is a 'try again on' job. When the limit is reached, no open request exists, so Decision 3 form B (queue and then close a 'try again on' request) applies. The plan instead says it 'is closed Dropped with the reason (form A)'. Fix: Expect form B in (b): a new 'try again on <job>' request closed Dropped, and the original request closed Rejected. Add a separate case for form A: a line already at 4 failures with a newly queued same-words request, closed by `drain_with` before any run.",
+      "location": "Demonstrations, criterion 1 (b)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Form B can let Hestia re-queue the cause on a new line, which then runs 4 more attempts, possibly in a repeating cycle",
+      "evidence": "`addressing_request` (hestia.rs:853-865) skips a request that is closed but not landed unless `closed_by_person` is true, and a Rejected or Failed request is not Dropped. Each failed attempt can record a new introspection of the same cause, so Hestia's next request may cite a different set of ids and have different text. That starts a fresh line rather than joining the impossible one through `same_text_as`. Today's 2-attempt hold has the same shape, but the plan doubles the spend per cycle. Fix: In D212, state that this cycle can repeat. Alternatively, make form B close a request that cites the cause: for example, when the line's first request cites introspection ids, carry those ids in the phantom request's text, so `addressing_request` reads it as a turned-down request.",
+      "location": "Decision 6 'Known limit' / Risks (Hestia)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Landing-stage notes may promise a retry that never happens when a pull request was closed on the host without merging",
+      "evidence": "`LinkState` has only Open, Landed and MergedUnverified. A pull request closed without merging presumably stays Open in its link, so the line stays in Landing indefinitely, with the note naming the landing sweep. The plan raises this as its third open question. Fix: Keep the open question, but have the Landing note give the pull request number and how long it has been waiting, so a reader can tell when the wait is stuck.",
+      "location": "Decision 1 Landing stage; crates/athena-core/src/pr.rs:27-36",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 fixes all three round-1 majors. (1) Pull requests that are still open now give a Landing stage. They are never retried or closed as impossible, and the sweep at steward.rs:643-665 does list Open links. (2) display.rs `plan_suffix` and its literals are now in the plan. (3) Hestia's `closed_by_person` reading is named and pinned with a test. The scope extensions to drain.rs, main.rs, display.rs and hestia.rs are justified. One major defect remains, introduced by the redesigned Decision 2. Retry now lives only inside the item's in-memory attempt loop and nothing records it. If a Retry-stage item is cut short after attempt 2 or 3 by Budget, JobLimit, Stop, Idle or a disk Held (drain.rs:2445-2450), its jobs are all closed Rejected or Failed and no request is left open. `queued_work` (steward.rs:408-416) lists only Queued and Proposed jobs, and `interrupted_work` lists only Dispatched ones. So no later drain retries that line or records it as impossible. The status `line_note` covers only queued and proposed requests, so status would show nothing for it either. That is the 'silently stops being tried' outcome the request forbids, and exit (8) of the exit table calls it 'untouched' without naming the state left or its next reader. The round-1 design, which queued a retry, did not have this gap. There are also minor problems: a wrong form-A expectation in the criterion 1(b) demonstration, and a possible cycle where Hestia re-queues a cause at 4 attempts per cycle."
+}
