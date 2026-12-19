@@ -1,0 +1,187 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-053410-76mq",
+  "n": 1,
+  "at": "2026-12-19T05:34:46.646118016Z",
+  "invocation_seq": 1,
+  "base_commit": "05fca706ad6e2154578818ad8f29e5f27bcc78a5",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Retry: loosen Athena's numeric caps so jobs run on and can be measured",
+  "summary": "Retry of job 20261218-152755-bchr: raise the per-role USD caps, job cap, max_readings, max_rounds and ci_wait_s in athena.toml so jobs stop failing on arbitrary limits, keeping the earlier candidate's test pins and decision record. Its only failing check, the disk.rs build-folder test, did not come from the cap change. This retry checks it on the base and fixes it if it is flaky.",
+  "class_of_work": "config",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "A criterion states how the user will tell it worked: jobs run past the old caps, and the recorded duration and cost per job are the data."
+    },
+    {
+      "id": "tested",
+      "how": "Criteria require cargo test, clippy and fmt to pass."
+    },
+    {
+      "id": "root-cause",
+      "how": "The flaky build-folder test is diagnosed and fixed at its cause if it is flaky."
+    },
+    {
+      "id": "small",
+      "how": "Config values, test pins and the decision record only. No new keys."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the user, who runs Athena, wants jobs to run to completion instead of failing on arbitrary caps. Recorded duration and cost per job are then used to tune Athena later.",
+    "Job 20261218-152755-bchr is addressed as follows. Its approach is kept: nine caps raised, check_timeout_s left at 14400, test pins added, D208 appended, CHANGELOG bullet added. Its one failing check, disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free (disk.rs:1405), is in code the job did not change and passed on the base in CI. The retry runs it alone and in the full suite, and if it is flaky it fixes the cause in crates/athena-core/src/disk.rs. The earlier minor findings are addressed in the same retry: the Budget::fits and pick_ahead reserve effect is documented in D208, and the duplicated pin helper (test_support.rs and config.rs tests) is kept in step.",
+    "Code survey: read crates/athena-core/src/disk.rs (the failing test at lines 1390-1406, using build_folder_queue and try_acquire). The knobs are in athena.toml lines 44-56 and 222-226. The consumers are the config validation and budget-sum tests in crates/athena-data/src/config.rs, admission in crates/athena-core/src/admission.rs, and the pins in crates/athena-core/src/test_support.rs. No records or data files are added, so no record round-trip check applies.",
+    "Consumers: crates/athena-data/src/config.rs (validation and budget-sum), crates/athena-core/src/admission.rs, crates/athena-core/src/reading.rs, crates/athena-core/src/test_support.rs, crates/athena-core/src/run/tests.rs, crates/athena-core/src/run_pin_tests.rs, crates/athena-cli/src/drain.rs (Budget::fits, pick_ahead), crates/athena-cli/tests/.",
+    "job_usd must stay at or above the admission reserve, 20 + 50 x (30 + 30) + 100 + 50 = 3170 for the new values (from the earlier producer's report, which is an estimate). So job_usd rises about 100 times, not 10. The 10x criterion applies to the other caps.",
+    "Raising the caps is not a new refusal rule, so no refusal-rate replay applies. It relaxes limits.",
+    "Provenance: the call is recorded in a new appended docs/decisions.md entry. No existing entry or records/ file is edited. No docs/decision-links.toml link is needed unless the entry amends an earlier decision."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "git diff athena.toml shows reader_usd, producer_usd, verifier_usd, planner_usd, critic_usd, max_readings, max_rounds and ci_wait_s each at least 10 times the old values (2, 10, 5, 3, 3, 5, 5, 1500). job_usd is at least the admission reserve for the new caps. The comments say the limits are loosened so durations and costs can be observed and tuned later.",
+      "kind": "content"
+    },
+    {
+      "text": "git diff shows a new appended docs/decisions.md entry with a Provenance bullet. It says how the user can tell it worked: jobs that previously ended on a cost cap, round cap or CI-wait expiry now run on, and per-job duration and cost in records are the data for tuning. It names check_timeout_s as kept (or changed). No existing decisions entry or records/ file is edited. CHANGELOG.md has a new entry.",
+      "kind": "content"
+    },
+    {
+      "text": "No new config keys or production code paths are added. Changes outside athena.toml, CHANGELOG.md and docs/decisions.md are limited to test pins and test support (the listed test files), config.rs tests and, only if the build-folder test proves flaky, the fix in crates/athena-core/src/disk.rs.",
+      "kind": "content"
+    },
+    {
+      "text": "cargo test --locked passes on the final tree, recorded by Athena's test check. This covers the config budget-sum tests, the admission and drain tests with pinned caps, and disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free. The test also passes when run on its own (cargo test --locked -p athena-core --lib disk::tests).",
+      "kind": "behavior"
+    },
+    {
+      "text": "cargo clippy --all-targets --locked -- -D warnings is clean, and cargo fmt --all --check passes, on the final tree.",
+      "kind": "behavior"
+    },
+    {
+      "text": "If disk.rs changes, the decisions entry or CHANGELOG names the root cause of the build-folder test's failure (for example shared state or timing). The fix is in the cause, not by loosening the assertion.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-data/src/config.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/admission.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.65
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Adding new observation or analysis tooling; existing records already carry durations and costs.",
+    "Changing config validation to support an explicit 'unlimited' value.",
+    "Removing landing, history, secret or scope guards.",
+    "Editing records/ or existing decision entries.",
+    "Changing check_timeout_s, the hung-test guard (stage timeouts are already 24h).",
+    "Changing crates/athena-cli/src/drain.rs behavior (Budget::fits and pick_ahead stay as they are; the effect is only documented)."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2700.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7333333333333334,
+      "p_verification_passes": 0.6086956521739131,
+      "p_user_intervenes": 0.1183673469387755,
+      "cost_usd": {
+        "p10": 0.015430693741221876,
+        "p50": 0.5192026999999999,
+        "p90": 1.5650462946202486
+      },
+      "wall_time_s": {
+        "p10": 330.41750286170395,
+        "p50": 823.3230206689999,
+        "p90": 2957.966760319007
+      }
+    }
+  },
+  "departures": "The cost and time are slightly above the reference. The change touches many test files and may add a disk.rs flake investigation. Pass probability is a bit lower because the earlier attempt failed on a flaky test.",
+  "urgent_reason": "It cuts wasted attempts: jobs failing on cost caps, round caps and CI-wait expiry, plus a rejected retry.",
+  "hard_reason": "It changes the budget and admission limits that refuse or hold jobs (job_usd versus the reserve, planning rounds, CI wait), and touches the gate's tests.",
+  "producer_effort": "high"
+}
