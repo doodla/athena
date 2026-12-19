@@ -1,0 +1,165 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-220419-kd5z",
+  "n": 1,
+  "at": "2026-12-19T22:07:27.416848919Z",
+  "invocation_seq": 1,
+  "base_commit": "723589d8690fe8010e18e5d83a3d0c8ef61b0226",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Retry qhtc: lock every snapshot path via one shared write probe",
+  "summary": "Retry of job 20261108-224527-qhtc (stale; verdict pass, branch moved). Re-land its candidate: both snapshot locks (athena-git Snapshot::lock, athena-core lock) call one shared routine that attempts a write at every path and names the writable one. Fix its capped-message finding and add a new appended decision for D08 handling. Audience: the Athena operator.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test criterion"
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "behavior criteria run new tests that fail on the old probe"
+    },
+    {
+      "id": "root-cause",
+      "how": "one shared routine fixes both lock copies"
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Job 20261108-224527-qhtc findings: (1) docs/decisions.md and docs/decision-links.toml edits were outside the listed deliverables; they are now deliverables, because the D08 link in decision-links.toml governs snapshot.rs and requires a new appended decision (the new D167 is kept; no existing entry is edited). (2) No run showed the new tests failing on the old probe; the retry adds a test seam so fails-without is demonstrable, and a criterion names the checks to run. (3) Unbounded refusal text is fixed by capping listed paths with 'and N more'. (4) The stale-target-dir nit is an artifact and not addressed. (5) The stale outcome is addressed by merging the kept candidate onto the new tip, including bc94447d5fcb.",
+    "Code survey: read crates/athena-core/src/snapshot.rs (lock at line 133, unlock at 149, probe_write at 155) and crates/athena-git/src/snapshot.rs (Snapshot::lock at 161, unlock at 177, probe_write at 182). Both old locks probe only the root plus one file. No record or data file is added, so no records allow-list or AnyRecord round-trip applies. The property is measured directly by attempting writes in tests.",
+    "Existing code: crates/athena-git/src/snapshot.rs Snapshot::lock and unlock, crates/athena-core/src/snapshot.rs lock and unlock, crates/athena-core/src/run/verification.rs (surfaces lock failure), crates/athena-core/src/run_pin_tests.rs, docs/decision-links.toml D08 entry; the change extends the git snapshot code and reuses it from core.",
+    "Governance files (athena.toml, defaults.toml, workflows) do not change. docs/decision-links.toml is changed only to add the link for the new decision. This does not add a refusal rule on readings, so no replay refusal rate applies; it refuses only partly locked snapshots.",
+    "Changed files of the earlier candidate: CHANGELOG.md, both snapshot.rs files, docs/decisions.md and docs/decision-links.toml are all kept as deliverables. The earlier candidate's dropped files (studies/firstmate-work-handling/*, xtask/src/site.rs, docs/design/explainer-site.md) stay excluded."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test -p athena-git`: a new test leaves one nested path (e.g. .git/objects) writable in an otherwise locked tree, built so it binds root too (an attempted write or injected writable path), and asserts Snapshot::lock returns an error naming exactly that path. It fails against the old two-place probe.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`: a new test in crates/athena-core/src/snapshot.rs does the same for lock, and asserts the error names the nested writable path.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Grep finds no `fn probe_write` in crates/athena-core/src/snapshot.rs or crates/athena-git/src/snapshot.rs. Both locks call the one shared athena-git routine.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-git`: a test shows that after lock() then unlock() no .athena-lock-probe file exists in the tree and the work-tree tree hash equals its value before the lock.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-git`: a test shows the error text differs between a path that accepted a write and a path that could not be checked ('could not be listed').",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-git`: a test with many writable paths shows the refusal lists a bounded number of paths followed by 'and N more', so the message stays short.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-git` and `cargo test -p athena-core`: existing tests pass, including a_locked_snapshot_refuses_edits_and_commits_and_keeps_head_and_tree and the snapshot-change rerun tests in run_pin_tests.rs.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md [Unreleased] states that both locks now attempt a write at every path and fail naming the writable one. It does not claim the old probe caused jobs 20261015-031159-xx7n or 20261015-033631-x3a1.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/decisions.md has a new appended decision with a Provenance bullet recording the shared lock routine, with no existing entry edited. docs/decision-links.toml links it to D08 and the reconciliation check passes.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; a recorded Athena pass on the final tree counts. All pass.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-git/src/snapshot.rs",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "crates/athena-core/src/snapshot.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/run/verification.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Changing the rerun-once policy or tree comparison in verification.rs beyond surfacing a lock failure",
+    "Hashing gitignored files such as target/",
+    "studies/firstmate-work-handling/*, xtask/src/site.rs, docs/design/explainer-site.md (earlier candidate changes dropped)",
+    "records/, governance files (athena.toml, defaults.toml, workflows) and prompts",
+    "Fixing the stale shared target directory artifact"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.72,
+      "p_verification_passes": 0.7,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.4,
+        "p50": 1.0,
+        "p90": 4.5
+      },
+      "wall_time_s": {
+        "p10": 400.0,
+        "p50": 1700.0,
+        "p90": 4500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6855828220858896,
+      "p_user_intervenes": 0.09175824175824175,
+      "cost_usd": {
+        "p10": 0.5592095194693979,
+        "p50": 1.6667026000000005,
+        "p90": 7.812345106221498
+      },
+      "wall_time_s": {
+        "p10": 611.6709627809671,
+        "p50": 2332.894269792433,
+        "p90": 5203.445770098464
+      }
+    }
+  },
+  "departures": "The kept candidate merges and is only re-verified, so cost and time sit slightly below the reference. A conflict with the new tip would add a producer run.",
+  "hard_reason": "Changes the snapshot lock, a rule that can refuse verification work, and the verification pipeline's handling of lock failures.",
+  "producer_effort": "high"
+}
