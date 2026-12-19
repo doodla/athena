@@ -6486,3 +6486,39 @@ should replace those estimates with its figures.
   `crates/athena-cli/src/wiring.rs` (`checks_poll`). Ran: `cargo test -p athena-core unmerged_work`,
   `cargo test -p athena-cli --lib unmerged_sweep` and `cargo test -p athena-cli --test drain unmerged::`; the
   drain tests fail when `Steps::unmerged` lists nothing. Not measured: the live count of unmerged verified jobs.
+
+## D208 · Hades build job 1: the gate list report is built, with its names read from the code
+
+- **Status:** accepted and built, for build plan job 1 of [`docs/design/hades.md`](design/hades.md) section 11 only.
+  Code: `crates/athena-core/src/gate_counts.rs` (`gate_list`, `known_gate_names`, `GateList`),
+  `crates/athena-core/src/admission.rs` (`ADMISSION_RULES`) and `crates/athena-core/src/reading/checks.rs`
+  (`READING_RULES`). Jobs 2 to 8 are not built.
+- **Case:** `gate_counts` lists only a gate that ended at least one job, so a gate that never fired was absent, and
+  the design's first cut kind (never-firing or redundant checks, counted against the full gate list) had no
+  evidence to read. D206 left the role unbuilt.
+- **Decision:** A pure function, `gate_list(records, names)`, returns every named gate with its `ends` and
+  `disagreements`, including 0, in three groups kept apart: never fired (0 ends), overruled (disagreements above 0)
+  and redundant (every job it ended was also ended by another gate, named in `also_ended_by`). A gate can be in both
+  overruled and redundant; a never-fired gate is in neither. `known_gate_names(config)` builds the names from the
+  check config, the verifier, `ADMISSION_RULES` and `READING_RULES`. The two rule lists are constants next to the
+  code they describe, and two tests read the source text of `admission.rs` (every `violation("name", ..)` call) and of
+  `reading/checks.rs` (every `step!(check(..))` line of `refusing_check`) and fail when a rule is added or removed
+  without the list changing. `gate_counts` is not a measure of overlap with the verifier: the verifier is a gate
+  only when a job was rejected with no failed check. A reading rule refuses before any job exists, so it shows as
+  never fired in these records; that is not a finding by itself. Nothing is refused, queued or prompted any
+  differently, and no check, rule or record type is added: expected 0% of newly refused readings.
+- **Alternatives:**
+  - (a) Hard-code the names in `gate_counts.rs`: rejected, the copy would drift.
+  - (b) Print the list in `athena status`: deferred, `status.rs` is unchanged so its output stays as it is; a later
+    job can show it.
+  - (c) Merge overruled and redundant into one score: rejected by design section 5.1.
+- **Tradeoff:** The drift tests read source text, so a violation built with a name that is not a string literal
+  right after `violation(` is not seen. Redundancy is judged on the records alone, so two gates that always fail
+  together on a small history look redundant; the report is evidence for a cut, not a decision.
+- **Reversal cost:** Low; remove the three items and the two constants.
+- **Provenance:** Amends D206 (build plan job 1 is now built; D206 stands for the rest) and follows D204 (evidence
+  first); the link in `docs/decision-links.toml` records it. Request: "Build Hades as a working
+  role, starting with cut 1" (job 20261218-153423-v6g5). Read: `docs/design/hades.md` sections 5.1, 11 and 12,
+  `crates/athena-core/src/gate_counts.rs`, `crates/athena-core/src/admission.rs`,
+  `crates/athena-core/src/reading/checks.rs`, `crates/athena-core/src/status.rs` and `athena.toml` (the check
+  names). Ran: `cargo test -p athena-core gate_counts`. Not measured: the live gate list over real records.

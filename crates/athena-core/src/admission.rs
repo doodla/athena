@@ -109,6 +109,23 @@ pub struct AdmissionInput<'a> {
     pub config: &'a athena_data::Config,
 }
 
+/// The name of every admission rule, as written in [`PolicyViolation::rule`]. The gate list report
+/// (`crate::gate_counts::gate_list`) reads this list. A test in `gate_counts` fails when a `violation(..)`
+/// call in this file names a rule that is not listed here, or a listed rule has no call.
+pub const ADMISSION_RULES: [&str; 11] = [
+    "records",
+    "owner-private",
+    "owner-maintained",
+    "gitlink",
+    "size",
+    "personal-data",
+    "classification",
+    "configuration",
+    "governance",
+    "changelog",
+    "secret",
+];
+
 fn violation(rule: &str, path: Option<&str>, detail: String) -> PolicyViolation {
     PolicyViolation {
         rule: rule.into(),

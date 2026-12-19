@@ -1,7 +1,8 @@
 # Hades: one cut per job
 
-Status: proposed, for Sri to approve. Docs only: no code changes with this note. Each part is built as a later job
-(section 11). Decision: D206 in [`docs/decisions.md`](../decisions.md), which amends D129 and D203.
+Status: proposed, for Sri to approve. Build job 1 (the gate list report, section 11) is built: see D208. Jobs 2 to
+8 are not. Each part is built as a later job (section 11). Decision: D206 in [`docs/decisions.md`](../decisions.md),
+which amends D129 and D203.
 Readers: Sri, and the producers who will build the jobs in section 11.
 
 ## 1. Request
@@ -219,7 +220,9 @@ dependency.
 1. **Gate list report.** A function that lists every check, admission rule and reading rule by name with its
    `ends` and `disagreements` (extends `crates/athena-core/src/gate_counts.rs`). Check: a test over a fixture where
    one gate never ended a job, one ended jobs and was overruled, and one ended the same jobs as another; the report
-   names each in its own group.
+   names each in its own group. **Built** (D208): `gate_list` and `known_gate_names` in `gate_counts.rs`; the
+   rule names come from `ADMISSION_RULES` and `READING_RULES`, which tests hold equal to the code. It is not yet
+   printed by `athena status`.
 2. **Unowned check finder.** Compares the check config with the `mechanism` and `owner` fields of
    `docs/spec.toml`. Check: a fixture check named in no requirement is listed; a named one is not.
 3. **Stuck-work finder.** Lists lines with two failed attempts and no introspection cause, requests from
