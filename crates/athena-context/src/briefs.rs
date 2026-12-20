@@ -3746,6 +3746,42 @@ mod tests {
     }
 
     #[test]
+    fn the_briefs_say_a_detached_worker_does_not_survive_a_container_reclaim() {
+        let planner = planner_brief(&planner_inputs(None));
+        let critic = critic_brief(&critic_inputs());
+        for (who, brief) in [("planner", &planner), ("critic", &critic)] {
+            let flat = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+            for needed in [
+                "Long runs and container reclaim",
+                "`athena go`, `ask --yes`, `retry --yes`, `drain`",
+                "`ask` and `retry` detach only with `--yes`",
+                "A detached worker does NOT survive a container reclaim or restart",
+                "running `athena retry <job>` or `athena drain` again",
+                "untracked long run killed by a container reclaim",
+                "`drain_notice` in `crates/athena-cli/src/display.rs`",
+            ] {
+                assert!(flat.contains(needed), "{who}: missing {needed:?}");
+            }
+        }
+        // The fact never says detaching, or leaving out --foreground, protects a run.
+        let flat = SYSTEM_FACTS
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let start = flat.find("**Long runs and container reclaim.**").unwrap();
+        let fact = &flat[start..];
+        let fact = &fact[..fact.find(" - **Crate reach").unwrap_or(fact.len())];
+        for bad in [
+            "detached worker survives",
+            "detaching survives",
+            "detached run survives",
+            "without `--foreground`",
+        ] {
+            assert!(!fact.contains(bad), "the fact says {bad:?}");
+        }
+    }
+
+    #[test]
     fn the_system_facts_state_every_fact_with_a_source_and_stay_short() {
         // Line breaks in the file are not part of a fact.
         let flat = SYSTEM_FACTS
@@ -3777,6 +3813,7 @@ mod tests {
             "`xtask/tests/`",
             "unit tests in `xtask/src/`",
             "- crate xtask: bin",
+            "Long runs and container reclaim",
         ] {
             assert!(flat.contains(marker), "the facts omit {marker:?}");
         }
@@ -3786,7 +3823,7 @@ mod tests {
             assert!(fact.contains("Source"), "no source in: {fact}");
         }
         assert!(
-            SYSTEM_FACTS.len() < 6_000,
+            SYSTEM_FACTS.len() < 7_000,
             "the facts file is {} bytes; keep it short",
             SYSTEM_FACTS.len()
         );
