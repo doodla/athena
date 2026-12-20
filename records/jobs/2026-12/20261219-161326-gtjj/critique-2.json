@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-161326-gtjj",
+  "round": 2,
+  "at": "2026-12-20T11:34:15.239472294Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Test (b) asserts the opposite of the accepted criterion 3's second half, and nothing says what happens if the user does not confirm the change.",
+      "evidence": "The accepted criterion 3 says a blocked verified job 'is not retried under an environment stop but is noted with its job id'. Test (b) asserts `run j-blocked-ok, land j-blocked-ok`. The code supports the plan: close.rs:461-602 makes no producer call and no disk check, and drain.rs:711 says '(no model call)'. But the verifier checks the criteria as written. The plan only raises an open question. Fix: Say in the plan, and in D214 and the CHANGELOG, that criterion 3's second half is superseded by evidence (close.rs:461-602, drain.rs:711). Keep the note-with-job-id assertion for j-blocked-bad, so the half of criterion 3 that still applies stays shown. Ask that the criterion be amended before verification.",
+      "location": "Demonstration for criterion 3 (b); Open question",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The landing path also runs Hestia's landing duties, and the plan did not check them for model or disk use.",
+      "evidence": "gh/landing.rs:994 `after_merge` calls `code_health_after_landing` (code_health.rs:999-1003). That calls `run_due_duties(Occasion::Landing)` (hestia.rs:3171-3195), which runs every duty whose cadence is not DrainStart (hestia.rs:393) and records the pass with `commit_sweep`. The plan's grep for `disk::` covered gh/ and land.rs only. A failing duty becomes a line, not an error, so the plan still works. Fix: Read the landing-cadence duties in `DUTIES` and say in D214 whether any makes a model call or writes much. If one does, list it as a limit beside the skipped rating.",
+      "location": "Decision 1 reason ('it never runs a producer or a build'); Dependents entry 'The landing path reached by the sweep'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Low disk at dispatch holds an item and does not stop the run, so the change description should say exactly which disk case this change fixes.",
+      "evidence": "Module docs drain.rs:335-339: low disk at dispatch, before the producer, the checks or the verifier means 'the item ends held ... stops nothing'. So a run whose later jobs were held for disk already reaches the End sweep. `Stop::Environment` with LowDisk comes only from `finish(Failed)` when an item's last reason classifies as LowDisk (3418-3423). The plan does not show that the four recorded incidents ended in `Stop::Environment`. Fix: In D214 and the CHANGELOG, say that disk holds already let the sweep run, and that the gap closed here is the stop set after an item fails twice for low disk or an expired login. Do not imply that every held-for-disk run skipped the merge.",
+      "location": "Approach and D214/CHANGELOG root-cause wording",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. Every round-1 finding is resolved, and I checked each fix against the code.\n- Finding 1 (major): the plan drops the flag. Blocked jobs are now retried when a run stops for its environment. I read `retry_landing` (run/close.rs:461-602): it does fingerprinting, builds a commit and advances the branch, with no producer call, no build and no `disk::` check. The `go_job` Blocked arm (run/mod.rs:498-502) goes straight to it. The plan also asks the user to confirm the change to criterion 3.\n- Finding 2 (minor): the new stop-during-sweep test (c) can reach the new break, because `set_stop` keeps the first reason, as the plan says.\n- Finding 3 (minor): `LandedUnrated` keeps `rebuild_if_due` and skips only `rate()`, and `rate()` is where `check_page` is called (drain.rs:3157-3206).\n- Finding 4 (minor): the plan now cites the landing path.\n\nThe rest of the plan also matches the code:\n- `sweep_blocked` (2271-2282) is shared by the checks at 2310 and 2355.\n- `finish(Landed)` at 3375-3403 has the order the plan relies on, and `ItemEnd::Landed` is matched only in `finish`.\n- Every `Stub` field the tests use exists (tests/drain.rs:41-127), and `Stub::rate` logs `rate`.\n- The unreadable-config guard is needed: `set_stop(NeedsReinstall)` does nothing once Environment is set, and `drain_with` reads the fact at 4013-4017.\n- D213 is the last decision, and links.toml lines 243-248 are where the plan says.\n- The concurrent Environment tests use `Shared` and list no unmerged jobs, so they are unaffected.\n\nThe new tests drive the real `drain` through an existing seam, and each would fail on the base code. What remains are three minor points about accuracy and evidence: the open contradiction with criterion 3, the Hestia landing duties the plan did not trace, and how the low-disk instances reach `Stop::Environment`."
+}

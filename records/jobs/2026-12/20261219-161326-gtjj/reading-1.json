@@ -1,0 +1,147 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261219-161326-gtjj",
+  "n": 1,
+  "at": "2026-12-20T11:17:38.206478437Z",
+  "invocation_seq": 1,
+  "base_commit": "d2b9e9c51c0d29c052c0acd7d95e2a109a7eac37",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Merge green verified PRs even when the drain ends for disk or login",
+  "summary": "Retry-style follow-up on 20261216-121029-kr5f, 20261217-162035-bhbx and 20261218-085718-q11n (cited as evidence; their landed work is kept untouched). The drain's sweep of verified jobs with unmerged pull requests (`Drain::sweep_unmerged`) is skipped once the run has stopped for an environment cause (`Stop::Environment`: low disk, expired login), so green pull requests stay unmerged exactly when a run ends early. Fix it where it originates: `sweep_blocked`, so a merge follows the job's state and not the run's stop reason.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "A behavior criterion runs the real drain and checks the job is merged, not that the code exists."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fix in sweep_blocked, which gates every sweep phase, not at one job."
+    },
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test criteria."
+    },
+    {
+      "id": "strangers",
+      "how": "Root cause stated in decision, docs and CHANGELOG."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena, who needs a verified job's green pull request merged by the next drain pass, including a run that ended for disk or login, not left behind main.",
+    "Code survey: read crates/athena-cli/src/drain.rs (drain_with at ~3827; sweep_unmerged ~2309; sweep_blocked ~2271, which lists Stop::Environment as blocking; set_stop(Stop::Environment) at ~3422; Drain::land ~2208; Steps::unmerged and land_once) and crates/athena-core/src/steward.rs (landable_work). Entry point is drain_with: Start sweep, waves with Between sweeps, then End sweep. The end sweep runs after the loop on every exit, but returns early when sweep_blocked() holds. No record or data file is added, so no records allow-list or round-trip test applies. The property is measured directly by running the real Drain through a Steps double and observing which jobs reach Steps::land_once / land and the report's landed list.",
+    "The existing sweep (D-numbered, documented in the drain.rs module docs) already lands verified unmerged jobs at start, between waves and at end. The remaining gap is that Stop::Environment blocks it. Merging a green PR needs neither the producer login nor build disk, so Environment is dropped from sweep_blocked for jobs that only need landing; Requested, Rebuilt, RebuildFailed and NeedsReinstall keep blocking. A blocked job whose landing retry runs Steps::run (needs the producer and disk) stays skipped under Environment and is noted.",
+    "Main behind base: a landing that needs a rebase and re-check is still handled by the ordinary Drain::land step (recheck_after_rebase); if it cannot finish for disk it reports not landed as a note with the job id and is not a failure.",
+    "This is not a new refusal rule; it removes a skip, so no share of past readings is refused (expected 0% of newly refused readings).",
+    "Previous jobs: 20261216-121029-kr5f (misread reread; its changed files such as run/mod.rs and reading/retry.rs are kept as landed, not touched here); 20261217-162035-bhbx and 20261218-085718-q11n (Hades docs; docs/design/hades.md, hestia.md, spec.toml and decision-links.toml are kept, not touched). Their verifier findings concern other matters and do not apply to this cause; only the cited unmerged-PR symptom is addressed.",
+    "CHANGELOG.md is a default-written deliverable and docs/decisions.md gets a new appended decision with a Provenance bullet; no existing entry is edited."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "The change description and a new appended docs/decisions.md decision (with a Provenance bullet) name the root cause: a verified job's merge was skipped by the run's environment stop reason instead of following the job's state; the fix is in `sweep_blocked`/`sweep_unmerged` in crates/athena-cli/src/drain.rs, and the drain.rs module docs and CHANGELOG.md say so.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-cli/src/drain.rs (or crates/athena-cli/tests/drain.rs) drives the real `drain` with a Steps double where an item fails for low disk (ending the run with Stop::Environment) while a verified job with a green unmerged pull request is listed by `Steps::unmerged`; it asserts the job is landed, appears in the report's landed list, and the stop reason stays environment. Run `cargo test` to see it pass; it fails on the base code, where the end sweep returns early.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test shows the sweep still does not land when the run was stopped by request, and that a blocked verified job (needing Steps::run) is not retried under an environment stop but is noted with its job id; `cargo test` passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test with a different environment cause (expired producer login) and a different job shows the same landing, so the test covers the cause and not one job.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has an entry describing only what the diff does; docs/decisions.md is changed only by appending a new decision; nothing under records/ and no governance file (athena.toml, defaults.toml, workflows) changes.",
+      "kind": "content"
+    },
+    {
+      "text": "cargo fmt --check, cargo clippy and cargo test pass on the candidate (recorded Athena checks on the same tree).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Changing how jobs are planned, read or verified, or the misread reread of job 20261216-121029-kr5f (its files run/mod.rs, run/planning.rs, run/pin.rs, reading.rs, reading/retry.rs, job_plan.rs, outputs.rs, fake.rs are kept as landed)",
+    "Hades design documents from jobs 20261217-162035-bhbx and 20261218-085718-q11n (docs/design/hades.md, hestia.md, spec.toml are kept as landed)",
+    "Changing athena.toml, defaults.toml, workflows or any prompt file",
+    "Editing existing entries of docs/decisions.md or anything under records/",
+    "Adding any new refusal rule",
+    "Freeing disk or changing the disk-hold logic itself"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2400.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6834862385321101,
+      "p_user_intervenes": 0.09287671232876712,
+      "cost_usd": {
+        "p10": 0.5592216999999999,
+        "p50": 1.6667026000000005,
+        "p90": 7.854764099999999
+      },
+      "wall_time_s": {
+        "p10": 612.6064867995127,
+        "p50": 2339.7051363007818,
+        "p90": 5234.463915207317
+      }
+    }
+  },
+  "departures": "drain.rs is very large and the change is in a core flow, so cost and time are somewhat above the reference.",
+  "urgent_reason": "It cuts repeated failures and wasted time: four jobs ended with green pull requests unmerged and later jobs held.",
+  "hard_reason": "It changes a gate in the drain run pipeline (which stop reasons block the landing sweep), so a mistake could merge or hold work wrongly.",
+  "producer_effort": "high"
+}

@@ -6817,3 +6817,69 @@ should replace those estimates with its figures.
   help of `go` and `drain` in `crates/athena-cli/src/main.rs`, and the introspections of the container restarts
   (dzy9 and yd4n say detached processes still die). Ran: `cargo test -p athena-context`. Not measured: how often a
   reclaim kills a run.
+
+## D214 · A verified job's merge follows the job's state, not the run's environment stop
+
+- **Status:** accepted and built. Amends D207. Files: `crates/athena-cli/src/drain.rs` (`Drain::sweep_blocked`,
+  `Drain::sweep_unmerged`, `ItemEnd::LandedUnrated`, `Drain::finish`), `crates/athena-cli/tests/drain.rs`.
+- **Case:** Failure class drain-ends-before-merging-green-pr-main-behind-base-later-jobs-held-for-disk, seen again in
+  jobs 20261216-121029-kr5f, 20261217-162035-bhbx and 20261218-085718-q11n after D207 added the sweep. Root cause:
+  a verified job's merge was decided by the run's stop reason and not by the job's state. `Drain::sweep_blocked`,
+  the one gate of the start, between and end sweeps, listed `Stop::Environment` (low disk, an expired login)
+  beside the stops that forbid any landing. After an item failed twice for such a cause, the loop ended and the end
+  sweep returned at its first line, so a green, unmerged pull request stayed unmerged exactly when a run ended
+  early, and the next run met main further behind. D207 said so: the end sweep "does not run after ... an
+  environment stop".
+- **Decision:** `sweep_blocked` no longer blocks on `Stop::Environment`. A requested stop, a rebuild (done or
+  failed) and a landed config this build cannot read still block. The reason an environment cause ends a run, that
+  the next item would fail the same way, does not hold for the sweep: it runs no producer and no build. A merge is
+  host and git work; none of `gh/landing.rs` or `land.rs` calls the disk check; and a blocked job's retry
+  (`Steps::run`, `retry_landing`) makes no model call, so it is retried after an environment stop as after any
+  other. Behind an environment stop the gate still holds while the landed config is unreadable, because
+  `set_stop` keeps the first reason and cannot record `NeedsReinstall` behind it. Two changes follow. (1) The
+  sweep loop ends when a stop is asked for, because `set_stop(Requested)` records nothing behind an environment
+  stop. (2) A landing the sweep makes while the stop is environment ends with `ItemEnd::LandedUnrated`: it is
+  rebuilt when due (a rebuild follows the job's change to Athena's code, and a restart would otherwise meet the
+  start check's refusal) but not rated, because rating is a model call that the same login or disk cause would
+  fail. A note names the job. A rebuild that fails replaces the stop with `RebuildFailed` and the build output, the
+  existing rule. Exits of `sweep_unmerged` after the change, each leaving a job line and a note that the report
+  reads: landed (job line `landed`, `Report.landed`); waiting (note `still unmerged`, listed again next run); not
+  landed (note with the job id and the host's words; a landing that cannot write for lack of disk ends here, and
+  the end sweep skips it this run); budget (`finish(Budget)`, the sweep ends); blocked job whose retry did not land
+  it (note with the job id and the reason, `item_over`, the sweep goes on); stop requested, rebuilt, rebuild
+  failed, needs reinstall, or an unreadable landed config behind an environment stop (the sweep ends and
+  `drain_with` reports the stop). `Steps::unmerged` cannot fail: it lists nothing when records cannot be loaded.
+  A container reclaim between jobs leaves nothing the next run's start sweep does not list again.
+- **Cost of landing under low disk:** a landing still writes a little (records-branch objects and the local branch
+  move), and a landing that needs a re-check after a rebase may need build disk. One that cannot finish reports
+  `not landed` with the job id, or a blocked job's retry reason, as a note and not a failure; the next run's start
+  sweep lists the job again. Only a job already owing a re-check in the run reaches the re-check, because the real
+  steps do not rebase. Not measured: how often a landing fails for lack of disk.
+- **Alternatives:**
+  - (a) Keep a flag that skips a blocked job under an environment stop, on the belief that its retry needs the
+    producer and disk: rejected, the retry makes no model call and has no disk check, and the flag would leave
+    blocked jobs unmerged after a disk or login stop.
+  - (b) Add a second end sweep after the stop, or special-case the end sweep in `drain_with`: rejected, the start
+    and between sweeps keep the old rule; the gate is where the stop reason wrongly decided a merge.
+  - (c) Refuse to end a run while verified jobs are unmerged: rejected, a refusal rule; the sweep lacked permission
+    to land, not a limit on work.
+  - (d) Skip the rebuild and the rating after an environment-stop landing: rejected for the rebuild, which would
+    leave the installed binary behind the checkout and meet the start check's refusal on the next run; the rating
+    alone is skipped.
+- **Tradeoff:** A landing after an environment stop is not rated, so the run's last rating may be older than its
+  last landing. After a successful rebuild under an environment stop the sweep goes on under the running binary,
+  as `set_stop(Rebuilt)` records nothing behind the first reason; only Athena's own repository is affected, and the
+  unreadable-config guard still ends the sweep. The usage-limit stop was never in the gate and is unchanged, so
+  its landings are still rated. A blocked job's retry that lands may start the background steward, which fails
+  quietly under an expired login.
+- **Reversal cost:** Put `Stop::Environment` back in `sweep_blocked` and delete `ItemEnd::LandedUnrated`; no record,
+  link or configuration changed. No reading rule is added or changed: expected share of past accepted readings
+  newly refused, 0%.
+- **Provenance:** Request: fix the cause of the failure class
+  drain-ends-before-merging-green-pr-main-behind-base-later-jobs-held-for-disk (job 20261219-161326-gtjj), cited by
+  introspections 20261217-235418-r35h, 20261218-021514-9ey3, 20261218-101632-hng9 and 20261218-225302-r7aq. The
+  jobs those cite are kept as landed. Read: `sweep_blocked`, `sweep_unmerged`, `finish` and `rebuild_if_due` in
+  `drain.rs`; `retry_landing` in `run/close.rs`; the landing path in `gh/landing.rs` and `land.rs`, none of which
+  names the disk check; D207. Ran: `cargo test -p athena-cli --test drain env_stop_sweep`, which fails six of its
+  seven tests with `Stop::Environment` put back in the gate. Not measured: how many jobs a real environment stop
+  leaves unmerged.
