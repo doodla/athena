@@ -1,0 +1,307 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261219-161326-gtjj",
+  "round": 2,
+  "at": "2026-12-20T11:32:01.094169166Z",
+  "invocation_seq": 5,
+  "approach": "Revision: all four findings are answered from code. Root cause: a verified job's merge was decided by the run's stop reason, not by the job's state. `Drain::sweep_blocked` (crates/athena-cli/src/drain.rs:2271-2282) lists `Stop::Environment` beside the stops that forbid any landing. After an item fails twice for low disk or an expired login, `finish` sets Environment (3418-3423). `drain_with` leaves the wave loop (3939, 3965), and `sweep_unmerged(Sweep::End)` (3989) returns at its first line (2310). A green, unmerged verified job therefore stays unmerged exactly when a run ends early. Fix where the gate is, with no flag (finding 1): Environment stops blocking the sweep. Requested, Rebuilt, RebuildFailed and NeedsReinstall still block. Environment blocks only while `unreadable_config` is set, because `set_stop` keeps the first reason (1888-1893) and so cannot record NeedsReinstall behind Environment. A blocked job is retried under Environment like any other: the retry needs neither the producer login nor build disk. `Steps::run` for a blocked job is `go_with_stages` (drain.rs:5702-5712), then `go_job` takes the `JobState::Blocked` arm (run/mod.rs:498-500) into `retry_landing` (run/close.rs:461-602). That code reads records, fingerprints, and builds and advances one commit (local git writes); it has no producer call, build or `disk::` check. The `Unmerged.blocked` doc says '(no model call)' (drain.rs:711), as does D207 (decisions.md:6453-6454). The host landing needs none either: `Athena::land_pr` (gh/landing.rs:835-961), `land_pr` (180-362), `after_merge` (971-996) and `rebuild_after_merge` (land.rs:500-515) do git and host calls, and no file under gh/ or land.rs contains `disk::`. Two edits follow from Environment no longer ending the sweep. (1) The loop breaks on `steps.stop_requested()` (finding 2), because `set_stop(Requested)` is a no-op behind Environment. (2) A landing the sweep makes under Environment goes through a new `ItemEnd::LandedUnrated` (finding 3). It takes the ordinary `rebuild_if_due` (a rebuild follows the job's change to Athena's code, not the run's stop; D210's start check would otherwise refuse the stale binary), but skips `rate()`, a model call that the login or disk cause would likely fail. A note names the job. A failed rebuild replaces the stop with RebuildFailed and the build output, the existing rule at drain.rs:3293-3294 and 3340-3348. No refusal rule is added; the change removes a skip, so 0% of past accepted readings are newly refused. Docs: drain.rs module docs and the `sweep_blocked`/`sweep_unmerged` comments, a new D214 ('Amends D207') with a Provenance bullet, an `amended` link D207 to D214, and a CHANGELOG entry. Tests are in tests/drain.rs over the real `drain::drain`, with a `Stub` that lists a green pull request only after a job has run.",
+  "decisions": [
+    {
+      "choice": "Make `sweep_blocked` (drain.rs:2271) stop blocking on Stop::Environment, with no parameter or flag. Requested, Rebuilt, RebuildFailed and NeedsReinstall always block. The Environment arm returns `st.unreadable_config.is_some()`. Blocked jobs are retried under Environment exactly as under any other stop.",
+      "reason": "The gate is shared by all three sweep phases (Start 3846, Between 3946, End 3989), so one change fixes the class and not one call site. The reason an environment cause ends a run (the next item would fail the same way) does not hold for the sweep: it never runs a producer or a build. A merge is host and git work with no `disk::` call: gh/landing.rs:180-362 and 835-996 and land.rs:500-515 contain none, and no gh/*.rs or land.rs file names `disk::`. A blocked job's retry is `Steps::run` -> `go_with_stages` (drain.rs:5702-5712) -> `go_job` Blocked arm (run/mod.rs:498-500) -> `retry_landing` (run/close.rs:461-602), which reads records, fingerprints, builds a commit and advances the branch; `Unmerged.blocked` is documented '(no model call)' (drain.rs:711) and D207 says the same (decisions.md:6453-6454). So the old plan's flag, 'a blocked job needs the producer and disk', was wrong and is dropped (finding 1). The `unreadable_config` guard stays because `Drain::land` records the fact there (2244) and `set_stop(NeedsReinstall)` is a no-op behind Environment; `drain_with` reports NeedsReinstall from the same fact (4013-4017), and further landings by a build that cannot read the landed config should not start.",
+      "rejected": [
+        {
+          "option": "Keep a `needs_producer_or_disk` flag and skip blocked jobs under Environment (the round-1 plan)",
+          "why": "Its premise is false: the retry makes no model call and no disk check (close.rs:461-602). It would leave blocked verified jobs unmerged after a disk or login stop, the failure class the request asks to prevent."
+        },
+        {
+          "option": "Add a second end sweep after the stop, or special-case the End phase in `drain_with`",
+          "why": "Fixes one call site; the Start and Between sweeps keep the old rule. The gate is where the stop reason wrongly decides a merge."
+        },
+        {
+          "option": "Refuse to end a run while verified jobs are unmerged",
+          "why": "A refusal rule. The sweep lacked permission to land, not a limit on work."
+        },
+        {
+          "option": "Drop Environment and also the `unreadable_config` guard",
+          "why": "A landing that made the landed config unreadable would be followed by more landings by a build that cannot read it; NeedsReinstall cannot be stored behind Environment."
+        }
+      ]
+    },
+    {
+      "choice": "In the `sweep_unmerged` loop, after `set_stop(Requested)` (2352-2354), break when `steps.stop_requested()` is true or `sweep_blocked()` holds.",
+      "reason": "Behind an earlier Environment stop `set_stop` keeps the first reason (1890), so `sweep_blocked()` would not see a stop typed during the sweep. The module docs say a sweep ends at a stop request. The old demonstration (a requested stop before the sweep) could not reach this break, because the top check at 2310 already returned (finding 2); a new test types the stop during the sweep, after an environment stop, so the break is the only thing that ends it.",
+      "rejected": [
+        {
+          "option": "Leave the loop check as it is",
+          "why": "A drain-stop typed during the end sweep would be ignored after an environment stop and more landings would start."
+        }
+      ]
+    },
+    {
+      "choice": "A landing the sweep makes while the stop is Environment ends with a new `ItemEnd::LandedUnrated`; `finish` handles it like `ItemEnd::Landed` except that it never calls `rate()`. A note names the job (landed after the run stopped for its environment; not rated). The sweep arm picks the variant: `LandedUnrated` when `st.stop == Some(Stop::Environment)`, else `Landed`. Every other `finish(Landed)` caller is unchanged.",
+      "reason": "Finding 3. The rebuild stays: `rebuild_if_due` (3296-3303) runs only when a landing touched BUILD_PATHS or the installed build is behind, so it follows the job's change, not the run's stop. Skipping it would repeat the root-cause pattern, and the module docs (239-245) say the drain rebuilds so that a restart never meets D210's start-check refusal. After a login stop a rebuild would most likely work. After a disk stop it may fail; the existing rule then ends the run as RebuildFailed with the build output (3293-3294, 3340-3348), and that is what the person needs. Rating is a model call (`rate()` 3157-3235) that spends money and, with an expired login, fails with a note; a TargetMet would also contradict the Environment stop. So only the rating is skipped. Scoping it with a new variant keeps concurrent workers' landings after another worker's Environment stop unchanged.",
+      "rejected": [
+        {
+          "option": "Skip `finish` entirely under Environment (the round-1 plan)",
+          "why": "Leaves the installed binary behind the checkout for no reason after a login stop; the next drain start then meets D210's refusal."
+        },
+        {
+          "option": "Call `finish(Landed)` unchanged",
+          "why": "Adds a model call that the same cause fails, and a rating line beside an environment stop."
+        },
+        {
+          "option": "Skip the rating inside `finish` whenever stop is Environment",
+          "why": "Changes landings of in-flight workers in a concurrent drain, outside the sweep and this cause."
+        }
+      ]
+    },
+    {
+      "choice": "State the cost of landing under low disk in D214 and the module docs: a landing still writes a small amount (the records-branch objects and the local branch move), so a landing that cannot write reports `not landed` with the job id (the note at 2416-2419) or, for a blocked job, a retry reason in the note at 2374-2380. Neither is a failure and the next run's Start sweep lists the job again.",
+      "reason": "Finding 4. Evidence read: `RealSteps::land_with` (drain.rs:5224-5265) does table bookkeeping, `off_branch` (git reads, 5272-5296) and the lander. `Athena::land_pr` (gh/landing.rs:835-961) refuses when the kill switch is on, reconciles, loads records, builds the records sink and calls `land_pr` (180-362: push or replace the early head, wait for checks, the host merge, then records written through the sink; a record that cannot be written is a warning and the merge stays done, 320-346) and `after_merge` (971-996: `rebuild_after_merge`, the Pages watch, `code_health_after_landing`). A Grep of crates/athena-core/src for `disk::` finds it only in status, scope_guard, slots, state, preflight, hestia, run/* and reading/retry.rs, none on this path; `StateDir::free_bytes` is called from hestia.rs:3277 and disk.rs:594, 604 and 916 (dispatch and hold checks), which the landing path does not call. I did not trace the disk.rs callers beyond that.",
+      "rejected": [
+        {
+          "option": "Claim a landing needs no disk at all",
+          "why": "Untrue: it writes git objects and moves a branch; only the build and check disk need is absent."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for `sweep_unmerged` after the change, one line per exit; each leaves a job line and a note that `Report` and `display::drain` read next.\n- landed (drain.rs:2405-2408): `st.landed` and the job line say `landed`; `finish(Landed)`, or `finish(LandedUnrated)` plus a note under Environment; read by `Report.landed`, `Report.jobs`, `display::drain`. A rebuild that fails sets RebuildFailed (3340, 3348) and the loop ends at its next check (2355).\n- waiting (2409-2415): note `still unmerged`; the next run's Start sweep lists it again.\n- not landed (2416-2419): note with the job id and the host's words; the End sweep skips a job whose line says `not landed` this run (2365); a failed write under low disk lands here.\n- budget (2420-2423): `finish(Budget)` then break; `set_stop(BudgetSpent)` keeps the first reason.\n- blocked job, retry did not land it (2373-2381; `RealSteps::run` maps an error to a Run with no outcome, drain.rs:5768-5789): note with the job id and reason, `item_over`, continue; now also reached under Environment.\n- blocked job, retry landed it: goes on to `Drain::land` as before.\n- stop requested (2352-2357 plus the new break): the sweep ends before the next landing; the stop is Requested, or the earlier stop.\n- Rebuilt, RebuildFailed, NeedsReinstall (2355, set before the sweep or by a landing in it): the sweep ends.\n- unreadable landed config under Environment (new guard in `sweep_blocked`): the sweep ends; `drain_with` reports NeedsReinstall (4013-4017).\n- error: `Steps::unmerged` returns a Vec and cannot fail (drain.rs:784); `RealSteps::unmerged` lists nothing when records cannot be loaded (5804-5806); a host error is a `Landing::NotLanded` text (2255), the not-landed line.\n- interrupt (container reclaim): nothing is written between jobs beyond what a landing writes; the next run's Start sweep lists the same jobs again (D194, D207).",
+      "reason": "The brief requires one line per exit of a changed stage, each with its file:line, the state it leaves and the code that reads it next. The lines above give them.",
+      "rejected": []
+    },
+    {
+      "choice": "Append D214 to docs/decisions.md saying 'Amends D207' and add one `[[link]]` older = \"D207\", newer = \"D214\", status = \"amended\" with a comment to docs/decision-links.toml after the D127/D212 link (line 246) and before the D08 `[[governs]]` comment (248). No existing entry is edited.",
+      "reason": "D207 says the end sweep 'does not run after ... an environment stop' (decisions.md:6452-6453); this change reverses that clause. The links file header (decision-links.toml:16-19) says a phrase the change adds needs a link and a link needs a phrase. drain.rs is in no `[[governs]]` table (the only one is D08, lines 251-256), so no governed-path reconciliation is needed. D207's Provenance says it has no link (decisions.md:6479-6480), so the pair D207/D214 is new. D214 states the root cause, the exit table, the cost of landing under low disk (previous decision), that an environment-stopped run's landing is not rated but is rebuilt when due, the Alternatives (including the rejected flag and why), and 0% newly refused readings.",
+      "rejected": [
+        {
+          "option": "Edit D207 in place",
+          "why": "The brief forbids editing existing entries."
+        }
+      ]
+    },
+    {
+      "choice": "Put seven tests with the shared prefix `env_stop_sweep_` in crates/athena-cli/tests/drain.rs over the production `drain::drain` and an extended `Stub`. Do not use `Sweeper` (drain.rs:9648). Extend `Stub` with `late_unmerged: Vec<(&'static str, bool)>` (job, blocked), listed by `Stub::unmerged` (355) only once `ran_under` is non-empty and `land <job>` is not in the log, and `stop_when_landing: Option<&'static str>`, which sets `stop` inside `Stub::land` for that job.",
+      "reason": "`Stub::unmerged` lists its `unmerged` field from the first call, so the Start sweep would land those jobs before any stop; a green pull request that appears while the run works is the real case. `Stub::run` can end an item with an environment reason (`run_reason`, 107, 280-285). `Sweeper::read` returns an unrunnable reading (drain.rs:9721-9730), so it cannot reach Stop::Environment. A shared prefix lets one whole command run the group. The prefix `the_end_sweep` is avoided because two lib tests use it (drain.rs:9832, 9902).",
+      "rejected": [
+        {
+          "option": "Drive Environment through `Sweeper` with a run reason",
+          "why": "Its read is not runnable, so no item reaches `run`; changing it would touch every `unmerged_sweep` test."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "`sweep_blocked`: drop Stop::Environment from the always-block list and add an Environment arm that blocks only while `unreadable_config` is set. `sweep_unmerged`: after `set_stop(Requested)` break on `steps.stop_requested()` or `sweep_blocked()`; in the `LandStep::Landed` arm use `ItemEnd::LandedUnrated` plus a note under Environment, else `ItemEnd::Landed`. Add `ItemEnd::LandedUnrated` (doc-commented) and handle it in `finish` like Landed except no `rate()`. Update the module docs (the Stop::Environment bullet at 79-90, the unmerged-merge bullet at 205-215) and the doc comments of `sweep_blocked`, `sweep_unmerged` (2269-2308) and `finish` (3371) to state the root cause.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Extend `Stub` with `late_unmerged` and `stop_when_landing` (default empty/None); `Stub::unmerged` appends the late jobs once a job has run and until `land <job>` is logged; `Stub::land` sets `stop` for `stop_when_landing`. Add seven `env_stop_sweep_` tests: low disk lands a green pull request; expired login lands another job; a requested stop lands nothing; a blocked job is retried and landed under an environment stop and one whose retry fails is noted by id; a stop asked for during the sweep ends it after an environment stop; an unreadable landed config ends it; a landing is not rated but is rebuilt when due (and a failed rebuild gives RebuildFailed).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry at the top of Unreleased/Added naming the root cause (a verified job's merge decided by the run's environment stop reason), the fix in `sweep_blocked`/`sweep_unmerged`, the unrated landing that is rebuilt when due, the tests, the limits (a landing under low disk still writes a little; a failed write is a note with the job id; no rating after a landing in an environment-stopped run; the usage-limit stop was never in the gate), and 0% of past accepted readings newly refused. Lists only what the diff does.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D214 after D213 (ends at line 6819): Status, Case, Decision (with the exit table), Alternatives, Tradeoff, Reversal cost and a Provenance bullet. It says 'Amends D207', names the root cause, states the cost of landing under low disk, and states 0% newly refused readings. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add one `[[link]]` older = \"D207\", newer = \"D214\", status = \"amended\" with a comment, after the D127/D212 link (line 246) and before the D08 `[[governs]]` comment (line 248).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read drain.rs 2269-2426 (the gate, the sweep), 3373-3480 (`finish`), 1668-1730 (`ItemEnd`) and tests/drain.rs `Stub` (41-379) again before editing.",
+    "In tests/drain.rs add `late_unmerged: Vec<(&'static str, bool)>` and `stop_when_landing: Option<&'static str>` to `Stub` (default empty/None). Extend `Stub::unmerged` (355) to append `drain::Unmerged { job, title, blocked, also: vec![] }` for each late job once `ran_under` is non-empty and `land <job>` is not in the log. In `Stub::land` (294) set `self.stop` when the job equals `stop_when_landing`. Write the seven `env_stop_sweep_` tests first and confirm the landing, blocked-job, stop-during-sweep, unreadable-config and rebuild tests fail on the base code (the requested-stop test already passes there and must keep passing).",
+    "In drain.rs change `sweep_blocked`: Requested, Rebuilt, RebuildFailed and NeedsReinstall return true; `Some(Stop::Environment)` returns `st.unreadable_config.is_some()`; everything else false. The signature is unchanged, so both call sites (2310, 2355) need no edit.",
+    "In the `sweep_unmerged` loop, after `set_stop(Stop::Requested)`, break when `self.steps.stop_requested()` or `self.sweep_blocked()`. Leave the blocked-job retry (2369-2382) as it is: it now runs under Environment too.",
+    "Add `ItemEnd::LandedUnrated` with a doc comment. In `finish`, handle `ItemEnd::Landed | ItemEnd::LandedUnrated` in one arm: take `let rated = matches!(end, ItemEnd::Landed)` before the `match`, keep `rebuild_if_due`, the unreadable-config branch and `set_stop(Rebuilt)`, and call `rate()` only when `rated`. In the sweep's `LandStep::Landed` arm keep `st.landed.push`; when `st.stop == Some(Stop::Environment)` add a `note_once` naming the job (landed after the run stopped for its environment; not rated; rebuilt only if the landing needed it) and call `finish(&item, ItemEnd::LandedUnrated)`, else `finish(&item, ItemEnd::Landed)`.",
+    "Update the drain.rs module docs (the Stop::Environment bullet at 79-90 and the unmerged-merge bullet at 205-215) and the doc comments of `sweep_blocked`, `sweep_unmerged` (including the sentence 'The sweep ends at a stop request, at a stop that ends the run, and at a spent budget') and `finish`, naming the root cause: a merge followed the run's stop reason, not the job's state.",
+    "Append D214 to docs/decisions.md ('Amends D207', the exit table, the cost of landing under low disk, Alternatives including the rejected flag, 0% newly refused, a Provenance bullet listing what was read and which commands were run). Add the `[[link]]` D207 to D214 to docs/decision-links.toml. Add the CHANGELOG entry at the top of Unreleased/Added.",
+    "Run `cargo fmt --all`, then each check as its own command: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-cli --lib unmerged_sweep`, `cargo test -p athena-cli --test drain env_stop_sweep`, `cargo test -p athena-cli --test drain`, `cargo test -p athena-cli decisions`, `cargo test -p xtask --test policy` and `cargo test --locked`. Fix until clean."
+  ],
+  "risks": [
+    {
+      "risk": "A landing that needs a re-check after a rebase (`recheck_after_rebase`, drain.rs:2158) may need disk.",
+      "mitigation": "The real steps do not override `rebase` (drain.rs:910), so it arises only for a job already owing a re-check in this run. A failed re-check is `not landed: checks failed after rebase: ...` (2200-2203), a note with the job id and not a failure; the next run's Start sweep retries it. D214 states this."
+    },
+    {
+      "risk": "A rebuild after a swept landing under Environment can fail for lack of disk and replace the Environment stop with RebuildFailed (drain.rs:3340, 3348), so criterion 2's 'the stop stays environment' holds only when the landing needs no rebuild.",
+      "mitigation": "This is the existing rule (module docs 243-245; 'which replaces any other reason', 3293-3294): the person needs the build output, and the report still says the run ended early. The tests pin both outcomes: a landing that touches no build path keeps Environment; a failed rebuild gives RebuildFailed with its output."
+    },
+    {
+      "risk": "After a successful rebuild under Environment `set_stop(Rebuilt)` is a no-op, so the sweep goes on landing the remaining jobs under the running (older) binary.",
+      "mitigation": "Only in Athena's own repository (`Steps::rebuild` defaults to NotApplicable, drain.rs:806). The same binary made every earlier landing of the run. The unreadable-config guard still ends the sweep if a landing changed the config schema. No restart follows (it needs stop == Rebuilt, 4021)."
+    },
+    {
+      "risk": "A landing under low disk writes a little (records objects, branch move) and may fail for lack of space.",
+      "mitigation": "The failure is a `Landing::NotLanded` text or a blocked job's retry reason, both a note with the job id (2374-2380, 2416-2419), not a failure; the next run's Start sweep lists the job again. D214 says so."
+    },
+    {
+      "risk": "A blocked job's retry that lands counts as a finished task and may start the background steward (a model call, steward.rs:111-124); under an expired login it fails quietly and writes steward-error.txt (141-147).",
+      "mitigation": "It is the same as `athena go` on a blocked job today, never changes the retry's result and never blocks the drain; it is listed in dependents."
+    },
+    {
+      "risk": "The `Stub` extension changes a double used by about 150 tests.",
+      "mitigation": "Both new fields default to empty/None and `Stub::unmerged` returns its old list unchanged when `late_unmerged` is empty; no existing test sets them. The full `cargo test --locked` run covers this."
+    },
+    {
+      "risk": "A new `ItemEnd` variant must be handled by every `match` on it.",
+      "mitigation": "The only full match is in `finish` (3374-3480); the compiler and clippy fail the build otherwise (criterion 6)."
+    },
+    {
+      "risk": "The usage-limit stop is not in `sweep_blocked` and so already lets the sweep run, with ratings that fail the same way; it is the same class but a different cause and out of the accepted reading.",
+      "mitigation": "Left as it is; the CHANGELOG entry and D214 name it as a limit, and no test is added for it."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`Drain::sweep_blocked` and the sweep gate",
+      "dependent": "crates/athena-cli/src/drain.rs `drain_with` calls `Drain::sweep_unmerged` at Start (3846), Between (3946) and End (3989); `drain` and `drain_concurrent` (3757, 3778) and `follow_restart` (4105) reach it",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib unmerged_sweep (unchanged lib tests, drain.rs:9641 onward), cargo test -p athena-cli --test drain unmerged:: (real records, SweepLander, tests/drain.rs:12197) and the new env_stop_sweep_ tests. Only the End sweep can meet Stop::Environment: no stop is set at Start, and before a Between sweep `drain_with` breaks when `d.stopped()` (3939, 3947). The concurrent path (`[parallel] max_concurrency` = 3 in athena.toml per the CHANGELOG D211 entry) goes through the same `drain_with`; the End sweep runs after the workers have joined, one landing at a time under the landing lock in `Drain::land` (2209).",
+      "reason": null
+    },
+    {
+      "name": "Stop::Environment as reported by `drain`",
+      "dependent": "crates/athena-cli/tests/drain.rs lines 1259, 1283 and 10855 assert Stop::Environment; `Stop` text at drain.rs:1343-1345; `display::drain` reads `Report.stop`, `landed`, `jobs`, `notes`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain environment, plus the new tests which assert `report.stop == Stop::Environment`. The stop reason is untouched (`set_stop` keeps the first reason). The old tests list no unmerged job (`Stub.unmerged` and `late_unmerged` empty; default `Steps::unmerged` is empty, drain.rs:784), so the End sweep still returns at `list.is_empty()` (2331). The Stop::Environment text does not mention landings and is not changed; the new note names the landed job.",
+      "reason": null
+    },
+    {
+      "name": "Behavior after a swept landing (rebuild and rating)",
+      "dependent": "`Drain::finish` (drain.rs:3373-3403), `rebuild_if_due` (3296), `rebuild_current` (3312), `rate` (3157) and the D210 start check (module docs 239-245)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain env_stop_sweep_a_landing_is_not_rated_but_is_rebuilt_when_due (rebuild logged, no `rate`, Environment kept; a failed rebuild gives RebuildFailed). Every landing outside an environment-stopped sweep still calls `finish(Landed)`, as before: `a_swept_landing_that_changes_build_paths_is_rebuilt_before_the_restart` and the tests from tests/drain.rs:2138 cover that. Behavior after a successful rebuild under Environment: `set_stop(Rebuilt)` is a no-op, so no restart follows (restart needs stop == Rebuilt, 4021) and the sweep goes on under the running binary; the unreadable-config guard still ends it.",
+      "reason": null
+    },
+    {
+      "name": "The list of unmerged verified jobs (`Steps::unmerged`)",
+      "dependent": "crates/athena-core/src/steward.rs `landable_work` / `landable_from` (lines 512-641), behind `RealSteps::unmerged` (drain.rs:5804)",
+      "kind": "code",
+      "test": null,
+      "reason": "It reads records and pull-request link files only, never the run's stop, and is not changed. Its own tests (`unmerged_work_*`, steward.rs:2866-2976) are unaffected."
+    },
+    {
+      "name": "The retry of a blocked job under Environment",
+      "dependent": "Blocked-job retry: `RealSteps::run` (drain.rs:5702-5791), `Athena::go_with_stages` (run/mod.rs:448-474), `go_job` Blocked arm (498-500), `retry_landing` (run/close.rs:461-602), `note_finished` (steward.rs:101-153)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain env_stop_sweep_retries_a_blocked_job_under_an_environment_stop",
+      "reason": "Needs neither producer nor build disk (no `disk::` token between close.rs:461 and 602; the `disk::` uses in close.rs are the hold writers at 181-238, called from dispatch). `go_with_stages` skips `introspect_job` and the misread reread for a Landed result (456-472). `note_finished(Landed)` counts a finished task and every `cadence_tasks` tasks starts the steward in the background (steward.rs:111-124), a model call that fails quietly under an expired login (writes steward-error.txt, 141-147) and never changes the retry's result; `athena go` on a blocked job does the same today. An error in the retry is a Run with no outcome (5768-5789) and a note with the job id."
+    },
+    {
+      "name": "The landing path reached by the sweep",
+      "dependent": "crates/athena-core/src/gh/landing.rs `Athena::land_pr` (835-961), `land_pr` (180-362), `after_merge` (971-996); crates/athena-core/src/land.rs `rebuild_after_merge` (500-515); `RealSteps::land_with` (drain.rs:5224-5265); `athena land --pr` (crates/athena-cli/src/main.rs `land`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core gh (land_pr tests, gh/tests.rs 2177-2757) and the new tests through the Stub",
+      "reason": "Not changed. No `disk::` use in gh/*.rs or land.rs. A landing under low disk still writes a small amount (records-branch objects, branch move); a failed write is `Landing::NotLanded` text or a retry reason with the job id, a note and not a failure. A landing that needs a re-check after a rebase (`recheck_after_rebase`, drain.rs:2158-2204) is reached only for a job already owing one in this run, because the real steps do not override `rebase` (drain.rs:910); a failed re-check is `not landed: ...` (2200-2203)."
+    },
+    {
+      "name": "The decisions log and its links",
+      "dependent": "docs/decisions.md D207 (6452-6453) and D208 (6490); docs/decision-links.toml; crates/athena-cli/src/decisions.rs `link_problems`; `athena backtest` condition (a); the governed-path gate (the only `[[governs]]` table is D08, decision-links.toml:251-256)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli decisions. D214 says 'Amends D207', so an `amended` link D207 to D214 is added and no existing entry is edited; drain.rs is in no `[[governs]]` table, so there is nothing to reconcile.",
+      "reason": null
+    },
+    {
+      "name": "Prompt budgets",
+      "dependent": "docs/system-facts.md and the prompt budgets: crates/athena-cli/tests/budgets.rs `system_facts_budgets_match_computed`",
+      "kind": "rule",
+      "test": null,
+      "reason": "Neither docs/system-facts.md nor any prompt file changes, so the computed budgets are unchanged."
+    },
+    {
+      "name": "Concurrency and merge settings",
+      "dependent": "athena.toml `[parallel] max_concurrency` and `[landing] merge_via_rest`",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No config key is read or changed. With `merge_via_rest` off a green pull request stays open and is a note in every run, as D207 already says. The concurrent path uses the same `drain_with` End sweep after the workers have joined."
+    },
+    {
+      "name": "The `Steps` trait",
+      "dependent": "Every `Steps` implementor in crates/athena-cli: `RealSteps`, `Stub` (tests/drain.rs:143), `Sweeper` (drain.rs:9648) and the other test doubles",
+      "kind": "code",
+      "test": null,
+      "reason": "The trait is not changed: `sweep_blocked`, `ItemEnd::LandedUnrated` and `finish` are private to `Drain`; only `Stub` (a test file) gains two fields. No implementor needs a new method."
+    },
+    {
+      "name": "Design notes that describe the end sweep",
+      "dependent": "docs/design/restart-tolerance.md and docs/design/continuous-landing.md (prose mentions of the sweep or unmerged jobs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Prose only, not read by code or tests, and outside this job's deliverables; D214 records the one clause that changes (D207's 'does not run after an environment stop')."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. D214 (appended after D213, decisions.md:6795-6819), the CHANGELOG entry (top of Unreleased/Added), the drain.rs module docs (the Stop::Environment bullet at 79-90 and the unmerged-merge bullet at 205-215) and the doc comments of `sweep_blocked` and `sweep_unmerged` must each name the root cause: a verified job's merge was skipped by the run's environment stop reason instead of following the job's state, fixed in `sweep_blocked`/`sweep_unmerged`. D214 must say 'Amends D207', carry the exit table, and end with a Provenance bullet. Then run `cargo test -p athena-cli decisions` as its own command to see that the phrase and the link D207 to D214 resolve.",
+      "command": "git diff -- crates/athena-cli/src/drain.rs docs/decisions.md CHANGELOG.md docs/decision-links.toml",
+      "observes": "The cause and the fix location are stated in all four places, D214 ends in a Provenance bullet, and the decisions tests pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Drive `drain::drain(&stub, limits(5.0), &Quiet)` with `Stub { items: [\"a\",\"b\"], outcomes: [Failed, Failed, Landed], run_reason: Some(\"environment: low disk\"), late_unmerged: [(\"j-green\", false)], ..Stub::default() }`. Assert the log is exactly `read a, run a, reread a, run a-retry, land j-green` (b never read; no `rate`, no `rebuild`); `report.stop == Stop::Environment`; `report.landed == 1`; `report.jobs` holds a line for j-green with landing `landed`; a note names j-green; `display::drain(&report)` holds `j-green`.",
+      "command": "cargo test -p athena-cli --test drain env_stop_sweep_lands_a_green_pull_request_after_a_low_disk_stop",
+      "observes": "The End sweep lands the green pull request after the run ended for low disk; the stop stays environment; the landing is neither rated nor rebuilt (it touched no build path).",
+      "fails_without": "On the base code `sweep_blocked` is true for Stop::Environment (drain.rs:2279), so `sweep_unmerged` returns at 2310. The log has no `land j-green`, `report.landed` is 0 and no job line exists, so the assertions fail.",
+      "seam": "Entry point: `drain::drain` (drain.rs:3757) into `drain_with` (3827), so the real `Drain::sweep_unmerged(Sweep::End)` at 3989. Guards: `finish(Failed)` sets Environment from `StopCause::of` of the item's last reason (3418-3423), as the existing tests at tests/drain.rs:1242 and 1275 do; the Start sweep (3846) must list nothing, so `late_unmerged` lists only once a job has run. Fixture: the existing `Stub: Steps` (tests/drain.rs:41-379), injected as `&stub`. Plan step 2 adds `late_unmerged` and `stop_when_landing` and their use in `Stub::unmerged` (355) and `Stub::land` (294); everything else exists. The gate, the job choice and the landing step are production code; the double only answers the lists and records calls."
+    },
+    {
+      "criterion": 3,
+      "method": "The prefix runs all seven new tests; the three that answer this criterion are named here. (a) `env_stop_sweep_after_a_requested_stop_lands_nothing`: `Stub { items: [\"a\",\"b\",\"c\"], outcomes: passing(), ratings: [1,1,1], stop_when_running: Some(\"a\"), late_unmerged: [(\"j-late\", false)] }`; the log must be exactly `read a, run a, land a, rate`, with no `land j-late`, and the stop is Requested. (b) `env_stop_sweep_retries_a_blocked_job_under_an_environment_stop`: Environment as in criterion 2 with `outcomes: [Failed, Failed, Landed, Rejected]` and `late_unmerged: [(\"j-blocked-ok\", true), (\"j-blocked-bad\", true), (\"j-green\", false)]`; the log must read `..., run j-blocked-ok, land j-blocked-ok, run j-blocked-bad, land j-green`, `report.landed == 2`, a note contains `j-blocked-bad` and `blocked`, the stop is Environment. (c) `env_stop_sweep_a_stop_asked_for_during_the_sweep_ends_it_after_an_environment_stop`: Environment as in criterion 2, `late_unmerged: [(\"j-first\", false), (\"j-second\", false)]`, `stop_when_landing: Some(\"j-first\")`; the log has `land j-first` and no `land j-second`, `report.landed == 1`, the stop stays Environment. Also (d) `env_stop_sweep_ends_at_an_unreadable_landed_config`: `config_unreadable_after_landing: Some(\"unknown field\")` with two late jobs under Environment; only the first lands and the report's stop is NeedsReinstall (4013-4017).",
+      "command": "cargo test -p athena-cli --test drain env_stop_sweep",
+      "observes": "A stop request still ends all landing; a stop request typed during the sweep after an environment stop ends it; a blocked job is retried and landed under an environment stop, and one whose retry does not land is a note with its id; an unreadable landed config ends the sweep.",
+      "fails_without": "(a) Fails if Requested stopped blocking: `land j-late` appears. (b) Fails on the base code (nothing is swept after Environment, so `run j-blocked-ok` is missing) and fails on the round-1 design (a blocked job skipped under Environment). (c) Fails without the new `stop_requested()` break: `set_stop(Requested)` is a no-op behind Environment and Environment no longer blocks, so `land j-second` appears. The round-1 test could not show this (its stop was already Requested, so the top check at 2310 returned first). (d) Fails without the `unreadable_config` guard: `land j-second` appears.",
+      "seam": "Entry point: `drain::drain` into `drain_with`, End sweep at 3989. Guards: `Drain::sweep_unmerged` checks `steps.stop_requested()` before each job (2352) and `sweep_blocked()` (2355); a blocked job reaches `Steps::run` at 2370 and `Drain::land` at 2397. Fixture: the existing `Stub` injected as `&stub`: `stop_when_running` (exists, 72 and 240), `run_reason` (exists, 107), `outcomes` (exists, popped by `Stub::run` 274-279, so the retry of a blocked job lands when its outcome is Landed), `config_unreadable_after_landing` (exists, 104 and 315). Plan step 2 adds `late_unmerged` (with its blocked flag) and `stop_when_landing`. The retry-or-skip decision and the loop break are production code in `sweep_unmerged`, not in the double."
+    },
+    {
+      "criterion": 4,
+      "method": "Same entry point as criterion 2 with a different cause and a different job: `Stub { items: [\"c\"], outcomes: [Failed, Failed, Landed], run_reason: Some(\"environment: producer login expired: API Error: 401\") (the text used at tests/drain.rs:1248), late_unmerged: [(\"j-other\", false)], ratings: [5], .. }`. Assert `land j-other` is in the log, `report.landed == 1`, its job line says `landed`, the stop is Environment and no `rate` is logged. A further test, `env_stop_sweep_a_landing_is_not_rated_but_is_rebuilt_when_due`, uses `Stub { items: [\"a\",\"b\"], outcomes: [Failed, Failed], run_reason: Some(\"environment: low disk\"), late_unmerged: [(\"j-core\", false)], unrelated: [\"j-core\"], rebuild: Some(Ok(())), ..Stub::old_build() }` and checks `rebuilds(&stub) == 1`, no `rate`, and the stop still Environment; the same stub with `rebuild: Some(Err(\"no space left on device\"))` ends as `Stop::RebuildFailed` with `report.rebuild_output` holding that text. No UsageLimit test is added: that stop was never in `sweep_blocked`.",
+      "command": "cargo test -p athena-cli --test drain env_stop_sweep_lands_a_green_pull_request_after_an_expired_login_stop",
+      "observes": "The same landing for another environment cause and another job, so the tests cover the stop-reason class and not one job; the rebuild follows the job's change to Athena's own code, and the rating is skipped.",
+      "fails_without": "On the base code the sweep is blocked by Stop::Environment for this cause too, so `land j-other` is missing. A fix that special-cased low disk would also fail here. The rebuild test fails if `finish(LandedUnrated)` skipped `rebuild_if_due` (no `rebuild` in the log) or still called `rate()` (a `rate` entry appears).",
+      "seam": "Same as criterion 2: `drain::drain` into `drain_with` and the End sweep, over the existing `Stub` injected as `&stub`. `run_reason` supplies the expired-login closing reason that `StopCause::of` reads at drain.rs:3419. `late_unmerged` is added in plan step 2; the `rebuilds` helper (tests/drain.rs:2133), `rebuild`, `unrelated` and `Stub::old_build()` exist. The rebuild decision (`rebuild_if_due`, 3296) and the rating skip (the `LandedUnrated` arm of `finish`) are production code."
+    },
+    {
+      "criterion": 5,
+      "method": "Only crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs, CHANGELOG.md, docs/decisions.md and docs/decision-links.toml may change, with nothing under records/ and no athena.toml, defaults.toml, workflow or prompt file. Then `git diff -- docs/decisions.md docs/decision-links.toml`: the decisions.md hunk has added lines only, after D213; decision-links.toml adds one `[[link]]` and its comment. Read the CHANGELOG hunk: it lists only what the diff does (the gate, the loop break, the unrated landing, the tests, the limits, 0% newly refused). Then run `cargo test -p athena-cli decisions` and `cargo test -p xtask --test policy` as separate commands.",
+      "command": "git diff --stat",
+      "observes": "Only the five deliverables change; the decisions log is append-only; the log, the links and the boundary scan pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "On the candidate tree run three whole commands one after another: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`. Tests that must still pass beside the new ones: the lib module `unmerged_sweep` (drain.rs:9641 onward, including `a_stop_request_ends_the_sweep_before_any_landing` 9823 and `the_end_sweep_does_not_run_after_a_requested_stop` 9902), `mod unmerged` with real records and `SweepLander` (tests/drain.rs:12197), the Environment tests at tests/drain.rs:1242 and 1275, the stop test at 1443, and the rebuild tests that go through `finish(Landed)` (tests/drain.rs:2138 onward). No dependency is added, so `--locked` holds.",
+      "command": "cargo test --locked",
+      "observes": "fmt, clippy and the full test run pass; the new tests and every existing drain test pass together.",
+      "fails_without": "A new `ItemEnd` variant missing from the `match` in `finish` (3374-3480), or a `Stub` field set in the wrong place, fails clippy or the test build. The existing tests the gate touches would also fail if Requested stopped blocking: `a_stop_request_ends_the_sweep_before_any_landing` (drain.rs:9823) and `the_end_sweep_does_not_run_after_a_requested_stop` (9902).",
+      "seam": "Entry point: the cargo test harness running the drain suites, which call the production `drain::drain` (drain.rs:3757) into `drain_with` (3827) and `Drain::sweep_unmerged`. Fixtures, injected as the `Steps` argument: (a) `Stub: Steps` in tests/drain.rs:41-379 (exists; plan step 2 adds two fields, both defaulting to empty/None, so the ~150 existing tests see the old list); (b) `Sweeper: Steps` in `mod unmerged_sweep` (drain.rs:9648, exists, unchanged); (c) the real `RealSteps` over real records with `SweepLander` (tests/drain.rs:12197 onward, exists, unchanged). The logic under test stays in drain.rs, not in any double."
+    }
+  ],
+  "open_questions": [
+    "User: Acceptance criterion 3 says a blocked verified job (needing Steps::run) is not retried under an environment stop but is noted with its job id. The code shows the retry needs neither the producer login nor build disk (drain.rs:711 '(no model call)'; run/mod.rs:498-500 into run/close.rs:461-602, which has no `disk::` call; D207 at decisions.md:6453-6454). The plan therefore retries and lands such a job under an environment stop, and keeps the note-with-job-id only for a blocked job whose retry does not land. Confirm that this replaces the second half of criterion 3."
+  ],
+  "producer_section_sha256": "30394eb4cbd3f716b9c4bc907d61e61dfbd2eb996a2f723e098efa5e03a050ae"
+}

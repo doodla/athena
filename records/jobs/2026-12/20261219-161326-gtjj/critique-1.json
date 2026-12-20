@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-161326-gtjj",
+  "round": 1,
+  "at": "2026-12-20T11:25:54.301325763Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The plan skips blocked jobs under an environment stop because their retry supposedly needs the producer and disk. The code says the retry makes no model call.",
+      "evidence": "The plan says a blocked job's retry 'runs `Steps::run`, which needs the login and disk', citing drain.rs:2370. The code disagrees:\n- drain.rs:711 (the `Unmerged.blocked` doc): 'the sweep retries its landing with [`Steps::run`] (no model call) before it lands'.\n- decisions.md:6453-6454 (D207): 'A blocked job first has its landing retried through `Steps::run`, which makes no model call'.\n- `RealSteps::run` (drain.rs:5702-5712) calls `go_with_stages`. For `JobState::Blocked` that calls `retry_landing` (run/mod.rs:498-500), which only 're-runs the landing algorithm' (close.rs:460-461). It does local git and fingerprint work, with no producer and no build.\n\nThe ProducerAuth half of the premise is therefore false. The LowDisk half is stated without evidence. Under the plan, blocked verified jobs stay unmerged after a disk or login stop, which is the failure class the request asks to prevent. The accepted reading made the same assumption, so the plan inherits a guess where the code could have been read. Fix: Check what `retry_landing` actually needs.\n- If it needs neither the producer nor build disk (as the code and D207 indicate), drop the flag and retry blocked jobs under Environment like any other unmerged job. Change the criterion 3(b) test to assert that `j-blocked` is retried (`run j-blocked`) and landed. Raise the change to criterion 3's second half with the user as an open question, citing drain.rs:711 and close.rs:460.\n- If a specific disk need is found, cite it at file:line and limit the skip to LowDisk. In that case the expired-login case must still retry blocked jobs.",
+      "location": "Plan Decision 1 (`sweep_blocked(needs_producer_or_disk)`), step 4 (blocked-job guard), Files entry for drain.rs; Demonstration for criterion 3(b)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The requested-stop test passes whether or not the new `stop_requested()` break exists, so the plan's claim that it fails without the break is wrong.",
+      "evidence": "In test (a) the run stops as Stop::Requested before the end sweep, so `sweep_blocked(false)` returns at the top of `sweep_unmerged` (drain.rs:2310) and the new loop break is never reached. The plan's 'Fails without the behavior' says '(or the new `stop_requested()` break were missing), `land j-late` appears'. That cannot happen. Risks bullet 5 admits the break is covered only 'by reading'. A cheap test exists with current Stub fields: `run_reason: Some(\"environment: low disk\")`, `stop_when_running: Some(\"a-retry\")`, outcomes [Failed, Failed], and `late_unmerged: [(\"j-late\", false)]`. Environment is set first by `finish(Failed)`, then the end sweep's loop sees `stop_requested()` while `set_stop(Requested)` does nothing. Fix: Add an `env_stop_sweep_` test where the stop request arrives during the run that ends in an environment stop. Assert there is no `land j-late` and the stop stays Environment. Correct the fail-without text for test (a).",
+      "location": "Demonstration for criterion 3(a); Risks bullet 5; Decision 3",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan skips the rebuild for both environment causes, although only low disk stops a rebuild. Its claim that the next drain's start check handles the stale build understates what happens.",
+      "evidence": "`rebuild_if_due` runs setup.sh (drain.rs:3296-3302), which needs disk but not the producer login. The module docs (drain.rs:239-245) say the drain rebuilds so that 'a restart never meets the start check's refusal'. So a stale installed binary is refused or flagged at the next start; it is not quietly fixed. After an expired-login stop the rebuild would most likely succeed, and skipping it leaves the user a stale binary for no reason. Rating is a model call and may reasonably be skipped for both causes. Fix: Either skip the rebuild only under LowDisk and keep `rebuild_if_due` after a login stop, or keep the skip for both causes and state accurately in the note, D214 and the CHANGELOG that the next drain finds the binary stale and Athena must be reinstalled (`setup.sh`).",
+      "location": "Decision 2; Risks bullet 2; Dependents entry 'Rebuild and rating after a landing'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The claim that a merge needs no local disk is stated without evidence about the real landing path.",
+      "evidence": "`RealSteps::land` / `land_once` go through `Athena::land_pr` (drain.rs:4289-4295). That path pushes the branch, merges on the host, then updates the local checkout and writes records. I found no disk check in that path, but the plan cites none of it. Its only stated disk risk is `recheck_after_rebase`. Fix: Cite the land path (gh.rs / land_pr) and confirm no `disk::` check or build runs in it. Say in D214 that a landing under low disk still writes a small amount to the checkout and the records.",
+      "location": "Plan Approach and Decision 1 ('The merge ... needs neither the producer login nor build disk')",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot only and ran no commands. Most of what the plan says about the code is accurate. `sweep_blocked` lists `Stop::Environment` (drain.rs:2271-2282). `sweep_unmerged` returns at its first line (2310). `finish` sets Environment for ProducerAuth and LowDisk (3418-3423). `set_stop` keeps the first stop reason (1888-1893). `rebuild_current` writes RebuildFailed directly into the stop (3340, 3348). The `Stub` fields and the existing environment tests at tests/drain.rs:1242 and 1275 are as cited. Changing the gate in `sweep_blocked`, which all three sweep phases share, is the right place to fix the cause. The criterion 2 and 4 tests would fail on the base code and pass with the fix.\n\nOne part of the design rests on a premise the code contradicts, and that is a major finding. The plan says a blocked job's landing retry (`Steps::run`) needs the producer login and build disk, so it skips blocked jobs under an environment stop. The code says otherwise. The `Unmerged` doc (drain.rs:711) and D207 (decisions.md:6453-6454) both say this retry makes no model call. `RealSteps::run` → `go_with_stages` → `JobState::Blocked` → `retry_landing` (run/mod.rs:498-500, close.rs:460-461) only re-runs the landing algorithm. So the new `needs_producer_or_disk` flag skips verified jobs on a guess. Those jobs stay unmerged in exactly the case the request targets, and part of the failure class is left unfixed.\n\nThere are two smaller test gaps:\n- The requested-stop test cannot catch a missing new `stop_requested()` break: the run already stops as Requested before the end sweep, so the sweep's first check returns either way.\n- The reasons for skipping the rebuild and rating treat both environment causes the same, though only low disk stops a rebuild."
+}

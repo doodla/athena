@@ -121,6 +121,12 @@ struct Stub {
     hidden_code: Vec<&'static str>,
     /// Verified jobs whose pull request is unmerged: the sweep lands them.
     unmerged: Vec<&'static str>,
+    /// Verified jobs whose pull request turns green while the run works, each with whether it is blocked
+    /// (its landing is retried through a run first): listed only once a job has run and until the job has
+    /// been landed, so the start sweep finds nothing and the end sweep does.
+    late_unmerged: Vec<(&'static str, bool)>,
+    /// When set, a stop is asked for as soon as this job is landed.
+    stop_when_landing: Option<&'static str>,
     /// When set, the next rating finds the checkout moved on by a landing of another process: the installed
     /// build is behind again, and this many rebuilds leave it so.
     moves_head_on_rate: Cell<Option<u32>>,
@@ -293,6 +299,9 @@ impl Steps for Stub {
     }
     fn land(&self, job: &str) -> Landing {
         self.log.borrow_mut().push(format!("land {job}"));
+        if self.stop_when_landing == Some(job) {
+            self.stop.set(true);
+        }
         if self.unlandable.contains(&job) {
             Landing::NotLanded("checks failed".into())
         } else {
@@ -353,12 +362,21 @@ impl Steps for Stub {
             .then(|| "stale build: the installed binary is behind the checkout".to_string())
     }
     fn unmerged(&self) -> Vec<drain::Unmerged> {
+        let started = !self.ran_under.borrow().is_empty();
+        let log = self.log.borrow();
         self.unmerged
             .iter()
-            .map(|job| drain::Unmerged {
+            .map(|job| (*job, false))
+            .chain(
+                self.late_unmerged
+                    .iter()
+                    .copied()
+                    .filter(|(job, _)| started && !log.contains(&format!("land {job}"))),
+            )
+            .map(|(job, blocked)| drain::Unmerged {
                 job: job.to_string(),
                 title: format!("title of {job}"),
-                blocked: false,
+                blocked,
                 also: Vec::new(),
             })
             .collect()
@@ -1282,6 +1300,196 @@ fn low_disk_failing_an_item_twice_also_stops_the_batch() {
     let report = drain::drain(&stub, limits(5.0), &Stamped::new(&stub)).unwrap();
     assert_eq!(report.stop, Stop::Environment);
     assert!(!stub.log().iter().any(|l| l == "read b"));
+}
+
+/// A run whose item `a` fails twice for `reason` (so the run ends with [`Stop::Environment`]) while the
+/// given verified jobs' pull requests turn green. `outcomes` follow the two failed runs, for the retry of a
+/// blocked job.
+fn environment_stopped(
+    reason: &'static str,
+    late_unmerged: Vec<(&'static str, bool)>,
+    after: Vec<OutcomeState>,
+) -> Stub {
+    let mut outcomes = vec![OutcomeState::Failed, OutcomeState::Failed];
+    outcomes.extend(after);
+    Stub {
+        items: vec!["a", "b"],
+        outcomes: RefCell::new(outcomes),
+        run_reason: Some(reason),
+        late_unmerged,
+        ratings: RefCell::new(vec![5]),
+        ..Stub::default()
+    }
+}
+
+#[test]
+fn env_stop_sweep_lands_a_green_pull_request_after_a_low_disk_stop() {
+    // Root cause: the end sweep returned at its first line because the run's stop reason was environment,
+    // so a verified job's green pull request stayed unmerged exactly when a run ended early.
+    let stub = environment_stopped("environment: low disk", vec![("j-green", false)], vec![]);
+    let ui = Stamped::new(&stub);
+    let report = drain::drain(&stub, limits(5.0), &ui).unwrap();
+    assert_eq!(
+        stub.log(),
+        ["read a", "run a", "reread a", "run a-retry", "land j-green"],
+        "b is not started, and the landing is not rated"
+    );
+    assert_eq!(report.stop, Stop::Environment);
+    assert_eq!(report.landed, 1);
+    let line = report.jobs.iter().find(|l| l.job == "j-green").unwrap();
+    assert_eq!(line.landing, "landed");
+    assert!(
+        report.notes.iter().any(|n| n.contains("j-green")),
+        "{:?}",
+        report.notes
+    );
+    assert!(display::drain(&report).contains("j-green"));
+}
+
+#[test]
+fn env_stop_sweep_lands_a_green_pull_request_after_an_expired_login_stop() {
+    // Another environment cause and another job: the gate is the stop reason class, not one job or cause.
+    let stub = Stub {
+        items: vec!["c"],
+        ..environment_stopped(
+            "environment: producer login expired: API Error: 401",
+            vec![("j-other", false)],
+            vec![],
+        )
+    };
+    let report = drain::drain(&stub, limits(5.0), &Stamped::new(&stub)).unwrap();
+    let log = stub.log();
+    assert!(log.contains(&"land j-other".to_string()), "{log:?}");
+    assert!(!log.contains(&"rate".to_string()), "{log:?}");
+    assert_eq!(report.stop, Stop::Environment);
+    assert_eq!(report.landed, 1);
+    let line = report.jobs.iter().find(|l| l.job == "j-other").unwrap();
+    assert_eq!(line.landing, "landed");
+}
+
+#[test]
+fn env_stop_sweep_after_a_requested_stop_lands_nothing() {
+    let stub = Stub {
+        items: vec!["a", "b", "c"],
+        outcomes: passing(),
+        ratings: RefCell::new(vec![1, 1, 1]),
+        stop_when_running: Some("a"),
+        late_unmerged: vec![("j-late", false)],
+        ..Stub::default()
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    assert_eq!(stub.log(), ["read a", "run a", "land a", "rate"]);
+    assert_eq!(report.stop, Stop::Requested);
+    assert_eq!(report.landed, 1);
+}
+
+#[test]
+fn env_stop_sweep_retries_a_blocked_job_under_an_environment_stop() {
+    // A blocked job's retry makes no model call, so it runs after an environment stop as after any other:
+    // one whose retry lands is landed, one whose retry does not is a note with its job id.
+    let stub = environment_stopped(
+        "environment: low disk",
+        vec![
+            ("j-blocked-ok", true),
+            ("j-blocked-bad", true),
+            ("j-green", false),
+        ],
+        vec![OutcomeState::Landed, OutcomeState::Rejected],
+    );
+    let report = drain::drain(&stub, limits(5.0), &Stamped::new(&stub)).unwrap();
+    assert_eq!(
+        stub.log(),
+        [
+            "read a",
+            "run a",
+            "reread a",
+            "run a-retry",
+            "run j-blocked-ok",
+            "land j-blocked-ok",
+            "run j-blocked-bad",
+            "land j-green"
+        ]
+    );
+    assert_eq!(report.landed, 2);
+    assert_eq!(report.stop, Stop::Environment);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("j-blocked-bad") && n.contains("blocked")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn env_stop_sweep_a_stop_asked_for_during_the_sweep_ends_it_after_an_environment_stop() {
+    // `set_stop` keeps the first reason, so the request cannot be recorded behind the environment stop: the
+    // sweep itself must end at it.
+    let stub = Stub {
+        stop_when_landing: Some("j-first"),
+        ..environment_stopped(
+            "environment: low disk",
+            vec![("j-first", false), ("j-second", false)],
+            vec![],
+        )
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert!(log.contains(&"land j-first".to_string()), "{log:?}");
+    assert!(!log.contains(&"land j-second".to_string()), "{log:?}");
+    assert_eq!(report.landed, 1);
+    assert_eq!(report.stop, Stop::Environment);
+}
+
+#[test]
+fn env_stop_sweep_ends_at_an_unreadable_landed_config() {
+    let stub = Stub {
+        config_unreadable_after_landing: Some("unknown field"),
+        ..environment_stopped(
+            "environment: low disk",
+            vec![("j-first", false), ("j-second", false)],
+            vec![],
+        )
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert!(log.contains(&"land j-first".to_string()), "{log:?}");
+    assert!(!log.contains(&"land j-second".to_string()), "{log:?}");
+    assert_eq!(report.landed, 1);
+    assert_eq!(report.stop, Stop::NeedsReinstall);
+}
+
+#[test]
+fn env_stop_sweep_a_landing_is_not_rated_but_is_rebuilt_when_due() {
+    let stub = |rebuild| Stub {
+        unrelated: vec!["j-core"],
+        rebuild: Some(rebuild),
+        ..Stub {
+            build: RefCell::new("old".into()),
+            ..environment_stopped("environment: low disk", vec![("j-core", false)], vec![])
+        }
+    };
+    let ok = stub(Ok(()));
+    let report = drain::drain(&ok, limits(5.0), &Quiet).unwrap();
+    assert_eq!(rebuilds(&ok), 1, "{:?}", ok.log());
+    assert!(!ok.log().contains(&"rate".to_string()), "{:?}", ok.log());
+    assert_eq!(report.landed, 1);
+    assert_eq!(report.stop, Stop::Environment);
+
+    // A rebuild that fails replaces the environment stop with its own, and carries the build output.
+    let failing = stub(Err("no space left on device"));
+    let report = drain::drain(&failing, limits(5.0), &Quiet).unwrap();
+    assert_eq!(rebuilds(&failing), 1);
+    assert_eq!(report.stop, Stop::RebuildFailed);
+    assert!(
+        report
+            .rebuild_output
+            .as_deref()
+            .is_some_and(|o| o.contains("no space left on device")),
+        "{:?}",
+        report.rebuild_output
+    );
 }
 
 #[test]

@@ -1,0 +1,146 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261219-161326-gtjj",
+  "base_commit": "815fc13da04a86325bed8434c4ec3e53162d9b1c",
+  "base_fingerprint": "sha256:7db29a45b0bd564c4fa00cfd07d4aaa823bca9af5b532490d034637d7169c9aa",
+  "previous_job": "20261220-092434-q3mb",
+  "candidate_commit": "8976c05f4fbf093268a664e6a591ef89b49013ee",
+  "candidate_tree": "911561937014385ae13678bb9b2a80527c68638b",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 608998
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 444822
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 508631
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 8265
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 606508
+    }
+  ],
+  "fingerprint": "sha256:8a0691d1a3c500390ae7fb077eb7deda9ca64b1fdd1b0d5caca4a710b2f856d5",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: a verified job's merge followed the run's stop reason and not the job's state. `Drain::sweep_blocked` is the one gate of the start, between and end sweeps, and it listed `Stop::Environment`. After an item failed twice for low disk or an expired login, the end sweep returned at its first line. A green, unmerged pull request then stayed unmerged exactly when a run ended early.\n\nWhat changed, all in crates/athena-cli/src/drain.rs:\n- `sweep_blocked` no longer blocks on an environment stop. Requested, Rebuilt, RebuildFailed and NeedsReinstall still block. Behind an environment stop it still blocks while the landed config is unreadable, because `set_stop` cannot record NeedsReinstall behind it.\n- `sweep_unmerged` now ends when a stop is asked for. `set_stop(Requested)` records nothing behind an environment stop, so the loop checks the request itself.\n- A landing the sweep makes under an environment stop uses a new `ItemEnd::LandedUnrated`. It is rebuilt when due and not rated, because rating is a model call the same cause would fail. A note names the job. A failed rebuild gives `RebuildFailed` with the build output, as before.\n- No refusal rule is added, so 0% of past accepted readings are newly refused.\n\nDocs and records:\n- The drain module docs and doc comments state the cause.\n- docs/decisions.md gets a new D214 (\"Amends D207\", with the exit table, the cost of landing under low disk, the rejected alternatives and a Provenance bullet).\n- docs/decision-links.toml gets one `amended` link from D207 to D214.\n- CHANGELOG.md gets a new first entry.\n\nTests (seven, named `env_stop_sweep_*` in crates/athena-cli/tests/drain.rs; the `Stub` double gains `late_unmerged` and `stop_when_landing`):\n- A low-disk stop lands a green pull request.\n- An expired-login stop lands a different job.\n- A requested stop lands nothing.\n- A blocked job is retried and landed under an environment stop, and one whose retry fails is a note with its id.\n- A stop asked for during the sweep ends it.\n- An unreadable landed config ends it.\n- An unrated landing is rebuilt when due.\n\nWith `Stop::Environment` put back in the gate, 6 of the 7 fail. Removing only the unreadable-config guard fails its test, and removing only the new stop-requested break fails its test.\n\nOne departure from the acceptance criteria: a blocked job is retried under an environment stop, not skipped. See open_issues.",
+    "files": [
+      "crates/athena-cli/src/drain.rs",
+      "crates/athena-cli/tests/drain.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md",
+      "docs/decision-links.toml"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain env_stop_sweep",
+        "result": "pass",
+        "note": "7 pass. With Stop::Environment put back in the gate, 6 of 7 fail (the requested-stop one passes, as it should). With only the unreadable-config guard removed, the unreadable-config test fails. With only the new stop-requested break removed, the stop-during-sweep test fails."
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain",
+        "result": "pass",
+        "note": "274 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --lib unmerged_sweep",
+        "result": "pass",
+        "note": "10 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli decisions",
+        "result": "pass",
+        "note": "16 passed, including the log guard and the links check"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed, includes the boundary scan"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "The change description and a new appended docs/decisions.md decision (with a Provenance bullet) name the root cause: a verified job's merge was skipped by the run's environment stop reason instead of following the job's state; the fix is in `sweep_blocked`/`sweep_unmerged` in crates/athena-cli/src/drain.rs, and the drain.rs module docs and CHANGELOG.md say so.",
+        "status": "met",
+        "evidence": "docs/decisions.md ends with a new `## D214` after D213. It names the root cause, the fix in `sweep_blocked`/`sweep_unmerged`, and carries a Provenance bullet. The drain.rs diff adds the root-cause text to the module docs (a new sentence in the Stop::Environment bullet and a paragraph in the unmerged-merge bullet) and to the doc comments of `sweep_blocked` and `sweep_unmerged`. CHANGELOG.md has a new first entry under Unreleased/Added with the same cause. `cargo test -p athena-cli decisions` passes (16 tests)."
+      },
+      {
+        "criterion": "A new test in crates/athena-cli/src/drain.rs (or crates/athena-cli/tests/drain.rs) drives the real `drain` with a Steps double where an item fails for low disk (ending the run with Stop::Environment) while a verified job with a green unmerged pull request is listed by `Steps::unmerged`; it asserts the job is landed, appears in the report's landed list, and the stop reason stays environment. Run `cargo test` to see it pass; it fails on the base code, where the end sweep returns early.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the full `cargo test`. Targeted: `cargo test -p athena-cli --test drain env_stop_sweep_lands_a_green_pull_request_after_a_low_disk_stop` passes. It asserts log `read a, run a, reread a, run a-retry, land j-green`, `report.stop == Stop::Environment`, `report.landed == 1`, a job line `landed`, a note naming j-green, and j-green in `display::drain`. I put Stop::Environment back in `sweep_blocked`: the test failed with the log lacking `land j-green`."
+      },
+      {
+        "criterion": "A second test shows the sweep still does not land when the run was stopped by request, and that a blocked verified job (needing Steps::run) is not retried under an environment stop but is noted with its job id; `cargo test` passes.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the full `cargo test`. Part one: `env_stop_sweep_after_a_requested_stop_lands_nothing` passes (log is `read a, run a, land a, rate`, stop Requested, no `land j-late`). Part two departs from the criterion, as the accepted plan did, see open_issues: a blocked job's retry makes no model call and no disk check, so `env_stop_sweep_retries_a_blocked_job_under_an_environment_stop` asserts it is retried and landed under an environment stop, and a blocked job whose retry does not land is a note naming `j-blocked-bad` and `blocked`. Run: `cargo test -p athena-cli --test drain env_stop_sweep`."
+      },
+      {
+        "criterion": "A test with a different environment cause (expired producer login) and a different job shows the same landing, so the test covers the cause and not one job.",
+        "status": "met",
+        "evidence": "Command: `cargo test -p athena-cli --test drain env_stop_sweep_lands_a_green_pull_request_after_an_expired_login_stop`. It uses run reason `environment: producer login expired: API Error: 401`, item c and job j-other. It asserts `land j-other` in the log, no `rate`, stop Environment, `report.landed == 1` and a job line `landed`. It passes, and it failed with Stop::Environment put back in the gate."
+      },
+      {
+        "criterion": "CHANGELOG.md has an entry describing only what the diff does; docs/decisions.md is changed only by appending a new decision; nothing under records/ and no governance file (athena.toml, defaults.toml, workflows) changes.",
+        "status": "met",
+        "evidence": "Changed files: crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs, CHANGELOG.md, docs/decisions.md, docs/decision-links.toml. The decisions.md diff is added lines only, after D213. The decision-links.toml diff adds one `[[link]]` D207 to D214 with a comment. No records/, athena.toml, defaults.toml or workflow file is touched. `cargo test -p athena-cli decisions` (16 passed) and `cargo test -p xtask --test policy` (22 passed) both pass."
+      },
+      {
+        "criterion": "cargo fmt --check, cargo clippy and cargo test pass on the candidate (recorded Athena checks on the same tree).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`; both pass. I did not run the full `cargo test --locked` once. I ran the affected parts: `--test drain` (274 passed), `--lib unmerged_sweep` (10), `decisions` (16), `--test mirrors` (4) and xtask policy (22)."
+      }
+    ],
+    "open_issues": [
+      "Criterion 3, second half: the criterion says a blocked verified job is not retried under an environment stop and is only noted. I followed the accepted plan instead. The retry (`Steps::run`, `go_job` Blocked arm, `retry_landing`) makes no model call and has no disk check, so it runs and lands under an environment stop. A blocked job whose retry does not land is a note with its job id. The plan asked the user to confirm this change; it is recorded here and in D214 (Alternative a).",
+      "The usage-limit stop was never in `sweep_blocked`, so its landings are still rated. Same class, different cause; left unchanged and noted in D214 and the CHANGELOG.",
+      "After a successful rebuild under an environment stop, `set_stop(Rebuilt)` records nothing, so the sweep goes on under the older running binary. Only Athena's own repository is affected. The unreadable-config guard still ends the sweep. D214 states this.",
+      "The full `cargo test --locked` was not run by me; Athena's check does it. docs/design/restart-tolerance.md and continuous-landing.md may still say the end sweep skips an environment stop; they are outside the deliverables and unchanged."
+    ],
+    "mistakes": [
+      "None noticed. Both temporary mutations used to check the tests (the gate back to `true`, the `break` commented out) were reverted; the final tests ran on the intended code."
+    ],
+    "learnings": [
+      "`Drain::sweep_blocked` is the one gate of the start, between and end sweeps. `set_stop` keeps the first stop reason, so a stop typed during a sweep behind Stop::Environment is not recorded; the sweep loop has to check `stop_requested()` itself.",
+      "Landing and blocked-job retry code paths contain no `disk::` calls: crates/athena-core/src/gh/*.rs and land.rs have none, and run/close.rs has them only in the hold writers, which `retry_landing` does not call.",
+      "The drain integration `Stub` in tests/drain.rs lists `unmerged` jobs from the first call. A job whose pull request turns green mid-run needs the new `late_unmerged` field.",
+      "This shell blocks `grep`, `tail` and here-documents. Use the Grep and Read tools, or the Edit tool to append to a file."
+    ],
+    "desires": [
+      "A way to run the whole `cargo test --locked` cheaply; tests/drain.rs alone took about 300 s.",
+      "A shell that allows `tail`, `grep` and here-documents, so long output and appended text need not go through other tools."
+    ]
+  }
+}

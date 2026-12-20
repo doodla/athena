@@ -88,6 +88,8 @@
 //!   pause or flag ended the whole batch (a 4 Nov batch with $43 and 3 job slots left stopped on one such
 //!   item). A usage limit is judged sooner: the first job whose reply says the limit was reached ends the
 //!   run at once with [`Stop::UsageLimit`], with no second attempt, and a note gives the reset time.
+//!   The environment stop ends new work, not the sweep of verified jobs whose pull request is unmerged:
+//!   see the bullet on a verified job's merge below.
 //! - **Concurrency.** A group is worked by up to `max_concurrency` workers; the next group starts only when
 //!   the group before it is done, so an item that depends on another starts after it has finished. The groups
 //!   flatten to the plan order, so with one worker the items start exactly in plan order. A wave is at most
@@ -213,6 +215,17 @@
 //!   that stays unlanded is a note with its job id. The start sweep looks once at each pull request; the end
 //!   sweep waits for the first pull request that was not polled in this run, once, and looks once at the
 //!   rest. `queue()` is unchanged: it feeds the plan that orders new work, and a verified job needs no plan.
+//!   A merge also follows the job's state and not the run's stop reason. Root cause of green pull requests
+//!   left unmerged exactly when a run ended early: [`Drain::sweep_blocked`], the gate of all three sweeps,
+//!   listed [`Stop::Environment`] (low disk, an expired login) beside the stops that forbid any landing, so
+//!   the end sweep returned at its first line. The reason an environment cause ends a run does not hold for
+//!   the sweep: it runs no producer and no build, a merge is host and git work, and a blocked job's retry
+//!   makes no model call. So the sweep now runs after an environment stop, and a blocked job is retried as
+//!   after any other stop. A landing it makes then is not rated (a model call the same cause would fail)
+//!   but is rebuilt when due, and a landing that cannot write for lack of disk is a `not landed` note with
+//!   the job id, not a failure; the next run's start sweep lists the job again. A stop asked for ends the
+//!   sweep even behind an environment stop, and so does a landed config this build cannot read. The
+//!   usage-limit stop was never in the gate.
 //! - **A pull request that turns green during a run is merged between jobs, not at the end of the run.** Root
 //!   cause of the delay (pull request 727 had every check green at 18:59 UTC on 18 December and was still
 //!   unmerged at 22:51 UTC): the sweep ran only at run start and run end, so a pull request that turned green
@@ -1667,6 +1680,10 @@ struct Drain<'a, S: ?Sized, U: ?Sized> {
 
 enum ItemEnd {
     Landed,
+    /// A landing the sweep made while the run was stopped for its environment ([`Stop::Environment`]). It is
+    /// followed by the rebuild a landing is owed, but not by a rating: that is a model call, which the
+    /// login or disk cause that ended the run would fail too.
+    LandedUnrated,
     /// The item failed twice on a line that is neither paused nor flagged. It is passed over for the rest of
     /// the batch, left for the scope guard and Hestia, and the next item runs. Only an environment cause of
     /// the failure also ends the run ([`Stop::Environment`]).
@@ -2267,18 +2284,24 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     }
 
     /// True once the run has a stop that no landing of the sweep should outlive: a requested stop, a rebuild
-    /// (done or failed), a landed config this build cannot read, or an environment cause.
+    /// (done or failed), or a landed config this build cannot read.
+    ///
+    /// An environment stop ([`Stop::Environment`]: low disk, an expired login) is not one of them. Root cause
+    /// of green pull requests left unmerged when a run ended early: this gate listed it, so a verified job's
+    /// merge followed the run's stop reason and not the job's state. The reason an environment cause ends a
+    /// run (the next item would fail the same way) does not hold for the sweep, which runs no producer and
+    /// no build: a merge is host and git work, and a blocked job's retry makes no model call. Behind an
+    /// environment stop the gate still holds while the landed config is unreadable, because
+    /// [`Drain::set_stop`] keeps the first reason and so cannot record [`Stop::NeedsReinstall`] behind it.
     fn sweep_blocked(&self) -> bool {
-        matches!(
-            self.st().stop,
-            Some(
-                Stop::Requested
-                    | Stop::Rebuilt
-                    | Stop::RebuildFailed
-                    | Stop::NeedsReinstall
-                    | Stop::Environment
-            )
-        )
+        let st = self.st();
+        match st.stop {
+            Some(Stop::Requested | Stop::Rebuilt | Stop::RebuildFailed | Stop::NeedsReinstall) => {
+                true
+            }
+            Some(Stop::Environment) => st.unreadable_config.is_some(),
+            _ => false,
+        }
     }
 
     /// Lands the verified jobs whose pull request is unmerged ([`Steps::unmerged`]), before new work (`Start`),
@@ -2305,7 +2328,16 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     /// listed in its output line.
     ///
     /// A job that stays unmerged is not a failure: it is a note with its job id, and the next run lists it
-    /// again. The sweep ends at a stop request, at a stop that ends the run, and at a spent budget.
+    /// again. The sweep ends at a stop request, at a rebuild or an unreadable landed config
+    /// ([`Drain::sweep_blocked`]), and at a spent budget.
+    ///
+    /// A run that ended for its environment ([`Stop::Environment`]: low disk, an expired login) is swept
+    /// like any other. Root cause of green pull requests left unmerged by such a run: the sweep returned at
+    /// its first line because the run's stop reason said so, so a verified job's merge followed the run and
+    /// not the job's state. A landing in such a run is not rated (a model call the same cause would fail)
+    /// but is rebuilt when due ([`ItemEnd::LandedUnrated`]), and a landing that cannot write for lack of
+    /// disk is a `not landed` note with the job id, not a failure. A stop typed during the sweep ends it
+    /// even behind an environment stop, which [`Drain::set_stop`] would not record.
     fn sweep_unmerged(&self, phase: Sweep) {
         if self.sweep_blocked() {
             return;
@@ -2351,6 +2383,9 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         for work in &list {
             if self.steps.stop_requested() {
                 self.set_stop(Stop::Requested);
+                // `set_stop` keeps the first reason, so behind an environment stop it records nothing;
+                // the request itself ends the sweep.
+                break;
             }
             if self.sweep_blocked() {
                 break;
@@ -2404,7 +2439,15 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             match step {
                 LandStep::Landed => {
                     self.st().landed.push(work.job.clone());
-                    self.finish(&item, ItemEnd::Landed);
+                    if self.st().stop == Some(Stop::Environment) {
+                        self.note_once(format!(
+                            "job {} is verified and its pull request was merged after the run stopped for its environment; the landing is not rated",
+                            work.job
+                        ));
+                        self.finish(&item, ItemEnd::LandedUnrated);
+                    } else {
+                        self.finish(&item, ItemEnd::Landed);
+                    }
                 }
                 LandStep::Waiting => {
                     self.note_once(format!(
@@ -3368,11 +3411,13 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
     }
 
-    /// What a worker does when its item has ended: a landed item is followed by a rating, and a reason to
+    /// What a worker does when its item has ended: a landed item is followed by a rating (except
+    /// [`ItemEnd::LandedUnrated`], which is only rebuilt when due), and a reason to
     /// stop ends the run for every worker. One item's failure stops no job already in flight.
     fn finish(&self, item: &Item, end: ItemEnd) {
+        let rated = matches!(end, ItemEnd::Landed);
         match end {
-            ItemEnd::Landed => {
+            ItemEnd::Landed | ItemEnd::LandedUnrated => {
                 let Some(rebuilt) = self.rebuild_if_due() else {
                     return;
                 };
@@ -3393,7 +3438,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     }
                     return;
                 }
-                if let Some(reason) = self.rate() {
+                if rated && let Some(reason) = self.rate() {
                     self.set_stop(reason);
                 }
                 // The first reason found stands; a run that is ending anyway has still been rebuilt.
