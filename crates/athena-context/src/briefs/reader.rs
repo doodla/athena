@@ -168,10 +168,14 @@ fn prior_result_section(out: &mut String, inputs: &ReaderInputs) {
         if prior.reading_deliverables.is_empty() {
             let _ = writeln!(
                 out,
-                "Allowed change scope, deliverables: none recorded for it. Work out from the repository and the findings which paths this request needs, and list them."
+                "Allowed change scope, deliverables: none recorded for it (0 recorded). Work out from the repository and the findings which paths this request needs, and list them."
             );
         } else {
-            let _ = writeln!(out, "Allowed change scope, deliverables:");
+            let _ = writeln!(
+                out,
+                "Allowed change scope, deliverables ({} recorded):",
+                prior.reading_deliverables.len()
+            );
             for deliverable in &prior.reading_deliverables {
                 let _ = writeln!(out, "{}", quote(deliverable));
             }
@@ -546,7 +550,11 @@ fn earlier_attempt_section(out: &mut String, inputs: &ReaderInputs) {
                 out.push('\n');
             }
             if !attempt.reading_deliverables.is_empty() {
-                let _ = writeln!(out, "Deliverables it listed:\n");
+                let _ = writeln!(
+                    out,
+                    "Deliverables it listed ({} recorded):\n",
+                    attempt.reading_deliverables.len()
+                );
                 for deliverable in &attempt.reading_deliverables {
                     let _ = writeln!(out, "{}", quote(deliverable));
                 }

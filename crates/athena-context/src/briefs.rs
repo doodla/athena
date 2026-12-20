@@ -5772,6 +5772,55 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_brief_prints_each_carried_jobs_recorded_deliverable_count() {
+        let job = |id: &str, n: usize| EarlierAttempt {
+            job: id.into(),
+            request: "fix the readme".into(),
+            end_state: "landed".into(),
+            verdict: Some("pass".into()),
+            reading_deliverables: (0..n).map(|i| format!("modify file{i}.rs")).collect(),
+            ..Default::default()
+        };
+        let mut inputs = reader_inputs(&reading());
+        inputs.referenced_jobs = vec![
+            job("20261011-000000-aaaa", 0),
+            job("20261011-000000-bbbb", 1),
+            job("20261011-000000-cccc", 11),
+        ];
+        let brief = reader_brief(&inputs);
+        let start = brief.find(PRIOR_RESULT_HEADING).expect("section");
+        let section = &brief[start..];
+        let scope_lines: Vec<&str> = section
+            .lines()
+            .filter(|l| l.starts_with("Allowed change scope, deliverables"))
+            .collect();
+        assert_eq!(scope_lines.len(), 3, "{section}");
+        assert!(scope_lines[0].contains("none recorded for it (0 recorded)"));
+        assert!(scope_lines[1].starts_with("Allowed change scope, deliverables (1 recorded):"));
+        assert!(scope_lines[2].starts_with("Allowed change scope, deliverables (11 recorded):"));
+        assert_eq!(section.matches("(11 recorded)").count(), 1);
+        assert_eq!(section.matches("> modify file10.rs").count(), 1);
+    }
+
+    #[test]
+    fn the_retried_jobs_listed_deliverables_show_their_count() {
+        let mut inputs = reader_inputs(&reading());
+        inputs.earlier_attempt = Some(EarlierAttempt {
+            job: "20261010-153012-k7q2".into(),
+            request: "add a changelog file".into(),
+            findings: vec!["major: the file is empty".into()],
+            reading_summary: Some("Create CHANGELOG.md.".into()),
+            reading_deliverables: vec!["create a.md".into(), "create b.md".into()],
+            ..Default::default()
+        });
+        let brief = reader_brief(&inputs);
+        assert!(
+            brief.contains("Deliverables it listed (2 recorded):\n\n> create a.md\n> create b.md"),
+            "{brief}"
+        );
+    }
+
+    #[test]
     fn a_follow_up_brief_carries_the_result_and_scope_of_each_named_job() {
         let mut inputs = reader_inputs(&reading());
         inputs.referenced_jobs = vec![EarlierAttempt {
