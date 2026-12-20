@@ -56,6 +56,11 @@ whole. Each fact names its source. Where the source is a request and not code, t
   reuses it. Before replacing the early head, `land` waits (every 20 seconds, up to 10 minutes) for the early
   commit's CI run, to reuse its pass. Source: `crates/athena-core/src/gh.rs`
   (`early_run_wait`); `CHANGELOG.md` (Unreleased); `crates/athena-core/src/run_pin_tests.rs`.
+- **Detached workers.** `athena go`, `ask`, `retry` and `drain` start a detached worker by default; it outlives
+  the command that launched it. A time-limited background command, a `--foreground` or `--json` run, or a
+  reclaimable container ends the run with its launcher (an untracked long run tied to its launcher). Start long
+  runs without `--foreground`; `athena retry <job>` or `athena drain` resumes interrupted jobs. Source:
+  `run_notice`, `foreground_notice` and `drain_notice` in `crates/athena-cli/src/display.rs`.
 - **Crate reach.** A test reaches its crate's library, `deps` and `dev` crates; no cycles. Only
   `cli` has a binary; `xtask` has no library target: test it in `xtask/tests/` or unit tests in `xtask/src/`.
   Names drop `athena-`; `dev` omits `deps`. Source: `Cargo.toml`, `crates/*/Cargo.toml`, `xtask/Cargo.toml`.

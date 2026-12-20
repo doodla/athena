@@ -6791,3 +6791,18 @@ should replace those estimates with its figures.
   `reading.rs`, `steward.rs`, `status.rs`, `drain.rs`. Ran: `cargo test -p athena-core`, `cargo test -p athena-cli
   --test drain`. Not measured: how often a request reaches the limit on real records; the figures 4 and 3 are
   estimates.
+
+## D213 · The system facts tell the planner and critic that long runs are detached, so no plan ties a long run to its launcher
+
+- **Status:** accepted and built. Files: `docs/system-facts.md`, `crates/athena-context/src/briefs.rs`.
+- **Case:** Ten sightings in nine jobs of an untracked long run tied to its launcher (a time-limited background
+  command or a reclaimable container). Detached workers, the drain pid file and the interrupted listing already
+  exist; the planner and critic were not told.
+- **Decision:** Add a "Detached workers" fact, with its source, to the system facts both roles receive. No refusal
+  rule, record or supervisor is added.
+- **Alternatives:** (a) A custody record and supervisor: rejected, the detached worker and the drain resume exist.
+  (b) A refusal rule: rejected, giving the information prevents the failure.
+- **Tradeoff:** One more fact; the size cap of the facts file test rises from 6000 to 6500 bytes.
+- **Reversal cost:** Remove the bullet and its test.
+- **Provenance:** Request of job 20261219-161322-c6r8 and its accepted reading. Read: the notices in `display.rs`,
+  `briefs.rs`. Ran: `cargo test -p athena-context`.
