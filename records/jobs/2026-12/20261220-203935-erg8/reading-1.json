@@ -1,0 +1,159 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261220-203935-erg8",
+  "n": 1,
+  "at": "2026-12-20T20:40:17.336978116Z",
+  "invocation_seq": 1,
+  "base_commit": "96f2318a864183ed2afaee372bc3b3265146a032",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Re-ask and flag weak-fit introspection classes, excluded from repeats",
+  "summary": "Add a weak-fit re-ask to the introspection step in introspect.rs. When a record picks an existing class and its own contradictions say the fit is weak, ask the class question once more with that contradiction shown. If the model keeps the class, flag the record so repeat detection and the steward's per-class counts skip it until a label confirms it. Test it with the shape of introspection 20261220-171014-0nm0.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require new tests plus cargo test and clippy passing."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the re-ask path with a fake driver and check the flag and the exclusion from counts."
+    },
+    {
+      "id": "mechanism",
+      "how": "The weak-fit flag is enforced in code and read by repeat detection, not left as prose."
+    },
+    {
+      "id": "small",
+      "how": "One focused change, with consumers touched only to read the flag."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri and the steward, who read per-class repeat counts; the result is checked by the new test and by those counts no longer including weakly fitted cases. This is not a refusal rule, so no refusal-rate figure applies.",
+    "Code survey: read crates/athena-core/src/introspect.rs (Answer struct with `contradictions` and `new_class` at ~921-931; the `introspect` flow at ~1785-1870 builds the prompt, calls `self.driver.invoke` once, then `apply_answer`; `record.flags: Vec<String>` already exists and is set at ~2003 for 'cause restates what_happened'; `ask_jev` at 1401 is shadow-only and untouched). Also crates/athena-core/src/hestia.rs (`repeated_causes` ~905, `cause_key`, `class_of` ~789), crates/athena-core/src/steward.rs (`repeated_failures` ~1060, which groups by class of work, not failure class), crates/athena-core/src/evidence_labels.rs (class labels, ~209-377), crates/athena-core/src/status.rs:831 (flags are shown). The records allow-list is unaffected: `flags` is an existing Vec<String> on IntrospectionRecord in athena_data::records, so no schema change and no new record file; the existing introspection round-trip tests cover it.",
+    "Field meaning: `flags` on athena.introspection/1 is a list of free-text notes about the record (the existing use is 'the cause restates what_happened'). A weak-fit note fits that use. config: no athena.toml value is read. I assume it is the field to use rather than a new one.",
+    "The request's scope line says only introspect.rs, but 'repeat detection and the steward's per-class counts leave it out' can only be met if the consumers read the flag. I assume small edits to hestia.rs and evidence_labels.rs (or the steward count source) are needed. They are listed with less than full probability. If the consumers can read `flags` through an existing shared helper, only introspect.rs changes.",
+    "Weak-fit detection is deterministic code over the stored `contradictions` text (wording such as 'weak', 'uncertain', 'does not fit', 'poor fit'), not a second model judgment. I assume this is cheap and testable. The six December cases in the request are the reference and the 0nm0 wording ('so the fit is weak') must match.",
+    "Prior jobs: 20261219-220454-h9d9 (critique ledger retry) is only the source of the test shape (introspection 0nm0). Its findings (a non-array `entry` error and its test) are a different change and are not addressed here. Its nine candidate files (CHANGELOG.md, critique_ledger.rs, lib.rs, tests/critique_ledger.rs, docs/critique-ledger.toml, requirements-map.md, strategy-view.md, spec.toml, shard-timings.txt) are dropped from this change except CHANGELOG.md, which gets a new entry. Jobs 20261219-161322-c6r8 and 20261219-194249-w551 are cited by the other introspections as evidence only. Their findings do not apply, and their candidate files (system-facts.md, briefs.rs, decisions.md D213, throughput-stall-20261219.md) are dropped.",
+    "Environment: none. No CI, push or PR reach is needed beyond the normal landing path. No governance file (athena.toml, defaults.toml, workflows) changes. Consumers: none found for any new config."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-core/src/introspect.rs: after the model's first answer picks an existing class (new_class false) and its contradictions say the class fits weakly or uncertainly, the code asks the class question a second time, once only, with that contradiction text in the prompt. A diff line shows the second call and a single-retry bound.",
+      "kind": "content"
+    },
+    {
+      "text": "When the second answer keeps the same class, introspect.rs pushes a named flag constant (e.g. a 'weak-class-fit' string) onto the record's `flags`. A changed class, a new class, or a contradiction without weak-fit wording does not set the flag. The flag is a documented const, not a bare literal.",
+      "kind": "content"
+    },
+    {
+      "text": "Repeat detection (`repeated_causes`/`cause_key` in crates/athena-core/src/hestia.rs) and the per-class counts the steward reads skip introspections that carry the weak-fit flag. A label confirming the class (evidence_labels.rs) lifts the exclusion. A diff line in the consumer shows the filter.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-core introspect`. A new test uses the shape of introspection 20261220-171014-0nm0 (existing class 20261017-075355-rwrh, new_class false, contradiction 'the fit is weak'). With a fake driver that keeps the class on the second ask, the test asserts exactly two class calls, the second prompt contains the contradiction, and the record has the flag. Removing the flag logic makes it fail.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`. Further new tests show: a model that switches class on the re-ask yields no flag; a record with no weak-fit contradiction triggers one call only; a flagged record is left out of `repeated_causes` and of the steward per-class count.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A failed re-ask (model error or invalid answer) keeps the first answer, is stored as a note, and does not fail or block the introspection, matching the 'a failed call blocks nothing' rule. A test covers it.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. All pass, and the existing tests are unchanged and green.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new Unreleased entry naming the weak-fit re-ask and flag. The decision is recorded as a new appended docs/decisions.md entry with a Provenance bullet only if the change adds a new rule. No existing decision entry or records/ file is edited.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.55
+    },
+    {
+      "path": "crates/athena-core/src/evidence_labels.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.1
+    }
+  ],
+  "out_of_scope": [
+    "Changing Jev shadow questions (`ask_jev`) or the athena.introspection/1 schema",
+    "Re-classifying or editing existing introspection records under records/ (the six December cases stay as stored)",
+    "Any retry of the critique ledger work from job 20261219-220454-h9d9, and its nine candidate files",
+    "The system-facts, briefs and decision D213 changes of job 20261219-161322-c6r8, and the throughput note of job 20261219-194249-w551",
+    "Editing existing docs/decisions.md entries; changes to athena.toml, defaults.toml or workflows",
+    "A refusal or admission rule that rejects readings"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.68,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2400.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6838905775075987,
+      "p_user_intervenes": 0.09237057220708446,
+      "cost_usd": {
+        "p10": 0.5591851592041084,
+        "p50": 1.6556539,
+        "p90": 7.833525890501626
+      },
+      "wall_time_s": {
+        "p10": 616.0622093414713,
+        "p50": 2342.414717905892,
+        "p90": 5295.149468788841
+      }
+    }
+  },
+  "departures": "Slightly higher cost than the reference: introspect.rs is a large file (about 130k characters) and the change adds a second model call, a flag and consumer filters, each needing tests.",
+  "hard_reason": "It changes the introspection step and the repeat-detection rule that feeds the error review's urgent queueing and the steward's counts, so a mistake would be hard to see.",
+  "producer_effort": "high"
+}
