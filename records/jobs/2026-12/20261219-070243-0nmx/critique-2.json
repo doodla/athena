@@ -1,0 +1,76 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-070243-0nmx",
+  "round": 2,
+  "at": "2026-12-19T22:37:57.594242737Z",
+  "invocation_seq": 11,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/topics.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/topics.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/plan.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/plan.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/hestia.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/hestia.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/tests/refusal_corpus.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/tests/refusal_corpus.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The origin rule depends on channel, but Hestia's Spec and root-cause requests and all retries are recorded on channel `cli`. The frontier would label them 'person (cli)' and never tie root-cause items to a person's request.",
+      "evidence": "`queue_request` builds every queued request with `channel: \"cli\"` (crates/athena-core/src/reading.rs:1081-1086; also reading.rs:1013 for ask). Hestia files root-cause requests with `self.queue(&text)` (hestia.rs:2955, 2963, 3071, 3095), and its Spec requests the same way (test hestia.rs:7555). `queue_retry` uses `queue_to_run` (reading.rs:1371-1373). Only the Steward writes channel `steward` (steward.rs:335). Decision 6 lists 'A `cli` request is person (cli)' first, and applies 'for person request <job>' only to steward-channel requests. So the 44 'Give requirement X a mechanism' items and the 19 root-cause items, which the relay note names as the problem, would show as a person's requests or untied. Decision 5's reason also says a person's `cli` request is in the improvement set 'only if it cites a cause or holds a Spec line', but Hestia's own requests are on `cli` too. The criterion 2 real-records variant builds the Spec and citing requests as 'steward request', so it would not catch this. Fix: Give the origin by record link, not channel, in this order: (1) a `Spec requirement:` line gives 'requirement <id>'; (2) a request that `hestia::repeated_causes` links as a cause's request gives 'root cause of <jobs>', following those jobs to their requests; (3) a retry ('try again on X', `retried_job`) gives the origin of X; (4) a steward-channel request gives the person request it cites; (5) anything else on `cli` gives 'person (cli)'. In the criterion 2 real-records test, file the Spec and root-cause requests through the same `Athena::queue` path Hestia uses (channel `cli`). Assert they are not labelled 'person (cli)', and that a retry inherits its original's origin.",
+      "location": "Decision 6 (origin rule), Step 6 `request_origins`, Criterion 2 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "`stale_holds` re-queues a retry that a person closed, at every settle. Retries are not bounded at 3 and a person's 'no' is overridden.",
+      "evidence": "Rule (b) queues a retry when no chain job is open and the chain has fewer than GIVE_UP_ATTEMPTS failed jobs. A retry that a person closes with `athena close` gets a Dropped outcome (manage.rs:103-109), which `job_history` maps to `Ending::Other` (retry.rs:223), not Failed. So after the close, the chain has no open job and the same failure count, and the next settle queues another 'try again on X'. That repeats without limit, each time costing a read, and contradicts the plan's 'at most 3 from this rule'. The ladder avoids this case on purpose: `wanted` leaves alone a line whose newest request someone else closed (`closed_by_other`, scope_guard.rs:1470-1474). Fix: Treat a chain job closed by a person (Dropped, Declined or Abandoned, and not a ladder or deemed-impossible close) as 'no retry wanted': go to branch (c), so the dependent is closed after the limit, or close it at once with a reason naming the person's close. Add a test to the `stale_holds_*` set: queue the retry, close it with `athena.close`, run `settle_stale` again and assert no new request is queued.",
+      "location": "Decision 2 (a)/(b), Risk 'The retry the rule queues costs money', Criterion 3 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "An unread item placed in the order can be dispatched without the post-read plan check that `prepare` makes.",
+      "evidence": "`prepare` reads an incomplete item, then checks the entry built from the reading and refuses it if it is still incomplete (drain.rs:2914-2945). `run_job` reads at dispatch and decides only on `read.runnable` (drain.rs:1949-1975). It never looks at `missing()` again. `prepare`'s room check (`fits(reserve)`, drain.rs:2896) can fail because of caps in flight, while `run_job` waits for the same caps (`Room::Wait`, drain.rs:1936-1942). So a placed item can run without that check. The plan's claim of parity holds only for unread items whose plan was already complete. Fix: Have the dispatch loop skip an item in `st.unread`, so it is shown in the order but read only by `prepare`. Or, after the dispatch read, re-check the new plan entry's `missing()` as `prepare` does. Add a case to the criterion 5 test.",
+      "location": "Decision 4 / Step 9 (`place_unread`), Risk 'Newly ordered unread requests can be dispatched'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Criterion 4 asks that an item 'past a staleness limit' be cleared by a rule. The plan shows read-first ordering instead, so an owed read can still wait as long as no drain has room.",
+      "evidence": "With `--budget 0`, or with no room, the owed read is never made, and the item stays 'needs reading: owes a diagnosed read' indefinitely. Read-first ordering does not change that. The plan's own reasoning for rejecting a timer is sound (reading.rs:1701-1706, 1711), but the criterion's wording is not met as written. Fix: In D213 and the change description, say that criterion 4 is met by ordering rather than a time limit, and why. Also show the owed-read age in the frontier line, for example 'owes a diagnosed read since <date>', so Sri can see how long such items have waited.",
+      "location": "Decision 3, Criterion 4 demonstration (i)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 1's five major findings are resolved. Touched paths now come only from a declared `Files:` line (7). Read-ahead is listed as a dependent and has a test (8). The `Improvement.stale` rule is demonstrated over real records (9). The calendar-time close of unread items was replaced by reading owed diagnosed reads first (10). Origin now follows the `Spec requirement:` line (11). Reading the code turned up two new defects in the changed parts. (1) The origin rule depends on channels, but Hestia files its Spec and root-cause requests through `Athena::queue`, which records channel `cli` (reading.rs:1085; hestia.rs:2955, 2963). The same holds for retries queued through `queue_to_run`. With the stated rule order ('a `cli` request is person (cli)' first, and only steward-channel requests followed to a person's job), the frontier would label the 44 requirement items and the 19 self-filed root-cause items as a person's. That defeats the point of criterion 2. (2) `stale_holds` counts only Failed endings in a retry chain. A retry that a person closes ends as Dropped (Ending::Other, plan.rs:407; retry.rs:223). The rule would then see no open chain job and fewer than 4 failures, and queue the retry again at every settle. That breaks the plan's bound of 'at most 3' retries, and it ignores the `closed_by_other` convention the ladder already follows (scope_guard.rs:1470-1474). Two smaller points: unread items placed in the order can reach dispatch without the post-read plan check that `prepare` makes, and criterion 4's 'staleness limit' is replaced by read-first ordering. Both are minor."
+}

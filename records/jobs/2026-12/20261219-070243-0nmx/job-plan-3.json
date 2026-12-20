@@ -1,0 +1,565 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261219-070243-0nmx",
+  "round": 3,
+  "at": "2026-12-19T22:43:43.60511014Z",
+  "invocation_seq": 12,
+  "approach": "Keep the round-3 design that no finding disputed (declared-only touched paths in `unread_touches`; stale-hold rule; `place_unread`; `Improvement.stale`; one `Frontier` builder in plan.rs; no new record or config), and fix the four findings that dispute it. Finding 6: the origin is now found by record link, not channel, because Hestia's Spec and root-cause requests and all retries are written on channel `cli` (reading.rs:1085; hestia.rs:2955, 2963, 3071, 3095). The order is Spec line, then a cited introspection id (followed to the failing job and its request), then a retry (inherits the original's origin), then a steward request that cites a job, then 'person (cli)'. Finding 7: a retry that was closed without running (by a person, or by the ladder) ends the rule's retries, so the rule never re-queues a retry that was turned down, and the dependent goes to the 14-day close. Finding 8: an item placed by `place_unread` is shown in the order but skipped by the dispatch loop until `prepare` has read it and re-checked its plan (`batches_for` skips it; the end-of-run sweep names it). Finding 9: D213 and the change description say criterion 4 is met by read-first ordering, the existing third-refusal close and the 14-day close of dependents, not by a timer on a request that has not had its promised read; the frontier shows 'owes a diagnosed read since <date> (N days)'. Findings 1-5 (files outside the brief's list) are answered in decision 9 with file:line; each file is the smallest place the fault can be fixed and no second planner is made. status.rs, which the brief lists, needs no change and stays untouched.",
+  "decisions": [
+    {
+      "choice": "1. A request that has not been read touches only the paths of its own `Files:` line. New `pub fn unread_touches(text: &str) -> Vec<String>` in crates/athena-core/src/reading/topics.rs: take each line whose trimmed text starts with `files:` (any letter case, as hestia.rs:1785-1790 does), run `request_text_touches` (topics.rs:331) on what follows, return the union without repeats; with no `Files:` line return an empty list. The unread branch of `plan_entry` (topics.rs:409-413) sets `entry.touches = unread_touches(text)`. `request_text_touches` and `looks_like_path` (topics.rs:63) do not change. Dependencies are not touched: they already come only from a `Depends on` line and the retry link (`dependency_ids_in`, topics.rs:25-60, used at topics.rs:376-380; the doc at topics.rs:355-358 says an id elsewhere is a reference only).",
+      "reason": "The relay note's guessed items (a web address, facts/framing, ./setup.sh) are paths read out of prose by `request_text_touches` (topics.rs:331-342) and kept as `touches` at topics.rs:412. Those words then feed `infer_rung` (topics.rs:415-416) and add one open question per touched path that does not exist (topics.rs:431-436). A declared `Files:` line is evidence of what a request changes; a word in a sentence is not, even a real file named as evidence such as `docs/decisions.md`. Steward and Hestia requests always carry `Files:` (steward.rs:830; hestia.rs:1785-1807), so their grouping is unchanged. `request_text_touches` is still called by steward.rs:813, 835, 871, 1037, hestia.rs:1807 and code_health.rs:1620, which see no change. Owner prose that names paths only in sentences now has empty touches and no inferred rung, so `prepare` reads it (drain.rs:2870-2945); after the reading its touches are the reading's deliverables (topics.rs:397-401), unchanged. If there is no room to read it, it is ordered as 'needs reading' (decision 4). `reading.rs:74` re-exports topics with `pub use topics::*`, so `athena_core::reading::unread_touches` is reachable from the corpus test.",
+      "rejected": [
+        {
+          "option": "A `guessed_path` blocklist in `plan_entry` (URL, host-like, `./`, slash word with no dot)",
+          "why": "It drops declared files such as `Files: records/jobs` (steward.rs:2345) and keeps prose mentions that have an extension."
+        },
+        {
+          "option": "Keep prose words that exist at the base commit (`lookup.path_exists`)",
+          "why": "A file named as evidence (`docs/decisions.md`) exists and would stay a touched path; the request says paths guessed from prose must not be touched paths."
+        },
+        {
+          "option": "Change `looks_like_path` or `request_text_touches`",
+          "why": "Both are shared with steward request validation and the hestia and code_health writers, which need exact round-trips."
+        },
+        {
+          "option": "Filter `touches` after `plan_entry` in drain.rs `entry_of` (drain.rs:5332)",
+          "why": "By then `plan_entry` has already inferred the rung from the guessed paths (topics.rs:415-416) and added the open question per missing path (topics.rs:431-436); a filter would have to recompute both, a second copy of `plan_entry`."
+        }
+      ]
+    },
+    {
+      "choice": "2. The hold exit is a pure rule `steward::stale_holds(records, now) -> Vec<StaleAction>`, applied by `RealSteps::settle_stale(now)` in drain.rs, which `RealSteps::settle` (drain.rs:5580) calls after `settle_lines`. For each open request D on a drained channel and not on hold, and each declared dependency X of D that `plan::unmet_dependency` (made `pub`) reports unmet from `reading::job_history` (deemed-impossible jobs mapped to Failed, as drain.rs:5566-5576 does), take X's chain: X and every job linked to it by `retry_of`. (a) If a chain job is open (queued, proposed, declined, dispatched or blocked): do nothing; the frontier names it as the blocker. (b) Else if no retry is wanted, that is: the chain has GIVE_UP_ATTEMPTS (4, scope_guard.rs:95) or more failed jobs, or a chain job was deemed impossible (reason starts `closed: deemed impossible`, scope_guard.rs:964-975), or a retry in the chain was closed without running (outcome Dropped, Declined, Abandoned or Closed, the set `retries_by_job` treats as 'unrun', retry.rs:253-261, minus Stale, which is a failed attempt, retry.rs:221): go to the close branch. A person's `athena close` of a retry is a Dropped outcome (manage.rs:103-109), so it is in this set, and so is a ladder close. (c) Else queue `RetryDependency` of the newest failed chain job at once with `queue_retry`, with no age limit. Close branch: once D's wait has lasted `HELD_STALE_DAYS` = 14, counted from the latest of D's `received_at`, the newest failed `Outcome.at` of the chain and the newest no-run close `Outcome.at`, `CloseDependent` for D and every open request that transitively depends on D, with a reason that starts `deemed impossible:` and names X, why no retry is wanted (failures, deemed impossible, or 'its retry R was closed on <date>') and the days. The action calls `close_with` (manage.rs:82).",
+      "reason": "Criterion 3. The ladder acts only on a line with at least HOLD_ATTEMPTS (2) failed attempts that is open or was worked in this run (scope_guard.rs:1467-1477), so a step rejected once on 31 October is never retried and its dependents wait with no exit (plan.rs:432-436). A retry is useful as soon as a dependent waits on it, so it is queued at the next settle; time limits only the close. Finding 7 is answered here: the ladder leaves alone a line whose newest request someone else closed (`closed_by_other`, scope_guard.rs:1272-1282, 1470-1474), and this rule now does the same by treating a no-run close of a chain job as 'no retry wanted'. Without that, the closed retry maps to `Ending::Other` (retry.rs:223), the chain would have no open job and the same failure count, and every settle would queue another retry. With it, the rule's retries are bounded: one open at a time, each followed by another only after it ran and failed, at most 3 in total, and none after anyone closes one. The `deemed impossible` prefix keeps a closed dependent 'failed' for its own dependents (`deemed_impossible_jobs`, scope_guard.rs:964, and drain.rs:5570-5573); without it a dropped outcome counts as met (`Ending::Other`, plan.rs:407) and would release what depends on it. Closing the transitive dependents in the same pass avoids one 14-day wait per level. Both actions append existing record kinds through existing code, so records stay append-only.",
+      "rejected": [
+        {
+          "option": "Wait 14 days before queuing the retry",
+          "why": "The wait has no purpose once a dependent waits; only the close needs the limit."
+        },
+        {
+          "option": "Count only Failed jobs in the chain and ignore no-run closes",
+          "why": "A retry a person closed would be queued again at every settle: the finding-7 loop."
+        },
+        {
+          "option": "Close a dependent at once when a person closed the retry",
+          "why": "The person closed one retry, not necessarily the dependent; the same 14-day limit applies, measured from the close, so the owner can still act."
+        },
+        {
+          "option": "Put the action in `Athena::settle_lines_at` in scope_guard.rs",
+          "why": "`queue_retry` (reading.rs:1371) and `close_with` (manage.rs:82) are pub and need no `Stage`, so the rule fits steward.rs and the drain's settle step, both deliverables."
+        },
+        {
+          "option": "Make `Plan::build_with` ignore a failed dependency after N days",
+          "why": "The plan is a pure read; it would show the dependent as ready while the dependency never landed, and no record would be written."
+        },
+        {
+          "option": "A config key for the 14 days",
+          "why": "Needs a schema change in athena-data and an athena.toml edit, both out of scope; it is the constant `HELD_STALE_DAYS` in steward.rs."
+        }
+      ]
+    },
+    {
+      "choice": "3. Requests that owe a diagnosed read are read before other unread requests, and are not closed on calendar time. In `Drain::prepare`'s read loop (drain.rs:2870), items for which `Steps::diagnose_owed` (drain.rs:981, 5453; `refusal_rung` is Diagnose, reading.rs:1701-1706) holds are read first, oldest first inside each group. The third refusal then makes the request Impossible and `set_aside_work` closes it at settle (scope_guard.rs:1519-1521). What depends on a request closed that way is closed after 14 days through decision 2. The frontier line of an owed read says 'owes a diagnosed read since <date> (N days)': the date is the end of the newest reader invocation of the job (`Invocation.ended_at`, athena-data records.rs:762), else its `received_at`. D213 and the change description say plainly that criterion 4 is met by this ordering, the third-refusal close and the dependents' close, and not by a timer on the request itself.",
+      "reason": "Finding 9 asks that this be stated. Criterion 4 asks that an item past a staleness limit be cleared, finished or closed by a rule. For a request that is set aside (third refusal) the existing rule closes it and decision 2 closes what waits on it, so the limit applies to the dependents. For a request that owes a diagnosed read, the ladder promises one more read told which rule refused (`refusal_seed`, reading.rs:1711-1719) before it may be closed; a rule that closed it after 14 days with no drain would close it without that read. So the rule is to read it before anything else unread, and to show how long it has been owed. With `--budget 0` or no job room nothing is read and the item stays 'owes a diagnosed read since <date>'; that is a budget choice by the person running Athena and it is visible in the frontier, not a hold with no reason. The 'awaiting diagnosis' wording is gone from non-test code (`needs rewording` appears at status.rs:113, display.rs:3057-3060 and drain.rs:2922, 2983) and tests/drain.rs `no_stale_wording_remains_in_the_files_that_state_the_hold` (12165) forbids it, so the October lines came from an earlier build; this cannot be settled by reading code.",
+      "rejected": [
+        {
+          "option": "`stale_unreadable`: close a Diagnose or Impossible request when its last read is older than 14 days",
+          "why": "It measures how long Athena went without reading, skips the promised diagnosed read, and its Impossible branch repeats `set_aside_work`."
+        },
+        {
+          "option": "Count drains that had room to read",
+          "why": "No count of drains is stored; adding one means a new record type that `check_record_file` and `AnyRecord` would have to cover."
+        }
+      ]
+    },
+    {
+      "choice": "4. An unread request whose plan is incomplete only because it was not read is ordered, shown as needing a reading, and not dispatched until `prepare` has read it. New `plan::place_unread(&mut Plan, entries, unread)` runs at the end of `Drain::prepare`, before `plan.refused.extend(forced)` (drain.rs:3041). It moves each such id from `plan.refused` into `plan.order` at the end of its priority tier, after any ordered dependency of it and before the first ordered item that depends on it, as a singleton group so the groups still flatten to the order (Plan doc, plan.rs:444-447). The unread set is the refused ids with a non-empty `missing` that were not read in this run (not in `forced`, not in `carry.prepared`), not on hold and not held; it is kept in the drain state as `State.unread: BTreeMap<id, why>` ('not read yet' or 'owes a diagnosed read'). An item whose dependency is refused or held stays refused. The dispatch loop skips every id in `State.unread`: the two callers of `batches_for` (drain.rs:3138 in `sweep`, drain.rs:3937 in the wave loop) pass `tried` joined with the keys of `unread` as its filter set, so `batches_for` keeps its signature. `sweep` logs each skipped unread item once as 'needs reading: <why>; the run ended before it could be read'. `prepare` runs again before every wave (drain.rs:3974), so an item that had no room is read when room appears, and only then does its re-checked plan entry (drain.rs:2914-2945) decide whether it is still refused.",
+      "reason": "Criterion 5, and finding 8. `Plan::build_with` refuses an entry with `missing()` non-empty (plan.rs:696-717), so a request that `prepare` could not read for want of room, a job limit or a stop (drain.rs:2891-2903) is absent from `plan.order`. The critic is right that dispatch does not re-check `missing()`: `run_job` reads at dispatch and decides only on `read.runnable` (drain.rs:1949-1973), and `prepare`'s room check can fail on caps in flight while `run_job` waits (`Room::Wait`, drain.rs:1936-1942). So a placed item must not be dispatched by the wave loop; it is read only by `prepare`, which re-checks the plan entry. Unread requests with a complete plan are not in `unread`, are ordered as before and are read when worked (drain.rs:2790-2791). `Plan` fields are pub (plan.rs:441-463); adding fields to `Plan` or `PlanEntry` would break about 25 struct literals in tests, so the set lives in the drain state; `State` has one literal to update (drain.rs:3265). A drain whose only remaining items are unread ones it could not read ends with those items listed, which is correct: the reason it could not read them (budget, job limit, stop) is also the reason it could not run them.",
+      "rejected": [
+        {
+          "option": "A separate 'pending' list outside the order",
+          "why": "The complaint is that a new request is missing from the order."
+        },
+        {
+          "option": "Always read before ordering",
+          "why": "Needs money the plan may not have (`--budget 0`), which is when the request is hidden."
+        },
+        {
+          "option": "Let the wave loop dispatch placed items and re-check `missing()` after the dispatch read",
+          "why": "That adds a second post-read check inside `run_job` beside the one in `prepare`; skipping in `batches_for` reuses the one in `prepare`."
+        },
+        {
+          "option": "Call such an item 'ready'",
+          "why": "Its plan is incomplete until it is read; it is in the order but 'needs reading'."
+        }
+      ]
+    },
+    {
+      "choice": "5. Improvement turns: `Improvement` (plan.rs:478-489) gets one defaulted field `stale: BTreeSet<String>`, documented as 'improvement requests that take no guaranteed turn and keep their own place in the order'. `Plan::build_improving` (plan.rs:895) defines `improving(id) = items.contains(id) && !stale.contains(id)` and uses it wherever it now uses `items` (plan.rs:902, 908, 942, 958). A stale item takes no turn, does not reset the gap and is not moved. `steward::stale_improvements(records, &Improvement, now) -> BTreeSet<String>` marks an item stale when its request's `received_at` is at least 14 days before `now` and either it holds a whole line `Spec requirement: <id>` (hestia.rs:1387-1398, using `SPEC_LINE`, hestia.rs:1161) or it is a repeated-cause item (an entry in `cause_jobs`) whose count is below `REPEAT_URGENT_JOBS` (plan.rs:472). Steward-channel requests and throughput design requests are never stale. `RealSteps::improvement` (drain.rs:5597) fills `stale`, and `prepare` sets `st.improving` to the non-stale items (drain.rs:3015) so `note_dispatch` (drain.rs:3057-3070) counts a stale item as ordinary work.",
+      "reason": "Criterion 6. `Improvement.items` holds Athena's own requests found by record link: steward-channel ones (steward.rs:377-391) and the repeated-cause, throughput and Spec requests (hestia.rs:956-1007). Hestia files its requests on channel `cli` (reading.rs:1085; hestia.rs:2955-3095), so channel cannot tell them from a person's, and the stale rule uses record links only (the Spec line, `cause_jobs`). The fault is that the oldest items win each reserved turn (`find(|&j| ready(j))`, plan.rs:964; oldest first within a tier). Taking old requirement-mechanism and non-recurring root-cause items out of the guaranteed turn fixes it without a kind ranking or state across plans. Stale items are not starved: they stay in the order at their priority, and a recurring cause (3 or more jobs) is not stale and is still promoted to urgent (plan.rs:908-921). The existing fields do not fit: `items` is documented as 'The ids of the improvement requests: the Steward's and Hestia's' (plan.rs:479-480) and `tried` as 'Items the run has already dispatched. They stay where they are in the order and are not counted or moved' (plan.rs:487-488). Putting stale ids in `tried` would claim they were dispatched, and removing them from `items` would deny they are improvement requests, so a new field says what is meant.",
+      "rejected": [
+        {
+          "option": "Kinds Owner > Steward > RepeatedCause > Spec with no same kind twice in a row",
+          "why": "Channel `cli` cannot tell an owner request from Hestia's, and it needs new state across plans."
+        },
+        {
+          "option": "Remove the guaranteed turn",
+          "why": "Athena's own fresh causes must still run (plan.rs:876-878 explains the 5-of-32 starvation)."
+        },
+        {
+          "option": "Add stale ids to `tried`, or drop them from `items`",
+          "why": "Both reuse a field with a different documented meaning (quoted above)."
+        }
+      ]
+    },
+    {
+      "choice": "6. The frontier is the pure `Frontier::build(entries, plan, history, facts, unread)` in plan.rs, serialised into `PlanReport.frontier` (drain.rs:4218) and printed by `display::frontier`. A new command `athena frontier [--budget] [--json]` in main.rs runs `drain::plan`, the call `commands::plan` makes (commands.rs:499-505). `athena plan` output keeps every key and gains `frontier`. States: Ready (in the order, not unread, every declared dependency done: not an open entry and `unmet_dependency` is None); NeedsReading (placed by `place_unread`, with its reason and, for an owed read, 'owes a diagnosed read since <date> (N days)'); Blocked (a dependency not done, listed with its id and why: open and queued, held, failed with no landed retry, or its open retry; or its own hold reason from `plan.refused` with an empty `missing`); Flagged (refused with a non-empty `missing`). Each item lists what finishing it unlocks (direct dependents by `depends_on` plus a count of the rest downstream) and its origin. `FrontierFacts { origins: BTreeMap<String, Origin>, owed_since: BTreeMap<String, String> }` comes from a defaulted `Steps::frontier_facts(&self, ids) -> FrontierFacts` that returns empty by default, so fakes keep compiling (like `improvement`, drain.rs:842); `RealSteps` fills it from `steward::frontier_facts(&records, ids, now)`. Origin is found by record link, never by channel, in this order, each step bounded to 5 hops with a visited set: (1) a whole line `Spec requirement: <id>` gives kind Requirement, 'requirement <id>' and no person request; (2) request text that cites the id of a recorded introspection (the link `addressing_request` uses, hestia.rs:846-849) gives kind RootCause, 'root cause of job <J>' (up to 3 jobs) where J is the introspection's `job`, and its person request is the person request of J's own origin; (3) a retry ('try again on X', `reading::retried_job`, retry.rs:201) gives the origin of X, with 'retry of X' added to the label; (4) a request on channel `steward` that cites a job (`reading::job_ids_in`, topics.rs:9) gives the origin of the first cited job that is a request, with that job's person request; (5) any other request on `cli` gives kind Person, 'person (cli)', and is its own person request; anything else is 'Athena'.",
+      "reason": "Criterion 2 and finding 6. The builder uses the plan's own dependency rules (`unmet_dependency` made pub, `retries`, plan.rs:397-437), so it cannot disagree with `athena plan`, and no parallel planner exists. Channel cannot give the origin: `queue_request` writes `channel: \"cli\"` for every queued request (reading.rs:1081-1086), Hestia's error review, gate review and spec review file through `self.queue` (hestia.rs:1474, 2598, 2750, 2955, 2963, 3071, 3095), `queue_retry` goes through `queue_to_run` (reading.rs:1371-1373), and only the Steward writes channel `steward` (steward.rs:335). So the 44 'Give requirement X a mechanism' items (Spec line) and the 19 root-cause items (cited introspection ids) are found by what the records link, and are never labelled 'person (cli)'. The records hold only job, text, received_at and channel for a request (athena-data records.rs:434-439), so the view cannot name Sri: a request with no Athena link is 'person (cli)', and D213 states that assumption. No new matching rule is added: the Spec line, the introspection citation, the retry form and the cited job ids are read with existing code.",
+      "rejected": [
+        {
+          "option": "Label every `cli` request 'from owner' or 'person'",
+          "why": "Hestia's Spec, root-cause and retry requests are on `cli` too (reading.rs:1085); the label would hide exactly the items the owner complained about."
+        },
+        {
+          "option": "Use `hestia::repeated_causes` to find root-cause requests",
+          "why": "It lists only causes recorded in two or more jobs and one addressing request each (hestia.rs:905-947); the citation link covers gate-review and single-introspection requests too."
+        },
+        {
+          "option": "A new `athena.frontier/1` record",
+          "why": "The frontier is derived and would go stale; a new record needs `check_record_file` and `AnyRecord` coverage."
+        },
+        {
+          "option": "A frontier flag on `athena plan` and a change to commands.rs",
+          "why": "A separate subcommand with a handler in main.rs (as `check_reading_command`, main.rs:760, is) reaches the same `drain::plan` and leaves commands.rs alone."
+        }
+      ]
+    },
+    {
+      "choice": "7. Exit table, one line per exit. `RealSteps::settle_stale`: (success, retry queued) `queue_retry` (reading.rs:1371-1375) writes a queued request 'try again on <X>'; `queued_work` (steward.rs:409) and `unmet_dependency` through the retry link (plan.rs:397-437) read it, so D is released when the retry lands. (success, dependents closed) `close_with` (manage.rs:82-109) writes a dropped outcome whose reason starts `closed: deemed impossible`; `deemed_impossible_jobs` (scope_guard.rs:964) and `RealSteps::job_history` (drain.rs:5570) read it, and the closed job leaves `queued_work`. (error, `queue_retry` refuses: paused line, reading.rs:1386; kill switch; budget) the note 'could not queue retry of X: ...; athena retry X queues it'; nothing is written; the rule runs again at the next settle. (error, `close_with` fails) 'already closed' is ignored as `settle_close` does (scope_guard.rs:1533-1535); any other error is a note; nothing is written. (error, records cannot be loaded) no action and no note, as `RealSteps::job_history` returns empty (drain.rs:5567). (hold, a chain job is open) nothing is done; the frontier names the open retry as the blocker. (hold, a retry was closed without running) no retry; the dependent is closed after 14 days from that close. (hold, a verified job whose pull request the host has not merged) not acted on unless `job_history` reports it Failed; a fixture asserts no action. (interrupt or crash between two actions) each action is one commit and nothing is kept in memory; the next settle derives the rule again from the records. `Drain::prepare`: (owed read first) read and costed as before (drain.rs:2908-2916); a refusal goes to `forced` (drain.rs:2918-2928); a third refusal is set aside and closed at settle. (no room, drain.rs:2898-2903) noted once; the request stays unread, `place_unread` orders it and the wave loop skips it. (stop requested, drain.rs:2891) the loop breaks; unread items are ordered and skipped. (read refused in this pass) refused as before and not in `unread`. (read, plan still incomplete) the re-check at drain.rs:2939-2943 keeps it refused, so it is not placed. (`diagnose_owed` cannot load records) empty, so the normal order. Wave loop and `sweep`: (item in `unread`) not in any batch; `sweep` logs 'needs reading'. `build_improving` stale rule, `place_unread` and `Frontier::build` are pure and have no exit beyond the returned value.",
+      "reason": "The brief's rule requires a table of every exit of a new or changed stage. Each line names the file:line that handles the exit and the code that reads what it leaves.",
+      "rejected": [
+        {
+          "option": "A 'held since' record per stale item",
+          "why": "The age is derived from `received_at` and `Outcome.at`; a record would duplicate it and need record-validation coverage."
+        }
+      ]
+    },
+    {
+      "choice": "8. No new record, data file, config key or workflow change. `unmet_dependency` (plan.rs:405) becomes `pub`, `SPEC_LINE` (hestia.rs:1161) becomes `pub(crate)`, and `Improvement.stale`, `PlanReport.frontier` and `State.unread` are added with defaults. CHANGELOG.md records the change under Unreleased; docs/decisions.md gets one appended decision, D213 (the last entry is D212 at docs/decisions.md:6733).",
+      "reason": "Both actions append only request and outcome records through `queue_retry` and `close_with`, so `check_record_file`, `AnyRecord` and the round-trip test need no change. `PlanReport` JSON gains one key and loses none. The out-of-scope files (setup.sh, athena.toml, defaults.toml, .github/workflows/) are not read differently.",
+      "rejected": [
+        {
+          "option": "Add `[plan] held_stale_days` to athena.toml",
+          "why": "Out of scope and needs a schema change."
+        }
+      ]
+    },
+    {
+      "choice": "9. Scope, answering findings 1-5. The brief lists eight deliverables; five more files change, each for a reason in the code: (a) crates/athena-core/src/reading/topics.rs, where the fault starts: `plan_entry` sets `touches` from prose at topics.rs:412, feeds them to `infer_rung` at topics.rs:415-416 and adds an open question per missing touched path at topics.rs:431-436. The one production caller of `reading::plan_entry` is drain.rs:5332 (`entry_of`; the other calls are tests), so a filter in drain.rs cannot undo the rung or the open questions. (b) crates/athena-core/src/reading.rs, tests only: reading.rs:3283 asserts `touches == [\"crates/cli/src/main.rs\"]` from prose and reading.rs:3288-3292 asserts a rung 'inferred from the path'; they fail under the rule and must declare a `Files:` line; the new unit table sits beside them. (c) crates/athena-core/src/plan.rs: `unmet_dependency` and `retries` are private (plan.rs:397, 405) and the frontier must use them or it is a second planner; the turn rule is `build_improving` (plan.rs:895) with `Improvement` (plan.rs:478-489); `place_unread` must keep `groups` in step with `order` (plan.rs:444-447). (d) crates/athena-core/src/hestia.rs, one word: `SPEC_LINE` is a private const written at hestia.rs:1351 and read at 1390 and 1396; `pub(crate)` lets steward.rs read the one definition instead of a copy that could drift from the writer. (e) crates/athena-core/tests/refusal_corpus.rs: the contract requires a corpus case for a changed matching rule and the corpus has no table that observes touched paths (decision 10). None of the five is a governance file. status.rs, listed in the brief, needs no change: nothing in it reads touched paths, the frontier or the new records, and `JobLine.set_aside` keeps its meaning (status.rs:113-118).",
+      "reason": "The brief says the job creates no parallel planner and fixes how dependencies are derived, not the 223 items. The rules live in plan.rs and topics.rs; drain.rs only calls them (drain.rs:2697, 2914, 3860, 5332). A change limited to the eight listed files would need a filter in drain.rs that leaves the guessed rung and open questions (a), and copies of the private dependency rule and the group builder for criteria 2, 5 and 6, which is a second planner (drain.rs already carries one copied rule at drain.rs:1226-1229). Each file is one the change cannot be made correctly without, as shown. Earlier rounds' extra files (scope_guard.rs, commands.rs, the hestia.rs logic) were dropped; this round adds none.",
+      "rejected": [
+        {
+          "option": "Keep only the eight listed deliverables",
+          "why": "Criterion 1 could then be met only by a filter in drain.rs `entry_of`, which keeps the guessed rung and open questions, and criteria 2, 5 and 6 would need copies of private plan rules in drain.rs, a second planner."
+        },
+        {
+          "option": "Pre-filter `Improvement.items` in `RealSteps::improvement` (drain.rs) and leave plan.rs alone for criterion 6",
+          "why": "It would change the documented meaning of `items` (plan.rs:479-480), and plan.rs is needed for the frontier and `place_unread` anyway."
+        },
+        {
+          "option": "Define a second `Spec requirement: ` constant in steward.rs to avoid touching hestia.rs",
+          "why": "Two definitions of the line could drift from the writer at hestia.rs:1351; one `pub(crate)` word is smaller."
+        }
+      ]
+    },
+    {
+      "choice": "10. Refusal and matching rule mapping for the new touched-path rule. Input forms: (1) a URL (`https://example.org/a/b`); (2) a host path with no scheme; (3) a prose slash word (`facts/framing`); (4) a `./` path (`./setup.sh`); (5) a real file named as evidence (`docs/decisions.md`); (6) a `Files:` line with a file and a directory; (7) a `Files:` line with a bare directory (`records/jobs`); (8) `files:` in other letter case; (9) acceptance bullets, `Depends on` lines, an id cited with 'after', and 'try again on' links, all unchanged. Forms 1-8 have no existing corpus case: the corpus tables (parser_cases 2203, request_citing_cases 2277, reading_check_cases 2347) drive `request_text_acceptance` and the reading gate, and the file imports only `refusing_check` and `request_text_acceptance` from reading (refusal_corpus.rs:58). Form 9 maps to existing cases `steward-three-dash-bullets`, `star-bullets`, `numbered-dot-parts`, `numbered-paren-parts-not-read-today`, `lettered-paren-parts-not-read-today`, `root-cause-cites-two-jobs-without-relying`, `follow-up-on-a-job-the-reading-ignores`, `retry-complaint-reading-names-the-job` and `retry-complaint-reading-omits-the-job`; the INPUT_FORMS tags `full-repo-path`, `crate-relative-path` and `absent-repo-path` (refusal_corpus.rs:105-108) are reading-gate forms and are unaffected. The producer adds a separate table `unread_touch_cases` and a test `unread_touch_cases_get_the_expected_paths` that call `unread_touches`; INPUT_FORMS and its length 77 are left alone. Cases and expected paths: `url-in-prose` -> []; `host-path-in-prose` -> []; `slash-word-in-prose` -> []; `dot-slash-path-in-prose` -> []; `existing-file-mentioned-as-evidence` -> []; `files-line-declares-file-and-dir` -> [crates/x/src/a.rs, docs/design/]; `files-line-declares-bare-dir` -> [records/jobs]; `files-line-in-other-letter-case` -> [crates/x/src/a.rs]. Source for the first four: the 19 December relay note's own examples (a web address, 'facts/framing', './setup.sh'), written as synthetic wording; the rest are synthetic.",
+      "reason": "Required by the contract for a changed matching rule. The new table asserts touched paths, not a bullet count, so it shows criterion 1. Case ids are the ones I read in the file; I report no result I did not see. The verifier runs `cargo test --locked -p athena-core --test refusal_corpus` to show the new table passes and no existing case changed. The origin rule of decision 6 adds no parser: it reads the Spec line, introspection citations, the retry form and cited job ids with existing code, so it needs no corpus case.",
+      "rejected": [
+        {
+          "option": "One Accept case with a bullet count in parser_cases",
+          "why": "It checks acceptance parsing, not touched paths."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading/topics.rs",
+      "action": "modify",
+      "purpose": "Add `unread_touches` (declared `Files:` paths only) and use it in `plan_entry`'s unread branch (topics.rs:412). The fault starts here; outside the brief's list, justified in decision 9(a).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Tests only: change the tests that assert prose-derived touches and an inferred rung (3263-3313) to declare `Files:`, and add the `unread_touches_are_declared_files_only` unit table. Decision 9(b).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/plan.rs",
+      "action": "modify",
+      "purpose": "`Improvement.stale` and the stale rule in `build_improving`; `place_unread`; `Origin`, `OriginKind`, `FrontierFacts`, `FrontierState`, `FrontierItem`, `Frontier` and `Frontier::build`; `unmet_dependency` made `pub`; unit tests. Decision 9(c).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "`HELD_STALE_DAYS`, `stale_holds` (with the no-run-close rule), `stale_improvements`, `request_origins` (record-link rules) and `frontier_facts` (origins and owed-read age), all pure on `Records` with the clock as an argument; unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "purpose": "One word: `SPEC_LINE` (line 1161) becomes `pub(crate)` so steward.rs reads the one definition of the Spec line. Decision 9(d).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Defaulted `Steps::frontier_facts` and `RealSteps::frontier_facts`; `RealSteps::improvement` fills `stale`; `RealSteps::settle_stale(now)` called from `RealSteps::settle`; `prepare` reads owed diagnosed reads first and calls `place_unread`; `State.unread`; the two `batches_for` callers skip unread ids and `sweep` names them; `PlanReport.frontier` filled in `plan()`; unit tests including the read-ahead case.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "`frontier(&Frontier) -> String` and its test; `PlanReport` literals in existing tests get `frontier: Default::default()`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "New `athena frontier [--budget] [--json]` command, its help text and a small handler that runs `drain::plan` and prints the frontier.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Integration tests for criteria 1-6: guessed paths, frontier and origin by record link, stale holds (including the person-closed retry), owed read first, unread ordering and dispatch skip, improvement turns; a `Stub.frontier_facts` override; helper `seed_cause_about`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "purpose": "New table `unread_touch_cases` and test `unread_touch_cases_get_the_expected_paths` calling `unread_touches`; INPUT_FORMS untouched. Required by the contract for a changed matching rule, decision 9(e).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append decision D213 with a Provenance bullet for the dependency, hold and frontier rules, the exit table of decision 7, and the statement of how criterion 4 is met; no earlier entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Record the change under Unreleased: the root causes and the `athena frontier` view.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read the tests/drain.rs helpers first: `Fixture`, `real_steps`, `rejected_line` (near 11867), `queue_steward_request` (3000), `vague` (near 647), `planned` (401), `seed_repeated_cause` (5727), the refused-read fixture (4869-5002, 4898), `reader_by_call_recording` (4793) and `Stub` (129-143). Confirm how a test closes a job through `athena.close` and which `Athena` call queues on channel `cli`; assert the channel in the tests. D212 is the last decision (docs/decisions.md:6733), so the new one is D213.",
+    "topics.rs: add `pub fn unread_touches(text: &str) -> Vec<String>` (lines whose trim starts with `files:` in any case; `request_text_touches` of the rest; union, no repeats; empty without such a line). In `plan_entry`'s `None` branch (topics.rs:409-413) set `entry.touches = unread_touches(text)`. Leave `request_text_touches` and `looks_like_path` unchanged. In reading.rs tests, change the fixtures at 3263-3313 and other `plan_entry`/`entry_of_text` users that rely on prose paths to declare `Files:`, and add the unit test `unread_touches_are_declared_files_only` for forms 1-8 of decision 10, including that prose alone gives empty touches and no rung.",
+    "refusal_corpus.rs: add the table `unread_touch_cases` (eight ids, source and expected paths as in decision 10) and the test `unread_touch_cases_get_the_expected_paths` that asserts unique ids and calls `athena_core::reading::unread_touches`. Do not edit INPUT_FORMS. Run `cargo test --locked -p athena-core --test refusal_corpus` and cite only what it prints.",
+    "plan.rs, improvement turn: add `stale: BTreeSet<String>` to `Improvement` (doc: improvement requests that take no guaranteed turn and keep their own place in the order); define `improving` as `items.contains && !stale.contains` and use it at plan.rs:902, 908, 942 and 958. Add pure tests, including `old_self_filed_items_do_not_take_most_improvement_turns` (stale items take no turn, they stay in the order, a recurring cause is promoted and eligible, all-stale equals `build_capped`). Keep the existing `improvement_turn_*` tests unchanged.",
+    "plan.rs, order and frontier: make `unmet_dependency` `pub`; add `place_unread(&mut Plan, &[PlanEntry], &BTreeSet<String>)` (tier end, after ordered dependencies, before the first ordered dependent, singleton group so groups flatten to the order; an item whose dependency is refused or held stays refused) with `place_unread_*` tests; add `OriginKind`, `Origin`, `FrontierFacts` (origins and owed-since text, both maps by id, `Default`), `FrontierState`, `FrontierItem` and `Frontier` (Serialize, Default) with `Frontier::build(entries, plan, history, facts, unread)` and `frontier_*` unit tests for the states, blocker ids and reasons (including 'its open retry R'), direct unlocks with the downstream count, and origins.",
+    "steward.rs: add `HELD_STALE_DAYS = 14`; `stale_holds(records, now) -> Vec<StaleAction>` per decision 2 (history from `reading::job_history` with `scope_guard::deemed_impossible_jobs` mapped to Failed; open requests on `DRAINED_CHANNELS` not on hold; declared deps from `reading::dependency_ids_in`; chain by `retry_of`; open chain job; no-run close states Dropped, Declined, Abandoned, Closed; failure count against `scope_guard::GIVE_UP_ATTEMPTS`; the wait counted from the latest of `received_at`, the newest failed `Outcome.at` and the newest no-run close `Outcome.at`; transitive dependents). Add `stale_improvements(records, &Improvement, now)` (reusing `hestia::SPEC_LINE`); `request_origins(records)` with the five record-link rules of decision 6 in order (Spec line; cited introspection id via `records.introspections`; `reading::retried_job`; steward channel with `reading::job_ids_in`; `cli` is Person), bounded to 5 hops with a visited set; and `frontier_facts(records, ids, now)` adding the owed-read text (`reading::refusal_rung` is Diagnose; newest reader `Invocation.ended_at`, else `received_at`; date from `Timestamp` display, days from `as_second`). Pure unit tests named `stale_holds_*` and `frontier_*` on `Records` built like the existing steward.rs tests, including a person-closed retry that is not re-queued.",
+    "hestia.rs: change line 1161 to `pub(crate) const SPEC_LINE`. Nothing else in hestia.rs changes.",
+    "drain.rs, settle and improvement: add the defaulted `Steps::frontier_facts` (empty, like `improvement` at 842) and `RealSteps::frontier_facts`; make `RealSteps::improvement` (5597) set `stale` from `steward::stale_improvements(&records, &improvement, athena_core::now())`; in `prepare` set `st.improving` to the non-stale items (3015); add `RealSteps::settle_stale(&self, now: Timestamp) -> Vec<String>` applying `stale_holds` (`queue_retry` for `RetryDependency`; `close_with(id, why, false, ui)` for `CloseDependent`, ignoring 'already closed'; notes per the exit table) and call it from `RealSteps::settle` after `settle_lines`.",
+    "drain.rs, prepare and dispatch: before the read loop (2870) compute `owed = steps.diagnose_owed(ids)` and iterate owed items first (stable, oldest first inside each group). After `build_improving` and before `plan.refused.extend(forced)` (3041) compute the unread set (refused with non-empty `missing`, not in `forced`, not in `carry.prepared`, not on hold, item not read), call `place_unread`, and store `unread` (id to 'not read yet' or 'owes a diagnosed read') in `State` (update the literal at 3265). At drain.rs:3138 and 3937 pass `tried` joined with the keys of `unread` to `batches_for`; in `sweep` log each unread item once as 'needs reading: <why>; the run ended before it could be read'. Add `frontier: Frontier` to `PlanReport` and fill it in `plan()` from `view.plan`, the plan, `steps.job_history()`, `steps.frontier_facts(ids)` and `st.unread`. Add the read-ahead unit test beside drain.rs:8648.",
+    "display.rs: add `pub fn frontier(f: &Frontier) -> String` with sections for ready, needs reading (with its reason and the owed-read age), blocked (each blocker id and why) and flagged items. Each line shows id, title, origin and 'unlocks <ids> (+N downstream)'. Add a unit test named `the_frontier_text_...`, and give the existing `PlanReport` literals `frontier: Default::default()`. Avoid the words 'awaiting diagnosis', 'not built yet' and 'will not retry it'.",
+    "main.rs: add `Command::Frontier { budget, json }` (the same `--budget` argument as `Command::Plan`), its help text, the dispatch arm in `run`, and a handler `frontier_command` that opens as `commands::plan` does (commands.rs:499-505), runs `drain::plan` and prints `display::frontier` or the JSON frontier. Leave commands.rs alone.",
+    "tests/drain.rs: add `prose_words_never_become_touched_paths_or_dependencies`, `the_frontier_lists_ready_blocked_unlocks_and_origin`, `the_frontier_origin_follows_record_links_not_the_channel` (with a new `seed_cause_about` helper beside `seed_repeated_cause`), `athena_frontier_prints_ready_blocked_and_unlocks`, `stale_holds_retry_a_rejected_dependency_at_once`, `stale_holds_do_not_requeue_a_retry_a_person_closed`, `stale_holds_close_dependents_after_the_limit_when_no_retry_is_possible`, `stale_holds_take_no_action_on_an_unmerged_verified_job`, `stale_holds_close_the_dependents_of_a_set_aside_request`, `a_request_owing_a_diagnosed_read_is_read_first`, `a_new_unread_request_is_in_the_order_and_the_frontier_before_it_is_read`, `an_unread_request_in_the_order_is_not_dispatched_before_prepare_reads_it`, `old_self_filed_items_do_not_take_most_improvement_turns`, and a `Stub.frontier_facts` override. For the clock use `athena_core::now()` plus `jiff::SignedDuration` (athena-cli depends on jiff, Cargo.toml:24).",
+    "Run `cargo test --locked` and fix every failing existing test by declaring `Files:` in its fixture, not by weakening the rule; note which tests changed. Check `tests/focus.rs`, the drain.rs unit tests and `no_stale_wording_remains_in_the_files_that_state_the_hold`.",
+    "docs/decisions.md: append D213 after the last entry with Decision, Alternatives, Tradeoff, Reversal cost, the exit table of decision 7 and a Provenance bullet (stated: the owner's request after seeing the plan on 19 December and the relay note; inferred: the 14-day limit and the stale rule; assumption: `cli` with no Athena link means a person). State plainly that criterion 4 is met by read-first ordering, the third-refusal close and the dependents' close, not by a timer on a request owed a diagnosed read, and why. Do not edit any earlier entry or any file under records/.",
+    "CHANGELOG.md: add an Unreleased entry. Then run `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, and confirm with `git diff --stat` that setup.sh, athena.toml, defaults.toml and .github/workflows/ are untouched."
+  ],
+  "risks": [
+    {
+      "risk": "Taking touched paths only from `Files:` leaves owner prose that names paths with no rung until it is read, so `prepare` makes more reads, and read-ahead no longer starts such an item beside a running job. Reading cost rises; the amount is not measured (the live records are not in the snapshot).",
+      "mitigation": "The change is intended and tested by the read-ahead unit test and `prose_words_never_become_touched_paths_or_dependencies`. Reads stay within the drain's budget and job limit (drain.rs:2894-2903). An item that cannot be read for lack of room is ordered and shown as 'needs reading', not hidden."
+    },
+    {
+      "risk": "The retry the rule queues costs money for each retried chain.",
+      "mitigation": "At most one retry per chain is open at a time; a further one is queued only after the last ran and failed; at most 3 come from this rule (the chain's failures stay below 4); and none is queued after anyone closes a retry without running it (decision 2 (b), test `stale_holds_do_not_requeue_a_retry_a_person_closed`). A retry is read and run only inside the drain's budget and job limits. A paused line or the kill switch makes `queue_retry` refuse, and the rule leaves a note."
+    },
+    {
+      "risk": "The rule closes requests a person may still want (a dependent of an old failed step).",
+      "mitigation": "A dependent is closed only when no retry is wanted (4 failures, deemed impossible, or a retry closed without running) and the wait has lasted 14 days from the latest of those events. The reason names the dependency and says to ask again; the close appends an outcome and edits nothing."
+    },
+    {
+      "risk": "A retry that the reader declined stays open and waits for a person, so its dependent has no timer exit while it stays declined.",
+      "mitigation": "This matches the ladder (`open_retry` includes Declined, scope_guard.rs:1302-1308). The frontier names the declined retry as the blocker, and a person's `athena close` of it starts the 14-day close. D213 names it."
+    },
+    {
+      "risk": "Existing tests that queue prose requests with path words and expect grouping or a rung from them will fail (reading.rs:3263-3313 is one; others are not enumerated).",
+      "mitigation": "`cargo test --locked` on the final tree finds them; the producer adds a `Files:` line to each such fixture instead of weakening the rule, and says which tests changed."
+    },
+    {
+      "risk": "A drain whose only remaining items are unread ones it could not read now ends with them listed as 'needs reading' instead of dispatching them.",
+      "mitigation": "This is the intended behavior (decision 4): the reason it could not read them (budget, job limit, stop) is also the reason it could not run them, and `prepare` runs before every wave so an item is read as soon as room appears. The new dispatch-skip test covers both the no-room and the room case."
+    },
+    {
+      "risk": "Origin by record link may label a request 'Athena' or 'person (cli)' wrongly when the link is not in the text (for example a root-cause request with no introspection id).",
+      "mitigation": "The rules are exact record links (decision 6), covered by the real-records origin test; a request with no link is shown as 'person (cli)' and D213 states the assumption. The view makes no claim that a request is from Sri."
+    },
+    {
+      "risk": "A verified job whose pull request the host has not merged still has no exit from this rule.",
+      "mitigation": "The rule acts only on dependencies `job_history` reports Failed; the frontier shows such an item as blocked; a fixture asserts no action. D213 names it as not handled."
+    },
+    {
+      "risk": "New fields break struct literals (`PlanReport` in display.rs tests, `State` at drain.rs:3265).",
+      "mitigation": "`Improvement` is built with `..Default` everywhere found (plan.rs:2050, hestia.rs:1002); the `PlanReport` and `State` literals are in files this plan edits; `cargo clippy --all-targets` finds any other."
+    },
+    {
+      "risk": "Five files outside the brief's list change (topics.rs, reading.rs tests, plan.rs, hestia.rs one word, refusal_corpus.rs), which the findings call a wider scope.",
+      "mitigation": "Decision 9 gives the reason for each with file:line and shows the listed-files-only alternative fails; none is a governance file. The critic can check each reason against the cited lines."
+    },
+    {
+      "risk": "Most of the 223 live requests cannot be checked here (records/ is absent), so how many items the first drain closes or retries is unknown.",
+      "mitigation": "No count is claimed; behavior is shown on fixtures whose records are written by the real queue, `queue_retry` and `close_with` paths."
+    },
+    {
+      "risk": "Filtered `cargo test --locked <name>` commands compile the whole workspace, and a filter that matches no test passes silently.",
+      "mitigation": "Each filter in the demonstrations is a full test name or a prefix the plan fixes (`frontier`, `stale_holds`, `unread_touch`, `place_unread`), and steps 2-12 name the tests to match; criterion 9 runs the full suite."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "touched paths of an unread request (`plan_entry` unread branch, topics.rs:412)",
+      "dependent": "crates/athena-core/src/plan.rs `grouping_paths`/`shared_path`/`disjoint` (552-577); crates/athena-cli/src/drain.rs `vet` (2695-2720), `stale_paths` (1238), the `sweep` clash note (3141-3145); topics.rs:431-436 (open question) and `infer_rung` (topics.rs:415-416)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test drain prose_words_never_become_touched_paths_or_dependencies; plan.rs `two_items_naming_the_same_path_are_in_different_groups_and_disjoint_ones_share_one` and `an_item_that_names_no_path_is_never_grouped_and_a_loop_is_not_scheduled` build entries directly and are unaffected.",
+      "reason": null
+    },
+    {
+      "name": "read-ahead of unread requests",
+      "dependent": "crates/athena-cli/src/drain.rs `pick_ahead` (3622-3653), the copied `paths_disjoint` (1230) and `st.touches` set from `entry.touches` (3932)",
+      "kind": "code",
+      "test": "New drain.rs unit test beside `read_ahead_skips_an_item_that_shares_paths_with_a_job_in_flight` (8648): an item with empty `touches` is not read ahead beside a job in flight and one with a disjoint `Files:` path is. This is intended: drain.rs:3620-3621 already says an item whose paths are unknown is not read ahead beside a job in flight, and `stale_paths` (drain.rs:1235-1237) treats an unknown scope as stale on any landing. The size of the effect is not measured.",
+      "reason": null
+    },
+    {
+      "name": "tests that assert prose-derived touches",
+      "dependent": "crates/athena-core/src/reading.rs tests at 3263-3313 (`touches == [\"crates/cli/src/main.rs\"]`, rung 'inferred from the path') and the other `plan_entry` callers in reading.rs tests (found by grep)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core reading::; the producer changes fixtures that rely on prose paths to declare a `Files:` line (the rule is not weakened) and adds a case that prose alone gives empty touches and no rung.",
+      "reason": null
+    },
+    {
+      "name": "`looks_like_path` and `request_text_touches`",
+      "dependent": "crates/athena-core/src/steward.rs:813, 835, 871, 1037; crates/athena-core/src/hestia.rs:1807; crates/athena-core/src/code_health.rs:1620",
+      "kind": "code",
+      "test": null,
+      "reason": "Both functions are unchanged; `unread_touches` only calls `request_text_touches` on a `Files:` line. `steward_requests_from_every_writer_pass_the_plan_parse` (steward.rs:1874) and the hestia and code_health tests that assert `Files:` text keep passing."
+    },
+    {
+      "name": "request parse: acceptance bullets, cited jobs, dependencies",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs `corpus_cases_get_the_expected_outcome` (3168), parser_cases (2203), request_citing_cases (2277)",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-core --test refusal_corpus: acceptance parsing, `dependency_ids_in` and the retry link are not changed; the new table `unread_touch_cases` is separate and leaves INPUT_FORMS (77 entries) alone.",
+      "reason": null
+    },
+    {
+      "name": "request format for dependencies",
+      "dependent": "docs/system-facts.md 'Request format' (dependencies are job ids written in the text; acceptance as bullets; a Priority line)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Dependencies still come only from `Depends on` lines and the retry link (topics.rs:25-60), so the fact stays true. The fact says nothing about touched paths, so no word of it changes."
+    },
+    {
+      "name": "plan order, groups and refused after `place_unread`",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::prepare` (2798), `sweep` (3112), `batches_for` (3795), `display::plan` (display.rs:700) and crates/athena-cli/tests/focus.rs:158-202 (`plan_text`, order slices)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli: drain.rs unit test `batches_for_flattened_equal_the_plan_order_and_tried_removes_only_that_item` (its two calls at drain.rs:6040 and 6051 keep the signature); the tests/focus.rs plan tests, whose requests have no path words and are read or complete, so they are not unread and keep their order; the new unread tests assert the groups flatten to the order and the item is not in `refused`.",
+      "reason": null
+    },
+    {
+      "name": "dispatch of ordered items (`batches_for` callers)",
+      "dependent": "crates/athena-cli/src/drain.rs:3138 (`sweep`), drain.rs:3937 (wave loop), drain.rs:3960 (`tried`), drain.rs:3974 (`prepare` before each wave), and `run_job` (drain.rs:1911-1975)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test drain an_unread_request_in_the_order_is_not_dispatched_before_prepare_reads_it: both callers pass `tried` joined with the keys of `State.unread`; an item not in `unread` is dispatched as before, so every existing drain test (all of whose items have complete plans or are read) keeps its behavior.",
+      "reason": null
+    },
+    {
+      "name": "`Improvement` struct and turn selection",
+      "dependent": "crates/athena-cli/src/drain.rs:3010-3023 (`prepare` builds `Improvement`), drain.rs:3057-3070 (`note_dispatch`, `st.improving`), crates/athena-core/src/hestia.rs:973-1007 (`improvement_of` uses `..Improvement::default()`), tests/drain.rs:110, 206, 466, plan.rs:2050",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core plan:: and -p athena-cli --test drain: the existing `improvement_turn_*` tests (plan.rs:2220-2581) pass unchanged because `stale` defaults to empty; `st.improving` excludes stale items so a stale item dispatched counts as ordinary work (new test).",
+      "reason": null
+    },
+    {
+      "name": "`SPEC_LINE` visibility",
+      "dependent": "crates/athena-core/src/hestia.rs:1161 `SPEC_LINE` (written at 1351, read by `open_spec_requests` at 1389-1396, used in a test at 4002)",
+      "kind": "code",
+      "test": null,
+      "reason": "Only `const` becomes `pub(crate)`; every existing use in hestia.rs is unchanged and steward.rs reuses the one definition. Covered by the hestia.rs spec-review tests in `cargo test -p athena-core`."
+    },
+    {
+      "name": "settle step behavior",
+      "dependent": "crates/athena-cli/src/drain.rs:964 `Steps::settle` default and `Drain::settle` (1821-1832, called at 3848, 3969, 3987); `Athena::settle_lines` (scope_guard.rs:1494); tests/drain.rs line_hold tests (e.g. 12039, 12137); scope_guard.rs ladder tests",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test drain and -p athena-core scope_guard: `settle_lines` is not changed; `RealSteps::settle` only adds `settle_stale` after it. Fixtures are never 14 days old, and a retry is queued only when an open request declares the failed dependency (existing ladder fixtures declare none). The ladder and `settle_stale` do not both queue a retry for one chain: the ladder runs first, and `stale_holds` does nothing while a chain job is open (decision 2 (a)). Stub steps keep the empty default.",
+      "reason": null
+    },
+    {
+      "name": "how a closed retry reads in other rules",
+      "dependent": "crates/athena-core/src/reading/retry.rs `retries_by_job` (246-268) and `job_history` (210-239); crates/athena-core/src/hestia.rs `closed_by_person` (891-901) and `addressing_request` (834-883); crates/athena-core/src/scope_guard.rs `closed_by_other` (1272-1282)",
+      "kind": "code",
+      "test": null,
+      "reason": "Read only: `stale_holds` reads the same outcome states and does not change any of these functions, so the retry-link, requeue and ladder rules behave as before. The no-run set it uses is the one `retries_by_job` uses (retry.rs:253-261) minus Stale."
+    },
+    {
+      "name": "wording of hold text",
+      "dependent": "crates/athena-cli/tests/drain.rs `no_stale_wording_remains_in_the_files_that_state_the_hold` (12165)",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-cli --test drain no_stale_wording_remains_in_the_files_that_state_the_hold: the new notes, close reasons and frontier text avoid 'awaiting diagnosis', 'not built yet' and 'will not retry it' in status.rs, scope_guard.rs, drain.rs, main.rs and tests/drain.rs.",
+      "reason": null
+    },
+    {
+      "name": "dependency hold rule",
+      "dependent": "crates/athena-core/src/plan.rs `unmet_dependency` (405) and `Plan::build_with` hold rule (719-756); `reading::job_history` (retry.rs:210); `RealSteps::job_history` (drain.rs:5566); `scope_guard::deemed_impossible_jobs` (964)",
+      "kind": "code",
+      "test": "plan.rs `a_dependency_on_a_rejected_job_with_no_landed_retry_holds_the_item_and_its_dependents` (1286) and `a_dependency_is_met_once_a_retry_of_it_landed_and_the_item_is_ordered_after_it` (1336): the rule is only made `pub`, not changed; the exit is applied by settle, and after a retry lands or a dependent is closed `build_with` gives the new result by the same code.",
+      "reason": null
+    },
+    {
+      "name": "`PlanReport` gains `frontier`",
+      "dependent": "crates/athena-cli/src/display.rs tests at about 2461-2476 and 2984 (`PlanReport` literals), `athena plan --json` consumers, `commands::plan` (commands.rs:499-512)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli: display.rs literals are updated with `frontier: Default::default()`; `--json` gains one key and loses none; commands.rs is not changed because it only prints `display::plan(&report)` or the JSON.",
+      "reason": null
+    },
+    {
+      "name": "`Steps` trait gains the defaulted `frontier_facts`",
+      "dependent": "every `Steps` implementor: `RealSteps` (drain.rs:5440-5600), the drain.rs unit-test fakes (for example drain.rs:6140, 6210, 6330, 6417, 6536, 7651, 8250, 9371, 9709) and `Stub` in tests/drain.rs (129-143)",
+      "kind": "code",
+      "test": null,
+      "reason": "The method has a default body returning an empty `FrontierFacts`, like `improvement` (drain.rs:842), so no fake needs an edit and each keeps compiling; only `Stub` gets an override for the frontier test."
+    },
+    {
+      "name": "new `athena frontier` command",
+      "dependent": "crates/athena-cli/src/main.rs `Command` enum, its help text and dispatch in `run` (about 1281-1411); any test that lists subcommands",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "A new optional command; `athena plan` and every existing command print what they printed before. No athena.toml or defaults.toml key is added, so no host setting changes. `cargo test -p athena-cli` (main.rs tests and tests/binary.rs) shows any help-text expectation that lists commands; the producer adds the command beside `plan`."
+    },
+    {
+      "name": "open-request lists",
+      "dependent": "crates/athena-core/src/steward.rs `improvement_requests` (377), `queued_work` (409), `set_aside_work` (455), `interrupted_work` (476)",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged. `stale_holds`, `stale_improvements`, `request_origins` and `frontier_facts` are new functions that read the same record fields (`Request.received_at`, `Request.text`, `Outcome.at`, `Invocation.ended_at`) and do not alter these lists."
+    },
+    {
+      "name": "record kinds",
+      "dependent": "records validation (`check_record_file`, `AnyRecord`, the round-trip test) and the gate that reads records/",
+      "kind": "rule",
+      "test": null,
+      "reason": "No new record or data file; `queue_retry` and `close_with` append the existing request and outcome records in the commit shapes the ladder already writes (scope_guard.rs:1531, 1575). The plan changes no landing, history-check or attribution classification, so no commit-shape table is needed. Nothing under records/ is edited by hand."
+    },
+    {
+      "name": "config and workflow files",
+      "dependent": "athena.toml, defaults.toml, setup.sh, .github/workflows/",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No config key is added (14 days is a constant), so these files are read as before and are not in the diff (criterion 8)."
+    },
+    {
+      "name": "status set-aside field",
+      "dependent": "crates/athena-core/src/status.rs (`JobLine.set_aside`, lines 113-118) and status job lines",
+      "kind": "code",
+      "test": null,
+      "reason": "Not changed: nothing in status.rs needs to change, and no code reads the new frontier types. A request closed by the new rule is closed and status lists it as closed; `set_aside` keeps its documented meaning (a request the drain no longer reads)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "One `cargo test` with two filters runs three tests: the new integration test in tests/drain.rs, the new unit table in reading.rs named `unread_touches_are_declared_files_only`, and the corpus test `unread_touch_cases_get_the_expected_paths`. The verifier also runs `cargo test --locked -p athena-core --test refusal_corpus` on its own to show the new table passes beside the unchanged bullet and citing cases.",
+      "command": "cargo test --locked -- prose_words_never_become_touched_paths_or_dependencies unread_touch",
+      "observes": "Through the real `athena.queue` (channel `cli`) the test queues four unread requests, each with acceptance bullets and no `Depends on` line: one mentions `https://example.org/a/b`, one `facts/framing`, one `./setup.sh`, one a prose mention of `docs/decisions.md`. A fifth declares `Files: records/jobs, crates/x/src/a.rs`. `drain::plan(&real_steps, 0.0, &Quiet)` returns entries where the four prose requests have empty `touches` and empty `depends_on`, no open question 'touched path ... does not exist', no `shared_path` between any two, and nothing held for a dependency; the fifth keeps exactly its two declared paths. The unit table covers the same forms through `unread_touches` and `plan_entry` (helper `entry_of_text`, reading.rs:3778). The corpus test shows the eight ids of decision 10.",
+      "fails_without": "On the old code `touches` for the first four is ['https://example.org/a/b'], ['facts/framing'], ['./setup.sh'] and ['docs/decisions.md'], so the empty-touches assertion fails, and the corpus cases `url-in-prose`, `slash-word-in-prose`, `dot-slash-path-in-prose` and `existing-file-mentioned-as-evidence` fail. The no-guessed-dependency half holds on old and new code (dependencies come only from `Depends on` lines and the retry link, topics.rs:25-60); the test asserts it so a regression is caught.",
+      "seam": "Production entry point `drain::plan(&dyn Steps, f64, &dyn Ui)` (drain.rs:4230) over `RealSteps::entry_of` (drain.rs:5332) into `reading::plan_entry` (topics.rs:367). Fixture: `Fixture::new()`, `real_steps(&athena, &lander)` and `athena.queue` in tests/drain.rs (the pattern of tests/focus.rs:145-168), injected as the `&dyn Steps` argument with budget 0.0 and a quiet `Ui`. The seam exists today; `unread_touches` is added by step 2; no double holds any logic."
+    },
+    {
+      "criterion": 2,
+      "method": "The filter runs every test whose name contains `frontier`: `frontier_*` unit tests in plan.rs and steward.rs, `the_frontier_text_*` in display.rs, and in tests/drain.rs `the_frontier_lists_ready_blocked_unlocks_and_origin`, `the_frontier_origin_follows_record_links_not_the_channel` and `athena_frontier_prints_ready_blocked_and_unlocks`. Names are fixed by step 12.",
+      "command": "cargo test --locked frontier",
+      "observes": "Stub fixture: A is a `cli` request; B depends on A; C depends on B; D depends on a job X that `history` shows rejected with no landed retry; G is unread. The report's `frontier` and the `display::frontier` text show: A ready, 'unlocks B (+1 downstream)', origin 'person (cli)'; B blocked on A (queued); D blocked on X ('rejected, no landed retry'); G 'needs reading' and not under ready. Real-records origin test (finding 6), every request filed through `Athena::queue`, so channel `cli`, except the steward one: a person request P; a request with the line `Spec requirement: R-7`; a root-cause request that the drain backfill queues from introspections about P's job (new helper `seed_cause_about` beside `seed_repeated_cause`, tests/drain.rs:5727, which commits introspections of two jobs; the real `athena_core` backfill queues the request as in tests/drain.rs:5794-5821); a retry of P made by `queue_retry`; and a steward-channel request (helper `queue_steward_request`, tests/drain.rs:3000) that cites P's id. `RealSteps::frontier_facts` gives: P is 'person (cli)' with person request P; the Spec request is 'requirement R-7' and not 'person (cli)'; the root-cause request is kind RootCause, 'root cause of job P', person request P; the retry has P's kind and person request and a label ending 'retry of P'; the steward request has person request P. `athena frontier` run through the binary helper (`athena_cli_run`) against the same fixture prints the same text and lists each item's unlocks.",
+      "fails_without": "No `Frontier`, `PlanReport.frontier`, `display::frontier` or `athena frontier` exists today, so the tests do not compile. A builder that only listed `plan.order` fails the blocker-id, unlock and origin assertions. An origin rule that reads the channel labels the Spec, root-cause and retry requests 'person (cli)', and the real-records test fails.",
+      "seam": "Production entry points `drain::plan` (drain.rs:4230), `display::frontier` (step 10) and the `athena frontier` command in main.rs (step 11). Fixture: `Stub` (tests/drain.rs:129-143: `plan`, `history`, `items`) with a new `frontier_facts` override that returns data only; `Frontier::build` is production code (step 5), and so is the defaulted `Steps::frontier_facts` (step 8) that the stub overrides. The real-records test uses `real_steps` (exists) and `RealSteps::frontier_facts` (step 8) over `steward::frontier_facts` (step 6); the seed helper is added by step 12."
+    },
+    {
+      "criterion": 3,
+      "method": "The filter runs the pure `stale_holds_*` tests in steward.rs and these integration tests in tests/drain.rs: `stale_holds_retry_a_rejected_dependency_at_once`, `stale_holds_do_not_requeue_a_retry_a_person_closed`, `stale_holds_close_dependents_after_the_limit_when_no_retry_is_possible` and `stale_holds_take_no_action_on_an_unmerged_verified_job`. The clock is passed as an argument.",
+      "command": "cargo test --locked stale_holds",
+      "observes": "(a) X is a job rejected once (helper `rejected_line`, tests/drain.rs near 11867) and D is queued with a line `Depends on <X>`. `settle_stale(now)` queues exactly one request 'try again on <X>' at once, with no 14-day wait; the note names X and D; a second call queues nothing more (a chain job is open). (a2, finding 7) The test then closes that retry with `athena.close` (a Dropped outcome) and calls `settle_stale` again: no new request is queued, however often it is called; at `now + 3 days` nothing is closed; at `now + 15 days` D is closed with a reason that names X and says its retry was closed, and the records tree differs only by added files. (b) X has 4 failed attempts in its chain: at `now + 3 days` nothing is closed; at `now + 15 days` D and a request E that depends on D are closed with outcome reasons starting `closed: deemed impossible` that name X, and `deemed_impossible_jobs` lists D and E. (c) X deemed impossible by the ladder: no retry is queued; D is closed after 14 days. (d) A verified job whose pull request the host has not merged: no action. The plan-level release stays covered by plan.rs tests at 1286 (`a_dependency_on_a_rejected_job_with_no_landed_retry_holds_the_item_and_its_dependents`) and 1336 (`a_dependency_is_met_once_a_retry_of_it_landed_and_the_item_is_ordered_after_it`).",
+      "fails_without": "Without the rule `settle_lines` leaves D held (plan.rs:432-436: 'depends on X, which was rejected and has no landed retry'), no retry or close record appears, and every assertion in (a)-(c) fails. A rule that counted only failed jobs would queue a second retry after the person's close, so (a2) fails.",
+      "seam": "Production entry point `RealSteps::settle_stale(&self, now: Timestamp)` (step 8; `RealSteps::settle`, drain.rs:5580, calls it with `athena_core::now()` after `settle_lines`), over real records written by the real `queue`, `queue_retry`, `close` and `close_with` paths. Fixture: `Fixture`, `rejected_line` and `real_steps`, all existing in tests/drain.rs; the clock is a plain argument (jiff is a dependency of athena-cli, Cargo.toml:24), so no double holds the rule. The pure rule `steward::stale_holds(records, now)` is added by step 6."
+    },
+    {
+      "criterion": 4,
+      "method": "Two integration tests in tests/drain.rs on real records, using the refused-read ladder fixture (tests/drain.rs:4869-5002; `a_request_refused_by_one_rule_gets_one_seeded_read_then_a_recorded_close`, 4898). The change description and D213 say criterion 4 is met by read-first ordering, the existing third-refusal close and the 14-day close of dependents, not by a timer on a request that has not had its promised read.",
+      "command": "cargo test --locked -- a_request_owing_a_diagnosed_read_is_read_first stale_holds_close_the_dependents_of_a_set_aside_request",
+      "observes": "(i) Two unread requests that need reading: an older plain one and a newer one that two reads have already refused by one rule. With room for one read, `drain::plan` reads the newer one first (the recording reader's call log shows its id first); its third refusal is closed by `settle_lines` as deemed impossible with the rule and text in the reason. Before the read the frontier line says 'owes a diagnosed read since <date> (N days)'; `steward::frontier_facts(&records, ids, now + 20 days)` gives '(20 days)'. A request with one refusal gets no priority. (ii) A request R refused three times is closed by `settle_lines`; D depends on R. `settle_stale` at `now + 3 days` closes nothing; at `now + 15 days` it closes D with a reason that names R. Before the rule the plan listed D as held on R with no exit.",
+      "fails_without": "Without the read-first rule the older request is read first and the owed read waits behind it, so the call-log assertion fails. Without `stale_holds`, D stays refused with 'depends on R, which was deemed impossible and has no landed retry' at any date.",
+      "seam": "Production entry points `drain::plan` over `Drain::prepare` (drain.rs:2798; the read-first change is step 9) and `RealSteps::settle_stale` (step 8). Fixture: the refused-read fixture and fake reader scripts in tests/drain.rs (exist), `real_steps`, and the call-recording reader `reader_by_call_recording` (tests/drain.rs:4793). The clock is an argument."
+    },
+    {
+      "criterion": 5,
+      "method": "Stub-based drain tests in tests/drain.rs and pure `place_unread_*` tests in plan.rs.",
+      "command": "cargo test --locked -- a_new_unread_request_is_in_the_order_and_the_frontier_before_it_is_read an_unread_request_in_the_order_is_not_dispatched_before_prepare_reads_it place_unread",
+      "observes": "`Stub` with `items: [old, new]`, `plan: [planned(old, ...), vague(new)]` (helpers `planned`, tests/drain.rs:401, and `vague`, near 647) and `drain::plan(&stub, 0.0, &Quiet)`. The stub log has no `read` line. `report.plan.order` holds `new` at the end of its priority tier and `refused` does not hold it; the groups flatten to the order. `display::frontier` lists `new` under 'needs reading', not 'ready'. A second case with `new` at High puts it before the Normal items. A third case: a read made in the same pass that is refused stays in `refused` and is not in the order. Finding 8: `drain::drain` with budget 0.0 and the same stub dispatches `old` and never `new` (no `run` or `read` of `new` in the stub log), and the end report names `new` as 'needs reading'; with room for a read, `prepare` reads `new` once, re-checks its plan entry, and only then does it run; if the read leaves its plan incomplete, it is refused and never dispatched. tests/focus.rs:158-202 is re-run by the full suite (criterion 9) to show real-records plans keep their order.",
+      "fails_without": "On the old code `Plan::build_with` refuses the incomplete entry (plan.rs:696-717) and `new` is missing from `order`. Without the dispatch skip, `new` would be dispatched by the wave loop with no post-read plan check.",
+      "seam": "Production entry points `drain::plan` and `drain::drain` over `Drain::prepare`, `plan::place_unread` and `batches_for` (steps 5 and 9). Fixture: `Stub` (exists; its `read` logs and returns a canned `Read`), with the budget injected as the argument. The ordering and skip logic is production code, not in the stub."
+    },
+    {
+      "criterion": 6,
+      "method": "The filter matches two tests of the same name: a pure one in plan.rs and a real-records one in tests/drain.rs.",
+      "command": "cargo test --locked old_self_filed_items_do_not_take_most_improvement_turns",
+      "observes": "Real records: 8 requests holding a `Spec requirement: R-n` line and 2 fresh steward-channel requests (`queue_steward_request`, tests/drain.rs:3000), plus 8 ordinary `cli` requests with `Files:` lines. `hestia::improvement_of(&records)` gives the items; `steward::stale_improvements(&records, &improvement, now + 20 days)` gives `stale`; the entries come from `RealSteps::queue()`. `Plan::build_improving` gives `turns`: none of the 8 Spec items is a turn and the two fresh steward items are; the ordinary requests keep their order; the Spec items remain in `order`. The same call with `stale` left empty shows the Spec items taking more than half of `turns`, so the contrast is in the test. With only stale items the plan equals `Plan::build_capped`. The pure test adds a recurring cause (3 jobs) that stays eligible and is promoted.",
+      "fails_without": "With the old selection (plan.rs:964) the oldest Spec items take every reserved turn, so 'no Spec item is a turn' fails.",
+      "seam": "Production entry point `Plan::build_improving` (plan.rs:895), reached by `Drain::prepare` (drain.rs:3010-3023) and `RealSteps::improvement` (drain.rs:5597). Fixture: real records from `Fixture`, `hestia::improvement_of` (exists) and `steward::stale_improvements` (step 6; the clock is an argument). No double decides the rule; `Improvement` is built with `..Default` elsewhere (plan.rs:2050, hestia.rs:1002), so the new field is safe."
+    },
+    {
+      "criterion": 7,
+      "method": "Read the diff of the decisions file and check that no path under records/ appears in `git status`.",
+      "command": "git diff -- docs/decisions.md",
+      "observes": "Additions only after the last entry: a new heading D213 (D212 at docs/decisions.md:6733 is the last) with Decision, Alternatives, Tradeoff, Reversal cost and a Provenance bullet. The bullet names the dependency rule (declared `Depends on` lines and `Files:` lines only, nothing from prose), the hold rule (retry at the next settle, no second retry once one is closed without running, close after 14 days when no retry is wanted, owed diagnosed reads first and why that and not a timer meets criterion 4), and the frontier rule (ready, needs reading, blocked on, unlocks, origin by record link; `cli` with no Athena link means 'a person', not Sri by name). It says which parts come from the request (stated), which are inferred (the 14 days, the stale rule) and which are assumed. No removed line of an existing entry and no path under records/ in the diff.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "Read the diff stat for the four governance paths, then read the CHANGELOG.md hunk.",
+      "command": "git diff --stat",
+      "observes": "No line for setup.sh, athena.toml, defaults.toml or any path under .github/workflows/. CHANGELOG.md has a new bullet under Unreleased that names the root causes (prose words taken as paths, no exit for held items, unread requests absent from the order, oldest-first improvement turns, origin shown by channel) and the `athena frontier` view.",
+      "fails_without": null
+    },
+    {
+      "criterion": 9,
+      "method": "The verifier runs three whole commands on the final tree, one after another: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Each must exit 0.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0. `cargo test --locked` runs every test added by steps 2-12 and every existing test, including tests/drain.rs, tests/focus.rs, tests/binary.rs, plan.rs, steward.rs, display.rs, reading.rs, the drain.rs unit tests and `refusal_corpus`. The new drain.rs unit test beside `read_ahead_skips_an_item_that_shares_paths_with_a_job_in_flight` (drain.rs:8648) shows an item with no declared paths is not read ahead beside a job in flight and one with a disjoint `Files:` path is. The tests whose fixtures changed because of the new touched-path rule (reading.rs:3263-3313 and any the run finds) pass with a `Files:` line, not a weakened rule.",
+      "fails_without": "A missing field in a struct literal (`PlanReport.frontier`, `Improvement.stale`, `State.unread`) is a compile error. An existing expectation that relied on prose-derived touches fails the test run. Unformatted code fails `cargo fmt --check`, and an unused item fails clippy with `-D warnings`.",
+      "seam": "Production entry points: the three commands Athena runs as checks (cargo fmt, cargo clippy, cargo test) over the final working tree. Fixture: the whole existing suite plus the tests added by steps 2-12, with real records written into temporary directories by the existing `Fixture`; no double. The seam exists today; the new tests it runs are added by steps 2-12 and run by step 16."
+    }
+  ],
+  "open_questions": [
+    "User: is 14 days the right time before a dependent of a failed, deemed-impossible or person-closed step is closed? It is the constant `HELD_STALE_DAYS` in steward.rs; a longer limit leaves the October items held longer. The retry itself is queued at once and has no limit.",
+    "User: the records say only that a request came through `cli`, not who filed it, so the frontier says 'person (cli)' for a request with no Athena link and cannot say 'from Sri'. Should `athena ask` take a name (for example a `Requested by:` line) so the frontier can name Sri? This plan does not add one."
+  ],
+  "producer_section_sha256": "3d2ee0f044478d16c2c19b330ff9597e12ee07c05ddd7a86252e553ca521efba"
+}
