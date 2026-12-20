@@ -6791,3 +6791,29 @@ should replace those estimates with its figures.
   `reading.rs`, `steward.rs`, `status.rs`, `drain.rs`. Ran: `cargo test -p athena-core`, `cargo test -p athena-cli
   --test drain`. Not measured: how often a request reaches the limit on real records; the figures 4 and 3 are
   estimates.
+
+## D213 · Briefs say that only a tracked, resumable run survives a container reclaim; automatic relaunch is a follow-up
+
+- **Status:** accepted and built (information only). Files: `docs/system-facts.md`,
+  `crates/athena-context/src/briefs.rs`.
+- **Case:** Introspections record a container restart killing a drain or job that the person running Athena had
+  started, detached or not (failure class `untracked-long-run-killed-by-container-reclaim`). Job
+  20261219-161322-c6r8 wrote a fact that listed a reclaimable container beside `--foreground` and advised starting
+  without it, so a reader would think detaching survives a reclaim; it also blamed the planners for the runs. Both
+  were wrong: a detached process dies with the container, and no plan started those runs.
+- **Decision:** `docs/system-facts.md` gains a fact: long runs go through tracked commands (`athena go`, `ask --yes`,
+  `retry --yes`, `drain`); `ask` and `retry` detach only with `--yes`; a detached worker does NOT survive a reclaim;
+  after a reclaim the run is resumed by `athena retry <job>` or `athena drain` again. No refusal or admission rule.
+  The test `the_briefs_say_a_detached_worker_does_not_survive_a_container_reclaim` fails when the bullet is removed.
+- **Alternatives:** (a) Refuse plans that start untracked long runs: rejected, the plans did not cause the runs.
+  (b) Build automatic relaunch now (a session-start or container-start check that runs `athena drain-status` and
+  starts the drain again, using the pid file and resume): not built here; it is the follow-up and the real fix for
+  the gap.
+- **Tradeoff:** Agents are told the truth, but nothing recovers a killed drain until someone runs `athena drain`
+  again.
+- **Reversal cost:** Delete the bullet, its marker and the test.
+- **Provenance:** Request: "try again on 20261219-161322-c6r8". Accepted reading: a true fact grounded in the
+  recorded cause, with a test and this decision. Read: `drain_notice` in `crates/athena-cli/src/display.rs`, the
+  help of `go` and `drain` in `crates/athena-cli/src/main.rs`, and the introspections of the container restarts
+  (dzy9 and yd4n say detached processes still die). Ran: `cargo test -p athena-context`. Not measured: how often a
+  reclaim kills a run.

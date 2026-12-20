@@ -56,6 +56,14 @@ whole. Each fact names its source. Where the source is a request and not code, t
   reuses it. Before replacing the early head, `land` waits (every 20 seconds, up to 10 minutes) for the early
   commit's CI run, to reuse its pass. Source: `crates/athena-core/src/gh.rs`
   (`early_run_wait`); `CHANGELOG.md` (Unreleased); `crates/athena-core/src/run_pin_tests.rs`.
+- **Long runs and container reclaim.** A long run must go through Athena's tracked commands (`athena go`,
+  `ask --yes`, `retry --yes`, `drain`), not a time-limited or launcher-bound background command. `ask` and `retry`
+  detach only with `--yes`. A detached worker does NOT survive a container reclaim or restart: a restart kills a
+  drain or job, detached or not, and nothing relaunches it. After a reclaim the run is resumed by running
+  `athena retry <job>` or `athena drain` again; `athena status` and `athena drain-status` list the interrupted
+  jobs. The recorded cause is an untracked long run killed by a container reclaim. Automatic relaunch is not
+  built. Source: `drain_notice` in `crates/athena-cli/src/display.rs`; `crates/athena-cli/src/main.rs`
+  (help text of `go` and `drain`); `docs/decisions.md` D213.
 - **Crate reach.** A test reaches its crate's library, `deps` and `dev` crates; no cycles. Only
   `cli` has a binary; `xtask` has no library target: test it in `xtask/tests/` or unit tests in `xtask/src/`.
   Names drop `athena-`; `dev` omits `deps`. Source: `Cargo.toml`, `crates/*/Cargo.toml`, `xtask/Cargo.toml`.

@@ -1,0 +1,132 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-070243-0nmx",
+  "round": 1,
+  "at": "2026-12-19T22:20:57.672946178Z",
+  "invocation_seq": 8,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/topics.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/topics.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/plan.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/plan.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/hestia.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/hestia.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/scope_guard.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/scope_guard.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/commands.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/commands.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/tests/refusal_corpus.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/tests/refusal_corpus.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The guessed_path filter is a blocklist guess. It drops files that steward requests declare, and it keeps prose mentions that have an extension.",
+      "evidence": "Rule: a slash word whose last part has no '.' and no trailing '/' is a guess. Athena's own steward writer declares `Files: records/jobs` (steward.rs:1881, the 'bare follow-up' writer in steward_requests_from_every_writer_pass_the_plan_parse; also steward.rs:2345), and StewardRequest validation accepts it (steward.rs:813, 835). The filter would drop that declared file. Meanwhile a request saying 'see docs/decisions.md' as evidence still gets it as a touched path. The plan rejects normalizing './setup.sh' because 'a mention of a file is not a statement that the request changes it', but the filter applies that principle only to words with no extension. Steward and Hestia requests already carry a declared `Files:` line, and hestia.rs:1807 already reads `files_line.unwrap_or(text)`. Fix: Take an unread request's touched paths from what it declares, as dependencies already work: use its `Files:` line when it has one. When it has none (owner prose), keep no prose words, or only those that are not URLs and exist at the base commit. Add `records/jobs` and a `Files:`-line request to the criterion 1 control cases, and a prose mention of `docs/decisions.md` that must not become a touched path.",
+      "location": "Decision 1 / Step 2 (guessed_path in plan_entry), crates/athena-core/src/reading/topics.rs:409-413",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents list leaves out the read-ahead, which also reads an unread item's touched paths.",
+      "evidence": "drain.rs:3932 copies `entry.touches` into `st.touches`. `pick_ahead` (drain.rs:3622-3623) uses it, and its doc says 'an item whose paths are unknown is not read ahead beside a job in flight'. Emptying the touched paths of unread requests changes what is read ahead. The list names grouping, vet/stale_paths, sweep and open questions, but not pick_ahead. No test is named for it. Fix: Add drain.rs pick_ahead/st.touches as a dependent. Add a test showing that a request whose prose paths were filtered out is still handled by read-ahead as intended, or state the change on purpose and test it.",
+      "location": "Dependents: 'unread request touched paths'",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The 'Owner' kind ranks owner requests inside the improvement set, which normally holds none. So when ordinary owner requests are ready, the turn rule never gives way to them.",
+      "evidence": "Improvement.items holds only Athena's own requests: steward-channel requests (steward.rs:377-389), repeated-cause, throughput and Spec requests (hestia.rs:956-1006). A cli request is in it only if it cites a cause or holds a `Spec requirement:` line. The criterion 6 fixture puts '2 Owner (channel cli) improvement items' into Improvement.items, a setup production rarely builds. Under the plan's rule, when only stale Spec or RepeatedCause items are improvement items, they still take every reserved third turn ahead of ready owner requests in the order (plan.rs:954-973). Criterion 6 asks for the opposite 'when newer or owner requests are ready'. Fix: Change the rule so stale Spec and RepeatedCause items do not take the reserved slot while ordinary owner requests are ready. Either skip the turn and leave the place to the order, or cap their share. Demonstrate it with ordinary cli-channel requests and an Improvement built by the real `improvement_of_at` over records, not hand-placed Owner ids.",
+      "location": "Decision 5 / Step 5 / Criterion 6 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The stale-unreadable rule closes requests that are still owed their diagnosed read. The trigger is calendar time since the last read, which mostly measures how long Athena went without reading, and the close calls them 'deemed impossible'.",
+      "evidence": "refusal_rung gives Diagnose after two refusals (reading.rs:1699-1704). The drain then owes one seeded read (`diagnose_owed`, drain.rs:977-983, 2512-2516). Only the third refusal makes a request impossible, and Impossible requests are already closed by set_aside_work at settle (scope_guard.rs:1519-1521), so the rule's Impossible branch is redundant. Under the new rule, after any 14 days with no drain, budget or room, every two-refusal request, Sri's included, is closed as 'deemed impossible' without the read the ladder promises. Fix: Make the owed diagnosed read happen: read Diagnose-rung items first in prepare's read loop, show them in the frontier as 'owes a diagnosed read', and let the existing third-refusal close finish them. If a timer is kept, count drains that had room to read, not calendar days, and do not call the result 'deemed impossible' before the third refusal.",
+      "location": "Decision 3 / Step 6 (stale_unreadable)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The frontier's origin ties an item to Sri only through a cited cli job id. That misses the record link that most Athena-filed items carry.",
+      "evidence": "The relay note counts 44 'Give requirement X a mechanism' items. These are Spec requests that hold `Spec requirement: <id>` (hestia.rs:965, 1161), a requirement id from the owner's specification, and they usually cite no cli job. Under request_origins they would show 'from Athena' with no tie, although Sri asked for each item tied to what Sri asked for. Criterion 2's fixture would pass without covering this case. Fix: Origin should also follow the Spec requirement line (show the requirement id and its source) and the repeated cause's cited jobs. Add one Spec item to the criterion 2 real-records test and assert its origin names the requirement.",
+      "location": "Decision 6 / Step 3 (request_origins), Criterion 2",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Every cli-channel request is labelled 'from owner', but the person running Athena also files on cli.",
+      "evidence": "Request records have only job, text, received_at and channel (athena-data records.rs:434-439). The relay note says only about 8 requests come from Sri. Fix: Label cli requests 'from a person (cli)' and avoid claiming owner authorship, or state the assumption in D213.",
+      "location": "Decision 6, origin = channel `cli`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "An unread, incomplete item is called 'ready', although the plan's own approach lists a separate needs-reading state.",
+      "evidence": "The approach lists 'ready / blocked-on / needs-reading', but step 4 and criterion 5 classify an unread incomplete item as ready. Its plan is incomplete until it is read (plan.rs:697-716 refuses it today). Fix: Show such items as 'needs reading' (in the order, not yet ready) and assert that in criterion 5.",
+      "location": "Step 4 / Criterion 5 ('lists new as ready and not read yet')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Newest-first is taken from position in `entries`, which is not an age.",
+      "evidence": "The entries order comes from the queue view and any re-sorting (drain.rs:2820-2824). The age is available directly as Request.received_at and the job id's date prefix. Fix: Rank by received_at, or by job id, within a kind.",
+      "location": "Decision 5 ('newest first by position in entries')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The added corpus case checks only the acceptance bullet count, so it does not show criterion 1.",
+      "evidence": "parser_cases pin Accept and bullet counts. Touched paths are not checked there, and the filter lives in plan_entry, not the parser. Fix: Drop the corpus case, or assert touched paths in a unit test that calls plan_entry (reading.rs entry_of_text), as step 2 already plans.",
+      "location": "Criterion 1 demonstration (refusal_corpus case)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/tests/focus.rs also runs drain::plan over real records and asserts plan.order.",
+      "evidence": "tests/focus.rs:158-167 (plan_text) and 186-202 assert order slices. The guessed_path filter and place_unread can change that order. The entry's `cargo test -p athena-cli` covers it, but the list does not name it. Fix: Name tests/focus.rs among the readers.",
+      "location": "Dependents: 'plan order/groups/refused after place_unread'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Waiting 14 days before queuing a retry for a dependency that already blocks a dependent is an arbitrary delay.",
+      "evidence": "A single rejection is never retried by the ladder (HOLD_ATTEMPTS = 2, scope_guard.rs:89, 1467). Once a dependent waits on a failed dependency with no retry, the wait has no purpose. The attempt bound already comes from GIVE_UP_ATTEMPTS. Fix: Queue the retry at the next settle once a dependent is held, and keep the time limit only for closing the dependent.",
+      "location": "Decision 2 (HELD_STALE_DAYS for failed dependencies)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the plan's claims against the snapshot; I did not build or run anything. The plan's premises check out: dependencies already come only from declared links (topics.rs:376), and the touched-path guessing is in the unread branch of plan_entry (topics.rs:409-413). The settle step leaves closed failed lines alone (scope_guard.rs:1460-1477), so dependents of an old rejected step are held with no exit. The turn picker takes the first ready improvement item (plan.rs:964). The overall structure is good: no parallel planner, the hold rules run in settle, and the frontier is a pure builder. Five design problems need fixing first. (1) The guessed_path filter is a blocklist that drops files steward requests declare, such as `records/jobs`, while keeping prose mentions with an extension; touched paths should come from the declared `Files:` line. (2) The dependents list leaves out read-ahead (pick_ahead), which reads the same touched paths. (3) The 'Owner' improvement kind ranks owner requests inside a set that normally holds none, so stale requirement items still take the reserved turn ahead of ready owner requests, and criterion 6 is shown only with hand-placed ids. (4) The stale-unreadable rule closes requests still owed their diagnosed read, on a timer that mostly measures how long Athena went without reading. (5) The frontier's origin ignores the `Spec requirement:` link, so most of the 44 requirement items would show no tie to what Sri asked for. Verdict: revise."
+}

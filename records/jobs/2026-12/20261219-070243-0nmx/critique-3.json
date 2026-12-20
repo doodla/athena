@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261219-070243-0nmx",
+  "round": 3,
+  "at": "2026-12-19T22:44:54.297782023Z",
+  "invocation_seq": 13,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading/topics.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading/topics.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/reading.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/reading.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/plan.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/plan.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/hestia.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/hestia.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/tests/refusal_corpus.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/tests/refusal_corpus.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "A retry closed as superseded (its work already landed) is counted as 'no retry wanted'. The dependent would then be closed as 'deemed impossible' even though the work landed.",
+      "evidence": "SUPERSEDED_PREFIX (scope_guard.rs:97-99) marks a close made 'because the work it asked for already landed'. `closed_by_other` (scope_guard.rs:1275-1281), the rule the plan says it copies, leaves out both DEEMED_IMPOSSIBLE_PREFIX and SUPERSEDED_PREFIX. Decision 2 (b) counts any Dropped/Declined/Abandoned/Closed chain job, 'and so is a ladder close'. A superseded retry maps to Ending::Other (retry.rs:223), so `unmet_dependency` (plan.rs:405-436) still reports X unmet, and after 14 days D gets a `deemed impossible:` close. Fix: Follow `closed_by_other`: leave out closes whose reason starts with SUPERSEDED_PREFIX from the 'closed without running' set. Either leave such a chain alone or show it in the frontier as blocked on a superseded retry. Add a `stale_holds_*` case with a superseded retry that asserts D is not closed.",
+      "location": "Decision 2 (b), 'a ladder close' in the no-run set; Step 6 stale_holds",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`prepare`'s local `carry` is a clone taken before the read loop. A request read in this pass whose plan stays incomplete is therefore not in it, and could be placed as 'not read yet'.",
+      "evidence": "drain.rs:2801 `let carry = self.st().carry.clone();`. `remember_reading` writes to `st.carry.prepared` (drain.rs:3099-3104), not to the local copy. After a read that leaves the plan incomplete, the item is only noted and not pushed to `forced` (drain.rs:2939-2943), and `view.items[idx].read = read.runnable` may be false. The exit table claims 'the re-check at drain.rs:2939-2943 keeps it refused, so it is not placed'. That holds only if the producer checks the live `st.carry.prepared` or a set of ids read in this pass. Fix: In Step 9, say that the unread set excludes ids read in this pass (keep a local `read_now` set in the loop, or check `self.st().carry.prepared`). Add a criterion 5 case: a read that leaves the plan incomplete stays in `refused` and is not listed as 'needs reading'.",
+      "location": "Decision 4 / Step 9 (unread set: 'not in carry.prepared')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Reading owed reads first only reorders items whose plan is incomplete. The read loop skips complete-plan items, so an owed read on such an item happens at dispatch and in plan order.",
+      "evidence": "drain.rs:2888 skips an item when `view.plan[pos].missing().is_empty()`, so `prepare` reads only underspecified items. A request with two refusals whose unread plan is complete (acceptance bullets plus a `Files:` line, or an inferred rung) is not read in `prepare`, and the frontier would still show 'owes a diagnosed read since …'. Fix: State in D213 that read-first applies to items `prepare` reads. Either also move owed-read items with complete plans ahead within their tier in `place_unread`/ordering, or keep the frontier's 'owes a diagnosed read' text and say it is read when dispatched.",
+      "location": "Decision 3 / Criterion 4 demonstration (i)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves both round-2 majors. Origin is now found by record link, not channel: Spec line, then cited introspection id (the `addressing_request` link, hestia.rs:834-849), then retry, then a steward request's cited job, then 'person (cli)'. The real-records test files requests through `Athena::queue` on channel `cli`. The retry loop is closed: a no-run close in the chain (the Dropped/Declined/Abandoned/Closed set used by `retries_by_job`, retry.rs:253-261, minus Stale) sends the rule to the close branch, and a test closes a retry with `athena.close` and checks that no new retry is queued. The round-2 minors are also answered. Unread placed items are skipped by both `batches_for` callers (drain.rs:3138, 3937), and `prepare` runs again before every wave (drain.rs:3974), so `prepare` stays the only place that reads them and re-checks the plan. Criterion 4's 'met by ordering, not a timer' is stated, and the frontier shows the owed-read age. The extra files are justified with file:line references that I checked (`plan_entry` unread branch; private `unmet_dependency`/`retries` at plan.rs:397-405). New findings are all minor. A retry closed as superseded (work landed) is treated as 'no retry wanted', which `closed_by_other` deliberately avoids. The unread set must exclude items read in this pass, not just the stale `carry` clone (drain.rs:2801). Read-first only affects items with incomplete plans (drain.rs:2888). None of these stops a criterion from being shown, so the plan can proceed."
+}
