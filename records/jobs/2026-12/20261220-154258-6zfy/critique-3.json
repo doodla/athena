@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261220-154258-6zfy",
+  "round": 3,
+  "at": "2026-12-20T21:13:00.107249066Z",
+  "invocation_seq": 8,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "S5 and Decision 4 say the base tree writes a separate verdict request, but in the S5 shape it does not",
+      "evidence": "In S5 the newest request of the line is R2, which a person closed (Dropped, reason 'closed: no longer wanted'), so `by_other` is true (scope_guard.rs:1272-1282). On the base tree R1 is hidden, so `open` is empty (scope_guard.rs:1219-1225), and `wanted` returns false (scope_guard.rs:1470-1474). `settle_line` never runs, so `record_verdict` (scope_guard.rs:1556-1566) writes nothing. The 'no extra verdict request' assertion therefore passes on the base tree too. S5 still fails on the base tree, but only because R1 stays Dispatched. Fix: Correct the 'Fails without' text and Decision 4: on the base tree the person-closed line is closed history, so nothing is closed and no verdict is written. S5 fails on the base tree because R1 stays Dispatched and is not closed. Keep the verdict-count assertion as a regression pin, not as the failing evidence.",
+      "location": "Criterion 4 demonstration, S5 'Fails without the behavior'; Decision 4 Reason",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`ladder_closed_retries` is a drain-only predicate, which undercuts the 'one definition' argument and leaves the stuck status display for the ladder-closed shape",
+      "evidence": "Decision 1 rejects a drain-only predicate as 'the defect being fixed'. Decision 2 then adds a private `ladder_closed_retries` in steward.rs that only the listing reads. `retries_by_job` (reading/retry.rs:253-262), which status (status.rs:1156, 1233) and the guard (reading.rs:1396) use, still treats a Dropped or Abandoned ladder-closed retry as unrun. So for shape S7, status shows 'athena retry <job> # interrupted at ...' and the guard allows it, but the drain never lists the job. The listing and status disagree again for that shape, and the reading's goal was that status stop showing such a job as stuck. Risk 3 acknowledges this and an open question covers it. Fix: Either state plainly in the decision that the ladder exception is a deliberate second test, read only by the drain, and why the guard must still allow a manual `athena retry`; or move the prefix test into a shared helper that status also reads, so the status hint for that shape says the ladder closed its retry and names `athena retry` or `athena close` as manual choices. Then drop the 'one definition so they cannot disagree again' wording.",
+      "location": "Approach; Decision 1 (rejected alternative 'A separate drain-only predicate'); Decision 2; Risk 3",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Step 1 expects S7 to pass on the base tree, but S7 asserts an in-flight note that only the new variant produces",
+      "evidence": "S7 asserts that 'the in-flight note names the ladder'. On the base tree `leftover_row_outcome` returns `AlreadyRetried` (steward.rs:719-720), and `in_flight` prints 'already retried as job' (drain.rs:5902-5904). `LeftoverRow::RetryClosedByLadder` does not exist on the base tree, so the note assertion fails there. Fix: Split S7's expectation in step 1. 'Not listed, stays Dispatched' passes on the base tree; the ladder note assertion is new behavior and fails on the base tree. Or move the note assertion into the criterion 3 (vi) test only.",
+      "location": "Step 1 ('S1, S3, S4, S6 and S7 pass'); Decision 3 S7; Criterion 4 'Fails without' ('S4, S6 and S7 pass on base and after')",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The Hestia dependent's reason is stronger than the code shows",
+      "evidence": "hestia.rs:2962-2970 closes `old`, the open request that addressed a repeated cause (`AddressingRequest`, hestia.rs:875-882), with the reason 're-queued as ...'. Nothing restricts `old` to a steward-built request. A 'try again on' request that matched a cause would be closed with that reason, and after the fix that close would free its job. Fix: Reword the reason: Hestia's re-queue close counts as a person's close under this rule. If it ever closes a retry, the next drain resumes the retried job, and its replacement request carries the work. Or add the 're-queued as ' prefix to the hiding set if that is the intended outcome.",
+      "location": "Dependents: 'Hestia re-queue close of a request'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves the round-2 major finding. Decision 2 now chooses which closes free a job. A person's close of a retry frees it. A ladder verdict ('closed: deemed impossible' or 'closed: superseded') keeps it hidden, using the same prefixes `closed_by_other` uses (scope_guard.rs:1280-1281). The plan names how a person stops the work: close the interrupted job itself. It adds a ladder-agreement test, lists `closed_by_other` and `wanted` among the dependents, and asks the user an open question. The round-2 minor findings are fixed: S5 asserts Abandoned, R2 is Dropped, and a Host question asks how the retry was closed. I checked the key claims in the snapshot: `interrupted_work` and `leftover_row_outcome` hide a job behind any 'try again on' request (steward.rs:477-490, 708-721); `retries_by_job` drops unrun retries (reading/retry.rs:253-262); the ladder builds `open` from `interrupted_work` (scope_guard.rs:1219-1225); `wanted` reads `closed_by_other` only when `open` is empty (scope_guard.rs:1470-1474); and `resume_seed` needs the resume mark and an unchanged tree (run/mod.rs:580-610). The fix is at the filter where the fault starts. Each of the seven criteria has a demonstration that uses production seams and would fail on the base tree. The readers of `interrupted_work` and `retries_by_job` I found by grep all appear in the dependents list. The remaining findings are minor. The S5 'fails without' text says the base tree writes a verdict request it does not write. The drain-only ladder-close exception partly undoes the 'one definition' argument and leaves status offering `athena retry` for a job the drain will not touch. Step 1 expects S7 to pass on the base tree, but S7 asserts a note that does not exist there."
+}
