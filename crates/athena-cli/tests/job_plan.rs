@@ -163,10 +163,10 @@ fn a_short_job_is_skipped_with_its_reason_and_the_next_item_runs() {
     let athena = fx.athena(script);
     // Each request carries an acceptance bullet, so the drain's plan is complete without reading it first.
     let (first, _) = athena
-        .queue("Add the first demo study to studies/demo/\n- the demo study has a pin")
+        .queue("Add the first demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin")
         .unwrap();
     let (second, _) = athena
-        .queue("Add the second demo study to studies/demo/\n- the demo study has a pin")
+        .queue("Add the second demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin")
         .unwrap();
     let lander = RecordingLander::default();
     let lines = Lines::default();

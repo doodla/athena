@@ -1158,7 +1158,7 @@ pub const SPEC_REQUESTS_PER_PASS: usize = 5;
 
 /// The line that ties a request to its requirement. A request job that is not closed and holds this exact
 /// line, followed by the requirement id, is the open request for that requirement.
-const SPEC_LINE: &str = "Spec requirement: ";
+pub(crate) const SPEC_LINE: &str = "Spec requirement: ";
 
 /// The status labels whose measures are about time, so a requirement measured by them is about speed.
 const SPEED_LABELS: &[&str] = &["throughput", "checks"];

@@ -341,6 +341,30 @@ pub fn request_text_touches(text: &str) -> Vec<String> {
     touches
 }
 
+/// What a request that has not been read touches, as the request itself declares it: the paths on its
+/// `Files:` lines (any letter case), without repeats. A path-like word in a sentence (a web address,
+/// `facts/framing`, `./setup.sh`, a file named as evidence) is a guess from prose and is never a touched
+/// path. A request with no `Files:` line touches nothing until it is read.
+pub fn unread_touches(text: &str) -> Vec<String> {
+    let mut touches: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .get(..6)
+            .filter(|head| head.eq_ignore_ascii_case("files:"))
+            .map(|_| &trimmed[6..])
+        else {
+            continue;
+        };
+        for path in request_text_touches(rest) {
+            if !touches.contains(&path) {
+                touches.push(path);
+            }
+        }
+    }
+    touches
+}
+
 /// Planning, the first stage: fleshes out one open request into a plan entry (design: planning first).
 /// Deterministic code; it calls no model and fills nothing in by default.
 ///
@@ -348,8 +372,8 @@ pub fn request_text_touches(text: &str) -> Vec<String> {
 ///   when the reading chose a capability: a declined reading has no acceptance), the open question is its
 ///   question and what it touches is its deliverables.
 /// - Before it is read, the request's own words stand in: the first line is the goal; only the lines that
-///   start with `-`, `*` or a number are the acceptance (the first line is **not** copied into it); path-like
-///   words are what it touches.
+///   start with `-`, `*` or a number are the acceptance (the first line is **not** copied into it); the paths
+///   on its `Files:` lines are what it touches ([`unread_touches`]; words in a sentence are never guessed).
 /// - The rung is `rung_hint` when the caller knows it (a steward proposal carries it), else [`infer_rung`]
 ///   from what the request and the reading serve in `lookup.brief`, else `None`, which the plan flags.
 /// - A request depends only on the jobs [`dependency_ids_in`] finds: a full job id on a line that starts with
@@ -409,7 +433,7 @@ pub fn plan_entry(
         None => {
             entry.goal = first.trim().to_string();
             entry.acceptance = request_text_acceptance(text);
-            entry.touches = request_text_touches(text);
+            entry.touches = unread_touches(text);
         }
     }
     entry.rung =

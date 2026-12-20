@@ -108,6 +108,8 @@ struct Stub {
     /// Which queued items are Athena's own improvement requests (the Steward's and Hestia's), and how many
     /// distinct jobs record the cause each addresses; none when not set.
     improvement: Improvement,
+    /// What the frontier knows about each request besides its plan entry: where it came from.
+    frontier_facts: athena_core::plan::FrontierFacts,
     /// Runs that end on another job, as a job the plan critic stopped as a misread does: running the first
     /// job reads the request again as the second, and that job is the one that lands or fails.
     reread_as: Vec<(&'static str, &'static str)>,
@@ -205,6 +207,9 @@ impl Steps for Stub {
     }
     fn improvement(&self) -> Improvement {
         self.improvement.clone()
+    }
+    fn frontier_facts(&self, _ids: &[String]) -> athena_core::plan::FrontierFacts {
+        self.frontier_facts.clone()
     }
     fn approve(&self, proposal: &str) -> Approval {
         self.log.borrow_mut().push(format!("approve {proposal}"));
@@ -717,7 +722,10 @@ fn the_pass_reads_only_within_the_budget() {
     // A budget of 0 is spent before the first call: nothing is read.
     let report = drain::drain(&stub, limits(0.0), &Quiet).unwrap();
     assert!(stub.log().is_empty(), "{:?}", stub.log());
-    assert_eq!(report.refused.len(), 1);
+    // The request nobody could read is in the order, shown as needing a reading, and never dispatched.
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(report.plan_groups, [vec!["vague".to_string()]]);
+    assert_eq!(report.queued.len(), 1);
     assert!(report.notes.iter().any(|n| n.contains("no room")));
     // With money left the read (cap 0.2) is made, though a read plus a run (cap 1.0) is more than 1.0.
     let stub = Stub {
@@ -779,7 +787,9 @@ fn plan_prints_order_groups_details_and_flagged_items_and_says_so_when_nothing_i
     };
     let report = drain::plan(&unread, 0.0, &Quiet).unwrap();
     assert!(unread.log().is_empty());
-    assert_eq!(report.plan.refused.len(), 1);
+    // It is in the order (a new request is visible before it is read), not refused.
+    assert!(report.plan.refused.is_empty(), "{:?}", report.plan.refused);
+    assert_eq!(report.plan.order, ["vague"]);
 }
 
 /// What `pause_refusal` says for a paused line: the line, the signal, how to lift it and the pause file.
@@ -4412,7 +4422,7 @@ fn real_steps_read_an_unread_vague_request_and_refuse_it_while_the_specified_one
     let (vague_job, _) = athena.queue("make it better").unwrap();
     let (spec_job, _) = athena
         .queue(
-            "Add the demo study to studies/demo/\n- the demo study has a pin, claims and an intro",
+            "Add the demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin, claims and an intro",
         )
         .unwrap();
 
@@ -4518,10 +4528,10 @@ fn reader_costing(
 /// Two queued requests, each with an acceptance bullet so the plan is complete before it is read.
 fn queue_two_demo_studies(athena: &Athena) -> (String, String) {
     let (first, _) = athena
-        .queue("Add the first demo study to studies/demo/\n- the demo study has a pin")
+        .queue("Add the first demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin")
         .unwrap();
     let (second, _) = athena
-        .queue("Add the second demo study to studies/demo/\n- the demo study has a pin")
+        .queue("Add the second demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin")
         .unwrap();
     (first.as_str().to_string(), second.as_str().to_string())
 }
@@ -4582,7 +4592,7 @@ fn budget_short_exactly_at_the_reserve_runs() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let athena = fx.athena(reader_costing(2.00, 0.01, calls.clone()));
     let (first, _) = athena
-        .queue("Add the first demo study to studies/demo/\n- the demo study has a pin")
+        .queue("Add the first demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin")
         .unwrap();
     let lander = RecordingLander::default();
     let report = drain::drain(&real_steps(&athena, &lander), work_everything(), &Quiet).unwrap();
@@ -4607,10 +4617,8 @@ fn budget_short_exactly_at_the_reserve_runs() {
     assert_eq!(report.landed, 1, "{text}");
 }
 
-const UNREAD_FIRST: &str =
-    "Add the first demo study to studies/demo/\n- the demo study has a pin, claims and an intro";
-const UNREAD_SECOND: &str =
-    "Add the second demo study to studies/demo/\n- the demo study has a pin, claims and an intro";
+const UNREAD_FIRST: &str = "Add the first demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin, claims and an intro";
+const UNREAD_SECOND: &str = "Add the second demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin, claims and an intro";
 /// What the reader's failure says when it returns no structured reading.
 const NO_STRUCTURED_READING: &str = "the reader returned no structured reading";
 
@@ -5122,7 +5130,7 @@ fn a_request_deemed_impossible_to_read_is_closed_and_what_depends_on_it_is_held(
     // A request that says it depends on the set-aside one.
     let (dependent, _) = athena
         .queue(&format!(
-            "Add the fourth demo study to studies/demo/\nDepends on {stale}\n- the demo study has a pin, claims and an intro"
+            "Add the fourth demo study to studies/demo/\nFiles: studies/demo/\nDepends on {stale}\n- the demo study has a pin, claims and an intro"
         ))
         .unwrap();
 
@@ -5697,7 +5705,7 @@ fn proposed_and_queued_requests_are_run_in_priority_order() {
     athena
         .go(normal.as_str(), AcceptedBy::User, &Quiet)
         .unwrap();
-    let low_text = "Add the third demo study to studies/demo/\n- the demo study has a pin, claims and an intro\nPriority: low";
+    let low_text = "Add the third demo study to studies/demo/\nFiles: studies/demo/\n- the demo study has a pin, claims and an intro\nPriority: low";
     let (low, _) = athena.queue(low_text).unwrap();
     let urgent_text = format!("{UNREAD_FIRST}\nPriority: urgent");
     let urgent = deferred_with_a_failed_first_read(&fx, &athena, &urgent_text);
@@ -5885,8 +5893,7 @@ fn real_steps_with<'a>(
     }
 }
 
-const GONE_REQUEST: &str =
-    "Edit crates/gone/lib.rs and README.md\nDepends on 20261012-075824-1x28\n- it is edited";
+const GONE_REQUEST: &str = "Edit crates/gone/lib.rs and README.md\nFiles: crates/gone/lib.rs, README.md\nDepends on 20261012-075824-1x28\n- it is edited";
 
 fn gone_questions() -> [&'static str; 2] {
     [
@@ -7793,7 +7800,8 @@ impl Steps for Replay<'_> {
 
 /// A request that is complete as written (path, acceptance bullet), so planning reads nothing.
 fn complete_request(path: &str, extra: &str) -> String {
-    format!("Edit {path} and README.md\n- {path} is edited{extra}")
+    // The `Files:` line declares what the request touches: words in a sentence are never touched paths.
+    format!("Edit {path} and README.md\n- {path} is edited\nFiles: {path}, README.md{extra}")
 }
 
 fn priority_record(job: &athena_data::JobId, level: &str) -> AnyRecord {
@@ -7871,7 +7879,9 @@ fn drain_order_equals_plan_order() {
     let fx = Fixture::new();
     let athena = fx.athena(Scenario::default().script());
     // Older: a request with no acceptance (refused), and an ordinary one.
-    let (refused, _) = athena.queue("Edit crates/r/lib.rs and README.md").unwrap();
+    let (refused, _) = athena
+        .queue("Edit crates/r/lib.rs and README.md\nFiles: crates/r/lib.rs, README.md")
+        .unwrap();
     athena
         .queue(&complete_request("crates/p/lib.rs", ""))
         .unwrap();
@@ -12161,6 +12171,293 @@ mod keep_at_it {
         );
     }
 
+    // -----------------------------------------------------------------------------------------------------
+    // Holds with an exit: a request waiting on a step that failed is retried at once, and closed with a
+    // recorded reason once no retry is wanted and the wait has lasted the limit. Real records throughout; the
+    // clock is an argument, so no test waits.
+
+    fn after_days(days: i64) -> jiff::Timestamp {
+        athena_core::now() + jiff::SignedDuration::from_hours(24 * days)
+    }
+
+    /// Whether everything between `before` and the head is an added file: records are only appended.
+    fn only_added_since(fx: &Fixture, before: &str) -> bool {
+        let diff = fx
+            .git
+            .run(["diff", "--name-status", before, "HEAD"])
+            .unwrap();
+        !diff.trim().is_empty() && diff.lines().all(|l| l.starts_with('A'))
+    }
+
+    fn retries_of(records: &Records, job: &str) -> Vec<String> {
+        records
+            .jobs
+            .values()
+            .filter(|j| {
+                j.request
+                    .as_ref()
+                    .is_some_and(|r| r.text == format!("try again on {job}"))
+            })
+            .map(|j| j.id().as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn stale_holds_retry_a_rejected_dependency_at_once() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        let x = rejected_line(&athena, WORDS, 1).remove(0);
+        let (d, _) = athena
+            .queue(&format!(
+                "Add step A10 to the README.\nFiles: README.md\nDepends on {x}\n- it is added"
+            ))
+            .unwrap();
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        // Before the rule: the step was rejected once, so the ladder never retries it, and the request waits.
+        let waiting = drain::plan(&steps, 0.0, &Quiet).unwrap();
+        let blocker = &waiting.frontier.item(d.as_str()).unwrap().blockers;
+        assert_eq!(blocker[0].id, x, "{blocker:?}");
+        assert!(blocker[0].why.contains("rejected"), "{blocker:?}");
+        let before = fx.head();
+
+        // The rule queues one retry at once: no waiting period.
+        let notes = steps.settle_stale(athena_core::now());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(&x) && notes[0].contains(d.as_str()),
+            "{notes:?}"
+        );
+        let records = records(&fx);
+        let retries = retries_of(&records, &x);
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        let retry = &records.jobs[&retries[0]];
+        assert_eq!(retry.state(), JobState::Queued);
+        assert_eq!(retry.request.as_ref().unwrap().channel, "cli");
+        assert!(only_added_since(&fx, &before));
+        // The plan now names the retry as what the request waits on.
+        let after = drain::plan(&steps, 0.0, &Quiet).unwrap();
+        let blocker = &after.frontier.item(d.as_str()).unwrap().blockers;
+        assert!(blocker[0].why.contains(&retries[0]), "{blocker:?}");
+        // A second settle queues nothing more: a retry is open.
+        assert!(steps.settle_stale(after_days(30)).is_empty());
+        assert_eq!(retries_of(&self::records(&fx), &x).len(), 1);
+    }
+
+    #[test]
+    fn stale_holds_do_not_requeue_a_retry_a_person_closed() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        let x = rejected_line(&athena, WORDS, 1).remove(0);
+        let (d, _) = athena
+            .queue(&format!(
+                "Add step A10 to the README.\nFiles: README.md\nDepends on {x}\n- it is added"
+            ))
+            .unwrap();
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        assert_eq!(steps.settle_stale(athena_core::now()).len(), 1);
+        let retry = retries_of(&records(&fx), &x).remove(0);
+        // A person turns the retry down.
+        athena.close(&retry, "not now", &Quiet).unwrap();
+        let before = fx.head();
+        for days in [0, 1, 3, 10] {
+            assert!(
+                steps.settle_stale(after_days(days)).is_empty(),
+                "day {days}: no retry again, and the limit has not run"
+            );
+        }
+        assert_eq!(fx.head(), before, "nothing was written");
+        assert_eq!(retries_of(&records(&fx), &x).len(), 1);
+        // Fifteen days after the close, the request is closed with a recorded reason.
+        let notes = steps.settle_stale(after_days(15));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let records = records(&fx);
+        let job = &records.jobs[d.as_str()];
+        assert_eq!(job.state(), JobState::Closed(OutcomeState::Dropped));
+        let reason = closing_reason(job);
+        assert!(
+            reason.starts_with("closed: deemed impossible") && reason.contains(&x),
+            "{reason}"
+        );
+        assert!(reason.contains("was closed on"), "{reason}");
+        assert!(
+            athena_core::scope_guard::deemed_impossible_jobs(&records)
+                .contains(&d.as_str().to_string())
+        );
+        assert_eq!(retries_of(&records, &x).len(), 1, "still one retry");
+        assert!(only_added_since(&fx, &before));
+    }
+
+    #[test]
+    fn stale_holds_close_dependents_after_the_limit_when_no_retry_is_possible() {
+        let fx = Fixture::new();
+        let athena = fx.athena(rejecting_in_turn(Scenario::default().script()));
+        // Four attempts, each a retry of the one before: the most the drain makes.
+        let line = rejected_line(&athena, WORDS, 4);
+        let (d, _) = athena
+            .queue(&format!(
+                "Add step A10 to the README.\nFiles: README.md\nDepends on {}\n- it is added",
+                line[0]
+            ))
+            .unwrap();
+        let (e, _) = athena
+            .queue(&format!(
+                "Add step A11 to the README.\nFiles: README.md\nDepends on {d}\n- it is added"
+            ))
+            .unwrap();
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        assert!(steps.settle_stale(after_days(3)).is_empty());
+        let before = fx.head();
+        let notes = steps.settle_stale(after_days(15));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let records = records(&fx);
+        for (id, why) in [(&d, "4 attempts"), (&e, "was closed because")] {
+            let job = &records.jobs[id.as_str()];
+            assert_eq!(job.state(), JobState::Closed(OutcomeState::Dropped));
+            let reason = closing_reason(job);
+            assert!(reason.starts_with("closed: deemed impossible"), "{reason}");
+            assert!(reason.contains(why), "{reason}");
+        }
+        assert_eq!(
+            athena_core::scope_guard::deemed_impossible_jobs(&records)
+                .into_iter()
+                .filter(|j| j == d.as_str() || j == e.as_str())
+                .count(),
+            2
+        );
+        assert!(only_added_since(&fx, &before));
+        // Nothing is left to do.
+        assert!(steps.settle_stale(after_days(40)).is_empty());
+    }
+
+    #[test]
+    fn stale_holds_close_the_dependents_of_a_set_aside_request() {
+        let fx = Fixture::new();
+        let (script, _, _) = reader_by_call_recording(|_| ReadMode::Refuse);
+        let athena = fx.athena(script);
+        let (stale, _) = athena.queue(UNREAD_FIRST).unwrap();
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        // Three refusals by one rule: the drain closes it as deemed impossible.
+        drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+        let closed = records(&fx);
+        assert_eq!(
+            closed.jobs[stale.as_str()].state(),
+            JobState::Closed(OutcomeState::Dropped)
+        );
+        let (d, _) = athena
+            .queue(&format!(
+                "Add a note to the README.\nFiles: README.md\nDepends on {stale}\n- it is added"
+            ))
+            .unwrap();
+        // The plan lists it as waiting with no way out.
+        let waiting = drain::plan(&steps, 0.0, &Quiet).unwrap();
+        assert!(
+            waiting
+                .frontier
+                .item(d.as_str())
+                .unwrap()
+                .blockers
+                .iter()
+                .any(|b| b.id == stale.as_str()),
+            "{:?}",
+            waiting.frontier
+        );
+        assert!(steps.settle_stale(after_days(3)).is_empty());
+        let notes = steps.settle_stale(after_days(15));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let records = records(&fx);
+        let job = &records.jobs[d.as_str()];
+        assert_eq!(job.state(), JobState::Closed(OutcomeState::Dropped));
+        assert!(closing_reason(job).contains(stale.as_str()));
+    }
+
+    #[test]
+    fn a_request_owing_a_diagnosed_read_is_read_first() {
+        use std::sync::atomic::AtomicBool;
+        let fx = Fixture::new();
+        let (inner, _, _) = reader_by_call_recording(|_| ReadMode::Refuse);
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let recording = Arc::new(AtomicBool::new(false));
+        let (seen, active) = (order.clone(), recording.clone());
+        let script: Script = Box::new(move |spec| {
+            if spec.role == Role::Reader && active.load(Ordering::SeqCst) {
+                let which = if spec.user_prompt.contains("first demo study") {
+                    "first"
+                } else {
+                    "other"
+                };
+                seen.lock().unwrap().push(which);
+            }
+            inner(spec)
+        });
+        let athena = fx.athena(script);
+        // The older request is plain and needs a reading (it declares no files).
+        let (plain, _) = athena
+            .queue("Add the second demo study to studies/demo/\n- the demo study has a pin")
+            .unwrap();
+        // The newer one was refused twice by one rule: one more read is owed it.
+        let (owing, _) = athena
+            .queue("Add the first demo study to studies/demo/\n- the demo study has a pin")
+            .unwrap();
+        for _ in 0..2 {
+            let _ = athena.go(owing.as_str(), AcceptedBy::User, &Quiet);
+        }
+        let before = records(&fx);
+        assert_eq!(
+            athena_core::reading::refusal_rung(&before.jobs[owing.as_str()]),
+            athena_core::reading::RefusalRung::Diagnose,
+            "two refused reads: a diagnosed read is owed"
+        );
+        // The frontier says how long the read has been owed.
+        let facts = athena_core::steward::frontier_facts(
+            &before,
+            &[owing.as_str().to_string()],
+            after_days(20),
+        );
+        let owed = &facts.owed_since[owing.as_str()];
+        assert!(
+            owed.starts_with("owes a diagnosed read since") && owed.ends_with("(20 days)"),
+            "{owed}"
+        );
+        let lander = RecordingLander::default();
+        let steps = real_steps_with(&athena, &lander, &Quiet);
+        let planned = drain::plan(&steps, 0.0, &Quiet).unwrap();
+        let item = planned.frontier.item(owing.as_str()).unwrap();
+        assert_eq!(
+            item.state,
+            athena_core::plan::FrontierState::NeedsReading,
+            "{:?}",
+            planned.frontier
+        );
+        assert!(item.owed_read.is_some());
+        assert_eq!(
+            planned.plan.position(plain.as_str()),
+            planned
+                .plan
+                .order
+                .iter()
+                .position(|id| id == plain.as_str())
+        );
+
+        recording.store(true, Ordering::SeqCst);
+        drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+        let reads = order.lock().unwrap().clone();
+        assert_eq!(
+            reads.first(),
+            Some(&"first"),
+            "the owed read is made before the older plain request is read: {reads:?}"
+        );
+        assert!(reads.contains(&"other"), "{reads:?}");
+        // The third refusal is closed as deemed impossible, with the rule in the reason.
+        let after = records(&fx);
+        let job = &after.jobs[owing.as_str()];
+        assert_eq!(job.state(), JobState::Closed(OutcomeState::Dropped));
+        assert!(closing_reason(job).starts_with("closed: deemed impossible"));
+    }
+
     #[test]
     fn no_stale_wording_remains_in_the_files_that_state_the_hold() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -13003,4 +13300,525 @@ fn in_flight_bound_holds_a_start_in_a_drain_without_a_failure_and_a_later_drain_
     assert_eq!(second.jobs.len(), 1, "{}", display::drain(&second));
     assert_eq!(second.jobs[0].job, job, "the same job, not a new one");
     assert_eq!(second.landed, 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Dependencies from declared links only, new requests in the order before they are read, the frontier, and
+// improvement turns that old self-filed items cannot take (D213).
+
+use athena_core::plan::{FrontierFacts, FrontierState, Origin, OriginKind};
+
+fn rejected(id: &str) -> JobEnd {
+    JobEnd {
+        id: id.into(),
+        ending: Ending::Failed("rejected".into()),
+        retry_of: None,
+    }
+}
+
+#[test]
+fn prose_words_never_become_touched_paths_or_dependencies() {
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    // Each names a path-like word in a sentence and declares nothing: a web address, a slash word, a `./`
+    // path and a real file named as evidence.
+    let prose = [
+        "Fix the page at https://example.org/a/b today\n- it loads",
+        "Keep the facts/framing wording\n- it stays",
+        "Run ./setup.sh before the check\n- it runs",
+        "As docs/decisions.md says, fix the plan\n- it is fixed",
+    ];
+    let ids: Vec<String> = prose
+        .iter()
+        .map(|text| athena.queue(text).unwrap().0.as_str().to_string())
+        .collect();
+    let declared = athena
+        .queue("Fix the store\n- it is fixed\nFiles: records/jobs, crates/x/src/a.rs")
+        .unwrap()
+        .0
+        .as_str()
+        .to_string();
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    let report = drain::plan(&steps, 0.0, &Quiet).unwrap();
+    let entry = |id: &str| report.entries.iter().find(|e| e.id == id).unwrap();
+    for id in &ids {
+        let e = entry(id);
+        assert!(e.touches.is_empty(), "{}: {:?}", e.title, e.touches);
+        assert!(e.depends_on.is_empty(), "{}: {:?}", e.title, e.depends_on);
+        assert!(
+            e.open_questions.iter().all(|q| !q.contains("touched path")),
+            "{:?}",
+            e.open_questions
+        );
+        let records = Records::load(&fx.git, &fx.head()).unwrap();
+        assert_eq!(
+            records.jobs[id.as_str()].request.as_ref().unwrap().channel,
+            "cli"
+        );
+        assert!(
+            report.plan.position(id).is_some(),
+            "a new request is in the order before it is read: {:?}",
+            report.plan
+        );
+        for other in ids.iter().filter(|o| *o != id) {
+            assert_eq!(
+                athena_core::plan::shared_path(e, entry(other)),
+                None,
+                "no two of them clash on a guessed path"
+            );
+        }
+    }
+    assert!(
+        report
+            .plan
+            .refused
+            .iter()
+            .all(|r| !r.reason.contains("depends on")),
+        "{:?}",
+        report.plan.refused
+    );
+    assert_eq!(
+        entry(&declared).touches,
+        ["records/jobs", "crates/x/src/a.rs"],
+        "only what the Files line declares"
+    );
+}
+
+#[test]
+fn the_frontier_lists_ready_blocked_unlocks_and_origin() {
+    let mut facts = FrontierFacts::default();
+    facts.origins.insert(
+        "a".into(),
+        Origin {
+            kind: OriginKind::Person,
+            label: "person (cli)".into(),
+            request: Some("a".into()),
+        },
+    );
+    facts.origins.insert(
+        "d".into(),
+        Origin {
+            kind: OriginKind::Requirement,
+            label: "requirement R-7".into(),
+            request: None,
+        },
+    );
+    let stub = Stub {
+        items: vec!["a", "b", "c", "d", "g"],
+        plan: vec![
+            planned("a", Ladder::Implementation, &["src/a.rs"], &[]),
+            planned("b", Ladder::Implementation, &["src/b.rs"], &["a"]),
+            planned("c", Ladder::Implementation, &["src/c.rs"], &["b"]),
+            planned("d", Ladder::Implementation, &["src/d.rs"], &["x"]),
+            vague("g"),
+        ],
+        history: vec![rejected("x")],
+        frontier_facts: facts,
+        ..Stub::default()
+    };
+    let report = drain::plan(&stub, 0.0, &Quiet).unwrap();
+    let f = &report.frontier;
+    let a = f.item("a").unwrap();
+    assert_eq!(a.state, FrontierState::Ready);
+    assert_eq!(
+        (a.unlocks.as_slice(), a.downstream),
+        (&["b".to_string()][..], 1)
+    );
+    assert_eq!(a.origin.as_ref().unwrap().label, "person (cli)");
+    let b = f.item("b").unwrap();
+    assert_eq!(b.state, FrontierState::Blocked);
+    assert_eq!(b.blockers[0].id, "a");
+    let d = f.item("d").unwrap();
+    assert_eq!(d.state, FrontierState::Blocked);
+    assert_eq!(d.blockers[0].id, "x");
+    assert!(d.blockers[0].why.contains("rejected"), "{:?}", d.blockers);
+    assert_eq!(f.item("g").unwrap().state, FrontierState::NeedsReading);
+    let text = display::frontier(f);
+    for needle in [
+        "ready       a · title of a",
+        "  from        person (cli)",
+        "  unlocks     b (+1 downstream)",
+        "blocked     b · title of b",
+        "  blocked on  a: open, not done yet",
+        "blocked     d · title of d",
+        "  from        requirement R-7",
+        "  blocked on  x: rejected, with no landed retry",
+        "reading     g · make it better",
+    ] {
+        assert!(text.contains(needle), "{needle}\n{text}");
+    }
+    let ready: Vec<&str> = f
+        .in_state(FrontierState::Ready)
+        .iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(ready, ["a"], "g, b, c and d are not ready:\n{text}");
+    // `athena plan --json` gains the key and loses none.
+    let json = serde_json::to_value(&report).unwrap();
+    for key in ["entries", "plan", "spent_usd", "notes", "frontier"] {
+        assert!(json.get(key).is_some(), "{key}");
+    }
+}
+
+/// Commits one recorded introspection about `job`, and returns its id.
+fn seed_cause_about(fx: &Fixture, athena: &Athena, job: &athena_data::JobId) -> RecordId {
+    use athena_core::commits::NewFile;
+    use athena_data::records::{ClassStatus, FailureClass};
+    use athena_data::records::{
+        IntrospectionRecord, IntrospectionStatus, IntrospectionTrigger, PreventionKind,
+    };
+    let id = RecordId::parse("20261027-090010-1abc").unwrap();
+    let class = FailureClass {
+        id: RecordId::parse("20261027-090001-1abc").unwrap(),
+        at: "2026-10-27T09:00:01Z".parse().unwrap(),
+        name: "Footer is cut".into(),
+        description: "a class".into(),
+        status: ClassStatus::Proposed,
+        proposed_by: RecordId::parse("20261027-090002-1abc").unwrap(),
+    };
+    let class_file = NewFile::record(&AnyRecord::FailureClass(class.clone()));
+    write_bytes(fx.root(), &class_file.path, &class_file.bytes);
+    let record = AnyRecord::Introspection(Box::new(IntrospectionRecord {
+        id: id.clone(),
+        at: "2026-10-27T09:00:10Z".parse().unwrap(),
+        trigger: IntrospectionTrigger::Rejection,
+        job: Some(job.clone()),
+        intervention: None,
+        class_of_work: "code".into(),
+        category: "rejected".into(),
+        what_happened: Some("the job was rejected".into()),
+        failure_class: Some(class.id.clone()),
+        new_class: false,
+        earlier_cases: Vec::new(),
+        decisions_matched: Vec::new(),
+        cause: Some("The footer is cut.".into()),
+        prevention_kind: Some(PreventionKind::CodeCheck),
+        prevention: Some("Add a code check.".into()),
+        proposed_request: Some("Add the check".into()),
+        evidence: None,
+        status: IntrospectionStatus::Recorded,
+        failure: None,
+        flags: Vec::new(),
+        other_causes: Vec::new(),
+        open_hypotheses: Vec::new(),
+        contradictions: Vec::new(),
+        dropped_ids: Vec::new(),
+        planning_stopped: false,
+        from_jev: false,
+        jev: None,
+    }));
+    let file = NewFile::record(&record);
+    write_bytes(fx.root(), &file.path, &file.bytes);
+    athena.git.run(["add", "-A"]).unwrap();
+    athena
+        .git
+        .run(["commit", "-q", "-m", "Record for the test"])
+        .unwrap();
+    id
+}
+
+#[test]
+fn the_frontier_origin_follows_record_links_not_the_channel() {
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let (person, _) = athena
+        .queue(&complete_request("crates/p/lib.rs", ""))
+        .unwrap();
+    let (spec, _) = athena
+        .queue(&complete_request(
+            "crates/q/lib.rs",
+            "\nSpec requirement: R-7",
+        ))
+        .unwrap();
+    let introspection = seed_cause_about(&fx, &athena, &person);
+    let (cause, _) = athena
+        .queue(&complete_request(
+            "crates/c/lib.rs",
+            &format!("\nSee introspection {introspection}."),
+        ))
+        .unwrap();
+    let steward = queue_steward_request(
+        &athena,
+        &format!("Look again at job {}\n\n- it is looked at", person.as_str()),
+    );
+    // Every request but the steward's is on the channel `cli`: the channel cannot tell them apart.
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.introspections.len(), 1, "{:?}", records.invalid);
+    assert!(
+        records.jobs[cause.as_str()]
+            .request
+            .as_ref()
+            .unwrap()
+            .text
+            .contains(&introspection.to_string())
+    );
+    for id in [&person, &spec, &cause] {
+        assert_eq!(
+            records.jobs[id.as_str()].request.as_ref().unwrap().channel,
+            "cli"
+        );
+    }
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    let ids: Vec<String> = [&person, &spec, &cause]
+        .iter()
+        .map(|j| j.as_str().to_string())
+        .chain([steward.clone()])
+        .collect();
+    let facts = steps.frontier_facts(&ids);
+    let origin = |id: &str| facts.origins[id].clone();
+    let p = origin(person.as_str());
+    assert_eq!(
+        (p.kind, p.label.as_str(), p.request.as_deref()),
+        (OriginKind::Person, "person (cli)", Some(person.as_str()))
+    );
+    let s = origin(spec.as_str());
+    assert_eq!(
+        (s.kind, s.label.as_str()),
+        (OriginKind::Requirement, "requirement R-7")
+    );
+    let c = origin(cause.as_str());
+    assert_eq!(c.kind, OriginKind::RootCause);
+    assert_eq!(c.label, format!("root cause of job {}", person.as_str()));
+    assert_eq!(c.request.as_deref(), Some(person.as_str()));
+    let st = origin(&steward);
+    assert_eq!(st.kind, OriginKind::Athena);
+    assert_eq!(st.request.as_deref(), Some(person.as_str()));
+    // The same origins reach the plan's frontier.
+    let report = drain::plan(&steps, 0.0, &Quiet).unwrap();
+    assert_eq!(
+        report
+            .frontier
+            .item(spec.as_str())
+            .unwrap()
+            .origin
+            .as_ref()
+            .unwrap()
+            .label,
+        "requirement R-7"
+    );
+}
+
+#[test]
+fn athena_frontier_prints_ready_blocked_and_unlocks() {
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let (a, _) = athena
+        .queue(&complete_request("crates/a/lib.rs", ""))
+        .unwrap();
+    let (b, _) = athena
+        .queue(&complete_request(
+            "crates/b/lib.rs",
+            &format!("\nDepends on {a}"),
+        ))
+        .unwrap();
+    let (g, _) = athena
+        .queue("Fix the store wording\n- it is fixed")
+        .unwrap();
+    let (ok, stdout, stderr) = athena_cli_run(&fx, &["plan", "--frontier", "--budget", "0"]);
+    assert!(ok, "{stderr}");
+    for needle in [
+        format!("ready       {a} ·"),
+        format!("  unlocks     {b} (+0 downstream)"),
+        format!("blocked     {b} ·"),
+        format!("  blocked on  {a}: open, not done yet"),
+        format!("reading     {g} ·"),
+        "from        person (cli)".to_string(),
+    ] {
+        assert!(stdout.contains(&needle), "{needle}\n{stdout}");
+    }
+    let (ok, json, stderr) =
+        athena_cli_run(&fx, &["plan", "--frontier", "--budget", "0", "--json"]);
+    assert!(ok, "{stderr}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["items"].as_array().unwrap().len(), 3, "{json}");
+    // `athena plan --json` carries the same frontier.
+    let (ok, plan_json, stderr) = athena_cli_run(&fx, &["plan", "--budget", "0", "--json"]);
+    assert!(ok, "{stderr}");
+    let plan: serde_json::Value = serde_json::from_str(&plan_json).unwrap();
+    assert_eq!(plan["frontier"], value);
+}
+
+#[test]
+fn a_new_unread_request_is_in_the_order_and_the_frontier_before_it_is_read() {
+    let stub = || Stub {
+        items: vec!["old", "new"],
+        plan: vec![
+            planned("old", Ladder::Implementation, &["src/o.rs"], &[]),
+            vague("new"),
+        ],
+        ..Stub::default()
+    };
+    let plan = stub();
+    let report = drain::plan(&plan, 0.0, &Quiet).unwrap();
+    assert!(plan.log().is_empty(), "nothing was read: {:?}", plan.log());
+    assert_eq!(report.plan.order, ["old", "new"], "at the end of its tier");
+    assert!(report.plan.refused.is_empty(), "{:?}", report.plan.refused);
+    assert_eq!(report.plan.groups.concat(), report.plan.order);
+    let f = &report.frontier;
+    assert_eq!(f.item("new").unwrap().state, FrontierState::NeedsReading);
+    assert_eq!(f.item("old").unwrap().state, FrontierState::Ready);
+    let text = display::frontier(f);
+    assert!(text.contains("reading     new ·"), "{text}");
+    assert!(!text.contains("ready       new"), "{text}");
+
+    // A high-priority new request goes before the normal ones.
+    let mut urgent = vague("new");
+    urgent.priority = Priority::High;
+    let high = Stub {
+        plan: vec![
+            planned("old", Ladder::Implementation, &["src/o.rs"], &[]),
+            urgent,
+        ],
+        ..stub()
+    };
+    let report = drain::plan(&high, 0.0, &Quiet).unwrap();
+    assert_eq!(report.plan.order, ["new", "old"]);
+
+    // A request read in the same pass and still incomplete is refused, not ordered.
+    let read = stub();
+    let report = drain::plan(&read, 5.0, &Quiet).unwrap();
+    assert_eq!(read.log(), ["read new"]);
+    assert_eq!(report.plan.order, ["old"]);
+    assert_eq!(report.plan.refused[0].id, "new");
+    assert_eq!(
+        report.frontier.item("new").unwrap().state,
+        FrontierState::Flagged
+    );
+}
+
+#[test]
+fn an_unread_request_in_the_order_is_not_dispatched_before_prepare_reads_it() {
+    let make = |after_read: Vec<PlanEntry>| Stub {
+        items: vec!["old", "new"],
+        outcomes: passing(),
+        ratings: RefCell::new(vec![1, 1]),
+        plan: vec![
+            planned("old", Ladder::Implementation, &["src/o.rs"], &[]),
+            vague("new"),
+        ],
+        after_read,
+        ..Stub::default()
+    };
+    // No room to read: `new` is in the order, named as needing a reading at the end, and never read or run.
+    let stub = make(Vec::new());
+    let lines = Lines::default();
+    let report = drain::drain(&stub, limits(0.0), &lines).unwrap();
+    assert!(stub.log().is_empty(), "{:?}", stub.log());
+    assert!(report.queued.iter().any(|i| i.job == "new"));
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(report.plan_groups.concat(), ["old", "new"]);
+    let said = lines.0.lock().unwrap().clone();
+    assert!(
+        said.iter()
+            .any(|l| l.contains("new passed over: needs reading: not read yet")),
+        "{said:?}"
+    );
+
+    // With room, `prepare` reads it first; only then is it run, in its place after `old`.
+    let stub = make(vec![planned(
+        "new",
+        Ladder::Implementation,
+        &["src/n.rs"],
+        &[],
+    )]);
+    drain::drain(&stub, limits(100.0), &Quiet).unwrap();
+    let log = stub.log();
+    let at = |entry: &str| log.iter().position(|l| l == entry).unwrap_or(usize::MAX);
+    assert!(at("read new") < at("run new"), "{log:?}");
+    assert!(at("run old") < at("run new"), "{log:?}");
+
+    // If the read leaves its plan incomplete, it is refused and never run.
+    let stub = make(Vec::new());
+    let report = drain::drain(&stub, limits(100.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert!(log.contains(&"read new".to_string()), "{log:?}");
+    assert!(!log.contains(&"run new".to_string()), "{log:?}");
+    assert!(report.refused.iter().any(|r| r.id == "new"));
+}
+
+#[test]
+fn old_self_filed_items_do_not_take_most_improvement_turns() {
+    use athena_core::plan::{Plan, TierCaps};
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let mut ordinary: Vec<String> = Vec::new();
+    for n in 0..8 {
+        let text = complete_request(&format!("crates/n{n}/lib.rs"), "");
+        ordinary.push(athena.queue(&text).unwrap().0.as_str().to_string());
+    }
+    let mut requirement: Vec<String> = Vec::new();
+    for n in 0..8 {
+        let text = format!(
+            "Give R-{n} a mechanism\nSpec requirement: R-{n}\n- it has a mechanism\nFiles: crates/r{n}/lib.rs"
+        );
+        requirement.push(athena.queue(&text).unwrap().0.as_str().to_string());
+    }
+    let steward: Vec<String> = (0..2)
+        .map(|n| {
+            queue_steward_request(
+                &athena,
+                &format!(
+                    "Fix cause {n}\n\nAcceptance:\n- it is fixed\n\nFiles: crates/s{n}/lib.rs"
+                ),
+            )
+        })
+        .collect();
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let improvement = athena_core::hestia::improvement_of(&records);
+    for id in requirement.iter().chain(&steward) {
+        assert!(
+            improvement.items.contains(id),
+            "{id} is an improvement request"
+        );
+    }
+    // Twenty days on, the requirement items are old; the steward's are never stale.
+    let stale = athena_core::steward::stale_improvements(
+        &records,
+        &improvement,
+        athena_core::now() + jiff::SignedDuration::from_hours(24 * 20),
+    );
+    assert_eq!(
+        stale,
+        requirement.iter().cloned().collect::<BTreeSet<String>>()
+    );
+    let lander = RecordingLander::default();
+    let steps = real_steps_with(&athena, &lander, &Quiet);
+    let entries = steps.queue().unwrap().plan;
+    assert_eq!(entries.len(), 18, "every request is planned");
+    let build = |improvement: &Improvement| {
+        Plan::build_improving(&entries, &[], TierCaps::UNLIMITED, &[], improvement).0
+    };
+    // The old selection: the oldest improvement requests take the turns.
+    let before = build(&improvement);
+    let from_requirements = before
+        .turns
+        .iter()
+        .filter(|t| requirement.contains(&t.id))
+        .count();
+    assert!(
+        from_requirements * 2 > before.turns.len(),
+        "requirement items take most turns: {:?}",
+        before.turns
+    );
+    // With the old items stale, the turns go to the fresh ones, and the old ones stay in the order.
+    let after = build(&Improvement {
+        stale,
+        ..improvement
+    });
+    let turn_ids: BTreeSet<&str> = after.turns.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(
+        turn_ids,
+        steward
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<&str>>(),
+        "{:?}",
+        after.turns
+    );
+    for id in &requirement {
+        assert!(after.position(id).is_some(), "{id} keeps its place");
+    }
+    assert_eq!(after.groups.concat(), after.order);
 }

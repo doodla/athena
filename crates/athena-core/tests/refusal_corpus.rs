@@ -3184,6 +3184,68 @@ fn corpus_cases_get_the_expected_outcome() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// What a request that has not been read touches: one case per way a path appears in request text. The
+/// first four are the examples the plan showed on 19 December (a web address, a slash word, a `./` path),
+/// written as synthetic wording; the others are synthetic. Only a `Files:` line declares a touched path.
+fn unread_touch_cases() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
+    vec![
+        (
+            "url-in-prose",
+            "Check the page at https://example.org/a/b today\n- it loads",
+            vec![],
+        ),
+        (
+            "host-path-in-prose",
+            "Compare with example.org/a/b today\n- it matches",
+            vec![],
+        ),
+        (
+            "slash-word-in-prose",
+            "Keep the facts/framing wording\n- it stays",
+            vec![],
+        ),
+        (
+            "dot-slash-path-in-prose",
+            "Run ./setup.sh before the check\n- it runs",
+            vec![],
+        ),
+        (
+            "existing-file-mentioned-as-evidence",
+            "As docs/decisions.md says, fix the plan\n- it is fixed",
+            vec![],
+        ),
+        (
+            "files-line-declares-file-and-dir",
+            "Fix the plan\n- it is fixed\n\nFiles: crates/x/src/a.rs, docs/design/",
+            vec!["crates/x/src/a.rs", "docs/design/"],
+        ),
+        (
+            "files-line-declares-bare-dir",
+            "Fix the plan\n- it is fixed\n\nFiles: records/jobs",
+            vec!["records/jobs"],
+        ),
+        (
+            "files-line-in-other-letter-case",
+            "Fix the plan\n- it is fixed\n\nfiles: crates/x/src/a.rs",
+            vec!["crates/x/src/a.rs"],
+        ),
+    ]
+}
+
+#[test]
+fn unread_touch_cases_get_the_expected_paths() {
+    let cases = unread_touch_cases();
+    let ids: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
+    assert_eq!(ids.len(), cases.len(), "case ids are unique");
+    for (id, request, expected) in cases {
+        assert_eq!(
+            athena_core::reading::unread_touches(request),
+            expected,
+            "{id}: the touched paths of an unread request"
+        );
+    }
+}
+
 #[test]
 fn the_wrapper_agrees_with_refusing_check_on_every_case() {
     for c in cases() {

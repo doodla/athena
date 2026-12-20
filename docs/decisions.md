@@ -6791,3 +6791,110 @@ should replace those estimates with its figures.
   `reading.rs`, `steward.rs`, `status.rs`, `drain.rs`. Ran: `cargo test -p athena-core`, `cargo test -p athena-cli
   --test drain`. Not measured: how often a request reaches the limit on real records; the figures 4 and 3 are
   estimates.
+
+## D213 · The plan takes dependencies and touched paths only from what a request declares, held requests have an exit, a new request is in the order before it is read, and `athena plan --frontier` shows what is ready and what is blocked
+
+- **Status:** accepted and built. Builds on D212, which stands unchanged (the ladder retries a line only after two
+  failed attempts; this adds an exit for the requests that wait on a step that failed once). Files: `crates/athena-core/src/reading/topics.rs`
+  (`unread_touches`, `plan_entry`), `crates/athena-core/src/plan.rs` (`Improvement::stale`, `place_unread`,
+  `Frontier`), `crates/athena-core/src/steward.rs` (`stale_holds`, `stale_improvements`, `request_origin`,
+  `frontier_facts`), `crates/athena-core/src/hestia.rs` (`SPEC_LINE` made `pub(crate)`),
+  `crates/athena-cli/src/drain.rs`, `crates/athena-cli/src/display.rs`, `crates/athena-cli/src/main.rs` (the new
+  flag `athena plan --frontier`) and the tests beside them.
+- **Case:** The owner, Sri, after asking for a way to manage task dependency to understand the frontier and seeing
+  the plan: "There's a lot that looks wrong there". On 19 December the plan showed 223 open requests, 180 of them from
+  October and November; 44 were "Give requirement X a mechanism" requests and 19 were root-cause requests Athena
+  filed itself; about 8 came from Sri. Only 18 named a dependency; the rest were ordered by priority and by touched
+  paths, some guessed from words (`facts/framing` from a sentence, a web address, `./setup.sh`). Items sat held for
+  weeks: async-drain build step A9 waited on a step rejected on 31 October with no retry, and 11 more were "awaiting
+  diagnosis" or "needs rewording" since October. Most of the one-in-three improvement turns went to old requirement
+  items, and a new request was not in the order until it was read. These figures are relayed from the person running
+  Athena; they were not measured here, because the live records are not in the working copy.
+- **Decision:** Four rules in code and one view, none stored: no record, config key or data file is added.
+  (1) **Dependency and touched-path rule.** A request depends only on what it declares: a `Depends on` line and the
+  retry link of "try again on <job>" (unchanged, `dependency_ids_in`). A request that has not been read touches only
+  the paths of its own `Files:` lines (`unread_touches`, any letter case); a path-like word in a sentence is never a
+  touched path, even a real file named as evidence. Root cause: `plan_entry` took every path-like word of the text as
+  a touched path, then inferred a rung from those words and added an open question for each one that did not exist,
+  so guesses decided order, rung and questions. After a reading, the touched paths are the reading's deliverables, as
+  before. `request_text_touches` and `looks_like_path` are unchanged: the Steward, Hestia and code-health writers
+  need their exact round trip. (2) **Hold rule.** `steward::stale_holds`, applied by `RealSteps::settle_stale` after
+  the ladder's settle: for an open request on a drained channel (not on hold) whose declared dependency failed with
+  no landed retry, the chain is the job and every job linked to it by "try again on". A chain job still open means
+  nothing is done (the frontier names it). Otherwise, with no retry wanted (4 failed attempts, a job deemed
+  impossible, or a retry someone closed without running it) the request and every open request that depends on it
+  are closed once 14 days (`HELD_STALE_DAYS`) have passed, counted from the latest of its arrival and those events,
+  with a reason that starts `deemed impossible:` and names the dependency and why no retry is wanted; otherwise a
+  retry of the newest failed job is queued at once, with no wait. A retry closed without running ends the rule's
+  retries for that chain, so a retry a person turned down is never queued again. Both actions are existing appends
+  (`queue_retry`, `close_with`). (3) **Order rule.** A request that is unread, whose plan is incomplete only for
+  that reason, is put in the order at the end of its priority tier, after what it depends on and before what depends
+  on it (`place_unread`), and shown as needing a reading; the dispatch loop skips it, and only `Drain::prepare` reads
+  it and checks its plan again. Requests that owe a diagnosed read (two reads refused by one rule) are read before any
+  other unread request. (4) **Improvement-turn rule.** An improvement request that holds a whole line `Spec
+  requirement: <id>`, or addresses a cause recorded in fewer than 3 jobs, and was received 14 or more days ago, is
+  stale: it takes no guaranteed turn and keeps its place in the order (`Improvement::stale`). The Steward's requests,
+  a recurring cause and a throughput design request are never stale. (5) **Frontier.** `athena plan --frontier
+  [--budget] [--json]` (and the `frontier` key of `athena plan --json`) lists the open items as ready (in the order, read, and
+  every declared dependency done), needs reading (with "owes a diagnosed read since <date> (N days)" when it owes
+  one), blocked (each blocker by id with why it is not done, including "its open retry <id>") and flagged; each item
+  shows what finishing it unlocks (the open items that name it, then a count of the rest downstream) and where the
+  request came from. Origin is found by what the records link, never by channel: a whole line `Spec requirement:
+  <id>` is a requirement; text that cites a recorded introspection id is the root cause of the job that introspection
+  is about; a retry has the origin of the job it retries; a steward request that cites a job is Athena's, tied to that
+  job's person request; any other request on `cli` is `person (cli)`.
+- **How criterion 4 (items awaiting diagnosis or needing rewording since October) is met:** by read-first ordering,
+  the existing third-refusal close, and the 14-day close of what depends on them, not by a timer on a request that
+  has not had its promised read. A request set aside after three refusals is closed by the existing settle step
+  (D212); what waits on it is closed 14 days later by rule (2). A request that owes a diagnosed read is read before
+  any other unread request and shown with how long the read has been owed; a rule that closed it on a date, with no
+  drain having read it, would close it without the read D212 promises it. With `--budget 0` or no job room nothing is
+  read and the item stays visible as "owes a diagnosed read", a budget choice and not a hold with no reason. The
+  wording "awaiting diagnosis" no longer exists in non-test code (a test forbids it), so the October lines came from
+  an earlier build; that cannot be settled from the code.
+- **Exits of each new or changed step:** `settle_stale` queued a retry: `queue_retry` writes a queued request that
+  `unmet_dependency` reads through the retry link, so the dependent is released when the retry lands. It closed a
+  request: `close_with` writes a dropped outcome whose reason starts `closed: deemed impossible`, which
+  `deemed_impossible_jobs` reads, so its dependents stay held until closed in the same pass. `queue_retry` refused (a
+  paused line, the kill switch, the budget): a note naming `athena retry <job>`, nothing written, the rule derived
+  again at the next settle. `close_with` failed: "already closed" is ignored, any other error is a note. Records that
+  cannot be loaded: no action. A chain job open, or a retry a person closed and the limit not reached: nothing is
+  done. A verified job whose pull request the host has not merged is not acted on (the plan counts it as met, as
+  before). The drain stopped or crashed between two actions: each is one commit and the next settle derives the
+  rule again from the records. `Drain::prepare` found no room or a stop: the unread request stays in the order,
+  marked as needing a reading, and is not dispatched; `sweep` names it. A read that is refused or leaves the plan
+  incomplete: the request is refused as before and is not placed.
+- **Alternatives:**
+  - (a) Filter guessed paths after `plan_entry` in the drain: rejected, the rung and the open questions are already
+    made from them; the fault is where the paths are taken.
+  - (b) A blocklist of guessed shapes (web address, `./`, slash word): rejected, it drops declared files such as
+    `records/jobs` and keeps prose mentions that have an extension.
+  - (c) Wait 14 days before queueing the retry: rejected, the wait has no purpose once a request waits on the step;
+    only the close needs a limit.
+  - (d) Close a request that owes a diagnosed read after 14 days: rejected (see criterion 4 above).
+  - (e) Label every `cli` request "from the owner": rejected, Hestia files its spec, root-cause and retry requests on
+    `cli` too, which would hide exactly the items the owner complained about.
+  - (f) Remove the guaranteed improvement turn: rejected, Athena's own fresh causes must still run.
+  - (g) A config key for the 14 days or a new record for the frontier: rejected, each needs a schema change and
+    `athena.toml`, out of scope; the frontier is derived and would go stale as a record.
+- **Tradeoff:** Owner prose that names paths only in sentences has no rung until it is read, so the drain makes more
+  reads (not measured). A request that waits on a failed step costs one retry (a model run) before it is closed or
+  freed. A retry that the reader declined stays open and waits for a person, so its dependent has no timer exit
+  while it stays declined; the frontier names the declined retry. A pull request closed unmerged still keeps its
+  line waiting (D212). The 14 days and the stale rule are inferred, not measured.
+- **Reversal cost:** Remove the `settle_stale` call in `RealSteps::settle`, the `stale` field and `place_unread` call
+  in `Drain::prepare`, and the `--frontier` flag of `athena plan`; restore `request_text_touches` in the unread branch
+  of `plan_entry`. No record shape changes, so closed requests stay closed.
+- **Provenance:** Stated: the owner's request after seeing the plan on 19 December, "There's a lot that looks wrong
+  there", and the relayed account above (223 open requests; 44 requirement-mechanism and 19 self-filed root-cause
+  requests; 18 naming a dependency; step A9 waiting on a step rejected on 31 October). Inferred: the 14-day limit, the
+  stale rule for improvement requests, and which exits close and which retry. Assumed: a request on channel `cli` with
+  no link to Athena's own work is a person's; the records hold only a channel, a time and the text for a request, so
+  the frontier says `person (cli)` and cannot say "from Sri". Read: `topics.rs`, `plan.rs`, `steward.rs`,
+  `reading/retry.rs`, `scope_guard.rs`, `manage.rs`, `hestia.rs`, `drain.rs`, `display.rs`, `main.rs`. Ran:
+  `cargo test -p athena-core`, `cargo test -p athena-cli --test drain` (new tests `prose_words_never_become_touched_paths_or_dependencies`,
+  `the_frontier_lists_ready_blocked_unlocks_and_origin`, `stale_holds_*`, `a_request_owing_a_diagnosed_read_is_read_first`,
+  `a_new_unread_request_is_in_the_order_and_the_frontier_before_it_is_read`,
+  `old_self_filed_items_do_not_take_most_improvement_turns`). Not measured: how many of the 223 requests the first
+  drain closes, retries or reads; the effect on read cost. Open: whether 14 days is the right limit, and whether
+  `athena ask` should take a name so the frontier can say who asked.
