@@ -469,6 +469,431 @@ pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Holds that have an exit, the improvement requests that take a turn, and where a request came from
+
+/// How many days a dependent waits, after the last event that ended the chance of a retry, before it is closed.
+/// A constant, not a setting: a setting would need a schema change.
+pub const HELD_STALE_DAYS: i64 = 14;
+
+const DAY_SECONDS: i64 = 86_400;
+
+/// How the jobs ended, for the dependency rule: [`crate::reading::job_history`], with a job the ladder closed
+/// as deemed impossible ended as failed, not dropped (its work will never land, so what depends on it stays
+/// held). The drain and [`stale_holds`] read the one history, so they cannot disagree.
+pub fn dependency_history(records: &Records) -> Vec<crate::plan::JobEnd> {
+    let impossible = crate::scope_guard::deemed_impossible_jobs(records);
+    let mut history = crate::reading::job_history(records);
+    for end in history.iter_mut().filter(|e| impossible.contains(&e.id)) {
+        end.ending = crate::plan::Ending::Failed("deemed impossible".into());
+    }
+    history
+}
+
+/// What [`stale_holds`] finds to do about a request held by a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleAction {
+    /// Queue "try again on `failed`": `failed` is the newest failed job in the chain of `dependency`, which
+    /// `dependent` waits on.
+    RetryDependency {
+        dependency: String,
+        failed: String,
+        dependent: String,
+    },
+    /// Close the open request `id`: what it waits on will not land. `reason` starts `deemed impossible:`, so
+    /// what depends on it stays held.
+    CloseDependent { id: String, reason: String },
+}
+
+fn closed_at(job: &JobRecords) -> Option<Timestamp> {
+    job.later_outcome
+        .as_ref()
+        .or(job.outcome.as_ref())
+        .map(|o| o.at)
+}
+
+fn whole_days(from: Timestamp, now: Timestamp) -> i64 {
+    (now.as_second() - from.as_second()) / DAY_SECONDS
+}
+
+/// The exit for a request held by a dependency that failed (rule of decision D213).
+///
+/// Root cause it addresses: a request that declares `Depends on <job>` waits while that job was rejected, failed,
+/// timed out or went stale with no landed retry, and nothing ended the wait. The ladder retries a line only
+/// after two failed attempts, so a step rejected once was never retried and its dependents were held for weeks.
+///
+/// For each open request on a drained channel that is not on hold, and each declared dependency that
+/// [`crate::plan::unmet_dependency`] reports unmet, take the dependency's chain: the job and every job linked
+/// to it by "try again on":
+///
+/// 1. A chain job that is still open (queued, proposed, declined, dispatched or blocked): nothing to do; the
+///    frontier names it as what the request waits on.
+/// 2. No retry is wanted when the chain holds [`crate::scope_guard::GIVE_UP_ATTEMPTS`] failed jobs, or a job the
+///    ladder deemed impossible, or a retry that someone closed without running it. Once the wait has lasted
+///    [`HELD_STALE_DAYS`] (counted from the latest of the request's arrival and those events), the request and
+///    every open request that depends on it, directly or not, are closed.
+/// 3. Otherwise a retry of the newest failed job in the chain is queued, at once.
+///
+/// Pure: `now` is an argument and nothing is written. A dependency that is not unmet (landed, or ended in a
+/// way the plan counts as done, such as a verified job whose pull request the host has not taken) gets no
+/// action here.
+pub fn stale_holds(records: &Records, now: Timestamp) -> Vec<StaleAction> {
+    use crate::store::JobState as S;
+    let history = dependency_history(records);
+    let impossible = crate::scope_guard::deemed_impossible_jobs(records);
+    let mut open: Vec<&JobRecords> = records
+        .jobs
+        .values()
+        .filter(|j| matches!(j.state(), S::Queued | S::Proposed) && !j.on_hold())
+        .filter(|j| {
+            j.request
+                .as_ref()
+                .is_some_and(|r| DRAINED_CHANNELS.contains(&r.channel.as_str()))
+        })
+        .collect();
+    open.sort_by_key(|j| (j.request.as_ref().map(|r| r.received_at), j.id().clone()));
+    let declared = |job: &JobRecords| -> Vec<String> {
+        let text = job.request.as_ref().map_or("", |r| r.text.as_str());
+        crate::reading::dependency_ids_in(text)
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .filter(|id| id != job.id().as_str())
+            .collect()
+    };
+    let mut actions: Vec<StaleAction> = Vec::new();
+    let mut closing: BTreeSet<String> = BTreeSet::new();
+    let mut retrying: BTreeSet<String> = BTreeSet::new();
+    for job in &open {
+        let id = job.id().as_str();
+        if closing.contains(id) {
+            continue;
+        }
+        let arrived = job.request.as_ref().map(|r| r.received_at);
+        for dep in declared(job) {
+            if crate::plan::retries(id, &dep, &history)
+                || crate::plan::unmet_dependency(&dep, &history).is_none()
+            {
+                continue;
+            }
+            // The chain: the dependency and every job linked to it, directly or not, by "try again on".
+            let mut chain: Vec<String> = vec![dep.clone()];
+            let mut at = 0;
+            while at < chain.len() {
+                let parent = chain[at].clone();
+                for end in history
+                    .iter()
+                    .filter(|e| e.retry_of.as_deref() == Some(parent.as_str()))
+                {
+                    if !chain.contains(&end.id) {
+                        chain.push(end.id.clone());
+                    }
+                }
+                at += 1;
+            }
+            let members: Vec<&JobRecords> = chain
+                .iter()
+                .filter_map(|c| records.jobs.get(c.as_str()))
+                .collect();
+            if members.iter().any(|m| {
+                matches!(
+                    m.state(),
+                    S::Queued | S::Proposed | S::Declined | S::Dispatched | S::Blocked
+                )
+            }) {
+                continue;
+            }
+            let failed: Vec<(&JobRecords, Timestamp)> = members
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.state(),
+                        S::Closed(
+                            OutcomeState::Rejected
+                                | OutcomeState::Failed
+                                | OutcomeState::TimedOut
+                                | OutcomeState::Stale
+                        )
+                    )
+                })
+                .filter_map(|m| Some((*m, closed_at(m)?)))
+                .collect();
+            let deemed: Vec<&&JobRecords> = members
+                .iter()
+                .filter(|m| impossible.iter().any(|i| i == m.id().as_str()))
+                .collect();
+            let turned_down: Vec<(&JobRecords, Timestamp)> = members
+                .iter()
+                .filter(|m| {
+                    history
+                        .iter()
+                        .any(|e| e.id == m.id().as_str() && e.retry_of.is_some())
+                        && !impossible.iter().any(|i| i == m.id().as_str())
+                        && matches!(
+                            m.state(),
+                            S::Closed(
+                                OutcomeState::Dropped
+                                    | OutcomeState::Declined
+                                    | OutcomeState::Abandoned
+                                    | OutcomeState::Closed
+                            )
+                        )
+                })
+                .filter_map(|m| Some((*m, closed_at(m)?)))
+                .collect();
+            let why = if !deemed.is_empty() {
+                Some("it was deemed impossible".to_string())
+            } else if failed.len() >= crate::scope_guard::GIVE_UP_ATTEMPTS {
+                Some(format!(
+                    "{} attempts failed, the most the drain makes",
+                    failed.len()
+                ))
+            } else {
+                turned_down.iter().max_by_key(|(_, at)| *at).map(|(m, at)| {
+                    format!(
+                        "its retry {} was closed on {} without running",
+                        m.id(),
+                        &at.to_string()[..10]
+                    )
+                })
+            };
+            let Some(why) = why else {
+                // A retry is wanted: queue one of the newest failed job, once for the chain.
+                if let Some((newest, _)) = failed.iter().max_by_key(|(m, at)| (*at, m.id().clone()))
+                    && retrying.insert(newest.id().as_str().to_string())
+                {
+                    actions.push(StaleAction::RetryDependency {
+                        dependency: dep.clone(),
+                        failed: newest.id().as_str().to_string(),
+                        dependent: id.to_string(),
+                    });
+                }
+                continue;
+            };
+            let since = [arrived]
+                .into_iter()
+                .flatten()
+                .chain(failed.iter().map(|(_, at)| *at))
+                .chain(turned_down.iter().map(|(_, at)| *at))
+                .chain(deemed.iter().filter_map(|m| closed_at(m)))
+                .max()
+                .unwrap_or(now);
+            let days = whole_days(since, now);
+            if days < HELD_STALE_DAYS {
+                continue;
+            }
+            actions.push(StaleAction::CloseDependent {
+                id: id.to_string(),
+                reason: format!(
+                    "deemed impossible: it depends on {dep}, which has no landed retry and none is wanted ({why}); it has waited {days} days (the limit is {HELD_STALE_DAYS}). Ask again without that dependency"
+                ),
+            });
+            closing.insert(id.to_string());
+            // What waits on a closed request waits for nothing: close it in the same pass.
+            let mut at = vec![id.to_string()];
+            while let Some(parent) = at.pop() {
+                for other in &open {
+                    let other_id = other.id().as_str();
+                    if closing.contains(other_id) || !declared(other).contains(&parent) {
+                        continue;
+                    }
+                    closing.insert(other_id.to_string());
+                    actions.push(StaleAction::CloseDependent {
+                        id: other_id.to_string(),
+                        reason: format!(
+                            "deemed impossible: it depends on {parent}, which was closed because {dep} will not land"
+                        ),
+                    });
+                    at.push(other_id.to_string());
+                }
+            }
+            break;
+        }
+    }
+    actions
+}
+
+/// The improvement requests that take no guaranteed turn ([`crate::plan::Improvement::stale`]): old
+/// requirement-mechanism requests (a whole line `Spec requirement: <id>`) and old one-off root-cause requests
+/// (a cause recorded in fewer than [`crate::plan::REPEAT_URGENT_JOBS`] jobs), received at least
+/// [`HELD_STALE_DAYS`] before `now`. The Steward's requests, a recurring cause and a throughput design request
+/// are never stale. Found by what the records link, never by channel or title.
+pub fn stale_improvements(
+    records: &Records,
+    improvement: &crate::plan::Improvement,
+    now: Timestamp,
+) -> BTreeSet<String> {
+    improvement
+        .items
+        .iter()
+        .filter(|id| {
+            let Some(request) = records
+                .jobs
+                .get(id.as_str())
+                .and_then(|j| j.request.as_ref())
+            else {
+                return false;
+            };
+            if request.channel == REQUEST_CHANNEL
+                || whole_days(request.received_at, now) < HELD_STALE_DAYS
+            {
+                return false;
+            }
+            let spec = spec_requirement_in(&request.text).is_some();
+            let one_off = improvement
+                .cause_jobs
+                .get(id.as_str())
+                .is_some_and(|jobs| *jobs < crate::plan::REPEAT_URGENT_JOBS);
+            spec || one_off
+        })
+        .cloned()
+        .collect()
+}
+
+/// The requirement id on a whole line `Spec requirement: <id>` of a request, if it holds one.
+fn spec_requirement_in(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(crate::hestia::SPEC_LINE)?.trim();
+        (!rest.is_empty()).then(|| rest.to_string())
+    })
+}
+
+/// The most links followed to find where a request came from.
+const ORIGIN_HOPS: usize = 5;
+
+/// Where the request `id` came from, found by what the records link, in this order: a whole line
+/// `Spec requirement: <id>` (a requirement); text that cites the id of a recorded introspection (the root
+/// cause of the job it is about); a retry ("try again on <job>", the origin of that job); a request of the
+/// steward that cites a job; any other request on a channel the user queues on (a person's). The channel alone
+/// never decides: Athena's own reviews file their requests on that channel too. The records hold only the
+/// channel for a request, not a name, so a person's request is `person (cli)`.
+pub fn request_origin(records: &Records, id: &str) -> crate::plan::Origin {
+    origin_following(records, id, &mut Vec::new())
+}
+
+fn origin_following(records: &Records, id: &str, seen: &mut Vec<String>) -> crate::plan::Origin {
+    use crate::plan::{Origin, OriginKind};
+    let athena = Origin {
+        kind: OriginKind::Athena,
+        label: "Athena".into(),
+        request: None,
+    };
+    let Some(request) = records.jobs.get(id).and_then(|j| j.request.as_ref()) else {
+        return athena;
+    };
+    if seen.len() >= ORIGIN_HOPS || seen.iter().any(|s| s == id) {
+        return athena;
+    }
+    seen.push(id.to_string());
+    let text = request.text.as_str();
+    if let Some(requirement) = spec_requirement_in(text) {
+        return Origin {
+            kind: OriginKind::Requirement,
+            label: format!("requirement {requirement}"),
+            request: None,
+        };
+    }
+    let mut about: Vec<String> = Vec::new();
+    for introspection in records
+        .introspections
+        .iter()
+        .filter(|i| text.contains(i.id.as_str()))
+    {
+        if let Some(job) = &introspection.job
+            && !about.iter().any(|a| a == job.as_str())
+            && about.len() < crate::reading::MAX_REFERENCED_JOBS
+        {
+            about.push(job.as_str().to_string());
+        }
+    }
+    if records
+        .introspections
+        .iter()
+        .any(|i| text.contains(i.id.as_str()))
+    {
+        let request = about
+            .first()
+            .and_then(|job| origin_following(records, job, seen).request);
+        let label = if about.is_empty() {
+            "root cause".to_string()
+        } else {
+            format!("root cause of job {}", about.join(", "))
+        };
+        return Origin {
+            kind: OriginKind::RootCause,
+            label,
+            request,
+        };
+    }
+    if let Some(retried) = crate::reading::retried_job(records, text) {
+        let mut origin = origin_following(records, retried.as_str(), seen);
+        origin.label = format!("{}, retry of {retried}", origin.label);
+        return origin;
+    }
+    if request.channel == REQUEST_CHANNEL {
+        let cited = crate::reading::job_ids_in(text)
+            .into_iter()
+            .find(|job| job.as_str() != id && records.jobs.contains_key(job.as_str()));
+        return match cited {
+            Some(job) => Origin {
+                kind: OriginKind::Athena,
+                label: format!("Athena steward, about job {job}"),
+                request: origin_following(records, job.as_str(), seen).request,
+            },
+            None => Origin {
+                label: "Athena steward".into(),
+                ..athena
+            },
+        };
+    }
+    if request.channel == USER_QUEUE_CHANNEL {
+        return Origin {
+            kind: OriginKind::Person,
+            label: format!("person ({USER_QUEUE_CHANNEL})"),
+            request: Some(id.to_string()),
+        };
+    }
+    athena
+}
+
+/// What the frontier needs from the records about the requests `ids`: where each came from and, for a request
+/// that owes a diagnosed read ([`crate::reading::RefusalRung::Diagnose`]), since when. The date is the end of
+/// the newest reader run on it, else when it was received.
+pub fn frontier_facts(
+    records: &Records,
+    ids: &[String],
+    now: Timestamp,
+) -> crate::plan::FrontierFacts {
+    let mut facts = crate::plan::FrontierFacts::default();
+    for id in ids {
+        let Some(job) = records.jobs.get(id.as_str()) else {
+            continue;
+        };
+        facts
+            .origins
+            .insert(id.clone(), request_origin(records, id));
+        if crate::reading::refusal_rung(job) == crate::reading::RefusalRung::Diagnose {
+            let since = job
+                .invocations
+                .iter()
+                .filter(|i| i.role == Role::Reader)
+                .map(|i| i.ended_at)
+                .max()
+                .or(job.request.as_ref().map(|r| r.received_at));
+            if let Some(since) = since {
+                facts.owed_since.insert(
+                    id.clone(),
+                    format!(
+                        "owes a diagnosed read since {} ({} days)",
+                        &since.to_string()[..10],
+                        whole_days(since, now)
+                    ),
+                );
+            }
+        }
+    }
+    facts
+}
+
 /// The jobs of the drained channels that were interrupted (for example by a restart): dispatched, with no
 /// closing record and no process working on them (`running` says which are), oldest first. Drain retries
 /// them. A job that a later request already retries ("try again on <job>") is left out, so it is retried
@@ -3583,5 +4008,433 @@ mod tests {
         release.send(()).unwrap();
         finished.recv().unwrap();
         wait_for_background();
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Holds with an exit, stale improvement requests, and where a request came from
+
+    const DEP: &str = "20261031-100000-aaaa";
+    const DEP_RETRY: &str = "20261101-100000-bbbb";
+    const WAITING: &str = "20261102-100000-cccc";
+    const BEHIND: &str = "20261102-110000-dddd";
+
+    fn day(n: i64) -> Timestamp {
+        let start: Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
+        start + jiff::SignedDuration::from_hours(24 * n)
+    }
+
+    /// Adds a request job `id` on `channel`, received at day `received`, that ended as `ended` (state, reason, day)
+    /// or is still open.
+    fn request_job(
+        records: &mut Records,
+        id: &str,
+        channel: &str,
+        text: &str,
+        received: i64,
+        ended: Option<(OutcomeState, &str, i64)>,
+    ) {
+        let job = JobId::parse(id).unwrap();
+        records.jobs.insert(
+            id.to_string(),
+            crate::store::JobRecords {
+                id: Some(job.clone()),
+                request: Some(Request {
+                    job: job.clone(),
+                    text: text.into(),
+                    received_at: day(received),
+                    channel: channel.into(),
+                }),
+                outcome: ended.map(|(state, reason, at)| athena_data::records::Outcome {
+                    job: job.clone(),
+                    state,
+                    reason: reason.into(),
+                    at: day(at),
+                    totals: None,
+                    branch: None,
+                    base_commit: None,
+                    candidate_commit: None,
+                    after_blocked: false,
+                    through_commit: None,
+                }),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// A step rejected on day 0 and a request that depends on it, received on day 1.
+    fn rejected_step_and_dependent() -> Records {
+        let mut records = Records::default();
+        request_job(
+            &mut records,
+            DEP,
+            USER_QUEUE_CHANNEL,
+            "Build step A9",
+            0,
+            Some((OutcomeState::Rejected, "rejected", 0)),
+        );
+        request_job(
+            &mut records,
+            WAITING,
+            USER_QUEUE_CHANNEL,
+            &format!("Build step A10\nDepends on {DEP}"),
+            1,
+            None,
+        );
+        records
+    }
+
+    fn closes(actions: &[StaleAction]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                StaleAction::CloseDependent { id, .. } => Some(id.as_str()),
+                StaleAction::RetryDependency { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stale_holds_retry_a_rejected_dependency_at_once() {
+        let records = rejected_step_and_dependent();
+        // The day after the rejection: no waiting period for the retry.
+        assert_eq!(
+            stale_holds(&records, day(1)),
+            [StaleAction::RetryDependency {
+                dependency: DEP.into(),
+                failed: DEP.into(),
+                dependent: WAITING.into(),
+            }]
+        );
+        // A retry that is open is what the request waits on: nothing more is queued.
+        let mut with_retry = records.clone();
+        request_job(
+            &mut with_retry,
+            DEP_RETRY,
+            USER_QUEUE_CHANNEL,
+            &format!("try again on {DEP}"),
+            1,
+            None,
+        );
+        assert_eq!(stale_holds(&with_retry, day(30)), []);
+    }
+
+    #[test]
+    fn stale_holds_do_not_requeue_a_retry_a_person_closed() {
+        let mut records = rejected_step_and_dependent();
+        request_job(
+            &mut records,
+            DEP_RETRY,
+            USER_QUEUE_CHANNEL,
+            &format!("try again on {DEP}"),
+            1,
+            Some((OutcomeState::Dropped, "closed: not now", 2)),
+        );
+        for at in [2, 3, 10, 15] {
+            let actions = stale_holds(&records, day(at));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, StaleAction::RetryDependency { .. })),
+                "day {at}: no retry again once one was closed without running: {actions:?}"
+            );
+        }
+        // The wait is counted from the close, so it has not lasted the limit on day 15.
+        assert_eq!(stale_holds(&records, day(15)), []);
+        let actions = stale_holds(&records, day(17));
+        assert_eq!(closes(&actions), [WAITING]);
+        let StaleAction::CloseDependent { reason, .. } = &actions[0] else {
+            unreachable!()
+        };
+        assert!(reason.starts_with("deemed impossible:"), "{reason}");
+        assert!(
+            reason.contains(DEP) && reason.contains("was closed on"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn stale_holds_close_dependents_after_the_limit_when_no_retry_is_possible() {
+        let mut records = rejected_step_and_dependent();
+        // Four failed attempts in the chain: the most the drain makes.
+        let chain = [
+            ("20261101-100000-b001", DEP),
+            ("20261101-110000-b002", "20261101-100000-b001"),
+            ("20261101-120000-b003", "20261101-110000-b002"),
+        ];
+        for (n, (id, of)) in chain.iter().enumerate() {
+            request_job(
+                &mut records,
+                id,
+                USER_QUEUE_CHANNEL,
+                &format!("try again on {of}"),
+                1,
+                Some((OutcomeState::Rejected, "rejected", 2 + n as i64)),
+            );
+        }
+        request_job(
+            &mut records,
+            BEHIND,
+            USER_QUEUE_CHANNEL,
+            &format!("Build step A11\nDepends on {WAITING}"),
+            1,
+            None,
+        );
+        assert_eq!(stale_holds(&records, day(6)), []);
+        let actions = stale_holds(&records, day(30));
+        assert_eq!(closes(&actions), [WAITING, BEHIND]);
+        for action in &actions {
+            let StaleAction::CloseDependent { reason, .. } = action else {
+                panic!("{action:?}")
+            };
+            assert!(reason.starts_with("deemed impossible:"), "{reason}");
+        }
+        let StaleAction::CloseDependent { reason, .. } = &actions[0] else {
+            unreachable!()
+        };
+        assert!(
+            reason.contains(DEP) && reason.contains("4 attempts"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn stale_holds_close_what_waits_on_a_job_the_ladder_deemed_impossible() {
+        let mut records = rejected_step_and_dependent();
+        request_job(
+            &mut records,
+            DEP,
+            USER_QUEUE_CHANNEL,
+            "Build step A9",
+            0,
+            Some((
+                OutcomeState::Dropped,
+                "closed: deemed impossible: its last 3 reads were refused",
+                0,
+            )),
+        );
+        assert_eq!(stale_holds(&records, day(5)), []);
+        assert_eq!(closes(&stale_holds(&records, day(20))), [WAITING]);
+    }
+
+    #[test]
+    fn stale_holds_take_no_action_on_a_dependency_that_is_not_unmet() {
+        let mut records = rejected_step_and_dependent();
+        // Landed: met. Abandoned (for example a verified job the host never took): the plan counts it as done.
+        for state in [OutcomeState::Landed, OutcomeState::Abandoned] {
+            request_job(
+                &mut records,
+                DEP,
+                USER_QUEUE_CHANNEL,
+                "Build step A9",
+                0,
+                Some((state, "ended", 0)),
+            );
+            assert_eq!(stale_holds(&records, day(90)), [], "{state:?}");
+        }
+        // A request on hold, or on another channel, is left alone.
+        let mut records = rejected_step_and_dependent();
+        records
+            .jobs
+            .get_mut(WAITING)
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap()
+            .channel = "web".into();
+        assert_eq!(stale_holds(&records, day(90)), []);
+    }
+
+    fn improvement_of_items(ids: &[&str], cause: &[(&str, usize)]) -> crate::plan::Improvement {
+        crate::plan::Improvement {
+            items: ids.iter().map(|s| s.to_string()).collect(),
+            cause_jobs: cause.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_improvements_are_old_requirement_and_one_off_cause_requests_only() {
+        let spec = format!("Give R-1 a mechanism\n\n{}R-1\n", crate::hestia::SPEC_LINE);
+        let mut records = Records::default();
+        request_job(
+            &mut records,
+            "20261001-100000-s001",
+            USER_QUEUE_CHANNEL,
+            &spec,
+            0,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261001-100000-s002",
+            USER_QUEUE_CHANNEL,
+            &spec,
+            20,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261001-100000-c001",
+            USER_QUEUE_CHANNEL,
+            "Fix a cause",
+            0,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261001-100000-c002",
+            USER_QUEUE_CHANNEL,
+            "Fix a repeated cause",
+            0,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261001-100000-t001",
+            USER_QUEUE_CHANNEL,
+            "Design the speed-up",
+            0,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261001-100000-w001",
+            REQUEST_CHANNEL,
+            "Steward finding",
+            0,
+            None,
+        );
+        let items = [
+            "20261001-100000-s001",
+            "20261001-100000-s002",
+            "20261001-100000-c001",
+            "20261001-100000-c002",
+            "20261001-100000-t001",
+            "20261001-100000-w001",
+        ];
+        let improvement = improvement_of_items(
+            &items,
+            &[
+                ("20261001-100000-c001", 2),
+                ("20261001-100000-c002", crate::plan::REPEAT_URGENT_JOBS),
+            ],
+        );
+        let stale = stale_improvements(&records, &improvement, day(25));
+        assert_eq!(
+            stale.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["20261001-100000-c001", "20261001-100000-s001"],
+            "old requirement item and old one-off cause; not a recent one, a recurring cause, a design request or the steward's"
+        );
+    }
+
+    #[test]
+    fn frontier_origin_follows_record_links_not_the_channel() {
+        use athena_data::records::{IntrospectionStatus, IntrospectionTrigger, PreventionKind};
+        let person = "20261101-090000-pppp";
+        let mut records = Records::default();
+        request_job(
+            &mut records,
+            person,
+            USER_QUEUE_CHANNEL,
+            "Make the plan show the frontier",
+            0,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261101-090100-rrrr",
+            USER_QUEUE_CHANNEL,
+            &format!("Give R-7 a mechanism\n\n{}R-7\n", crate::hestia::SPEC_LINE),
+            1,
+            None,
+        );
+        let introspection_id = RecordId::parse("20261102-090000-1abc").unwrap();
+        records
+            .introspections
+            .push(athena_data::records::IntrospectionRecord {
+                id: introspection_id.clone(),
+                at: day(2),
+                trigger: IntrospectionTrigger::Rejection,
+                job: Some(JobId::parse(person).unwrap()),
+                intervention: None,
+                class_of_work: "code".into(),
+                category: "rejected".into(),
+                what_happened: None,
+                failure_class: None,
+                new_class: false,
+                earlier_cases: Vec::new(),
+                decisions_matched: Vec::new(),
+                cause: Some("a cause".into()),
+                prevention_kind: Some(PreventionKind::CodeCheck),
+                prevention: None,
+                proposed_request: None,
+                evidence: None,
+                status: IntrospectionStatus::Recorded,
+                failure: None,
+                flags: Vec::new(),
+                other_causes: Vec::new(),
+                open_hypotheses: Vec::new(),
+                contradictions: Vec::new(),
+                dropped_ids: Vec::new(),
+                planning_stopped: false,
+                from_jev: false,
+                jev: None,
+            });
+        request_job(
+            &mut records,
+            "20261102-100000-cccc",
+            USER_QUEUE_CHANNEL,
+            &format!("Fix the cause\n\nSee introspection {introspection_id}."),
+            2,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261103-100000-tttt",
+            USER_QUEUE_CHANNEL,
+            &format!("try again on {person}"),
+            3,
+            None,
+        );
+        request_job(
+            &mut records,
+            "20261103-110000-ssss",
+            REQUEST_CHANNEL,
+            &format!("Look again at job {person}"),
+            3,
+            None,
+        );
+        use crate::plan::OriginKind::*;
+        let of = |id: &str| request_origin(&records, id);
+        let p = of(person);
+        assert_eq!(
+            (p.kind, p.label.as_str(), p.request.as_deref()),
+            (Person, "person (cli)", Some(person))
+        );
+        let r = of("20261101-090100-rrrr");
+        assert_eq!(
+            (r.kind, r.label.as_str(), r.request),
+            (Requirement, "requirement R-7", None)
+        );
+        let c = of("20261102-100000-cccc");
+        assert_eq!(c.kind, RootCause);
+        assert_eq!(c.label, format!("root cause of job {person}"));
+        assert_eq!(c.request.as_deref(), Some(person));
+        let t = of("20261103-100000-tttt");
+        assert_eq!(t.kind, Person);
+        assert!(
+            t.label.ends_with(&format!("retry of {person}")),
+            "{}",
+            t.label
+        );
+        assert_eq!(t.request.as_deref(), Some(person));
+        let s = of("20261103-110000-ssss");
+        assert_eq!(s.kind, Athena);
+        assert_eq!(s.request.as_deref(), Some(person));
+        // Facts: the same origins, and the owed-read age only for a request owing one.
+        let ids: Vec<String> = records.jobs.keys().cloned().collect();
+        let facts = frontier_facts(&records, &ids, day(5));
+        assert_eq!(facts.origins.len(), ids.len());
+        assert!(facts.owed_since.is_empty());
     }
 }

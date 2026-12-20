@@ -3264,7 +3264,7 @@ mod tests {
         use athena_data::roles::Ladder;
         let mut job = job_with_checks(vec![]);
         job.request.as_mut().unwrap().text =
-            "Add a greeting to crates/cli/src/main.rs after 20261012-075824-1x28\n- it prints hello\n- cargo test passes"
+            "Add a greeting to crates/cli/src/main.rs after 20261012-075824-1x28\nFiles: crates/cli/src/main.rs\n- it prints hello\n- cargo test passes"
                 .into();
         let everything = Lookup {
             job_exists: &|_| true,
@@ -3288,9 +3288,20 @@ mod tests {
         assert_eq!(
             entry.rung,
             Some(Ladder::Implementation),
-            "inferred from the path"
+            "inferred from the declared path"
         );
         assert!(entry.missing().is_empty());
+
+        // Words in a sentence are never touched paths: with no `Files:` line nothing is touched and no rung
+        // is inferred until the request is read.
+        let prose = "Add a greeting to crates/cli/src/main.rs\n- it prints hello";
+        job.request.as_mut().unwrap().text = prose.into();
+        let entry = plan_entry(&job, None, &everything);
+        assert!(entry.touches.is_empty(), "{:?}", entry.touches);
+        assert_eq!(entry.rung, None);
+        job.request.as_mut().unwrap().text =
+            "Add a greeting to crates/cli/src/main.rs after 20261012-075824-1x28\nFiles: crates/cli/src/main.rs\n- it prints hello\n- cargo test passes"
+                .into();
 
         job.request.as_mut().unwrap().text = format!(
             "{}\nDepends on 20261012-075824-1x28",
@@ -3299,7 +3310,7 @@ mod tests {
         let entry = plan_entry(&job, None, &everything);
         assert_eq!(entry.depends_on, ["20261012-075824-1x28"]);
         job.request.as_mut().unwrap().text =
-            "Add a greeting to crates/cli/src/main.rs after 20261012-075824-1x28\n- it prints hello\n- cargo test passes"
+            "Add a greeting to crates/cli/src/main.rs after 20261012-075824-1x28\nFiles: crates/cli/src/main.rs\n- it prints hello\n- cargo test passes"
                 .into();
 
         job.readings = vec![final_reading(&job)];
@@ -3389,7 +3400,7 @@ mod tests {
             e.id = id.into();
             e
         };
-        let old_typo = entry("old", "Fix a typo in README.md");
+        let old_typo = entry("old", "Fix a typo in README.md\nFiles: README.md");
         let new_speed = entry("new", "Route CI jobs with intelligent routing");
         assert_eq!(
             old_typo.rung,
@@ -3523,12 +3534,13 @@ mod tests {
     #[test]
     fn the_first_line_is_not_copied_into_acceptance() {
         let mut job = job_with_checks(vec![]);
-        job.request.as_mut().unwrap().text = "Fix the typo in README.md".into();
+        job.request.as_mut().unwrap().text = "Fix the typo in README.md\nFiles: README.md".into();
         let entry = plan_entry(&job, None, &nothing_known());
         assert!(entry.acceptance.is_empty(), "{:?}", entry.acceptance);
         assert_eq!(entry.missing(), ["acceptance"]);
         // Explicit bullets fill it, and a reading's criteria fill it once read.
-        job.request.as_mut().unwrap().text = "Fix the typo in README.md\n* it reads 'the'".into();
+        job.request.as_mut().unwrap().text =
+            "Fix the typo in README.md\nFiles: README.md\n* it reads 'the'".into();
         assert_eq!(
             plan_entry(&job, None, &nothing_known()).acceptance,
             ["* it reads 'the'"]
@@ -3550,11 +3562,13 @@ mod tests {
         };
         assert_eq!(rung_of("make it better"), None);
         assert_eq!(rung_of("tidy things up a bit"), None);
-        // A word such as "fix" or "typo" is not evidence by itself; a touched path is.
+        // A word such as "fix" or "typo" is not evidence by itself; a declared touched path is, and a path
+        // named in a sentence is not.
         assert_eq!(rung_of("fix the typo in the intro"), None);
         assert_eq!(rung_of("fix a bug"), None);
+        assert_eq!(rung_of("fix the typo in README.md"), None);
         assert_eq!(
-            rung_of("fix the typo in README.md"),
+            rung_of("fix the typo in README.md\nFiles: README.md"),
             Some(Ladder::Implementation)
         );
         assert_eq!(
@@ -3587,7 +3601,7 @@ mod tests {
     fn open_questions_name_a_missing_path_and_an_unresolved_job_for_read_and_unread_requests() {
         let mut job = job_with_checks(vec![]);
         job.request.as_mut().unwrap().text =
-            "Update crates/gone/src/x.rs and docs/here.md\nDepends on 20261012-075824-1x28\n- it works"
+            "Update crates/gone/src/x.rs and docs/here.md\nFiles: crates/gone/src/x.rs, docs/here.md\nDepends on 20261012-075824-1x28\n- it works"
                 .into();
         let lookup = Lookup {
             job_exists: &|_| false,
@@ -3790,6 +3804,49 @@ mod tests {
         );
         assert!(entry.missing().is_empty(), "{:?}", entry.missing());
         entry
+    }
+
+    #[test]
+    fn unread_touches_are_declared_files_only() {
+        let none: [&str; 0] = [];
+        for prose in [
+            "Fix the page at https://example.org/a/b\n- it loads",
+            "Fix it, see example.org/a/b for why\n- it loads",
+            "Keep facts/framing intact\n- it stays",
+            "Run ./setup.sh first\n- it runs",
+            "Cite docs/decisions.md as evidence\n- it is cited",
+        ] {
+            assert_eq!(unread_touches(prose), none, "{prose}");
+            let mut job = job_with_checks(vec![]);
+            job.request.as_mut().unwrap().text = prose.into();
+            let lookup = Lookup {
+                job_exists: &|_| true,
+                path_exists: &|_| false,
+                brief: &[],
+            };
+            let entry = plan_entry(&job, None, &lookup);
+            assert!(entry.touches.is_empty(), "{prose}: {:?}", entry.touches);
+            assert!(entry.depends_on.is_empty(), "{prose}");
+            assert!(
+                entry.open_questions.is_empty(),
+                "no open question about a path nobody declared: {:?}",
+                entry.open_questions
+            );
+            assert_eq!(entry.rung, None, "{prose}: no rung from a guessed path");
+        }
+        assert_eq!(
+            unread_touches("Do it\nFiles: crates/x/src/a.rs, docs/design/\n- done"),
+            ["crates/x/src/a.rs", "docs/design/"]
+        );
+        assert_eq!(
+            unread_touches("Do it\nFiles: records/jobs"),
+            ["records/jobs"]
+        );
+        assert_eq!(
+            unread_touches("Do it\n  files: crates/x/src/a.rs\nFILES: crates/x/src/a.rs b/c.rs"),
+            ["crates/x/src/a.rs", "b/c.rs"],
+            "any letter case, without repeats"
+        );
     }
 
     fn rejected_history() -> Vec<crate::plan::JobEnd> {

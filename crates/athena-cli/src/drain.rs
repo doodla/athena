@@ -842,6 +842,12 @@ pub trait Steps {
     fn improvement(&self) -> athena_core::plan::Improvement {
         athena_core::plan::Improvement::default()
     }
+    /// What the frontier shows about the requests `ids` that the plan entries do not hold: where each came from
+    /// (found by what the records link) and, for a request that owes a diagnosed read, since when
+    /// ([`athena_core::steward::frontier_facts`]). The default knows nothing, so the frontier shows no origin.
+    fn frontier_facts(&self, _ids: &[String]) -> athena_core::plan::FrontierFacts {
+        athena_core::plan::FrontierFacts::default()
+    }
     /// Whether the user asked the loop to stop. It is asked only between jobs, never during one, so a job
     /// that has started is finished (and landed and rated) first. Not asking to stop is the default.
     fn stop_requested(&self) -> bool {
@@ -1528,6 +1534,10 @@ struct State {
     /// The items in `pause_held` that are held because their request is set aside as needing rewording, or
     /// wait on one (the dependents' reasons are in `pause_held`), with the set-aside reason. Replaced by each plan.
     set_aside_held: BTreeMap<String, String>,
+    /// The requests the last plan put in the order before they were read ([`athena_core::plan::place_unread`]),
+    /// each with why. They are shown in the order and never dispatched: only `Drain::prepare` reads them, and
+    /// only the plan it re-checks after the read may order them for work. Replaced by each plan.
+    unread: BTreeMap<String, String>,
     /// What each new plan of this run needs to remember from the ones before.
     carry: Carry,
     /// Workers whose run passed and whose job is not landed yet, in the order the runs passed.
@@ -2867,7 +2877,18 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 .filter(|(id, _)| !forced.iter().any(|f| &f.id == id))
                 .collect()
         };
-        for idx in 0..view.items.len() {
+        // A request that owes a diagnosed read (two reads refused by one rule; one more is made, told which)
+        // is read before any other unread one, so the promised read is not left waiting behind newer
+        // requests. Inside each group the queue's own order (oldest first) stands.
+        let owed: BTreeSet<String> = {
+            let ids: Vec<String> = view.items.iter().map(|i| i.job.clone()).collect();
+            self.steps.diagnose_owed(&ids).into_iter().collect()
+        };
+        // The items this pass read: whatever their plan still lacks, they are not unread.
+        let mut read_here: BTreeSet<String> = BTreeSet::new();
+        let mut read_order: Vec<usize> = (0..view.items.len()).collect();
+        read_order.sort_by_key(|&idx| !owed.contains(&view.items[idx].job));
+        for idx in read_order {
             // An interrupted job was read before it ran; its retry reads the request again.
             if view.items[idx].read || view.items[idx].interrupted {
                 continue;
@@ -2906,6 +2927,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 view.plan[pos].missing().join(", ")
             ));
             let read = self.steps.read(ReadOf::Queued(&id));
+            read_here.insert(id.clone());
             {
                 let mut st = self.st();
                 st.budget.add(read.cost);
@@ -3012,11 +3034,18 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             let mut st = self.st();
             improvement.since_turn = st.since_turn;
             improvement.tried = st.tried.clone();
-            st.improving = improvement.items.iter().cloned().collect();
+            // A stale item takes no turn, so dispatching it counts as ordinary work.
+            st.improving = improvement
+                .items
+                .iter()
+                .filter(|id| !improvement.stale.contains(*id))
+                .cloned()
+                .collect();
         }
+        let history = self.steps.job_history();
         let (mut plan, entries) = Plan::build_improving(
             &entries,
-            &self.steps.job_history(),
+            &history,
             self.steps.priority_caps(),
             &self.steps.person_set(),
             &improvement,
@@ -3038,6 +3067,48 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 d.cap
             ));
         }
+        // A request nobody has read has an incomplete plan only for that reason, so it would be missing from
+        // the order. It is put in the order, at the end of its priority tier, and marked as needing a reading:
+        // visible now, and not dispatched until `prepare` has read it and checked its plan again.
+        let unread: BTreeMap<String, String> = view
+            .items
+            .iter()
+            .filter(|i| !i.read && !i.interrupted)
+            .filter(|i| {
+                !carry.prepared.contains_key(&i.job)
+                    && !read_here.contains(&i.job)
+                    && !held.contains_key(&i.job)
+            })
+            .filter(|i| !forced.iter().any(|f| f.id == i.job))
+            .filter_map(|i| {
+                let entry = entries.iter().find(|e| e.id == i.job)?;
+                // An item waiting on something that will not be ordered stays out of the order too: it is
+                // blocked, not merely unread, and the frontier says on what.
+                let waits_on_refused = entry.depends_on.iter().any(|d| {
+                    held.contains_key(d)
+                        || forced.iter().any(|f| f.id == *d)
+                        || (!athena_core::plan::retries(&entry.id, d, &history)
+                            && athena_core::plan::unmet_word(d, &history).is_some())
+                });
+                (!entry.on_hold && !entry.missing().is_empty() && !waits_on_refused).then(|| {
+                    let why = if owed.contains(&i.job) {
+                        "owes a diagnosed read"
+                    } else {
+                        "not read yet"
+                    };
+                    (i.job.clone(), why.to_string())
+                })
+            })
+            .collect();
+        let placed = athena_core::plan::place_unread(
+            &mut plan,
+            &entries,
+            &unread.keys().cloned().collect::<BTreeSet<String>>(),
+        );
+        self.st().unread = unread
+            .into_iter()
+            .filter(|(id, _)| placed.contains(id))
+            .collect();
         plan.refused.extend(forced);
         // In queue order, so the list does not depend on the map.
         for (id, title) in view.items.iter().map(|i| (&i.job, &i.title)) {
@@ -3110,12 +3181,24 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     /// the last wave worked. An item is logged only now, not when first seen, because a new plan can make it
     /// workable.
     fn sweep(&self, view: &QueueView, plan: &Plan, wave: &[String]) {
-        let tried = self.st().tried.clone();
+        let (tried, unread) = {
+            let st = self.st();
+            (st.tried.clone(), st.unread.clone())
+        };
         for refusal in &plan.refused {
             if !tried.contains(&refusal.id) {
                 self.pass_over(&refusal.id, &refusal.reason);
             }
         }
+        // In the order but never read: named, so it is not mistaken for work that was ready and skipped.
+        for (id, why) in unread.iter().filter(|(id, _)| !tried.contains(*id)) {
+            self.pass_over(
+                id,
+                &format!("needs reading: {why}; the run ended before it could be read"),
+            );
+        }
+        // An item that needs reading is not dispatched: the read is made by `prepare`.
+        let tried: BTreeSet<String> = tried.into_iter().chain(unread.into_keys()).collect();
         for id in plan.cyclic.iter().filter(|id| !tried.contains(*id)) {
             self.pass_over(
                 id,
@@ -3275,6 +3358,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 passed_over: BTreeSet::new(),
                 pause_held: BTreeMap::new(),
                 set_aside_held: BTreeMap::new(),
+                unread: BTreeMap::new(),
                 carry: Carry::default(),
                 queue: LandingQueue::default(),
                 rebases: RebaseTally::default(),
@@ -3934,7 +4018,9 @@ fn drain_with<'a, S: Steps + ?Sized, U: Ui + ?Sized>(
         }
         let mut batches = {
             let st = d.st();
-            batches_for(&view.items, &view.plan, &plan, &st.tried)
+            // An item placed in the order before it was read is not dispatched: `prepare` reads it first.
+            let skip: BTreeSet<String> = st.tried.iter().chain(st.unread.keys()).cloned().collect();
+            batches_for(&view.items, &view.plan, &plan, &skip)
         };
         if batches.is_empty() || d.stopped() {
             break;
@@ -4223,6 +4309,8 @@ pub struct PlanReport {
     /// What the planning pass spent reading unread requests, in US dollars.
     pub spent_usd: f64,
     pub notes: Vec<String>,
+    /// What is ready, what needs reading, what is blocked and on what, and what finishing each item unlocks.
+    pub frontier: athena_core::plan::Frontier,
 }
 
 /// `athena plan`: runs the same planning pass as `drain` (reading the unread requests whose plan is incomplete,
@@ -4246,11 +4334,20 @@ pub fn plan(steps: &dyn Steps, read_budget_usd: f64, ui: &dyn Ui) -> anyhow::Res
         ));
     }
     let st = d.st();
+    let ids: Vec<String> = view.plan.iter().map(|e| e.id.clone()).collect();
+    let frontier = athena_core::plan::Frontier::build(
+        &view.plan,
+        &plan,
+        &steps.job_history(),
+        &steps.frontier_facts(&ids),
+        &st.unread,
+    );
     Ok(PlanReport {
         entries: view.plan,
         plan,
         spent_usd: st.budget.spent(),
         notes: st.notes.clone(),
+        frontier,
     })
 }
 
@@ -5220,6 +5317,43 @@ impl<'a> RealSteps<'a> {
         Records::load(&self.athena.git, &self.athena.head()?)
     }
 
+    /// Gives the holds that wait on a failed dependency their exit ([`steward::stale_holds`]): a retry of the
+    /// failed job is queued at once, and a request whose dependency will not land, with no retry wanted, is
+    /// closed after [`steward::HELD_STALE_DAYS`] days with a reason that starts `deemed impossible:` (so what
+    /// depends on it stays held until it is closed in the same pass). Both are appended records, written by
+    /// the same code as `athena retry` and `athena close`. The result is the notes for the drain's report. An
+    /// error is a note and writes nothing; the rule is derived again from the records at the next settle.
+    pub fn settle_stale(&self, now: jiff::Timestamp) -> Vec<String> {
+        let Ok(records) = self.records() else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        for action in steward::stale_holds(&records, now) {
+            match action {
+                steward::StaleAction::RetryDependency {
+                    dependency,
+                    failed,
+                    dependent,
+                } => match self.athena.queue_retry(&failed, self.ui) {
+                    Ok((job, _, _)) => notes.push(format!(
+                        "queued a retry of {failed} as {job}: {dependent} waits on {dependency}"
+                    )),
+                    Err(e) => notes.push(format!(
+                        "could not queue a retry of {failed} ({dependent} waits on {dependency}): {e:#}; `athena retry {failed}` queues it"
+                    )),
+                },
+                steward::StaleAction::CloseDependent { id, reason } => {
+                    match self.athena.close_with(&id, &reason, false, self.ui) {
+                        Ok(_) => notes.push(format!("closed {id}: {reason}")),
+                        Err(e) if e.to_string().contains("already closed") => {}
+                        Err(e) => notes.push(format!("could not close {id} ({reason}): {e:#}")),
+                    }
+                }
+            }
+        }
+        notes
+    }
+
     /// Lands `job` through the lander: with `once`, one look at the checks and no wait.
     fn land_with(&self, job: &str, once: bool) -> Landing {
         // `go` does not land a verified job; this is where the drain enters the landing stage.
@@ -5567,18 +5701,15 @@ impl Steps for RealSteps<'_> {
         let Ok(records) = self.records() else {
             return Vec::new();
         };
-        let impossible = athena_core::scope_guard::deemed_impossible_jobs(&records);
-        let mut history = athena_core::reading::job_history(&records);
-        for end in history.iter_mut().filter(|e| impossible.contains(&e.id)) {
-            end.ending = athena_core::plan::Ending::Failed("deemed impossible".into());
-        }
-        history
+        steward::dependency_history(&records)
     }
 
     /// Asks [`athena_core::Athena::settle_lines`] with the item and job ids the run worked. Its `ui` is the
     /// handle `read` passes, so the lines of a retry or a close are shown as the run's other lines are.
     fn settle(&self, worked: &[String]) -> Vec<String> {
-        self.athena.settle_lines(worked, self.ui)
+        let mut notes = self.athena.settle_lines(worked, self.ui);
+        notes.extend(self.settle_stale(athena_core::now()));
+        notes
     }
 
     fn priority_caps(&self) -> athena_core::plan::TierCaps {
@@ -5596,7 +5727,18 @@ impl Steps for RealSteps<'_> {
 
     fn improvement(&self) -> athena_core::plan::Improvement {
         self.records()
-            .map(|records| athena_core::hestia::improvement_of(&records))
+            .map(|records| {
+                let mut improvement = athena_core::hestia::improvement_of(&records);
+                improvement.stale =
+                    steward::stale_improvements(&records, &improvement, athena_core::now());
+                improvement
+            })
+            .unwrap_or_default()
+    }
+
+    fn frontier_facts(&self, ids: &[String]) -> athena_core::plan::FrontierFacts {
+        self.records()
+            .map(|records| steward::frontier_facts(&records, ids, athena_core::now()))
             .unwrap_or_default()
     }
 

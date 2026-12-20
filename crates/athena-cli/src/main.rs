@@ -393,6 +393,14 @@ Exit code: 0 only when the target was met; 2 for any other stop; 1 when Athena i
         budget: f64,
         #[arg(long)]
         json: bool,
+        /// Print only the frontier of the open requests: what is ready (every declared dependency done), what
+        /// needs a reading (a new request is in the order before it is read), and what is blocked, with the id
+        /// of each blocker and why it is not done. Each item shows where its request came from (found by what
+        /// the records link: a requirement, the root cause of a job, a retry, a person's request) and what
+        /// finishing it unlocks. With `--json` it prints the frontier alone; `athena plan --json` has it as
+        /// the `frontier` key either way.
+        #[arg(long)]
+        frontier: bool,
     },
     /// Ask a running `athena drain` to stop at the next job boundary: the job in progress is finished (landed and
     /// rated as usual), no further job is started, and the drain reports `stop requested`. Nothing is killed;
@@ -751,6 +759,23 @@ fn host_rules_command(
         display::host_rules_report(&results)
     };
     Ok((text, code))
+}
+
+/// `athena plan --frontier`: makes the plan `athena plan` makes and prints its frontier (ready, needs reading,
+/// blocked with the blocker ids, and what each item unlocks), or the frontier as JSON.
+fn frontier_command(budget: f64, json: bool) -> Result<u8> {
+    let athena = open(true)?;
+    let report = drain::plan(
+        &drain::RealSteps::live(&athena, &Terminal),
+        budget,
+        &Terminal,
+    )?;
+    if json {
+        print_json(&report.frontier)?;
+    } else {
+        print!("{}", display::frontier(&report.frontier));
+    }
+    Ok(0)
 }
 
 /// `athena check-reading`: applies this build's reading rules (`athena_core::reading::check_reading_text`) to a
@@ -1328,7 +1353,16 @@ fn run(cli: Cli) -> Result<u8> {
             job_limit,
             json,
         } => commands::drain(budget, rating_threshold, job_limit, json),
-        Command::Plan { budget, json } => commands::plan(budget, json),
+        Command::Plan {
+            budget,
+            json,
+            frontier: true,
+        } => frontier_command(budget, json),
+        Command::Plan {
+            budget,
+            json,
+            frontier: false,
+        } => commands::plan(budget, json),
         Command::DrainStop { wait, timeout } => commands::drain_stop(wait, timeout),
         Command::DrainStatus { json } => commands::drain_status(json),
         Command::DrainRestart {

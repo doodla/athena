@@ -691,6 +691,69 @@ pub fn land_pr(report: &athena_core::gh::PrReport) -> String {
     out
 }
 
+/// What `athena plan --frontier` prints: the open items by where they stand. `ready` items have every declared
+/// dependency done; `reading` items are in the order but not read yet (an owed diagnosed read says since when);
+/// `blocked` items name each blocker by id and why it is not done; `flagged` items lack part of their plan.
+/// Each item shows where its request came from and what finishing it unlocks (the items that name it as a
+/// dependency, then how many more sit further downstream).
+pub fn frontier(f: &athena_core::plan::Frontier) -> String {
+    use athena_core::plan::FrontierState;
+    let mut out = String::new();
+    if f.items.is_empty() {
+        out.push_str("frontier    nothing is open\n");
+        return out;
+    }
+    let count = |state| f.in_state(state).len();
+    let _ = writeln!(
+        out,
+        "frontier    {} open: {} ready, {} need reading, {} blocked, {} flagged",
+        f.items.len(),
+        count(FrontierState::Ready),
+        count(FrontierState::NeedsReading),
+        count(FrontierState::Blocked),
+        count(FrontierState::Flagged)
+    );
+    for (state, label) in [
+        (FrontierState::Ready, "ready"),
+        (FrontierState::NeedsReading, "reading"),
+        (FrontierState::Blocked, "blocked"),
+        (FrontierState::Flagged, "flagged"),
+    ] {
+        for item in f.in_state(state) {
+            let _ = writeln!(out, "{label:<11} {} · {}", item.id, item.title);
+            if let Some(origin) = &item.origin {
+                let from = match &origin.request {
+                    Some(request) if *request != item.id => {
+                        format!("{} (the request of a person: {request})", origin.label)
+                    }
+                    _ => origin.label.clone(),
+                };
+                let _ = writeln!(out, "  from        {from}");
+            }
+            if state == FrontierState::NeedsReading {
+                let why = item.owed_read.as_deref().unwrap_or(&item.reason);
+                let _ = writeln!(out, "  needs       a reading: {why}");
+            } else if state != FrontierState::Ready {
+                let _ = writeln!(out, "  because     {}", item.reason);
+            }
+            for blocker in &item.blockers {
+                let _ = writeln!(out, "  blocked on  {}: {}", blocker.id, blocker.why);
+            }
+            if item.unlocks.is_empty() {
+                let _ = writeln!(out, "  unlocks     nothing");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  unlocks     {} (+{} downstream)",
+                    item.unlocks.join(", "),
+                    item.downstream
+                );
+            }
+        }
+    }
+    out
+}
+
 /// What `athena plan` prints: the order, the parallel groups, each planned item's goal, rung, acceptance, open
 /// questions, dependencies and touched paths, then the items held back with the reason (a `flagged` line for an
 /// incomplete plan, a `held` line for a dependency that was rejected or failed with no landed retry). A `turn`
@@ -2478,6 +2541,7 @@ mod tests {
                 plan: plan.clone(),
                 spent_usd: 0.0,
                 notes: Vec::new(),
+                frontier: Default::default(),
             })
         };
         // Nothing takes a turn and nothing is promoted: neither line is printed.
@@ -2540,6 +2604,63 @@ mod tests {
 
     fn plan_text(report: crate::drain::PlanReport) -> String {
         plan(&report)
+    }
+
+    #[test]
+    fn the_frontier_text_lists_ready_blocked_and_unlocks_with_the_origin() {
+        use athena_core::plan::{
+            Blocker, Frontier, FrontierItem, FrontierState, Origin, OriginKind,
+        };
+        let item = |id: &str, state, reason: &str| FrontierItem {
+            id: id.into(),
+            title: format!("Title {id}"),
+            state,
+            reason: reason.into(),
+            blockers: Vec::new(),
+            unlocks: Vec::new(),
+            downstream: 0,
+            origin: None,
+            owed_read: None,
+        };
+        let mut a = item("a1", FrontierState::Ready, "");
+        a.unlocks = vec!["b2".into()];
+        a.downstream = 3;
+        a.origin = Some(Origin {
+            kind: OriginKind::Person,
+            label: "person (cli)".into(),
+            request: Some("a1".into()),
+        });
+        let mut b = item("b2", FrontierState::Blocked, "waits on a1");
+        b.blockers = vec![Blocker {
+            id: "a1".into(),
+            why: "open, not done yet".into(),
+        }];
+        let mut g = item("g7", FrontierState::NeedsReading, "owes a diagnosed read");
+        g.owed_read = Some("owes a diagnosed read since 2026-10-01 (79 days)".into());
+        let text = frontier(&Frontier {
+            items: vec![a, g, b],
+        });
+        assert!(
+            text.contains("3 open: 1 ready, 1 need reading, 1 blocked, 0 flagged"),
+            "{text}"
+        );
+        assert!(text.contains("ready       a1 · Title a1"), "{text}");
+        assert!(text.contains("from        person (cli)"), "{text}");
+        assert!(text.contains("unlocks     b2 (+3 downstream)"), "{text}");
+        assert!(text.contains("blocked     b2 · Title b2"), "{text}");
+        assert!(
+            text.contains("blocked on  a1: open, not done yet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("owes a diagnosed read since 2026-10-01 (79 days)"),
+            "{text}"
+        );
+        assert!(text.contains("unlocks     nothing"), "{text}");
+        assert_eq!(
+            frontier(&Frontier::default()),
+            "frontier    nothing is open\n"
+        );
     }
 
     #[test]
@@ -2986,6 +3107,7 @@ mod tests {
                 plan,
                 notes: Vec::new(),
                 spent_usd: 0.0,
+                frontier: Default::default(),
             }
         };
         entry.on_hold = true;

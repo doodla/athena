@@ -394,7 +394,7 @@ pub struct JobEnd {
 
 /// Whether `item` is itself the retry of `dep` ("try again on <dep>"): a retry names the job it retries, and
 /// that job's failure is why it exists, so it is never held by it.
-fn retries(item: &str, dep: &str, history: &[JobEnd]) -> bool {
+pub fn retries(item: &str, dep: &str, history: &[JobEnd]) -> bool {
     history
         .iter()
         .any(|j| j.id == item && j.retry_of.as_deref() == Some(dep))
@@ -402,10 +402,20 @@ fn retries(item: &str, dep: &str, history: &[JobEnd]) -> bool {
 
 /// Why the dependency `dep` is unmet, or None when it is met: it is not shown ending in failure, or it
 /// failed and a landed job reaches it through retry links.
-fn unmet_dependency(dep: &str, history: &[JobEnd]) -> Option<String> {
+pub fn unmet_dependency(dep: &str, history: &[JobEnd]) -> Option<String> {
+    unmet_word(dep, history).map(|word| {
+        format!(
+            "depends on {dep}, which was {word} and has no landed retry; it is held until a retry of it lands"
+        )
+    })
+}
+
+/// How the dependency `dep` ended when it is unmet (it failed and no landed job reaches it through retry
+/// links), else None. [`unmet_dependency`] and the frontier both read it, so they cannot disagree.
+pub fn unmet_word<'a>(dep: &str, history: &'a [JobEnd]) -> Option<&'a str> {
     let word = match &history.iter().find(|j| j.id == dep)?.ending {
         Ending::Landed | Ending::Other => return None,
-        Ending::Failed(word) => word,
+        Ending::Failed(word) => word.as_str(),
     };
     let retried_by_landed = history
         .iter()
@@ -429,11 +439,7 @@ fn unmet_dependency(dep: &str, history: &[JobEnd]) -> Option<String> {
             }
             false
         });
-    (!retried_by_landed).then(|| {
-        format!(
-            "depends on {dep}, which was {word} and has no landed retry; it is held until a retry of it lands"
-        )
-    })
+    (!retried_by_landed).then_some(word)
 }
 
 /// The coordinated plan of all open requests.
@@ -486,6 +492,11 @@ pub struct Improvement {
     pub since_turn: usize,
     /// Items the run has already dispatched. They stay where they are in the order and are not counted or moved.
     pub tried: BTreeSet<String>,
+    /// Improvement requests that take no guaranteed turn and keep their own place in the order: old
+    /// requirement-mechanism and one-off root-cause requests ([`crate::steward::stale_improvements`]). They
+    /// are still improvement requests (they stay in `items`), but they are not moved, do not reset the gap
+    /// and are not raised, so they cannot take every reserved turn from newer or owner requests.
+    pub stale: BTreeSet<String>,
 }
 
 /// A dispatch that [`Plan::build_improving`] gave to an improvement request: it stood in the slot after two
@@ -887,7 +898,9 @@ impl Plan {
     ///    held, and every dependency of it in the order is already dispatched (`improvement.tried`) or stands
     ///    before that place. If the request already stands there nothing moves. A request that is not ready is
     ///    skipped and the next place is tried. Every place so filled is a [`Plan::turns`] entry. A moved request
-    ///    is a group of its own, so a wave of parallel items cannot push it back.
+    ///    is a group of its own, so a wave of parallel items cannot push it back. A request in
+    ///    `improvement.stale` is not an improvement request for this rule: it takes no turn and stays in its
+    ///    own place, so the oldest requirement items cannot take every reserved turn.
     ///
     /// With no improvement request among `entries` the result is exactly that of [`Plan::build_capped`]. Items
     /// in `improvement.tried` stay where they are and are neither counted nor moved, so the plan made after each
@@ -899,7 +912,8 @@ impl Plan {
         person_set: &[String],
         improvement: &Improvement,
     ) -> (Plan, Vec<PlanEntry>) {
-        let improving = |id: &str| improvement.items.iter().any(|i| i == id);
+        let improving =
+            |id: &str| improvement.items.iter().any(|i| i == id) && !improvement.stale.contains(id);
         if !entries.iter().any(|e| improving(&e.id)) {
             return Plan::build_capped(entries, history, caps, person_set);
         }
@@ -1001,6 +1015,324 @@ impl Plan {
     pub fn position(&self, id: &str) -> Option<usize> {
         self.order.iter().position(|i| i == id)
     }
+}
+
+/// Puts requests that were not read yet into the order, so a new request is visible before it is read.
+///
+/// Root cause it addresses: [`Plan::build_with`] refuses an entry whose plan is incomplete, and an unread
+/// request is incomplete only because nobody has read it. A request filed after the last read, or one the drain
+/// had no room to read, was therefore missing from the order until a read happened.
+///
+/// Each id in `unread` that is refused for a missing field and none of whose dependencies is refused or held
+/// moves from [`Plan::refused`] into [`Plan::order`]: at the end of its priority tier, after every ordered item
+/// it depends on and before the first ordered item that depends on it. It is a group of its own, so the groups
+/// still flatten to the order. An item that cannot be placed in that range stays refused. Returns the ids placed.
+pub fn place_unread(
+    plan: &mut Plan,
+    entries: &[PlanEntry],
+    unread: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut placed: Vec<String> = Vec::new();
+    for entry in entries.iter().filter(|e| unread.contains(&e.id)) {
+        let Some(at) = plan
+            .refused
+            .iter()
+            .position(|r| r.id == entry.id && !r.missing.is_empty())
+        else {
+            continue;
+        };
+        if entry
+            .depends_on
+            .iter()
+            .any(|d| plan.refused.iter().any(|r| r.id == *d) || plan.cyclic.contains(d))
+        {
+            continue;
+        }
+        let priority_of = |id: &String| {
+            entries
+                .iter()
+                .find(|e| e.id == *id)
+                .map_or(Priority::Normal, |e| e.priority)
+        };
+        let tier_end = plan
+            .order
+            .iter()
+            .position(|id| priority_of(id) > entry.priority)
+            .unwrap_or(plan.order.len());
+        let after_deps = entry
+            .depends_on
+            .iter()
+            .filter_map(|d| plan.position(d))
+            .map(|p| p + 1)
+            .max()
+            .unwrap_or(0);
+        let before_dependents = plan
+            .order
+            .iter()
+            .position(|id| {
+                entries
+                    .iter()
+                    .any(|e| e.id == *id && e.depends_on.contains(&entry.id))
+            })
+            .unwrap_or(plan.order.len());
+        if after_deps > before_dependents {
+            continue;
+        }
+        let place = tier_end.max(after_deps).min(before_dependents);
+        plan.refused.remove(at);
+        plan.order.insert(place, entry.id.clone());
+        // Insert a group of its own at `place`, splitting the group that holds that place.
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        let mut offset = 0;
+        let mut inserted = false;
+        for group in std::mem::take(&mut plan.groups) {
+            let end = offset + group.len();
+            if !inserted && place <= offset {
+                groups.push(vec![entry.id.clone()]);
+                inserted = true;
+            }
+            if !inserted && place < end {
+                let (head, tail) = group.split_at(place - offset);
+                groups.push(head.to_vec());
+                groups.push(vec![entry.id.clone()]);
+                groups.push(tail.to_vec());
+                inserted = true;
+            } else {
+                groups.push(group);
+            }
+            offset = end;
+        }
+        if !inserted {
+            groups.push(vec![entry.id.clone()]);
+        }
+        plan.groups = groups;
+        placed.push(entry.id.clone());
+    }
+    placed
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The frontier: what is ready, what is blocked on what, and what finishing each item unlocks
+
+/// What kind of request an item came from, found by what the records link (never by channel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OriginKind {
+    /// A request with no link to Athena's own work: a person's.
+    Person,
+    /// A "Give requirement X a mechanism" request Athena filed from a requirement (a `Spec requirement:` line).
+    Requirement,
+    /// A request Athena filed to fix the cause an introspection recorded.
+    RootCause,
+    /// Another request of Athena's own, with no person's request behind it that the records show.
+    #[default]
+    Athena,
+}
+
+/// Where a request came from, tied to the request of a person it traces back to when the records show one.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct Origin {
+    pub kind: OriginKind,
+    /// A short phrase: `person (cli)`, `requirement R-7`, `root cause of job <id>`, `Athena`, with
+    /// `, retry of <id>` added for a retry.
+    pub label: String,
+    /// The id of the person's request this one traces back to, when the records link one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+}
+
+/// What the frontier knows about requests that the plan entries do not hold: read from the records by the
+/// caller, so [`Frontier::build`] stays pure.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FrontierFacts {
+    /// Origin of each request, by id.
+    pub origins: BTreeMap<String, Origin>,
+    /// For a request that owes a diagnosed read: the sentence saying since when (and for how many days).
+    pub owed_since: BTreeMap<String, String>,
+}
+
+/// Where an item stands on the frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrontierState {
+    /// In the order, every declared dependency done.
+    Ready,
+    /// In the order, but not read yet, so its plan is incomplete.
+    NeedsReading,
+    /// A declared dependency is not done, or the item is on hold or waits in a loop.
+    Blocked,
+    /// Refused: its plan lacks something that reading will not supply.
+    Flagged,
+}
+
+/// One thing an item waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Blocker {
+    pub id: String,
+    /// Why that job is not done.
+    pub why: String,
+}
+
+/// One open item on the frontier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FrontierItem {
+    pub id: String,
+    pub title: String,
+    pub state: FrontierState,
+    /// Why it is not ready (empty for a ready item).
+    pub reason: String,
+    /// What it waits on, by id.
+    pub blockers: Vec<Blocker>,
+    /// The open items that name this one as a dependency.
+    pub unlocks: Vec<String>,
+    /// How many more open items sit further downstream of those.
+    pub downstream: usize,
+    /// Where the request came from, when the caller knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// For an item that owes a diagnosed read: since when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owed_read: Option<String>,
+}
+
+/// The frontier of the open items: the ready ones, the ones that need a reading, the blocked ones with what
+/// they wait on, and the flagged ones, each with what finishing it unlocks and where the request came from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct Frontier {
+    /// Ready items first, then the ones that need reading, the blocked ones and the flagged ones; inside each
+    /// state, in plan order.
+    pub items: Vec<FrontierItem>,
+}
+
+impl Frontier {
+    /// The items in `state`, in order.
+    pub fn in_state(&self, state: FrontierState) -> Vec<&FrontierItem> {
+        self.items.iter().filter(|i| i.state == state).collect()
+    }
+
+    /// The item with `id`, if it is open.
+    pub fn item(&self, id: &str) -> Option<&FrontierItem> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    /// Builds the frontier of `entries` (the open items, oldest first) as `plan` orders them, with `history`
+    /// (how earlier jobs ended), `facts` (origins and owed reads) and `unread` (ids placed in the order before
+    /// they were read, each with why). It uses the plan's own dependency rule ([`unmet_word`]), so it cannot
+    /// disagree with the order: an item is ready when it is in the order, has been read, and each declared
+    /// dependency is neither an open item nor a failed job without a landed retry.
+    pub fn build(
+        entries: &[PlanEntry],
+        plan: &Plan,
+        history: &[JobEnd],
+        facts: &FrontierFacts,
+        unread: &BTreeMap<String, String>,
+    ) -> Frontier {
+        let mut items: Vec<(FrontierState, (usize, usize), FrontierItem)> = Vec::new();
+        for (age, entry) in entries.iter().enumerate() {
+            let mut blockers: Vec<Blocker> = Vec::new();
+            for dep in &entry.depends_on {
+                if retries(&entry.id, dep, history) {
+                    continue;
+                }
+                if let Some(other) = entries.iter().find(|e| e.id == *dep) {
+                    let why = match plan.refused.iter().find(|r| r.id == *dep) {
+                        Some(r) => format!("open, and itself waiting: {}", r.reason),
+                        None => "open, not done yet".to_string(),
+                    };
+                    blockers.push(Blocker {
+                        id: other.id.clone(),
+                        why,
+                    });
+                } else if let Some(word) = unmet_word(dep, history) {
+                    let retry = entries
+                        .iter()
+                        .find(|e| retries(&e.id, dep, history))
+                        .map(|r| format!("; its open retry is {}", r.id))
+                        .unwrap_or_default();
+                    blockers.push(Blocker {
+                        id: dep.clone(),
+                        why: format!("{word}, with no landed retry{retry}"),
+                    });
+                }
+            }
+            let in_order = plan.position(&entry.id).is_some();
+            let refusal = plan.refused.iter().find(|r| r.id == entry.id);
+            let (state, reason) = if let Some(why) = unread.get(&entry.id).filter(|_| in_order) {
+                (FrontierState::NeedsReading, why.clone())
+            } else if in_order {
+                if blockers.is_empty() {
+                    (FrontierState::Ready, String::new())
+                } else {
+                    (
+                        FrontierState::Blocked,
+                        format!("waits on {}", ids_of(&blockers)),
+                    )
+                }
+            } else if let Some(r) = refusal {
+                // Held for a dependency, or incomplete and also waiting on one: blocked, because finishing
+                // the dependency comes first.
+                if r.missing.is_empty() || !blockers.is_empty() {
+                    (FrontierState::Blocked, r.reason.clone())
+                } else {
+                    (FrontierState::Flagged, r.reason.clone())
+                }
+            } else if plan.cyclic.contains(&entry.id) {
+                (
+                    FrontierState::Blocked,
+                    "waits on items that wait on it".to_string(),
+                )
+            } else {
+                (FrontierState::Flagged, "not planned".to_string())
+            };
+            let unlocks: Vec<String> = entries
+                .iter()
+                .filter(|e| e.depends_on.contains(&entry.id) && e.id != entry.id)
+                .map(|e| e.id.clone())
+                .collect();
+            let mut seen: BTreeSet<&str> = unlocks.iter().map(String::as_str).collect();
+            seen.insert(entry.id.as_str());
+            let mut frontier: Vec<&str> = unlocks.iter().map(String::as_str).collect();
+            let mut downstream = 0;
+            while let Some(at) = frontier.pop() {
+                for e in entries
+                    .iter()
+                    .filter(|e| e.depends_on.iter().any(|d| d == at))
+                {
+                    if seen.insert(e.id.as_str()) {
+                        downstream += 1;
+                        frontier.push(e.id.as_str());
+                    }
+                }
+            }
+            items.push((
+                state,
+                (plan.position(&entry.id).unwrap_or(usize::MAX), age),
+                FrontierItem {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    state,
+                    reason,
+                    blockers,
+                    unlocks,
+                    downstream,
+                    origin: facts.origins.get(&entry.id).cloned(),
+                    owed_read: facts.owed_since.get(&entry.id).cloned(),
+                },
+            ));
+        }
+        items.sort_by_key(|(state, position, _)| (*state, *position));
+        Frontier {
+            items: items.into_iter().map(|(_, _, item)| item).collect(),
+        }
+    }
+}
+
+fn ids_of(blockers: &[Blocker]) -> String {
+    blockers
+        .iter()
+        .map(|b| b.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2612,5 +2944,280 @@ mod tests {
         broken.order.retain(|id| id != "n1");
         broken.order.insert(0, "n1".into());
         assert!(!broken.priority_violations(&capped).is_empty());
+    }
+
+    /// Six ordinary requests, oldest first, then eight old requirement items and one fresh Steward request.
+    fn ordinary_then_old_requirement_items() -> (Vec<PlanEntry>, Vec<String>) {
+        let (_, low) = rungs();
+        let mut entries: Vec<PlanEntry> = (1..=6)
+            .map(|n| entry(&format!("n{n}"), low, &[&format!("n{n}/")], &[]))
+            .collect();
+        let old: Vec<String> = (1..=8).map(|n| format!("r{n}")).collect();
+        for id in &old {
+            entries.push(entry(id, low, &[&format!("{id}/")], &[]));
+        }
+        entries.push(entry("s1", low, &["s1/"], &[]));
+        (entries, old)
+    }
+
+    #[test]
+    fn old_self_filed_items_do_not_take_most_improvement_turns() {
+        let (entries, old) = ordinary_then_old_requirement_items();
+        let mut items: Vec<&str> = old.iter().map(String::as_str).collect();
+        items.push("s1");
+        let mut improving = improvement(&items);
+        // Old rule: the oldest improvement requests take every reserved turn, so the fresh one waits.
+        let (before, _) =
+            Plan::build_improving(&entries, &[], TierCaps::UNLIMITED, &[], &improving);
+        assert!(before.turns.len() >= 2, "{:?}", before.turns);
+        assert!(
+            before.turns.iter().all(|t| old.contains(&t.id)),
+            "{:?}",
+            before.turns
+        );
+        // With the old requirement items marked stale, none of them takes a turn and the fresh one does.
+        improving.stale = old.iter().cloned().collect();
+        let (after, capped) =
+            Plan::build_improving(&entries, &[], TierCaps::UNLIMITED, &[], &improving);
+        assert!(
+            after.turns.iter().all(|t| !old.contains(&t.id)),
+            "{:?}",
+            after.turns
+        );
+        assert_eq!(after.turns.first().map(|t| t.id.as_str()), Some("s1"));
+        assert_eq!(after.order[2], "s1", "{:?}", after.order);
+        // They are not dropped: every stale item stays in the order, in its own place after the ordinary ones.
+        for id in &old {
+            assert!(after.position(id).is_some(), "{id} stays in the order");
+        }
+        assert_eq!(after.groups.concat(), after.order);
+        assert!(after.priority_violations(&capped).is_empty());
+        // Marking every improvement request stale gives exactly the plan without the rule.
+        let mut all_stale = improving.clone();
+        all_stale.stale.insert("s1".into());
+        let (plain, _) = Plan::build_capped(&entries, &[], TierCaps::UNLIMITED, &[]);
+        let (none, _) = Plan::build_improving(&entries, &[], TierCaps::UNLIMITED, &[], &all_stale);
+        assert_eq!(none, plain);
+        // A recurring cause is not stale: it stays eligible and is raised to urgent.
+        let mut recurring = improvement(&["r1", "r2"]);
+        recurring.stale = ["r2".to_string()].into();
+        recurring.cause_jobs = [("r1".to_string(), REPEAT_URGENT_JOBS)].into();
+        let (plan, _) = Plan::build_improving(&entries, &[], TierCaps::UNLIMITED, &[], &recurring);
+        assert_eq!(plan.promoted.len(), 1);
+        assert_eq!(plan.order[0], "r1");
+        assert!(plan.turns.iter().all(|t| t.id != "r2"), "{:?}", plan.turns);
+    }
+
+    fn unread(id: &str, priority: Priority) -> PlanEntry {
+        with_priority(PlanEntry::bare(id, id), priority)
+    }
+
+    fn ids(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn place_unread_orders_a_new_request_at_the_end_of_its_priority_tier() {
+        let (_, low) = rungs();
+        let entries = vec![
+            entry("a", low, &["a/"], &[]),
+            with_priority(entry("b", low, &["b/"], &[]), Priority::High),
+            unread("c", Priority::Normal),
+            unread("d", Priority::High),
+        ];
+        let mut plan = Plan::build(&entries);
+        assert_eq!(plan.order, ["b", "a"]);
+        assert_eq!(plan.refused.len(), 2, "both unread requests are refused");
+        let placed = place_unread(&mut plan, &entries, &ids(&["c", "d"]));
+        assert_eq!(placed, ["c", "d"]);
+        assert_eq!(plan.order, ["b", "d", "a", "c"]);
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+        assert_eq!(plan.groups.concat(), plan.order);
+        assert!(plan.groups.iter().any(|g| g == &["c".to_string()]));
+    }
+
+    #[test]
+    fn place_unread_keeps_a_read_request_that_is_still_incomplete_refused() {
+        let (_, low) = rungs();
+        let entries = vec![entry("a", low, &["a/"], &[]), unread("c", Priority::Normal)];
+        let mut plan = Plan::build(&entries);
+        let placed = place_unread(&mut plan, &entries, &ids(&[]));
+        assert!(placed.is_empty());
+        assert_eq!(plan.order, ["a"]);
+        assert_eq!(plan.refused.len(), 1);
+    }
+
+    #[test]
+    fn place_unread_puts_a_request_after_what_it_needs_and_before_what_needs_it() {
+        let (_, low) = rungs();
+        let mut c = unread("c", Priority::Normal);
+        c.depends_on = vec!["a".into()];
+        let d = entry("d", low, &["d/"], &["c"]);
+        let entries = vec![
+            entry("a", low, &["a/"], &[]),
+            c,
+            d,
+            entry("e", low, &["e/"], &[]),
+        ];
+        let mut plan = Plan::build(&entries);
+        let placed = place_unread(&mut plan, &entries, &ids(&["c"]));
+        assert_eq!(placed, ["c"]);
+        let at = |id: &str| plan.position(id).unwrap();
+        assert!(at("a") < at("c") && at("c") < at("d"), "{:?}", plan.order);
+        assert_eq!(plan.groups.concat(), plan.order);
+    }
+
+    #[test]
+    fn place_unread_leaves_a_request_whose_dependency_is_refused_or_held() {
+        let (_, low) = rungs();
+        let mut c = unread("c", Priority::Normal);
+        c.depends_on = vec!["x".into()];
+        let entries = vec![
+            entry("a", low, &["a/"], &[]),
+            unread("x", Priority::Normal),
+            c,
+        ];
+        let mut plan = Plan::build(&entries);
+        let placed = place_unread(&mut plan, &entries, &ids(&["c"]));
+        assert!(placed.is_empty(), "{placed:?}");
+        assert_eq!(plan.order, ["a"]);
+    }
+
+    fn facts_for(id: &str, kind: OriginKind, label: &str, request: Option<&str>) -> FrontierFacts {
+        let mut facts = FrontierFacts::default();
+        facts.origins.insert(
+            id.into(),
+            Origin {
+                kind,
+                label: label.into(),
+                request: request.map(String::from),
+            },
+        );
+        facts
+    }
+
+    #[test]
+    fn frontier_lists_ready_blocked_unlocks_and_origin() {
+        let (_, low) = rungs();
+        let entries = vec![
+            entry("a", low, &[], &[]),
+            entry("b", low, &[], &["a"]),
+            entry("c", low, &[], &["b"]),
+            entry("d", low, &[], &["x"]),
+            entry("e", low, &[], &["x"]),
+            unread("g", Priority::Normal),
+        ];
+        let history = vec![ended("x", "rejected", None)];
+        let mut plan = Plan::build_with(&entries, &history);
+        place_unread(&mut plan, &entries, &ids(&["g"]));
+        let mut facts = facts_for("a", OriginKind::Person, "person (cli)", Some("a"));
+        facts.owed_since.insert(
+            "g".into(),
+            "owes a diagnosed read since 2026-10-01 (79 days)".into(),
+        );
+        let unread_why: BTreeMap<String, String> =
+            [("g".to_string(), "not read yet".to_string())].into();
+        let f = Frontier::build(&entries, &plan, &history, &facts, &unread_why);
+
+        let a = f.item("a").unwrap();
+        assert_eq!(a.state, FrontierState::Ready);
+        assert_eq!(a.unlocks, ["b"]);
+        assert_eq!(a.downstream, 1, "c is further downstream");
+        assert_eq!(a.origin.as_ref().unwrap().label, "person (cli)");
+        let b = f.item("b").unwrap();
+        assert_eq!(b.state, FrontierState::Blocked);
+        assert_eq!(
+            b.blockers.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(b.unlocks, ["c"]);
+        let c = f.item("c").unwrap();
+        assert_eq!(c.blockers[0].id, "b");
+        assert!(c.unlocks.is_empty() && c.downstream == 0);
+        let d = f.item("d").unwrap();
+        assert_eq!(d.state, FrontierState::Blocked);
+        assert_eq!(d.blockers[0].id, "x");
+        assert!(d.blockers[0].why.contains("rejected"), "{:?}", d.blockers);
+        assert!(f.item("e").unwrap().state == FrontierState::Blocked);
+        let g = f.item("g").unwrap();
+        assert_eq!(g.state, FrontierState::NeedsReading);
+        assert_eq!(g.reason, "not read yet");
+        assert!(g.owed_read.as_deref().unwrap().contains("79 days"));
+        assert_eq!(
+            f.in_state(FrontierState::Ready)
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        // The frontier agrees with the plan: the held ones are not in the order and are blocked, not ready.
+        assert!(plan.position("d").is_none());
+    }
+
+    #[test]
+    fn frontier_names_the_open_retry_and_is_ready_once_the_dependency_landed() {
+        let (_, low) = rungs();
+        let entries = vec![entry("t", low, &[], &["x"]), entry("d", low, &[], &["x"])];
+        // `t` retries `x`, so it is not held by it; `d` is, and its blocker names the retry.
+        let history = vec![
+            ended("x", "rejected", None),
+            JobEnd {
+                id: "t".into(),
+                ending: Ending::Other,
+                retry_of: Some("x".into()),
+            },
+        ];
+        let plan = Plan::build_with(&entries, &history);
+        let f = Frontier::build(
+            &entries,
+            &plan,
+            &history,
+            &FrontierFacts::default(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(f.item("t").unwrap().state, FrontierState::Ready);
+        let d = f.item("d").unwrap();
+        assert_eq!(d.state, FrontierState::Blocked);
+        assert!(
+            d.blockers[0].why.contains("its open retry is t"),
+            "{:?}",
+            d.blockers
+        );
+        let landed = vec![
+            ended("x", "rejected", None),
+            ended("r", "landed", Some("x")),
+        ];
+        let plan = Plan::build_with(&entries, &landed);
+        let f = Frontier::build(
+            &entries,
+            &plan,
+            &landed,
+            &FrontierFacts::default(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(f.item("d").unwrap().state, FrontierState::Ready);
+    }
+
+    #[test]
+    fn frontier_flags_a_refused_request_and_reports_a_hold_as_blocked() {
+        let (_, low) = rungs();
+        let mut held = entry("h", low, &[], &[]);
+        held.on_hold = true;
+        let entries = vec![held, {
+            let mut e = entry("v", low, &[], &[]);
+            e.acceptance.clear();
+            e
+        }];
+        let plan = Plan::build(&entries);
+        let f = Frontier::build(
+            &entries,
+            &plan,
+            &[],
+            &FrontierFacts::default(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(f.item("h").unwrap().state, FrontierState::Blocked);
+        assert!(f.item("h").unwrap().reason.contains("on hold"));
+        assert_eq!(f.item("v").unwrap().state, FrontierState::Flagged);
     }
 }
