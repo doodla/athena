@@ -403,6 +403,27 @@ pub fn improvement_cycle_line(cycle: &athena_data::records::ImprovementCycle) ->
     )
 }
 
+/// The line `athena status` prints for a later similar task (OLY-10-03): `later similar task: prevented`,
+/// `later similar task: detected earlier` or `later similar task: not shown`. Nothing recorded is not shown.
+pub fn later_similar_task_line(result: athena_data::records::LaterSimilarTask) -> String {
+    format!("later similar task: {}", result.label())
+}
+
+/// The landed jobs with the class of work stored on each job record.
+fn landed_classed_jobs(records: &Records) -> Vec<athena_data::records::ClassedJob> {
+    records
+        .jobs
+        .values()
+        .filter(|j| j.state() == JobState::Closed(OutcomeState::Landed))
+        .filter_map(|j| {
+            Some(athena_data::records::ClassedJob {
+                id: j.id.clone()?,
+                class_of_work: j.job.as_ref().and_then(|r| r.class_of_work.clone()),
+            })
+        })
+        .collect()
+}
+
 /// The jobs whose latest outcome is landed.
 fn landed_job_ids(records: &Records) -> Vec<athena_data::JobId> {
     records
@@ -478,6 +499,9 @@ pub struct StatusView {
     pub build_measurement: String,
     /// Whether the records show the final acceptance chain, as one printed line ([`improvement_cycle_line`]).
     pub improvement_cycle: String,
+    /// Whether a later job of the same class of work shows the failure prevented or caught earlier, as one
+    /// printed line ([`later_similar_task_line`]).
+    pub later_similar_task: String,
     /// Classes of work whose minutes per landed job fell or rose between their older and newer landed jobs,
     /// with the job after which a rising class got worse; absent until a class has enough landed jobs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1386,6 +1410,11 @@ impl Athena {
                 &records.introspections,
                 &crate::proposals::current(&records.proposals),
             )),
+            later_similar_task: later_similar_task_line(athena_data::records::later_similar_task(
+                &landed_classed_jobs(&records),
+                &records.introspections,
+                &crate::proposals::current(&records.proposals),
+            )),
             class_trend: crate::class_trend::ClassTrend::compute(&records),
             context_load: crate::context_load::ContextLoad::compute(&records),
             role_need: crate::role_need::RoleNeed::compute(&records),
@@ -1821,6 +1850,129 @@ mod improvement_cycle_line_tests {
             &crate::proposals::current(&records.proposals),
         ));
         assert!(line.contains("not shown"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod later_similar_task_line_tests {
+    use super::*;
+    use athena_data::records::{
+        ClassedJob, IntrospectionRecord, IntrospectionStatus, IntrospectionTrigger,
+        LaterSimilarTask, MIN_LATER_SAME_CLASS_JOBS, ProposalKind, ProposalRecord, ProposalSource,
+        ProposalStatus, ProposalVersion, later_similar_task,
+    };
+    use athena_data::{JobId, RecordId};
+
+    fn rid(n: u32) -> RecordId {
+        RecordId::parse(&format!("20261101-1000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn job(n: u32) -> JobId {
+        JobId::parse(&format!("20261101-2000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn case(n: u32) -> IntrospectionRecord {
+        IntrospectionRecord {
+            id: rid(n),
+            at: "2026-11-01T10:00:00Z".parse().unwrap(),
+            trigger: IntrospectionTrigger::Rejection,
+            job: Some(job(n)),
+            intervention: None,
+            class_of_work: "code".into(),
+            category: "rejected".into(),
+            what_happened: None,
+            failure_class: Some(rid(9)),
+            new_class: false,
+            earlier_cases: Vec::new(),
+            decisions_matched: Vec::new(),
+            cause: None,
+            other_causes: Vec::new(),
+            open_hypotheses: Vec::new(),
+            contradictions: Vec::new(),
+            prevention_kind: None,
+            prevention: None,
+            proposed_request: None,
+            evidence: None,
+            status: IntrospectionStatus::Recorded,
+            failure: None,
+            flags: Vec::new(),
+            dropped_ids: Vec::new(),
+            planning_stopped: false,
+            from_jev: false,
+            jev: None,
+        }
+    }
+
+    fn accepted() -> ProposalRecord {
+        ProposalRecord {
+            record: rid(500),
+            at: "2026-11-01T10:00:00Z".parse().unwrap(),
+            id: "d".into(),
+            kind: ProposalKind::Add,
+            statement: "A new default.".into(),
+            applies_to: vec!["code".into()],
+            version: ProposalVersion { from: 1, to: 2 },
+            sources: (1..=3)
+                .map(|n| ProposalSource {
+                    introspection: rid(n),
+                    intervention: None,
+                    job: job(n),
+                    at: "2026-11-01T10:00:00Z".parse().unwrap(),
+                })
+                .collect(),
+            failure_class: rid(9),
+            status: ProposalStatus::Accepted { job: job(40) },
+            candidate_sha256: "a".repeat(64),
+            notes: String::new(),
+            evaluation: None,
+        }
+    }
+
+    fn later_jobs(class: &str) -> Vec<ClassedJob> {
+        (51..51 + MIN_LATER_SAME_CLASS_JOBS as u32)
+            .map(|n| ClassedJob {
+                id: job(n),
+                class_of_work: Some(class.into()),
+            })
+            .collect()
+    }
+
+    fn line(jobs: &[ClassedJob]) -> String {
+        let p = accepted();
+        let cases: Vec<_> = (1..=3).map(case).collect();
+        later_similar_task_line(later_similar_task(jobs, &cases, &[&p]))
+    }
+
+    #[test]
+    fn the_minimum_of_later_jobs_equals_the_repeat_threshold() {
+        assert_eq!(
+            MIN_LATER_SAME_CLASS_JOBS,
+            crate::proposals::REPEAT_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn a_same_class_later_job_and_a_different_class_one_print_different_lines() {
+        let same = line(&later_jobs("code"));
+        let other = line(&later_jobs("docs"));
+        assert_eq!(same, "later similar task: prevented");
+        assert_eq!(other, "later similar task: not shown");
+        assert_ne!(same, other);
+    }
+
+    #[test]
+    fn the_labels_and_a_status_over_no_records() {
+        assert_eq!(
+            later_similar_task_line(LaterSimilarTask::DetectedEarlier),
+            "later similar task: detected earlier"
+        );
+        let records = Records::default();
+        let none = later_similar_task_line(later_similar_task(
+            &landed_classed_jobs(&records),
+            &records.introspections,
+            &crate::proposals::current(&records.proposals),
+        ));
+        assert_eq!(none, "later similar task: not shown");
     }
 }
 
