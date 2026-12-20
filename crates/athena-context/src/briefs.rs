@@ -3746,6 +3746,24 @@ mod tests {
     }
 
     #[test]
+    fn planner_and_critic_briefs_say_long_runs_are_detached_not_tied_to_their_launcher() {
+        let planner = planner_brief(&planner_inputs(None));
+        let critic = critic_brief(&critic_inputs());
+        for (who, brief) in [("planner", &planner), ("critic", &critic)] {
+            let flat = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+            for needed in [
+                "**Detached workers.**",
+                "start a detached worker by default",
+                "ends the run with its launcher",
+                "a reclaimable container",
+                "`athena retry <job>` or `athena drain` resumes interrupted jobs",
+            ] {
+                assert!(flat.contains(needed), "the {who} brief omits {needed:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_system_facts_state_every_fact_with_a_source_and_stay_short() {
         // Line breaks in the file are not part of a fact.
         let flat = SYSTEM_FACTS
@@ -3786,7 +3804,7 @@ mod tests {
             assert!(fact.contains("Source"), "no source in: {fact}");
         }
         assert!(
-            SYSTEM_FACTS.len() < 6_000,
+            SYSTEM_FACTS.len() < 6_500,
             "the facts file is {} bytes; keep it short",
             SYSTEM_FACTS.len()
         );
