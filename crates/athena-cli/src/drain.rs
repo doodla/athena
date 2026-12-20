@@ -162,7 +162,10 @@
 //!   working on it (a machine restart killed it) is listed as work like a queued request, on a drained
 //!   channel only ([`athena_core::steward::interrupted_work`]). Its first attempt is `athena retry`, which
 //!   reads the request again as a new job; that job is then run. The interrupted job is left as it is, but a
-//!   job that a retry already names is not listed again. A job whose process is still running is never
+//!   job that a retry stands for is not listed again (the test `athena retry` and `athena status` use:
+//!   [`athena_core::reading::retries_by_job`]; a retry closed without running by a person does not stand,
+//!   so its job is listed again; a retry the keep-at-it ladder closed with its own verdict, "deemed
+//!   impossible" or "superseded", keeps its job out). A job whose process is still running is never
 //!   listed: a process counts as working on the job when the registry has it or the job lock is held
 //!   ([`athena_core::Athena::worked_on`]).
 //!   A job held for low disk space after its candidate was built (see "Low disk holds a job") is listed the
@@ -179,8 +182,8 @@
 //!   run ([`Report::notes`], [`Steps::in_flight`], decided by [`athena_core::steward::leftover_row_outcome`] on
 //!   the same tests as the interrupted-job listing): a row of an interrupted job says "this drain retries it
 //!   as a new job"; every other row is left in the table with the reason (a process still works on the job,
-//!   the job has no record or is not interrupted, a retry already exists and is named, or the request is on a
-//!   channel the drain does not work). When the retry is read, a second note names the recovery ("job J was
+//!   the job has no record or is not interrupted, a retry that stands for it exists and is named, the ladder
+//!   closed its retry, or the request is on a channel the drain does not work). When the retry is read, a second note names the recovery ("job J was
 //!   at stage S; retried as job X", [`Steps::recovered`]), so a killed drain's leftovers are explained and
 //!   retried once, never twice. A missing file is empty. A file that cannot be read is moved aside to
 //!   `in-flight.json.corrupt`, noted, and the drain goes on. A write that fails is a warning line, never a
@@ -196,6 +199,29 @@
 //!   status now ask [`athena_core::Athena::worked_on`] (a registry process, or a held job lock). The channel
 //!   filter of the interrupted-job listing (`DRAINED_CHANNELS`: the steward's and `ask --later`'s requests)
 //!   is unchanged.
+//! - **Root cause of interrupted retries left "interrupted" (job 20261220-154258-6zfy).** Two restarts
+//!   (20 December) each cut a job short, a retry among them, and the drains after them never resumed
+//!   either. The drain's listing ([`athena_core::steward::interrupted_work`]) and its note
+//!   ([`athena_core::steward::leftover_row_outcome`]) hid a job when *any* request said "try again on <job>",
+//!   in any state, even one a person had closed without running it. `athena retry` and `athena status` used
+//!   a different test, [`athena_core::reading::retries_by_job`], whose rule is that a retry closed without
+//!   running leaves the work undone. So such a job was offered by status and allowed by `athena retry`, yet
+//!   skipped by every drain. A retry is exposed to this because the drain makes one retry per interrupted
+//!   job, and a later retry of that retry can be closed before it runs. The listing and the note now ask
+//!   `retries_by_job`, so the drain, the guard and status share one definition. A stale retry now stands
+//!   in it (it ran). A retry closed by the ladder's own verdict (`closed: deemed impossible`, `closed:
+//!   superseded`) keeps its job out of the listing, with its own note
+//!   ([`athena_core::steward::LeftoverRow::RetryClosedByLadder`]): listing it again would loop on refused
+//!   reads or redo landed work. Holds and pauses are unchanged: a job on a paused line, a line waiting
+//!   for the host, or a line at its limit is not resumed past them; each is a visible "passed over" line,
+//!   and a line at its limit closes the freed job as deemed impossible. The channel filter is not the
+//!   cause: retries are on the `cli` channel, which is drained. How this was found: the cause was read from
+//!   code and tests, not from a kill run (no process is killed by the tests: they cut the history back
+//!   after a killed producer, or panic as the checks start), and the two jobs' own records were not read.
+//!   Built (by tests of the real listing and drain): row 2 of `docs/design/restart-tolerance.md` for a job
+//!   that is itself a retry and for a job interrupted after its candidate was built (resumed from the kept
+//!   candidate, with no new planner or producer call). Still proposed there: rows 9, 10b and 11 and an
+//!   automatic relaunch.
 //! - **A pull request waiting on checks is not a failure.** The landing waits while any check run on the pull
 //!   request head is queued or in progress, and a poll that turns green merges in the same locked step: the
 //!   one land call polls the checks and merges as soon as they are green (including after a merge the host
@@ -5902,6 +5928,9 @@ impl Steps for RealSteps<'_> {
                         LeftoverRow::AlreadyRetried(new) => {
                             format!("left alone: it was already retried as job {new}")
                         }
+                        LeftoverRow::RetryClosedByLadder(new) => format!(
+                            "left alone: its retry {new} was closed by the keep-at-it ladder with its own verdict"
+                        ),
                         LeftoverRow::OtherChannel(channel) => format!(
                             "left alone: its request is on channel {channel}, which the drain does not work"
                         ),

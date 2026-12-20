@@ -6921,7 +6921,12 @@ fn an_interrupted_job_is_retried_first_and_then_run() {
 
 /// A script that kills the producer while `kill` is set, so a job's run is cut short.
 fn killing_producer(kill: Arc<std::sync::atomic::AtomicBool>) -> Script {
-    let base = rated_scenario().script();
+    killing_script(rated_scenario(), kill)
+}
+
+/// [`killing_producer`] over `scenario`, whose `invocations` the caller may keep to count the agent calls.
+fn killing_script(scenario: Scenario, kill: Arc<std::sync::atomic::AtomicBool>) -> Script {
+    let base = scenario.script();
     Box::new(move |spec| {
         let mut turn = base(spec);
         if spec.role == Role::Producer && kill.load(std::sync::atomic::Ordering::SeqCst) {
@@ -7318,6 +7323,397 @@ fn an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twic
     assert!(!text.contains("already retried"), "{text}");
     assert_eq!(report.landed, 1, "{text}");
     assert_eq!(report.stop, Stop::TargetMet, "{text}");
+}
+
+// A job that is itself a retry, cut short by a restart, and a later retry of it that was closed unrun.
+
+/// A UI that dies, as a process does, when the checks start: the candidate is built and its resume mark kept.
+struct DiesAtChecks;
+
+impl athena_core::Ui for DiesAtChecks {
+    fn line(&self, text: &str) {
+        if text.starts_with("checks     ") {
+            panic!("the process died");
+        }
+    }
+}
+
+/// Reads `job` (queued), then runs it under a UI that dies when the checks start: the job is left dispatched
+/// with no process, its candidate built and its resume mark written, as after a restart at that point.
+fn interrupt_after_code(athena: &Athena, job: &str) {
+    athena.go(job, AcceptedBy::Flag, &Quiet).unwrap();
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        athena.go(job, AcceptedBy::Flag, &DiesAtChecks)
+    }));
+    assert!(died.is_err(), "the run was cut short at the checks");
+}
+
+/// Queues a retry of `job` and has a person close it before it runs: it ends dropped, closed without running.
+fn queue_and_close_a_retry(fx: &Fixture, athena: &Athena, job: &str, why: &str) -> String {
+    let (retry, _, _) = athena.queue_retry(job, &Quiet).unwrap();
+    let retry = retry.as_str().to_string();
+    athena.close(&retry, why, &Quiet).unwrap();
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(
+        records.jobs[&retry].state(),
+        JobState::Closed(OutcomeState::Dropped)
+    );
+    retry
+}
+
+/// The jobs `steps.queue()` lists, each with whether it is listed as interrupted.
+fn listed(steps: &RealSteps) -> Vec<(String, bool)> {
+    steps
+        .queue()
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| (i.job.clone(), i.interrupted))
+        .collect()
+}
+
+/// An interrupted job `first`, its retry `retry` that a restart interrupted too, and a later retry of that,
+/// closed unrun by a person (`closed`). The producer is cut short while `kill` is set, which is cleared at the
+/// end.
+struct RetryOfRetry {
+    fx: Fixture,
+    athena: Athena,
+    first: String,
+    retry: String,
+    closed: String,
+}
+
+fn retry_of_retry_cut_by_a_restart(close_why: &str) -> RetryOfRetry {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = Fixture::new();
+    let kill = Arc::new(AtomicBool::new(true));
+    let athena = fx.athena(killing_producer(kill.clone()));
+    let (first, _) = athena.queue(FIRST).unwrap();
+    let first = first.as_str().to_string();
+    interrupt(&fx, &athena, &first);
+    // The retry the next drain would have made, cut short in its turn.
+    let (retry, _, _) = athena.queue_retry(&first, &Quiet).unwrap();
+    let retry = retry.as_str().to_string();
+    interrupt(&fx, &athena, &retry);
+    // Only after the cut, a later retry of it is asked for and closed by a person without running.
+    let closed = queue_and_close_a_retry(&fx, &athena, &retry, close_why);
+    kill.store(false, Ordering::SeqCst);
+    RetryOfRetry {
+        fx,
+        athena,
+        first,
+        retry,
+        closed,
+    }
+}
+
+#[test]
+fn an_interrupted_retry_whose_own_retry_was_closed_unrun_is_listed_and_resumed_by_the_next_drain() {
+    let RetryOfRetry {
+        fx,
+        athena,
+        first,
+        retry,
+        closed,
+    } = retry_of_retry_cut_by_a_restart("no longer wanted");
+    let before = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(before.jobs[&retry].state(), JobState::Dispatched);
+    assert!(!athena.running(&retry), "no process works on it");
+    assert!(
+        before.jobs[&retry].outcome.is_none(),
+        "and it has no outcome"
+    );
+    assert_eq!(
+        before.jobs[&retry].request.as_ref().unwrap().text,
+        format!("try again on {first}"),
+        "it is itself a retry"
+    );
+
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    // The interrupted retry is listed; the job it retried has that retry standing for it.
+    assert_eq!(listed(&steps), [(retry.clone(), true)]);
+
+    let report = drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(report.jobs.len(), 1, "{text}");
+    let line = &report.jobs[0];
+    assert_eq!(line.item, retry, "{text}");
+    assert_eq!(line.outcome, "passed", "{text}");
+    assert_eq!(report.landed, 1, "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let made: Vec<String> = retries_of(&records, &retry)
+        .into_iter()
+        .filter(|j| *j != closed)
+        .collect();
+    assert_eq!(
+        made,
+        std::slice::from_ref(&line.job),
+        "one new retry of it: {text}"
+    );
+    assert_eq!(
+        records.jobs[&closed].state(),
+        JobState::Closed(OutcomeState::Dropped),
+        "the closed retry stays closed"
+    );
+}
+
+#[test]
+fn a_retry_interrupted_after_its_code_was_written_is_resumed_from_the_kept_candidate_by_the_next_drain()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = Fixture::new();
+    let kill = Arc::new(AtomicBool::new(true));
+    let scenario = rated_scenario();
+    let invocations = scenario.invocations.clone();
+    let athena = fx.athena(killing_script(scenario, kill.clone()));
+    let (first, _) = athena.queue(FIRST).unwrap();
+    let first = first.as_str().to_string();
+    interrupt(&fx, &athena, &first);
+    kill.store(false, Ordering::SeqCst);
+    // The retry of it writes its code, and the process dies as the checks start.
+    let (retry, _, _) = athena.queue_retry(&first, &Quiet).unwrap();
+    let retry = retry.as_str().to_string();
+    interrupt_after_code(&athena, &retry);
+    let id = athena_data::JobId::parse(&retry).unwrap();
+    assert!(
+        athena.state.read_resume(&id).is_some(),
+        "the candidate was kept"
+    );
+    let closed = queue_and_close_a_retry(&fx, &athena, &retry, "no longer wanted");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&retry].state(), JobState::Dispatched);
+    assert!(!athena.running(&retry));
+    let calls = |role: Role| {
+        invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| **r == role)
+            .count()
+    };
+    let (planners, producers, verifiers) = (
+        calls(Role::Planner),
+        calls(Role::Producer),
+        calls(Role::Verifier),
+    );
+    assert!(
+        producers >= 2,
+        "the first job and the retry each ran a producer"
+    );
+
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    let report = drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(report.jobs.len(), 1, "{text}");
+    let line = &report.jobs[0];
+    assert_eq!(line.item, retry, "{text}");
+    assert_eq!(line.outcome, "passed", "{text}");
+    // It was resumed from the kept candidate: no new planner and no new producer, and the checks and the
+    // verifier ran in the new retry.
+    assert_eq!(calls(Role::Planner), planners, "{text}");
+    assert_eq!(calls(Role::Producer), producers, "{text}");
+    assert!(calls(Role::Verifier) > verifiers, "{text}");
+    // It closed exactly once: one landing, one new retry, and the mark is spent.
+    assert_eq!(report.landed, 1, "{text}");
+    assert_eq!(lander.0.lock().unwrap().len(), 1, "{text}");
+    assert_eq!(athena.state.read_resume(&id), None, "the mark is spent");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let made: Vec<String> = retries_of(&records, &retry)
+        .into_iter()
+        .filter(|j| *j != closed)
+        .collect();
+    assert_eq!(made, std::slice::from_ref(&line.job), "{text}");
+    assert_eq!(
+        records.jobs[&line.job].state(),
+        JobState::Closed(OutcomeState::Landed)
+    );
+    assert!(listed(&steps).is_empty(), "nothing is left to resume");
+}
+
+#[test]
+fn a_restart_interrupted_job_is_retried_once_and_a_live_one_is_never_listed() {
+    let RetryOfRetry {
+        fx,
+        athena,
+        retry,
+        closed,
+        ..
+    } = retry_of_retry_cut_by_a_restart("no longer wanted");
+    leave_row(&athena, &retry, Stage::Verifier);
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+
+    // A job another process holds the lock of is not listed, whatever its retries; once it lets go it is.
+    let id = athena_data::JobId::parse(&retry).unwrap();
+    let held = athena
+        .state
+        .try_lock_job(&id)
+        .unwrap()
+        .expect("the lock is free");
+    assert!(listed(&steps).is_empty(), "a held job is not listed");
+    let said = steps.in_flight();
+    assert!(
+        said.iter()
+            .any(|l| l.contains(&retry) && l.contains("still works on it")),
+        "{said:?}"
+    );
+    drop(held);
+    assert_eq!(listed(&steps), [(retry.clone(), true)]);
+    assert!(
+        steps
+            .in_flight()
+            .iter()
+            .any(|l| l.contains(&retry) && l.contains("retries it")),
+        "{:?}",
+        steps.in_flight()
+    );
+
+    // The drain retries it once.
+    let report = drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert_eq!(report.jobs.len(), 1, "{}", display::drain(&report));
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let made: Vec<String> = retries_of(&records, &retry)
+        .into_iter()
+        .filter(|j| *j != closed)
+        .collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+
+    // A second listing skips it, and says why; another drain makes no second retry.
+    assert!(listed(&steps).is_empty(), "retried, so not listed again");
+    leave_row(&athena, &retry, Stage::Verifier);
+    assert!(
+        steps
+            .in_flight()
+            .iter()
+            .any(|l| l.contains(&retry) && l.contains("already retried") && l.contains(&made[0])),
+        "{:?}",
+        steps.in_flight()
+    );
+    let again = drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert!(again.jobs.is_empty(), "{}", display::drain(&again));
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(
+        retries_of(&records, &retry).len(),
+        2,
+        "still one beyond the closed one"
+    );
+}
+
+#[test]
+fn a_job_a_live_process_works_on_is_never_listed_whatever_its_retries() {
+    let RetryOfRetry {
+        fx: _fx,
+        athena,
+        retry,
+        first,
+        ..
+    } = retry_of_retry_cut_by_a_restart("no longer wanted");
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    // A registry entry whose process group is alive: a child in its own group that sleeps.
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    athena
+        .state
+        .registry()
+        .register(child.id() as i32, &retry, "producer")
+        .unwrap();
+    assert!(athena.running(&retry));
+    let seen = listed(&steps);
+    assert!(athena.running(&retry), "the entry was not dropped");
+    // The job it retried is not listed either: a retry of it stands, and it is not the live one.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(seen, []);
+    assert!(!seen.iter().any(|(job, _)| *job == first));
+}
+
+#[test]
+fn a_retry_the_ladder_closed_keeps_its_job_hidden_and_the_note_says_so() {
+    let RetryOfRetry {
+        fx,
+        athena,
+        retry,
+        closed,
+        ..
+    } = retry_of_retry_cut_by_a_restart("deemed impossible after 3 reads");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let reason = &records.jobs[&closed].outcome.as_ref().unwrap().reason;
+    assert!(reason.starts_with("closed: deemed impossible"), "{reason}");
+    leave_row(&athena, &retry, Stage::Verifier);
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    assert!(listed(&steps).is_empty(), "the ladder's verdict hides it");
+    assert!(
+        steps.in_flight().iter().any(|l| l.contains(&retry)
+            && l.contains("left alone")
+            && l.contains(&closed)
+            && l.contains("keep-at-it ladder")),
+        "{:?}",
+        steps.in_flight()
+    );
+    let report = drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    assert!(report.jobs.is_empty(), "{}", display::drain(&report));
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&retry].state(), JobState::Dispatched);
+}
+
+#[test]
+fn status_names_the_stage_and_reason_of_an_interrupted_retry_and_shows_it_retried_after_the_drain()
+{
+    let RetryOfRetry {
+        fx: _fx,
+        athena,
+        retry,
+        ..
+    } = retry_of_retry_cut_by_a_restart("no longer wanted");
+    leave_row(&athena, &retry, Stage::Verifier);
+    let view = athena.status().unwrap();
+    let line = view
+        .open
+        .iter()
+        .find(|l| l.id == retry)
+        .unwrap_or_else(|| panic!("{:?}", view.open));
+    assert_eq!(line.state, "interrupted");
+    assert_eq!(line.retried_as, None);
+    let hint = view
+        .next
+        .iter()
+        .find(|n| n.starts_with(&format!("athena retry {retry}")))
+        .unwrap_or_else(|| panic!("{:?}", view.next));
+    assert!(hint.contains("interrupted at stage verifier"), "{hint}");
+    assert!(hint.contains("its process is gone"), "{hint}");
+
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    drain::drain(&steps, limits(100.0), &Quiet).unwrap();
+    let view = athena.status().unwrap();
+    let line = view.open.iter().find(|l| l.id == retry).unwrap();
+    let new = line.retried_as.clone().expect("retried after the drain");
+    let hint = view
+        .next
+        .iter()
+        .find(|n| n.starts_with(&format!("retried as {new} (")))
+        .unwrap_or_else(|| panic!("{:?}", view.next));
+    assert!(
+        hint.contains("(closed)") || hint.contains("landed"),
+        "{hint}"
+    );
+    assert!(hint.contains("it landed; nothing is left to do"), "{hint}");
+    assert!(
+        !view
+            .next
+            .iter()
+            .any(|n| n.starts_with(&format!("athena retry {retry}"))),
+        "{:?}",
+        view.next
+    );
 }
 
 #[test]
@@ -11687,20 +12083,20 @@ mod line_hold {
     /// A land step that answers from a script (not landed when the script runs out) and leaves the pull-request
     /// link a real landing leaves: open when the host did not take the job, landed when it did. It counts
     /// nothing about lines; the hold is computed by the production code from the files it writes.
-    struct ScriptedLander {
+    pub(super) struct ScriptedLander {
         answers: Mutex<VecDeque<bool>>,
         asked: Mutex<Vec<String>>,
     }
 
     impl ScriptedLander {
-        fn new(answers: &[bool]) -> ScriptedLander {
+        pub(super) fn new(answers: &[bool]) -> ScriptedLander {
             ScriptedLander {
                 answers: Mutex::new(answers.iter().copied().collect()),
                 asked: Mutex::new(Vec::new()),
             }
         }
 
-        fn calls(&self) -> usize {
+        pub(super) fn calls(&self) -> usize {
             self.asked.lock().unwrap().len()
         }
     }
@@ -12086,6 +12482,240 @@ mod keep_at_it {
             jobs.push(job.as_str().to_string());
         }
         jobs
+    }
+
+    /// A line of `rejected` rejected attempts, then a retry of the newest that a restart interrupted, then a
+    /// later retry of that closed by a person (`why`). Returns the fixture, the interrupted retry and the
+    /// closed one.
+    fn rejected_line_then_an_interrupted_retry(
+        rejected: usize,
+        why: &str,
+    ) -> (Fixture, Athena, String, String) {
+        let fx = Fixture::new();
+        let kill = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = rejecting_in_turn(Scenario::default().script());
+        let armed = kill.clone();
+        let script: Script = Box::new(move |spec| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Producer && armed.load(Ordering::SeqCst) {
+                turn.outcome = athena_data::records::InvocationOutcome::Killed;
+                turn.structured = None;
+            }
+            turn
+        });
+        let athena = fx.athena(script);
+        let jobs = rejected_line(&athena, WORDS, rejected);
+        kill.store(true, Ordering::SeqCst);
+        let (retry, _, _) = athena.queue_retry(&jobs[rejected - 1], &Quiet).unwrap();
+        let retry = retry.as_str().to_string();
+        interrupt(&fx, &athena, &retry);
+        let closed = queue_and_close_a_retry(&fx, &athena, &retry, why);
+        kill.store(false, Ordering::SeqCst);
+        (fx, athena, retry, closed)
+    }
+
+    /// The request jobs of `records`.
+    fn request_count(records: &Records) -> usize {
+        records.request_jobs().len()
+    }
+
+    #[test]
+    fn hold_replay_limit_line_closes_a_freed_interrupted_job_as_deemed_impossible() {
+        let (fx, athena, retry, _closed) =
+            rejected_line_then_an_interrupted_retry(4, "no longer wanted");
+        let before = records(&fx);
+        assert_eq!(before.jobs[&retry].state(), JobState::Dispatched);
+        let requests = request_count(&before);
+        let lander = RecordingLander::default();
+        let steps = real_steps(&athena, &lander);
+        drain::drain(&steps, work_everything(), &Quiet).unwrap();
+        let end = records(&fx);
+        // The interrupted job is closed on the line's last verdict: one closing record on the job itself.
+        let job = &end.jobs[&retry];
+        assert_eq!(job.state(), JobState::Closed(OutcomeState::Abandoned));
+        assert!(
+            closing_reason(job).starts_with("closed: deemed impossible after 4 attempts"),
+            "{}",
+            closing_reason(job)
+        );
+        assert_eq!(request_count(&end), requests, "no separate verdict request");
+        assert!(interrupted_work(&end, &|_| false).is_empty());
+        assert_eq!(attempts(&end), attempts(&before), "no fifth attempt ran");
+    }
+
+    #[test]
+    fn a_person_closing_the_newest_retry_leaves_the_interrupted_job_open_to_the_ladder_and_the_drain()
+     {
+        let (fx, athena, retry, _closed) =
+            rejected_line_then_an_interrupted_retry(2, "no longer wanted");
+        let before = records(&fx);
+        // The listing, the status lines and the ladder all treat the interrupted job as open.
+        let listed: Vec<String> = interrupted_work(&before, &|_| false)
+            .iter()
+            .map(|w| w.job.as_str().to_string())
+            .collect();
+        assert_eq!(listed, std::slice::from_ref(&retry));
+        let stopped = athena.stopped_lines(&before);
+        assert!(
+            stopped
+                .iter()
+                .any(|l| l.starts_with(&format!("request {retry}:"))),
+            "{stopped:?}"
+        );
+        // The ladder waits for it: it queues no second retry and closes nothing.
+        let notes = athena.settle_lines(&[], &Quiet);
+        assert!(notes.is_empty(), "{notes:?}");
+        let after = records(&fx);
+        assert_eq!(request_count(&after), request_count(&before));
+        assert_eq!(after.jobs[&retry].state(), JobState::Dispatched);
+        // The next drain resumes it.
+        let lander = RecordingLander::default();
+        let steps = real_steps(&athena, &lander);
+        let report = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+        assert!(
+            report.jobs.iter().any(|l| l.item == retry),
+            "{}",
+            display::drain(&report)
+        );
+    }
+
+    #[test]
+    fn hold_replay_a_retry_closed_by_the_ladder_keeps_its_job_hidden() {
+        let (fx, athena, retry, closed) =
+            rejected_line_then_an_interrupted_retry(2, "deemed impossible after 3 reads");
+        let before = records(&fx);
+        assert!(closing_reason(&before.jobs[&closed]).starts_with("closed: deemed impossible"));
+        assert!(interrupted_work(&before, &|_| false).is_empty());
+        let lander = RecordingLander::default();
+        let steps = real_steps(&athena, &lander);
+        drain::drain(&steps, work_everything(), &Quiet).unwrap();
+        assert_eq!(records(&fx).jobs[&retry].state(), JobState::Dispatched);
+    }
+
+    /// The "passed over" line the drain printed for `item`, if any.
+    fn passed_over(ui: &Lines, item: &str) -> Result<String, Vec<String>> {
+        let lines = ui.0.lock().unwrap().clone();
+        let start = format!("plan       {item} passed over: ");
+        lines
+            .iter()
+            .find(|l| l.starts_with(&start))
+            .cloned()
+            .ok_or(lines)
+    }
+
+    /// `inner` with the producer killed while `kill` is set.
+    fn killing(inner: Script, kill: Arc<std::sync::atomic::AtomicBool>) -> Script {
+        Box::new(move |spec| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Producer && kill.load(Ordering::SeqCst) {
+                turn.outcome = athena_data::records::InvocationOutcome::Killed;
+                turn.structured = None;
+            }
+            turn
+        })
+    }
+
+    #[test]
+    fn hold_replay_paused_line_passes_over_an_interrupted_retry() {
+        use athena_core::scope_guard::pause_path;
+        let fx = Fixture::new();
+        let kill = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut always_rejecting = Scenario::default();
+        always_rejecting.verdict = rejecting_verdict();
+        let athena = fx.athena(killing(always_rejecting.script(), kill.clone()));
+        // One rejected attempt, then a retry of it that a restart interrupts.
+        let jobs = rejected_line(&athena, WORDS, 1);
+        kill.store(true, Ordering::SeqCst);
+        let (retry, _, _) = athena.queue_retry(&jobs[0], &Quiet).unwrap();
+        let retry = retry.as_str().to_string();
+        interrupt(&fx, &athena, &retry);
+        kill.store(false, Ordering::SeqCst);
+        // A second request on the line is rejected for the same criterion: the line is paused.
+        let again = athena.ask(WORDS, &Quiet).unwrap().job;
+        match athena.go(again.as_str(), AcceptedBy::User, &Quiet).unwrap() {
+            GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Rejected),
+            GoResult::Reread(_) => panic!("read again"),
+        }
+        assert!(
+            pause_path(&athena.state, &jobs[0]).exists(),
+            "the line is paused"
+        );
+        let before = request_count(&records(&fx));
+        let lander = RecordingLander::default();
+        let ui = Lines::default();
+        let steps = real_steps_with(&athena, &lander, &ui);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        // The interrupted retry is passed over with the pause's reason; nothing is read, run or retried.
+        assert!(report.jobs.is_empty(), "{}", display::drain(&report));
+        let line = passed_over(&ui, &retry).unwrap_or_else(|all| panic!("{all:?}"));
+        assert!(line.contains("paused"), "{line}");
+        let end = records(&fx);
+        assert_eq!(request_count(&end), before);
+        assert_eq!(end.jobs[&retry].state(), JobState::Dispatched);
+    }
+
+    #[test]
+    fn hold_replay_waiting_line_passes_over_an_interrupted_retry_with_its_reason() {
+        let fx = Fixture::new();
+        let kill = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut first = Scenario::default();
+        first.verdict = rejecting_verdict();
+        let athena = fx.athena(killing(
+            super::line_hold::numbered(phased(first, Scenario::default())),
+            kill.clone(),
+        ));
+        let item = queue_steward_request(&athena, WORDS);
+        let lander = super::line_hold::ScriptedLander::new(&[]);
+        let ui = Lines::default();
+        let steps = RealSteps {
+            athena: &athena,
+            ui: &ui,
+            page: &StubPage,
+            lander: &lander,
+        };
+        // The item is rejected; its retry passes but the host does not take it: the line waits on pull
+        // request #101.
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(lander.calls(), 1);
+        // Another retry of the rejected item, cut short by a restart.
+        kill.store(true, Ordering::SeqCst);
+        let (retry, _, _) = athena.queue_retry(&item, &Quiet).unwrap();
+        let retry = retry.as_str().to_string();
+        interrupt(&fx, &athena, &retry);
+        kill.store(false, Ordering::SeqCst);
+        let before = request_count(&records(&fx));
+
+        let ui = Lines::default();
+        let steps = RealSteps {
+            athena: &athena,
+            ui: &ui,
+            page: &StubPage,
+            lander: &lander,
+        };
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        // The sweep tries the unmerged pull request's landing again; nothing is made of the interrupted job.
+        assert!(
+            report.jobs.iter().all(|l| l.item != retry),
+            "{}",
+            display::drain(&report)
+        );
+        let line = passed_over(&ui, &retry).unwrap_or_else(|all| panic!("{all:?}"));
+        assert!(
+            line.contains("pull request #") && line.contains("nothing is retried or closed"),
+            "{line}"
+        );
+        let end = records(&fx);
+        assert_eq!(request_count(&end), before);
+        assert_eq!(end.jobs[&retry].state(), JobState::Dispatched);
+        let view = athena.status().unwrap();
+        assert!(
+            view.next
+                .iter()
+                .any(|n| n.contains(&retry)
+                    && n.contains("waiting for the host to take pull request #")),
+            "{:?}",
+            view.next
+        );
     }
 
     #[test]

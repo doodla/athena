@@ -6883,3 +6883,82 @@ should replace those estimates with its figures.
   names the disk check; D207. Ran: `cargo test -p athena-cli --test drain env_stop_sweep`, which fails six of its
   seven tests with `Stop::Environment` put back in the gate. Not measured: how many jobs a real environment stop
   leaves unmerged.
+
+## D215 · The drain lists an interrupted job by the same test `athena retry` and status use: a retry that stands
+
+- **Status:** accepted and built. Amends D194 (row 2 of its table, now built for an interrupted job). Amends D212
+  (a job freed by this rule joins the ladder's open requests). Files: `crates/athena-core/src/steward.rs`
+  (`interrupted_work`, `leftover_row_outcome`, `LeftoverRow::RetryClosedByLadder`),
+  `crates/athena-core/src/reading/retry.rs` (`retries_by_job`, `retry_follow_up`), `crates/athena-cli/src/drain.rs`,
+  `crates/athena-cli/tests/drain.rs`, `crates/athena-cli/tests/retry.rs`, `docs/design/restart-tolerance.md`.
+- **Case:** On 20 December two machine restarts each cut a job short: a retry after $11.75 of planning, and a retry
+  after its code was written. Both stayed `interrupted` and later drains went on to other work without resuming
+  either. Cause, as far as it can be read from code and tests: the drain's listing (`interrupted_work`) and its
+  note (`leftover_row_outcome`) hid a job when any request said "try again on <job>", in any state, even one a
+  person had closed without running. `athena retry` and `athena status` asked `retries_by_job`, whose rule
+  (`reading/retry.rs`) is that a retry closed without running leaves the work undone and does not stand. So such a
+  job was offered by status (`athena retry <job>`), allowed by the guard, and skipped by every drain. Retries are
+  exposed because the drain makes one retry per interrupted job, and a later retry of that retry can be closed
+  before it runs. The channel is not the cause: retries are on the `cli` channel, which is drained. The two jobs'
+  records were not read and no kill run was done, so it is not confirmed that the two jobs were in this shape;
+  the other shapes (a hold, a pause, a retry closed by the ladder) are pinned by tests as unchanged and visible.
+- **Decision:** One test, `retries_by_job`, says whether a retry stands for a job, for the drain's listing, its
+  note, `athena retry` and `athena status`. A stale retry now stands (it ran: its outcome is written after
+  verification, at landing), so it is removed from the set of retries that do not count, and `retry_follow_up`
+  names `athena retry <retry>` for it. Which closes free an interrupted job: a retry closed by a person (dropped
+  when it was queued or proposed, abandoned when it was dispatched or blocked, declined) or by the bootstrap frees
+  its job, so the next drain lists it. A retry the keep-at-it ladder closed with its own verdict, with a reason
+  that starts `closed: deemed impossible` or `closed: superseded` (the two prefixes `closed_by_other` already
+  excludes), keeps its job hidden, and the in-flight note says so (`LeftoverRow::RetryClosedByLadder`): listing
+  it again would repeat refused reads (the limit hold does not count them) or redo work that landed. Holds and
+  pauses are unchanged: a job on a paused line, a line waiting for the host to take a pull request, or a line at
+  its limit is not resumed past them, and each shows a "passed over" line and a status line. How a person stops
+  the work: close the interrupted job itself (`athena close <job>`, which status offers); closing only its retry
+  no longer stops it, because the interrupted job is an open request in status and in the ladder
+  (`Stage.interrupted`), and `closed_by_other` applies only to a line with no open request. Consequence for the
+  ladder: a freed interrupted job joins the open requests, so on a line with four failed attempts `settle_line`
+  closes it as abandoned with the reason `closed: deemed impossible after 4 attempts` (one closing record on the
+  job, no separate verdict request); on two or three attempts the ladder still queues nothing while an
+  interrupted job exists, and the drain now resumes the job. A job resumed this way starts from its kept
+  candidate when it has one (`resume_seed`), with no planner or producer call.
+- **Alternatives:**
+  - (a) Adopt Temporal or another workflow engine: rejected, as in `docs/design/restart-tolerance.md` (D194,
+    option A): the records already say what to resume, and a second history and a server are not needed for a
+    one-machine drain.
+  - (b) Widen `DRAINED_CHANNELS`: rejected, the channel is not the cause, and the drain would then work web and
+    other requests it leaves alone on purpose.
+  - (c) A drain-only test that differs from the guard on a stale retry, or on any close: rejected, two definitions
+    of "already retried" are the defect.
+  - (d) Drop the "already retried" test from the listing: rejected, a standing retry must hide its job or each drain
+    makes a second retry.
+  - (e) Free a job on any close of its retry, the ladder's included: rejected, a retry set aside after three
+    refused reads would be made again and refused again on every drain, and a superseded close means the work
+    landed.
+  - (f) Free a job only on the ladder's closes, and keep it hidden on a person's close: rejected, it is backwards:
+    the ladder's verdicts are the closes that must keep a job hidden, and closing a retry does not close the
+    interrupted job, which status, the guard and the ladder all treat as open.
+  - (g) A manual resume command, or editing the two stuck jobs' records: rejected, the request asks for no manual
+    command, and records are append-only.
+  - (h) Exempt a freed job from the limit hold so it runs a fifth attempt: rejected, it contradicts the stated
+    limit of four.
+- **Tradeoff:** Closing only a retry no longer keeps its job from being resumed. A person who types the words
+  `deemed impossible` or `superseded` at the start of a close reason hides the job, which is a stop and never a
+  resume. A retry closed by the ladder leaves its job interrupted: status still offers `athena retry <job>`, which
+  the guard allows; closing the interrupted job when the ladder closes its retry is not built, and is asked as a
+  question. A line whose work already landed can still list an interrupted job, as before. A stale retry now makes
+  the guard refuse a second `athena retry` of the interrupted job, naming the stale one, where the earlier
+  changelog entry listed stale among retries that do not count.
+- **Reversal cost:** Put the old retried test back in `interrupted_work` and `leftover_row_outcome` and put stale
+  back in the unrun set of `retries_by_job`; no record shape changes and no record is edited.
+- **Provenance:** Request of 20 December: two restarts (7:52pm Pacific Saturday and about 7:30am Pacific Sunday)
+  each cut a job short, the retry of the merge sweep after $11.75 of planning and the retry of the
+  later-similar-task line after its code was written; both stayed `interrupted` while the queue moved on. Job
+  20261220-154258-6zfy. Read: `interrupted_work`, `leftover_row_outcome` and `DRAINED_CHANNELS` in `steward.rs`;
+  `retries_by_job`, `retry_follow_up`, `job_history` in `reading/retry.rs`; `retry_request` in `reading.rs`;
+  `scan_jobs` and `open_job_next_lines` in `status.rs`; `stages`, `wanted`, `settle_line` in `scope_guard.rs`;
+  `close_with` in `manage.rs`; the drain's `attempts` and `in_flight`. The cause was read from code and tests, not
+  from a kill run (the tests cut the history back after a killed producer, or panic as the checks start), and the
+  records of the two user jobs were not read. Ran: `cargo test -p athena-cli --test drain` for the new tests, which
+  fail on the old listing for the person-closed and the code-written shapes and pass for the held, paused and
+  ladder-closed shapes both before and after; `cargo test -p athena-core steward::`. Not measured: how many real
+  interrupted jobs had a retry closed unrun.

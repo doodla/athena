@@ -241,8 +241,12 @@ pub fn job_history(records: &Records) -> Vec<JobEnd> {
 /// For each job that has a retry ("try again on <job>"), the newest retry that still stands for the work.
 ///
 /// Built on [`job_history`], so the request form is read in one place ([`retried_job`]). A retry closed
-/// without running (dropped, declined, abandoned, stale or closed by the bootstrap) does not stand: the
-/// work it was meant to do is still undone, so it does not hide the retried job.
+/// without running (dropped, declined, abandoned or closed by the bootstrap) does not stand: the
+/// work it was meant to do is still undone, so it does not hide the retried job. A stale retry did run (the
+/// stale outcome is written after verification, at landing), so it stands.
+///
+/// This is the one test of "a retry stands for this job": `athena retry`, `athena status` and the drain's
+/// listing of interrupted jobs ([`crate::steward::interrupted_work`]) all ask it, so they cannot disagree.
 pub fn retries_by_job(records: &Records) -> BTreeMap<String, String> {
     let mut retries = BTreeMap::new();
     // `job_history` lists the newest job first, so the first retry kept for a job is its newest.
@@ -256,7 +260,6 @@ pub fn retries_by_job(records: &Records) -> BTreeMap<String, String> {
                 OutcomeState::Dropped
                     | OutcomeState::Declined
                     | OutcomeState::Abandoned
-                    | OutcomeState::Stale
                     | OutcomeState::Closed
             ))
         );
@@ -287,6 +290,9 @@ pub fn retry_follow_up(records: &Records, retry: &str, running: bool) -> String 
         JobState::Closed(
             OutcomeState::Rejected | OutcomeState::Failed | OutcomeState::TimedOut,
         ) => format!("it did not land; run `athena retry {retry}`"),
+        JobState::Closed(OutcomeState::Stale) => {
+            format!("it went stale before it landed; run `athena retry {retry}`")
+        }
         JobState::Closed(OutcomeState::Landed) => "it landed; nothing is left to do".into(),
         JobState::Closed(_) => "see `athena status`".into(),
     }
