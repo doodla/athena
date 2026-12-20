@@ -471,15 +471,16 @@ pub fn set_aside_work(records: &Records) -> Vec<(JobId, String)> {
 
 /// The jobs of the drained channels that were interrupted (for example by a restart): dispatched, with no
 /// closing record and no process working on them (`running` says which are), oldest first. Drain retries
-/// them. A job that a later request already retries ("try again on <job>") is left out, so it is retried
-/// once. A job on any other channel is left alone.
+/// them. A job that a retry already stands for ("try again on <job>", by [`crate::reading::retries_by_job`],
+/// the test `athena retry` and `athena status` use too) is left out, so it is retried once. A retry closed
+/// without running (by a person, or by the bootstrap) does not stand, so its job is listed again; a retry
+/// the keep-at-it ladder closed with its own verdict ([`ladder_closed_retries`]) keeps its job out. A job on
+/// any other channel is left alone.
 pub fn interrupted_work(records: &Records, running: &dyn Fn(&str) -> bool) -> Vec<QueuedWork> {
-    let retried: BTreeSet<String> = records
-        .jobs
-        .values()
-        .filter_map(|j| crate::reading::retried_job(records, &j.request.as_ref()?.text))
-        .map(|id| id.as_str().to_string())
+    let mut retried: BTreeSet<String> = crate::reading::retries_by_job(records)
+        .into_keys()
         .collect();
+    retried.extend(ladder_closed_retries(records).into_keys());
     let mut found: Vec<(Timestamp, QueuedWork)> = records
         .jobs
         .values()
@@ -506,6 +507,50 @@ pub fn interrupted_work(records: &Records, running: &dyn Fn(&str) -> bool) -> Ve
         .collect();
     found.sort_by(|a, b| (a.0, a.1.job.as_str()).cmp(&(b.0, b.1.job.as_str())));
     found.into_iter().map(|(_, work)| work).collect()
+}
+
+/// For each job that a retry ("try again on <job>") named, the newest retry the keep-at-it ladder closed with
+/// its own verdict: closed as deemed impossible (its limit, or a read refused too often) or as superseded
+/// (the work landed). Only a closed retry with no standing retry matters to the caller. The reason is read as
+/// `closed_by_other` reads it, so a person's own close does not match. Such a retry keeps its job out of
+/// [`interrupted_work`]: listing it again would loop on refused reads or redo landed work.
+fn ladder_closed_retries(records: &Records) -> BTreeMap<String, String> {
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for job in records.jobs.values() {
+        let closed = matches!(
+            job.state(),
+            JobState::Closed(
+                OutcomeState::Dropped | OutcomeState::Abandoned | OutcomeState::Declined
+            )
+        );
+        let reason = job
+            .later_outcome
+            .as_ref()
+            .or(job.outcome.as_ref())
+            .map_or("", |o| o.reason.as_str());
+        if !closed
+            || !(reason.starts_with(crate::reading::DEEMED_IMPOSSIBLE_PREFIX)
+                || reason.starts_with(crate::scope_guard::SUPERSEDED_PREFIX))
+        {
+            continue;
+        }
+        let Some(retried) = job
+            .request
+            .as_ref()
+            .and_then(|r| crate::reading::retried_job(records, &r.text))
+        else {
+            continue;
+        };
+        let retry = job.id().as_str().to_string();
+        if retried.as_str() == retry {
+            continue;
+        }
+        let newest = found.entry(retried.as_str().to_string()).or_default();
+        if retry > *newest {
+            *newest = retry;
+        }
+    }
+    found
 }
 
 /// A verified job whose pull request the host has not merged: the work [`Athena::landable_work`] lists for the
@@ -677,8 +722,12 @@ pub enum LeftoverRow {
     NotInterrupted(String),
     /// A process still works on the job (a registry process or a held job lock): left alone.
     Live,
-    /// A later request already retries the job (the newest such job is named): not retried again.
+    /// A retry stands for the job (the newest is named, see [`crate::reading::retries_by_job`]): not retried
+    /// again.
     AlreadyRetried(String),
+    /// No retry stands for the job, but the keep-at-it ladder closed one (named) with its own verdict
+    /// (deemed impossible, or superseded): the drain leaves the job alone.
+    RetryClosedByLadder(String),
     /// The job's request is on a channel the drain does not work (named).
     OtherChannel(String),
     /// The job is interrupted: [`interrupted_work`] lists it, and the drain retries it.
@@ -686,8 +735,8 @@ pub enum LeftoverRow {
 }
 
 /// What the drain does with the job a leftover in-flight row names. It is built on the same tests as
-/// [`interrupted_work`] (state dispatched, no process working on it, no later request that retries it, a
-/// request on one of [`DRAINED_CHANNELS`]), so a note made from it cannot disagree with the jobs the drain
+/// [`interrupted_work`] (state dispatched, no process working on it, no retry that stands for it and none the
+/// ladder closed with its verdict, a request on one of [`DRAINED_CHANNELS`]), so a note made from it cannot disagree with the jobs the drain
 /// lists: [`LeftoverRow::Retry`] is returned exactly when `interrupted_work` lists the job. `worked_on` says
 /// whether a live process works on a job. It only reads.
 pub fn leftover_row_outcome(
@@ -705,19 +754,11 @@ pub fn leftover_row_outcome(
     if worked_on(job) {
         return LeftoverRow::Live;
     }
-    let retried_by = records
-        .jobs
-        .values()
-        .filter(|j| {
-            j.request
-                .as_ref()
-                .and_then(|r| crate::reading::retried_job(records, &r.text))
-                .is_some_and(|id| id.as_str() == job)
-        })
-        .map(|j| j.id().as_str().to_string())
-        .max();
-    if let Some(new) = retried_by {
-        return LeftoverRow::AlreadyRetried(new);
+    if let Some(new) = crate::reading::retries_by_job(records).get(job) {
+        return LeftoverRow::AlreadyRetried(new.clone());
+    }
+    if let Some(new) = ladder_closed_retries(records).remove(job) {
+        return LeftoverRow::RetryClosedByLadder(new);
     }
     match &record.request {
         Some(request) if DRAINED_CHANNELS.contains(&request.channel.as_str()) => LeftoverRow::Retry,
@@ -2750,16 +2791,29 @@ mod tests {
 
     /// Adds a request job on `channel` with `text`: dispatched (it has a job record), or closed.
     fn add_request_job(records: &mut Records, id: &str, channel: &str, text: &str, closed: bool) {
+        let end = closed.then_some((OutcomeState::Abandoned, "closed"));
+        add_request_job_ended(records, id, channel, text, end);
+    }
+
+    /// Adds a request job on `channel` with `text` that is dispatched (`end` is `None`) or closed with the
+    /// given outcome state and reason.
+    fn add_request_job_ended(
+        records: &mut Records,
+        id: &str,
+        channel: &str,
+        text: &str,
+        end: Option<(OutcomeState, &str)>,
+    ) {
         let job = JobId::parse(id).unwrap();
         let at: Timestamp = "2026-11-01T12:00:00Z".parse().unwrap();
         let AnyRecord::Job(record) = crate::status::records_worktree_tests::job_record(id, "c")
         else {
             unreachable!("job_record builds a job record");
         };
-        let outcome = closed.then(|| athena_data::records::Outcome {
+        let outcome = end.map(|(state, reason)| athena_data::records::Outcome {
             job: job.clone(),
-            state: OutcomeState::Abandoned,
-            reason: "closed".into(),
+            state,
+            reason: reason.into(),
             at,
             totals: None,
             branch: None,
@@ -3063,12 +3117,12 @@ mod tests {
         );
         add_request_job(&mut records, CLOSED, USER_QUEUE_CHANNEL, "Do closed.", true);
         add_request_job(&mut records, WEB, "web", "Do web.", false);
-        add_request_job(
+        add_request_job_ended(
             &mut records,
             RETRY_OF_RETRIED,
             USER_QUEUE_CHANNEL,
             &format!("try again on {RETRIED}"),
-            true,
+            Some((OutcomeState::Rejected, "ended")),
         );
         let worked_on = |job: &str| job == LIVE;
         let outcome = |job: &str| leftover_row_outcome(&records, job, &worked_on);
@@ -3100,6 +3154,138 @@ mod tests {
         }
         // The channel filter is the one the drain has always had.
         assert_eq!(DRAINED_CHANNELS, ["steward", "cli"]);
+    }
+
+    /// An interrupted job (dispatched, on the cli channel) whose later retry "try again on <job>" is in each
+    /// state in turn: the drain's listing, the in-flight note and the guard behind `athena retry` agree.
+    #[test]
+    fn interrupted_work_asks_whether_a_retry_stands_as_athena_retry_and_status_do() {
+        const JOB: &str = "20261101-120000-aaa1";
+        const RETRY: &str = "20261101-120001-aaa2";
+        let reasoned = |state, reason| Some((state, reason));
+        /// A case: what is tested, the retry's end (state and reason; none: it has no end), and whether the
+        /// interrupted job is listed.
+        type Case<'a> = (&'a str, Option<(OutcomeState, &'a str)>, bool);
+        let cases: Vec<Case> = vec![
+            ("queued or dispatched (no end)", None, false),
+            ("rejected", reasoned(OutcomeState::Rejected, "ended"), false),
+            ("failed", reasoned(OutcomeState::Failed, "ended"), false),
+            (
+                "timed out",
+                reasoned(OutcomeState::TimedOut, "ended"),
+                false,
+            ),
+            (
+                "stale: it ran",
+                reasoned(OutcomeState::Stale, "ended"),
+                false,
+            ),
+            ("landed", reasoned(OutcomeState::Landed, "ended"), false),
+            (
+                "dropped by a person",
+                reasoned(OutcomeState::Dropped, "closed: no longer wanted"),
+                true,
+            ),
+            (
+                "abandoned by a person",
+                reasoned(OutcomeState::Abandoned, "closed: stop it"),
+                true,
+            ),
+            (
+                "declined",
+                reasoned(OutcomeState::Declined, "closed: not this way"),
+                true,
+            ),
+            (
+                "closed by the bootstrap",
+                reasoned(OutcomeState::Closed, "bootstrap"),
+                true,
+            ),
+        ];
+        for (what, end, listed) in cases {
+            let mut records = Records::default();
+            add_request_job(&mut records, JOB, USER_QUEUE_CHANNEL, "Do it.", false);
+            add_request_job_ended(
+                &mut records,
+                RETRY,
+                USER_QUEUE_CHANNEL,
+                &format!("try again on {JOB}"),
+                end,
+            );
+            let ids: Vec<String> = interrupted_work(&records, &|_| false)
+                .iter()
+                .map(|w| w.job.as_str().to_string())
+                .collect();
+            // The retry itself is dispatched when it has no end, and is then listed too (it is interrupted).
+            assert_eq!(ids.contains(&JOB.to_string()), listed, "{what}: {ids:?}");
+            let row = leftover_row_outcome(&records, JOB, &|_| false);
+            let expected = if listed {
+                LeftoverRow::Retry
+            } else {
+                LeftoverRow::AlreadyRetried(RETRY.into())
+            };
+            assert_eq!(row, expected, "{what}");
+            // The guard of `athena retry` and `athena status` reads the same test.
+            assert_eq!(
+                crate::reading::retries_by_job(&records).contains_key(JOB),
+                !listed,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_work_keeps_a_job_hidden_when_the_ladder_closed_its_retry() {
+        const JOB: &str = "20261101-120000-aaa1";
+        const RETRY: &str = "20261101-120001-aaa2";
+        for state in [OutcomeState::Dropped, OutcomeState::Abandoned] {
+            for reason in [
+                "closed: deemed impossible after 3 reads",
+                "closed: superseded: the work landed",
+            ] {
+                let mut records = Records::default();
+                add_request_job(&mut records, JOB, USER_QUEUE_CHANNEL, "Do it.", false);
+                add_request_job_ended(
+                    &mut records,
+                    RETRY,
+                    USER_QUEUE_CHANNEL,
+                    &format!("try again on {JOB}"),
+                    Some((state, reason)),
+                );
+                assert!(
+                    interrupted_work(&records, &|_| false).is_empty(),
+                    "{state:?} {reason}"
+                );
+                assert_eq!(
+                    leftover_row_outcome(&records, JOB, &|_| false),
+                    LeftoverRow::RetryClosedByLadder(RETRY.into())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_work_never_lists_a_job_a_process_works_on_whatever_its_retries() {
+        const JOB: &str = "20261101-120000-aaa1";
+        const RETRY: &str = "20261101-120001-aaa2";
+        let mut records = Records::default();
+        add_request_job(&mut records, JOB, USER_QUEUE_CHANNEL, "Do it.", false);
+        add_request_job_ended(
+            &mut records,
+            RETRY,
+            USER_QUEUE_CHANNEL,
+            &format!("try again on {JOB}"),
+            Some((OutcomeState::Dropped, "closed: no longer wanted")),
+        );
+        assert!(
+            interrupted_work(&records, &|j| j == JOB).is_empty(),
+            "a live process"
+        );
+        assert_eq!(
+            leftover_row_outcome(&records, JOB, &|j| j == JOB),
+            LeftoverRow::Live
+        );
+        assert_eq!(interrupted_work(&records, &|_| false).len(), 1);
     }
 
     #[test]

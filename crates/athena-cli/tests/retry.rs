@@ -1290,6 +1290,43 @@ fn a_dropped_retry_does_not_block_a_new_retry() {
 }
 
 #[test]
+fn the_drains_listing_the_retry_guard_and_status_agree_about_a_closed_retry() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let (first, _, _) = athena.queue_retry(&job, &Lines::default()).unwrap();
+    let first = first.to_string();
+    let listed = |fx: &Fixture| -> bool {
+        let records = Records::load(&fx.git, &fx.head()).unwrap();
+        athena_core::steward::interrupted_work(&records, &|_| false)
+            .iter()
+            .any(|w| w.job.as_str() == job)
+    };
+    let hint = format!("athena retry {job}");
+    // A retry that stands: the drain does not list the job, `athena retry` refuses it and status shows the
+    // retry and offers no `athena retry`.
+    assert!(!listed(&fx));
+    assert!(athena.queue_retry(&job, &Lines::default()).is_err());
+    assert!(!next_lines(&athena).iter().any(|l| l.starts_with(&hint)));
+
+    // A person closes the retry unrun: it no longer stands, and all three say so.
+    athena
+        .close(&first, "not wanted", &Lines::default())
+        .unwrap();
+    assert!(listed(&fx), "the drain lists the job again");
+    assert!(
+        next_lines(&athena).iter().any(|l| l.starts_with(&hint)),
+        "{:?}",
+        next_lines(&athena)
+    );
+    let (second, _, _) = athena
+        .queue_retry(&job, &Lines::default())
+        .expect("the guard allows a retry");
+    assert_ne!(second.as_str(), first);
+    assert!(!listed(&fx), "and not again once it stands");
+}
+
+#[test]
 fn a_dispatched_job_with_a_dead_registered_process_is_interrupted_and_accepted_by_retry() {
     let model = Model::default();
     let (fx, athena) = setup(&model);

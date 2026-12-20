@@ -1,0 +1,180 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261220-154258-6zfy",
+  "n": 1,
+  "at": "2026-12-20T20:43:49.969864032Z",
+  "invocation_seq": 1,
+  "base_commit": "e8dbacf2d6b4b7ac01b33ff584e4bdc92e8ca4ce",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Resume interrupted retry jobs after a restart instead of leaving them",
+  "summary": "Two jobs interrupted by restarts (a retry after planning, a retry after code was written) stayed 'interrupted' while the drain moved on. I read this as: find the recorded cause in the interrupted-job listing and drain, fix it so a later drain resumes such jobs, and prove it with a test that replays the case.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require new passing tests plus cargo test, clippy and fmt."
+    },
+    {
+      "id": "root-cause",
+      "how": "Criteria require finding and fixing the cause of the exclusion, not the two jobs."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria are fault-injection tests that check the drain resumes the job, not that wiring exists."
+    },
+    {
+      "id": "mechanism",
+      "how": "The resume is enforced by tests of the drain's real listing and run path."
+    },
+    {
+      "id": "strangers",
+      "how": "The decision, changelog and docs are written for an outside reader."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri, who runs the drain. After a machine restart, the next drain must resume each interrupted job (including a job that is itself a retry) with no manual command, and `athena status` must stop showing it as stuck 'interrupted'.",
+    "Code survey: I read crates/athena-cli/src/drain.rs (module docs lines 158-217, the interrupted-job handling around lines 1978-2064, 2490-2593, 5571-5580 and 5899) and crates/athena-core/src/steward.rs (`interrupted_work` at line 476, `DRAINED_CHANNELS` at line 342 = steward and cli channels only, `REQUEST_CHANNEL`, `USER_QUEUE_CHANNEL`), plus `retried_job` in crates/athena-core/src/reading/retry.rs and crates/athena-core/src/reading.rs `retry`. The entry point is `drain_with`, which calls `Steps::queue`, then `approved_work`, `queued_work` and `interrupted_work`. `interrupted_work` skips a job when its process is running, a retry already names it, or its request channel is not in `DRAINED_CHANNELS`. I did not read the records validation allow-list. The change should add no new record kind, so `check_record_file` and `AnyRecord` should be unaffected; if the producer adds one it must name them.",
+    "Unconfirmed cause: I did not find which filter in `interrupted_work` or `retried_job` excluded the two jobs. I could not read records/. Candidates: (a) the retry job's request text is 'try again on <job>', and `retried_job` or `retry_reference` may mark the interrupted retry as already retried; (b) the retry job's request channel may not be in `DRAINED_CHANNELS`; (c) a per-item attempt or tried limit. The producer must find the real cause from code and tests before fixing it, not patch one instance.",
+    "Existing code: docs/design/restart-tolerance.md (D194, proposed, option A: settle leftover in-flight rows at drain start), docs/design/async-drain.md section 7, crates/athena-cli/src/drain.rs and crates/athena-core/src/steward.rs. The fix extends these and does not adopt Temporal. The earlier closed request that landed only a written fact is not repeated: the change must alter behavior and tests.",
+    "Previous results: (1) the rejected first attempt of the 'fix the root cause of restarts killing long runs' request did not touch the recorded cause; (2) its retry landed only a doc fact. Neither is re-run. This job's deliverables are the code that makes the restart case resume. Files from the earlier attempts are not assumed kept.",
+    "Field meaning: no reused field or config key is expected. `DRAINED_CHANNELS` is reused as documented ('the steward's and ask --later's requests'); widening it is only acceptable if the cause is the channel, and the producer must say why it fits.",
+    "The two interrupted jobs in the user's records are not edited, since records are append-only. The proof is a fault-injection test with the `Steps` seam, shaped like those in crates/athena-cli/tests/drain.rs and retry.rs, in which an interrupted retry job is listed and run by the next drain.",
+    "Environment: none. No CI workflow, push or PR change is needed. athena.toml and defaults.toml are not expected to change.",
+    "Term planning: used in the request as job planning (planner and critic, $11.75 spent). It is not queue planning."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs or crates/athena-core/src/steward.rs sets up a job that is itself a retry ('try again on <job>' request), dispatched with no process and no outcome, as after a restart. It asserts that `interrupted_work` lists it and that the next drain runs it. Run `cargo test` and the test passes. It fails on the base commit, shown by the test asserting the old outcome (job left interrupted).",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test covers a job interrupted after its candidate was built (the 'code written' case). The next drain resumes it from the kept candidate with no new producer call (`resume_seed`), and the job lands or reaches a closing record exactly once. Run `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a restart-interrupted job is not retried twice: after the drain retries it, a second listing skips it, and a job whose process is still running is never listed. Run `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff changes non-test code in crates/athena-core/src/steward.rs and/or crates/athena-cli/src/drain.rs at the filter or limit that excluded the interrupted retry jobs. The module docs in drain.rs name that cause under 'Root cause'. The change is not only a doc change.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md records the cause, the fix and the rejected alternatives (Temporal, per docs/design/restart-tolerance.md), with a Provenance bullet. No existing entry of docs/decisions.md is edited. If the entry amends D194 or an earlier drain decision, docs/decision-links.toml gets a link. CHANGELOG.md records the job.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/design/restart-tolerance.md and the drain.rs module docs state which restart rows are now built and which remain proposed. They state that the cause was read from code and tests, not from a kill run, unless a test performs one.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree (recorded Athena checks on the same tree count, D115). `athena status` output for an interrupted retry job (display.rs, covered by an existing or new test) names the stage and why it is interrupted.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/design/restart-tolerance.md",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    }
+  ],
+  "out_of_scope": [
+    "Adopting Temporal or any workflow engine.",
+    "Editing or resuming the two existing interrupted jobs' records by hand; records/ is append-only.",
+    "Rows 9, 10b and 11 of docs/design/restart-tolerance.md (re-check debt, duplicate pull request, rebuild on stale start) unless they turn out to be the cause.",
+    "Changes to athena.toml, defaults.toml, CI workflows, or prompt files."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.5,
+        "p90": 12.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 8000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6838905775075987,
+      "p_user_intervenes": 0.09237057220708446,
+      "cost_usd": {
+        "p10": 0.5591851592041084,
+        "p50": 1.6556539,
+        "p90": 7.833525890501626
+      },
+      "wall_time_s": {
+        "p10": 616.0622093414713,
+        "p50": 2342.414717905892,
+        "p90": 5295.149468788841
+      }
+    }
+  },
+  "departures": "Cost and time are above the reference: this is a hard job in a large drain.rs (about 6,600 lines), and the cause is not yet confirmed. The pass probability is lower for the same reason.",
+  "urgent_reason": "Interrupted jobs are never resumed, so the money already spent on them (e.g. $11.75 of planning) is wasted and the work is redone.",
+  "hard_reason": "It changes which jobs the drain picks up and retries after a kill (the run pipeline and drain), so a mistake could cause double retries or lost work.",
+  "producer_effort": "high"
+}

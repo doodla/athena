@@ -359,3 +359,6 @@ Athena's decision log, not here. Newest last.
 - Sri, 2026-12-19: "always keep the bitter lesson in mind. Models will only get better. Don't let out harness hobble
   Athena. The roles are kinda just there to make sure we're thinking of stuff". Relayed. For the operator: judge
   every rule, role and rescue by whether it helps the model or hobbles it; roles are prompts to think, not walls.
+- Sri, 2026-12-20: "Your call on anything under a 50$ spend of Claude agents". The operator may spend up to $50
+  on its own Claude agents (studies, shadow replays, graders) per decision without asking. This is separate from
+  Athena's own $100 a day. Report what ran and what it found.

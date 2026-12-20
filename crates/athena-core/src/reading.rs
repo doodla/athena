@@ -1356,8 +1356,8 @@ impl Athena {
     /// introspection record when it has one. The request recorded is "try again on <job id>", so a later
     /// retry of this job finds the original; nothing is run. The flag says whether the introspection
     /// record seeded the reading (false: the plain "try again on" behavior). An interrupted job that already
-    /// has a retry standing for it (see [`retries_by_job`]) is refused, naming that retry; a retry closed
-    /// without running does not count.
+    /// has a retry standing for it (see [`retries_by_job`]; a stale retry stands, it ran) is refused, naming
+    /// that retry; a retry closed without running does not count.
     pub fn retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(Proposal, bool)> {
         let (request, seeded) = self.retry_request(job_ref, ui)?;
         let proposal = self.ask(&request, ui)?;
@@ -2915,6 +2915,56 @@ mod tests {
             "{:?}",
             attempt.findings
         );
+    }
+
+    /// An interrupted job and its retry, which ended as `end` (none: the retry is queued, with no outcome).
+    fn interrupted_with_retry(end: Option<OutcomeState>) -> (Records, String, String) {
+        let mut interrupted = job_with_checks(vec![]);
+        interrupted.job = Some(dispatched_job_stub());
+        let interrupted_id = interrupted.id().as_str().to_string();
+        let retry_id = "20261012-084937-n1p1";
+        let retry_job = JobId::parse(retry_id).unwrap();
+        let mut retry = JobRecords {
+            id: Some(retry_job.clone()),
+            request: Some(athena_data::records::Request {
+                job: retry_job,
+                text: format!("try again on {interrupted_id}"),
+                received_at: jiff::Timestamp::UNIX_EPOCH,
+                channel: "cli".into(),
+            }),
+            ..JobRecords::default()
+        };
+        retry.outcome = end.map(|state| outcome(&retry, state, "ended"));
+        let mut records = records_with(interrupted);
+        records.jobs.insert(retry_id.to_string(), retry);
+        (records, interrupted_id, retry_id.to_string())
+    }
+
+    #[test]
+    fn a_stale_retry_stands_for_an_interrupted_job_and_its_follow_up_names_athena_retry() {
+        // A stale retry ran, so it stands for the job it retried (`athena retry` refuses a second one, and
+        // the drain does not list the job again); its follow-up names the next command.
+        let (records, job, retry) = interrupted_with_retry(Some(OutcomeState::Stale));
+        assert_eq!(retries_by_job(&records).get(&job), Some(&retry));
+        let follow_up = retry_follow_up(&records, &retry, false);
+        assert!(
+            follow_up.contains(&format!("`athena retry {retry}`")),
+            "{follow_up}"
+        );
+        assert!(follow_up.contains("stale"), "{follow_up}");
+        // A retry closed without running does not stand.
+        for state in [
+            OutcomeState::Dropped,
+            OutcomeState::Declined,
+            OutcomeState::Abandoned,
+            OutcomeState::Closed,
+        ] {
+            let (records, job, _) = interrupted_with_retry(Some(state));
+            assert!(
+                !retries_by_job(&records).contains_key(&job),
+                "{state:?} does not stand"
+            );
+        }
     }
 
     fn final_reading(job: &JobRecords) -> Reading {

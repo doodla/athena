@@ -1,6 +1,8 @@
 # Restart tolerance: the drain resumes every job after a kill, and whether to adopt Temporal
 
-Status: proposed (D194). Nothing here is built. Written for Sri, who decides whether Athena adopts Temporal.
+Status: proposed (D194), with one part built (section 10: an interrupted job, including a job that is itself a
+retry, is listed and resumed by the next drain). The rest is not built. Written for Sri, who decides whether Athena
+adopts Temporal.
 Request: "Make Athena not care about restarts. Consider adopting temporal".
 
 Restart means the Athena process stops and starts again in the middle of a job, a drain or a landing, by a kill,
@@ -39,7 +41,7 @@ named; a row marked *not traced* was not followed down in this job.
 | # | Step (code) | A restart here today | It must |
 | --- | --- | --- | --- |
 | 1 | Take the pid file: `guarded`, `PidGuard::acquire` | The old pid file names a dead process or a recycled pid; `drain_state` and the start marker judge it stale and `acquire` replaces it. Safe. | Keep. |
-| 2 | Drain start: `reclaim_interrupted`, `review_passes`, `steps.in_flight()` (`drain_with`) | Build directories of dead jobs are freed. Leftover `in-flight.json` rows are printed as "not acted on". A row for a job at the landing stage is left; nothing asks whether it landed. | Act on each row (section 5), before the queue is read. |
+| 2 | Drain start: `reclaim_interrupted`, `review_passes`, `steps.in_flight()` (`drain_with`) | Build directories of dead jobs are freed. Leftover `in-flight.json` rows are printed as "not acted on". A row for a job at the landing stage is left; nothing asks whether it landed. An interrupted job is listed and retried by the drain (built, section 10). | Act on each row (section 5), before the queue is read. |
 | 3 | Queue, approval, plan: `steps.queue()`, `approve_all`, `prepare` | Rebuilt from records and config each wave, so nothing is lost. An approved item the old process held only in `carry.approved` memory is re-derived from records. Not traced beyond that. | Keep; the plan is derived state. |
 | 4 | Wave loop: `tried`, `begun`, `started`, `Budget` (all in `State`) | Memory only. A restart resets `max_jobs`, the budget tally and the `tried` set. Across the planned self-restart the carry file keeps them; after a kill it does not, so a killed drain with `--budget 20` can spend 20 again. | Keep the budget as a per-invocation limit, and say so in the report (section 5, row 4). |
 | 5 | `run_job` budget room and hold (`Budget::room`, `hold`) | Memory only. Nothing durable is written, so nothing is stale. | Keep. |
@@ -151,4 +153,30 @@ above, and it fails on the operational and maturity rows.
 - The host's answer to a second `open_pr` for one head (row 10b) was not read; the row is a risk, not a measured
   failure.
 - No restart was run. The "today" column is from reading code, not from a kill test; section 6 is how to measure it.
+
+## 10. Built and proposed (job 20261220-154258-6zfy)
+
+Two restarts on 20 December left two jobs 'interrupted' that no later drain resumed: a retry after planning and a
+retry after its code was written. This part is built, with fault-injection tests over the real listing and the real
+drain (`crates/athena-cli/tests/drain.rs`, `crates/athena-core/src/steward.rs`).
+
+The cause was read from code and tests, not from a kill run. The tests cut the history back after a killed producer
+(`interrupt`) or panic as the checks start (`DiesAtChecks`); no process is killed. The two jobs' own records were not
+read. The cause in the code: the drain's listing of interrupted jobs (`interrupted_work`) and its note
+(`leftover_row_outcome`) hid a job when any request said "try again on <job>", in any state, even one a person had
+closed without running. `athena retry` and `athena status` asked `retries_by_job`, which treats a retry closed without
+running as not standing. A job whose retry was closed unrun was therefore offered by status and allowed by
+`athena retry` but skipped by every drain. Both now ask `retries_by_job`.
+
+| Row | State |
+| --- | --- |
+| 2, leftover rows of an interrupted job (the listing, the note, the status line) | Built for the interrupted job: it is listed and resumed from its kept candidate when it has one (no planner or producer call); a retry that stands hides it, so it is retried once; a retry closed unrun by a person frees it; a retry the ladder closed with its own verdict (`closed: deemed impossible`, `closed: superseded`) keeps it hidden, with a note. Held and paused lines are unchanged and pinned by tests (`hold_replay_*`). A row for a job at the landing stage is not settled by asking the host: still proposed. |
+| 7a, 7b, resume of an interrupted job | Built and tested, including for a job that is itself a retry. |
+| 4, 8, 9, 10b, 11 | Proposed, not built: the per-invocation note, landing a passed job with no landing, the durable re-check debt, the duplicate pull request check, the rebuild on a stale start. |
+| Automatic relaunch of a drain after a restart | Proposed, not built: a person still starts `athena drain`. |
+
+Two limits remain. A retry closed by the ladder's own verdict leaves its job interrupted: status still offers
+`athena retry <job>`; closing the interrupted job as well is not built. And a person who closes only a retry no longer
+stops its interrupted job: the next drain resumes it, and the way to stop the work is `athena close <job>` on the
+interrupted job itself.
 - Temporal figures are recall, not measurement (section 7).
