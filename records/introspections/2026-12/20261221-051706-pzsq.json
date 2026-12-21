@@ -1,0 +1,39 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261221-051706-pzsq",
+  "at": "2026-12-21T05:17:06.318152769Z",
+  "trigger": "rejection",
+  "job": "20261221-021503-0q6d",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "The job was meant to update green pull requests that are behind their base in the end sweep, so they can merge. It was rejected at the final verdict with one major finding and no blockers. No acceptance criteria and no failed checks are listed. The fix calls the REST update-branch endpoint with update_method=rebase. As documented, that endpoint only merges the base into the branch. The candidate code refuses a merge commit (the `!made.rebased` refusal in update_open_pr). So in production every update would be refused and the original problem would remain.",
+  "failure_class": "20261221-051728-7ns9",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "Nothing checks a fix's assumptions about a remote host call against the host's documented behavior before the verifier reads the code. The producer assumed that update_method=rebase makes the host rebase the branch. The code then refuses merge commits, so the two assumptions together can never succeed. Tests can only use fakes, which return whatever the author expects, so they cannot show that the real endpoint behaves that way. Only the final verifier, reading the code against its own knowledge of the API, caught it.",
+  "other_causes": [
+    "The refusal of merge commits (an existing rule in update_open_pr) was combined with a host call that cannot produce anything else, and no step checked that the two fit together.",
+    "Criteria likely checked that the update path exists and is called, not that the host returns a rebased head, so a wrongly built job could still pass."
+  ],
+  "open_hypotheses": [
+    "The fields do not show whether the reading or the plan stated the rebase assumption, or whether the producer introduced it alone.",
+    "The fields do not show whether the REST endpoint accepts update_method=rebase at all, or whether it ignores or rejects the value. The verifier says only that it merges.",
+    "The fields do not show whether the job's fakes always returned a rebased result."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Add a planning or critic check: any job whose fix relies on a remote host API call must cite the host's documented behavior for each option it sends and for the result it expects. It must also include a test of the handling for the response that behavior actually gives, such as a merge result. The reading must also say which result shapes the existing code accepts or refuses. A fix that needs a result the documented call cannot give must choose another route, such as a local rebase and push, before the producer runs.",
+  "proposed_request": "Fix the end sweep so that green pull requests that are behind their base get brought up to date and merge. The current update_branch call in crates/athena-core/src/gh/landing.rs sends update_method=rebase to the REST update-branch endpoint, but that endpoint only merges the base into the branch. update_open_pr refuses merge commits, so every update is refused. First state, from the host's documented behavior, what each update route returns (the REST update-branch call and a local rebase followed by a push). Then pick one that gives the result update_open_pr accepts and make the sweep use it. If you keep the REST call, change update_open_pr to handle its documented merge result and say why that is safe for the landing rules. Add a test where the fake host answers as the real host is documented to answer (a merge, not a rebase) and show the PR ends up merged. Changed behavior needs a CHANGELOG entry, and any decision in docs/decisions.md that describes landing updates must be amended or confirmed. Run fmt, clippy and the tests before finishing.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.1812175,
+    "input_tokens": 4,
+    "output_tokens": 2987
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
