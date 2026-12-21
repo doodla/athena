@@ -1,7 +1,7 @@
 //! The reader's brief: the request, the earlier attempt and readings, the closed lists, the reading
 //! rules and what the verifier can run.
 
-use super::{CHECKABLE_CRITERIA_RULE, kind, list, quote};
+use super::{CHECKABLE_CRITERIA_RULE, kind, list, quote, system_facts_section};
 use athena_data::records::{Forecast, Reading};
 use std::fmt::Write;
 
@@ -487,7 +487,7 @@ fn glossary_section(out: &mut String, inputs: &ReaderInputs) {
 }
 
 /// The reader brief: the request, earlier readings and corrections, the reference forecast, the closed
-/// lists, the reading rules, what the verifier can run, and the repository's top level.
+/// lists, the reading rules, what the verifier can run, the system facts, and the repository's top level.
 pub fn reader_brief(inputs: &ReaderInputs) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Request (verbatim)\n\n{}\n", quote(&inputs.request));
@@ -500,6 +500,7 @@ pub fn reader_brief(inputs: &ReaderInputs) -> String {
     reference_and_rules_section(&mut out, inputs);
     verifier_can_run_section(&mut out, inputs);
     headroom_section(&mut out, inputs);
+    system_facts_section(&mut out);
     let _ = writeln!(out, "# Repository top level\n");
     list(&mut out, &inputs.listing, "(empty)");
     let _ = writeln!(out, "\nEnd with the reading as your structured output.");

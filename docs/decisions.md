@@ -7066,3 +7066,32 @@ should replace those estimates with its figures.
   (`class_summaries`), `steward.rs` (`repeated_failures` and the source list). Ran: `cargo test -p athena-core
   weak_fit` and the checks. Not run: a live introspection against a real model, so how often the second look moves a
   class is not measured.
+
+## D217 · The reader brief carries the system facts; the cause of untracked-long-run-killed-by-container-reclaim is that long runs are not supervised and relaunched automatically
+
+- **Status:** Accepted and built; information only. Files: `crates/athena-context/src/briefs/reader.rs`,
+  `crates/athena-context/src/briefs.rs` and `CHANGELOG.md`. Follows D213.
+- **Case:** Retry of job 20261220-092414-8g1f. That job recorded the cause of the class as the reader not being shown the
+  long-run fact. That was wrong: a reading starts no drain and no job, so the missing fact in the reader cannot have
+  caused a killed run. The class's events are as the request counts them; they are not re-counted here.
+- **Root cause:** Athena has no supervised, automatically relaunched long runs. A container reclaim or restart kills an
+  untracked drain or job, and nothing relaunches it (D213; `drain_notice` in `crates/athena-cli/src/display.rs` says the
+  same).
+- **Decision:** The reader brief gains the shared system-facts section, after the headroom section and before the
+  repository listing. This is a partial mitigation for readings only: it keeps a reading from assuming that a detached
+  run survives a reclaim. It does not prevent the class. No reading rule is added or changed. The effect on readings is
+  not measured.
+- **Limits:** The embedded `# System facts` title is a level-1 heading for any slice of the brief made at a line
+  starting `# `. The header sentence of `docs/system-facts.md` still names only the planner and critic; that file is out
+  of scope here.
+- **Follow-ups:** Next request: automatic relaunch, a session-start or container-start check that runs
+  `athena drain-status` and starts the drain again (D213, alternative (b)). Also a one-line docs request to make the
+  header sentence of `docs/system-facts.md` name the reader as well, rechecking its size test.
+- **Alternatives:** Refuse readings that assume a detached run survives: rejected, a refusal rule is not needed for
+  this. Build the relaunch in this job: not built, it is a design of its own.
+- **Tradeoff:** The reader brief grows by the size of the facts file, about 6.5 KB (an estimate from the file size).
+- **Reversal cost:** Delete the call in `reader_brief`, the test, this entry's code reference and the changelog bullet.
+  Expected share of past accepted readings newly refused, 0%.
+- **Provenance:** Request 20261221-100029-2efj, a retry of 20261220-092414-8g1f. Read: `briefs.rs`, `briefs/reader.rs`,
+  `docs/system-facts.md`, D213. Ran: `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`
+  and the checks. Not measured: the effect on readings, and how often a reclaim kills a run.
