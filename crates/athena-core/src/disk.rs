@@ -1402,7 +1402,57 @@ mod tests {
         assert!(!state.job_dir(&job).join("target").exists());
         assert!(state.job_dir(&job).join("work/main.rs").exists());
         assert!(!state.build_folder_holder_file().exists());
-        assert!(build_folder_queue(&state).try_acquire().unwrap().is_some());
+        // The slot is free once the guard is gone. `try_acquire` never waits, and its flock is released only
+        // when every copy of the slot file's open description is closed: a child that another test's thread
+        // forked while this guard held the file keeps its copy until it execs. So the slot is polled for a
+        // bounded time; a slot that is never freed still fails here.
+        assert!(
+            slot_within(&build_folder_queue(&state), Duration::from_secs(10)).is_some(),
+            "the slot was not free within 10 s of dropping the build folder"
+        );
+    }
+
+    /// The slot of `queue` as soon as it is free, polled every 5 ms for at most `limit`; `None` when it is not
+    /// free in that time. One last try is made at the limit.
+    fn slot_within(queue: &SlotQueue, limit: Duration) -> Option<Slot> {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(slot) = queue.try_acquire().unwrap() {
+                return Some(slot);
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_slot_poll_returns_a_slot_freed_late_and_none_for_one_never_freed() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let queue = build_folder_queue(&state);
+        // Freed late: another thread frees it about 150 ms after a single try found it held; the poll gets it.
+        let held = queue.try_acquire().unwrap().expect("a free slot");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                wait.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                drop(held);
+            });
+            assert!(queue.try_acquire().unwrap().is_none(), "the slot is held");
+            go.send(()).unwrap();
+            let got = slot_within(&queue, Duration::from_secs(10));
+            assert!(got.is_some(), "the poll did not see the slot freed");
+        });
+        // Never freed: the poll gives up at its limit and reports not free.
+        let kept = queue.try_acquire().unwrap().expect("a free slot");
+        let start = std::time::Instant::now();
+        assert!(slot_within(&queue, Duration::from_millis(100)).is_none());
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        drop(kept);
+        assert!(slot_within(&queue, Duration::from_millis(100)).is_some());
     }
 
     #[test]

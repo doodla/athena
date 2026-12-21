@@ -5025,6 +5025,40 @@ mod produce_and_verify_order_tests {
     }
 
     #[test]
+    fn the_producer_prompt_lists_decisions_that_only_mention_a_planned_file() {
+        use athena_context::briefs::GOVERNING_HEADING;
+        // D14 names README.md in its prose, with no [[governs]] entry; D15 names no planned file; D16 names the
+        // README only in its Provenance bullet.
+        let repo = governed_repo(GOVERNING);
+        commit_file(
+            &repo,
+            "docs/decisions.md",
+            &format!(
+                "{DECISIONS}\n## D14 · The help text\n\n- **Decision:** The help text in README.md is the one \
+                 place the ceiling is written.\n- **Provenance:** a\n\n\
+                 ## D15 · The planner\n\n- **Decision:** The planner reads `src/plan.rs`.\n- **Provenance:** b\n\n\
+                 ## D16 · Read only\n\n- **Decision:** Nothing else.\n- **Provenance:** Read: README.md.\n"
+            ),
+        );
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let counts = Arc::new(Counts::default());
+        let _ = governed_job_with(&repo, editing(counts, prompts.clone(), Vec::new()));
+        let first = prompts.lock().unwrap()[0].clone();
+        let at = first
+            .find(GOVERNING_HEADING)
+            .unwrap_or_else(|| panic!("no governing section in the producer prompt:\n{first}"));
+        let section = &first[at..];
+        assert!(section.contains("- D14 names README.md\n"), "{section}");
+        assert!(section.contains("reword"), "{section}");
+        assert!(section.contains("Advisory only"), "{section}");
+        // The listed governing decision stays as the gate words it.
+        assert!(section.contains("D02 governs README.md"), "{section}");
+        assert!(!section.contains("D02 names"), "{section}");
+        assert!(!section.contains("D15"), "{section}");
+        assert!(!section.contains("D16"), "{section}");
+    }
+
+    #[test]
     fn governed_edit_with_an_amending_entry_and_link_reaches_the_verifier() {
         use athena_data::decision_links::GATE_REASON_PREFIX;
         let repo = governed_repo(GOVERNING);
