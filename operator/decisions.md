@@ -362,3 +362,8 @@ Athena's decision log, not here. Newest last.
 - Sri, 2026-12-20: "Your call on anything under a 50$ spend of Claude agents". The operator may spend up to $50
   on its own Claude agents (studies, shadow replays, graders) per decision without asking. This is separate from
   Athena's own $100 a day. Report what ran and what it found.
+- Sri, 2026-12-21: "I can drop a prompt and come back 3 hours later. You cannot assume your messages are read
+  immediately. I find myself having to scroll a bunch. Can we use tabs on the board where you drop self contained
+  information so I can just read that? I don't know what step back or fixes 5... mean". The status page now opens
+  on a "For you" tab: every message and decision for Sri is a dated, self-contained note there, newest first,
+  with each option explained in full (no letters, numbers or shorthand from elsewhere). Chat repeats it the same way.

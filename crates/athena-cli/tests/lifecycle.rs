@@ -730,6 +730,130 @@ fn retrying_a_retry_carries_the_original_request_redacted() {
     assert!(athena.check_history().unwrap().violations.is_empty());
 }
 
+/// The producer brief of a job, as stored in its prediction commit.
+fn stored_producer_brief(fx: &Fixture, job: &athena_data::JobId) -> String {
+    let bytes = fx
+        .git
+        .show_file("HEAD", &format!("{}/brief-producer.md", job.dir()))
+        .unwrap()
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn a_cited_job_gives_the_producer_its_recorded_shape() {
+    let fx = Fixture::new();
+    let first_athena = fx.athena(Scenario::default().script());
+    let first = first_athena
+        .ask("add a greeting to the readme", &Lines::default())
+        .unwrap();
+    let first_end = finished(
+        first_athena
+            .go(first.job.as_str(), AcceptedBy::User, &Lines::default())
+            .unwrap(),
+    );
+    assert_eq!(
+        first_end.state,
+        OutcomeState::Landed,
+        "{}",
+        first_end.reason
+    );
+
+    // The second job writes something else: the same text would change nothing and fail as an empty candidate.
+    let mut second_scenario = Scenario::default();
+    second_scenario.edits = vec![(
+        "README.md".into(),
+        Some("# Demo\n\nHello, reader.\n\nGoodbye.\n".into()),
+    )];
+    let second_athena = fx.athena(second_scenario.script());
+    let second = second_athena
+        .ask(
+            &format!(
+                "add a farewell line after the greeting that job {} added",
+                first.job.as_str()
+            ),
+            &Lines::default(),
+        )
+        .unwrap();
+    let second_end = finished(
+        second_athena
+            .go(second.job.as_str(), AcceptedBy::User, &Lines::default())
+            .unwrap(),
+    );
+    assert_eq!(
+        second_end.state,
+        OutcomeState::Landed,
+        "{}",
+        second_end.reason
+    );
+
+    let brief = stored_producer_brief(&fx, &second.job);
+    for needle in [
+        "## Jobs your request cites",
+        &format!("### Job {}", first.job.as_str()),
+        "> modify README.md",
+        "> Other files",
+        "> modified README.md",
+    ] {
+        assert!(brief.contains(needle), "missing {needle:?} in:\n{brief}");
+    }
+}
+
+#[test]
+fn a_retried_job_gives_the_producer_its_recorded_shape() {
+    let fx = Fixture::new();
+    let mut first_scenario = Scenario::default();
+    first_scenario.verdict = failing_verdict("FINDING-CANARY the greeting is missing");
+    let first_athena = fx.athena(first_scenario.script());
+    let first = first_athena
+        .ask("add a greeting to the readme", &Lines::default())
+        .unwrap();
+    let first_end = finished(
+        first_athena
+            .go(first.job.as_str(), AcceptedBy::User, &Lines::default())
+            .unwrap(),
+    );
+    assert_eq!(first_end.state, OutcomeState::Rejected);
+
+    // The retry starts from the first attempt's files, so an equal edit would be empty.
+    let mut second_scenario = Scenario::default();
+    second_scenario.edits = vec![(
+        "README.md".into(),
+        Some("# Demo\n\nHello again, reader.\n".into()),
+    )];
+    let second_athena = fx.athena(second_scenario.script());
+    let second = second_athena
+        .ask(
+            &format!("try again on {}", first.job.as_str()),
+            &Lines::default(),
+        )
+        .unwrap();
+    finished(
+        second_athena
+            .go(second.job.as_str(), AcceptedBy::User, &Lines::default())
+            .unwrap(),
+    );
+
+    let brief = stored_producer_brief(&fx, &second.job);
+    let cited = format!("### Job {}", first.job.as_str());
+    for needle in [
+        &format!(
+            "## Retry: your work starts from the rejected candidate of job {}",
+            first.job.as_str()
+        ),
+        "## Jobs your request cites",
+        "> modify README.md",
+        "> modified README.md",
+    ] {
+        assert!(brief.contains(needle), "missing {needle:?} in:\n{brief}");
+    }
+    assert_eq!(brief.matches(&cited).count(), 1, "{brief}");
+    let from = brief.find("## Jobs your request cites").unwrap();
+    let section = &brief[from..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    assert!(!section.contains("FINDING-CANARY"), "{section}");
+}
+
 #[test]
 fn a_request_naming_a_job_carries_its_request_and_findings_to_the_reader() {
     let fx = Fixture::new();

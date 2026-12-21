@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-134752-2kqy",
+  "round": 2,
+  "at": "2026-12-21T13:59:47.365318878Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The CHANGELOG states a refusal-rate figure (\"0% of past accepted readings newly refused\") that was never measured, while the accepted reading says no such figure applies.",
+      "evidence": "Accepted reading, assumption on the dropped candidates: \"this is an input-side fix and adds no refusal rule, so no refusal-rate figure applies.\" Plan Decision 4 and Step 8 still write \"0% of past accepted readings newly refused\" into CHANGELOG.md. No replay is run to produce that number. Fix: Write \"No refusal or reading rule was added or changed\" and drop the percentage. If a number is kept, label it as following from the absence of a rule change, not as a measured value.",
+      "location": "Plan Step 8; Decision 4; Demonstration for criterion 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The lifecycle helper reads brief-producer.md at `HEAD`, which works only while the fixture commits job records to main.",
+      "evidence": "Step 7's helper reads `<job.dir()>/brief-producer.md` at HEAD, as job_plan.rs:259-263 does. System facts: after cutover C0, records live on `athena/records`. lifecycle.rs:287-305 shows that the default Fixture does commit job files at the head of main, so the plan works today. In test (B), however, the job-2 outcome is not asserted before the read, so if the retry stopped before the prediction commit, the failure would be an unwrap panic rather than a clear assertion. Fix: In test (B), assert job 2's finished state (or that the brief file exists) before reading it. Have the helper `expect` with a message that names the path.",
+      "location": "Plan Step 7 / Demonstration for criterion 4 (B)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Unit test 3 depends on `seed()` having a non-empty `must_address`; otherwise the `## Findings you must address` ordering assertion would have nothing to anchor to.",
+      "evidence": "`must_address_block` writes nothing when findings are empty (briefs.rs:618-620). `seed()` (briefs.rs:2494-2506) does have one must_address item today, so the test works as planned. Fix: Add a one-line comment, or assert that `seed().must_address` is non-empty, so a future edit to `seed()` does not silently weaken the ordering check.",
+      "location": "Plan Step 4, test 3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. The round 1 major finding is resolved. `dispatch` now passes `None` as the skip, so a retried job (\"try again on <id>\") is carried like any other cited id. The snapshot confirms the plan's new reasoning: `retry_section` (briefs.rs:585-611) and `must_address_block` (617-629) print only unmet criteria and findings, never deliverables, out-of-scope items or changed files. Unit test 3 and lifecycle test (B) cover the retry case. The round 1 minor finding is answered too: the cleared-field comparison is now named as the run-time proof, and the lifecycle tests compile on the base and fail at an assertion. Other claims I checked against the snapshot: `referenced_jobs(records, request, skip, redactor)` (topics.rs:533) and `carry` (retry.rs:756-881) supply `reading_deliverables`, `reading_out_of_scope`, `changed_files` and `changed_files_omitted`, redacted. `request_text`, `redactor` and `records` are in scope at run/mod.rs:1211-1258. There are exactly 13 `ProducerInputs {` literals, matching the plan. `failing_verdict` exists (lifecycle.rs:568), and so does the second-`fx.athena` precedent (2568-2585). The fake reader records `out_of_scope: [\"Other files\"]` and the deliverable `README.md modify`. The producer's own out-of-scope list prints as `- Other files` (briefs.rs:306, 337), so the lifecycle assertion `> Other files` is specific to the new section and would fail on the base. The section is placed after the findings block, so cuts that end at `\\n\\n## ` are unaffected, and its `### Job` subheadings do not match `\\n## `. I found no blocker or major problem. Two minor points remain: the CHANGELOG quotes an unmeasured \"0%\" figure, and the brief-reading helper reads `HEAD` without saying it relies on records being committed to main in the fixture."
+}
