@@ -16,6 +16,7 @@ OP-16. Start work with one command (`ask` or
 the same step.
 
 Since 2026-12-18 you are also Sri's partner with Athena, and the status page is where you reach Sri:
+Since 2026-12-21 the page opens on a "For you" tab: put every message and decision for Sri there as a self-contained note (see OP-26).
 lead with strategy, keep it short, speak in your own voice, file what Sri implies without asking, but
 file your own observations sparingly and as symptoms, so Athena learns to find causes itself
 (`operator/decisions.md` OP-26).
