@@ -196,6 +196,20 @@
 //!   status now ask [`athena_core::Athena::worked_on`] (a registry process, or a held job lock). The channel
 //!   filter of the interrupted-job listing (`DRAINED_CHANNELS`: the steward's and `ask --later`'s requests)
 //!   is unchanged.
+//! - **Root cause of interrupted jobs never reached (jobs 20261219-085152-gm3f and 20261219-220436-8t5d).**
+//!   The plan takes an item's place in the queue as its age: it breaks every tie of priority and rung, and
+//!   fills the urgent and high tier caps, in favour of the earlier place ([`Plan::build_with`]). The queue was
+//!   the approved work, then every queued request, then every interrupted job, each part oldest first. So a job
+//!   a restart cut short stood behind every queued request of its priority, however much newer the request
+//!   was: after each dispatch the drain made a new plan, and a request that arrived meanwhile took the place
+//!   before it. Both jobs were retries on the cli channel, dispatched with no outcome and named by no request,
+//!   on lines that held nothing back. On 20 December the requests the drain took from the queue after the
+//!   restarts were all received after the job they passed (seven after gm3f's request, three after 8t5d's), and
+//!   it took neither job. The queued and interrupted jobs are now ordered together by the time their
+//!   request was received, oldest first, with the job id as the tiebreak. Approved work still comes first, and
+//!   the priority, the line holds and the job limit are unchanged. The cause was read from the records, the
+//!   code and a replay with a killed fake producer, not from a kill run of the real machine; D215 has the
+//!   record. An older job that is also left interrupted is listed the same way and now goes ahead of them.
 //! - **A pull request waiting on checks is not a failure.** The landing waits while any check run on the pull
 //!   request head is queued or in progress, and a poll that turns green merges in the same locked step: the
 //!   one land call polls the checks and merges as soon as they are green (including after a merge the host
@@ -5561,6 +5575,7 @@ impl Steps for RealSteps<'_> {
             .into_iter()
             .map(item)
             .collect();
+        let approved = items.len();
         // A job a work decision approved can also sit on a drained channel: it is listed once.
         let queued: Vec<Item> = steward::queued_work(&records)
             .into_iter()
@@ -5581,6 +5596,23 @@ impl Steps for RealSteps<'_> {
                     ..item(w)
                 }),
         );
+        // The plan takes an item's place in this list as its age: it breaks every tie of priority and rung in
+        // favour of the earlier place (`Plan::build_with`). The two lists above are each oldest first, but
+        // appended one after the other they put every interrupted job behind every queued request, however
+        // much newer that request is. A job a restart cut short is then passed over in each plan for as long
+        // as new requests arrive, and it waits behind the job limit or the budget. So the queued and the
+        // interrupted jobs are ordered together by the time their request was received, oldest first, with
+        // the job id as the tiebreak (the order `queued_work` and `interrupted_work` each use). Approved work
+        // keeps its place ahead of both.
+        let received = |job: &str| {
+            records
+                .jobs
+                .get(job)
+                .and_then(|j| j.request.as_ref())
+                .map(|r| r.received_at)
+        };
+        items[approved..]
+            .sort_by(|a, b| (received(&a.job), &a.job).cmp(&(received(&b.job), &b.job)));
         // Planning: every open request is fleshed out. Nothing is defaulted: a job that came from a steward
         // proposal serves the proposal's rung; any other request's rung is inferred or flagged.
         let head = self.athena.head()?;

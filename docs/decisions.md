@@ -6883,3 +6883,100 @@ should replace those estimates with its figures.
   names the disk check; D207. Ran: `cargo test -p athena-cli --test drain env_stop_sweep`, which fails six of its
   seven tests with `Stop::Environment` put back in the gate. Not measured: how many jobs a real environment stop
   leaves unmerged.
+
+## D215 · The drain orders interrupted jobs with queued requests by request age, so a job a restart cut short is not always last
+
+- **Status:** accepted and built. Extends D207 (the work list the drain builds). Files:
+  `crates/athena-cli/src/drain.rs` (`RealSteps::queue`, module note), `crates/athena-cli/tests/drain.rs`
+  (`mod resume_order`).
+- **Case:** Two restarts on 20 December (7:52pm Pacific Saturday, about 7:30am Pacific Sunday) each cut a job short,
+  and the drain that went on afterwards never resumed either (request of job 20261220-154258-6zfy). They are jobs
+  20261219-085152-gm3f (the merge-sweep retry) and 20261219-220436-8t5d (the retry of the later-similar-task
+  line). This entry was read from the records of both jobs (the evidence snapshot), from code, and from a replay
+  with a killed fake producer; it was not read from a kill run of the real machine. The first candidate for this
+  case (job 20261220-154258-6zfy) named a closed retry as the cause; no request names either job, so that cause
+  does not apply and is dropped.
+  - Job 20261219-085152-gm3f, from its records: request "try again on 20261218-225320-4p14", received
+    2026-12-19T08:51:52Z, channel cli; `job.json` dispatched 2026-12-20T02:40:38Z; no `outcome.json`, so the state
+    is dispatched. Its reading carries an urgent reason, so its priority is urgent. Its line (replayed over the
+    records with `request_records` and `group_lines`) is 20261218-225320-4p14 (closed failed, one attempt, 7
+    agent minutes) and this job: one attempt that did not land, under the two a hold needs
+    (`HOLD_ATTEMPTS`); the signals T1 to T5 are all none, so the line has no hold, no pause and no flag.
+  - Job 20261219-220436-8t5d, from its records: request "try again on 20261111-213010-8jgz", received
+    2026-12-19T22:04:36Z, channel cli; dispatched 2026-12-20T14:23:51Z; no outcome. Urgent by its reading. Its line
+    is 20261029-233102-c04w (rejected), 20261111-213010-8jgz (rejected), 20261111-235820-jm11 (queued, the same
+    words as c04w) and this job: two attempts that did not land, so the line is in the retry-owed rung. That rung
+    holds only a fresh request with no retry link (jm11), never a retry or an interrupted job
+    (`Athena::line_holds`). T1 and T4 flag the line; none reaches a pause, and a flag still dispatches.
+  - Liveness: the request of job 20261220-154258-6zfy says both sit "interrupted", so no process or job lock
+    worked on either. No request names either job, so no retry stands for them. Both are on the cli channel, which
+    the drain works. `steward::interrupted_work` over the snapshot lists both (and 40 older interrupted jobs).
+  - What the dispatch times show (`job.json`, UTC): after the first restart (03:52) the drain dispatched, from the
+    queue, c6r8 (request received 12-19T16:13), gtjj (16:13), w551 (19:42), 8t5d (22:04), h9d9 (22:04), jmrc
+    (22:05) and 6zfy (received 12-20T15:42, dispatched 20:44), every one received after gm3f's request of
+    12-19T08:51; after the second restart (about 15:30) it dispatched h9d9, jmrc and 6zfy, each received after 8t5d's
+    request. Two more jobs (q3mb, ztc8) were dispatched within a minute of their requests and are not from the
+    queue. The older job was left each time.
+- **Root cause and the step that skipped them:** `RealSteps::queue` in `crates/athena-cli/src/drain.rs` built the
+  work list as the approved work, then every queued request, then every interrupted job, each part oldest first.
+  The plan takes an item's place in that list as its age (`Plan::build_with`: "the position is the age used as the
+  tiebreak"): within one priority and rung it orders by place, and `Plan::build_capped` fills the urgent cap (3) and
+  the high cap (10) in the order of the plan, so the earlier places keep the slots. An interrupted job therefore
+  stood behind every queued request of its tier, however much newer that request was, and lost the cap slots to
+  them. The drain plans again after each dispatch, and a request that arrived meanwhile took a place before it, so
+  with work always waiting the interrupted job was never reached; with the job limit or the budget it was passed
+  over ("over the job limit"). The two jobs were skipped by this step and by none of the others (below). Not shown
+  by the records: the drain's printed plan lines for those runs and each queued request's tier at the time, so the
+  exact place of each job in each plan is not reproduced; the dispatch order above is.
+- **Steps ruled out:**
+  - Liveness (`Athena::worked_on`, registry reaping): the request of job 20261220-154258-6zfy says both were
+    "interrupted", which is the state shown only when `worked_on` is false; `queue()` reaps dead registry groups
+    before it lists.
+  - The retried set (`interrupted_work`, `leftover_row_outcome`): no request in the snapshot names either job. The
+    replay over the snapshot lists both.
+  - Channel: cli is in `DRAINED_CHANNELS`.
+  - Line hold, pause and flag: none applies to either line (above). A stored pause counts only while the line's
+    signals still reach a pause (`Athena::line_pause`), and none does.
+  - Set-aside (`set_aside_reason` needs state proposed) and the plan's refusal: a replay of the plan over the
+    snapshot plans both jobs and refuses neither.
+  - The first candidate's cause, a closed retry: no retry of either job exists.
+  - Not shown by the records and not needed for the conclusion: a hold on either job by `athena hold`, and the
+    drain's own report lines.
+- **Decision:** `RealSteps::queue` orders the queued requests and the interrupted jobs together by the time their
+  request was received, oldest first, with the job id as the tiebreak (the order `queued_work` and
+  `interrupted_work` each already use). The approved work keeps its place ahead of both. Nothing else changes:
+  the plan, the priority tiers and caps, the line holds, the job limit and the budget read the list as before.
+  Exits of the changed step: records that cannot be loaded make `queue()` return the error as before; a job with no
+  request record cannot be listed by either source; an empty list stays empty; equal times fall to the job id, so the
+  order is the same on every call. The tests are `cargo test -p athena-cli --test drain resume_order`: one replay
+  per reported job (a retry of a failed job, with a restart in the producer; a retry on a line of two rejected
+  attempts with a fresh same-words request, cut after its code was written) with newer requests queued behind it,
+  a drain with room for one job, and a second drain; and a live-process test (job lock held, then a registry
+  process alive) showing a worked-on job is never listed or run.
+- **Alternatives:**
+  - (a) List the interrupted jobs before the queued requests: simpler, but it puts a newer interrupted job ahead
+    of an older queued request; the age rule is the one the plan states.
+  - (b) Change the plan's tiebreak or the tier caps: rejected, the plan is right to read the place as the age;
+    the list handed to it broke that contract.
+  - (c) Count a closed retry differently (`retries_by_job`), or change liveness (registry, job lock): rejected,
+    the records show neither applies to these jobs.
+  - (d) Raise the job limit or the budget of the drain: not a change to the code; it would have reached these
+    jobs only by running more of everything.
+- **Tradeoff:** The 40 older jobs that are also interrupted in the records (requests received from 27 October
+  on, none retried) are older than both, so each drain now takes them first, oldest first, as far as its job limit and
+  budget go, and the two reported jobs follow them within their tier. Before this change they were last. A person
+  who does not want one resumed closes it (`athena close <job>`). A priority tier and its cap still decide
+  before age: gm3f and 8t5d are urgent by their readings, and only three jobs hold the urgent tier. Not measured:
+  how many of the 40 older jobs the drain would run, because pull-request links and pause files are in the state
+  directory and not in the records.
+- **Reversal cost:** Remove the sort and the `approved` count in `RealSteps::queue`; no record, link or
+  configuration changed. No reading rule is added or changed: expected share of past accepted readings newly
+  refused, 0%.
+- **Provenance:** Request: "try again on 20261220-154258-6zfy", after its introspection 20261220-232136-1y3x
+  proposed reading the two jobs' records first. Read: `job.json` and `request.json` of jobs 20261219-085152-gm3f,
+  20261219-220436-8t5d, 20261218-225320-4p14, 20261111-213010-8jgz and 20261029-233102-c04w; `job.json` dispatch
+  times and `request.json` receipt times of the jobs named above; `steward::interrupted_work`, `Athena::line_holds`,
+  `Athena::line_pause`, `Plan::build_with`, `Plan::build_capped`, `RealSteps::queue` and `Athena::worked_on`. Ran:
+  a replay over the evidence snapshot (`Records::load_dir`: both jobs listed, no hold, pause or flag, plans
+  neither refused), the new tests (which fail on the previous list order at the listing assertion, and pass), and
+  the checks. Not run: a kill of the real machine.

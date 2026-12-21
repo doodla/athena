@@ -152,3 +152,14 @@ above, and it fails on the operational and maturity rows.
   failure.
 - No restart was run. The "today" column is from reading code, not from a kill test; section 6 is how to measure it.
 - Temporal figures are recall, not measurement (section 7).
+
+## 10. Built since: the order of interrupted jobs in the queue (row 3)
+
+Row 3 of section 2 said the queue and plan rebuild was "not traced beyond" rebuilding from records, and that it must
+keep. Tracing it found a fault, recorded in D215: `RealSteps::queue` listed every interrupted job after every queued
+request, and the plan reads a place in the list as the age of the item, so a job a restart cut short was passed over
+for as long as newer requests kept arriving. Built: the queued requests and the interrupted jobs are ordered together
+by request age (`crates/athena-cli/src/drain.rs`), tested by `mod resume_order` in `crates/athena-cli/tests/drain.rs`
+(row 7a and 7b's resume, now reached in the right order). Not built: rows 8, 9, 10b and 11, and an automatic
+relaunch. The cause was read from the records of jobs 20261219-085152-gm3f and 20261219-220436-8t5d, from code and
+from a test replay; no kill run of the real machine was made.
