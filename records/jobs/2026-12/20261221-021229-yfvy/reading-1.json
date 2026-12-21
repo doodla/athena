@@ -1,0 +1,142 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261221-021229-yfvy",
+  "n": 1,
+  "at": "2026-12-21T07:00:43.600797098Z",
+  "invocation_seq": 1,
+  "base_commit": "92dde15ab0048bf28337a45128bfb176ac19147c",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Re-ask class when an introspection's own contradictions say weak fit",
+  "summary": "When an introspection picks an existing class (new_class false) and its contradictions say the class fits weakly or uncertainly, Athena asks the class question once more with that contradiction shown. If the model keeps the class, the record gets a flag, and repeat detection (Hestia error review) and per-class counts skip it until a label confirms it. Audience: Sri and the steward role, who read repeat counts. A test uses the shape of introspection 20261220-171014-0nm0.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require unit tests and a passing fmt, clippy and test run."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criteria check the re-ask and the flag by running tests with a stub driver, and by a test that fails without the flag."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix is at introspection filing time, so the cause (weakly fitting classes counted as repeats) is removed where the count originates."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: I read crates/athena-core/src/introspect.rs. Athena::introspect_job and introspect_intervention build the prompt, call the driver once and pass the Answer to apply_answer (about lines 1787-1835). apply_answer sets record.failure_class, new_class, contradictions and flags (about lines 1897-2032). The Answer struct has the contradictions field (about line 921). I also read crates/athena-core/src/hestia.rs: error_review at line 2993 calls try_error_review (line 3075), which groups introspections by cause. No record schema or data file is added, so check_record_file and the AnyRecord round-trip are not needed.",
+    "Weak fit is read from the stored text of the contradictions field. A small deterministic phrase test (for example 'fit is weak', 'fits weakly', 'uncertain', 'does not fit', 'match is uncertain') triggers the re-ask. The re-ask happens once, only when new_class is false.",
+    "The flag is a string pushed to the existing record.flags list, as the 'the cause restates what_happened' flag is. No new schema field is added. A record with the flag is skipped by try_error_review's grouping and by the per-class counts the steward reads. 'Until a label confirms it' means the skip lasts until an existing label (labeled.rs) marks the class fit as correct. If no such confirmation path exists, the flag simply stays and I state that in the change.",
+    "Because the request lists only introspect.rs, I expect most of the change there. The skip in repeat detection may need a small edit in hestia.rs and possibly the status or steward counting code (status.rs). I list those with lower probability.",
+    "If the re-ask call fails or returns invalid output, the original answer stands and the record is flagged. A failed re-ask never blocks the job, the same way a failed introspection does not.",
+    "Previous jobs 20261219-220454-h9d9, 20261219-161322-c6r8 and 20261219-194249-w551 are cited only as evidence in the proposal. They are not retried here. The work of their candidates is not touched and is out of scope. Introspection 20261220-171014-0nm0 is evidence only, and its shape (class 20261017-075355-rwrh, a contradiction saying 'the fit is weak') is the test fixture.",
+    "Defaults applied: tested, behavior-evidence, root-cause. The change adds a CHANGELOG.md entry."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new unit test in crates/athena-core/src/introspect.rs gives a stub driver a first answer with new_class false, failure_class 20261017-075355-rwrh and a contradiction saying 'so the fit is weak', copied from the shape of introspection 20261220-171014-0nm0. The test asserts the driver is invoked a second time with that contradiction in the prompt. The stub keeps the class, and the test asserts the stored record carries the weak-fit flag. Run `cargo test -p athena-core introspect`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows that when the second answer moves to a different class or to a new class, the record is not flagged and takes the second answer. A further test shows that an answer with new_class false and no weak-fit contradiction makes exactly one model call and gets no flag. Run `cargo test -p athena-core introspect`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows that a flagged introspection is left out of repeat detection and per-class counts. Two jobs share a cause, one record is flagged, and error_review queues no root-cause request. The same test without the flag queues one, so the test fails without the change. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The re-ask happens at most once per introspection. The diff shows a single extra driver.invoke guarded by new_class false and a weak-fit contradiction. A failed re-ask is recorded without failing the introspection.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff to crates/athena-core/src/introspect.rs, and to hestia.rs or status.rs if touched, changes no other behavior. Existing tests are unchanged and pass. A CHANGELOG.md entry names the weak-fit re-ask and the flag. The change does not edit athena.toml, defaults.toml, existing docs/decisions.md entries or records/.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass, as recorded on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Re-classifying or editing existing records under records/, including the six December introspections cited",
+    "Changing the Jev shadow scoring or its questions",
+    "Changing prompts or other agent prompt files",
+    "Changing athena.toml, defaults.toml or workflows",
+    "Building a new label-confirmation workflow beyond what already exists",
+    "Carrying forward or retrying the candidate work of jobs 20261219-220454-h9d9, 20261219-161322-c6r8 and 20261219-194249-w551"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.09,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.7,
+        "p90": 6.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2400.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7027431421446384,
+      "p_verification_passes": 0.6827794561933535,
+      "p_user_intervenes": 0.091869918699187,
+      "cost_usd": {
+        "p10": 0.5592095194693979,
+        "p50": 1.6677143,
+        "p90": 7.89759821175887
+      },
+      "wall_time_s": {
+        "p10": 619.5374256670332,
+        "p50": 2352.980101933538,
+        "p90": 5424.687584748449
+      }
+    }
+  },
+  "departures": "Slightly lower verification odds and higher cost than the reference. The change spans the introspection step and Hestia's repeat detection, and the repeat-skip may land outside the one file the request names.",
+  "hard_reason": "It changes a rule that holds work: repeat detection in the error review decides whether a root-cause request is queued, and it changes the run pipeline for introspection.",
+  "producer_effort": "high"
+}

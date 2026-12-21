@@ -1,0 +1,293 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-100029-2efj",
+  "round": 2,
+  "at": "2026-12-21T10:07:57.966781414Z",
+  "invocation_seq": 4,
+  "approach": "Add one call, `system_facts_section(&mut out)`, to `reader_brief` (crates/athena-context/src/briefs/reader.rs:491), after `headroom_section` and before `# Repository top level`, importing it from `super` as planner.rs:6 does. Reword the doc comment of `system_facts_section` (briefs.rs:1645) to name the reader. Add one unit test that renders the real `reader_brief` and asserts `## System facts`, the whole `SYSTEM_FACTS`, the sentence `A detached worker does NOT survive a container reclaim or restart`, and the section's place after the rules and before the listing; it fails on the base code because `reader_brief` has no such section. Append decision D217 to docs/decisions.md in the form the decision-log check requires (`## D217 · ` heading, one id above D216, a `- **Provenance:**` bullet, no byte before the end changed). D217 names the root cause as the lack of supervised, automatically relaunched long runs (a reclaim kills an untracked drain or job and nothing relaunches it, per D213). It calls the brief change a partial mitigation that only keeps readings from assuming a detached run survives, says the effect on readings is not measured, and names automatic relaunch as the follow-up request. It also records two limits the critic found: the embedded `# System facts` title line, and the stale header sentence in docs/system-facts.md, proposed as a one-line docs follow-up. Add a matching bullet under Unreleased > Changed in CHANGELOG.md. No refusal rule, no change to reading.rs or docs/system-facts.md, no existing decision edited. Share of past accepted readings newly refused: 0% (information only).",
+  "decisions": [
+    {
+      "choice": "Place the System facts section after `headroom_section` and before `# Repository top level` in `reader_brief`.",
+      "reason": "Tests slice the reader brief at `\\n# ` headings: briefs.rs:4778-4781 (`enabled_roles_section`, heading written at reader.rs:694) and briefs.rs:4894-4895 (the rules section); the fake agent's `section()` (crates/athena-agent/src/fake.rs:151-165) stops at the next line starting `#`. Placed last, after every section those helpers read, the new text cannot cut or extend any slice. Finding 3 (nit, `SYSTEM_FACTS` opens with a level-1 `# System facts` title, docs/system-facts.md:1, under our `## System facts`): the embedded title is itself a `\\n# ` boundary, so a future slice that starts at an earlier heading and reaches the facts stops at the title line and never absorbs the facts text; no current test slices from `# Prompt token headroom` (briefs.rs:5177 and run_pin_tests.rs:1603 only call `contains`). No code change; D217 states this under Limits and the new test carries a one-line comment saying the embedded title counts as a heading.",
+      "rejected": [
+        {
+          "option": "Put the section right after the request, before the glossary.",
+          "why": "The glossary tests assert the glossary follows the request and precedes the reading rules (briefs.rs:4724-4726); a 6.5 KB block there pushes the request's context away and risks the slicing helpers."
+        },
+        {
+          "option": "Copy the long-run fact into `READING_RULES`.",
+          "why": "The rule lines are bounded (15 lines, 220 bytes each, 3900 bytes in all; briefs.rs:4902-4907) and the fact would exist twice; `system_facts_section` stays the single source."
+        }
+      ]
+    },
+    {
+      "choice": "Reuse the shared `system_facts_section` (briefs.rs:1646) and `SYSTEM_FACTS` (briefs.rs:1643) unchanged, and do not edit docs/system-facts.md.",
+      "reason": "The file already states the fact with its sources. One shared function keeps the reader, planner and critic texts identical, and the existing tests (briefs.rs:3728, 3749, 3785) keep covering it. The request puts docs/system-facts.md out of scope.",
+      "rejected": [
+        {
+          "option": "A reader-only trimmed copy of the long-run fact.",
+          "why": "A second copy can drift, and the existing test pins the wording of the shared one."
+        }
+      ]
+    },
+    {
+      "choice": "Finding 2 (minor, the reader will read the false sentence \"The planner and critic briefs carry this file whole.\", docs/system-facts.md:3-4): keep docs/system-facts.md out of scope, as the accepted reading requires, and have D217 propose a one-line docs fix as a follow-up request beside automatic relaunch: change the sentence to name the reader, the planner and the critic.",
+      "reason": "I read the sentence at docs/system-facts.md:3 and searched the whole repository: no test or code pins it (the one hit is the file itself), so leaving it does not break a check. After this change the reader brief repeats it word for word, so it is stale for the reader. The follow-up must recheck the 7,000-byte test (briefs.rs:3826) and `system_facts_budgets_match_computed`, which a one-sentence edit does not threaten. D217 lists it under Limits; the stale line is a known blemish, not a hidden one.",
+      "rejected": [
+        {
+          "option": "Edit docs/system-facts.md in this job.",
+          "why": "The request lists the file as out of scope; changing the scope is the user's call, not the plan's."
+        },
+        {
+          "option": "Leave the stale sentence unrecorded.",
+          "why": "The critic's point: the reader would read a false sentence with nobody told."
+        }
+      ]
+    },
+    {
+      "choice": "D217 states the root cause as: Athena has no supervised, automatically relaunched long runs. The reader-brief change is a partial mitigation for readings only, not measured, and does not prevent the class.",
+      "reason": "D213 (docs/decisions.md:6795-6819) already records that a restart kills a drain or job, detached or not, that nothing relaunches it, and that alternative (b), automatic relaunch, is the real fix. `drain_notice` (crates/athena-cli/src/display.rs) says the same. A reading does not start a drain or job, so the missing fact in the reader cannot have caused the events; the entry says so. It names automatic relaunch (a session-start or container-start check that runs `athena drain-status` and starts the drain again) as the next request. The entry avoids the words 'supersedes', 'superseded by' and 'amends' (parsed at crates/athena-data/src/decision_links.rs:254-258, 305-335) and says 'follows D213', so no link row is needed.",
+      "rejected": [
+        {
+          "option": "Say the reader lacking the fact caused the events.",
+          "why": "False; this was finding 1 of the first attempt."
+        },
+        {
+          "option": "Build the relaunch in this job.",
+          "why": "Out of scope: a supervisor or heartbeat is a design of its own, proposed as the next request."
+        }
+      ]
+    },
+    {
+      "choice": "Finding 1 (major, the decision-log shape and append-only rule judge the new D217): write D217 to pass the rule and run its test. `the_decision_log_is_well_formed_and_only_appended_to` (crates/athena-cli/src/decisions.rs:250) calls `check_log` (decisions.rs:221-247): the first PINNED_LEN = 359622 bytes must hash to the pin (decisions.rs:203-207; the file is 624053 bytes, so the pin covers an early part), then `athena_core::mirrors::decision_log_problems(text, 359622, true)` (mirrors.rs:354-402) requires each entry heading to be `## D<n> · ` (parse at mirrors.rs:319-343, shaped needs ` · ` after the id), ids to ascend with a new one exactly one above the highest before it (mirrors.rs:382-387), and a `- **Provenance:**` bullet inside each entry's span (mirrors.rs:391-399). The producer step runs the same function as the `decision log` (AppendOnly, mirrors.rs:121-126) and `decision entries` (DecisionEntries, mirrors.rs:139-144, branch at mirrors.rs:1084-1093) mirror rules.",
+      "reason": "Searched docs/decisions.md for headings D217 to D299: none, and D216 (line 6984) is the last entry, so D217 is the next id. The entry is appended after the last line (the producer ensures the file ends with a newline, then a blank line, then `## D217 · ...`), keeps `- **Provenance:**` inside its own span (it is the last entry, so its span runs to the end of the file), and changes no earlier byte. Step 6 runs the test by name.",
+      "rejected": [
+        {
+          "option": "Insert D217 next to D213 for readability.",
+          "why": "Any insertion before the end changes the pinned bytes and fails `check_log` and the append-only rule."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow `reader_brief`, one line per exit (it is a pure string builder).",
+      "reason": "success: always; the string, now with the System facts section before the repository listing, goes to `read_once` (crates/athena-core/src/reading.rs:662) and from there to the reader agent. fail: cannot happen; it returns `String` and `system_facts_section` only writes to it. error: cannot happen; `SYSTEM_FACTS` is `include_str!` at compile time (briefs.rs:1643), so a missing file is a build error, not a run-time one. hold: none; no state is read or written. interrupt: none; nothing is stored, so a restart changes no record. Only readers started after the change see the new text; records of past readings are untouched.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "purpose": "Import `system_facts_section` from `super` (line 4) and call it in `reader_brief` after `headroom_section`, before `# Repository top level`; extend the doc comment. No new function and no check.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Reword the doc comment of `system_facts_section` (line 1645) to name the reader; add the unit test `the_reader_brief_carries_the_system_facts_whole` in `mod tests` next to the other reader tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append decision D217 after D216 with the root cause, the partial-mitigation scope, the limits and the follow-ups, and a Provenance bullet. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one bullet under `## [Unreleased]` > `### Changed` for the reader-brief addition as a partial mitigation, with the same cause as D217.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-context/src/briefs/reader.rs line 4 change the import to `use super::{CHECKABLE_CRITERIA_RULE, kind, list, quote, system_facts_section};`. In `reader_brief` (line 491), after `headroom_section(&mut out, inputs);`, add `system_facts_section(&mut out);`. Extend the doc comment (lines 489-490) to say the brief ends with the system facts, before the repository listing.",
+    "In crates/athena-context/src/briefs.rs line 1645 change the doc comment of `system_facts_section` to say the reader's, planner's and critic's briefs all carry the system facts. Do not change the body.",
+    "In briefs.rs `mod tests`, after `the_glossary_section_is_absent_when_the_request_uses_no_defined_term` (about line 4736), add `the_reader_brief_carries_the_system_facts_whole`: render `reader_brief(&reader_inputs(&reading()))`; assert `brief.contains(\"## System facts\\n\")` and `brief.contains(SYSTEM_FACTS.trim_end())`; assert the whitespace-flattened brief contains `A detached worker does NOT survive a container reclaim or restart`; assert `brief.find(READING_RULES_HEADING) < brief.find(\"## System facts\") < brief.find(\"# Repository top level\")` and that the end of the facts text is before the listing heading. Add a one-line comment that the embedded `# System facts` title counts as a heading for any slice at `\\n# `. Name the reader in every failure message.",
+    "Run `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`, then `cargo test -p athena-context`.",
+    "Append to the end of docs/decisions.md (after D216, which ends at line 7068; make sure the file ends with a newline, then a blank line) `## D217 · The reader brief carries the system facts; the cause of untracked-long-run-killed-by-container-reclaim is that long runs are not supervised and relaunched automatically`. Bullets: Status (accepted and built, information only; files: the two Rust files and the changelog); Case (retry of 20261220-092414-8g1f, whose recorded cause, the reader lacking the fact, was wrong because a reading starts no drain or job; the class's recorded events are as the request counts them, not re-counted here); Root cause (Athena has no supervised, automatically relaunched long runs; a reclaim kills an untracked drain or job and nothing relaunches it, per D213 and `drain_notice` in crates/athena-cli/src/display.rs); Decision (the reader brief gains the shared system-facts section, which only keeps readings from assuming a detached run survives; a partial mitigation that does not prevent the class; no reading rule; the effect on readings is not measured); Limits (the embedded `# System facts` title is a level-1 heading for any slice at `\\n# `; the header sentence of docs/system-facts.md still names only the planner and critic, to be fixed by a one-line docs follow-up); Follow-ups (next request: automatic relaunch, a session-start or container-start check that runs `athena drain-status` and starts the drain again, D213 alternative (b); plus the docs header fix); Alternatives (refuse readings: rejected; build relaunch now: not built); Tradeoff; Reversal cost (delete the call, the test, the entry's code and the changelog bullet); Provenance (request text, files read, the commands actually run in steps 4 and 8, and 'Not measured: the effect on readings, and how often a reclaim kills a run'). Say 'follows D213'. Do not write 'supersedes', 'superseded by' or 'amends', do not edit any existing entry, and write no email-like text or banned word.",
+    "In CHANGELOG.md add one bullet at the end of the `### Changed` list under `## [Unreleased]` (after line 12): the reader brief now carries the system facts (job 20261221-100029-2efj, a retry of 20261220-092414-8g1f; decision D217). Root cause: no supervised, automatically relaunched long runs (D213). The change is a reader-brief addition and a partial mitigation (readings stop assuming a detached run survives); the class is not fixed; the effect is not measured; 0% of past accepted readings newly refused. Not built: automatic relaunch, the next request. Test: `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`. Remove nothing.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and by name `cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to`, `cargo test -p athena-cli the_real_list_and_log_leave_no_link_unresolved` and `cargo test -p athena-cli the_root_cause_is_named_in_the_changelog_and_the_log`. Fix any test that fails only because the reader brief has the new section. Do not edit prompt files, docs/system-facts.md, crates/athena-core/src/reading.rs or any record."
+  ],
+  "risks": [
+    {
+      "risk": "The decision or changelog again overstates what the brief change does (finding 1 of the first attempt).",
+      "mitigation": "The wording says 'partial mitigation for readings', says the effect is not measured and does not claim the class is fixed. It names automatic relaunch as the next request. Criteria 4 and 5 read the diff for these statements."
+    },
+    {
+      "risk": "The new test shows presence only, not an effect on readings.",
+      "mitigation": "The test proves only that the text is in the brief and fails on the base code, as criterion 1 asks. D217 says the effect on readings is not measured."
+    },
+    {
+      "risk": "D217 fails the decision-log shape or append-only rule (the critic's finding 1): wrong heading, id or missing Provenance, or a changed earlier byte.",
+      "mitigation": "Append only after D216 with the exact `## D217 · ` heading and a `- **Provenance:**` bullet in the entry; step 6 runs `cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to` and `cargo test -p athena-cli --test mirrors`."
+    },
+    {
+      "risk": "The reader reads the stale header sentence of docs/system-facts.md naming only the planner and critic (finding 2).",
+      "mitigation": "No behavior depends on it and no test pins it. The file stays out of scope; D217 lists the one-line fix as a docs follow-up, to run with the 7,000-byte and budget tests."
+    },
+    {
+      "risk": "A workspace test I did not find asserts a phrase the facts hold, or the reader brief's growth (about 6.5 KB; estimate from the file size, not a rendered measure) breaks a size bound.",
+      "mitigation": "I read the negative asserts and heading slicers in briefs.rs, terms.rs, reading.rs, run_pin_tests.rs and fake.rs, and searched the facts for each negated phrase. The reader brief is outside every budget set (docs/system-facts.md 'Prompt sets and budgets'). The producer runs `cargo test --locked` and fixes any test that fails only because of the new section."
+    },
+    {
+      "risk": "The embedded `# System facts` level-1 title inside our `## System facts` section (finding 3) confuses a future slice at `\\n# `.",
+      "mitigation": "A slice that reaches the facts stops at the title line before any facts text. Noted in the test comment and under D217's Limits."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "reader_brief output text (gains a System facts section)",
+      "dependent": "crates/athena-core/src/reading.rs:662 (`read_once`, reached from `read_seeded` at 563) hands the reader brief to the agent",
+      "kind": "code",
+      "test": "cargo test -p athena-core the_reader_brief_for (reading.rs:10508-10571 check only headings and phrases the facts do not hold; the brief only gains text and no check reads it)",
+      "reason": null
+    },
+    {
+      "name": "reader brief glossary section",
+      "dependent": "crates/athena-core/src/reading/terms.rs:353-474 (`reader_brief` call at 362; `!brief.contains(GLOSSARY_HEADING)` at 460) and reading.rs:10516-10568",
+      "kind": "code",
+      "test": null,
+      "reason": "They check `GLOSSARY_HEADING` (`# Defined terms in this request`) is present or absent. I searched docs/system-facts.md for that phrase: not present, so presence and absence are unchanged."
+    },
+    {
+      "name": "reader brief refusal section (`REFUSAL_HEADING`)",
+      "dependent": "crates/athena-core/src/run_pin_tests.rs:1970, 2101, 2135, 2199 and crates/athena-cli/tests/drain.rs:5079-5189",
+      "kind": "code",
+      "test": null,
+      "reason": "They look for `# Your previous reading was refused`, which the facts do not hold (searched). The refusal section is written before the new one and is unchanged."
+    },
+    {
+      "name": "reader brief heading layout",
+      "dependent": "crates/athena-agent/src/fake.rs:151-165, 225, 241 (the fake reader's `section()` of `# Request` and `# Previous result and change scope`)",
+      "kind": "code",
+      "test": null,
+      "reason": "`section()` reads from those headings to the next line starting `#`. Both come before the new section, which sits last before the listing, so the parsed text does not change."
+    },
+    {
+      "name": "reader brief slices and negations by heading or phrase",
+      "dependent": "crates/athena-context/src/briefs.rs:4778-4781 (`enabled_roles_section`, the `# Enabled roles` heading written at reader.rs:694), 4894-4895 (rules slice) and the negative asserts at 4722, 4775, 5157, 5207-5208, 5522, 5559, 5659-5700, 5950-5991",
+      "kind": "code",
+      "test": "cargo test -p athena-context the_reader_brief_lists_only_reader_producer_and_verifier_when_job_planning_is_off (its slice ends at the next `\\n# ` heading, which comes before the facts; even with `verifier_can_run` and `headroom` empty, the slice would stop at the facts' embedded `# System facts` title line, before any facts text, so `planner` and `critic` in the facts are never in it)",
+      "reason": null
+    },
+    {
+      "name": "system_facts_section",
+      "dependent": "crates/athena-context/src/briefs/planner.rs:6, 191, 570 (`system_facts_section` in `planner_brief` and `critic_brief`)",
+      "kind": "code",
+      "test": "cargo test -p athena-context planner_and_critic_briefs_carry_the_system_facts_whole (only the doc comment changes; the body and the planner and critic output are byte-identical)",
+      "reason": null
+    },
+    {
+      "name": "docs/system-facts.md contents and prompt budgets",
+      "dependent": "crates/athena-cli/tests/budgets.rs (`system_facts_budgets_match_computed`) and the 7,000-byte bound at crates/athena-context/src/briefs.rs:3826",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets (the file is not edited; the budgets count the prompt sets, which sit outside the briefs, so the reader's 1998 of 2000 is unchanged)",
+      "reason": null
+    },
+    {
+      "name": "docs/decisions.md shape and append-only (new entry D217)",
+      "dependent": "crates/athena-cli/src/decisions.rs:221-262 (`check_log`, `the_decision_log_is_well_formed_and_only_appended_to`, PINNED_LEN 359622 and PINNED_SHA256 at 203-207); crates/athena-core/src/mirrors.rs:354-402 (`decision_log_problems`), the `decision log` AppendOnly and `decision entries` DecisionEntries mirror rules (mirrors.rs:121-126, 139-144; check_entry branch 1084-1093); crates/athena-core/src/run/producer.rs:81-82, 504 (the producer step runs those rules)",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to and cargo test -p athena-cli --test mirrors (D217 follows D216 at the end of the file under a `## D217 · ` heading, carries a `- **Provenance:**` bullet inside its own span, and changes no earlier byte; searched headings D217 to D299: none exist, so D217 is exactly one above the highest)",
+      "reason": null
+    },
+    {
+      "name": "supersession phrases in docs/decisions.md",
+      "dependent": "crates/athena-data/src/decision_links.rs:254-258 (PHRASES), 305-335 (`parse_supersessions`); crates/athena-cli/src/decisions.rs:589-613 (`the_real_list_and_log_leave_no_link_unresolved`); docs/decision-links.toml",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli the_real_list_and_log_leave_no_link_unresolved (D217 uses none of 'supersedes', 'superseded by', 'amends', so the parser records no hit and no link row is needed; docs/decision-links.toml has no governs row for briefs.rs, reader.rs or CHANGELOG.md)",
+      "reason": null
+    },
+    {
+      "name": "CHANGELOG.md Unreleased section",
+      "dependent": "crates/athena-cli/src/decisions.rs:513-534 (`the_root_cause_is_named_in_the_changelog_and_the_log`) and 616-637 (`d187_has_a_provenance_and_one_phrase_and_the_changelog_names_it`), which read the Unreleased section of CHANGELOG.md",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli the_root_cause_is_named_in_the_changelog_and_the_log (one bullet is added under `### Changed` inside Unreleased and nothing is removed, so the D156 root-cause sentence and the D187 text stay in the section)",
+      "reason": null
+    },
+    {
+      "name": "banned words and email-like text in tracked files",
+      "dependent": "xtask/tests/policy.rs (`boundary_words()` scan) and the `[personal_data]` allow-list in athena.toml",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test policy (D217 and the changelog bullet are written with no banned word and no email-like text; the facts file already passes)",
+      "reason": null
+    },
+    {
+      "name": "system-facts header wording",
+      "dependent": "docs/system-facts.md:3-4 header sentence \"The planner and critic briefs carry this file whole.\"",
+      "kind": "code",
+      "test": null,
+      "reason": "The sentence becomes incomplete because the reader brief now carries the file too. I searched the repository: no test or code reads the sentence, so no check breaks. The file is out of scope; D217 proposes the one-line docs fix as a follow-up request (finding 2)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A unit test in `mod tests` of crates/athena-context/src/briefs.rs, next to the other reader tests, renders the real `reader_brief(&reader_inputs(&reading()))` and asserts: the brief contains `## System facts\\n` and `SYSTEM_FACTS.trim_end()`; the whitespace-flattened brief contains `A detached worker does NOT survive a container reclaim or restart`; and `brief.find(READING_RULES_HEADING) < brief.find(\"## System facts\") < brief.find(\"# Repository top level\")`, with the facts' end before the listing. A one-line comment notes that the embedded `# System facts` title counts as a heading for any slice at `\\n# `. Failure messages name the reader.",
+      "command": "cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole",
+      "observes": "The test passes after the change. On the base commit it fails at the first assertion because the reader brief has no `## System facts` heading.",
+      "fails_without": "Without the `system_facts_section(&mut out)` call in `reader_brief`, the rendered brief has no `## System facts` heading and no facts text, so the first assertion fails.",
+      "seam": "Production entry point: `reader_brief` (crates/athena-context/src/briefs/reader.rs:491), pure, no guards. Fixture: `reader_inputs(&reading())` (briefs.rs:4652 and 1690), already in the test module and unchanged. No fake or double: the facts text comes from the real `SYSTEM_FACTS` constant and is compared against the real function output. The seam exists today; step 3 adds only the test function."
+    },
+    {
+      "criterion": 2,
+      "method": "Run the whole athena-context suite unchanged. It holds `planner_and_critic_briefs_carry_the_system_facts_whole` (briefs.rs:3728), `the_briefs_say_a_detached_worker_does_not_survive_a_container_reclaim` (3749) and `the_system_facts_state_every_fact_with_a_source_and_stay_short` (3785, with the 7,000-byte bound at 3826), plus the reader-brief tests that slice or negate text (4778-4790, 4892-4983, 5205-5209, 5522, 5559, 5659-5700, 5950-5991).",
+      "command": "cargo test -p athena-context",
+      "observes": "All tests pass: the planner and critic output is byte-identical, since `system_facts_section`'s body is unchanged, and no reader negative-assert names text the facts hold. I searched docs/system-facts.md for every phrase those asserts negate (By prompt file, composed by, Prompt token headroom, Earlier attempt, Its final reading, Acceptance criteria it set, Deliverables it listed, corrections and answers, was rejected, changes were discarded, Referenced jobs, Defined terms in this request, Your previous reading was refused) and found none.",
+      "fails_without": "Not a behavior of the new code: these existing tests guard against a regression. They fail if the shared facts or their wording change.",
+      "seam": "Existing tests, run unchanged; no new seam."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the changed-file list and then `git diff crates/athena-context/src/briefs/reader.rs`.",
+      "command": "git diff --stat",
+      "observes": "reader.rs gains the `system_facts_section` name in the `use super::{...}` line (reader.rs:4), one call in `reader_brief`, and a doc-comment edit; no new function, check or refusal. crates/athena-core/src/reading.rs and docs/system-facts.md are not in the list.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff: only `+` lines, ending the file with `## D217 · ...` and a `- **Provenance:**` bullet. Check the added text for each required statement. Also run `cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to` (decisions.rs:250), which fails if D217 has the wrong heading shape, a wrong id, no Provenance bullet, or if any earlier byte changed.",
+      "command": "git diff docs/decisions.md",
+      "observes": "D217 names the cause as the lack of supervised, automatically relaunched long runs (a reclaim kills an untracked drain or job and nothing relaunches it, per D213); says the reader-brief change only keeps readings from assuming a detached run survives; says the effect on readings is not measured; names automatic relaunch as the follow-up request and the one-line header fix of docs/system-facts.md as a docs follow-up; and does not claim the brief change prevents the class or that the reader lacking the fact caused the events. No `-` lines, and none of 'supersedes', 'superseded by', 'amends'.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Read the added bullet under `## [Unreleased]` > `### Changed` (after CHANGELOG.md:12).",
+      "command": "git diff CHANGELOG.md",
+      "observes": "One new bullet calls the change a reader-brief addition and a partial mitigation, gives the same cause as D217 (D213 and D217 cited), says the class is not fixed and the effect is not measured, names automatic relaunch as the next request, and lists the test command. No existing line is removed, so the Unreleased section still holds the sentence and the D187 text that decisions.rs:513 and decisions.rs:616 look for.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Athena's own fmt check over the changed Rust files.",
+      "command": "cargo fmt --all --check",
+      "observes": "Exit 0 with no diff.",
+      "fails_without": "Unformatted new code or test text makes it exit non-zero.",
+      "seam": "Existing command; no seam."
+    },
+    {
+      "criterion": 7,
+      "method": "Athena's own clippy check; the new import, call and test are the only new code.",
+      "command": "cargo clippy --all-targets --locked -- -D warnings",
+      "observes": "Exit 0 with no warnings.",
+      "fails_without": "An unused import or a clippy lint in the new test would fail it.",
+      "seam": "Existing command; no seam."
+    },
+    {
+      "criterion": 8,
+      "method": "Run the whole workspace. Beyond criterion 2 it covers: `the_decision_log_is_well_formed_and_only_appended_to` and `the_real_list_and_log_leave_no_link_unresolved` (crates/athena-cli/src/decisions.rs:250, 589), `the_root_cause_is_named_in_the_changelog_and_the_log` and `d187_has_a_provenance_and_one_phrase_and_the_changelog_names_it` (decisions.rs:513, 616), `every_registry_entry_catches_its_drifted_fixture` (crates/athena-cli/tests/mirrors.rs:136), the athena-core reader-brief tests (reading.rs:10508-10571, run_pin_tests.rs), the budgets test and the xtask policy test.",
+      "command": "cargo test --locked",
+      "observes": "All tests pass. A producer updates a test only if one fails because of the new section; I found none that does.",
+      "fails_without": "A workspace test asserting reader brief text that conflicts with the new section, or a decision-log or changelog check that D217 or the bullet breaks, would fail.",
+      "seam": "Existing tests; the fake agent (crates/athena-agent/src/fake.rs) reads only the `# Request` and `# Previous result and change scope` sections of the reader brief (fake.rs:225, 241), which come before the new section."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "8f4b361f23d76b9d9b006017d7e2ef49e244e2366234d709c5c22710e079561f"
+}

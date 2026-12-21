@@ -28,10 +28,9 @@ use athena_agent::policy::Policy;
 use athena_context::briefs::{
     AcceptedReading, CandidateView, CheckResultView, CheckView, CriticInputs, DeliverableFact,
     EarlierRound, PlanRevision, PlannerInputs, ProducerInputs, REPLAY_BRIEF_MAX_LISTED, ReplayView,
-    RetryFindings, RetrySeed, VerifierInputs, VerifierPlan, class_summaries, critic_brief,
-    evidence_placeholder, planner_brief, producer_brief_with_evidence,
-    producer_prompt_with_governing, producer_prompt_with_plan, render_plan_section,
-    verifier_brief_with_evidence,
+    RetryFindings, RetrySeed, VerifierInputs, VerifierPlan, critic_brief, evidence_placeholder,
+    planner_brief, producer_brief_with_evidence, producer_prompt_with_governing,
+    producer_prompt_with_plan, render_plan_section, verifier_brief_with_evidence,
 };
 use athena_context::outputs::{
     CriticOutput, CritiqueVerdictOutput, DeliverableActionOutput, DependentKindOutput, PlanOutput,
@@ -1337,7 +1336,7 @@ impl Athena {
                     job: job.as_str().to_string(),
                     findings,
                 }),
-                failure_classes: class_summaries(&records.introspections, &records.classes),
+                failure_classes: crate::introspect::counted_class_summaries(records),
             },
             Some(&evidence_stored),
         );
