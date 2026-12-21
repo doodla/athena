@@ -1,0 +1,394 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261220-154258-6zfy",
+  "round": 3,
+  "at": "2026-12-20T21:11:03.456921311Z",
+  "invocation_seq": 7,
+  "approach": "Cause, read from code and tests (no kill run, the two user jobs' records not read): the drain and the rest of Athena use two different tests for 'this interrupted job was already retried'. `interrupted_work` (steward.rs:477-490) and `leftover_row_outcome` (steward.rs:708-721) hide a job when ANY request says 'try again on <job>', in any state, even one closed without running. `athena retry` (reading.rs:1394-1406) and `athena status` (status.rs:1156, 1176) use `retries_by_job` (reading/retry.rs:246-268), whose own doc says a retry closed without running 'does not stand: the work it was meant to do is still undone'. So a job whose retry was closed unrun is skipped by every drain while status lists it as interrupted and offers `athena retry <job>`. This is a verified code mismatch, not yet matched to the user's two jobs (see the Host questions). Retry jobs are exposed because the drain makes one retry per interrupted job (drain.rs:2528-2531) and a later retry of it can be closed. Fix: the drain's listing asks `retries_by_job`, so the drain, the guard and status share one definition. Two refinements. (1) A stale retry ran, so Stale moves out of the unrun set and stands. (2) A retry that the ladder closed with its own verdict (reason starts `closed: deemed impossible` or `closed: superseded`) keeps its job hidden, with a new `LeftoverRow::RetryClosedByLadder` so the in-flight note stays true: re-listing would loop on read refusals or redo landed work. A person's `athena close` of a retry frees its job, because the interrupted job is itself an open request in status and in the ladder (`Stage.interrupted`); to stop the work a person closes the interrupted job, which status already offers. Holds, pauses and `closed_by_other` are unchanged and pinned by replay tests. Tests: an interrupted retry whose own retry was closed, resumed from the kept candidate, never retried twice, the hold replays, the ladder agreement, status. No new record kind.",
+  "decisions": [
+    {
+      "choice": "Use `retries_by_job` as the one 'a retry stands for this job' test in `interrupted_work` and `leftover_row_outcome`. Remove `OutcomeState::Stale` from its unrun set (dropped, declined, abandoned and closed stay unrun). Add a Stale arm to `retry_follow_up` that names `athena retry <retry>`.",
+      "reason": "One definition then guards `athena retry` (reading.rs:1396), status (status.rs:1156) and the drain's listing, so they cannot disagree again; the project's own rule at reading/retry.rs:241-245 is that a retry closed without running leaves the work undone. `leftover_row_outcome` keeps its promise that Retry is returned exactly when `interrupted_work` lists the job (steward.rs:688-692). A stale retry ran: the Stale outcome is written after verification at landing (run/close.rs:296-318) and the drain carries it once (drain.rs:2141, 2584-2587), so it stands, as it hides its job on base. If the drain and guard differed on Stale, the drain would re-retry the job ignoring the stale retry's kept candidate, and the ladder would queue its owed retry too (scope_guard.rs:1317-1321 lists Stale as retryable). `retries_by_job` callers are status.rs:1156, reading.rs:1396 and `misread_successor` (reading/retry.rs:654), all read in dependents. No new record kind, so `check_record_file` and `AnyRecord` are unaffected.",
+      "rejected": [
+        {
+          "option": "Keep Stale as unrun in the shared function",
+          "why": "A stale retry did run; the drain would re-list the interrupted job each drain while the ladder also queues the owed retry."
+        },
+        {
+          "option": "A separate drain-only predicate that differs from the guard on Stale",
+          "why": "Two definitions of 'already retried' are the defect being fixed."
+        },
+        {
+          "option": "Widen DRAINED_CHANNELS",
+          "why": "Retry jobs are already on 'cli' (reading.rs:1013, 1085), so the channel is not the cause; widening would make the drain work web and other channels it ignores on purpose (steward.rs:340-342; test steward.rs:3102)."
+        },
+        {
+          "option": "Drop the 'already retried' test from the listing",
+          "why": "A standing retry must hide its job or each drain makes a second retry (tests drain.rs:6989-6990, 7148-7149)."
+        },
+        {
+          "option": "Adopt Temporal or another workflow engine; add a manual resume command; patch the two stuck jobs by hand",
+          "why": "Out of scope. docs/design/restart-tolerance.md (D194, option A) settles leftover rows at drain start and this extends it. Records are append-only and the request asks for no manual command."
+        }
+      ]
+    },
+    {
+      "choice": "Answer to round-3 finding 1 (which closes free a job). Freed, so the drain lists the interrupted job: a retry closed by a person with `athena close` (Dropped when it was queued or proposed, Abandoned when dispatched or blocked, Declined), and a retry with outcome Closed (bootstrap). Not freed, the job stays hidden: a retry that stands (any other state, now including Stale), and a retry closed with a reason starting `closed: deemed impossible` (the ladder's Limit close and its set-aside of refused reads, reading.rs:1662, 1732-1745) or `closed: superseded` (scope_guard.rs:99). Those two prefixes are the ones `closed_by_other` already excludes (scope_guard.rs:1280-1281), read the same way. A person stops the work by closing the interrupted job itself (status already prints `athena close <job>`, status.rs:1224, 1233); closing only its retry no longer stops it. The decision entry says so, and the CHANGELOG says so.",
+      "reason": "The finding says freeing a job on a person's close overrides `closed_by_other` (scope_guard.rs:1272-1282, 1326) read by `wanted` (scope_guard.rs:1470-1474). Read in full, that rule applies only 'for a line with no open request' (doc, scope_guard.rs:1456-1459; code, `if s.open.is_empty()`). The interrupted job IS an open request everywhere else: `scan_jobs` puts 'interrupted' in `open` (status.rs:1193-1198) and `Stage.interrupted` is read from job state (scope_guard.rs:1309-1311), so the ladder waits on it (scope_guard.rs:1571). Only the drain's listing treated it as closed history. After the fix the listing, status and the ladder agree that the job is open, and `closed_by_other` is not read for that line. A person who abandons an interrupted retry R1 now sees its original job J0 resumed; on base status already offered `athena retry J0` in that state (retries_by_job ignores Abandoned), so the drain now does what status said, and closing J0 stops it. The ladder verdicts stay hidden because freeing them is harmful: R2 closed after three refused reads (reading.rs:1737-1745) would free R1, the drain would make R3, its reads would be refused again, and every drain would pay the reader again, as the Limit hold does not count refused reads (scope_guard.rs:1383-1388); a superseded close means the work landed, so a retry would redo it. Tests: `a_person_closing_the_newest_retry_leaves_the_interrupted_job_open_to_the_ladder_and_the_drain` (listing, `stopped_lines` and `settle_lines` agree) and `interrupted_work_keeps_a_job_hidden_when_the_ladder_closed_its_retry` (steward.rs).",
+      "rejected": [
+        {
+          "option": "Option A of the finding: only the ladder's closes free a job and a person's close keeps it hidden",
+          "why": "It is backwards for the cases that matter: the ladder's verdicts are exactly the closes that must keep a job hidden (refusal loop, landed work), and a person's close of a retry does not close the interrupted job, which status, the guard and the ladder all still treat as open."
+        },
+        {
+          "option": "Option B as worded in the finding: free on any unrun close",
+          "why": "Loops on a set-aside retry and redoes superseded work."
+        },
+        {
+          "option": "Let a person's close of a retry hide the job (keep the base listing)",
+          "why": "Then the base mismatch stays: status offers `athena retry <job>`, the guard allows it and the drain never acts; nothing would change for criterion 1."
+        },
+        {
+          "option": "Close the interrupted job automatically when the ladder closes its retry (the orphan shape)",
+          "why": "A larger change to the settle step with no evidence it is the user's case; asked as a User question and the shape is pinned by a test instead."
+        }
+      ]
+    },
+    {
+      "choice": "Leave the Waiting hold, the Limit hold and the pause as they are and pin them with replay tests `hold_replay_*` in the `keep_at_it` module of tests/drain.rs, run under criterion 4. Shapes replayed on the base tree first, each with its intended outcome. S1 plain interrupted retry: listed and resumed (passes on base). S2 its later retry closed by a person: hidden on base, listed and resumed after. S3 its later retry stale: hidden before and after. S4 interrupted retry on a line with an open pull request link (Waiting): passed over with the pull request number, nothing retried. S5 interrupted retry on a line with four rejected attempts (Limit) and a person-closed later retry: closed by the ladder. S6 interrupted retry on a paused line: passed over with the pause text. S7 its later retry closed with a ladder verdict: hidden before and after, with a true in-flight note after.",
+      "reason": "A pause is the owner's stop (scope_guard.rs:15-18). A Waiting hold means the host may still take a pull request of the line, and a second candidate for the same files would collide (scope_guard.rs:1361-1363; steward.rs:565 lands only the newest candidate). Each is visible: a `plan <id> passed over: ...` line (drain.rs:1860-1866) and a status line from `stopped_lines` (scope_guard.rs:1664-1677). The replays are evidence about where the fault is: a held or paused shape that is silent gets a note or status line and nothing else. If a fixture for S6 cannot be built with the existing helpers, the producer says so in its report.",
+      "rejected": [
+        {
+          "option": "Resume interrupted jobs on Waiting, Limit or paused lines",
+          "why": "Overrides the owner's pause and the ladder's give-up (D127, D212); no evidence either is the exclusion found."
+        },
+        {
+          "option": "Exempt interrupted jobs from the Limit hold so they run a fifth attempt",
+          "why": "Contradicts the stated limit of four (scope_guard.rs:95)."
+        }
+      ]
+    },
+    {
+      "choice": "Accept the ladder consequence and state the right state: a freed interrupted job joins `open` (scope_guard.rs:1219-1225), so on a line with four failed attempts `settle_line` closes it (scope_guard.rs:1568-1570) as Closed(Abandoned), not Dropped, with a reason starting `closed: deemed impossible after 4 attempts`. Answer to finding 2: `settle_close` calls `close_with`, which maps a Dispatched job to Abandoned after `recover_interrupted` (manage.rs:145-156) and uses Dropped only for Queued or Proposed (manage.rs:104-105). S5 asserts `JobState::Closed(OutcomeState::Abandoned)`.",
+      "reason": "The ladder's rule is that each open request of a Limit line is closed. Today the interrupted job stays dispatched and silent; `record_verdict` writes a separate Dropped 'try again on' request (scope_guard.rs:1556-1566, 1609). With the fix there is one closing record on the job itself, with the reason, and status stops offering `athena retry` for it. On 2 or 3 attempts nothing changes: `settle_line` queues no owed retry while `s.interrupted` is set (scope_guard.rs:1571) and the drain now resumes the interrupted job itself, so the wedge ends.",
+      "rejected": [
+        {
+          "option": "Keep the job out of `open` so it stays dispatched on a Limit line",
+          "why": "It would stay 'interrupted' forever with no reason, which is the complaint."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed listing and the flow it feeds, one line per exit. Listing (`interrupted_work` / `leftover_row_outcome`, steward.rs:476-509, 693-728). NoRecord (698-700): not listed; note 'the job has no record' (drain.rs:5898); unchanged. NotInterrupted (702-704): row left, note names the state (drain.rs:5899); unchanged. Live (705-707): never listed, next drain asks again (test drain.rs:7153); unchanged. AlreadyRetried(new): a STANDING retry per `retries_by_job` (queued, proposed, dispatched, blocked, rejected, failed, timed out, stale, landed) hides the job; note 'already retried as job' (drain.rs:5902-5904); status shows 'retried as' (status.rs:1176, 1213-1224); Stale joins this set (changed). RetryClosedByLadder(new variant, new arm at drain.rs:5894-5908): no standing retry and a retry closed 'closed: deemed impossible' or 'closed: superseded': not listed, note says the ladder closed its retry so the drain leaves it; status keeps its `athena retry <job>` hint (manual path stays; residual, pinned by S7). OtherChannel (724-726): unchanged. Retry (723): now also reached when every retry was closed by a person (Dropped, Declined, Abandoned) or has outcome Closed; listed with interrupted=true (drain.rs:5577-5582). `attempts` for a listed interrupted item (drain.rs:2486-2636): Stop (2504) leaves it interrupted; Paused (2509) and Stopped by a Waiting or Limit hold (2517) leave it dispatched with a note and a status line (RetryOwed never holds a retry or interrupted job, scope_guard.rs:1366-1368, 1391-1396); SetAside (2525) is not reached for a job with a stored reading; Budget, JobLimit, Held (2538-2543) leave it for the next drain; Unread (2544-2570) records the retry job, which then stands (existing test drain.rs:7273); a refused retry counts a failure and leaves the job interrupted (2593, 2615-2633); Passed goes to landing: Landed, Waiting, Budget or NotLanded (2603-2613); a stale outcome is carried once (2587). Settle, `settle_line` (scope_guard.rs:1539-1585): Waiting or busy does nothing; a Limit line closes the newly listed open job Abandoned with the deemed-impossible reason (new reach, S5); on 2-3 attempts the ladder waits while `s.interrupted` and queues no second retry. No exit is unreachable.",
+      "reason": "Required for a changed core flow. Every exit except the new listing exit, the new variant and the Limit close is existing code with an existing or added test: drain.rs:6989, 7153, 7273, 12158, 12247 and the new S1 to S7 tests. The new listing exit is covered by criterion 1's test, the new variant by S7 and the steward.rs unit test, the Limit close by S5.",
+      "rejected": []
+    },
+    {
+      "choice": "One demonstration per criterion (seven in all). In every test the closed-unrun retry R2 is created by `queue_retry`, so it is Queued and ends Dropped (manage.rs:104-109) with reason `closed: <why>`; the tests assert that state. The Abandoned state of a closed dispatched retry is covered in the steward.rs unit test by a separate job built in state Abandoned, and S5 asserts Abandoned for the interrupted job the ladder closes. The hold and pause replays and the ladder-agreement test run under criterion 4. Answer to finding 3.",
+      "reason": "Findings 2 and 3 are about the wrong state in the plan text; the code (manage.rs:103-157) gives Dropped for a closed queued or proposed retry and Abandoned for a dispatched one. Both are in the unrun set (reading/retry.rs:253-262), so the outcome of the tests holds. Each demonstration is one command; two test filters go in one `cargo test ... -- <filter> <filter>` call, which libtest supports.",
+      "rejected": [
+        {
+          "option": "A second criterion-1 demonstration for the replays",
+          "why": "One demonstration per criterion."
+        }
+      ]
+    },
+    {
+      "choice": "Answer to finding 4: keep the cause marked as read from code and tests, and ask the user what the 20 December drains printed and which request names each interrupted job and how it was closed (state and reason prefix). The plan covers each candidate: a closed-by-person retry is fixed; a ladder-closed retry stays hidden and pinned (S7); a hold or pause is shown and pinned (S4 to S6).",
+      "reason": "The planner cannot read records or logs. Which shape the user's two jobs were in decides whether this fix is the one they needed; the Host questions put that to the user and the decision records it as unconfirmed.",
+      "rejected": [
+        {
+          "option": "Claim the cause is confirmed",
+          "why": "No record of the two jobs was read and no kill run was done."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "`interrupted_work` and `leftover_row_outcome` use `crate::reading::retries_by_job` plus a private `ladder_closed_retries` (reason prefixes `DEEMED_IMPOSSIBLE_PREFIX` and `SUPERSEDED_PREFIX`); add `LeftoverRow::RetryClosedByLadder(String)`; reword the doc comments at 472-475, 680 and 688-692; give the test helper `add_request_job` (steward.rs:2752) an outcome-state and reason argument; rewrite the unit test at 3043-3100 and add `interrupted_work_*` cases (standing, person-closed, stale, ladder-closed, live process).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "purpose": "Remove `OutcomeState::Stale` from the unrun set of `retries_by_job` (:253-262) and update its doc (:241-245); add a Stale arm to `retry_follow_up` (:287-291) that names `athena retry <retry>`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Doc of `retry` (:1351-1360) no longer lists stale among retries that do not count; add the unit test `a_stale_retry_stands_for_an_interrupted_job_and_its_follow_up_names_athena_retry`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "One new match arm for `LeftoverRow::RetryClosedByLadder` in `RealSteps::in_flight` (drain.rs:5894-5908); module docs: a 'Root cause' bullet, 'a retry that stands' in the bullets at 161-167 and 178-184, built versus proposed rows, and that the cause was read from code and tests, not from a kill run.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "New tests for criteria 1, 2, 3 and 7; the `keep_at_it` tests `hold_replay_*` (S4, S5, S6, S7) and `a_person_closing_the_newest_retry_leaves_the_interrupted_job_open_to_the_ladder_and_the_drain`; helpers `interrupt_after_code` and `DiesAtChecks`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Guard and status for an interrupted job whose retry was closed Dropped: `athena retry` is still allowed and status keeps the hint, so the drain, guard and status agree (a test next to retry.rs:1138-1223).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/restart-tolerance.md",
+      "action": "modify",
+      "purpose": "Built versus proposed rows; state that the cause was read from code and tests, with no kill run; row 2 wording; reword the status header.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append one entry: cause, fix, which closes free a job, how a person stops the work, ladder consequence, holds and pauses unchanged, residual orphan shape, rejected alternatives, Provenance. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Two links, D194 to the new entry and D212 to the new entry, status amended.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Unreleased entry naming job 20261220-154258-6zfy: the listing agrees with `athena retry` and status; a stale retry now counts as standing; closing only a retry no longer stops its interrupted job.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Write the replay tests first and run them on the base tree: the criterion 1 test, the steward.rs unit cases, S1 (plain interrupted retry), S2 (later retry closed by a person), S3 (later retry stale), S4 (Waiting), S5 (Limit), S6 (paused), S7 (retry closed by the ladder) and the ladder-agreement test. Record which shapes reproduce on base. Expected on base: S2, S5, the ladder-agreement test and the criterion 1 unit cases fail; S1, S3, S4, S6 and S7 pass. If S1 fails, or S4, S6 or S7 is silent, report it and fix only the missing note or status line.",
+    "In crates/athena-core/src/reading/retry.rs remove Stale from the `unrun` set of `retries_by_job`, update its doc, and add the Stale arm to `retry_follow_up`. In crates/athena-core/src/steward.rs add a private `ladder_closed_retries(records)` (jobs named by a 'try again on' request that is Closed(Dropped | Abandoned | Declined) with a reason, read as `later_outcome` else `outcome`, starting `crate::reading::DEEMED_IMPOSSIBLE_PREFIX` or `crate::scope_guard::SUPERSEDED_PREFIX`). Make `interrupted_work` skip a job when `retries_by_job(records)` or `ladder_closed_retries(records)` names it. Make `leftover_row_outcome` return `AlreadyRetried(new)` from `retries_by_job`, then `RetryClosedByLadder(new)`, before the channel test. Add the variant and reword the three doc comments. Give `add_request_job` an outcome-state and reason argument, rewrite the test at steward.rs:3043-3100 and add the `interrupted_work_*` cases.",
+    "In crates/athena-cli/src/drain.rs add the `LeftoverRow::RetryClosedByLadder` arm to `in_flight` (drain.rs:5894-5908): 'left alone: its retry {new} was closed by the keep-at-it ladder'. Grep for any other match on `LeftoverRow` and fix it. Add the criterion 2 helpers `interrupt_after_code` and `DiesAtChecks` and the tests of criteria 1, 2, 3 and 7 and the `keep_at_it` tests to crates/athena-cli/tests/drain.rs. Close R2 with `athena.close(R2, why, &Quiet)` (manage.rs:74), create it only after R1's cut, and assert R2 is Closed(Dropped). Assert `read_resume(R1)` is Some before relying on it. S5 asserts `JobState::Closed(OutcomeState::Abandoned)`.",
+    "Add the Stale guard and follow-up unit test to crates/athena-core/src/reading.rs and the interrupted-job hint test to crates/athena-cli/tests/retry.rs; fix any existing test that pinned 'stale does not stand' (search the tests for `Stale` near `retries_by_job`, `retry_follow_up` and 'retried as').",
+    "Update the drain.rs module docs ('Root cause' bullet, 'a retry that stands', built versus proposed, cause from code and tests) and docs/design/restart-tolerance.md.",
+    "Append the new entry to docs/decisions.md (read the tail for the next number; Provenance bullet; no edit of old entries), add the two links to docs/decision-links.toml, and add the CHANGELOG.md Unreleased entry.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` and `cargo test -p xtask`; fix findings. `cargo test -p athena-core --test refusal_corpus` is a regression check only: no refusal or matching rule changes."
+  ],
+  "risks": [
+    {
+      "risk": "The real cause of the user's two jobs may be a hold, a pause, a ladder-closed retry or a refused retry, not a person-closed later retry; the planner could not read the records.",
+      "mitigation": "Step 1 replays shapes S1 to S7 on the base tree before any code change and records which reproduce. Each held, paused or ladder-closed shape has a pinned outcome and a visible reason; only a silent one gets a note or status line. The decision says the cause was read from code and tests. Two Host questions ask which shape the user saw."
+    },
+    {
+      "risk": "A person's close of only a retry no longer keeps its interrupted job hidden: the next drain resumes it, which may surprise someone who closed R2 meaning 'stop'. The same holds for abandoning an interrupted retry R1: its original job J0 is resumed.",
+      "mitigation": "Status already offers `athena close <job>` for the interrupted job (status.rs:1224, 1233) and, for J0, already offered `athena retry J0` in that state on base. The rule is in the decision and the CHANGELOG, tested by the ladder-agreement test, and put to the user as a User question."
+    },
+    {
+      "risk": "A retry closed with a ladder verdict keeps its job hidden and silent in status (it still offers `athena retry <job>`, which the guard allows): the 'stuck interrupted' display remains for that shape.",
+      "mitigation": "Deliberate: freeing it would loop on refused reads or redo landed work. The shape is pinned by S7, the in-flight note names the ladder, and the User question asks whether the ladder should close the interrupted job."
+    },
+    {
+      "risk": "A person who types 'deemed impossible' or 'superseded' at the start of a close reason would hide the interrupted job; the check reads reason text.",
+      "mitigation": "The same text rule `closed_by_other` already uses (scope_guard.rs:1280-1281); `close_with` adds the `closed: ` prefix, so the typed words must follow it. The effect is a stop, never a resume."
+    },
+    {
+      "risk": "A Stale retry now stands in the shared function, so the guard and status change for an interrupted job whose retry went stale: a second `athena retry` of the job is refused and status shows 'retried as R (stale)'. The old CHANGELOG entry (CHANGELOG.md:1266) said the opposite.",
+      "mitigation": "A stale retry did run (run/close.rs:296-318); keeping Stale unrun would let the drain re-retry the job beside the ladder's owed retry. A new CHANGELOG entry states the change; `retry_follow_up` names the next command (`athena retry <retry>`); tests in reading.rs and the retry.rs suite run in `cargo test --locked`."
+    },
+    {
+      "risk": "Freeing a hidden interrupted job puts it in the ladder's `open` set, so a four-failure line now closes it as deemed impossible (Abandoned), including a job with a kept candidate.",
+      "mitigation": "Intended and recorded in the decision. S5 pins the state, the reason text and that no extra verdict request is written. On 2-3 attempts the ladder still queues nothing while an interrupted job exists (scope_guard.rs:1571) and the drain now resumes the job."
+    },
+    {
+      "risk": "A person-closed retry could repeat: the drain retries a freed job, the retry is closed again, and so on.",
+      "mitigation": "Only a person's deliberate close frees a job, and each drain makes at most one retry per interrupted job (`tried`, drain.rs:2486-2636); the drain's own closing paths (stale carry, rejected, failed, timed out) stand and never re-list it. The ladder's verdict closes, including refused reads, keep the job hidden, so no automatic loop exists."
+    },
+    {
+      "risk": "A verifier-killing fixture for the 'code written' case may not leave a resume mark.",
+      "mitigation": "The mark is a state-directory file written before the checks line (run/mod.rs:934-955), so the Ui panic at `checks     ` leaves it and no history cut removes it. The test asserts `read_resume(R1)` is Some before relying on anything else, as the same pattern does in core (run/tests.rs:8937-8996)."
+    },
+    {
+      "risk": "A line whose work already landed can still list an interrupted job (the listing has no `done` test), so a drain may retry work that landed. This is existing behavior.",
+      "mitigation": "Not changed here. The fix only frees jobs hidden by a person-closed retry; the producer notes the case in the decision and does not widen the change."
+    },
+    {
+      "risk": "The multi-filter command form `cargo test ... -- <name> <name>` passes only when each name matches a test; a misspelled name gives a green run with zero tests matched.",
+      "mitigation": "The plan fixes the test names; the verifier checks that each named test appears in the output as `ok`. Criterion 7's `cargo test --locked` runs all of them anyway."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "interrupted_work listing: which jobs count as already retried",
+      "dependent": "crates/athena-cli/src/drain.rs:5577 (`RealSteps::queue` lists `interrupted_work` as Items with interrupted=true) and drain.rs:2491, 2528-2531 (`attempts` retries an interrupted item first)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain: the new criterion 1, 2 and 3 tests; a_job_with_a_dead_registered_process_is_listed_and_retried_by_the_drain (drain.rs:7005); a_killed_drains_in_flight_rows_are_recovered_and_each_recovery_is_stated (drain.rs:7092); an_interrupted_job_whose_retry_gave_no_reading_is_read_again_not_retried_twice (drain.rs:7273)",
+      "reason": null
+    },
+    {
+      "name": "interrupted_work and leftover_row_outcome, including the new LeftoverRow variant",
+      "dependent": "crates/athena-cli/src/drain.rs:4746 (`dead_drain_notice` reads `interrupted_work`) and drain.rs:5891-5908 (`in_flight` matches every `LeftoverRow` variant; a new arm is added). A search for `LeftoverRow::` finds no other match outside steward.rs tests.",
+      "kind": "code",
+      "test": "a_dead_drain_with_an_interrupted_job_says_so_and_names_athena_drain_to_resume (drain.rs:7233); a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried (drain.rs:7153); steward.rs `leftover_row_outcome_says_what_the_drain_does_with_each_job_and_agrees_with_interrupted_work` (rewritten); the criterion 3 (vi) test for the new arm's note",
+      "reason": null
+    },
+    {
+      "name": "closed_by_other and wanted (the ladder's 'closed by someone else means stop' rule)",
+      "dependent": "crates/athena-core/src/scope_guard.rs:1272-1282 (`by_other`), 1326 (`closed_by_other`), 1460-1477 (`wanted`: `closed_by_other` is read only inside `if s.open.is_empty()`), 1456-1459 (its doc: 'a line with no open request whose newest request someone else closed is left alone')",
+      "kind": "rule",
+      "test": "a_person_closing_the_newest_retry_leaves_the_interrupted_job_open_to_the_ladder_and_the_drain (new, criterion 4). The rule is unchanged: an interrupted job is an open request in status (status.rs:1193-1198) and in `Stage.interrupted` (scope_guard.rs:1309-1311), so a line holding one is never 'a line with no open request'. After the fix the listing agrees; the code of `wanted` is not edited.",
+      "reason": null
+    },
+    {
+      "name": "the keep-at-it ladder's open set, interrupted flag and status lines",
+      "dependent": "crates/athena-core/src/scope_guard.rs:1219-1225 (`stages` builds `open` from `queued_work` plus `interrupted_work`), 1309-1311 (`interrupted` read from job state), 1470 (`wanted`), 1539-1585 (`settle_line`), and `stopped_lines` (1643-1700)",
+      "kind": "rule",
+      "test": "hold_replay_limit_line_closes_a_freed_interrupted_job_as_deemed_impossible (new; closes R1 Abandoned); a_request_that_keeps_failing_ends_in_a_recorded_deemed_impossible_after_four_attempts (drain.rs:12158); a_line_with_two_unlanded_attempts_gets_a_retry_naming_the_newest_failed_job (drain.rs:12092); the scope_guard unit tests. A job freed from `retried` now joins `open`; on a Limit line it is closed (intended, in the decision).",
+      "reason": null
+    },
+    {
+      "name": "interrupted_work read after a ladder give-up",
+      "dependent": "crates/athena-cli/tests/drain.rs:12247 (`assert!(interrupted_work(&end, &|_| false).is_empty())`) in a_line_with_no_open_request_gets_its_verdict_in_one_commit_nothing_can_pick_up (drain.rs:12209)",
+      "kind": "code",
+      "test": null,
+      "reason": "That test has no interrupted job: its line has four rejected jobs and no dispatched one, so the listing is empty before and after the change."
+    },
+    {
+      "name": "retries_by_job: the retry guard",
+      "dependent": "crates/athena-core/src/reading.rs:1394-1406 (`retry_request` refuses a retry of an interrupted job with a standing retry) and crates/athena-cli/tests/retry.rs:1143-1181 (a_queued_retry_of_an_interrupted_job_is_listed_once_and_a_second_is_refused)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry: a queued, proposed or dispatched retry stands before and after. A Stale retry now also stands, so the guard refuses a second retry of the job and names the stale one; the new unit test a_stale_retry_stands_for_an_interrupted_job_and_its_follow_up_names_athena_retry covers it, and the new retry.rs test covers the Dropped case (guard still allows `athena retry`).",
+      "reason": null
+    },
+    {
+      "name": "retries_by_job and retry_follow_up in status",
+      "dependent": "crates/athena-core/src/status.rs:1156, 1176-1180, 1213-1233 (`retried as` and the `athena retry` hint) and crates/athena-core/src/reading/retry.rs:272-293 (`retry_follow_up`), called from reading.rs:1404 and status.rs:1219",
+      "kind": "code",
+      "test": "status_shows_retried_as_and_no_retry_hint (retry.rs:1185); status_names_the_follow_up_of_a_rejected_retry (retry.rs:1226); the new status test of criterion 7; the reading.rs Stale unit test",
+      "reason": null
+    },
+    {
+      "name": "retries_by_job: Stale now stands",
+      "dependent": "crates/athena-core/src/reading/retry.rs:643-656 (`misread_successor`, used at crates/athena-cli/src/drain.rs:5768)",
+      "kind": "code",
+      "test": "cargo test -p athena-core the_successor_of_a_misread_job_is_its_standing_retry (reading.rs:1912)",
+      "reason": "`misread_successor` is read only for a job stopped as a misread, which is closed failed at planning and never stale. A stale retry of such a job would now count as its successor, which is correct (it ran). The function body is unchanged."
+    },
+    {
+      "name": "retried_job, job_history and retry_target",
+      "dependent": "crates/athena-core/src/reading/retry.rs:201-239 (`retried_job`, `job_history`), crates/athena-core/src/preflight.rs:300-329 (`retry_target`), crates/athena-core/src/plan.rs:395-407, crates/athena-core/src/scope_guard.rs:922 (`request_records_with`), evidence_labels.rs:173, gate_counts.rs:126, run/mod.rs:623",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged. Only the `unrun` set of `retries_by_job`, which is built on `job_history`, changes. These callers read `retried_job` or `retry_of`, never `retries_by_job`."
+    },
+    {
+      "name": "Hestia re-queue close of a request",
+      "dependent": "crates/athena-core/src/hestia.rs:887-894 (`REQUEUE_CLOSE_REASON` 're-queued as ' and the read of closed Dropped, Declined or Abandoned requests)",
+      "kind": "code",
+      "test": null,
+      "reason": "Not edited. It closes a steward request (a title, body, Acceptance and Files text built by `StewardRequest`, steward.rs:758-766), which does not take the 'try again on <job>' form, so it does not free or hide a job through this listing."
+    },
+    {
+      "name": "close_with states for closed requests",
+      "dependent": "crates/athena-core/src/manage.rs:103-157 (Dropped for queued or proposed, Declined, Abandoned for blocked or dispatched) and scope_guard.rs:1590-1637 (`record_verdict` writes Dropped)",
+      "kind": "code",
+      "test": "hold_replay_limit_line_closes_a_freed_interrupted_job_as_deemed_impossible asserts Abandoned",
+      "reason": "Not edited. The plan reads these states only; the tests and the decision state the right state for each close (R2 Dropped, an interrupted job closed by the ladder Abandoned)."
+    },
+    {
+      "name": "documented behavior 'a job that a retry already names is not listed again'",
+      "dependent": "docs/design/restart-tolerance.md row 2 (line 42) and section 5; the drain.rs module docs (lines 161-167, 178-184, 189-198); CHANGELOG.md:1260-1275 (earlier entry, not edited)",
+      "kind": "rule",
+      "test": "cargo test -p xtask",
+      "reason": "Reworded to 'a retry that stands'. No code reads the docs; the xtask scans check decision, link and boundary-word format and run in `cargo test -p xtask`."
+    },
+    {
+      "name": "refusal or matching rule (none added or changed)",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the `retry_reference` rule (reading/retry.rs:560-580)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No refusal or matching rule is added or changed: the 'try again on <job>' form, `retry_reference` and `retried_job` are untouched, and the new reason-prefix check reads the two existing constants (reading.rs:1662, scope_guard.rs:99) the same way `closed_by_other` does. No input form is added, so no corpus case is needed. The verifier may run `cargo test -p athena-core --test refusal_corpus` as a regression check only."
+    },
+    {
+      "name": "drain concurrency and landing ([parallel] max_concurrency)",
+      "dependent": "athena.toml `[parallel] max_concurrency` path (`drain_concurrent`, drain.rs:3823-3826) and landing (`land_with`, drain.rs:5273-5293)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "These paths take `Item`s from `Steps::queue` and do not read how an item came to be listed. `read_ahead_pump` skips interrupted items (drain.rs:3681). The ladder runs only when no worker runs (drain.rs:973-977). No config key is read, reused or changed, and no CI workflow changes."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "One integration test plus one unit test, run in one cargo command. Integration test `an_interrupted_retry_whose_own_retry_was_closed_unrun_is_listed_and_resumed_by_the_next_drain` in crates/athena-cli/tests/drain.rs. Setup: `Fixture::new()` and `fx.athena(killing_producer(kill))` (drain.rs:6923). J0 = `athena.queue(FIRST)`, then `interrupt(&fx, &athena, J0)` (drain.rs:6937). R1 = `athena.queue_retry(J0, &Quiet)` (reading.rs:1371), then `interrupt` R1, so R1 is a dispatched 'try again on J0' job with no process and no outcome, channel 'cli' (reading.rs:1085): a retry job cut by a restart. Only after that cut, R2 = `athena.queue_retry(R1, &Quiet)` (the guard allows it: R1 has no standing retry, reading.rs:1394-1406), then `athena.close(R2, \"no longer wanted\", &Quiet)` (manage.rs:74), which makes R2 Closed(Dropped) with reason `closed: no longer wanted`; assert that state. Then `kill.store(false)`. First assert `steps.queue().items` is exactly `[(R1, true)]` (shape of drain.rs:6965-6970, the `interrupted_work` listing). Then run `drain::drain(&steps, limits(100.0), &Quiet)` and assert one job line with item R1 and outcome 'passed', that `retries_of(&records, R1)` (drain.rs:7046) holds one job that is not R2, and `report.landed == 1`. Unit test: the steward.rs test `leftover_row_outcome_says_what_the_drain_does_with_each_job_and_agrees_with_interrupted_work` (at steward.rs:3043, rewritten) gives each state in turn to the later retry of a dispatched job. For Dropped, Declined, Abandoned (a retry built in state Abandoned) and Closed with a plain person reason it asserts `Retry` and that `interrupted_work` lists the job. For Stale, Rejected, Failed, TimedOut, Landed, Queued, Proposed and Dispatched it asserts `AlreadyRetried(<retry>)` and not listed. For Dropped or Abandoned with reason `closed: deemed impossible after 3 reads` or `closed: superseded: ...` it asserts `RetryClosedByLadder(<retry>)` and not listed. The existing agreement loop (steward.rs:3090-3100) runs over every case. The helper `add_request_job` (steward.rs:2752) takes an outcome state and a reason in place of its `closed` flag.",
+      "command": "cargo test -p athena-cli -p athena-core -- an_interrupted_retry_whose_own_retry_was_closed_unrun_is_listed_and_resumed_by_the_next_drain leftover_row_outcome_says_what_the_drain_does_with_each_job_and_agrees_with_interrupted_work",
+      "observes": "R1 (itself a retry, interrupted) is listed as interrupted although a later retry R2 was closed Dropped; the next drain makes exactly one new retry of it, which lands. The unit test shows Retry only for the person-closed or bootstrap states, AlreadyRetried for every standing state including Stale, and RetryClosedByLadder for the two ladder reasons. Both pass on the final tree and fail on the base commit.",
+      "fails_without": "On base `interrupted_work` puts R1 in `retried` because R2's text names it (steward.rs:477-482, 489): `steps.queue().items` is empty, `report.jobs` is empty, so the listing assertion and the new-retry assertion fail. The unit test fails because base returns AlreadyRetried for a Dropped, Abandoned, Declined or Closed retry (steward.rs:708-721), the new variant does not exist, and the Stale case differs in `retries_by_job`.",
+      "seam": "Production entry points: `steward::interrupted_work` (steward.rs:476), `steward::leftover_row_outcome` (steward.rs:693), `RealSteps::queue` (drain.rs:5541, reaches `interrupted_work` at 5577) and `drain::drain`. Fixtures that exist today (read): `Fixture`, `killing_producer`, `interrupt`, `real_steps`, `RecordingLander`, `Quiet`, `limits`, `retries_of` (tests/drain.rs:6923-7054). `Athena::close` and `queue_retry` are production calls. Only the fake agent script and the lander are doubled and neither holds the listing logic. The `add_request_job` change (outcome state and reason arguments) is a test-helper change in steward.rs added in plan step 2."
+    },
+    {
+      "criterion": 2,
+      "method": "A new test `a_retry_interrupted_after_its_code_was_written_is_resumed_from_the_kept_candidate_by_the_next_drain` in crates/athena-cli/tests/drain.rs with two new helpers added in plan step 3: `interrupt_after_code(athena, job)` and `DiesAtChecks`. The helper calls `athena.go(job, Flag, &Quiet)` once to read the queued job, then `catch_unwind(AssertUnwindSafe(|| athena.go(job, Flag, &DiesAtChecks)))`, where `DiesAtChecks` is a `Ui` that panics on a line starting `checks     `, in the style of core's run/tests.rs:8925-8935. The panic comes after the candidate is built and the resume mark written (run/mod.rs:934-955); the mark is a state-directory file that no history cut removes. Setup: J0 interrupted by `interrupt` under the kill flag; flag off; R1 = `queue_retry(J0)`; `interrupt_after_code(R1)`. Then, before relying on anything else, assert `athena.state.read_resume(&R1)` is Some and R1 is Dispatched with `!athena.running(R1)`. R2 = `queue_retry(R1)`, then `close(R2)` (Closed(Dropped); asserted), so base hides R1. Keep the script's `invocations` Arc (a `Scenario` as at drain.rs:12160-12162, wrapped like `killing_producer`) and count Planner and Producer invocations before the drain. Drain once. Assert: (a) one job line with item R1 and a new retry job whose request is 'try again on R1', outcome 'passed'; (b) the Planner and Producer counts are unchanged (`resume_seed`, run/mod.rs:580-610; `resumable_job`, reading/retry.rs:299-312); (c) `report.landed == 1` and the lander recorded one landing, so it closes exactly once; (d) `read_resume(&R1)` is None afterwards (the mark is spent, as run/tests.rs:8995).",
+      "command": "cargo test -p athena-cli --test drain a_retry_interrupted_after_its_code_was_written_is_resumed_from_the_kept_candidate_by_the_next_drain",
+      "observes": "The next drain resumes the interrupted retry from its kept candidate with no new planner or producer call, and it lands once.",
+      "fails_without": "On base R1 is hidden by R2 (steward.rs:477-490), so no retry is made: the 'try again on R1' job assertion and the landing assertion fail. If `resume_seed` did not use the mark, the Producer count would rise.",
+      "seam": "Entry points: `drain::drain`, then `Athena::retry` (reading.rs:1361) with `resumable_job` (reading.rs:1426), then `go` dispatch with `resume_seed` (run/mod.rs:1223). The `invocations` counter is the script's own (exists, drain.rs:12160-12162). `interrupt_after_code` and `DiesAtChecks` are new test helpers added in plan step 3; the same pattern already works in core (run/tests.rs:8937-8996). The fake agent is the only double and holds no resume logic."
+    },
+    {
+      "criterion": 3,
+      "method": "A new test `a_restart_interrupted_job_is_retried_once_and_a_live_one_is_never_listed` in crates/athena-cli/tests/drain.rs plus steward.rs unit tests whose names start `interrupted_work_`. (i) After the drain of criterion 1 retries R1, call `steps.queue()` again: no item for R1; `retries_of(R1)` holds exactly one job beyond R2, so the drain made one retry. (ii) A dispatched retry R9 whose job lock is held (`athena.state.try_lock_job`, as drain.rs:7166-7170) is not listed and `steps.in_flight()` says 'still works on it' (drain.rs:7176-7184), even when a retry of R9 was closed. (iii) The same job with a registry entry for a live process is not listed (the `running` closure of `interrupted_work`, as steward.rs:3106). (iv) steward.rs units: a retry that is Rejected or Stale keeps its job hidden; a retry closed Dropped by a person lists it; `interrupted_work_keeps_a_job_hidden_when_the_ladder_closed_its_retry` (a retry closed `closed: deemed impossible after 3 reads` or `closed: superseded: ...`). (v) `leave_row` plus `steps.in_flight()` for R1 says 'retries it' before the drain and 'already retried' naming the new retry after. (vi) A job whose retry the ladder closed is not listed by `steps.queue()` and `steps.in_flight()` says the ladder closed its retry (the new arm).",
+      "command": "cargo test -p athena-cli -p athena-core -- a_restart_interrupted_job_is_retried_once_and_a_live_one_is_never_listed interrupted_work_",
+      "observes": "After the retry exists a second listing skips the job and exactly one retry exists; a job a live process or a held lock works on is never listed, whatever its retries; a stale retry still hides its job; a ladder-closed retry hides its job and the in-flight note says why. So the drain never retries one interrupted job twice.",
+      "fails_without": "If the fix dropped the 'already retried' test the second `queue()` would list R1 again and the retry-count assertion fails. If `worked_on` were ignored the locked job would be listed. If Stale were kept unrun the stale unit case would list the job. If the ladder exception were missing the ladder-closed case would list the job. The person-closed cases in (iv) fail on base as in criterion 1. The existing tests drain.rs:6989-6990 and 7148-7149 keep covering the plain case.",
+      "seam": "Entry points `steward::interrupted_work`, `steward::leftover_row_outcome`, `RealSteps::queue` and `RealSteps::in_flight` (drain.rs:5891). Fixtures that exist today: `try_lock_job` (drain.rs:7166-7170), `leave_row` (drain.rs:7057), `retries_of` (drain.rs:7046). The steward.rs unit helper `add_request_job` takes an outcome state and a reason, added in plan step 2. The only double is the fake agent script."
+    },
+    {
+      "criterion": 4,
+      "method": "Two parts. (1) The verifier reads `git diff -- crates/athena-core/src/steward.rs crates/athena-core/src/reading/retry.rs crates/athena-cli/src/drain.rs`. Non-test changes: `interrupted_work` and `leftover_row_outcome` in steward.rs (both ask `crate::reading::retries_by_job` and a private `ladder_closed_retries` that reads the two reason prefixes; the new `LeftoverRow::RetryClosedByLadder`); their doc comments (steward.rs:472-475, 680, 688-692) reworded to 'a retry that stands'; the `unrun` set of `retries_by_job` and `retry_follow_up` in reading/retry.rs; one new match arm in `RealSteps::in_flight` (drain.rs:5894-5908); and a 'Root cause' bullet in the drain.rs module docs beside lines 161-198. The bullet names the cause: the listing treated any request naming a job as a retry, including one closed without running, while `athena retry` and `athena status` did not, so the job was skipped by every drain; it adds that holds, pauses and `closed_by_other` are unchanged and pinned, and that the two user jobs' records were not read or edited. The change is not a doc change, because the listing assertions of criteria 1 and 3 fail without it. (2) The command replays the candidate shapes as tests in the `keep_at_it` module of tests/drain.rs (module at drain.rs:12023; `rejected_line` at 12075; `ScriptedLander` at 11708; `store_link` at 11731 and 12505; `rejected_twice` at 7577). S4 `hold_replay_waiting_line_passes_over_an_interrupted_retry_with_its_reason`: a line whose earlier job went through a lander that left an open pull request link (`NotLanded` of `ScriptedLander` stores `LinkState::Open`), plus an interrupted retry. Assert the drain's lines contain `plan <R> passed over:` naming the pull request number, no retry of R is made, R stays Dispatched, `status().next` has `waiting for the host to take pull request #<n>`. S5 `hold_replay_limit_line_closes_a_freed_interrupted_job_as_deemed_impossible`: `rejected_line(&athena, WORDS, 4)`, then an interrupted retry R1 of the fourth job and a later retry closed by a person, so base hides R1. Assert that after one drain R1 is `JobState::Closed(OutcomeState::Abandoned)` with a reason starting `closed: deemed impossible after 4 attempts`, that `interrupted_work` is empty, and that no extra verdict request was written (compare `asked(...)` counts). S6 `hold_replay_paused_line_passes_over_an_interrupted_retry`: `rejected_twice` gives a paused line; build the interrupted retry before the second rejection if `go` refuses on a paused line; assert the pass-over carries the pause text and nothing is retried. S7 `hold_replay_a_retry_closed_by_the_ladder_keeps_its_job_hidden`: R2 closed with `closed: deemed impossible after 3 reads`; assert R1 is not listed, stays Dispatched, and the in-flight note names the ladder. Ladder agreement `a_person_closing_the_newest_retry_leaves_the_interrupted_job_open_to_the_ladder_and_the_drain` (answer to finding 1): `rejected_line(&athena, WORDS, 2)`, interrupted retry R1, its retry R2 closed by a person; assert `interrupted_work` lists R1, `athena.stopped_lines(&records)` holds a line starting `request R1:`, and `athena.settle_lines(&[], &Quiet)` queues no retry and does not close R1 (`s.interrupted`, scope_guard.rs:1571), while a drain then resumes R1. Rule stated in advance: if a replay shows a shape silent (no pass-over note and no status line) the producer adds the missing note or status line and nothing else; a hold or pause is never overridden. Step 1 runs the same tests on the base tree before any code change and the producer reports which shapes reproduced.",
+      "command": "cargo test -p athena-cli --test drain -- keep_at_it::hold_replay_ keep_at_it::a_person_closing_the_newest_retry",
+      "observes": "The changed lines are the filter that excluded the jobs, in non-test code, and the 'Root cause' bullet names it. Holds and the pause keep their designed outcome with a visible reason. A person-closed retry leaves its job open to the ladder, status and the drain alike (they agree). The Limit line closes the freed job Abandoned with the stated reason and writes no separate verdict request. A ladder-closed retry keeps its job hidden.",
+      "fails_without": "S5 and the ladder-agreement test fail on base: R1 is hidden and stays Dispatched, `stopped_lines` has no line for it, and a separate Dropped 'try again on' verdict request exists. S4, S6 and S7 pass on base and after, which is the point: they pin that the fix does not override a hold, a pause or a ladder verdict and that the exclusion was the listing filter.",
+      "seam": "Production entry points `drain::drain`, `Athena::line_holds` (scope_guard.rs:1373), `Athena::settle_lines` (scope_guard.rs:1494), `Athena::stopped_lines` (scope_guard.rs:1643) and `Athena::status`. Fixtures exist today (read in the code): `rejected_line`, `rejected_twice`, `ScriptedLander`, `store_link`, `interrupt`, `retries_of`. The producer may need to widen the visibility of a helper in a sibling test module (`ScriptedLander` is in `line_hold`), a test-only change. Doubles: the fake agent script and the lander only; neither holds the hold or ladder logic."
+    },
+    {
+      "criterion": 5,
+      "method": "The verifier reads `git diff -- docs/decisions.md docs/decision-links.toml CHANGELOG.md`. docs/decisions.md gets one new entry appended after the last (next free number; the producer reads the tail, last known D214). It holds: the cause (two definitions of 'already retried'; the guard's rule at reading/retry.rs:241-245); the fix (one 'retry stands' test shared by the drain, `athena retry` and status; Stale stands because a stale retry ran); the table of which closes free a job and which keep it hidden (person's close frees; ladder verdicts and superseded keep hidden), with the reasons from the decision above including the refusal loop and `closed_by_other`/`wanted` applying only to a line with no open request; how a person stops the work (close the interrupted job itself); the consequence for the ladder (a freed interrupted job on a four-failure line is closed Abandoned as deemed impossible, scope_guard.rs:1568-1570, manage.rs:145-156); holds and pauses unchanged with the reason; the residual orphan shape (retry closed by the ladder, job left interrupted; asked as a User question); the rejected alternatives (Temporal or a workflow engine per docs/design/restart-tolerance.md; widening DRAINED_CHANNELS; a manual resume command; a drain-only predicate; options A and B of the round-3 finding); and a Provenance bullet citing this job and the request of 20 December, saying the cause was read from code and tests and not from a kill run, and that the two user jobs' records were not read. No existing entry is edited. docs/decision-links.toml gets `older = \"D194\"` with the new id as `newer` and `status = \"amended\"`, and one for D212 (`older = \"D212\"`, same status), in the style of docs/decision-links.toml:193-198 and 240-246; the producer also greps docs/decisions.md for the decision that set the guard's 'closed without running does not stand' rule (D202 lines 6211-6268 cites `retries_by_job`) and adds a link only if that decision states the rule. CHANGELOG.md gets one Unreleased entry naming job 20261220-154258-6zfy; it says the old entry at CHANGELOG.md:1260-1275 listed stale among retries that do not count and that a stale retry now counts, and that closing only a retry no longer stops its interrupted job.",
+      "command": "cargo test -p xtask",
+      "observes": "The entry, both links and the changelog line are present, nothing old is changed, and the xtask decision, link and boundary-word scans pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "The verifier reads the diff. docs/design/restart-tolerance.md (the table rows at lines 42-55 and the section 5 plan) gets a 'Built and proposed' list. Built: row 2 acting on leftover rows for an interrupted job (the listing agreeing with `athena retry` and status about which retries stand, and the ladder-verdict exception), and the pinned outcomes for held and paused lines. Proposed: rows 9, 10b and 11 (re-check debt, duplicate pull request, rebuild on a stale start) and automatic relaunch; row 8 as the doc states it. It also states that the cause was read from code and tests, and that no kill run was done: the tests cut history back (`interrupt`) or panic at the checks line (`DiesAtChecks`), and no process is killed. The status header 'Nothing here is built' (line 3) is reworded. The drain.rs module docs say the same under 'Root cause', and the 'in-flight table' bullet (drain.rs:178-184) now says 'a retry that stands'.",
+      "command": "git diff -- docs/design/restart-tolerance.md crates/athena-cli/src/drain.rs",
+      "observes": "Built versus proposed rows are stated, with the method by which the cause was found.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three Athena checks on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`; the command field is the test run, which includes every new test, and the other two are run alongside it. The status test is new in crates/athena-cli/tests/drain.rs (not retry.rs, because `leave_row` and the drain fixtures live there): `status_names_the_stage_and_reason_of_an_interrupted_retry_and_shows_it_retried_after_the_drain`. It uses the fixture of criterion 1 (R1 interrupted, R2 closed Dropped) and `leave_row(&athena, R1, Stage::Verifier)`. Before the drain, `athena.status()` has a `view.open` line for R1 with state 'interrupted' and `retried_as == None`, and a `next` line starting `athena retry R1` that contains 'interrupted at stage verifier' and 'its process is gone' (status.rs:1226-1233; unit test status.rs:2110-2127). After the drain, the line for R1 has `retried_as == Some(<new retry>)` and a `next` line containing `retried as <new retry> (landed)` and 'it landed; nothing is left to do' (status.rs:1213-1224; `retry_follow_up`, reading/retry.rs:290), and no line starts `athena retry R1`. A second test in crates/athena-core/src/reading.rs, `a_stale_retry_stands_for_an_interrupted_job_and_its_follow_up_names_athena_retry`, shows that `retry_follow_up` for a Stale retry names `athena retry <retry>` and that the guard refuses a second retry of an interrupted job with a stale retry. A test in tests/retry.rs shows that an interrupted job whose retry was closed Dropped is still offered `athena retry` by the guard and status, so the drain, guard and status agree.",
+      "command": "cargo test --locked",
+      "observes": "All three checks pass on the final tree. Status names the stage and the reason for an interrupted retry before the drain, and after it shows the retry and that it landed, with no `athena retry` hint.",
+      "fails_without": "The status assertions fail if the stage and reason text were dropped, or if the job stayed unretried after the drain (base: no retry exists, so `retried_as` stays None). The Stale unit test fails if `retry_follow_up` keeps the generic 'see `athena status`' for a stale retry. fmt and clippy fail on unformatted or warning-bearing code.",
+      "seam": "Entry points: `Athena::status` (status.rs:1244) with an in-flight row written by `InFlight::at(...).set` (exists, drain.rs:7057-7066), and `drain::drain`; `retry_follow_up` and `Athena::retry_request` for the unit test. No new seam; the reading.rs test helpers that build closed retries exist (tests at reading.rs:2840-2905)."
+    }
+  ],
+  "open_questions": [
+    "Host: What did the drains of 20 December print for the two interrupted jobs: a `plan <job> passed over:` line (which names a hold, a pause or a set-aside), or nothing? Only the user's drain output shows it. If a hold line was printed the cause was a held line, which this plan keeps as designed and pins (S4 to S6); if nothing was printed, the listing exclusion fixed here is the likely cause.",
+    "Host: For each of the two interrupted jobs, which request names it ('try again on <job>'), and how was that request closed (its state and the start of its reason: a person's own words, `closed: deemed impossible`, `closed: superseded`), or is it not closed? `athena status` shows it as 'retried as <job> (<state>)' when a retry stands. The answer says which shape the user saw: a person-closed retry is freed by this fix, a ladder-closed retry stays hidden (S7), a standing retry is not touched.",
+    "User: Should closing only a retry (not the interrupted job it retried) stop the drain from resuming that job? The plan says no: the interrupted job is still an open request in status and in the ladder, and a person stops the work by closing the interrupted job (`athena close <job> --why ...`). If you want a person's close of a retry to be a stop, the change is to add the person-close reasons to the set that keeps a job hidden, and then criterion 1's shape stays hidden.",
+    "User: When the ladder closes a retry as deemed impossible, should it also close the interrupted job that retry named? Today that job stays dispatched, hidden from the drain, with `athena retry <job>` offered by status (shape S7, pinned by a test, not changed here). Closing it would end the 'interrupted' display for that shape but is a larger change to the settle step.",
+    "User: Should an interrupted job on a line that waits for the host to take a pull request (the Waiting hold) be resumed anyway? The plan says no, because a second candidate would collide with the pull request the host may still take (scope_guard.rs:1361-1363); the reason stays visible in the drain output and in status. Resuming it would be a separate change to the ladder rule."
+  ],
+  "producer_section_sha256": "c8a4c1ff4d8c35bbb3d1d8de1fc7ed6de2f470193a2e877d878a34d8ec81634c"
+}

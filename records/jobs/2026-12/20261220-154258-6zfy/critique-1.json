@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261220-154258-6zfy",
+  "round": 1,
+  "at": "2026-12-20T20:51:31.757388219Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The ladder hold is ruled out as a cause on a false claim, and step 1 never replays it",
+      "evidence": "scope_guard.rs:1383-1399: the `fresh` test at 1391-1396 applies only in the RetryOwed branch. When `s.waiting > 0` the hold is HoldKind::Waiting, and when `s.hard >= GIVE_UP_ATTEMPTS` it is HoldKind::Limit ('every job asked is held, open or closed', scope_guard.rs:1364-1365). Neither checks the job's state. drain.rs:2517-2521 returns ItemEnd::Stopped from `held_reason` before any read, even for an interrupted item. So an interrupted retry on a line with an unmerged pull request or four failed attempts is listed, passed over on every drain, and stays dispatched. That matches 'the queue moved on to other work'. Both user jobs are retries on lines that already have attempts, and one is the merge-sweep line (D207/D208/D214). Step 1 falls back only to the paused-line shape. Fix: In step 1, replay every candidate shape on the base tree before changing code: (a) an interrupted retry with a later retry closed unrun; (b) an interrupted retry on a line with an unmerged pull request (Waiting hold); (c) the same on a line with four failed attempts (Limit hold); (d) a paused line. Say in advance what the fix is for each shape that reproduces. For example, a Waiting or Limit hold must not leave an interrupted job dispatched forever: resume it, or close it with a stated reason. Also ask the user for the drain report notes of the 20 December drains ('is held', 'paused', or nothing listed). Those notes tell the shapes apart without reading records/. Correct the false claim in the approach and in the dependents list.",
+      "location": "Plan approach ('I ruled out candidate (c)… `line_holds` never holds an interrupted job (scope_guard.rs:1391-1396)'); Step 1; Risks bullet 1",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The change makes the ladder's settle step close interrupted jobs as deemed impossible, a new close the plan denies and no test covers",
+      "evidence": "scope_guard.rs:1219-1225 builds `open` from `queued_work` plus `interrupted_work`. `wanted` (scope_guard.rs:1470) treats a non-empty `open` as wanted. When `s.hard >= GIVE_UP_ATTEMPTS`, `settle_line` closes every id in `s.open` (scope_guard.rs:1568-1570). The `!s.interrupted` guard at 1571 covers only the 2-3 attempt branch. After the fix, an interrupted job whose only retry closed unrun joins `open`, so a four-failure line now closes it. Today it stays dispatched. The ladder test at tests/drain.rs:12247 asserts `interrupted_work` is empty after a give-up, which touches this path, but the plan does not name it. Fix: Correct the dependents entry. Decide whether closing such a job as deemed impossible is intended and record that in the decision. Add a test, in tests/drain.rs next to the ladder tests at 12118-12247, with a four-failure line holding an interrupted job whose retry closed unrun. Assert the intended outcome (closed with the 'deemed impossible' reason, or left alone).",
+      "location": "Dependents: 'the keep-at-it ladder's view of which lines have open work … So no new hold or close is made'",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "`retries_by_job` counts a stale retry as not standing. The drain itself closes retries as stale, so the fix opens a path where one interrupted job is retried twice",
+      "evidence": "reading/retry.rs:253-262 treats Closed(Stale) as unrun. A stale job did run: it was verified and then went stale (drain.rs:2141, 2584-2587 carry it once and then end the item). So with the fix, the drain retries interrupted J0 as R1. R1 is verified, goes stale twice and closes stale. The next drain lists J0 again and makes a second retry of J0 from J0, ignoring R1's kept candidate, and this can repeat on every drain. The risk text says such closes come only from a person or the ladder, which is false. The criterion 3 test covers 'closed rejected' and 'closed dropped' only. Fix: Either drop Stale from what the drain's listing treats as unrun (a stale retry stands: carry R1 rather than re-retrying J0), or show that re-listing J0 is the right outcome. Either way, add a stale-retry case to the criterion 3 tests and correct the risk text. If the listing and `retries_by_job` end up differing on Stale, explain why in the decision, since one shared definition is the plan's main argument.",
+      "location": "Decision 1 / Risks bullet 2 ('A retry closed unrun is a closed record that a person or the ladder made'); Criterion 3 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The close function is cited at the wrong line",
+      "evidence": "crates/athena-core/src/manage.rs:74 `close` and :82 `close_with`. Closing yields state 'abandoned' (steward.rs:3084), which is in the unrun set. Fix: Cite manage.rs:74/82. State that the closed-unrun retry is made with `athena.close(R2, why, ui)` and ends 'abandoned'.",
+      "location": "Step 3; Criterion 1 demonstration ('manage.rs close_with:182')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'code written' cut relies on a helper from another test file and does not say how the resume mark gets written",
+      "evidence": "`interrupted` lives in crates/athena-cli/tests/retry.rs:493 and is not reachable from tests/drain.rs. Cutting history back may not leave the `read_resume` mark that `retry_request` and `go` need (reading.rs:1426-1427). Fix: Name the exact helper to add in tests/drain.rs: a verifier-killing script after the candidate and resume mark are written. Before relying on (b) and (d), assert that `read_resume(R1)` is Some once the cut is made.",
+      "location": "Criterion 2 demonstration, test seam",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A test that reads `interrupted_work` is not listed",
+      "evidence": "tests/drain.rs:12247 (`assert!(interrupted_work(&end, &|_| false).is_empty())` after a ladder give-up) and tests/retry.rs:1164 read the changed listing. Only retry.rs:1138 is named. Fix: Add tests/drain.rs:12247 to the dependents list with the ladder entry, and tests/retry.rs:1164 with the retry-guard entry.",
+      "location": "Dependents list",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan's diagnosis is real. `interrupted_work` (steward.rs:477-489) and `leftover_row_outcome` (steward.rs:708-721) hide a job when any later 'try again on <job>' request exists. `retries_by_job` (reading/retry.rs:246-268), used by the `athena retry` guard (reading.rs:1394-1406) and by status, ignores retries that closed unrun. Routing the listing through `retries_by_job` is a reasonable one-definition fix. Nobody can read the records, though, and the plan rules out the other candidate causes on a false claim. It says `line_holds` never holds an interrupted job, but scope_guard.rs:1383-1390 holds any job, open or closed, on a line with work waiting for the host or with four failed attempts. The drain then passes the item over (drain.rs:2517-2521), and the job stays 'interrupted'. That fits both of the user's jobs, which are retries on lines that already have attempts, and one is on the merge-sweep line. Step 1's fallback tests only the paused-line shape. The dependents analysis of the ladder is also wrong. With four failed attempts, the settle step closes every job in `open` (scope_guard.rs:1568-1570), and `open` is built from `interrupted_work` (scope_guard.rs:1219-1225). So the change makes the ladder close interrupted jobs that it skips today. Finally, `retries_by_job` counts a stale retry as unrun, and the drain itself closes retries as stale. After the change, an interrupted job whose drain-made retry went stale is listed and retried a second time, which works against criterion 3. These problems can be fixed by revising the plan, so the verdict is revise."
+}

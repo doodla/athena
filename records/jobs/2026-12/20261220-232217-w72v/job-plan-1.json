@@ -1,0 +1,274 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261220-232217-w72v",
+  "round": 1,
+  "at": "2026-12-20T23:32:13.280258456Z",
+  "invocation_seq": 3,
+  "approach": "Round 1 findings 1 and 2 (criterion 6 had no fails_without and no seam) are answered in demonstration 6, which now sets both. Everything else is unchanged from round 1 and was re-read for this revision, with the new facts noted below.\n\nThe producer snapshot has no records/, so the diagnosis is read from code plus the state quoted in the brief and the earlier verification. D215 says so, and no recorded fact is claimed.\n\nThe one step that skips a dispatched, unworked, drained-channel job is the drain's hold of a line that waits for the host. `queue()` lists the job (drain.rs:5576-5583, `interrupted_work` steward.rs:476). `prepare` then asks `Steps::held` for every item (drain.rs:2893-2900), and `attempts` asks again at the top of its loop (drain.rs:2517-2521). `RealSteps::held` (drain.rs:5455) calls `Athena::line_holds` (scope_guard.rs:1373). That function holds EVERY job asked when the line has an unlanded pull request and at least 2 attempts that did not land (scope_guard.rs:1383-1387, HOLD_ATTEMPTS = 2 at 89). Waiting is tested before Limit (1386-1388), so a line with rejected or failed attempts plus one open pull request is also Waiting, however many hard failures it has. Only RetryOwed exempts an interrupted job (1391-1397). `settle_line` returns at `s.waiting > 0` (1540), so nothing retries or closes the line. The job therefore stays interrupted for as long as the pull request stays open.\n\nLiveness, the retried set, the channel filter and the plan order are ruled out by reading: `worked_on` is the registry or a held flock (status.rs:1107-1121, state.rs:178-189), `queue()` reaps the registry first (drain.rs:5575), and the plan only reorders (drain.rs:3060-3083).\n\nThe fix is one filter in `RealSteps::held`. It drops a hold whose kind is `HoldKind::Waiting` when `steward::leftover_row_outcome(&records, &job, &|j| self.athena.worked_on(j)) == LeftoverRow::Retry`. That outcome is `Retry` exactly when `interrupted_work` lists the job (steward.rs:688-693, 723). Limit and RetryOwed holds, queued jobs, live jobs and already-retried jobs are unchanged. No other non-test file changes. steward.rs, scope_guard.rs, reading.rs and reading/retry.rs stay untouched: the brief lists steward.rs and retry.rs as deliverables, but criterion 2 allows them only if the diagnosis names them, and it does not.\n\nTwo replay tests rebuild the two reported shapes on real records through the drain's own `RealSteps::queue`, `RealSteps::held` and `drain::drain`, using the existing `ScriptedLander` and fake agent. The tests assert that `Athena::line_holds` still gives a Waiting hold for the interrupted job (the base hold), and that `RealSteps::held` no longer does.\n\nNew facts from this re-read, now in the plan:\n- After the resumed retry is made, the original is AlreadyRetried (steward.rs:708-721). A later loop-top check at drain.rs:2517 therefore holds it again if the line still waits. That is correct: one resume, never two.\n- A Limit line is closed by settle (scope_guard.rs:1543-1570), not skipped.",
+  "decisions": [
+    {
+      "choice": "Name the drain's hold of a waiting line (`Steps::held` at drain.rs:2893 and 2517, `RealSteps::held` at 5455, `Athena::line_holds` Waiting arm at scope_guard.rs:1386) as the single skipping step. D215 states that this is read from code, the brief and the earlier verification, not from records.",
+      "reason": "The snapshot has no records/ (system facts). The code shows exactly one place where an interrupted drained-channel job that passed the liveness and retried-set tests is dropped silently and permanently: a Waiting hold covers every job asked (scope_guard.rs:1362-1363, 1386-1387). The two reported lines fit it. The verifier saw rejected and failed lines, and Waiting wins over Limit when any pull request is open (1386-1388). Both jobs were dispatched with no outcome, channel cli, and no request names them (the brief). Candidates ruled out by reading: (1) worked_on is a registry entry or a held flock (status.rs:1107-1121, state.rs:178-189); a flock dies with its process, and `queue()` reaps dead registry entries before listing (drain.rs:5575). (2) The retried set comes only from requests 'try again on <job>' (steward.rs:477-482, retry.rs:201), and none names either job. (3) DRAINED_CHANNELS = steward, cli (steward.rs:342) admits cli. (4) The plan order and caps only reorder or demote (drain.rs:3060-3083); only the hold removes an item from `entries` (3043-3048) and `attempts` (2517).",
+      "rejected": [
+        {
+          "option": "Change retries_by_job or retried_job for closed or stale retries (the first candidate)",
+          "why": "The brief drops it: the verifier found it does not apply to these jobs and no request names either job."
+        },
+        {
+          "option": "Change the worked_on liveness (registry or job lock)",
+          "why": "flock is released when its process dies and reap() drops dead registry groups (drain.rs:5575); nothing in code keeps a lock across a reboot."
+        },
+        {
+          "option": "Exempt interrupted jobs inside Athena::line_holds (scope_guard.rs:1386)",
+          "why": "It is where the rule starts, but scope_guard.rs is not a deliverable and criterion 2 confines the non-test diff to steward.rs and/or drain.rs. `line_holds` has one non-test caller, drain.rs:5460, so the filter in `RealSteps::held` has the same effect. D215 names scope_guard.rs:1386 as the origin and proposes moving the exemption there as a follow-up."
+        },
+        {
+          "option": "Exempt interrupted jobs from every hold kind, Limit included",
+          "why": "A Limit line (4 hard attempts, none waiting) must start no fifth attempt (scope_guard.rs:1364-1365); settle closes its open requests, interrupted ones included, as deemed impossible (1543-1570). Exempting it would start a fifth attempt."
+        }
+      ]
+    },
+    {
+      "choice": "In `RealSteps::held`, drop a hold only when `hold.kind == HoldKind::Waiting` and `leftover_row_outcome(&records, &job, &|j| self.athena.worked_on(j)) == LeftoverRow::Retry`. Input forms (LeftoverRow x HoldKind) and the test for each: Retry+Waiting is dropped (the two replay tests). Live+Waiting is kept (live-lock test). AlreadyRetried+Waiting is kept (resumed-once test). NotInterrupted+Waiting, a queued item, is kept (existing line_hold tests at tests/drain.rs:11799, 12744, 12783). OtherChannel+Waiting is kept, so cannot reach the filter because `interrupted_work` never lists it; covered by `drain_lists_and_retries_an_interrupted_job_and_leaves_one_on_another_channel_alone` (tests/drain.rs:6951). NoRecord is kept: `line_holds` skips a job with no request record (scope_guard.rs:1377-1379). Retry+Limit is kept (Limit test). RetryOwed is never produced for an interrupted job (scope_guard.rs:1391-1397).",
+      "reason": "`leftover_row_outcome` is documented to return Retry exactly when `interrupted_work` lists the job (steward.rs:688-693), so the exemption cannot disagree with the listing, and the filter adds no second copy of the tests. An interrupted job is an attempt already begun, not a new retry, so resuming it does not break D212 (3) ('never retried or closed while the host may take a pull request'), which concerns new attempts. D215 records 'Amends D212 in prose only' with an `amended` link. No refusal, stem, stop-list or reading-check rule changes. crates/athena-core/tests/refusal_corpus.rs has no case on holds or interrupted jobs (a search for line_holds, interrupted, Waiting, HoldKind and leftover found none), so no corpus case maps to this rule and none is added. The forms are covered by the drain tests above.",
+      "rejected": [
+        {
+          "option": "Filter in `Drain::prepare` and `Drain::held_reason` separately",
+          "why": "Two sites for one rule. Both call `Steps::held` (drain.rs:2896, 2641), so one change in `RealSteps::held` covers prepare, attempts and the parallel path."
+        },
+        {
+          "option": "Drop the Waiting hold for every dispatched job without `leftover_row_outcome`",
+          "why": "It would resume a job that a live process works on, or one that a later request already retries."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed step `RealSteps::held` and what reads it next, one line per exit. (success, no hold) `line_holds` returns nothing: no entry, and the item runs as before. (error) records fail to load: empty list (drain.rs:5456-5458), unchanged; the next `queue()` reads records itself (5541). (hold Waiting, job Retry) the hold is dropped, so `prepare` keeps the item in `entries` (3043-3048); `attempts` passes the check at 2517 and calls `run_job` with `ReadOf::Retry` (2528-2537), which makes a new job 'try again on <job>'; the original stays dispatched but the next `queue()`, `dead_drain_notice` (4746) and `in_flight` (5891) read it as AlreadyRetried (steward.rs:708-721). (hold Waiting, job Live, AlreadyRetried, NotInterrupted, OtherChannel or NoRecord) unchanged: the hold stays and the item is passed over as on base. (hold Limit) unchanged: held, and `settle` at drain.rs:3893 closes the line's open requests (scope_guard.rs:1543-1570). (hold RetryOwed) never produced for an interrupted job (scope_guard.rs:1391-1397), unchanged. (fail or rejected after the resume) the loop returns to 2517 with `item.job` now AlreadyRetried, so a Waiting hold that still stands ends the item as `ItemEnd::Stopped` (2517-2520), with no second resume; the failed attempt counts on the line (scope_guard.rs:743-753). (interrupt, the resumed run killed) the new retry job is dispatched on the same line (its request links to the original), `interrupted_work` lists it (steward.rs:487-496), and the same filter resumes it; the original is AlreadyRetried. (stop requested or budget) `attempts` returns before the hold is asked (drain.rs:2504) or after the run (2538-2542), unchanged.",
+      "reason": "The brief requires every exit of a changed stage. `held` has no other exit. The table is in `choice`, one line per exit.",
+      "rejected": []
+    },
+    {
+      "choice": "Demonstrate criterion 6 by the three whole commands Athena runs (`cargo test --locked`, `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`). The replay and safety tests are what make `cargo test` fail without the fix, and the existing held-line tests are what make it fail if the filter is too wide. Each exits non-zero when its part is missing.",
+      "reason": "Answers round-1 findings 1 and 2. The criterion is a behavior criterion, so the demonstration names a seam and what fails without it. The seam is the drain's production path under `cargo test`, not a double of the logic: `drain::drain` and `RealSteps` over real records, with only the landing answer and the agent scripted.",
+      "rejected": [
+        {
+          "option": "Demonstrate criterion 6 with `cargo test -p athena-cli --test drain line_hold::` alone",
+          "why": "It would not show that fmt and clippy pass or that the rest of the workspace (xtask policy tests, decision-links checks, other crates calling `interrupted_work`) stays green."
+        },
+        {
+          "option": "Ask the verifier to run the base tree with `git stash`",
+          "why": "`git stash` is not among the verifier's commands (git status, diff, log, show). Criterion 4 is instead shown by a base-hold assertion in each test and by a producer run with the filter removed."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "`RealSteps::held` (about line 5455): after `line_holds`, drop a hold whose kind is `HoldKind::Waiting` when `steward::leftover_row_outcome(&records, &job, &|j| self.athena.worked_on(j))` is `LeftoverRow::Retry`. Add the `athena_core::scope_guard::HoldKind` import (`steward::LeftoverRow` is already used at 5877). Update the doc comment of `held` and the module notes near 161-209 to say that an interrupted job is not held by a waiting line. No other non-test change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "In `mod line_hold` (11678): add the `killing_over` and `ScriptedLander::answer_next` helpers and a fixture helper for a waiting line with an interrupted job. Add the two replay tests (criterion 3) and the three safety tests (live lock, resumed once, Limit line).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append entry D215 after D214 (no existing entry edited): the diagnosis for both jobs, the single step, the ruled-out causes, 'read from code, the brief and the earlier verification (no records/ in the snapshot)', 'Amends D212 in prose only', Alternatives, Tradeoff, Reversal cost and a Provenance bullet. The origin at scope_guard.rs:1386 and the follow-up of moving the exemption there are named. No other supersession phrase appears.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add one [[link]] with older = \"D212\", newer = \"D215\", status = \"amended\", with a comment in the style of the neighbouring links.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an entry at the top of `### Fixed` under `## [Unreleased]` (line 65): cause, fix, the reported jobs 20261219-085152-gm3f and 20261219-220436-8t5d, limits, test names, and 'D215 records it'.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/restart-tolerance.md",
+      "action": "modify",
+      "purpose": "Append section 10 after the last bullet (line 154): row 7c (an interrupted job on a line waiting for the host) is built; rows 9, 10b and 11 are not built; the cause was read from code, with no kill run and no records.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read tests/drain.rs `mod line_hold` (11678-12250: `ScriptedLander`, `numbered`, `Lines`, `WORDS`), `interrupt` and `killing_producer` (6923-6948), `retries_of` (7046), the live-lock test (7153-7217) and the Limit fixture at 12118-12200, and `RealSteps::held` and `queue` (drain.rs:5455, 5541). In `mod line_hold` add the helpers: `killing_over(inner: Script, kill: Arc<AtomicBool>) -> Script` (producer outcome `Killed` while the flag is set, as `killing_producer` does), `ScriptedLander::answer_next(&self, landed: bool)`, and a fixture helper that builds a waiting line by `drain::drain` over `ScriptedLander` and returns the ids.",
+    "Write the two replay tests, with the assertions listed under demonstration 3. Replay 1: a line with a rejected attempt (`phased(rejecting, default)`) and a verified job whose pull request stays open, then `queue_retry` of the rejected job, `interrupt` it, and kill off the flag. Replay 2: two verified jobs with open pull requests, then a later cli request (`athena.queue(WORDS)`) with the same words, made and interrupted. Assert `line_holds` gives Waiting for the interrupted job. Run both on the unchanged tree and confirm they fail at the `held` or producer assertion. If one does not fail, change its fixture until it does, or report which exit the job took; do not guess a cause.",
+    "Make the fix in drain.rs `RealSteps::held`: after `line_holds`, filter out `(job, hold)` when `hold.kind == HoldKind::Waiting` and `steward::leftover_row_outcome(&records, &job, &|j| self.athena.worked_on(j)) == LeftoverRow::Retry`, and keep the pull-request note for the rest. Add the `HoldKind` import, update the doc comment and the module notes, and touch no other non-test file.",
+    "Add the three safety tests (live lock through `athena.state.try_lock_job`, resumed once with a second queue and a second drain, Limit line held and closed) and run `cargo test -p athena-cli --test drain line_hold::`; all five new tests pass.",
+    "Append D215 to docs/decisions.md (title, Status, Case, Decision with the exit table, Alternatives, Tradeoff, Reversal cost, Provenance bullet: request 'try again on 20261220-154258-6zfy', what was read, what was run, that records of the two jobs were not read), with only 'Amends D212' as a supersession phrase, and add the matching `amended` [[link]] to docs/decision-links.toml. Add the CHANGELOG `### Fixed` entry under `## [Unreleased]`, and append section 10 to docs/design/restart-tolerance.md after line 154.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, and fix what they report. Then remove the filter once, run `cargo test -p athena-cli --test drain line_hold::` and confirm both replay tests and the live-lock expectation fail, restore the filter, and rerun it. Put the base-tree and filter-removed results in the final report."
+  ],
+  "risks": [
+    {
+      "risk": "The Waiting hold is not what skipped the two real jobs, because their records were not read and the diagnosis is from code. The replay then proves a real skip path but not the reported one.",
+      "mitigation": "D215, the CHANGELOG and restart-tolerance.md all say the cause was read from code and the brief, not from records or a kill run. The Host question names the one record fact that would confirm or refute it. The Limit test shows the other hold kind closes a job and does not leave it interrupted. The ruled-out causes are listed with file:line."
+    },
+    {
+      "risk": "Resuming an interrupted job while its line waits for the host may duplicate work the host is about to take.",
+      "mitigation": "The resume goes through `athena retry`, which seeds from a kept candidate (`resume_seed`); `land_pr` is re-entrant and checks the merged content, and an accepted attempt makes the line done (scope_guard.rs:1383). The replay and resumed-once tests assert one producer run and no second resume. D215 records the tradeoff."
+    },
+    {
+      "risk": "A fixture does not group into one line, or its hold is not Waiting, so a replay test passes on base.",
+      "mitigation": "Each replay test asserts, with the unchanged `Athena::line_holds`, that the interrupted job's hold is `HoldKind::Waiting` before it asserts anything about `RealSteps::held`. The producer runs both tests on the base tree before the fix. If a test passes there, it rebuilds the fixture, or reports which exit the job took instead of guessing a cause."
+    },
+    {
+      "risk": "Existing tests assert that an interrupted job on a waiting line is held.",
+      "mitigation": "A search of tests/drain.rs found no test that combines `interrupt` with a pr-link line; the interrupt tests (6951, 7005, 7092, 7153) use no pull request, and the held-line tests (11799, 12744, 12783) use queued items only. The producer runs the whole `cargo test -p athena-cli --test drain` and fixes any hit by reading it, not by weakening it."
+    },
+    {
+      "risk": "The filter exempts only the first resume. A resumed attempt that fails leaves the original AlreadyRetried, so a still-standing Waiting hold ends the item (drain.rs:2517-2520).",
+      "mitigation": "This is the intended reading of D212 (3): a second attempt on a waiting line is a new attempt and stays held. It is recorded in D215 and the CHANGELOG as a limit and covered by the resumed-once test (held again, no second producer run)."
+    },
+    {
+      "risk": "`worked_on` could see a dead registry entry that has not been reaped, and so treat the job as Live and keep the hold.",
+      "mitigation": "`queue()` reaps the registry before it lists (drain.rs:5575), and `prepare` and `attempts` run after it in the same pass, so `held` sees the same liveness as the listing. A leftover dead entry is covered by the existing test at tests/drain.rs:7005."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "RealSteps::held drops a Waiting hold for an interrupted, unworked job (drain.rs:5455)",
+      "dependent": "crates/athena-cli/src/drain.rs: `Drain::prepare` (2893-2900) and `Drain::held_reason` (2639-2645, used at 2518 and 2630) call `Steps::held` for every item",
+      "kind": "code",
+      "test": "The new `line_hold` replay tests (criterion 3), and the existing held-line tests at tests/drain.rs:11799, 12744 and 12783, which keep a queued item on a waiting line held. Run `cargo test -p athena-cli --test drain line_hold::`.",
+      "reason": null
+    },
+    {
+      "name": "RealSteps::held on the [parallel] max_concurrency path",
+      "dependent": "crates/athena-cli/src/drain.rs: the parallel path, `run_parallel` (drain.rs:3633) from `drain_concurrent` (3823), which reaches the same `attempts` and `held_reason`",
+      "kind": "code",
+      "test": "`cargo test -p athena-cli --test drain` runs the existing concurrent-drain tests. The change is in `held`, not in the loop, so every worker sees the same filter. The replay tests run the sequential `drain::drain`.",
+      "reason": null
+    },
+    {
+      "name": "Steps::held trait method",
+      "dependent": "crates/athena-cli/src/drain.rs: the default `Steps::held` (drain.rs:970, empty list) and the unit-test fake override (7741)",
+      "kind": "code",
+      "test": null,
+      "reason": "Neither implementation is edited and the trait signature is unchanged; the fake returns its own scripted holds, so it does not reach the filter."
+    },
+    {
+      "name": "The hold and ladder derived from records (HoldKind::Waiting, Limit, RetryOwed)",
+      "dependent": "crates/athena-core/src/scope_guard.rs: `line_holds` (1373), `settle_line` (1539-1585), `stopped_lines` (1643-1648), `wanted` (1460-1467) and its unit tests (2380-2764)",
+      "kind": "code",
+      "test": null,
+      "reason": "None is edited. `line_holds` still returns the Waiting hold and only the drain's consumer filters it. `settle_line` still returns at `s.waiting > 0` (1540), so no retry is queued and nothing is closed for a waiting line, as D212 (3) says. `athena status` (`stopped_lines`) still lists the line as waiting. The Limit test shows settle still closes a Limit line."
+    },
+    {
+      "name": "The interrupted listing and the leftover-row outcome",
+      "dependent": "crates/athena-core/src/steward.rs `interrupted_work` (476) and `leftover_row_outcome` (693), called from drain.rs:4746 (`dead_drain_notice`), 5577 (`queue`), 5891 (`in_flight`) and scope_guard.rs:1221 (`stages`), with tests at steward.rs:3043, tests/drain.rs:7153 and 12247",
+      "kind": "code",
+      "test": "The fix only calls `leftover_row_outcome`; neither function is edited, so 'Retry iff interrupted_work lists it' (steward.rs:688-693) holds as before. Run `cargo test -p athena-core steward::` and `cargo test -p athena-cli --test drain a_dispatched_job_whose_lock_a_live_process_holds_is_not_listed_or_retried`.",
+      "reason": null
+    },
+    {
+      "name": "Retry semantics that give the AlreadyRetried exit and the resume of an interrupted job",
+      "dependent": "crates/athena-core/src/reading/retry.rs `retried_job` (201) and `retries_by_job` (246), and crates/athena-core/src/reading.rs `retry_request` (1380-1438) and `Athena::queue_retry` (1371)",
+      "kind": "code",
+      "test": "Not changed (criterion 2). `retried_job` is the reason a resumed job is not resumed twice; the resumed-once test in criterion 5 covers it. `retry_request` has no hold guard (only a pause guard, reading.rs:1386), so the drain's resume of a job on a waiting line goes through. `cargo test -p athena-core reading::` and `cargo test -p athena-cli --test retry`.",
+      "reason": null
+    },
+    {
+      "name": "The rule that verified work waiting for the host is never retried or closed",
+      "dependent": "docs/decisions.md D212 (3) and D127, docs/design/restart-tolerance.md row 7a, and the decision-links check (crates/athena-core/src/run/checks.rs:27-46, 689)",
+      "kind": "rule",
+      "test": "`cargo test --locked` (the decision-links and decisions checks). D212 (3) is kept for new attempts: D215 says an interrupted job is an attempt already begun and records 'Amends D212 in prose only' with one `amended` [[link]] older D212, newer D215. No [[governs]] table in docs/decision-links.toml names drain.rs or steward.rs (only D08 at line 259 does, for other files).",
+      "reason": null
+    },
+    {
+      "name": "The sweep that lands verified jobs on a held line",
+      "dependent": "crates/athena-cli/src/drain.rs `sweep_unmerged` (2341) and crates/athena-core/src/steward.rs `landable_work` (645): the landing of a held line's verified jobs",
+      "kind": "code",
+      "test": null,
+      "reason": "Unaffected: it reads verified jobs and their links, never `Steps::held`. Existing tests `a_held_line_gets_one_landing_and_a_note_for_each_other_job` (tests/drain.rs:12744) and `a_held_line_whose_retry_ended_waiting_is_landed_by_the_next_drain` (12783) keep it covered."
+    },
+    {
+      "name": "Prompt-set byte budgets and configuration",
+      "dependent": "crates/athena-context budgets and docs/system-facts.md (test `system_facts_budgets_match_computed`, crates/athena-cli/tests/budgets.rs); config keys of athena.toml such as `[parallel] max_concurrency`",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No prompt, brief or always-loaded document is edited, so no budget changes. `held` takes no configuration key and the plan edits none (criterion 8), so the live value of `[parallel] max_concurrency` is not read or changed."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the added entry and check that the hunks are additions only.",
+      "command": "git diff docs/decisions.md docs/decision-links.toml",
+      "observes": "One new entry after D214 (D215) whose title names the skipped step and which ends with a Provenance bullet. For 20261219-085152-gm3f (merge-sweep retry, dispatched 2026-12-20T02:40Z) and 20261219-220436-8t5d (later-similar-task retry, dispatched 2026-12-20T14:23Z) it gives: dispatched, no outcome, channel cli, no request names it (brief and earlier verification); the line hold that applied (Waiting, derived from code at scope_guard.rs:1383-1387, and why a rejected or failed line with an open pull request is still Waiting); liveness (no registry process or held lock after a reboot, from state.rs:178-189 and drain.rs:5575). It names the single step and says it was read from code, the brief and the earlier verification, because the snapshot has no records/. The only supersession phrase is 'Amends D212', and decision-links.toml gains one matching [[link]] older = D212, newer = D215, status = amended (the check at crates/athena-core/src/run/checks.rs:27-46 needs both).",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Check the stat, then read the hunk of crates/athena-cli/src/drain.rs.",
+      "command": "git diff --stat",
+      "observes": "The only non-test source change is crates/athena-cli/src/drain.rs: the filter in `RealSteps::held`, its doc comment and its import. crates/athena-core/src/steward.rs, scope_guard.rs, reading.rs and reading/retry.rs do not appear (`retries_by_job`, closed-retry and stale-retry counting are untouched). The other paths are crates/athena-cli/tests/drain.rs, docs/decisions.md, docs/decision-links.toml, CHANGELOG.md and docs/design/restart-tolerance.md.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Run the two replay tests in `mod line_hold`: `a_retry_of_a_rejected_attempt_interrupted_on_a_line_waiting_for_the_host_is_resumed_once` (shape of 20261219-085152-gm3f: the line holds a rejected attempt and a verified job whose pull request is open, and a retry of the rejected attempt was dispatched and cut off) and `a_later_similar_request_interrupted_on_a_line_waiting_for_the_host_is_resumed_once` (shape of 20261219-220436-8t5d: two verified jobs with open pull requests, and a later cli request with the same words dispatched and cut off). Each builds its line with `drain::drain` over `ScriptedLander` (open pr-links, so `unlanded_jobs` counts them), makes the interrupted job with `athena.queue` (channel cli) or `athena.queue_retry` plus `interrupt` over a killing script, then asserts: (a) `steps.queue()` lists the job with `interrupted: true`; (b) `athena.line_holds` for it is `HoldKind::Waiting` (the unchanged base hold); (c) `steps.held(&[job])` is empty; (d) after `drain::drain`, the producer ran once more, `report.jobs` has one line whose item is the interrupted job and whose job is a new one, `retries_of(&records, job)` has exactly that retry (request 'try again on <job>'), and the report does not pass the item over; (e) the scripted landing answer for the resumed job is landed, so `report.landed == 1` and the line's hold lifts.",
+      "command": "cargo test -p athena-cli --test drain line_hold::",
+      "observes": "Both tests pass on the final tree. (b) shows the fixture really is the Waiting state that base `held` returned; (c) and (d) show the old outcome, job left interrupted and passed over with 'nothing is retried or closed', is gone.",
+      "fails_without": "Without the `RealSteps::held` filter, `held(&[job])` returns one entry ('nothing is retried or closed while the host may still take those pull requests'), `prepare` refuses the item, `attempts` returns `ItemEnd::Stopped` at drain.rs:2517-2520, and the producer count does not rise. Assertions (c), (d) and (e) fail; (a) and (b) still pass. If a fixture does not give Waiting on base, (b) fails first and the producer changes the fixture.",
+      "seam": "Production entry points `RealSteps::queue` (drain.rs:5541), `RealSteps::held` (5455) and `drain::drain` (3802), built as `RealSteps { athena, ui, page, lander }` exactly as the existing line_hold tests do (tests/drain.rs:11810). Fixtures: `ScriptedLander` (tests/drain.rs:11690) is injected through `RealSteps.lander`; it answers the landing and writes the pr-link, and the hold is derived by production code. The fake agent comes from `fx.athena(numbered(...))`. `interrupt` (6937), `queue_steward_request` (3208), `rejecting_verdict` (6351), `phased` (6371) and `retries_of` (7046) exist today. Step 1 adds `killing_over(inner, kill)` (the body of `killing_producer` at 6923 over any script) and `ScriptedLander::answer_next(bool)` in `mod line_hold`. The retry and the interrupt are made by production `Athena::queue_retry` (reading.rs:1371) and `Athena::go`."
+    },
+    {
+      "criterion": 4,
+      "method": "Run on the final tree (pass). Then read the assertions of both replay tests and `git diff crates/athena-cli/src/drain.rs`. The only production hunk is the filter, and each test asserts the negation of the base outcome. `git stash` and a checkout of base are not in the verifier's command list, so the proof that each test fails on base is structural. Assertion (b) reads the unchanged `Athena::line_holds` and shows the Waiting hold base returned; assertions (c) and (d) name what the filter changes. The producer also runs both tests once on the base tree before the fix, and once with the one-line filter removed, and reports both results in its report.",
+      "command": "cargo test -p athena-cli --test drain line_hold::",
+      "observes": "Each test has an assertion that base cannot meet: `held(&[job])` empty, producer runs +1, a retry exists, and the job is not left passed-over. The diff shows no other non-test change that could make them pass.",
+      "fails_without": "On base the Waiting hold in `RealSteps::held` stays, so each replay test fails at (c), (d) or (e): the job is held, no producer runs and no retry exists. A test that passed on base would not replay the skip, and step 2 forbids keeping one.",
+      "seam": "Same as criterion 3: production `RealSteps::held`, `RealSteps::queue` and `drain::drain` over real records, with `ScriptedLander` and the fake agent injected. The seam exists today; the helpers named in criterion 3 are added by step 1."
+    },
+    {
+      "criterion": 5,
+      "method": "Run three tests in `mod line_hold` on the same waiting-line fixture. `a_job_a_live_process_works_on_is_not_listed_or_resumed_on_a_waiting_line`: the test holds the job's lock with `athena.state.try_lock_job` (the call used at tests/drain.rs:7166, a real flock that `Athena::worked_on` reads at status.rs:1116 via state.rs:178). It asserts `steps.queue()` lists no interrupted item, `steps.held(&[job])` still returns the Waiting hold, and `drain::drain` makes no producer run and no retry; after `drop(lock)` the job is listed and resumed. `a_resumed_job_on_a_waiting_line_is_not_resumed_a_second_time`: the resumed retry's landing answers not-landed, so the line still waits. It asserts that after the first drain `steps.queue()` lists no interrupted item, `retries_of` has one entry, `steps.held(&[job])` is non-empty again (the job is AlreadyRetried), and a second `drain::drain` makes no producer run. `an_interrupted_job_on_a_limit_line_is_still_held_and_closed_not_resumed`: a line with 4 rejected attempts and an interrupted job (read from `a_request_that_keeps_failing_ends_in_a_recorded_deemed_impossible_after_four_attempts`, tests/drain.rs:12173) keeps `held` non-empty (Limit) and the drain's settle closes the job as 'deemed impossible'; no producer run.",
+      "command": "cargo test -p athena-cli --test drain line_hold::",
+      "observes": "A job a live process works on is never listed and never run (`worked_on` is true, so `leftover_row_outcome` is Live and the hold stays). A job already resumed is not resumed again. A Limit line is not resumed.",
+      "fails_without": "If the filter dropped every Waiting hold without `LeftoverRow::Retry`, the live-lock test would see `held` empty, and the producer would run for a job another process works on. If it dropped holds of every kind, the Limit test would see `held` empty and a fifth attempt start. If `retried_job` or the AlreadyRetried exit did not stand, the second drain would run the producer again. On a tree without the fix, the listing parts of these tests still pass and the resume parts fail, as in criterion 3.",
+      "seam": "Production `RealSteps::queue`, `RealSteps::held` and `drain::drain`, with `Athena::worked_on` reading a real lock file in the fixture's state dir. The liveness is the real `job.lock` flock, not a stand-in for `worked_on`. `ScriptedLander` and the fake agent are injected as in criterion 3. `try_lock_job`, `interrupt`, `retries_of`, `ScriptedLander` and the Limit fixture pattern exist today. The new helpers `killing_over` and `ScriptedLander::answer_next` come from step 1."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks Athena runs, as three whole commands: `cargo test --locked`, `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`. They run on the final tree, with no feature or filter. `cargo test --locked` runs every crate, including the new `line_hold` tests, the existing held-line tests (tests/drain.rs:11799, 12744, 12783), the tests of `interrupted_work` and `leftover_row_outcome` (steward.rs:3043, tests/drain.rs:7153 and 12247), the scope_guard unit tests (scope_guard.rs:2380-2764), and the decision-links and decisions checks.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0. The existing tests in which a queued item on a waiting line stays held and unrun stay green. That shows the filter is as narrow as the new tests say, and that D215 and the new [[link]] pass the decision-links check.",
+      "fails_without": "Without the `RealSteps::held` filter, `cargo test --locked` exits non-zero because the replay tests fail on the Waiting hold (held non-empty, producer runs 0). With a filter that is too wide (every hold, or non-interrupted items), it exits non-zero because the existing line_hold tests at 11799, 12744 and 12783 fail. With unformatted code, `cargo fmt --all --check` exits non-zero. With an unused `HoldKind` or `LeftoverRow` import, a redundant clone or a missing doc, `cargo clippy ... -D warnings` exits non-zero. With D215's 'Amends D212' but no [[link]], the decision-links check fails.",
+      "seam": "The three Athena checks are the production commands. In `cargo test`, the behavior under test is reached through production `drain::drain` (drain.rs:3802) and `RealSteps::queue` and `RealSteps::held` (5541, 5455) over real records. Only the landing answer (`ScriptedLander`, tests/drain.rs:11690, injected through `RealSteps.lander`) and the agent script (`fx.athena(script)`) are doubled. They exist today. Step 1 adds `killing_over` and `ScriptedLander::answer_next` in `mod line_hold`, and step 6 runs the checks."
+    },
+    {
+      "criterion": 7,
+      "method": "Read both diffs and check that the restart-tolerance text sits after the last existing bullet (line 154, 'Temporal figures are recall, not measurement (section 7)').",
+      "command": "git diff CHANGELOG.md docs/design/restart-tolerance.md",
+      "observes": "CHANGELOG.md has one new entry under `## [Unreleased]` in `### Fixed` (the list at line 65), in the style of its neighbours. It states the cause (the drain's hold of a line waiting for the host also held its interrupted jobs, so they stayed interrupted while the pull request stayed open) and that the cause was read from code, not records. It gives the fix (a Waiting hold no longer applies to a job the drain would resume, in `RealSteps::held`) and the limits (a resumed job that then fails is held again; a Limit line is still closed). It says that jobs 20261219-085152-gm3f and 20261219-220436-8t5d are the reported cases, names the tests, and says 'D215 records it'. restart-tolerance.md gets a new section 10 appended after line 154. It names a new row 7c as built (an interrupted job on a line waiting for the host; row 7a said 'Keep'), and rows 9, 10b and 11 as not built. It says the cause was read from code, with no kill run.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "List the changed paths.",
+      "command": "git diff --stat",
+      "observes": "No athena.toml, defaults.toml, .github/, prompt file or records/ path appears. The stat lists only crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs, docs/decisions.md, docs/decision-links.toml, CHANGELOG.md and docs/design/restart-tolerance.md.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "Host: Do the two reported lines (the lines of jobs 20261219-085152-gm3f and 20261219-220436-8t5d) hold an open `pr-link.json` in the state directory, for a job closed landed locally that the host has not taken? The Waiting hold needs one. The producer has no records/ or state directory, so D215 states the diagnosis as read from code and the brief. If both lines turn out to be Limit lines or lines with no unlanded pull request, this fix changes nothing for them, and the Limit test in criterion 5 shows why."
+  ],
+  "producer_section_sha256": "812f060d9868b649828416382ca1a208a71662427c120ae95b3602b2dfc6ccbb"
+}

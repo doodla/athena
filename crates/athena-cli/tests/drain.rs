@@ -12016,6 +12016,407 @@ mod line_hold {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Jobs a restart cut short are resumed in the order of their requests, not after every newer request. The two
+// shapes are those of jobs 20261219-085152-gm3f (the merge-sweep retry) and 20261219-220436-8t5d (the retry of
+// the later-similar-task line), rebuilt from their records: both are retries ("try again on <job>") on the cli
+// channel, dispatched with no outcome, named by no request, on a line that holds nothing back, with requests
+// received after them queued behind. Real drains over real records; only the fake agent and the lander are
+// doubled.
+
+mod resume_order {
+    use super::line_hold::{Lines, numbered};
+    use super::*;
+    use athena_core::scope_guard::{HoldKind, Verdict, request_records};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const WORDS: &str = "Add a greeting to the README.";
+    /// Requests received after the interrupted job's request, each on a line of its own.
+    const NEWER: [&str; 2] = [
+        "Add a farewell to the README.",
+        "Add a contact line to the README.",
+    ];
+
+    /// `inner` with the producer killed while `kill` is set, and the first verifier turns replaced by
+    /// `verdicts` (one for each turn, in order; later turns are `inner`'s).
+    fn script(inner: Script, kill: Arc<AtomicBool>, verdicts: Vec<serde_json::Value>) -> Script {
+        let turns = AtomicUsize::new(0);
+        Box::new(move |spec| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Producer && kill.load(Ordering::SeqCst) {
+                turn.outcome = athena_data::records::InvocationOutcome::Killed;
+                turn.structured = None;
+            }
+            if spec.role == Role::Verifier
+                && let Some(verdict) = verdicts.get(turns.fetch_add(1, Ordering::SeqCst))
+            {
+                turn.structured = Some(verdict.clone());
+            }
+            turn
+        })
+    }
+
+    /// A UI that dies, as a process does, when the checks start: the candidate is built and its resume mark kept.
+    struct DiesAtChecks;
+
+    impl athena_core::Ui for DiesAtChecks {
+        fn line(&self, text: &str) {
+            if text.starts_with("checks     ") {
+                panic!("the process died");
+            }
+        }
+    }
+
+    /// Reads `job` (queued), then runs it under a UI that dies when the checks start: the job is left
+    /// dispatched with no process, its candidate built and its resume mark written, as after a restart then.
+    fn interrupt_after_code(athena: &Athena, job: &str) {
+        athena.go(job, AcceptedBy::Flag, &Quiet).unwrap();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            athena.go(job, AcceptedBy::Flag, &DiesAtChecks)
+        }));
+        assert!(died.is_err(), "the run was cut short at the checks");
+    }
+
+    fn records(fx: &Fixture) -> Records {
+        Records::load(&fx.git, &fx.head()).unwrap()
+    }
+
+    /// The jobs `steps.queue()` lists, in order, each with whether it is listed as interrupted.
+    fn listed(steps: &RealSteps) -> Vec<(String, bool)> {
+        steps
+            .queue()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| (i.job.clone(), i.interrupted))
+            .collect()
+    }
+
+    fn rejected(athena: &Athena, words: &str) -> String {
+        let job = athena.ask(words, &Quiet).unwrap().job;
+        match athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() {
+            GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Rejected),
+            GoResult::Reread(_) => panic!("the job was read again"),
+        }
+        job.as_str().to_string()
+    }
+
+    /// A line cut short by a restart, with requests queued behind it.
+    struct Cut {
+        fx: Fixture,
+        athena: Athena,
+        /// The job a restart cut short: a retry of `retried`.
+        interrupted: String,
+        retried: String,
+        /// A fresh request with the words of the line, when the shape has one.
+        reasked: Option<String>,
+        /// The requests received after the interrupted job's, in the order they were queued.
+        newer: Vec<String>,
+        invocations: Arc<Mutex<Vec<Role>>>,
+    }
+
+    fn queue_newer(athena: &Athena) -> Vec<String> {
+        NEWER
+            .iter()
+            .map(|words| athena.queue(words).unwrap().0.as_str().to_string())
+            .collect()
+    }
+
+    /// The shape of job 20261219-085152-gm3f: a retry of a job that failed (one attempt that did not land, so
+    /// the line holds nothing), cut short by a restart while its producer ran. Requests queued after it.
+    fn merge_sweep_retry_cut_by_a_restart() -> Cut {
+        let fx = Fixture::new();
+        let kill = Arc::new(AtomicBool::new(true));
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(script(numbered(scenario.script()), kill.clone(), vec![]));
+        // The first attempt: its producer died, so the job closed failed.
+        let retried = athena.ask(WORDS, &Quiet).unwrap().job;
+        match athena
+            .go(retried.as_str(), AcceptedBy::User, &Quiet)
+            .unwrap()
+        {
+            GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Failed),
+            GoResult::Reread(_) => panic!("the job was read again"),
+        }
+        let retried = retried.as_str().to_string();
+        // Its retry, cut short by the restart (the producer is killed and nothing closes the job).
+        let (interrupted, _, _) = athena.queue_retry(&retried, &Quiet).unwrap();
+        let interrupted = interrupted.as_str().to_string();
+        interrupt(&fx, &athena, &interrupted);
+        // The restart is over: nothing is killed any more, and newer requests are queued.
+        kill.store(false, Ordering::SeqCst);
+        let newer = queue_newer(&athena);
+        Cut {
+            fx,
+            athena,
+            interrupted,
+            retried,
+            reasked: None,
+            newer,
+            invocations,
+        }
+    }
+
+    /// The shape of job 20261219-220436-8t5d: the third attempt on a line with two rejected attempts, a fresh
+    /// request with the same words also queued on it, and the retry cut short after its code was written.
+    /// Requests queued after it.
+    fn later_similar_task_retry_cut_by_a_restart() -> Cut {
+        let fx = Fixture::new();
+        let kill = Arc::new(AtomicBool::new(false));
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        // The first two verifier turns reject, for a different criterion each, so no pause stops the line.
+        let athena = fx.athena(script(
+            numbered(scenario.script()),
+            kill.clone(),
+            vec![rejecting_verdict(), rejecting_second_criterion()],
+        ));
+        let first = rejected(&athena, WORDS);
+        let retried = rejected(&athena, &format!("try again on {first}"));
+        // A fresh request with the words of the line.
+        let reasked = athena.queue(WORDS).unwrap().0.as_str().to_string();
+        // The retry of the second attempt, cut short once its code was written.
+        let (interrupted, _, _) = athena.queue_retry(&retried, &Quiet).unwrap();
+        let interrupted = interrupted.as_str().to_string();
+        interrupt_after_code(&athena, &interrupted);
+        let newer = queue_newer(&athena);
+        Cut {
+            fx,
+            athena,
+            interrupted,
+            retried,
+            reasked: Some(reasked),
+            newer,
+            invocations,
+        }
+    }
+
+    /// The recorded state of the job the restart cut short, and what the drain's own steps say of it before
+    /// the drain runs: nothing holds it back, so only its place in the queue is in question.
+    fn assert_recorded_state(cut: &Cut, steps: &RealSteps) {
+        let records = records(&cut.fx);
+        let job = &records.jobs[&cut.interrupted];
+        // Dispatched, no outcome, on the cli channel, no process working on it.
+        assert_eq!(job.state(), JobState::Dispatched);
+        assert!(job.outcome.is_none());
+        let request = job.request.as_ref().unwrap();
+        assert_eq!(request.channel, "cli");
+        assert_eq!(request.text, format!("try again on {}", cut.retried));
+        assert!(!cut.athena.worked_on(&cut.interrupted));
+        // No request names it, so it has no retry that stands for it.
+        assert_eq!(retries_of(&records, &cut.interrupted), Vec::<String>::new());
+        // Every newer request was received after it.
+        for newer in &cut.newer {
+            let at = records.jobs[newer].request.as_ref().unwrap().received_at;
+            assert!(at > request.received_at, "{newer} is newer");
+            assert_eq!(records.jobs[newer].state(), JobState::Queued);
+        }
+        // The line: the attempts that did not land, and what the keep-at-it ladder holds on it.
+        let attempts: Vec<Verdict> = request_records(&records)
+            .iter()
+            .flat_map(|r| r.attempts.iter().map(|a| a.verdict))
+            .collect();
+        let interrupted = std::slice::from_ref(&cut.interrupted);
+        let held = cut.athena.line_holds(&records, interrupted);
+        assert!(
+            held.is_empty(),
+            "no hold on the interrupted retry: {held:?}"
+        );
+        match &cut.reasked {
+            None => assert_eq!(attempts, [Verdict::Failed]),
+            Some(reasked) => {
+                assert_eq!(attempts, [Verdict::Rejected, Verdict::Rejected]);
+                // The line has two attempts that did not land: a fresh request on it waits for the retry, but
+                // a retry and an interrupted job are not held.
+                let hold = cut
+                    .athena
+                    .line_holds(&records, std::slice::from_ref(reasked));
+                assert_eq!(hold.len(), 1, "{hold:?}");
+                assert_eq!(hold[0].1.kind, HoldKind::RetryOwed);
+                assert_eq!(hold[0].1.attempts, 2);
+                assert_eq!(steps.held(std::slice::from_ref(reasked)).len(), 1);
+                // The line is flagged (a flag still dispatches).
+                assert!(!steps.flagged(interrupted).is_empty());
+            }
+        }
+        // No pause, no hold, no set-aside; the plan has everything it needs and the user holds nothing.
+        assert!(steps.paused(interrupted).is_empty());
+        assert!(steps.held(interrupted).is_empty());
+        assert!(steps.set_aside(interrupted).is_empty());
+        let entry = steps.plan_entry(&cut.interrupted).unwrap();
+        assert_eq!(entry.missing(), Vec::<&str>::new());
+        assert!(!entry.on_hold);
+    }
+
+    /// The drain after the restart has room for one job. It lists the interrupted job first (its request is the
+    /// oldest) and runs it, once; the newer requests wait. A drain after that does not run it again.
+    fn assert_resumed_once_before_newer_requests(cut: Cut) {
+        let lander = RecordingLander::default();
+        let ui = Lines::default();
+        let steps = real_steps_with(&cut.athena, &lander, &ui);
+        assert_recorded_state(&cut, &steps);
+
+        // The listing: the interrupted job stands where its request does, ahead of the newer ones.
+        let mut expected: Vec<(String, bool)> = Vec::new();
+        expected.extend(cut.reasked.iter().map(|r| (r.clone(), false)));
+        expected.push((cut.interrupted.clone(), true));
+        expected.extend(cut.newer.iter().map(|n| (n.clone(), false)));
+        assert_eq!(listed(&steps), expected);
+
+        let kept = |role: Role| {
+            cut.invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| **r == role)
+                .count()
+        };
+        let (planners, producers) = (kept(Role::Planner), kept(Role::Producer));
+        let one_job = Limits {
+            max_jobs: 1,
+            ..work_everything()
+        };
+        let report = drain::drain(&steps, one_job, &ui).unwrap();
+        let text = format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+        // It was run: the item is the interrupted job, read again as a new job that passed and landed.
+        assert_eq!(report.stop, Stop::JobLimit, "{text}");
+        assert_eq!(report.jobs.len(), 1, "{text}");
+        let line = &report.jobs[0];
+        assert_eq!(line.item, cut.interrupted, "{text}");
+        assert_ne!(line.job, cut.interrupted, "{text}");
+        assert_eq!(line.outcome, "passed", "{text}");
+        assert_eq!(report.landed, 1, "{text}");
+        assert_eq!(lander.0.lock().unwrap().len(), 1, "{text}");
+        let after = records(&cut.fx);
+        assert_eq!(
+            retries_of(&after, &cut.interrupted),
+            std::slice::from_ref(&line.job),
+            "{text}"
+        );
+        assert_eq!(
+            after.jobs[&line.job].request.as_ref().unwrap().text,
+            format!("try again on {}", cut.interrupted)
+        );
+        // Not left interrupted-and-passed-over: no "passed over" line names it.
+        assert_eq!(ui.passed_over(&cut.interrupted), None, "{text}");
+        // The newer requests were not started: they were over the job limit.
+        for newer in &cut.newer {
+            assert!(after.jobs[newer].job.is_none(), "{newer} was not started");
+            let said = ui.passed_over(newer).unwrap_or_default();
+            assert!(said.contains("job limit"), "{newer}: {said}\n{text}");
+        }
+        // A candidate kept when the restart came is resumed: no new planner or producer run.
+        if cut.reasked.is_some() {
+            assert_eq!(kept(Role::Planner), planners, "{text}");
+            assert_eq!(kept(Role::Producer), producers, "{text}");
+        } else {
+            assert_eq!(kept(Role::Producer), producers + 1, "{text}");
+        }
+
+        // Another restart: the job already retried is not listed and is not resumed a second time.
+        assert!(
+            listed(&steps)
+                .iter()
+                .all(|(job, _)| *job != cut.interrupted),
+            "{:?}",
+            listed(&steps)
+        );
+        let again = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let text = display::drain(&again);
+        assert!(
+            again.jobs.iter().all(|l| l.item != cut.interrupted),
+            "{text}"
+        );
+        assert_eq!(
+            retries_of(&records(&cut.fx), &cut.interrupted).len(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            records(&cut.fx).jobs[&cut.interrupted].state(),
+            JobState::Dispatched
+        );
+        // The newer requests ran in their turn.
+        let ran: Vec<&str> = again.jobs.iter().map(|l| l.item.as_str()).collect();
+        assert_eq!(
+            ran,
+            cut.newer.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_merge_sweep_retry_a_restart_cut_short_is_resumed_once_before_newer_requests() {
+        assert_resumed_once_before_newer_requests(merge_sweep_retry_cut_by_a_restart());
+    }
+
+    #[test]
+    fn a_later_similar_task_retry_a_restart_cut_short_is_resumed_once_before_newer_requests() {
+        assert_resumed_once_before_newer_requests(later_similar_task_retry_cut_by_a_restart());
+    }
+
+    #[test]
+    fn a_job_a_live_process_works_on_is_never_listed_or_resumed_whatever_its_age() {
+        let cut = merge_sweep_retry_cut_by_a_restart();
+        let lander = RecordingLander::default();
+        let ui = Lines::default();
+        let steps = real_steps_with(&cut.athena, &lander, &ui);
+        let id = athena_data::JobId::parse(&cut.interrupted).unwrap();
+        let only_newer =
+            || -> Vec<(String, bool)> { cut.newer.iter().map(|n| (n.clone(), false)).collect() };
+
+        // A process holds the job lock: the job is not listed, and a drain with room for one job runs the
+        // oldest newer request and makes no retry of it.
+        let held = cut
+            .athena
+            .state
+            .try_lock_job(&id)
+            .unwrap()
+            .expect("the lock is free");
+        assert!(cut.athena.worked_on(&cut.interrupted));
+        assert_eq!(listed(&steps), only_newer());
+        let one_job = Limits {
+            max_jobs: 1,
+            ..work_everything()
+        };
+        let report = drain::drain(&steps, one_job, &ui).unwrap();
+        let text = display::drain(&report);
+        assert_eq!(report.jobs.len(), 1, "{text}");
+        assert_eq!(report.jobs[0].item, cut.newer[0], "{text}");
+        assert_eq!(
+            retries_of(&records(&cut.fx), &cut.interrupted),
+            Vec::<String>::new()
+        );
+        drop(held);
+
+        // A registry entry whose process group is alive (a child that sleeps): not listed either.
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        cut.athena
+            .state
+            .registry()
+            .register(child.id() as i32, &cut.interrupted, "producer")
+            .unwrap();
+        let seen = listed(&steps);
+        assert!(cut.athena.running(&cut.interrupted), "the entry stands");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            seen.iter().all(|(job, _)| *job != cut.interrupted),
+            "{seen:?}"
+        );
+
+        // Once the process is gone the job is listed first again.
+        cut.athena.state.registry().reap();
+        assert_eq!(listed(&steps)[0], (cut.interrupted.clone(), true));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // The keep-at-it ladder (D212, which amends D127): a line that keeps failing is retried, then closed as deemed
 // impossible. Real drains over real records; only the fake agent and the lander are doubled. The verifier
 // rejects a different criterion on each turn, so the scope guard's T4 does not pause the line.

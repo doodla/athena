@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261220-232217-w72v",
+  "round": 1,
+  "at": "2026-12-20T23:33:43.714972611Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The diagnosis claims a single skipping step, but the code has other steps that drop an interrupted item, and the plan rules none of them out",
+      "evidence": "crates/athena-cli/src/drain.rs:2887-2890 asks `steps.paused` for every item, including interrupted ones. 2991-2996 puts paused, awaiting (held) and rewording (set_aside, 2904-2912) items into `held`, and 3046 filters `entries` on that map, so the hold is not the only filter. In `attempts`, `paused_reason` returns `ItemEnd::Paused` at 2509-2511 before `held_reason` is checked (2517), and `set_aside_reason` ends the item at 2525-2526. The user hold also holds the item back: `entry.on_hold = record.on_hold()` (5396). `Athena::line_pause` (scope_guard.rs:1151-1159) reads a stored pause file from the state directory, and that file survives a reboot. The brief says the verifier saw line 8jgz rejected and 4p14 failed, which are the attempts that drive the scope-guard levels. The plan's list of ruled-out causes covers only liveness, the retried set, the channel and the plan order. Fix: Extend D215's ruled-out list to cover the line pause (`paused`/`paused_reason`, `line_pause`), the set-aside rule (`set_aside`/`set_aside_reason`), the user hold (`on_hold`) and the line flag, each with file:line evidence for why it cannot apply to the two jobs. Where code alone cannot settle it (a pause file or hold record), add it to the Host open question next to the pr-link question. Drop the claim that only the hold removes an item from `entries`. Also consider having each replay test assert that `steps.paused(&[job])` and `steps.set_aside(&[job])` are empty, so the hold is shown to be the sole cause in the fixture.",
+      "location": "Plan approach / Decision 1 ('exactly one place ... dropped silently and permanently'; 'only the hold removes an item from entries (3043-3048)')",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The fixture for the 'merge-sweep retry' is built as a retry of a rejected attempt, and the plan gives no reason why that matches the reported job",
+      "evidence": "The brief describes 20261219-085152-gm3f as a 'merge-sweep retry', which the merge sweep made or dispatched. The merge sweep is `sweep_unmerged` (drain.rs:2341-2409). It runs blocked verified jobs again through `steps.run` → `go_with_stages` (drain.rs:2404-2407, 5747-5757), and stale verified jobs are carried as retries through `carry_stale` (2655). The plan's replay 1 instead does `queue_retry` of a rejected job (`phased(rejecting, default)`). Criterion 3 requires rebuilding 'the recorded state of each reported job (one for the merge-sweep retry ...)'. If the real job was a verified job that the sweep re-dispatched, or a carried stale retry, it has its own pr-link and a different line shape. The fixture would then show a skip path, but not the one that hit the reported job. Fix: Read `landable_work` (steward.rs:645), the blocked branch of `sweep_unmerged`, and `carry_stale`, then build replay 1 by the path that makes a merge-sweep retry (for example, a verified job whose landing is blocked or stale and which the sweep re-runs, killed mid-run). Otherwise, state in D215 and the plan why a retry of a rejected attempt has the same recorded state (state, line, hold kind, retry link). Assert the job's recorded `retry_of` and its line membership in the test.",
+      "location": "Demonstration 3 / Step 2, replay 1 (shape of 20261219-085152-gm3f)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "After the fix, status and the `line_holds` doc still say every job on a waiting line is held, while the drain resumes the interrupted one",
+      "evidence": "The plan leaves scope_guard.rs untouched. Its doc at 1362-1363 says 'every job asked is held, nothing is retried or closed', and `stopped_lines` (1643-1648) will still report the line as waiting. Meanwhile `RealSteps::held` drops the hold for a Retry job, so `athena status` and the drain's behaviour will disagree for these jobs. Fix: Say in D215 and the CHANGELOG that the status text and the `line_holds` doc keep the old wording until the follow-up moves the exemption into scope_guard.rs. Alternatively, mention in the `RealSteps::held` doc comment that it deliberately diverges from `line_holds`.",
+      "location": "Dependents: `stopped_lines` / `athena status`; scope_guard.rs:1362-1363 doc",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Resuming the job makes a new 'try again on <job>' attempt on a line that is waiting for the host, so D212 (3) is amended in substance, not only in prose",
+      "evidence": "In the plan's own exit table, the resume goes through `run_job` with `ReadOf::Retry` (drain.rs:2528-2537), which makes a new job. In replay 2, that job would be a third attempt on a line that already has two verified jobs with open pull requests. That is the duplicate-landing risk D212 (3) guards against. Fix: State the tradeoff directly in D215: one new attempt is allowed per interrupted job on a waiting line. Call this an amendment of D212 (3) in substance, and keep the `amended` link.",
+      "location": "Decision 2 rationale ('an attempt already begun, not a new retry')",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the code at the snapshot lines the plan cites, and they check out. `line_holds` puts the Waiting arm ahead of Limit and holds every job it is asked about (scope_guard.rs:1362-1399). `RealSteps::held` calls it, and it has no other non-test caller (drain.rs:5455-5481). `leftover_row_outcome` returns Retry exactly when `interrupted_work` lists the job (steward.rs:688-727), and `LeftoverRow` and `HoldKind` both derive PartialEq. D214 is the last entry in decisions.md, and the test helpers exist (tests/drain.rs:6923, 6937, 7046, 7168, 11678, 11690). The filter is narrow, and it is written in terms of the listing's own tests. Keeping it in drain.rs because criterion 2 confines the diff, while D215 names the origin at scope_guard.rs:1386, fits the root-cause default. The reading is not misread. There are two major problems with the diagnosis. First, the plan says the hold is the only place an interrupted item is dropped, and the code shows that is false. In both `prepare` and `attempts`, the scope-guard line pause, the set-aside rule and the user hold also remove an interrupted item from the run. The plan does not rule any of these out, and a pause file kept in the state directory survives a reboot. Second, replay 1 is meant to rebuild a \"merge-sweep retry\", but it builds a `queue_retry` of a rejected attempt and never says why that matches. Because no records are available, the diagnosis cannot be stronger than its list of ruled-out causes, and the replay is only as good as how faithfully it rebuilds each job. Fix both and the plan can be accepted."
+}

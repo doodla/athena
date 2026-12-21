@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261220-154258-6zfy",
+  "round": 2,
+  "at": "2026-12-20T21:02:46.090703705Z",
+  "invocation_seq": 6,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Freeing a job whose newest retry a person closed overrides the ladder's existing 'closed by someone else means stop' rule, and the drain would resume work the person stopped",
+      "evidence": "scope_guard.rs:1272-1282 sets `closed_by_other` when a line's newest request was closed dropped, abandoned or declined by someone other than the ladder. scope_guard.rs:1470-1474 (`wanted`) then leaves the line alone, so the codebase reads a person's close of the newest request as 'stop this line'. Criterion 1's shape is exactly that case: R2, the newest request, closed with `athena close`. On base, R1 stays hidden, consistent with that rule. With the fix, `interrupted_work` lists R1, and the drain resumes and lands it, and `open` becomes non-empty, so the ladder also wants the line again. A second case: a person who abandons an interrupted retry R1 (manage.rs:145-156, Abandoned) to give up the work now gets J0 listed and retried by the next drain. On base, closing R1 was enough to stop it. Risk 4 treats a person's close as deliberate but only argues about retries piling up, not about resuming the stopped work. The decision, the dependents list and the tests never mention `closed_by_other`. Fix: Decide which closes free a job, and say so in the decision. Option A: only the ladder's closes (deemed-impossible or superseded reasons) and Hestia's 're-queued as' close free a job; a person's close keeps it hidden, matching `closed_by_other`. Option B: free on any unrun close, state that a person's close of a retry no longer stops the drain from resuming the original job, and name how a person stops it (close the interrupted job itself). Add a test for the chosen rule: a person closes the newest retry, then assert the drain listing and the ladder's `wanted` agree. Add `closed_by_other` and `wanted` (scope_guard.rs:1272-1282, 1470-1474) to the dependents list. If the rule depends on who closed the retry, add an open question for the user.",
+      "location": "Approach / Decision 1; Risk 4 ('A closed-unrun retry is a deliberate close'); Criterion 1 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "S5 asserts the freed interrupted job ends Closed(Dropped), but closing a Dispatched job yields Abandoned",
+      "evidence": "`settle_line` closes each open id through `settle_close`, which calls `close_with` (scope_guard.rs:1568-1569, 1531-1532). `close_with` maps JobState::Dispatched to OutcomeState::Abandoned after `recover_interrupted` (manage.rs:145-156). Dropped is only for Queued or Proposed (manage.rs:104-105). On the final tree the S5 state assertion would fail even with correct code. Fix: Assert `JobState::Closed(OutcomeState::Abandoned)` with a reason starting `closed: deemed impossible after 4 attempts`. Say the same in Decision 3 and the decision entry.",
+      "location": "Criterion 4 demonstration, S5 `hold_replay_limit_line_closes_a_freed_interrupted_job_as_deemed_impossible`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The closed-unrun retry R2 ends Dropped, not Abandoned (round-1 minor 4 is only partly fixed)",
+      "evidence": "R2 is made by `queue_retry`, so it is Queued or Proposed. manage.rs:104-109 closes such a job as OutcomeState::Dropped. Both states are in the unrun set (reading/retry.rs:256-258), so the test outcome holds, but the plan text and any state assertion would be wrong. Fix: Say R2 ends Dropped. If the steward.rs unit test is meant to cover Abandoned, build it from a closed Dispatched or Blocked retry.",
+      "location": "Step 3; Criterion 1 demonstration ('athena.close(R2, ...) which ends abandoned')",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The cause is still a hypothesis until the user says what the 20 December drains printed",
+      "evidence": "The plan correctly marks the cause as read from code and tests and asks the Host question. Which request named the user's two jobs (a person's `athena close`, a ladder verdict, Hestia's re-queue) decides whether the finding on person closes applies to them. Fix: Add the question: which request names each interrupted job ('try again on <job>'), and how was it closed (state and reason prefix)?",
+      "location": "Open questions (Host)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves the three round-1 majors. The hold and pause shapes are now replayed (S4 to S6) and the false `line_holds` claim is gone. The ladder's Limit close of a freed job is accepted, recorded in the decision and tested by S5. Stale now counts as a standing retry in the shared `retries_by_job`, with a unit case. I checked the named code against the snapshot. `interrupted_work` (steward.rs:476-490) and `leftover_row_outcome` (steward.rs:708-721) hide a job when any request names it. `retries_by_job` (reading/retry.rs:246-268) skips retries closed unrun. Every reader of the changed functions is in the dependents list (drain.rs:4746, 5577, 5891; scope_guard.rs:1221; status.rs:1156, 1219; reading.rs:1396, 1404; retry.rs:654). One soundness problem remains. Freeing a job whose newest retry a person closed overrides an existing rule: the ladder treats a person's close of a line's newest request as a stop (scope_guard.rs:1272-1282, 1470-1474). After the fix, the drain would resume work a person stopped, and the plan neither addresses this nor tests it. Two smaller factual errors would also make tests or text wrong. `athena close` on a Dispatched job yields Abandoned, not Dropped, so the S5 assertion would fail. On a Queued retry it yields Dropped, not Abandoned. Verdict: revise."
+}

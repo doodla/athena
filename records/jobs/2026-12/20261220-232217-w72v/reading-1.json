@@ -1,0 +1,167 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261220-232217-w72v",
+  "n": 1,
+  "at": "2026-12-20T23:22:53.580747863Z",
+  "invocation_seq": 1,
+  "base_commit": "dbfdfd072973e33002cd555d48629d65c4a82f2a",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Diagnose and fix why a drain skipped two restart-interrupted jobs",
+  "summary": "Retry of job 20261220-154258-6zfy, as its introspection 20261220-232136-1y3x proposed: first show from the recorded state of jobs 20261219-085152-gm3f and 20261219-220436-8t5d which step skipped them after the restart, then make the smallest non-test change at that step. The earlier candidate's retry-ladder change (closed or stale retries, retries_by_job) is dropped, since the verifier found it does not apply to those two jobs.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "The criteria check that the two reported cases resume, via replay tests failing on base, not that code exists."
+    },
+    {
+      "id": "root-cause",
+      "how": "A recorded diagnosis from the two jobs' records is required before the fix."
+    },
+    {
+      "id": "tested",
+      "how": "cargo fmt --check, clippy and test must pass."
+    },
+    {
+      "id": "small",
+      "how": "Only the step the diagnosis names changes; earlier shared-semantics changes are dropped."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/steward.rs (interrupted_work, line 476: lists Dispatched jobs on DRAINED_CHANNELS that are not running and not named by any 'try again on <job>' request) and crates/athena-cli/src/drain.rs (the queue builder near line 5577 calls interrupted_work after registry().reap() with athena.worked_on as the liveness check; dead_drain_notice near line 4746 uses the same call). Candidate causes the producer must check against the two jobs' records: the worked_on liveness (registry or job lock surviving a reboot), line holds or limits applied to the jobs' lines after listing (the verifier saw line 8jgz rejected and 4p14 failed), the drain's ordering or wave limits, and the retried set. No record file or AnyRecord change is expected; check_record_file is not needed.",
+    "Job 20261220-154258-6zfy is addressed as follows. Blocker (named cause does not match the reported jobs): fixed by requiring a recorded diagnosis from the real records of 20261219-085152-gm3f (merge-sweep retry, dispatched 2026-12-20T02:40Z) and 20261219-220436-8t5d (later-similar-task retry, dispatched 2026-12-20T14:23Z) before any code, and by a test that rebuilds each job's recorded state. Major (retries_by_job semantics widened, stale retries counted as standing, person-closed retries resuming the original): dropped; those semantics stay as on base unless the diagnosis shows they are the cause, and then the CHANGELOG says so. Minor (section 10 inserted above the last bullet of restart-tolerance.md): moot if the doc is edited, which must append after the last bullet.",
+    "Audience: the owner who watches the drain, and the verifier who reads the diagnosis and runs the replay tests. Goal: a restarted drain resumes both reported jobs, or a job in the same recorded state.",
+    "The job producer reads the two jobs' records if they are visible to it; my copy has no records/. If a record cannot be read, the diagnosis says so and builds the fixture from the state quoted in the earlier verification (both dispatched, no outcome, channel cli, no request names either job) rather than guessing a cause.",
+    "Existing code: crates/athena-core/src/steward.rs interrupted_work and leftover_row_outcome, crates/athena-cli/src/drain.rs (queue building, worked_on use), crates/athena-cli/tests/drain.rs, docs/design/restart-tolerance.md. The change extends these and adds no new module."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A diagnosis is appended to docs/decisions.md as a new entry (no existing entry edited) with a Provenance bullet. It cites, for each of jobs 20261219-085152-gm3f and 20261219-220436-8t5d, the recorded facts (dispatch time, channel, state, line holds or limits, liveness) and names the single step that skipped it after the restart. It states whether it was read from records or from code. Check with git diff on docs/decisions.md.",
+      "kind": "content"
+    },
+    {
+      "text": "The non-test diff is confined to the step the diagnosis names, in crates/athena-core/src/steward.rs and/or crates/athena-cli/src/drain.rs. It does not change crates/athena-core/src/reading/retry.rs (retries_by_job), crates/athena-core/src/reading.rs, or how closing or stale retries are counted, unless the diagnosis entry names that as the cause and CHANGELOG.md says so. Check with git diff.",
+      "kind": "content"
+    },
+    {
+      "text": "New tests in crates/athena-cli/tests/drain.rs (and/or unit tests in crates/athena-core/src/steward.rs) rebuild the recorded state of each reported job (one for the merge-sweep retry, one for the later-similar-task retry, including the line holds or limits that applied), run the drain's listing or queue path, and assert each job is listed and run once after a simulated restart. Run `cargo test`; they pass on the final tree.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Each replay test fails on the base commit and passes with the fix. Check with `cargo test` on the final tree, and read the test assertions to confirm they assert the old outcome (job left interrupted) is gone.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a job whose process is still running (worked_on true) is never listed, and a job that the drain already resumed is not resumed a second time. Run `cargo test`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass on the final tree (recorded Athena checks on the same tree count, D115).",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry naming the cause found, the fix, and that jobs 20261219-085152-gm3f and 20261219-220436-8t5d are the reported cases. docs/design/restart-tolerance.md, if edited, appends its text after the last existing bullet and states which rows are built and that the cause was read from records, code or a kill run.",
+      "kind": "content"
+    },
+    {
+      "text": "No governance file (athena.toml, defaults.toml, .github/workflows, prompts) and nothing under records/ is changed. Check with git diff --stat.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.65
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/design/restart-tolerance.md",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "p": 0.08
+    }
+  ],
+  "out_of_scope": [
+    "Adopting Temporal or any workflow engine.",
+    "Editing or resuming the two existing interrupted jobs' records by hand; records/ is append-only.",
+    "Dropped from job 20261220-154258-6zfy's candidate (not kept): the changes to crates/athena-core/src/reading.rs and crates/athena-cli/tests/retry.rs, and the retries_by_job, stale-retry and person-closed-retry semantic changes, unless the diagnosis shows they are the cause.",
+    "Rows 9, 10b and 11 of docs/design/restart-tolerance.md unless they turn out to be the cause.",
+    "Changes to athena.toml, defaults.toml, CI workflows, or prompt files."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 1.2,
+        "p50": 3.5,
+        "p90": 9.0
+      },
+      "wall_time_s": {
+        "p10": 1200.0,
+        "p50": 3200.0,
+        "p90": 7000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7045,
+      "p_verification_passes": 0.6828528072837633,
+      "p_user_intervenes": 0.09224489795918367,
+      "cost_usd": {
+        "p10": 0.5591912491709432,
+        "p50": 1.6611690641924861,
+        "p90": 7.866276113943655
+      },
+      "wall_time_s": {
+        "p10": 616.9291815957204,
+        "p50": 2343.290922933999,
+        "p90": 5332.177035038524
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the job needs a diagnosis from records plus fixture-replay tests in a very large drain.rs, and the earlier attempt failed once on an unfound cause.",
+  "urgent_reason": "It cuts redo work: the first attempt was rejected for fixing an unverified cause, and interrupted jobs are left unresumed by the drain.",
+  "hard_reason": "It changes which jobs the drain resumes (interrupted_work, the run pipeline and drain), so a wrong cause is costly and hard to see.",
+  "producer_effort": "high"
+}
