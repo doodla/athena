@@ -808,11 +808,14 @@ fn one_line(text: &str) -> String {
 /// introspection that is not a case: one that failed, has no job, or has no cause, or that proposes relaxing or
 /// removing a gate. The last is a challenge to a check, reviewed apart from the root-cause requests
 /// ([`Athena::gate_review`]); in a cause group it would hide a code-check of the same cause from the backfill.
+/// Nor is one flagged as a weak fit (it kept its class against its own contradictions) a case, until a label from
+/// a person or a stronger model confirms the class ([`crate::introspect::weak_fit_pending`]).
 pub fn cause_key(records: &Records, i: &IntrospectionRecord) -> Option<String> {
     let cause = i.cause.as_deref()?;
     if i.status != IntrospectionStatus::Recorded
         || i.job.is_none()
         || i.prevention_kind.is_some_and(PreventionKind::loosens)
+        || crate::introspect::weak_fit_pending(i, &records.class_labels)
     {
         return None;
     }
@@ -4755,6 +4758,130 @@ mod tests {
         put_introspection(dir.path(), &athena, &fourth);
         assert_eq!(athena.error_review(&fourth, &crate::Quiet), None);
         assert_eq!(records(&athena).request_jobs().len(), 1);
+    }
+
+    /// A class label for introspection `of`, written at `n` seconds by `by`, naming `class`.
+    fn weak_fit_label(
+        n: u32,
+        of: &IntrospectionRecord,
+        class: Option<&RecordId>,
+        by: athena_data::records::Labeler,
+    ) -> athena_data::records::ClassLabel {
+        use athena_data::records::{EvidenceKind, LabelBasis, Labeler};
+        athena_data::records::ClassLabel {
+            id: rec_id(n),
+            at: at(n),
+            introspection: of.id.clone(),
+            class: class.cloned(),
+            labeled_by: by,
+            is_repeat: None,
+            note: None,
+            basis: if by == Labeler::Evidence {
+                vec![LabelBasis {
+                    kind: EvidenceKind::SameCauseFindings,
+                    records: vec![of.id.to_string()],
+                    detail: "the findings name the same cause".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Two jobs share a class and a cause. When `flagged`, the second record carries the weak-fit flag. A label
+    /// (made from the second record) may be committed with them. Returns how many root-cause requests error
+    /// review queued for the second record (0 or 1), how many request jobs exist, and how many repeated causes
+    /// are found.
+    fn weak_fit_pair(
+        flagged: bool,
+        label: impl Fn(
+            &IntrospectionRecord,
+            &RecordId,
+            &RecordId,
+        ) -> Option<athena_data::records::ClassLabel>,
+    ) -> (usize, usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let c = class(1, "Reading ignores the earlier verdict");
+        let other = class(3, "A different class");
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                AnyRecord::FailureClass(c.clone()),
+                AnyRecord::FailureClass(other.clone()),
+            ],
+        );
+        let first = introspection(
+            10,
+            'a',
+            Some(&c.id),
+            "The reading does not load the verdict.",
+        );
+        put_introspection(dir.path(), &athena, &first);
+        let mut second = introspection(20, 'b', Some(&c.id), "The earlier verdict is never read.");
+        if flagged {
+            second.flags = vec![crate::introspect::WEAK_FIT_FLAG.into()];
+        }
+        put_introspection(dir.path(), &athena, &second);
+        if let Some(label) = label(&second, &c.id, &other.id) {
+            put(dir.path(), &athena, vec![AnyRecord::ClassLabel(label)]);
+        }
+        let queued = athena.error_review(&second, &crate::Quiet).is_some();
+        let known = records(&athena);
+        (
+            usize::from(queued),
+            known.request_jobs().len(),
+            repeated_causes(&known).len(),
+        )
+    }
+
+    #[test]
+    fn weak_fit_flagged_introspection_is_left_out_of_repeat_detection_until_a_judgement_label_confirms_it()
+     {
+        use athena_data::records::Labeler;
+        // Control: the same two jobs without the flag are a repeat and queue one request.
+        assert_eq!(weak_fit_pair(false, |_, _, _| None), (1, 1, 1));
+        // The flag leaves the second record out: no request and no repeated cause.
+        assert_eq!(weak_fit_pair(true, |_, _, _| None), (0, 0, 0));
+        // An evidence label carries the record's own class without judging it, so it does not confirm.
+        assert_eq!(
+            weak_fit_pair(true, |i, c, _| Some(weak_fit_label(
+                30,
+                i,
+                Some(c),
+                Labeler::Evidence
+            ))),
+            (0, 0, 0)
+        );
+        // A person's label for another class, or for no class, does not confirm this one.
+        assert_eq!(
+            weak_fit_pair(true, |i, _, other| Some(weak_fit_label(
+                30,
+                i,
+                Some(other),
+                Labeler::Person
+            ))),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            weak_fit_pair(true, |i, _, _| Some(weak_fit_label(
+                30,
+                i,
+                None,
+                Labeler::Person
+            ))),
+            (0, 0, 0)
+        );
+        // A person's or a stronger model's label for the record's own class confirms it: it counts again.
+        for by in [Labeler::Person, Labeler::StrongerModel] {
+            assert_eq!(
+                weak_fit_pair(true, |i, c, _| Some(weak_fit_label(30, i, Some(c), by))),
+                (1, 1, 1),
+                "{by:?}"
+            );
+        }
     }
 
     /// Two introspections of one class (at 10 and 11 seconds) and a request citing both, in one set of records.
