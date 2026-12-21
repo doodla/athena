@@ -7066,3 +7066,19 @@ should replace those estimates with its figures.
   (`class_summaries`), `steward.rs` (`repeated_failures` and the source list). Ran: `cargo test -p athena-core
   weak_fit` and the checks. Not run: a live introspection against a real model, so how often the second look moves a
   class is not measured.
+
+## D217 · The reader brief carries the system facts, so readings stop assuming a detached run survives a container reclaim
+
+- **Status:** accepted and built. Files: `crates/athena-context/src/briefs/reader.rs` (`reader_brief` calls
+  `system_facts_section`) and a test in `crates/athena-context/src/briefs.rs`.
+- **Case:** Failure class untracked-long-run-killed-by-container-reclaim: 11 events in 10 jobs, among them
+  20261026-100656-h9wq, 20261214-225903-mtq2 and 20261108-164918-yakx.
+- **Root cause:** The planner and critic briefs carry `docs/system-facts.md`, including the fact on long runs and
+  container reclaim. The reader brief did not. The reader was not shown the long-run and container-reclaim fact, so it
+  wrote readings and criteria that assume a detached or time-limited run survives.
+- **Decision:** `reader_brief` adds the same `## System facts` section, by the same function, after the reference and
+  rules section. No refusal rule, no check function and no prompt file change.
+- **Reversal cost:** Remove the one call and the test. No record or configuration changed. Expected share of past
+  accepted readings newly refused: 0%.
+- **Provenance:** Read: `briefs.rs`, `briefs/planner.rs`, `briefs/reader.rs`. Ran: `cargo test -p athena-context`.
+  Not measured: how far the reader's readings change with the fact shown.

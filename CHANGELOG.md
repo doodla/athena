@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- The reader brief now carries the `## System facts` section, the same text the planner and critic see, including the fact that a detached worker does not survive a container reclaim. Root cause of the repeated untracked-long-run failures: the reader was never shown it. No refusal rule is added. Test: `cargo test -p athena-context reader_brief_carries_the_system_facts_whole`.
 - The reader brief now prints how many deliverables each carried job recorded: `Allowed change scope, deliverables (N recorded):` for each retried or named job, and `Deliverables it listed (N recorded):` for the retried job's own reading. N is the length of the recorded list, and a job with none keeps its `none recorded for it` line, now with `(0 recorded)`. A plain clarity improvement in `prior_result_section` and the earlier-attempt section of `crates/athena-context/src/briefs/reader.rs`; no failure is claimed and no refusal rule is added. Tests: `cargo test -p athena-context recorded_deliverable_count` and `cargo test -p athena-context listed_deliverables_show_their_count`.
 
 ### Added
