@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-190641-h7a4",
+  "round": 1,
+  "at": "2026-12-21T19:15:02.062805105Z",
+  "invocation_seq": 4,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "Files that every job appends to (docs/decisions.md, CHANGELOG.md, docs/decision-links.toml) will nearly always fill the advisory block with false hits",
+      "evidence": "Grep of the snapshot's docs/decisions.md finds 15 lines that name `decisions.md` and 22 that name `CHANGELOG.md`. Some of those lines are Provenance bullets, which the matcher skips. These files are deliverables of almost every job, so `planned_paths` (run/mod.rs:1507) will carry them, and a full-path hit scores 3, the highest. The producer would then be told to amend, supersede or reword decisions only because they mention the log or the changelog. The block is advisory and the reading accepts noise, so this is minor, but it is a predictable false-positive class rather than random noise. Fix: In `mentioning`, skip planned paths that are append-only records: DECISION_LOG, DECISION_LINKS and CHANGELOG.md. You could pass them as an exclusion list from checks.rs, where the constants already exist. Add one unit test showing that a decision mentioning docs/decisions.md is not listed when the log itself is planned.",
+      "location": "Decision 1 (matching rules of `mentioning`); step 2",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The dependents list leaves out some tests that read the real docs/decisions.md",
+      "evidence": "crates/athena-core/tests/buy_first.rs:105-149 reads docs/decisions.md for Buy-before-build entries. crates/athena-cli/tests/ontology.rs:100 checks that decision-id sources have headings. crates/athena-cli/src/decisions.rs:505 and :515 (`the_root_cause_is_named_in_the_changelog_and_the_log`) are not listed, though `cargo test -p athena-cli decisions` runs them. An appended D218 breaks none of them unless it adds a Buy-before-build bullet. Step 8 runs the full `cargo test --locked`, which covers them, so this is not a coverage gap. Fix: Add buy_first.rs and ontology.rs to that dependents entry. Note that D218 adds no Buy-before-build entry and that the full `cargo test --locked` covers both tests.",
+      "location": "Dependents: 'The real docs/decisions.md and docs/decision-links.toml' entry",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The helper test's 150 ms hold is timing-based: under load the 'plain try_acquire gives None' assertion can race",
+      "evidence": "Decision 3 and step 6 describe a slot held on a scoped thread for about 150 ms, then a check that a plain `try_acquire` returns None while `slot_within` returns the slot. If the main thread checks before the holder thread has taken the slot, or after it has dropped it under heavy load, the test misbehaves. That would add a new flaky test to the very suite this job is meant to steady. Fix: Take the slot on the main thread first, or use a channel or barrier so the holder thread signals once it holds the slot. Only then assert that `try_acquire` is None, and have the holder release on a signal rather than after a fixed sleep.",
+      "location": "Decision 3; step 6; criterion 5 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Matching the link-test anchor comment could break `the_real_list_and_log_leave_no_link_unresolved`",
+      "evidence": "crates/athena-cli/src/decisions.rs:597-598 cuts the real list at the first match of `# D156 stands: a change to governed code`. The plan adds a new D156→D218 link 'with a comment in the style of its neighbours'. If that comment starts with the same text and sits earlier in the file, `find` picks it up, and the base list no longer matches what the test expects. Fix: Place the new link after the D156→D187 link, as the plan intends near D207/D214. Make sure its comment does not start with `# D156 stands: a change to governed code`.",
+      "location": "Step 7 (docs/decision-links.toml link)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot, and it matches the accepted reading and the code. These references exist and match what the plan says: `governing_decisions` (checks.rs:816-823), `committed_text` (checks.rs:826), `governing_decisions_section` and `producer_prompt_with_governing` (briefs.rs:1664 and 1689), the only caller (run/mod.rs:1503-1509), the test fixtures (tests.rs:4398-4483, 5001-5025), the disk test (disk.rs:1390-1406) with `hold_the_folder` at 1341, and `try_acquire`/`try_slots` (slots.rs:172-243). The flock fork-window theory is plausible: flock is held per open file description, and `try_acquire` never waits. The plan says it is an estimate and asks the producer to reproduce it first. Passing `Briefed` through the call site so run/mod.rs compiles unchanged is sound. The decision gate is untouched, so 0% of readings are newly refused. No planned file is in a `[[governs]]` entry, so the gate will not fire on this change. The demonstrations name existing seams (the scripted agent, `governed_repo`, `governed_job_with`, and the real `try_acquire`) and say what fails without the change. The flake criterion is honestly marked as not deterministic, and the plan adds a deterministic test of the helper's two sides. Criterion 6 is shown by the three recorded checks run last on the final tree. I found four minor issues and no blockers or majors: predictable false hits on append-only planned files (the decision log, the changelog and the links list), a few readers of the real decisions.md missing from the dependents list (the full test run still covers them), a timing race in the proposed helper test, and an anchor comment in decision-links.toml that the new link must not duplicate. Verdict: accept."
+}

@@ -1,0 +1,327 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-190641-h7a4",
+  "round": 1,
+  "at": "2026-12-21T19:13:31.504863146Z",
+  "invocation_seq": 3,
+  "approach": "Same design as the round-1 plan, with the two findings on criterion 6 answered in the demonstrations (see below). (1) `crates/athena-data/src/decision_links.rs` gains pure functions: `mentioning(log, planned)`, which finds decisions whose prose names a planned file, and `briefed(base_links, log, planned) -> Briefed { governing, mentioned }`, which joins that with the existing `governing` and drops a (decision, path) pair that `[[governs]]` already lists. (2) `briefs.rs` takes `&Briefed` in `governing_decisions_section` (briefs.rs:1664) and `producer_prompt_with_governing` (briefs.rs:1689). It prints an advisory block under GOVERNING_HEADING (briefs.rs:1658) listing each mentioned decision's id and matched path, and tells the producer to amend, supersede or reword it in the same change. (3) `Athena::governing_decisions` (run/checks.rs:816-823) also reads the base's decision log through `committed_text` (checks.rs:826-833) and returns `Briefed`. The call at run/mod.rs:1503-1509 passes the method's result straight on, so it compiles unchanged and run/mod.rs and run/producer.rs stay out of the diff. The decision gate (`decision_gate` checks.rs:80-115, `unreconciled_decisions` :697, `unreconciled_in_snapshot` :734) is not touched. (4) In disk.rs, inside `#[cfg(test)]` only, a bounded poll helper replaces the single `try_acquire` at disk.rs:1405. The helper retries for up to 10 s, so a slot that is never freed still fails the test. The assertions before it (target gone, source kept, holder file gone, disk.rs:1402-1404) stay immediate. (5) Docs: a new D218 appended to the log, a link D156→D218, a changelog bullet naming both causes, and a prose-only bullet in docs/enforcement.md. Disk cause (an estimate until the producer reproduces it): the tests of `cargo test` run as threads of one process. A thread that forks a child (a git or cargo spawn) copies every open descriptor, including the slot lock file that `hold_the_folder` (disk.rs:1341-1355) holds through `BuildFolder._slot`. The child keeps that open file description until it execs, so the flock outlives `drop(folder)` and `file.try_lock()` returns WouldBlock (slots.rs:232-234), and `try_acquire` returns None at once without waiting (slots.rs:172-183). The ticket is not a second route: `Ticket::drop` removes the ticket's path (slots.rs:107-110), and `live_tickets` reads directory entries (slots.rs:274-299), so a forked copy of the ticket's descriptor does not make a ticket look live. The producer must try to reproduce the flake before the changelog states this as the cause, and if it finds a real production race it reports it and does not hide it with the poll. Answers to the round-1 findings: finding 1 (criterion 6 had no fails_without) and finding 2 (criterion 6 had no seam) are answered by the criterion 6 demonstration below. It names the production entry points, the real tree as fixture, the seam as existing, and the concrete failures of each of the three checks without the change. Nothing else in the plan changed.",
+  "decisions": [
+    {
+      "choice": "Matching rules of `mentioning`. Planned paths ending `/` are skipped. Scanning starts at the first `## D<n>` heading, so the preamble is skipped; the heading line itself counts as prose. A `- **Provenance:**` bullet and its indented or blank continuation lines are skipped, up to the next unindented non-blank line. A path matches in three forms: full path scores 3; a suffix of at least two components that starts after a `/` scores 2; the bare file name scores 1, and only when it contains a `.`. A match needs a boundary on both sides: the character before is not alphanumeric, `_`, `-`, `/` or `.`, and the character after is not alphanumeric, `_` or `-`, nor `.` followed by an alphanumeric. A decision's score for a path is its best form. At most 5 decisions are kept per planned path, ranked by score and then newest (later in the log) first, and the result is returned in log order.",
+      "reason": "The `/` before-boundary is what rejects `xtask/src/main.rs` for a planned `crates/athena-cli/src/main.rs`. The after-boundary rejects `main.rs.bak` and `main.rss`. Skipping Provenance and the preamble removes the self-citing noise: Provenance lists files read, and the preamble documents the format and names files. The cap and ranking limit the bare-name noise that 6dka's minor finding raised, without a tracked-file uniqueness rule, which needs a file list the producer brief does not have (out of scope). Input forms the matcher handles: full path (`docs/decisions.md`), `/`-suffix (`src/main.rs`), bare name (`main.rs`), name followed by punctuation or backticks or a line end, name inside a Provenance bullet (skipped), name in the preamble (skipped), longer name (`remain.rs`, `main.rs.bak`) and other directory (`xtask/src/main.rs`) (both rejected). The matcher refuses no reading, job or change: it only chooses what advisory text the producer brief prints, and `crates/athena-core/tests/refusal_corpus.rs` covers reading refusals, so no corpus case is added and none is cited.",
+      "rejected": [
+        {
+          "option": "Plain substring match",
+          "why": "`remain.rs` would match `main.rs`, and a longer or other-directory name would match. Criterion 3 forbids both."
+        },
+        {
+          "option": "Restrict bare names to names unique among tracked files",
+          "why": "The producer brief has no tracked-file list, and the request puts it out of scope."
+        },
+        {
+          "option": "Skip decisions that the links list marks superseded",
+          "why": "`Pair` ignores `status` (decision_links.rs:77-80), and the brief text is advisory. Noted as a risk, not built."
+        }
+      ]
+    },
+    {
+      "choice": "`briefed` returns a `Briefed { governing, mentioned }` struct, and `mentioned` omits any (decision, path) pair that `[[governs]]` already covers. `Briefed` has an `is_empty()` method. `governing_decisions_section` and `producer_prompt_with_governing` take `&Briefed`.",
+      "reason": "run/mod.rs:1503-1509 passes `&self.governing_decisions(..)` straight into `producer_prompt_with_governing`. If both change type together, run/mod.rs needs no edit and stays outside the deliverables. A governed decision then appears once, with the gate's wording. The reconcile-or-fail paragraph stays only for governed decisions, so the advisory block cannot be read as a gate.",
+      "rejected": [
+        {
+          "option": "Add a `mention` flag field to `Governing`",
+          "why": "It mixes two meanings in one type and breaks the struct literals at briefs.rs:4066 and decision_links.rs:800 for no gain."
+        },
+        {
+          "option": "Change the run/mod.rs call site to pass two lists",
+          "why": "run/mod.rs is not a deliverable, and the type change makes it unnecessary."
+        }
+      ]
+    },
+    {
+      "choice": "The disk fix is a test-only helper in `disk::tests`, for example `slot_within(queue, limit)`. It polls `queue.try_acquire()` every 5 ms for up to 10 s and returns the first `Some`. Line 1405 asserts `slot_within(..).is_some()`. A second test shows both sides of the helper: a slot held by another thread for about 150 ms is returned once that thread drops it, and a slot that is never released gives `None` within a short limit (about 100 ms).",
+      "reason": "The test asserts that the slot is free after the drop. The flake is a delay in the flock release, estimated to come from a forked child's copy of the file description (slots.rs:232-234). `try_acquire` never waits (slots.rs:172-183). A bounded poll keeps the assertion that the slot becomes free, and still fails if it is never freed. The ordering claim (target and holder file removed before the slot is free) stays checked right after `drop(folder)` at disk.rs:1402-1404. Production code is untouched. The test already uses its own `tempfile::tempdir()` state (disk.rs:1392-1393), so the failure is not shared state by path.",
+      "rejected": [
+        {
+          "option": "Change `try_slots` or `Slot` in slots.rs",
+          "why": "Production change, out of scope. The cause is also not confirmed."
+        },
+        {
+          "option": "Remove or loosen the final assertion, or `#[ignore]` the test",
+          "why": "The request says the assertion on the freed slot is not removed."
+        },
+        {
+          "option": "Serialise the disk tests behind a global mutex",
+          "why": "A fork from any other test in the process still holds the description, so it would not remove the cause. It would also slow the suite."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed `governing_decisions` flow, which prints advisory text only. One line per exit. SUCCESS: list and log read, `briefed` returns `Briefed`, `producer_prompt_with_governing` appends the section (briefs.rs:1696) and dispatch (mod.rs:1503) hands the prompt to `produce_and_verify` (mod.rs:1513); no state or record is written. LIST UNREADABLE OR ABSENT: `committed_text` gives empty text (checks.rs:826-833), `governing` gives `Err` or empty and `unwrap_or_default` turns it into none (checks.rs:821-822); the brief prints nothing for governed decisions. LOG UNREADABLE OR ABSENT: empty text, so `mentioning` returns none. BOTH EMPTY: `Briefed::is_empty` is true and the prompt is returned exactly as given (briefs.rs:1693-1695 kept), which `tests.rs:5019-5024` still asserts. PLANNED LIST EMPTY: both lists empty, the same as the line before. ERROR OR PANIC: cannot happen, because the functions are pure string scans with no `Result` and no indexing outside a checked slice. FAIL, HOLD, INTERRUPT: none apply, because the flow writes no state or record and runs before the folder is taken (mod.rs:1512). The text is added to the prompt only (mod.rs:1500-1502), so the stored brief and its hash are unchanged.",
+      "reason": "The brief builder is advisory and stateless, so its exit table has only the empty and absent cases. The decision gate is separate and unchanged (checks.rs:80-115, run at :704 and :774), so the same readings are refused as before: 0% newly refused.",
+      "rejected": [
+        {
+          "option": "Make an unreadable log an error that holds the job",
+          "why": "That adds a gate rule, which is out of scope. Criterion 4 requires 0% of newly refused readings."
+        }
+      ]
+    },
+    {
+      "choice": "Docs. Append `## D218 ·` after D217 (decisions.md:7070-7097), in the D217 shape, with a Provenance bullet, and edit no existing entry. It says \"Amends D156\" exactly once, as a statement with an id, and uses no other bare `amends`, `supersedes` or `superseded by` in prose. Add a `[[link]]` older D156, newer D218, status amended to docs/decision-links.toml. Add one prose-only bullet to docs/enforcement.md under `## Prose-only in v0` and no `| M` row. Add a changelog bullet under Unreleased / Changed.",
+      "reason": "D156 (decisions.md:4269) said a decision names its code only through `[[governs]]`, and D218 extends that with prose mentions. `link_problems` (decision_links.rs:416, run at checks.rs:104 for a change that edits the log) holds a job whose phrase has no link or no id; `the_real_list_and_log_leave_no_link_unresolved` (crates/athena-cli/src/decisions.rs:589) checks the real files. Row `| M` lines are scanned by `every_test_named_in_the_enforcement_map_exists` (xtask/tests/policy.rs:641-675), and an advisory brief has no blocking test, so a prose bullet is the honest form (docs/enforcement.md:50).",
+      "rejected": [
+        {
+          "option": "Edit D156 or D187 in place",
+          "why": "Out of scope: existing entries are not edited."
+        },
+        {
+          "option": "Add an M row to the enforcement map",
+          "why": "It would need named blocking tests, and nothing is blocked."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 6 is shown by the three Athena checks run once, in the order fmt, clippy, test, on the final tree after the last edit; no edit follows them. If any file changes afterward, all three are run again. The full `cargo test --locked` result is cited with the test count and the disk test's pass.",
+      "reason": "Criterion 6 is a behavior criterion, so the demonstration names its seam and what fails without the change (round-1 findings 1 and 2). The load that triggered the 6dka failure is the parallel test threads of the full run itself, so only a full run on the final tree shows the flake is gone under that load; the targeted `disk::tests` run of criterion 5 does not. A recorded passing check on that tree counts under D115.",
+      "rejected": [
+        {
+          "option": "Cite the targeted disk run and the earlier 6dka fmt and clippy results as criterion 6",
+          "why": "They are not the same tree, and the 6dka failure only appeared in the full loaded run."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-data/src/decision_links.rs",
+      "action": "modify",
+      "purpose": "Add `pub struct Briefed`, `pub fn mentioning` and `pub fn briefed` (with a private `names` boundary matcher, a cap constant of 5 and the specificity ranking), plus unit tests. The existing functions are unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "`governing_decisions_section` and `producer_prompt_with_governing` take `&Briefed` and print the advisory mentioned-decisions block under `GOVERNING_HEADING`. Update the existing tests at about 4064-4096 and add new ones.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "`Athena::governing_decisions` reads the base's `docs/decisions.md` and `docs/decision-links.toml` and returns `Briefed` via `briefed`. The decision gate is untouched.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add `the_producer_prompt_lists_decisions_that_only_mention_a_planned_file` beside tests.rs:5001: a prose-only mention of a planned file reaches the producer prompt, and a decision that names no planned file does not.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "purpose": "Test-only: a bounded poll helper `slot_within`, its use at line 1405, and a small test of the helper. No non-test code changes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D218 (appended only, with a Provenance bullet, \"Amends D156\" once), naming the root cause and the cited introspections and jobs.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add the `[[link]]` D156→D218 with status amended, with a comment in the style of its neighbours.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/enforcement.md",
+      "action": "modify",
+      "purpose": "One prose-only bullet: the producer brief lists decisions that name planned files, advisory text that nothing gates.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet under Unreleased / Changed: the brief change, the root cause, the disk-test flake cause (an estimate unless measured), limits and tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Before editing, try to reproduce the flake: run `cargo test -p athena-core --lib disk::tests` about 20 times with `-- --test-threads=16`, then alongside the rest of `cargo test -p athena-core --lib`, and record the failure rate. Do not edit non-test code in disk.rs or slots.rs. If the cause looks like a real production race, stop and report it instead of papering over it.",
+    "decision_links.rs: add `pub struct Briefed { pub governing: Vec<Governing>, pub mentioned: Vec<Governing> }` with `is_empty`. Add a cap constant of 5. Add `fn names(line, needle) -> bool` with the boundary rules from decision 1. Add `pub fn mentioning(log: &str, planned: &[String]) -> Vec<Governing>`: skip a planned path ending `/`; split entries at lines whose first word after `## ` is `D<digits>` (as `headings` does at :107-116); skip the preamble; skip a `- **Provenance:**` line and its continuation lines; compute the best score per (decision, path); keep the top 5 per path by score then newest first; return in log order. Add `pub fn briefed(base_links, log, planned) -> Briefed`, with `governing(..).unwrap_or_default()` for the list and `mentioned` without pairs the list already covers. Add the unit tests named in demonstration 3.",
+    "briefs.rs: change `governing_decisions_section(&Briefed)`. Governed entries print exactly the current paragraph and list. Mentioned entries print an advisory paragraph (nothing gates these, a name match can be a false hit, and if the change makes one wrong, amend, supersede or reword it in the same change, with an entry and a `[[link]]` as above, otherwise leave it), then `- D<n> names <paths>` lines. Print the heading once, when either list is non-empty. `producer_prompt_with_governing(prompt, &Briefed)` returns the prompt unchanged when empty. Update the tests at about 4064-4096 and add tests for a mentioned-only section, a both-lists section, and the empty case.",
+    "run/checks.rs: change `governing_decisions` to return `Briefed`, built with `athena_data::decision_links::briefed(&self.committed_text(base, DECISION_LINKS), &self.committed_text(base, DECISION_LOG), planned)`. Keep the doc comment accurate (an unreadable list or log gives none). Touch nothing else in the file.",
+    "run/tests.rs: add `the_producer_prompt_lists_decisions_that_only_mention_a_planned_file` next to tests.rs:5001. Build a repository with `governed_repo(GOVERNING)`, then `commit_file` a decision log that adds a D14 whose prose says it fixes the help text in `README.md`, and a D15 that names no planned file. Run `governed_job_with(&repo, editing(counts, prompts.clone(), Vec::new()))`. Assert that the first producer prompt's section has `D14 names README.md`, the words reword and advisory, and no `D15`, and that `D02 governs README.md` is still there.",
+    "disk.rs, inside `mod tests` only: add `fn slot_within(queue: &SlotQueue, limit: Duration) -> Option<Slot>`, which polls `try_acquire` every 5 ms. Change line 1405 to assert `slot_within(&build_folder_queue(&state), Duration::from_secs(10)).is_some()`, and keep the three assertions before it (1402-1404) unchanged. Add a test that a `Slot` held on a scoped thread for about 150 ms is returned by `slot_within`, and that a never-released slot gives `None` for a short limit (about 100 ms).",
+    "Docs. Append `## D218 ·` to docs/decisions.md in the D217 shape (Status, Case, Root cause, Decision, Limits, Follow-ups, Alternatives, Tradeoff, Reversal cost, Provenance). Include the root cause, the three introspections, the three jobs, the retry of 20261217-223501-6dka and the test-only disk fix. Say \"Amends D156\" exactly once. Add the D156→D218 `[[link]]` to docs/decision-links.toml, near the D207/D214 link. Add the prose-only bullet to docs/enforcement.md and the changelog bullet. The changelog bullet gives the root cause, what the brief now lists, the cap and ranking, the limits (bare names noisy, advisory only, superseded decisions not filtered), the disk-test cause as measured or an estimate, the tests, and `0% of newly refused readings`.",
+    "Finish with the checks, with no edit after them. Run `cargo fmt --all`, then `cargo test -p athena-data decision_links`, `cargo test -p athena-context governing_decisions`, `cargo test -p athena-core the_producer_prompt`, `cargo test -p athena-core governed_`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli decisions`, `cargo test -p xtask`, and the disk test loop of step 1 (put the before and after failure counts in the report). Last, run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and the full `cargo test --locked` on the final tree and cite each result. If any file changes after that, run those three again."
+  ],
+  "risks": [
+    {
+      "risk": "Bare-name matching is noisy: `mod.rs` or `main.rs` appear in many decisions. This was the 6dka minor finding.",
+      "mitigation": "The per-path cap of 5, the specificity ranking, the `.`-in-name rule for bare names and the advisory wording limit the cost. The brief says a name match can be a false hit. Matching file names unique among tracked files is out of scope. The noise is not measured here, and the changelog says so."
+    },
+    {
+      "risk": "The flake cause (a forked child holding the slot's file description) is an estimate, and the poll might hide a real race.",
+      "mitigation": "The producer reproduces the flake first (repeated runs under parallel load, step 1) and states the cause as an estimate if it cannot. If it finds a real production race, it reports that and the changelog names it. The poll is bounded and keeps the assertion, so a never-freed slot still fails."
+    },
+    {
+      "risk": "The real log is large, 626764 bytes, and `mentioning` scans it for each plan.",
+      "mitigation": "Matching is a string scan. Over the real 627 KB log and at most about 10 planned paths, with at most 3 needles per path, the cost is a few milliseconds. This is an estimate, not measured."
+    },
+    {
+      "risk": "D218's prose contains a supersession phrase with no id, which `link_problems` reads as a statement lacking a target and holds the job.",
+      "mitigation": "Use one `Amends D156` statement with its id, avoid other bare `amends`, `supersedes` and `superseded by` in D218, and run `cargo test -p athena-cli decisions` before finishing."
+    },
+    {
+      "risk": "A slow, loaded run exceeds the poll limit.",
+      "mitigation": "The poll helper has a limit of about 10 s, against the delay of at most a few ms between fork and exec (an estimate). It polls only after the immediate target and holder-file assertions."
+    },
+    {
+      "risk": "Superseded decisions are listed in the brief, because `Pair` ignores `status`.",
+      "mitigation": "The block is advisory and tells the producer to reword or leave it. A filter is a follow-up, not built."
+    },
+    {
+      "risk": "An edit after the last check run leaves criterion 6 resting on a different tree.",
+      "mitigation": "Step 8 runs the three checks last, after `cargo fmt --all`, and any later edit means running all three again. The report names the tree the results belong to."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`decision_links::governing` and the producer brief's governing list (return type changes from `Vec<Governing>` to `Briefed`)",
+      "dependent": "crates/athena-core/src/run/checks.rs:821 `governing_decisions`, called at crates/athena-core/src/run/mod.rs:1505 in `dispatch` (the only caller; reached from `go_job` mod.rs:503)",
+      "kind": "code",
+      "test": "cargo test -p athena-core the_producer_prompt_names_the_decisions_governing_the_planned_files (tests.rs:5001): D02 still governs README.md, D12 is absent, and a repository with no list or log gets no section. The existing `governing` tests at decision_links.rs:797-846 are unchanged.",
+      "reason": null
+    },
+    {
+      "name": "Signatures of `governing_decisions_section` and `producer_prompt_with_governing`, now taking `&Briefed`",
+      "dependent": "crates/athena-context/src/briefs.rs:1664 `governing_decisions_section` and :1689 `producer_prompt_with_governing`, and their tests at :4064-4096; GOVERNING_HEADING is used at run/tests.rs:5002-5024",
+      "kind": "code",
+      "test": "The tests at briefs.rs:4064-4096 are updated to build `Briefed` and keep every assertion, including \"sent back once\" and `!contains(\"crates/athena-core\")`. cargo test -p athena-context governing_decisions.",
+      "reason": null
+    },
+    {
+      "name": "The producer prompt's governing section, which `dispatch` adds to the prompt only",
+      "dependent": "crates/athena-core/src/run/mod.rs:1503-1509 (`dispatch`)",
+      "kind": "code",
+      "test": null,
+      "reason": "The call passes the method's result straight into `producer_prompt_with_governing`, so it compiles unchanged. The stored brief and its hash are committed earlier (mod.rs:1396-1404; comment at 1500-1502), so the added text changes neither."
+    },
+    {
+      "name": "The decision gate that refuses or sends back a change",
+      "dependent": "crates/athena-core/src/run/checks.rs:80-115 `decision_gate`, :697 `unreconciled_decisions`, :734 `unreconciled_in_snapshot`; decision_links.rs `unreconciled`, `link_problems`, `new_hits`, `citation_notes`",
+      "kind": "rule",
+      "test": "cargo test -p athena-core governed_ (tests.rs:4502-5222) and cargo test -p athena-cli decisions",
+      "reason": "Not edited. The new functions are separate and are called only from `governing_decisions`, and `decision_gate` reads none of them."
+    },
+    {
+      "name": "The real docs/decisions.md and docs/decision-links.toml, which gain D218 and the link D156→D218",
+      "dependent": "crates/athena-cli/src/decisions.rs:589 `the_real_list_and_log_leave_no_link_unresolved`; crates/athena-cli/tests/backtest.rs:116, 153, 185 (read docs/decisions.md); crates/athena-cli/src/decisions.rs:81 (`parse_governs`)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli decisions and cargo test -p athena-cli --test backtest. D218 holds one `Amends D156` statement with an id, and the link has status `amended`, which `Pair` and `parse_supersessions` read as a resolved pair.",
+      "reason": null
+    },
+    {
+      "name": "Appended text in docs/decisions.md and CHANGELOG.md",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:1540, 2125, 3701; crates/athena-core/src/reading.rs:8409, 8420, 10253; crates/athena-cli/src/decisions.rs:526, 632",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus; cargo test -p athena-core reading",
+      "reason": "These tests split decisions.md at the fixed headings D164, D165, D166 and D190 and look for needles after them, or find the Unreleased item by its own text. An appended entry and a new bullet cannot remove a needle, and the changelog item they search for (`check_defined_terms`) is not edited."
+    },
+    {
+      "name": "docs/enforcement.md and every new tracked text (D218, changelog, enforcement bullet)",
+      "dependent": "xtask/tests/policy.rs:641-675 `every_test_named_in_the_enforcement_map_exists` (reads only `| M` rows of docs/enforcement.md); the boundary-word scan and the email allow-list over tracked files (`boundary_words()` in xtask/tests/policy.rs; `[personal_data]` in athena.toml)",
+      "kind": "rule",
+      "test": "cargo test -p xtask",
+      "reason": "Only a prose bullet is added under `## Prose-only in v0`, with no `| M` row, so no test name is added to the scanned set. The new text avoids the banned words and email-like text."
+    },
+    {
+      "name": "Role prompt budgets",
+      "dependent": "crates/athena-cli/tests/budgets.rs:125 `system_facts_budgets_match_computed` and :340 `every_role_set_is_within_its_budget`; docs/system-facts.md budget lines",
+      "kind": "rule",
+      "test": "cargo test --locked, which includes crates/athena-cli/tests/budgets.rs",
+      "reason": "The advisory block is built at run time into the producer user prompt, which is not one of the always-loaded prompt files that the budget sets measure. No prompt file or system-facts line changes."
+    },
+    {
+      "name": "The disk test and the slot code it exercises",
+      "dependent": "crates/athena-core/src/slots.rs:172 `try_acquire`, :221 `try_slots`; other users of `build_folder_queue`: run/tests.rs:7765, 12321, 12533, 12573; run/mod.rs:1528 `take_build_folder` (the `[parallel] max_concurrency` path reaches the slot through it)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib disk::tests; cargo test --locked",
+      "reason": "Only a test-only helper and the one assertion in `disk::tests` change. `build_folder_queue`, `BuildFolder`, `SlotQueue` and slots.rs are not edited, so no production caller or mode sees a difference."
+    },
+    {
+      "name": "The `Governing` struct",
+      "dependent": "decision_links.rs `Governing` struct literal at :211 and test :800; briefs.rs test :4066",
+      "kind": "code",
+      "test": "The existing decision_links tests at :797-846.",
+      "reason": "Its fields are not changed. `mentioning` reuses it, with `paths` holding the matched planned paths."
+    },
+    {
+      "name": "The check names `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`",
+      "dependent": "The recorded Athena checks (fmt, clippy, test) that criterion 6 and the job's verdict read; D115 and D43 in docs/decisions.md",
+      "kind": "rule",
+      "test": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "reason": "The plan adds no check and renames none: the three commands run unchanged on the final tree, and athena.toml and the workflows are not edited."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff. The docs/decisions.md diff must contain only added lines, and the added entry must be `## D218 ·` with a `**Provenance:**` bullet. It must give the root cause: decisions are prose with no link to the files they govern, and the producer brief listed only decisions linked by path in `[[governs]]`. It must cite introspections 20261106-042756-h268, 20261106-191104-tvy1 and 20261217-223443-dqwx and jobs 20261010-225741-yvk0, 20261105-180339-w5h7 and 20261102-223344-sqs9. The CHANGELOG diff must name the same cause and the disk-test cause, stated as an estimate unless the producer measured it. Then run `cargo test -p athena-cli decisions` and `cargo test -p xtask`; they read the real log and list.",
+      "command": "git diff -- docs/decisions.md CHANGELOG.md docs/decision-links.toml",
+      "observes": "Only added lines in decisions.md, a D218 entry with the named ids, and a changelog bullet with both causes. The decisions tests pass, which shows the \"Amends D156\" statement and its D156→D218 link resolve, and the xtask policy tests pass, which shows the entry and bullets break no scan.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff. decision_links.rs must show a new `pub fn mentioning` taking the log text and the planned paths and returning one entry per decision with its id and matched planned paths, skipping Provenance bullets and matching the three forms, plus `pub fn briefed` and `pub struct Briefed`. In briefs.rs, `governing_decisions_section` must print, under `GOVERNING_HEADING`, one `- D<n> names <path>` line per mentioned decision and the words amend, supersede and reword. Then run the briefs tests, which assert the printed text.",
+      "command": "git diff -- crates/athena-data/src/decision_links.rs crates/athena-context/src/briefs.rs && cargo test -p athena-context governing_decisions",
+      "observes": "The new pub function and struct exist, and the producer brief text carries the id, the matched path and the amend, supersede or reword instruction.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Three layers of new tests. (a) decision_links.rs tests call the pure `mentioning` and `briefed` with a literal log and planned paths. The log has: a decision whose prose says `the help text in main.rs` (planned `crates/athena-cli/src/main.rs`, bare form); a decision that mentions `docs/decisions.md` in decisions.md style (full path); one that names only unrelated files; one whose only mention is in a Provenance continuation line; one that mentions `xtask/src/main.rs`, `main.rs.bak` and `remain.rs`; and a preamble line naming the file. Assertions: the first two are returned with the matched path; the unrelated, Provenance-only, longer-name, other-directory and preamble ones are not; with seven decisions mentioning one file at most 5 come back, full-path ones first; a (decision, path) pair already in `[[governs]]` is absent from `mentioned` but present in `governing`. (b) briefs.rs tests build `Briefed` values and assert the section text, and that an empty `Briefed` gives an empty section and an unchanged prompt. (c) a new test `the_producer_prompt_lists_decisions_that_only_mention_a_planned_file` in run/tests.rs, next to tests.rs:5001, drives `Athena::go` end to end.",
+      "command": "cargo test -p athena-data decision_links && cargo test -p athena-context governing_decisions && cargo test -p athena-core the_producer_prompt",
+      "observes": "The decisions that mention a planned file only in prose appear in the producer brief with id and matched path, and the negative cases (no planned path, longer name, other directory, Provenance, preamble) do not. The end-to-end prompt also still carries `D02 governs README.md`.",
+      "fails_without": "Delete `mentioning` or `briefed` and the new tests do not compile, so the run fails. Break the matching so that it ignores prose, and `a_decision_that_only_mentions_a_planned_file_is_briefed` fails because D50 is missing from the brief. Loosen the boundary, and `a_longer_name_or_another_directory_is_not_matched` fails. Drop the Provenance skip and the Provenance-only decision appears, which fails its test.",
+      "seam": "Production entry points: `decision_links::mentioning` and `briefed` (pure; new in step 2); `briefs::governing_decisions_section` and `producer_prompt_with_governing` (briefs.rs:1664 and 1689; exist, signatures change in step 3). End to end: `Athena::go` through `dispatch` (run/mod.rs:1503-1509) calls `governing_decisions` (checks.rs:816). Fake: the existing scripted agent, where `editing(counts, prompts, extra)` (run/tests.rs:4433) records each producer `user_prompt`, and `governed_repo` (4405) and `governed_job_with` (4462) build the repository and run the job; all exist. The repository is injected by `commit_file` (tests.rs:361) of a decision log whose D14 prose names `README.md`. The unit layers need no fake: the log text is the input. The matching logic is in production code, not in the fake."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the checks.rs diff. It must show a change only in the body and return type of `governing_decisions` (checks.rs:816-823) with its doc comment, with `decision_gate` (80-115), `unreconciled_decisions` (697) and `unreconciled_in_snapshot` (734) not in the diff, and no `Err` or hold path added. The tests.rs diff must only add the new test. The existing `governed_` tests (tests.rs:4502-5222) cover the gate's refusals and pass unchanged. The refusal corpus reads docs/decisions.md and CHANGELOG.md by splitting at fixed headings, so the appended D218 leaves them intact. The matcher is a string scan for advisory text, not a reading rule, so no corpus case is added and no case id is cited; the corpus run is only a check that nothing it reads was disturbed.",
+      "command": "git diff -- crates/athena-core/src/run/checks.rs crates/athena-core/src/run/tests.rs && cargo test -p athena-core governed_ && cargo test -p athena-core --test refusal_corpus && cargo test -p athena-cli decisions",
+      "observes": "The gate diff is limited to the brief-reading method. The governed_ tests, the refusal corpus and the decisions tests pass with no changed expectations: 0% of newly refused readings.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Run the command, then run it 5 or more times, including once with `-- --test-threads=16` and once beside the rest of `cargo test -p athena-core --lib` in the same run. Read the disk.rs diff: every changed line is inside `mod tests`, `build_folder_queue` (disk.rs:655), `BuildFolder` and its `Drop` (disk.rs:684) are untouched, and the line at 1405 still asserts the slot is acquired. The recorded `cargo test --locked` on the final tree is cited under criterion 6.",
+      "command": "cargo test -p athena-core --lib disk::tests",
+      "observes": "All disk tests pass on each repeated run. The helper test shows that a slot held for a moment is picked up and a never-freed slot is reported as not free. The immediate assertions at disk.rs:1402-1404 (target gone, source kept, holder file gone) still run right after `drop(folder)`.",
+      "fails_without": "Put the single `try_acquire().unwrap().is_some()` back at disk.rs:1405: the test then fails whenever a parallel test's forked child still holds the slot's file description at that instant, which is not deterministic. The deterministic evidence is the helper test: with a hold of about 150 ms a plain `try_acquire` gives None and `slot_within` returns the slot, and with a never-released slot `slot_within` returns None, so the helper cannot hide a never-freed slot. If `drop(folder)` left the target or the holder file in place, the immediate assertions at 1402-1404 fail without any wait.",
+      "seam": "Production code driven: `build_folder_queue(&state)` (disk.rs:655), `SlotQueue::try_acquire` (slots.rs:172), `hold_the_folder` (disk.rs:1341, a test helper that calls `acquire` and builds a `BuildFolder`) and `BuildFolder::drop` (disk.rs:684). Fixture: a `tempfile::tempdir()` state per test (as at disk.rs:1392-1393), so no state is shared by path. The new test-only helper `slot_within(queue, limit)` (added in step 6) polls the real `try_acquire`. The brief hold in the helper test is a real `Slot` taken with `queue.try_acquire()` on a scoped thread (a scoped thread with `queue.acquire` already exists at disk.rs:1368-1386) and dropped after a sleep; no fake lock is used. The poll helper is new (step 6); every other piece exists."
+    },
+    {
+      "criterion": 6,
+      "method": "After the last edit, run the three Athena checks in this order on the final tree and cite the recorded passing result of each, with the test counts of the full `cargo test --locked`, which includes crates/athena-cli/tests/budgets.rs and `disk::tests`. If any file is edited after the run, run all three again. A recorded passing check on that tree counts under D115. The producer brief section is built by code at run time and sits outside the always-loaded prompt sets, and docs/system-facts.md and the prompt files are not edited, so the budget lines are unchanged.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "fmt reports no diff, clippy reports no warning on all targets, and the full test run passes in every crate, including `every_role_set_is_within_its_budget` (crates/athena-cli/tests/budgets.rs:340), `system_facts_budgets_match_computed` (budgets.rs:125), `the_real_list_and_log_leave_no_link_unresolved` (crates/athena-cli/src/decisions.rs:589) and the disk test `dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free` (disk.rs:1390), all on the same tree.",
+      "fails_without": "Each check fails if its part of the change is missing or wrong. fmt: any unformatted new code fails `cargo fmt --all --check`. clippy and test: if the tests at briefs.rs:4064-4096 are not updated to build `Briefed`, `--all-targets` does not compile, so clippy and test fail. Disk: without the poll helper, the single `try_acquire` at disk.rs:1405 can return None under the parallel full run, which is how the recorded `cargo test --locked` of 6dka failed (D43). Docs: if D218 holds a bare `supersedes` or `amends` with no id, or the D156→D218 link is missing, `the_real_list_and_log_leave_no_link_unresolved` fails. Budgets: if a prompt file or a system-facts budget line changed, `every_role_set_is_within_its_budget` or `system_facts_budgets_match_computed` fails.",
+      "seam": "Production entry points: the three Athena checks as Athena runs them (`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`), which build and run every crate's lib, unit and integration tests, including `Athena::go` tests in crates/athena-core/src/run/tests.rs, `disk::tests` in crates/athena-core/src/disk.rs and crates/athena-cli/tests/budgets.rs. Fixture: the real final working tree of the job, with no fake and no injection; the parallel test threads of `cargo test --locked` are themselves the load under which the 6dka run failed. The seam exists: the commands and all the tests named above exist today (budgets.rs:125 and 340, decisions.rs:589, disk.rs:1390), and no plan step adds one. Step 8 runs the three commands as the last step of the producer's work."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "80489a9c17d4720c92d6ebf0df023e057114dc073b715a50bbbf498871152862"
+}
