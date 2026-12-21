@@ -5025,6 +5025,43 @@ mod produce_and_verify_order_tests {
     }
 
     #[test]
+    fn the_producer_prompt_lists_a_decision_that_only_names_a_planned_file_in_prose() {
+        use athena_context::briefs::GOVERNING_HEADING;
+        // D14 names `README.md` in its Decision text and has no `[[governs]]` entry. D16 names it only in its
+        // Provenance bullet, and D17 names another file.
+        let log = format!(
+            "{DECISIONS}\n## D14 · The README text\n\n- **Decision:** `README.md` says the demo runs once.\n\n\
+             - **Provenance:** a\n\n## D16 · A read\n\n- **Provenance:** Read: `README.md`.\n\n\
+             ## D17 · Other\n\n- **Decision:** `docs/other.md` holds it.\n\n- **Provenance:** b\n"
+        );
+        let section_of = |repo: &tempfile::TempDir| {
+            let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+            let counts = Arc::new(Counts::default());
+            let _ = governed_job_with(repo, editing(counts, prompts.clone(), Vec::new()));
+            let first = prompts.lock().unwrap()[0].clone();
+            let at = first
+                .find(GOVERNING_HEADING)
+                .unwrap_or_else(|| panic!("no governing section in the producer prompt:\n{first}"));
+            first[at..].to_string()
+        };
+        let repo = governed_repo(GOVERNING);
+        commit_file(&repo, "docs/decisions.md", &log);
+        let section = section_of(&repo);
+        assert!(section.contains("D02 governs README.md"), "{section}");
+        assert!(section.contains("D14 names README.md"), "{section}");
+        assert!(!section.contains("D16"), "{section}");
+        assert!(!section.contains("D17"), "{section}");
+        assert!(!section.contains("D12"), "{section}");
+
+        // With no list the section is still printed for the decision that names the file.
+        let repo = self::repo();
+        commit_file(&repo, "docs/decisions.md", &log);
+        let section = section_of(&repo);
+        assert!(section.contains("D14 names README.md"), "{section}");
+        assert!(!section.contains("governs README.md"), "{section}");
+    }
+
+    #[test]
     fn governed_edit_with_an_amending_entry_and_link_reaches_the_verifier() {
         use athena_data::decision_links::GATE_REASON_PREFIX;
         let repo = governed_repo(GOVERNING);

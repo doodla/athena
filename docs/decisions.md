@@ -7095,3 +7095,59 @@ should replace those estimates with its figures.
 - **Provenance:** Request 20261221-100029-2efj, a retry of 20261220-092414-8g1f. Read: `briefs.rs`, `briefs/reader.rs`,
   `docs/system-facts.md`, D213. Ran: `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`
   and the checks. Not measured: the effect on readings, and how often a reclaim kills a run.
+
+## D218 · A decision whose text names a file the change edits is shown to the producer; the cause of the contradicting-decision class is that the log is prose with no link to the files it governs
+
+- **Status:** Accepted and built; information only. Amends D156: the producer brief still lists the decisions linked by
+  `[[governs]]` as before, and now also lists decisions that only name a planned file. Files:
+  `crates/athena-data/src/decision_links.rs`, `crates/athena-context/src/briefs.rs`,
+  `crates/athena-core/src/run/checks.rs`, `docs/decision-links.toml`, `docs/enforcement.md` and `CHANGELOG.md`.
+- **Case:** The failure class behavior-change-leaves-contradicting-decision-record-caught-only-at-final-verdict, seen in
+  six jobs. A job changes a file or a behavior and leaves a decision that describes it saying the opposite. Job
+  20261010-225741-yvk0 left D08 saying agents lose history. Job 20261105-180339-w5h7 left the help text of
+  `athena drain` stale. Job 20261102-223344-sqs9 contradicted D152 about the ontology test. Each was found only at the
+  final verdict.
+- **Root cause:** Decisions are prose, and nothing links a decision to the files and behaviors it governs. The producer
+  was shown only the decisions that `docs/decision-links.toml` links to a path (D156). A decision that merely names the
+  file a change edits, in its Decision, Case or Tradeoff text, was never shown, so the producer had no step that
+  searched the decisions for statements its change reverses.
+- **Decision:** `mentioning(log, planned)` and `briefed(base_links, base_log, planned)` in
+  `athena_data::decision_links` find the decisions whose text names a planned path, and the producer brief lists them
+  after the linked ones under the same heading, as `- D<n> names <path>`, with the advice to read each entry and, if the
+  change makes it false, to amend, supersede or reword it in the same change. A path matches by its full text, by a
+  suffix that starts at a `/` (`run/producer.rs`), or by its bare file name. It never matches inside a longer name
+  (`reproducer.rs`, `producer.rs.bak`) or a different directory (`reading/checks.rs` for `run/checks.rs`).
+  `docs/decisions.md`, `docs/decision-links.toml` and `CHANGELOG.md` are never matched, as every job plans them. The
+  log's header and the Provenance bullets are not searched: a Provenance line lists what an entry read, which is not a
+  statement about the file. Per planned path the list is cut to 5 (`MENTION_CAP`), ranked by how much of the path the
+  text writes and then newest first. The older side of a link whose status is `superseded` goes last, so it takes a slot
+  only when fewer than 5 other decisions are found. A decision already listed as linked is not listed again. The brief
+  base is the base commit, because the brief is built before any candidate exists. This is advice only: no gate, check
+  or refusal rule is added, and `decision_gate`, `unreconciled` and `link_problems` are unchanged.
+- **Reach:** Job sqs9 is reached directly: D152 names `crates/athena-cli/tests/ontology.rs` in its Decision text, and no
+  `[[governs]]` entry covers that file. Job yvk0 was already covered by the `[[governs]]` entry of D08 for
+  `crates/athena-git/src/snapshot.rs`; the real-log test shows D08 listed once as a link there. Job w5h7 is not reached
+  by the real log: its stale help text lived in code, and a search of the log finds it only when a decision names
+  `main.rs`. D156 fixed that instance by building the help text from the ceiling constant. A test fixture shows the
+  mechanism for a decision that does name `main.rs`; it is a fixture, not the record of that job.
+- **Alternatives:** (a) Refuse a job that touches a file a decision names unless the decision is changed: rejected. A
+  mention is not a reversal, so correct work would be blocked, and the failing stage lacked information, which the brief
+  can give. D156 alternative (b) keeps its rejection of prose scanning as a gate; here the match is by file name and
+  advisory. (b) Add a path field to every entry of the log: rejected, it edits existing entries and a hand-kept field
+  drifts like the prose it replaces. (c) Search Provenance bullets too: rejected, five newer entries that only read a
+  file would fill the cap. (d) Match by word overlap: rejected, it finds statements, not the code they describe.
+- **Tradeoff:** A mention is not a contradiction, so some listed decisions stay true. A bare `main.rs` can name another
+  crate's file. The cap of 5 per path can leave out a decision that names the file. A decision that names a file only in
+  Provenance, or by another spelling such as a module path, is not listed. The brief grows by at most a paragraph and 5
+  lines per planned path. The effect on the contradiction count is not measured.
+- **Reversal cost:** Remove `mentioning`, `briefed`, `MENTION_CAP` and the `how` field of `Governing`, the mention
+  paragraph in `governing_decisions_section`, and call `governing` again in `Athena::governing_decisions`; delete the
+  tests, this entry's link and the changelog bullet. Expected share of past accepted readings newly refused, 0%: no
+  reading check is edited.
+- **Provenance:** Request for the class, from introspections 20261106-042756-h268, 20261106-191104-tvy1 and
+  20261217-223443-dqwx, with jobs 20261010-225741-yvk0, 20261105-180339-w5h7 and 20261102-223344-sqs9. Read:
+  `crates/athena-data/src/decision_links.rs`, `crates/athena-context/src/briefs.rs`,
+  `crates/athena-core/src/run/checks.rs`, `docs/decision-links.toml`, D08, D152, D156, D158. Ran:
+  `cargo test -p athena-data decision_links`, `cargo test -p athena-context governing`,
+  `cargo test -p athena-core --lib the_producer_prompt` and the checks. Not measured: how many past contradictions a
+  listed mention would have prevented.

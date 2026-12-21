@@ -1657,29 +1657,64 @@ pub fn verifier_brief_with_evidence(
 /// The heading of the producer prompt's section on governing decisions.
 pub const GOVERNING_HEADING: &str = "## Decisions that govern files you will change";
 
-/// The producer prompt's section on the decisions that govern files the plan expects to change: for each
-/// decision its id, the planned paths it governs, and the rule for reconciling it. The rule is the one the
-/// decision gate applies before the verifier starts; the section says that one send-back is allowed.
-/// Empty `governing` gives an empty section.
+/// The producer prompt's section on the decisions that touch files the plan expects to change, under one
+/// heading. Decisions linked to a path (`GovernedBy::Link`): for each its id, the planned paths it governs,
+/// and the rule for reconciling it. The rule is the one the decision gate applies before the verifier starts;
+/// the section says that one send-back is allowed. Decisions whose text only names a planned file
+/// (`GovernedBy::Mention`, found by [`athena_data::decision_links::mentioning`]): for each its id and the
+/// planned paths it names, with the advice to read it and to amend, supersede or reword it in the same change
+/// when the change makes it false. Nothing refuses a change for a mention. The link part comes first and is
+/// the same text as when there are no mentions. Empty `governing` gives an empty section.
 pub fn governing_decisions_section(governing: &[athena_data::decision_links::Governing]) -> String {
+    use athena_data::decision_links::{GovernedBy, MENTION_CAP};
     if governing.is_empty() {
         return String::new();
     }
-    let mut out = format!(
-        "{GOVERNING_HEADING}\n\nA decision in `docs/decisions.md` governs each path listed below. A change \
-         that touches one of them fails before the verifier starts unless the same change reconciles the \
-         decision: add an entry (`## D<n> · title`) to `docs/decisions.md` that amends or supersedes the \
-         decision, or says it was checked and stands, and add a `[[link]]` to `docs/decision-links.toml` \
-         whose `older` is the decision's id and whose `newer` is the new entry's id. Do this in the same \
-         change, the first time. A change that still leaves one unreconciled is sent back once with the \
-         gate's message, and then fails.\n\n"
-    );
-    for g in governing {
+    let linked: Vec<_> = governing
+        .iter()
+        .filter(|g| g.how == GovernedBy::Link)
+        .collect();
+    let named: Vec<_> = governing
+        .iter()
+        .filter(|g| g.how == GovernedBy::Mention)
+        .collect();
+    let mut out = format!("{GOVERNING_HEADING}\n\n");
+    if !linked.is_empty() {
+        out.push_str(
+            "A decision in `docs/decisions.md` governs each path listed below. A change \
+             that touches one of them fails before the verifier starts unless the same change reconciles the \
+             decision: add an entry (`## D<n> · title`) to `docs/decisions.md` that amends or supersedes the \
+             decision, or says it was checked and stands, and add a `[[link]]` to `docs/decision-links.toml` \
+             whose `older` is the decision's id and whose `newer` is the new entry's id. Do this in the same \
+             change, the first time. A change that still leaves one unreconciled is sent back once with the \
+             gate's message, and then fails.\n\n",
+        );
+        for g in &linked {
+            out.push_str(&format!(
+                "- {} governs {}\n",
+                g.decision,
+                g.paths.join(", ")
+            ));
+        }
+    }
+    if !named.is_empty() {
+        if !linked.is_empty() {
+            out.push('\n');
+        }
         out.push_str(&format!(
-            "- {} governs {}\n",
-            g.decision,
-            g.paths.join(", ")
+            "The decisions below are linked to no path, but their text names a file you will change, by its \
+             path or its file name. This is a search by name, not a finding: a decision that names a file \
+             may not be reversed by your change. Before you change the file, read each entry in \
+             `docs/decisions.md`. If your change makes a statement of one false, amend or supersede it in \
+             a new entry (and add a `[[link]]` to `docs/decision-links.toml` whose `older` is its id and \
+             whose `newer` is the new entry's id), or reword the text that restates it, in the same \
+             change. Nothing refuses a change for these entries. At most {MENTION_CAP} are listed for each \
+             file, the ones that write the most of its path first and then the newest; search \
+             `docs/decisions.md` for the file name to find the rest.\n\n"
         ));
+        for g in &named {
+            out.push_str(&format!("- {} names {}\n", g.decision, g.paths.join(", ")));
+        }
     }
     out
 }
@@ -4062,10 +4097,11 @@ mod tests {
 
     #[test]
     fn governing_decisions_name_the_id_the_path_and_the_reconcile_rule() {
-        use athena_data::decision_links::Governing;
+        use athena_data::decision_links::{GovernedBy, Governing};
         let governing = [Governing {
             decision: "D08".into(),
             paths: vec!["crates/athena-git/src/snapshot.rs".into()],
+            how: GovernedBy::Link,
         }];
         let section = governing_decisions_section(&governing);
         assert!(section.starts_with(GOVERNING_HEADING), "{section}");
@@ -4087,6 +4123,79 @@ mod tests {
         assert!(!section.contains("crates/athena-core"));
         let prompt = producer_prompt_with_governing("PROMPT", &governing);
         assert_eq!(prompt, format!("PROMPT\n\n{section}"));
+    }
+
+    fn named(id: &str, path: &str) -> athena_data::decision_links::Governing {
+        athena_data::decision_links::Governing {
+            decision: id.into(),
+            paths: vec![path.into()],
+            how: athena_data::decision_links::GovernedBy::Mention,
+        }
+    }
+
+    #[test]
+    fn governing_decisions_for_a_mention_say_to_amend_supersede_or_reword_and_refuse_nothing() {
+        let section = governing_decisions_section(&[named("D152", "crates/a/tests/ontology.rs")]);
+        assert!(section.starts_with(GOVERNING_HEADING), "{section}");
+        for text in [
+            "- D152 names crates/a/tests/ontology.rs",
+            "amend or supersede",
+            "reword",
+            "in the same change",
+            "docs/decision-links.toml",
+            "Nothing refuses a change for these entries",
+            "At most 5 are listed for each file",
+            "search `docs/decisions.md` for the file name",
+        ] {
+            assert!(
+                section.contains(text),
+                "the section omits {text}: {section}"
+            );
+        }
+        assert!(!section.contains("fails before the verifier starts"));
+        assert!(!section.contains("governs"));
+    }
+
+    #[test]
+    fn governing_decisions_with_links_and_mentions_keep_the_link_text_and_one_heading() {
+        use athena_data::decision_links::{GovernedBy, Governing};
+        let link = Governing {
+            decision: "D08".into(),
+            paths: vec!["crates/athena-git/src/snapshot.rs".into()],
+            how: GovernedBy::Link,
+        };
+        let link_only = governing_decisions_section(std::slice::from_ref(&link));
+        let both = governing_decisions_section(&[
+            link,
+            named("D157", "crates/athena-git/src/snapshot.rs"),
+        ]);
+        assert!(both.starts_with(&link_only), "{both}");
+        assert_eq!(both.matches(GOVERNING_HEADING).count(), 1);
+        assert!(both.contains("\n\nThe decisions below are linked to no path"));
+        assert!(both.ends_with("- D157 names crates/athena-git/src/snapshot.rs\n"));
+    }
+
+    #[test]
+    fn governing_decisions_that_only_name_a_planned_file_in_prose_reach_the_producer_prompt() {
+        // A decision with no `[[governs]]` entry that restates the help text of `main.rs` in prose, one that
+        // names a file nobody plans, and one that names the planned file only in its Provenance bullet.
+        let log = "# Log\n\n\
+            ## D20 · The help text\n\n- **Decision:** `athena drain --help` prints the ceiling (`main.rs`).\n\n- **Provenance:** a\n\n\
+            ## D21 · Another file\n\n- **Decision:** `docs/other.md` holds it.\n\n- **Provenance:** b\n\n\
+            ## D22 · A read\n\n- **Decision:** x.\n\n- **Provenance:** Read: `crates/athena-cli/src/main.rs`.\n";
+        let planned = vec!["crates/athena-cli/src/main.rs".to_string()];
+        let list = athena_data::decision_links::briefed("", log, &planned);
+        let prompt = producer_prompt_with_governing("PROMPT", &list);
+        assert!(prompt.starts_with("PROMPT\n\n"), "{prompt}");
+        assert!(prompt.contains(GOVERNING_HEADING), "{prompt}");
+        assert!(
+            prompt.contains("- D20 names crates/athena-cli/src/main.rs"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("D21"), "{prompt}");
+        assert!(!prompt.contains("D22"), "{prompt}");
+        // Without the search the producer is told nothing, as before.
+        assert_eq!(producer_prompt_with_governing("PROMPT", &[]), "PROMPT");
     }
 
     #[test]
