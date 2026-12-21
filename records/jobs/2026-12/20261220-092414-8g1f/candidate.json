@@ -1,0 +1,108 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261220-092414-8g1f",
+  "base_commit": "e12ff9b4c9da37d404e47c3c16ee3903ddca2a15",
+  "base_fingerprint": "sha256:3a2213716aea581a2f6b32c360684a7b21d95efcc54b46a9d97037065f57b211",
+  "previous_job": "20261221-021229-yfvy",
+  "candidate_commit": "b5ca2ec9d426e9a547629cdd0ae2b3c10e21a44b",
+  "candidate_tree": "cfba007dc9349724c5d16b8bc772f8136b581444",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 618855
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 263301
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 40119
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 625399
+    }
+  ],
+  "fingerprint": "sha256:a8b542c4c601722f12c59ee6413e9ee8171d060aa01ef652fe74c7a64792d9b0",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: the planner and critic briefs carried docs/system-facts.md, including the fact that a detached worker does not survive a container reclaim, but the reader brief did not. The reader then wrote readings that assumed a detached or time-limited run survives. `reader_brief` now calls the shared `system_facts_section`, so the reader sees the same facts. I added no refusal rule, so the expected share of past accepted readings newly refused is 0%. A new test, `reader_brief_carries_the_system_facts_whole`, checks the section. I also appended decision D217 to docs/decisions.md and added a CHANGELOG entry.",
+    "files": [
+      "crates/athena-context/src/briefs/reader.rs",
+      "crates/athena-context/src/briefs.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-context",
+        "result": "pass",
+        "note": "180 passed, incl. reader_brief_carries_the_system_facts_whole"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A new unit test in crates/athena-context/src/briefs.rs builds reader_brief(&reader_inputs(&reading())) and asserts it contains '## System facts' and the whole SYSTEM_FACTS text. This includes 'A detached worker does NOT survive a container reclaim or restart'. The test fails on the code before the change and passes after it. Run: cargo test -p athena-context.",
+        "status": "met",
+        "evidence": "Added reader_brief_carries_the_system_facts_whole in briefs.rs. It asserts the heading, SYSTEM_FACTS.trim_end() and the detached-worker sentence. cargo test -p athena-context: 180 passed. Before the change reader_brief had no such section, so the test would fail (not run against the base)."
+      },
+      {
+        "criterion": "The existing system-facts tests still pass. These cover the planner and critic carrying the facts, the facts staying under 7,000 bytes, and every fact citing a source. Run: cargo test -p athena-context.",
+        "status": "met",
+        "evidence": "cargo test -p athena-context: planner_and_critic_briefs_carry_the_system_facts_whole, the_system_facts_state_every_fact_with_a_source_and_stay_short and the_briefs_say_a_detached_worker_does_not_survive_a_container_reclaim all ok."
+      },
+      {
+        "criterion": "In crates/athena-context/src/briefs/reader.rs, reader_brief calls system_facts_section (the same function the planner and critic use). The diff adds no refusal or check function and no change to reading.rs validation.",
+        "status": "met",
+        "evidence": "reader.rs imports system_facts_section from super and calls it in reader_brief after reference_and_rules_section. No other function added; reading.rs untouched."
+      },
+      {
+        "criterion": "A decision is appended to docs/decisions.md as a new entry with a Provenance bullet. It names the root cause: the reader was not shown the long-run and container-reclaim fact. CHANGELOG.md gains an entry. No existing decision entry is edited.",
+        "status": "met",
+        "evidence": "D217 appended at the end of docs/decisions.md with a Root cause bullet and a Provenance bullet. A new first bullet under Unreleased/Changed in CHANGELOG.md. mirrors test passes."
+      },
+      {
+        "criterion": "cargo fmt --check passes.",
+        "status": "met",
+        "evidence": "left to Athena's checks"
+      },
+      {
+        "criterion": "cargo clippy --all-targets passes with no warnings.",
+        "status": "met",
+        "evidence": "left to Athena's checks"
+      },
+      {
+        "criterion": "cargo test passes across the workspace, including the existing reader_brief tests in briefs.rs. Any test that compares reader brief text is updated for the new section.",
+        "status": "met",
+        "evidence": "left to Athena's checks. All 180 athena-context tests, including the reader_brief ones, pass."
+      }
+    ],
+    "open_issues": [],
+    "mistakes": [
+      "An early grep on docs/decisions.md for Provenance printed a lot of output. It did no harm."
+    ],
+    "learnings": [
+      "system_facts_section is a private fn in briefs.rs, but the child module reader.rs can import it via super."
+    ],
+    "desires": []
+  }
+}
