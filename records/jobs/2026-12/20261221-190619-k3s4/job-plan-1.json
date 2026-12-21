@@ -1,0 +1,252 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-190619-k3s4",
+  "round": 1,
+  "at": "2026-12-21T21:50:32.908535461Z",
+  "invocation_seq": 3,
+  "approach": "The producer brief says nothing about tests that touch process-wide or machine-wide state. It has `existing_tests_section` (crates/athena-context/src/briefs.rs:844, called at :765), which covers only tests that read changed output. So producers wrote tests for lock files, flock, env vars, the current directory or inherited fds that pass alone and fail in the parallel run (jobs 20261109-054532-zryy and 20261217-223501-6dka). The fix gives the producer that information and adds no refusal rule or check. Add a private `shared_state_tests_section()` after `existing_tests_section`. Call it in `producer_brief_with_evidence` right after line 765, before `## Commands Bash may run` (line 766). The heading is `## Tests that touch shared process or machine state`. It says four things. (1) A test touching state shared by the test process or machine (lock files and flock, environment variables, the current directory, fixed paths or ports, file descriptors inherited by child processes) passes alone and can fail in the parallel run. (2) Isolate that state per test (a per-test temporary directory or a path passed in), or serialize the tests that share it, or poll for it with a bounded wait. (3) Before reporting, run the whole crate with `cargo test -p <crate>`, in parallel as cargo runs it and not with `--test-threads=1`, in the foreground or as a tracked run, and read the output. (4) Report a criterion that a test shows as met only from output you have seen; a test that fails in that run is not met, even if it passes alone. The section also says a criterion only Athena's recorded checks can show stays left to them, as the `criteria_check` section says. This is a change from my round-1 plan. That plan told the producer to run the full `cargo test --locked`, which contradicts `criteria_check_section` (briefs.rs:917-921: the full test run \"is not yours to run\"). The new section stays at crate level, as the request's criterion 1 says, and a test asserts it does not name `cargo test --locked`. The cause is named in the CHANGELOG.md bullet and in D218. A new unit test `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` is selected by `cargo test -p athena-context producer_brief`. It fails on the base, where the heading is absent. No reading rule, parser, stem list or admission check is added or changed, so the refusal-corpus mapping does not apply and the share of past accepted readings newly refused is 0%. Both earlier candidates (the working-copy marker guard and the decision links) are dropped and not redone. Round-1 findings 1 and 2 (criterion 4 had no fails_without and no seam) are answered in the criterion 4 demonstration below.",
+  "decisions": [
+    {
+      "choice": "Give the producer brief a new always-present section about shared-state tests, as a sibling of existing_tests_section, scoped to a crate-level parallel run (not the full workspace run).",
+      "reason": "The stage that failed was the producer, and what it lacked was the knowledge that a test touching process-wide or machine-wide state must be isolated or serialized and must be run in the parallel run of its crate. The brief is the cheapest place to supply it, and existing_tests_section (briefs.rs:844) already uses the same pattern and is rendered for plain, retry and evidence briefs (call at :765 in producer_brief_with_evidence, which producer_brief at :734 wraps). The section stops at `cargo test -p <crate>` because criteria_check_section (briefs.rs:917-921) tells the producer that a full-suite run is left to Athena's checks; telling it to run `cargo test --locked` would contradict that.",
+      "rejected": [
+        {
+          "option": "Add a check that runs changed tests several times in parallel and shuffled before the verifier (proposal of introspection 20261215-163825-b9hg).",
+          "why": "It is a new gate or check. The request prefers information over refusal and puts such a check out of scope. Information to the producer can prevent the failure, so no refusal rule is allowed."
+        },
+        {
+          "option": "Tell the producer to run the full `cargo test --locked` in the foreground (second half of the proposal of introspection 20261221-190557-z8f1).",
+          "why": "briefs.rs:917-921 already says a full-suite run is left to Athena's checks, so the two texts would contradict. The crate-level run in parallel exposes the same shared-state failures within the crate the producer changed."
+        },
+        {
+          "option": "Re-do the working-copy marker guard of job 20261109-054532-zryy.",
+          "why": "That marker is absent on the base. It is one instance, not the class, and the request asks not to work around an instance."
+        },
+        {
+          "option": "Put the guidance in a producer prompt file under crates/*/prompts or in docs/system-facts.md.",
+          "why": "The producer set is 1043 of 1200 tokens (docs/system-facts.md) and a prompt-file edit would touch the budget tests and governance files. Text in briefs.rs sits outside those sets."
+        },
+        {
+          "option": "Fix the flaky disk.rs test or redo the decision-links candidate of job 20261217-223501-6dka.",
+          "why": "Both are out of scope: unrelated to the class, and named as dropped in the reading."
+        }
+      ]
+    },
+    {
+      "choice": "Name the test with the `producer_brief_` prefix, and assert the heading, the examples of shared state, the isolate/serialize/poll wording, the parallel crate run, the absence of `cargo test --locked`, and the position between the checks and the commands.",
+      "reason": "The command in criterion 2 is `cargo test -p athena-context producer_brief`; a test whose name contains that substring is run by it. On the base, `.find(heading).expect(...)` panics, so the test fails without the change. The test follows the sibling at briefs.rs:4735-4763.",
+      "rejected": [
+        {
+          "option": "Assert only that the brief is longer, or snapshot the whole brief.",
+          "why": "A length check would not show the guidance is present, and a whole-brief snapshot breaks on every unrelated brief edit."
+        }
+      ]
+    },
+    {
+      "choice": "Append D218 to docs/decisions.md and one CHANGELOG.md bullet, both naming the root cause.",
+      "reason": "Both files are deliverables. crates/athena-core/src/mirrors.rs:1084-1093 (Rule::DecisionEntries) and decision_log_problems (mirrors.rs:354-402) require a new entry heading `## D<n> · <title>` with the id one above the previous highest (D217 at docs/decisions.md:7070, the last entry) and a `- **Provenance:**` bullet. The file is append-only (Rule::AppendOnly, mirrors.rs:1098-1103), so no existing entry is edited.",
+      "rejected": [
+        {
+          "option": "Edit an existing decision such as D213 or D217.",
+          "why": "The file is append-only, and the request puts edits to existing entries out of scope."
+        }
+      ]
+    },
+    {
+      "choice": "Keep the new text free of the literal attribute that opens a test module, and of the words the boundary scan bans (including any word that contains `lease`, such as the verb for shipping a version or the word for a polite request).",
+      "reason": "xtask/tests/policy.rs:1018 splits production text at the first literal test-module attribute, and boundary_words (policy.rs:88-113) bans fixed words. The section does not name the attribute, so it needs no concat! spelling and uses `.to_string()`, which also avoids clippy's useless_format on a `format!` with no arguments.",
+      "rejected": [
+        {
+          "option": "Spell the attribute with concat! as existing_tests_section does (briefs.rs:847).",
+          "why": "Not needed: the section does not name the attribute."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed stage `producer_brief_with_evidence`, a pure String builder. One line per exit: success: the section is appended unconditionally at the new line after briefs.rs:765, and the String is stored as brief-producer.md and sent to the producer by `dispatch` (crates/athena-core/src/run/mod.rs:1296), which is the reader of that state next. fail: cannot happen, the function returns String and has no Result path. error: cannot happen, `writeln!` into a String is ignored with `let _ =` as at briefs.rs:765. hold: cannot happen, there is no I/O or waiting. interrupt: cannot happen, it is a synchronous in-memory function and a restart rebuilds the brief at the next dispatch.",
+      "reason": "The change adds one text section to a pure function, so only the success exit exists, and it leaves the stored brief text that the producer reads.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Add `shared_state_tests_section()` after `existing_tests_section`, call it in `producer_brief_with_evidence` after line 765, and add the unit test `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` after the test at lines 4735-4763.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one bullet under `## [Unreleased]` / `### Changed` that names the root cause, the fix, the test, the dropped candidates, the limits and the 0% share.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append decision D218 after D217 (the last entry, line 7070 onward) in D217's layout, with a Provenance bullet. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-context/src/briefs.rs add `fn shared_state_tests_section() -> String` right after `existing_tests_section` (ends line 858), with a doc comment that names the cause (the brief gave no guidance on tests touching process-wide or machine-wide state). Return a plain string via `.to_string()` (no `format!`, so clippy's useless_format cannot fire; the attribute is not named, so no concat! is needed). Heading `## Tests that touch shared process or machine state`. Text: Cargo runs a crate's tests in parallel in one process; a test that touches state shared by that process or the machine passes alone and can fail in the whole run, or in some orders; the state is lock files and `flock`, environment variables, the current directory, fixed paths or ports, and file descriptors that child processes inherit. For each test you add or change that touches such state, isolate it per test (a per-test temporary directory, or a path passed in), or serialize the tests that share it, or poll for the state with a bounded wait. Before you report, run the whole crate with `cargo test -p <crate>`, in parallel as cargo runs it and not with `--test-threads=1`, in the foreground or as a tracked run, and read the output. Report a criterion that a test shows as met only from output you have seen; a test that fails in that run is not met, even if it passes alone. A criterion that only Athena's recorded checks can show stays left to them, as the `criteria_check` section says. Avoid the banned words and any word containing `lease`.",
+    "In `producer_brief_with_evidence`, add `let _ = writeln!(out, \"{}\", shared_state_tests_section());` directly after `let _ = writeln!(out, \"{}\", existing_tests_section());` (briefs.rs:765) and before `## Commands Bash may run` (line 766).",
+    "Add the unit test `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` after briefs.rs:4763, modelled on the test at 4735-4763. For the plain `producer_brief(&producer_inputs(None))`, retry (`retry.retry_from = Some(seed())`) and `producer_brief_with_evidence(&producer_inputs(None), Some(\"/tmp/ev\"))` briefs: find the heading with `.expect(\"the producer brief has the shared-state section\")`; cut the section the same way (to the next `\\n## `); assert it contains `lock files`, `flock`, `environment variables`, `current directory`, `file descriptors`, `per test`, `serialize`, `poll`, `cargo test -p <crate>`, `in parallel`, `read the output` and `criteria_check`; assert it does not contain `cargo test --locked`; assert the heading is after `## Checks Athena will run` and before `## Commands Bash may run`.",
+    "Add one CHANGELOG.md bullet first under `## [Unreleased]` / `### Changed` (CHANGELOG.md:8-10). It names the failure class (a new test shares global state, order dependent, fails in the parallel run), the root cause (the producer brief gave no guidance on tests that touch process-wide or machine-wide state, seen in jobs 20261109-054532-zryy and 20261217-223501-6dka), the fix (`shared_state_tests_section` in the producer brief; test name), the dropped candidates, the limits (effect on producers not measured; the producer can still skip the run; the full-suite run stays left to Athena's checks), that no refusal rule or check is added so 0% of past accepted readings are newly refused, and the test command. Avoid the banned words, including `lease`.",
+    "Append `## D218 · <title naming the cause: the producer brief carries guidance on tests that touch shared process or machine state>` to docs/decisions.md after line 7097, in D217's layout (Status, Case, Root cause, Decision, Limits, Follow-ups, Alternatives, Tradeoff, Reversal cost, Provenance). Status: accepted and built, information only; files briefs.rs, CHANGELOG.md. Follow-ups: the check that runs changed tests in shuffled parallel order (introspection 20261215-163825-b9hg) is not built. Tradeoff: the brief grows by about one short paragraph (an estimate). Reversal cost: delete the call, the function, the test, this entry's code reference and the changelog bullet; 0% refused. Provenance: request 20261221-190619-k3s4; read briefs.rs, run/mod.rs, mirrors.rs; ran the producer_brief tests and the checks; not measured: the effect on producers. Edit no earlier entry.",
+    "In the foreground, run `cargo test -p athena-context producer_brief`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, and read the output. Fix a failing test or a policy or mirror complaint at its cause."
+  ],
+  "risks": [
+    {
+      "risk": "The producer may over-apply the guidance (serialize needlessly) or ignore it.",
+      "mitigation": "The section is short and generic. It says a shared-state test 'can fail in the parallel run', which is true of any test that shares such state, and it does not tell the producer to skip tests or to avoid parallel runs."
+    },
+    {
+      "risk": "The guidance may not stop every instance of the class, because a producer can still skip the crate-level run. The full-suite run stays left to Athena's checks by the existing criteria_check_section.",
+      "mitigation": "The effect on producers is not measured, and the CHANGELOG.md bullet and D218 say so. The unit test enforces that the information is present, not that producers act on it. Only the producer role gets it, and that is the stage that wrote the tests. A check that runs changed tests in shuffled parallel order was proposed by introspection 20261215-163825-b9hg and is listed in D218 as not built."
+    },
+    {
+      "risk": "The new text contradicts criteria_check_section about who runs the full suite.",
+      "mitigation": "The section names only `cargo test -p <crate>` and refers to the `criteria_check` section for full-suite criteria. The new test asserts the section does not contain `cargo test --locked`."
+    },
+    {
+      "risk": "The new text trips the boundary scan or the test-module marker scan (xtask/tests/policy.rs:88-113, :1018).",
+      "mitigation": "The section avoids the banned words, including any word containing `lease`, and does not spell the test-module attribute. The full `cargo test --locked` runs the policy test; step 6 runs it."
+    },
+    {
+      "risk": "The decision heading fails the DecisionEntries mirror check.",
+      "mitigation": "D218 is appended with the next id, the heading form `## D218 · <title>` and a Provenance bullet (decision_log_problems, mirrors.rs:354-402); step 5 checks this and `cargo test -p athena-core mirrors` runs it."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "producer brief text (new section added)",
+      "dependent": "crates/athena-core/src/run/mod.rs:1296 (dispatch calls producer_brief_with_evidence and stores the result as brief-producer.md)",
+      "kind": "code",
+      "test": null,
+      "reason": "It stores and sends the returned String whole and does not parse sections. A longer brief changes only the stored text and its hash (crates/athena-core/src/run/tests.rs:1085, which compares a hash computed from the same stored text)."
+    },
+    {
+      "name": "producer brief text (new section added), read by stored-brief tests",
+      "dependent": "crates/athena-core/src/run/tests.rs:1059,1155,11474 and crates/athena-cli/tests/lifecycle.rs:790,837 (read the stored brief-producer)",
+      "kind": "code",
+      "test": "cargo test --locked (cargo test -p athena-core run:: and cargo test -p athena-cli --test lifecycle)",
+      "reason": "They look for specific pieces (cited jobs, retry blocks, the banned-word section), not the whole brief or its length. The new section adds none of the strings they assert absent."
+    },
+    {
+      "name": "producer_brief output",
+      "dependent": "crates/athena-core/src/reading.rs:4247 (both_retry_paths_carry_every_major_finding_in_the_same_form, calls producer_brief)",
+      "kind": "code",
+      "test": "cargo test -p athena-core both_retry_paths_carry_every_major_finding_in_the_same_form",
+      "reason": "It asserts the findings appear in both retry paths; the new section is unconditional and does not touch findings."
+    },
+    {
+      "name": "the rule that a full-suite criterion is left to Athena's checks",
+      "dependent": "crates/athena-context/src/briefs.rs:908-927 criteria_check_section and :932 is_athena_check_criterion, read by crates/athena-core/src/run/send_back.rs:27 (unmet_criteria) and :46 (left_to_athena)",
+      "kind": "code",
+      "test": "cargo test -p athena-core a_full_suite_criterion_left_to_athenas_checks_is_not_sent_back_but_an_omitted_targeted_one_is (crates/athena-core/src/run/send_back.rs:537), and the new test's assertion that the section lacks `cargo test --locked`.",
+      "reason": "Unchanged. The new section stays at `cargo test -p <crate>`, does not name `cargo test --locked`, and says that rule still applies. is_athena_check_criterion reads criterion text only, not the brief, so it cannot see the new section."
+    },
+    {
+      "name": "existing-tests section of the producer brief",
+      "dependent": "crates/athena-context/src/briefs.rs:844 existing_tests_section and :849 its heading (also in the existing test at :4735-4763)",
+      "kind": "code",
+      "test": null,
+      "reason": "Not edited. The new section is a separate sibling; it repeats the `cargo test -p <crate>` run only to add parallel and read-the-output wording. The existing test finds its own heading and compares only its position to the checks and commands headings (briefs.rs:4760-4761), which stay in order."
+    },
+    {
+      "name": "producer brief banned-words section and boundary scan",
+      "dependent": "xtask/tests/policy.rs:376 (the_producer_brief_lists_exactly_the_scanners_terms) and the boundary scan of banned words (policy.rs:88-113)",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test policy. The new text avoids every banned word, including any word that contains `lease`.",
+      "reason": null
+    },
+    {
+      "name": "first test-module marker in briefs.rs",
+      "dependent": "xtask/tests/policy.rs:1018 (compiled_in_files splits production text at the first literal test-module attribute)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The new section does not spell the attribute, and the new test sits inside the existing test module at the end of the file, after the marker, so the scan sees no change before it."
+    },
+    {
+      "name": "prompt-set token budgets",
+      "dependent": "crates/athena-cli/tests/budgets.rs and system_facts_budgets_match_computed (docs/system-facts.md budget lines: producer 1043 of 1200)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The budget counts the always-loaded prompt files; briefs sit outside these sets (docs/system-facts.md, 'Prompt sets and budgets'). The text lives in briefs.rs, and no prompt file or system-facts line changes."
+    },
+    {
+      "name": "docs/decisions.md new entry D218",
+      "dependent": "crates/athena-core/src/mirrors.rs:1084-1093 and 354-402 (Rule::DecisionEntries; decision_log_problems) and :1098-1103 (Rule::AppendOnly) over docs/decisions.md",
+      "kind": "rule",
+      "test": "cargo test -p athena-core mirrors. D218 is appended after D217 with the next id, a `## D218 · <title>` heading and a `- **Provenance:**` bullet; no earlier byte of the file changes.",
+      "reason": null
+    },
+    {
+      "name": "docs/decisions.md contents",
+      "dependent": "crates/athena-data/src/decision_links.rs, crates/athena-cli/src/decisions.rs, crates/athena-cli/tests/ontology.rs and crates/athena-core/tests/buy_first.rs (read docs/decisions.md)",
+      "kind": "code",
+      "test": "cargo test --locked (the decisions and ontology tests in crates/athena-cli and crates/athena-core). Entries are appended, so no earlier entry or link changes.",
+      "reason": null
+    },
+    {
+      "name": "reading and plan refusal rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the replay of accepted readings (replay_while_working_section, briefs.rs:829)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No reading rule, parser, stem list or admission check is added or changed, so no input form needs a corpus case and the replay shows 0% newly refused. The producer brief is not an input to the reading rules."
+    },
+    {
+      "name": "CHANGELOG.md new Unreleased bullet",
+      "dependent": "CHANGELOG.md read as a test-only include (xtask/tests/policy.rs:992-996 says changelog includes never reach the binary) and any test that reads it",
+      "kind": "code",
+      "test": "cargo test --locked. The bullet is added first under `### Changed` in `## [Unreleased]` (CHANGELOG.md:8-10) and edits no existing line.",
+      "reason": null
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Run the new unit test. It renders the producer brief three ways with the real `producer_brief` and `producer_brief_with_evidence`: plain, retry (`retry.retry_from = Some(seed())`) and `Some(\"/tmp/ev\")`. In each it cuts the section under `## Tests that touch shared process or machine state` and asserts that it names lock files, `flock`, environment variables, the current directory and file descriptors, says to isolate per test, serialize or poll, says to run `cargo test -p <crate>` in parallel and read the output, and does not name `cargo test --locked`. Then Grep CHANGELOG.md for the new bullet that names the root cause.",
+      "command": "cargo test -p athena-context producer_brief",
+      "observes": "The test is listed `ok`. The CHANGELOG.md bullet under `## [Unreleased]` / `### Changed` states the cause: the producer brief never told the producer that tests touching process-wide or machine-wide state must be isolated, serialized or polled, and must be run in the parallel run of their crate.",
+      "fails_without": "Without `shared_state_tests_section` and its call after briefs.rs:765, the brief has no such heading, and the `.expect` on the heading panics.",
+      "seam": "Production entry points `producer_brief` (briefs.rs:734) and `producer_brief_with_evidence` (briefs.rs:740). Fixtures: the existing test helpers `producer_inputs(None)` and `seed()` used at briefs.rs:4736-4740; they are passed as arguments. Nothing is a double: the real brief text is rendered and read. The seam exists (read at briefs.rs:4735-4763); the section function and its call are added by plan steps 1 and 2, and the test by step 3."
+    },
+    {
+      "criterion": 2,
+      "method": "Run the command on the final tree and see the new test `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` among those passing, beside the existing `producer_brief_tells_the_producer_to_run_existing_tests_that_read_its_output`. To see the failure, remove the one call line after briefs.rs:765 (or read the base tree, where the heading is absent) and rerun.",
+      "command": "cargo test -p athena-context producer_brief",
+      "observes": "The new test is listed `ok` and the other producer_brief tests still pass. On the base tree, or with the call line removed, the new test fails at `.expect(\"the producer brief has the shared-state section\")`.",
+      "fails_without": "On the base tree the heading `## Tests that touch shared process or machine state` is absent, so `.find(...).expect(...)` panics and the test fails. It passes only once the section exists and is called from producer_brief_with_evidence.",
+      "seam": "Entry point `producer_brief_with_evidence` (briefs.rs:740), through `producer_brief` for the plain and retry cases. Fixtures `producer_inputs(None)` and `seed()` exist today (briefs.rs:4736-4740). Injection is by argument: the retry variant sets `retry.retry_from = Some(seed())` and the evidence variant passes `Some(\"/tmp/ev\")`. The section function and call are added by plan steps 1 and 2; the test by step 3."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff of briefs.rs, CHANGELOG.md and docs/decisions.md. The only code edits are one section builder, its one call and one test. No file under crates/athena-core/src/reading*, admission.rs, any gate, check or config is touched. Read that the CHANGELOG.md bullet and D218 state that no refusal rule or check is added, that the share of past accepted readings newly refused is 0%, and that both earlier candidates are dropped and not redone.",
+      "command": "git diff",
+      "observes": "The diff holds no refusal rule or check. The text records the 0% share, and the drop of the guard of job 20261109-054532-zryy and of the decision links and flaky disk.rs test of job 20261217-223501-6dka.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Run Athena's three recorded checks on the final tree, in this order: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`. The fixture is the repository working tree itself, so nothing is a double. Besides the new test, the full suite runs the checks that guard this change: the policy scan (xtask/tests/policy.rs:1018, 88-113), the producer-brief banned-words test (xtask/tests/policy.rs:376), the mirror checks (Rule::DecisionEntries, Rule::AppendOnly) and the tests that read the stored brief (crates/athena-core/src/run/tests.rs:1155, crates/athena-cli/tests/lifecycle.rs:790 and 837). They look for specific pieces, not the whole brief or its length.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0. The new test, the policy and mirror tests, and the stored-brief tests pass with the longer brief.",
+      "fails_without": "With the call after briefs.rs:765 removed but the new test kept, `cargo test --locked` exits non-zero when `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` panics at its heading `.expect`. A D218 with the wrong id or no Provenance bullet fails the mirror test (decision_log_problems, mirrors.rs:354-402). A banned word in the new text fails the boundary scan. `cargo fmt --all --check` exits non-zero if the new function or test is not rustfmt-formatted. `cargo clippy ... -D warnings` exits non-zero on a new lint, for example useless_format if the section used `format!` with no arguments.",
+      "seam": "Entry points are the three cargo commands that Athena's checks run (the commands listed under 'Checks Athena will run'), which the verifier may run directly. Fixture: the repository working tree with this change applied, injected by running from its root. The seam exists today (the cargo commands and the xtask, athena-core and athena-cli test targets that read briefs.rs, docs/decisions.md and the stored brief were read). The new test and section that the full suite exercises are added by plan steps 1 to 5."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff of CHANGELOG.md and docs/decisions.md.",
+      "command": "git diff",
+      "observes": "One new bullet is first under `## [Unreleased]` / `### Changed`. It names the root cause, the function names, the test and the 0% share. docs/decisions.md ends with `## D218 ·`, after D217, with a Provenance bullet, and the lines up to the end of D217 (line 7097) are unchanged.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "8a6aeaf1b038582a5afb77a57e4652e55cb68fb765827d78e048e7a8e433ce44"
+}
