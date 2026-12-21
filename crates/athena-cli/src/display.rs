@@ -1446,6 +1446,7 @@ pub fn status(v: &StatusView) -> String {
     }
     let _ = writeln!(out, "{}", v.build_measurement);
     let _ = writeln!(out, "{}", v.improvement_cycle);
+    let _ = writeln!(out, "{}", v.later_similar_task);
     if let Some(trend) = &v.class_trend {
         out.push_str(&trend_section(trend));
     }

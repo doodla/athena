@@ -723,6 +723,339 @@ pub fn improvement_cycle(
     }
 }
 
+/// What the records show about a later similar task after an accepted improvement (OLY-10-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaterSimilarTask {
+    /// Enough later landed jobs of the same class of work, and the defect did not recur.
+    Prevented,
+    /// The defect recurred, caught at an earlier pipeline stage than the original.
+    DetectedEarlier,
+    /// The records show neither. Nothing recorded is this, never success.
+    NotShown,
+}
+
+impl LaterSimilarTask {
+    /// The words `athena status` prints after `later similar task:`.
+    pub fn label(self) -> &'static str {
+        match self {
+            LaterSimilarTask::Prevented => "prevented",
+            LaterSimilarTask::DetectedEarlier => "detected earlier",
+            LaterSimilarTask::NotShown => "not shown",
+        }
+    }
+}
+
+/// The pipeline stage at which an introspection's event was caught, earliest first: a correction of a reading
+/// (0), a job that failed while planning (1), a job that failed later (2), a rejection by the verifier (3) and
+/// any other intervention (4).
+pub fn stage_rank(i: &IntrospectionRecord) -> u8 {
+    match i.trigger {
+        IntrospectionTrigger::Correction => 0,
+        IntrospectionTrigger::Failure if i.planning_stopped => 1,
+        IntrospectionTrigger::Failure => 2,
+        IntrospectionTrigger::Rejection => 3,
+        IntrospectionTrigger::Intervention => 4,
+    }
+}
+
+/// Whether the records show a later similar task for OLY-10-03: an improved process that prevents the defect or
+/// detects it earlier.
+///
+/// `landed` is each landed job with its stored `class_of_work` (`None` when it has none); `introspections` is
+/// all introspections; `proposals` is the current record of each proposal. Only a proposal whose current status
+/// is accepted counts; pending, rejected and withdrawn ones give nothing. A job is *later* when its id sorts
+/// after the id of the job that accepted the proposal, and it is *similar* when its stored class of work is one
+/// of the proposal's `applies_to` classes (a job of another class, or with no class, never counts).
+///
+/// A *recurrence* is a recorded introspection of the proposal's failure class about a later job of a similar
+/// class. Stages are ranked by [`stage_rank`]; the original stage is the earliest rank among the proposal's
+/// source introspections that are in `introspections`.
+/// - A recurrence at a strictly earlier stage than the original on any accepted proposal gives
+///   [`LaterSimilarTask::DetectedEarlier`]; a recurrence at the same or a later stage gives
+///   [`LaterSimilarTask::NotShown`].
+/// - Otherwise no accepted proposal has a recurrence, and one accepted proposal with at least `min_jobs` later
+///   landed jobs of a similar class suffices for [`LaterSimilarTask::Prevented`]. Fewer than `min_jobs` quiet
+///   jobs, or no accepted proposal, gives [`LaterSimilarTask::NotShown`].
+///
+/// A recurrence on any accepted proposal blocks `Prevented`, even when another proposal has enough quiet jobs.
+pub fn later_similar_task(
+    landed: &[(JobId, Option<String>)],
+    introspections: &[IntrospectionRecord],
+    proposals: &[&ProposalRecord],
+    min_jobs: usize,
+) -> LaterSimilarTask {
+    let mut any_recurrence = false;
+    let mut earlier = false;
+    let mut enough = false;
+    for p in proposals {
+        let ProposalStatus::Accepted { job: accepted } = &p.status else {
+            continue;
+        };
+        let similar = |class: &str| p.applies_to.iter().any(|a| a == class);
+        let quiet = landed
+            .iter()
+            .filter(|(id, class)| id > accepted && class.as_deref().is_some_and(similar))
+            .count();
+        let original = p
+            .sources
+            .iter()
+            .filter_map(|s| introspections.iter().find(|i| i.id == s.introspection))
+            .map(stage_rank)
+            .min();
+        for i in introspections.iter().filter(|i| {
+            i.status == IntrospectionStatus::Recorded
+                && i.failure_class.as_ref() == Some(&p.failure_class)
+                && similar(&i.class_of_work)
+                && i.job.as_ref().is_some_and(|j| j > accepted)
+        }) {
+            any_recurrence = true;
+            if original.is_some_and(|o| stage_rank(i) < o) {
+                earlier = true;
+            }
+        }
+        enough |= quiet >= min_jobs;
+    }
+    if earlier {
+        LaterSimilarTask::DetectedEarlier
+    } else if enough && !any_recurrence {
+        LaterSimilarTask::Prevented
+    } else {
+        LaterSimilarTask::NotShown
+    }
+}
+
+#[cfg(test)]
+mod later_similar_task_tests {
+    use super::*;
+
+    fn rid(n: u32) -> RecordId {
+        RecordId::parse(&format!("20261101-1000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn job(n: u32) -> JobId {
+        JobId::parse(&format!("20261101-2000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn ts() -> Timestamp {
+        "2026-11-01T10:00:00Z".parse().unwrap()
+    }
+
+    fn intro(n: u32, class: u32, about: u32, trigger: IntrospectionTrigger) -> IntrospectionRecord {
+        IntrospectionRecord {
+            id: rid(n),
+            at: ts(),
+            trigger,
+            job: Some(job(about)),
+            intervention: None,
+            class_of_work: "code".into(),
+            category: "rejected".into(),
+            what_happened: Some("The check failed.".into()),
+            failure_class: Some(rid(class)),
+            new_class: false,
+            earlier_cases: Vec::new(),
+            decisions_matched: Vec::new(),
+            cause: Some("A cause.".into()),
+            other_causes: Vec::new(),
+            open_hypotheses: Vec::new(),
+            contradictions: Vec::new(),
+            prevention_kind: Some(PreventionKind::CodeCheck),
+            prevention: Some("A check.".into()),
+            proposed_request: Some("Add it.".into()),
+            evidence: None,
+            status: IntrospectionStatus::Recorded,
+            failure: None,
+            flags: Vec::new(),
+            dropped_ids: Vec::new(),
+            planning_stopped: false,
+            from_jev: false,
+            jev: None,
+        }
+    }
+
+    /// An accepted proposal about class 9 for class of work `code`, accepted by job 10, citing introspections
+    /// 1 to 3 (rejections about jobs 1 to 3).
+    fn accepted(id: &str, class: u32) -> ProposalRecord {
+        ProposalRecord {
+            record: rid(500 + class),
+            at: ts(),
+            id: id.into(),
+            kind: ProposalKind::Add,
+            statement: "A new default.".into(),
+            applies_to: vec!["code".into()],
+            version: ProposalVersion { from: 1, to: 2 },
+            sources: (1..=3)
+                .map(|n| ProposalSource {
+                    introspection: rid(n),
+                    intervention: None,
+                    job: job(n),
+                    at: ts(),
+                })
+                .collect(),
+            failure_class: rid(class),
+            status: ProposalStatus::Accepted { job: job(10) },
+            candidate_sha256: "a".repeat(64),
+            notes: String::new(),
+            evaluation: None,
+        }
+    }
+
+    fn originals() -> Vec<IntrospectionRecord> {
+        (1..=3)
+            .map(|n| intro(n, 9, n, IntrospectionTrigger::Rejection))
+            .collect()
+    }
+
+    fn later(n: u32, class: Option<&str>) -> (JobId, Option<String>) {
+        (job(n), class.map(str::to_string))
+    }
+
+    fn three_code() -> Vec<(JobId, Option<String>)> {
+        (20..23).map(|n| later(n, Some("code"))).collect()
+    }
+
+    fn run(
+        landed: &[(JobId, Option<String>)],
+        intros: &[IntrospectionRecord],
+        ps: &[&ProposalRecord],
+    ) -> LaterSimilarTask {
+        later_similar_task(landed, intros, ps, 3)
+    }
+
+    #[test]
+    fn quiet_later_jobs_of_the_same_class_give_prevented() {
+        let p = accepted("d", 9);
+        assert_eq!(
+            run(&three_code(), &originals(), &[&p]),
+            LaterSimilarTask::Prevented
+        );
+    }
+
+    #[test]
+    fn a_class_that_differs_or_is_missing_does_not_count() {
+        let p = accepted("d", 9);
+        let mut landed = vec![later(20, Some("code")), later(21, Some("code"))];
+        landed.push(later(22, Some("docs")));
+        assert_eq!(
+            run(&landed, &originals(), &[&p]),
+            LaterSimilarTask::NotShown
+        );
+        landed[2] = later(22, None);
+        assert_eq!(
+            run(&landed, &originals(), &[&p]),
+            LaterSimilarTask::NotShown
+        );
+        // The same three jobs with the class restored do give prevented: only the class changed.
+        landed[2] = later(22, Some("code"));
+        assert_eq!(
+            run(&landed, &originals(), &[&p]),
+            LaterSimilarTask::Prevented
+        );
+    }
+
+    #[test]
+    fn no_later_job_or_too_few_or_only_earlier_ones_give_not_shown() {
+        let p = accepted("d", 9);
+        assert_eq!(run(&[], &originals(), &[&p]), LaterSimilarTask::NotShown);
+        assert_eq!(
+            run(&three_code()[..2], &originals(), &[&p]),
+            LaterSimilarTask::NotShown
+        );
+        let before: Vec<_> = (4..7).map(|n| later(n, Some("code"))).collect();
+        assert_eq!(
+            run(&before, &originals(), &[&p]),
+            LaterSimilarTask::NotShown
+        );
+        assert_eq!(run(&three_code(), &[], &[]), LaterSimilarTask::NotShown);
+    }
+
+    #[test]
+    fn a_proposal_not_accepted_gives_not_shown() {
+        for status in [
+            ProposalStatus::Pending,
+            ProposalStatus::Rejected {
+                reason: "No.".into(),
+            },
+            ProposalStatus::Withdrawn,
+        ] {
+            let mut p = accepted("d", 9);
+            p.status = status;
+            assert_eq!(
+                run(&three_code(), &originals(), &[&p]),
+                LaterSimilarTask::NotShown
+            );
+        }
+    }
+
+    #[test]
+    fn a_recurrence_at_an_earlier_stage_gives_detected_earlier() {
+        let p = accepted("d", 9);
+        let mut intros = originals();
+        intros.push(intro(30, 9, 21, IntrospectionTrigger::Correction));
+        assert_eq!(
+            run(&three_code(), &intros, &[&p]),
+            LaterSimilarTask::DetectedEarlier
+        );
+        let mut planning = intro(31, 9, 21, IntrospectionTrigger::Failure);
+        planning.planning_stopped = true;
+        let intros = [originals(), vec![planning]].concat();
+        assert_eq!(
+            run(&three_code(), &intros, &[&p]),
+            LaterSimilarTask::DetectedEarlier
+        );
+    }
+
+    #[test]
+    fn a_recurrence_at_the_same_or_a_later_stage_gives_not_shown() {
+        let p = accepted("d", 9);
+        for trigger in [
+            IntrospectionTrigger::Rejection,
+            IntrospectionTrigger::Intervention,
+        ] {
+            let mut intros = originals();
+            intros.push(intro(30, 9, 21, trigger));
+            assert_eq!(
+                run(&three_code(), &intros, &[&p]),
+                LaterSimilarTask::NotShown,
+                "{trigger:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recurrence_on_any_accepted_proposal_blocks_prevented() {
+        let quiet = accepted("a", 9);
+        let mut other = accepted("b", 8);
+        other.record = rid(600);
+        let mut intros = originals();
+        intros.extend((1..=3).map(|n| intro(40 + n, 8, n, IntrospectionTrigger::Rejection)));
+        // Only class 8 recurs, on a later job; class 9's proposal alone would have enough quiet jobs.
+        intros.push(intro(50, 8, 22, IntrospectionTrigger::Rejection));
+        assert_eq!(
+            run(&three_code(), &intros, &[&quiet]),
+            LaterSimilarTask::Prevented
+        );
+        assert_eq!(
+            run(&three_code(), &intros, &[&quiet, &other]),
+            LaterSimilarTask::NotShown
+        );
+    }
+
+    #[test]
+    fn a_recurrence_about_an_earlier_job_or_another_class_does_not_block() {
+        let p = accepted("d", 9);
+        let mut intros = originals();
+        // About a job before the acceptance, and about another class of work.
+        intros.push(intro(30, 9, 5, IntrospectionTrigger::Rejection));
+        let mut docs = intro(31, 9, 21, IntrospectionTrigger::Rejection);
+        docs.class_of_work = "docs".into();
+        intros.push(docs);
+        assert_eq!(
+            run(&three_code(), &intros, &[&p]),
+            LaterSimilarTask::Prevented
+        );
+    }
+}
+
 #[cfg(test)]
 mod improvement_cycle_tests {
     use super::*;

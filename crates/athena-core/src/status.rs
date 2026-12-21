@@ -403,6 +403,32 @@ pub fn improvement_cycle_line(cycle: &athena_data::records::ImprovementCycle) ->
     )
 }
 
+/// The later landed jobs of one similar class that a quiet record needs before `later similar task: prevented`
+/// (OLY-10-03): the repeat threshold that opens a proposal, so the evidence for prevention is as large as the
+/// evidence that asked for the improvement.
+pub const MIN_LATER_SAME_CLASS_JOBS: usize = crate::proposals::REPEAT_THRESHOLD;
+
+/// The line `athena status` prints for a later similar task (OLY-10-03): `later similar task: prevented`,
+/// `later similar task: detected earlier` or `later similar task: not shown`. Nothing recorded is `not shown`.
+pub fn later_similar_task_line(records: &Records) -> String {
+    let landed: Vec<(athena_data::JobId, Option<String>)> = records
+        .jobs
+        .values()
+        .filter(|j| j.state() == JobState::Closed(OutcomeState::Landed))
+        .filter_map(|j| {
+            let class = j.job.as_ref().and_then(|j| j.class_of_work.clone());
+            j.id.clone().map(|id| (id, class))
+        })
+        .collect();
+    let result = athena_data::records::later_similar_task(
+        &landed,
+        &records.introspections,
+        &crate::proposals::current(&records.proposals),
+        MIN_LATER_SAME_CLASS_JOBS,
+    );
+    format!("later similar task: {}", result.label())
+}
+
 /// The jobs whose latest outcome is landed.
 fn landed_job_ids(records: &Records) -> Vec<athena_data::JobId> {
     records
@@ -478,6 +504,9 @@ pub struct StatusView {
     pub build_measurement: String,
     /// Whether the records show the final acceptance chain, as one printed line ([`improvement_cycle_line`]).
     pub improvement_cycle: String,
+    /// Whether a later similar task shows an accepted improvement prevented or earlier-detected a recurrence,
+    /// as one printed line ([`later_similar_task_line`]).
+    pub later_similar_task: String,
     /// Classes of work whose minutes per landed job fell or rose between their older and newer landed jobs,
     /// with the job after which a rising class got worse; absent until a class has enough landed jobs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1386,6 +1415,7 @@ impl Athena {
                 &records.introspections,
                 &crate::proposals::current(&records.proposals),
             )),
+            later_similar_task: later_similar_task_line(&records),
             class_trend: crate::class_trend::ClassTrend::compute(&records),
             context_load: crate::context_load::ContextLoad::compute(&records),
             role_need: crate::role_need::RoleNeed::compute(&records),
@@ -1821,6 +1851,149 @@ mod improvement_cycle_line_tests {
             &crate::proposals::current(&records.proposals),
         ));
         assert!(line.contains("not shown"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod later_similar_task_line_tests {
+    use super::*;
+    use athena_data::records::{
+        IntrospectionRecord, IntrospectionStatus, IntrospectionTrigger, Outcome, ProposalKind,
+        ProposalRecord, ProposalSource, ProposalStatus, ProposalVersion,
+    };
+    use athena_data::{JobId, RecordId};
+
+    fn rid(n: u32) -> RecordId {
+        RecordId::parse(&format!("20261101-1000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn jid(n: u32) -> JobId {
+        JobId::parse(&format!("20261101-2000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn landed_job(n: u32, class: &str) -> JobRecords {
+        let mut j = JobRecords {
+            id: Some(jid(n)),
+            ..JobRecords::default()
+        };
+        let mut stub: athena_data::records::Job = serde_json::from_value(serde_json::json!({
+            "id": jid(n).as_str(), "kind": "request", "title": "t", "class_of_work": class,
+            "capability": null, "accepted_reading": null, "accepted_by": null,
+            "owner": { "role": "producer", "capability": null, "model": null, "note": null },
+            "verifier_model": null, "caps": null, "base_commit": null, "config_sha256": null,
+            "defaults_sha256": null, "athena": null, "driver": null, "brief_sha256": null,
+            "dispatched_at": null, "request_path": null, "request_sha256": null, "cost": null,
+            "tokens": null, "note": null, "pin": null
+        }))
+        .unwrap();
+        stub.class_of_work = Some(class.into());
+        j.job = Some(stub);
+        j.outcome = Some(Outcome {
+            job: jid(n),
+            state: OutcomeState::Landed,
+            reason: "r".into(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            totals: None,
+            branch: None,
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        });
+        j
+    }
+
+    fn finding(n: u32) -> IntrospectionRecord {
+        IntrospectionRecord {
+            id: rid(n),
+            at: "2026-11-01T10:00:00Z".parse().unwrap(),
+            trigger: IntrospectionTrigger::Rejection,
+            job: Some(jid(n)),
+            intervention: None,
+            class_of_work: "code".into(),
+            category: "rejected".into(),
+            what_happened: Some("The check failed.".into()),
+            failure_class: Some(rid(9)),
+            new_class: false,
+            earlier_cases: Vec::new(),
+            decisions_matched: Vec::new(),
+            cause: Some("A cause.".into()),
+            other_causes: Vec::new(),
+            open_hypotheses: Vec::new(),
+            contradictions: Vec::new(),
+            prevention_kind: None,
+            prevention: None,
+            proposed_request: None,
+            evidence: None,
+            status: IntrospectionStatus::Recorded,
+            failure: None,
+            flags: Vec::new(),
+            dropped_ids: Vec::new(),
+            planning_stopped: false,
+            from_jev: false,
+            jev: None,
+        }
+    }
+
+    fn accepted_proposal() -> ProposalRecord {
+        ProposalRecord {
+            record: rid(500),
+            at: "2026-11-01T10:00:00Z".parse().unwrap(),
+            id: "d".into(),
+            kind: ProposalKind::Add,
+            statement: "A new default.".into(),
+            applies_to: vec!["code".into()],
+            version: ProposalVersion { from: 1, to: 2 },
+            sources: (1..=3)
+                .map(|n| ProposalSource {
+                    introspection: rid(n),
+                    intervention: None,
+                    job: jid(n),
+                    at: "2026-11-01T10:00:00Z".parse().unwrap(),
+                })
+                .collect(),
+            failure_class: rid(9),
+            status: ProposalStatus::Accepted { job: jid(10) },
+            candidate_sha256: "a".repeat(64),
+            notes: String::new(),
+            evaluation: None,
+        }
+    }
+
+    fn records_with_later(class: &str) -> Records {
+        let mut records = Records::default();
+        for n in 20..23 {
+            let j = landed_job(n, class);
+            records.jobs.insert(jid(n).as_str().to_string(), j);
+        }
+        records.introspections = (1..=3).map(finding).collect();
+        records.proposals = vec![accepted_proposal()];
+        records
+    }
+
+    #[test]
+    fn the_minimum_is_the_repeat_threshold() {
+        assert_eq!(
+            MIN_LATER_SAME_CLASS_JOBS,
+            crate::proposals::REPEAT_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn a_same_class_and_a_different_class_later_job_give_different_lines() {
+        let same = later_similar_task_line(&records_with_later("code"));
+        let other = later_similar_task_line(&records_with_later("docs"));
+        assert_eq!(same, "later similar task: prevented");
+        assert_eq!(other, "later similar task: not shown");
+        assert_ne!(same, other);
+    }
+
+    #[test]
+    fn a_status_over_no_records_does_not_claim_a_later_similar_task() {
+        assert_eq!(
+            later_similar_task_line(&Records::default()),
+            "later similar task: not shown"
+        );
     }
 }
 
