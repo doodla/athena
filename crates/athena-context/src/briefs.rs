@@ -5982,6 +5982,48 @@ mod tests {
     }
 
     #[test]
+    fn referenced_jobs_show_their_recorded_reading_and_files() {
+        for id in ["20261011-000000-abcd", "20260101-111111-wxyz"] {
+            let mut inputs = reader_inputs(&reading());
+            inputs.referenced_jobs = vec![EarlierAttempt {
+                job: id.into(),
+                request: "add a size rule".into(),
+                reading_summary: Some("Add the rule.".into()),
+                reading_criteria: vec!["[behavior] the rule refuses big jobs".into()],
+                reading_deliverables: vec!["modify src/zeta.rs".into(), "add tests/zeta.rs".into()],
+                reading_out_of_scope: vec!["the docs".into()],
+                changed_files: vec!["modified src/zeta.rs".into()],
+                ..Default::default()
+            }];
+            let brief = reader_brief(&inputs);
+            let section = &brief[brief.find("# Referenced jobs").expect("section")..];
+            for needle in [
+                "> Add the rule.",
+                "> [behavior] the rule refuses big jobs",
+                "Deliverables it listed (2 recorded)",
+                "> modify src/zeta.rs",
+                "> add tests/zeta.rs",
+                "> the docs",
+                "> modified src/zeta.rs",
+                "do not assume them",
+            ] {
+                assert!(section.contains(needle), "{needle}\n{section}");
+            }
+        }
+        // A job with no recorded reading prints none of the new subsections.
+        let mut inputs = reader_inputs(&reading());
+        inputs.referenced_jobs = vec![EarlierAttempt {
+            job: "20261011-000000-abcd".into(),
+            request: "x".into(),
+            ..Default::default()
+        }];
+        let brief = reader_brief(&inputs);
+        let section = &brief[brief.find("# Referenced jobs").expect("section")..];
+        assert!(!section.contains("Deliverables it listed"), "{section}");
+        assert!(!section.contains("do not assume them"), "{section}");
+    }
+
+    #[test]
     fn reader_briefs_carry_referenced_jobs_only_when_set() {
         let mut inputs = reader_inputs(&reading());
         assert!(!reader_brief(&inputs).contains("# Referenced jobs"));

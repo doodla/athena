@@ -625,6 +625,37 @@ fn referenced_jobs_section(out: &mut String, inputs: &ReaderInputs) {
                 job.job,
                 quote(&job.request)
             );
+            if let Some(summary) = &job.reading_summary {
+                let _ = writeln!(
+                    out,
+                    "Its final reading, as the user accepted it:\n\n{}\n",
+                    quote(summary.trim())
+                );
+            }
+            let lists: [(&str, &Vec<String>); 4] = [
+                ("Acceptance criteria it set", &job.reading_criteria),
+                ("Deliverables it listed", &job.reading_deliverables),
+                ("Out of scope it named", &job.reading_out_of_scope),
+                ("Files its candidate changed", &job.changed_files),
+            ];
+            let mut recorded = false;
+            for (title, items) in lists {
+                if items.is_empty() {
+                    continue;
+                }
+                recorded = true;
+                let _ = writeln!(out, "{title} ({} recorded):\n", items.len());
+                for item in items {
+                    let _ = writeln!(out, "{}", quote(item));
+                }
+                out.push('\n');
+            }
+            if recorded || job.reading_summary.is_some() {
+                let _ = writeln!(
+                    out,
+                    "Take any fixture, size or shape claim about this job from the recorded reading and files above; do not assume them.\n"
+                );
+            }
             if !job.findings.is_empty() {
                 let _ = writeln!(
                     out,
