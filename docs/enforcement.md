@@ -57,6 +57,11 @@ Each of these is a judgment or a boundary that a mechanism would not yet pay for
   treat falling short as a request-reading mismatch. Prose-only, because the repository cannot tell which
   documents a request cites. The companion rule, that a job may not mark its own requirement rows Covered, is
   enforced by code (row M32).
+- *A producer sees the decisions that name its files* (D218): the producer brief lists, as advisory text,
+  each decision whose prose names a planned file (id and matched path, at most 5 per path) and says to amend,
+  supersede or reword one the change makes wrong. Prose-only, because a name match can be a false hit, so nothing
+  gates it; the decision gate for `[[governs]]` paths (D156) is unchanged. The text is built and asserted by
+  tests in `decision_links.rs` and `briefs.rs`, but no check refuses a change for ignoring it.
 - *Buy before build* and *design before build*: process rules, recorded in the decision log.
 - *Keep v0 small*: a judgment; the design's §14 is the record.
 - *Interventions are never suppressed*. Corrections, answers, and hand changes to governed content are

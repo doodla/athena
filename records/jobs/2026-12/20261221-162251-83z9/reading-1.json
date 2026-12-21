@@ -1,0 +1,196 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261221-162251-83z9",
+  "n": 1,
+  "at": "2026-12-21T16:25:12.018625978Z",
+  "invocation_seq": 2,
+  "base_commit": "d6f9a242b26266941cc3c4df55c10ece719a2714",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Add a weekly Steward review that proposes up to three design fixes",
+  "summary": "Add a pass the existing Steward runs: weekly, or when one area keeps getting patched. It reads the week's changes to main by date and tree, job outcomes, interventions and design notes. It names the repeatedly patched areas, states the design fact under each, and queues at most three design proposals with before, after and evidence. No new role. The audience is Sri, who judges whether repeat patching falls afterwards.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Criteria require the new module's tests, plus cargo test, clippy and fmt passing."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the review on fixtures and check the areas it names, the proposals it queues and the cap of three."
+    },
+    {
+      "id": "outcome-check",
+      "how": "A follow-up comparison checks whether patch counts in the named areas fall after a proposal lands."
+    },
+    {
+      "id": "strangers",
+      "how": "A design note, a decision with provenance and a changelog entry are written for an outside reader."
+    },
+    {
+      "id": "mechanism",
+      "how": "The weekly cadence and the area-triggered cadence are enforced by the due check in code and tested."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri wants the Steward to catch repeated patching that the trailer-based code-health review misses, and to send at most three design proposals a week. Sri judges it by whether repeat patching in the named areas falls afterwards.",
+    "Code survey: read crates/athena-core/src/hestia.rs (header, DUTIES at line 277, execute_duties at 3122, review_passes at 3206, throughput_followups, StewardRequest use), crates/athena-core/src/steward.rs (StewardRequest, repeated_failures, SOURCES, GIT_LOG_COMMITS=200, decide/validate_items), crates/athena-core/src/code_health.rs (a landing needs both Athena-Job and Athena-Verified-Content trailers, the cause of the 0-commit finding), crates/athena-data/src/roles.rs (STEWARD_PROMPT, cadence_tasks 5) and crates/athena-context/src/lib.rs (BudgetSet::Steward, 600). Entry: a duty in hestia::DUTIES runs from execute_duties via drain start, landing and sweep. A new record must be accepted by the AnyRecord validation and its round-trip test.",
+    "Existing code: reuse and extend crates/athena-core/src/hestia.rs (duty and cadence machinery, throughput review pattern), crates/athena-core/src/steward.rs (StewardRequest, proposal validation), crates/athena-core/src/code_health.rs (landing counting), crates/athena-data/src/roles.rs (Steward) and docs/design/hestia.md and docs/design/roles-and-ladder.md. The job creates only the review module, its record type and its design note.",
+    "Environment: runs inside Athena's drain and sweep. It reads main's git history (by date and tree, because squash merges drop trailers), the athena/records branch (job outcomes, interventions) and docs/design. It writes one review record and queues steward-channel requests. Read-only on main and on the remote. No CI workflow change and no push beyond what Athena already does.",
+    "Term ladder: no structural terms are used. 'Rung' appears only as the existing role-limit concept in the steward prompt and is left unchanged.",
+    "Interventions are read from commits on main and records that carry no Athena trailers (hand commits, records merge-backs). Counting interventions per area is best-effort. Where the data is missing, the review says so and does not invent a number.",
+    "Field meaning: the new record is a new type (an athena.weekly-review/1 style record, following athena.throughput-review/1). No existing field is reused with a new meaning.",
+    "Not a refusal rule: the review only queues requests and never refuses or gates work, as Hestia reports and never gates work (D127). No refusal rate changes."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test -p athena-core weekly_review`: on a realistic-branch fixture holding a job landing (squash-style, with no Athena-Job or Athena-Verified-Content trailer), a retry-after-block landing, an intervention commit (a hand commit with no trailers), a records-only commit (Athena-Job trailer only) and a records-merge-back commit, the week's change reader classifies each as intended. The squash landings and the intervention commit are counted as changes to main, the records-only and merge-back commits are counted as interventions or records noise, and the fixture's landing count is not 0 where the trailer-based count gives 0.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core weekly_review`: on a fixture of one week of job records (51 jobs, 21 failed or rejected), interventions, and 7 commits touching one restart-recovery path, the review names restart recovery as a repeatedly patched area. It reports failed-job count and cost, and the intervention count. It cites the commit and job ids as evidence.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core weekly_review`: given 5 candidate areas, the review queues at most 3 design requests. Each request, built through StewardRequest, holds the area, the underlying design fact, a before and after, and cited evidence. An area with an existing design note (a fixture note under docs/design) cites that note path. A queued request is not queued again while it is open.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core weekly_review`: the pass is due when 7 days have passed since the last review, or when one area's patch count crosses the threshold inside the week. It is not due otherwise. An empty week is recorded as 'nothing to review' and not as a success. Remove the due check and the test fails.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`: the new pass runs through Athena::execute_duties from the drain start and the sweep, appears in hestia::DUTIES and in the duty_standings shown by athena status, and writes one record. The records round-trip test and the AnyRecord/check_record_file validation accept the new record.",
+      "kind": "behavior"
+    },
+    {
+      "text": "No new role is added: crates/athena-data/src/roles.rs keeps a single Steward definition, and its prompt change stays within the Steward budget (check `cargo test -p athena-context`, the steward budget test). The new work is named in the steward's stored prompt and in docs.",
+      "kind": "content"
+    },
+    {
+      "text": "A design note under docs/design says how the review works. It gives the alternatives considered, including a trailer-based landing count against reading main by date and tree, and how Sri can judge whether repeat patching fell: the same area's patch count in the weeks after a proposal lands. The change is recorded in a new appended docs/decisions.md decision with a Provenance bullet. CHANGELOG.md gets an Unreleased entry.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo clippy --workspace --all-targets`, `cargo fmt --check` and `cargo test --workspace`: all pass. The new module has its own tests, as the tested default requires.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Outcome check: the request's measure, repeat patching in the named areas falling afterwards, is wired. A later review compares an area's patch count after a landed proposal with the count the proposal cited, the way throughput_followups does, and prints the comparison. A test covers it.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/weekly_review.rs",
+      "action": "create",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/lib.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/code_health.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-data/src/roles.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "docs/design/weekly-review.md",
+      "action": "create",
+      "p": 0.8
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/design/hestia.md",
+      "action": "modify",
+      "p": 0.4
+    }
+  ],
+  "out_of_scope": [
+    "Building the restart-recovery design, the records-branch move or any other fix the proposals name.",
+    "Changing athena.toml, defaults.toml or CI workflows.",
+    "Adding a new named role.",
+    "Rewriting existing records or earlier docs/decisions.md entries."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.5,
+        "p90": 12.0
+      },
+      "wall_time_s": {
+        "p10": 1800.0,
+        "p50": 4500.0,
+        "p90": 9500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7027431421446384,
+      "p_verification_passes": 0.6821589205397302,
+      "p_user_intervenes": 0.09125168236877523,
+      "cost_usd": {
+        "p10": 0.5599334126524649,
+        "p50": 1.6738728289041642,
+        "p90": 7.901140352833804
+      },
+      "wall_time_s": {
+        "p10": 625.729609843323,
+        "p50": 2364.775010753,
+        "p90": 5495.707980469632
+      }
+    }
+  },
+  "departures": "Larger than the reference: a new review module, a new record type, a duty and a design note, and a hard job with a planner and critic.",
+  "hard_reason": "It adds a recurring duty to the run pipeline's review passes (drain start, landing and sweep) and changes how landings are counted from main's history, so a mistake would be costly and hard to see.",
+  "producer_effort": "high"
+}

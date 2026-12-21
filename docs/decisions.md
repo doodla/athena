@@ -7095,3 +7095,50 @@ should replace those estimates with its figures.
 - **Provenance:** Request 20261221-100029-2efj, a retry of 20261220-092414-8g1f. Read: `briefs.rs`, `briefs/reader.rs`,
   `docs/system-facts.md`, D213. Ran: `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`
   and the checks. Not measured: the effect on readings, and how often a reclaim kills a run.
+
+## D218 · The producer brief also lists decisions whose prose names a planned file; a decision's link to its code is no longer only a `[[governs]]` path
+
+- **Status:** Accepted and built; advisory text only. Files: `crates/athena-data/src/decision_links.rs`,
+  `crates/athena-context/src/briefs.rs`, `crates/athena-core/src/run/checks.rs` and `CHANGELOG.md`. Follows D156 and D187.
+- **Case:** Retry of job 20261217-223501-6dka, which was rejected only because the recorded full test run failed on a disk
+  test the change never touched. The failure class is one that the log has met before: job 20261010-225741-yvk0 reversed D08
+  and left it standing, job 20261105-180339-w5h7 raised a limit and left the `athena drain --help` text saying "at most
+  8", and job 20261102-223344-sqs9 widened a scan and left D152 describing the old scope. Introspection
+  20261106-042756-h268 (for sqs9) and 20261106-191104-tvy1 (its retry) both name the cause as nothing connecting a
+  behavior change to the decisions that describe it. Introspection 20261217-223443-dqwx (job 20261215-091445-50y0) shows
+  the same gap for a decision that moves a duty.
+- **Root cause:** Decisions are prose with no link to the files they govern. D156 added the link as a `[[governs]]`
+  path list, but the list holds only the decisions someone wrote into it, and the producer brief printed only those. A
+  decision that names a file in its text and has no `[[governs]]` entry (the `--help` text of `main.rs`, the files of
+  `docs/decisions.md`) reached the producer through no route, so the producer could not know to reconcile it, and the
+  verifier found it at the final verdict.
+- **Decision:** Amends D156. The producer brief lists a second, advisory block under the same heading: each decision of the
+  base log whose prose names a planned file, with the id and the matched path, and the instruction to amend, supersede or
+  reword it in the same change if the change makes it wrong, and otherwise to leave it. `mentioning` in
+  `athena_data::decision_links` finds them: a path matches by its full path, by a suffix of two or more components or
+  by its bare file name (which must contain a `.`), each bounded so that `remain.rs`, `main.rs.bak` and
+  `xtask/src/main.rs` do not match `main.rs` or `src/main.rs`; the preamble and each Provenance bullet (which lists
+  files read, not files governed) are skipped; at most 5 decisions are kept per planned path, ranked by how
+  specifically they name it and then newest first. `briefed` joins that with the existing list and drops a
+  pair the list already governs, which keeps the gate's wording. No refusal or gate rule is added or changed: the decision
+  gate is unchanged, and the expected share of past accepted readings newly refused is 0%.
+- **Limits:** A bare name such as `mod.rs` is named by many decisions, so the block can hold a false hit; the cap and the
+  ranking limit it, and the text says so. Restricting bare names to names unique among tracked files needs a file list
+  the producer brief does not have, and is not built. A superseded decision is still listed, because the list ignores
+  the status of a link. The block is stateless text added to the prompt; the stored brief and its hash are unchanged.
+  The noise is not measured.
+- **Follow-ups:** Next request, if false hits show up: skip a decision that a later link marks superseded, and match bare
+  names only when unique among the tracked files.
+- **Alternatives:** Add every such decision to `[[governs]]` by hand: rejected, it is the manual step that was missed.
+  Refuse a change that touches a file a decision names: rejected, a name match is too coarse for a gate and the
+  expected refusals are not measured. Plain substring matching: rejected, `remain.rs` would match `main.rs`.
+- **Tradeoff:** The producer brief grows by up to 5 lines per planned path, with some false hits, against reaching a
+  decision that no list entry names.
+- **Reversal cost:** Remove `mentioning`, `briefed` and `Briefed`, the advisory block in `governing_decisions_section`, their
+  tests and the changelog bullet; the list of `[[governs]]` entries is untouched. Expected share of past accepted
+  readings newly refused, 0%.
+- **Provenance:** Request 20261221-190641-h7a4, a retry of 20261217-223501-6dka. Read: `decision_links.rs`, `briefs.rs`,
+  `run/checks.rs`, `run/mod.rs` (`dispatch`), `disk.rs`, `slots.rs`, D156, D187, the three introspections and the
+  record of 6dka. Ran: `cargo test -p athena-data decision_links`, `cargo test -p athena-context governing_decisions`,
+  `cargo test -p athena-core the_producer_prompt` and the checks. Measured: the slot flake of the disk test, see
+  `CHANGELOG.md`. Not measured: how often the advisory block names a decision that the change leaves standing.

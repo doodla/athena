@@ -1,0 +1,174 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261221-162303-2f9c",
+  "n": 1,
+  "at": "2026-12-21T16:26:53.181846621Z",
+  "invocation_seq": 1,
+  "base_commit": "a6ce1ece6a9b1bf074a56536564af4b2dbffc011",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Link failure causes to their fixing change; count only later sightings",
+  "summary": "Hestia's error review will record, per repeated cause, the landed change that fixed it, count only sightings recorded after that change, and report a later sighting as \"the fix did not work\". Before filing a new repeat request, it checks whether the failure still happens on current code. The goal is to stop repeat filings about causes already fixed, such as the 21 December request that was rejected at $1.37. The audience is Sri and Hestia's `athena status` readers.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the repeat-filing behavior on constructed records, not that fields exist."
+    },
+    {
+      "id": "tested",
+      "how": "Tests added for post-fix counting and recurrence; cargo test, clippy and fmt required."
+    },
+    {
+      "id": "root-cause",
+      "how": "The fix is linked to the cause record, not a one-off suppression of the 21 December request."
+    },
+    {
+      "id": "strangers",
+      "how": "Design doc, changelog and decision updated for an outside reader."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri (owner) wants Hestia to stop re-filing fixed causes; the result is judged through `athena status` output and the requests Hestia queues.",
+    "Code survey: read crates/athena-core/src/hestia.rs (REPEAT_JOBS, cause_key, addressing_request, repeated_causes, improvement_of, Athena::error_review at ~L2996), docs/design/hestia.md section 11, and the file list that uses RepeatedCause (crates/athena-core/src/status.rs, learning.rs, crates/athena-cli/src/display.rs repeated_causes_section, crates/athena-core/tests/refusal_corpus.rs). Entry point is Athena::introspect calling error_review, which groups introspections by cause_key, then addressing_request decides if a request already covers the group. Today a landed request is treated as a fix only to dedupe; the count (`count()` = all introspections) and the request text still use every sighting ever recorded, and no fix commit is stored. The records validation allow-list and AnyRecord are untouched if the fix link is derived from existing job outcome records (landing time/commit) instead of a new record file; if a new field is added to an existing record, its round-trip test in crates/athena-data/src/records must cover it. The property is measured directly: the count of sightings after the fix time, on constructed records.",
+    "Existing code: extends crates/athena-core/src/hestia.rs (addressing_request already treats an introspection recorded after a landed request as a recurrence) and docs/design/hestia.md section 11; the change reuses that landing-time comparison instead of adding a second mechanism.",
+    "Assumption on the fix: a cause's fixing change is the latest landed request job that cites one of the cause's introspection ids; its landing commit/time is the fix point. A cause with no landed request has no fix and counts all sightings.",
+    "Assumption on sightings: a sighting after the fix is reported as 'the fix did not work' in `athena status` and in any new request; sightings before the fix are kept in records but not counted toward REPEAT_JOBS or shown in the count.",
+    "Assumption on the 'still happens on today's code' check: derived from records. A sighting counts as current only if its job's base commit is at or after the fix; Hestia files nothing when every sighting predates the code state. No live test run or model call.",
+    "Field meaning: no existing record key is reused with a new meaning; RepeatedCause gains new fields (fix job, fix_failed, sightings after fix). Config: none read from athena.toml.",
+    "No refusal rule is added to the reading checks; this changes a Hestia filing rule (it files less often). Expected effect is fewer filed requests, not more refused readings."
+  ],
+  "question": "Should \"failure still happens on today's code\" be decided only from records (sightings whose job started from a base commit at or after the fix), or should Hestia also run a live check such as an existing test? I assumed records only.",
+  "acceptance_criteria": [
+    {
+      "text": "A unit test in crates/athena-core/src/hestia.rs builds records with 5 sightings of one cause before a landed request that cites them and none after; `cargo test -p athena-core hestia` passes and shows repeated_causes counts 0 current sightings and Hestia queues no new request (the 21 December case).",
+      "kind": "behavior"
+    },
+    {
+      "text": "A unit test builds records with sightings of the same cause in 2 distinct jobs after the landed fix; `cargo test -p athena-core hestia` passes and shows the cause is reported as 'the fix did not work', names the fixing job, counts only the later sightings, and queues one new request that cites the fix job.",
+      "kind": "behavior"
+    },
+    {
+      "text": "RepeatedCause in crates/athena-core/src/hestia.rs carries the fixing change (job id and landing point) and the count of sightings after it; `count()`/`jobs` and the REPEAT_JOBS test use only sightings after the fix. Grep for the new field in hestia.rs shows it set in repeated_causes.",
+      "kind": "content"
+    },
+    {
+      "text": "The `athena status` repeated-cause section (crates/athena-cli/src/display.rs repeated_causes_section) prints the fixing job and the text 'the fix did not work' for a recurrence; a display test run with `cargo test -p athena-cli display` checks the printed line, and fails if the wording is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Before queuing, error_review skips a cause whose every sighting comes from a job based on a commit older than the fix, and says so in a line to the user; a test run with `cargo test -p athena-core hestia` covers this and fails without the check.",
+      "kind": "behavior"
+    },
+    {
+      "text": "docs/design/hestia.md section 11 is updated to describe the fix link, post-fix counting, the 'fix did not work' report and the pre-filing check; CHANGELOG.md has an entry under Unreleased.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` pass on the final tree (recorded Athena checks on the same tree count), including existing Hestia and refusal_corpus tests, updated only where they relied on counting all sightings.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The change is recorded in a new appended decision in docs/decisions.md with a Provenance bullet citing Sri's 21 December request; no existing decision entry is edited.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/learning.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "docs/design/hestia.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "Running the failing code or tests live from Hestia to probe a failure",
+    "Rewriting or deleting existing introspection or job records",
+    "Changing REPEAT_JOBS, the cause_key grouping, or the scope guard",
+    "Changes to athena.toml, defaults.toml or prompt files"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 7.5
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2800.0,
+        "p90": 6000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7027431421446384,
+      "p_verification_passes": 0.6821589205397302,
+      "p_user_intervenes": 0.09125168236877523,
+      "cost_usd": {
+        "p10": 0.5599334126524649,
+        "p50": 1.6738728289041642,
+        "p90": 7.901140352833804
+      },
+      "wall_time_s": {
+        "p10": 625.729609843323,
+        "p50": 2364.775010753,
+        "p90": 5495.707980469632
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the change touches Hestia counting, status display, docs and several existing tests, and it is hard-ish judgement work.",
+  "urgent_reason": "It cuts wasted work from rejected repeat filings (the 21 December job was rejected at $1.37, and other causes were filed 9 and 6 times).",
+  "hard_reason": "It changes a rule that decides whether Hestia files a repeat-failure request (a filing gate), so a mistake would either suppress real recurrences or keep filing fixed causes.",
+  "producer_effort": "high"
+}
