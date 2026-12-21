@@ -59,6 +59,9 @@ Each of these is a judgment or a boundary that a mechanism would not yet pay for
   enforced by code (row M32).
 - *Buy before build* and *design before build*: process rules, recorded in the decision log.
 - *Keep v0 small*: a judgment; the design's §14 is the record.
+- *A decision that names a file a change edits* (D218): the producer brief lists it, by file name, as advice to read
+  and to amend, supersede or reword in the same change. Nothing refuses a change for it, because a mention is not a
+  reversal. The decisions linked by a `[[governs]]` entry are enforced by code (D156).
 - *Interventions are never suppressed*. Corrections, answers, and hand changes to governed content are
   captured by mechanism. Interventions that change no content (detailed instructions, overridden
   decisions, state the user carried) depend on the user recording them with `athena intervene`.

@@ -71,12 +71,15 @@ impl Governs {
     }
 }
 
-/// An older and newer entry id of one `[[link]]` table: the key of the link. Other fields (the `status`, and
-/// a `line` that older lists still carry and nothing reads) are ignored here.
+/// An older and newer entry id of one `[[link]]` table: the key of the link, and its `status`, which only
+/// [`briefed`] reads (to put a `superseded` older entry last). Other fields (a `line` that older lists still
+/// carry and nothing reads) are ignored here.
 #[derive(Debug, Deserialize)]
 struct Pair {
     older: String,
     newer: String,
+    #[serde(default)]
+    status: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -177,12 +180,24 @@ pub fn unreconciled(
     Ok(out)
 }
 
-/// A governed decision and the planned paths it governs.
+/// How a decision came to be listed for the producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GovernedBy {
+    /// A `[[governs]]` entry of the list covers the planned path. The decision gate enforces it.
+    Link,
+    /// No `[[governs]]` entry covers the path, but the decision's text names the planned file (see
+    /// [`mentioning`]). Advice only: nothing refuses a change for it.
+    Mention,
+}
+
+/// A decision listed for the producer and the planned paths that put it there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Governing {
     pub decision: String,
-    /// The planned paths the decision governs, in the order given.
+    /// The planned paths the decision governs (a link) or names (a mention), in the order given.
     pub paths: Vec<String>,
+    /// Whether a `[[governs]]` entry or the text of the decision put it on the list.
+    pub how: GovernedBy,
 }
 
 /// The decisions of the base list that govern at least one of the `planned` paths, in the list's order, each
@@ -211,10 +226,203 @@ pub fn governing(base_links: &str, planned: &[String]) -> Result<Vec<Governing>,
             None => out.push(Governing {
                 decision: entry.decision.clone(),
                 paths,
+                how: GovernedBy::Link,
             }),
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Decisions whose prose names a planned file. The log is prose and a `[[governs]]` entry is hand-kept, so a
+// decision that describes a file in its text but has no entry was never shown to the producer; a change that
+// reversed it was found only at the final verdict. The search below finds such decisions by file name.
+// ---------------------------------------------------------------------------------------------------------
+
+/// The most decisions listed as mentions for one planned path. The brief prints this value.
+pub const MENTION_CAP: usize = 5;
+
+/// Files every job plans, so naming them says nothing about a change.
+const NEVER_MATCHED: [&str; 3] = [
+    "docs/decisions.md",
+    "docs/decision-links.toml",
+    "CHANGELOG.md",
+];
+
+/// One entry of the log that names a path, with the most path the text writes and its place in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MentionHit {
+    id: String,
+    /// The index of the entry heading in the log: larger is newer.
+    position: usize,
+    /// The number of path segments the best match writes: 1 for the bare file name.
+    specificity: usize,
+}
+
+/// The most specific way `line` names `path` through its file name `name`, as a number of segments, or `None`.
+///
+/// The name must end at a boundary: the next character is not alphanumeric, `_` or `-`, and is not a `.` that
+/// starts an extension. The text just before it is a run of ASCII path characters. An empty run is the bare
+/// name. A run that does not end in `/` means the name is the tail of a longer word, so it is no match. A run
+/// that ends in `/` writes a partial or full path, which must be a whole-segment suffix of `path`.
+fn name_match(line: &str, name: &str, path: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut best: Option<usize> = None;
+    for (at, _) in line.match_indices(name) {
+        let mut after = line[at + name.len()..].chars();
+        match after.next() {
+            Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-' => continue,
+            Some('.') if after.next().is_some_and(|c| c.is_ascii_alphanumeric()) => continue,
+            _ => {}
+        }
+        let run = bytes[..at]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/'))
+            .count();
+        let specificity = if run == 0 {
+            1
+        } else if bytes[at - 1] != b'/' {
+            continue;
+        } else {
+            let written = &line[at - run..at + name.len()];
+            let written = written
+                .strip_prefix("./")
+                .or_else(|| written.strip_prefix('/'))
+                .unwrap_or(written);
+            let whole = written == path
+                || path
+                    .strip_suffix(written)
+                    .is_some_and(|rest| rest.ends_with('/'));
+            if !whole {
+                continue;
+            }
+            written.split('/').count()
+        };
+        best = best.max(Some(specificity));
+    }
+    best
+}
+
+/// Every entry of `log` whose text names `path`, once each, in log order. The log's header (before the first
+/// entry heading) and the Provenance bullets are not searched: a Provenance line lists what an entry read,
+/// which is not a statement about the file. A Provenance bullet is the line that starts `- **Provenance:**`
+/// and the non-blank lines after it that start with a space or a tab.
+fn hits_for_path(log: &str, path: &str) -> Vec<MentionHit> {
+    let name = path.rsplit('/').next().unwrap_or("");
+    if name.is_empty() || NEVER_MATCHED.contains(&path) {
+        return Vec::new();
+    }
+    let mut out: Vec<MentionHit> = Vec::new();
+    let mut current: Option<MentionHit> = None;
+    let mut entries = 0usize;
+    let mut in_provenance = false;
+    for line in log.lines() {
+        if let Some(id) = entry_heading(line) {
+            out.extend(current.take().filter(|h| h.specificity > 0));
+            current = Some(MentionHit {
+                id,
+                position: entries,
+                specificity: 0,
+            });
+            entries += 1;
+            in_provenance = false;
+        } else if current.is_none() {
+            continue;
+        } else if line.starts_with("- **Provenance:**") {
+            in_provenance = true;
+            continue;
+        } else if in_provenance {
+            if line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+                continue;
+            }
+            in_provenance = false;
+        }
+        if let (Some(hit), Some(found)) = (current.as_mut(), name_match(line, name, path)) {
+            hit.specificity = hit.specificity.max(found);
+        }
+    }
+    out.extend(current.filter(|h| h.specificity > 0));
+    out
+}
+
+/// The ids of the older entries of the `superseded` links of the list text. A list that does not parse gives
+/// none.
+fn superseded_ids(links: &str) -> BTreeSet<String> {
+    let file: File = toml::from_str(links).unwrap_or_default();
+    file.link
+        .into_iter()
+        .filter(|p| p.status == "superseded")
+        .map(|p| p.older)
+        .collect()
+}
+
+/// The mention entries for `planned`: per path the hits of [`hits_for_path`] without the ids in `skip`,
+/// ranked (the ids in `demoted` last, then the most path written, then newest first) and cut to
+/// [`MENTION_CAP`]. An id found for several paths is listed once with its paths in the order given.
+fn scan(
+    log: &str,
+    planned: &[String],
+    skip: &BTreeSet<String>,
+    demoted: &BTreeSet<String>,
+) -> Vec<Governing> {
+    let mut out: Vec<Governing> = Vec::new();
+    for path in planned {
+        let mut hits: Vec<MentionHit> = hits_for_path(log, path)
+            .into_iter()
+            .filter(|h| !skip.contains(&h.id))
+            .collect();
+        hits.sort_by_key(|h| {
+            (
+                demoted.contains(&h.id),
+                std::cmp::Reverse(h.specificity),
+                std::cmp::Reverse(h.position),
+            )
+        });
+        hits.truncate(MENTION_CAP);
+        for hit in hits {
+            match out.iter_mut().find(|g| g.decision == hit.id) {
+                Some(existing) => {
+                    if !existing.paths.contains(path) {
+                        existing.paths.push(path.clone());
+                    }
+                }
+                None => out.push(Governing {
+                    decision: hit.id,
+                    paths: vec![path.clone()],
+                    how: GovernedBy::Mention,
+                }),
+            }
+        }
+    }
+    out
+}
+
+/// The decisions of the log whose text names a planned path or its file name, each once with the planned
+/// paths it names, as [`GovernedBy::Mention`]. A path matches by its full text, by a suffix of it that starts
+/// at a `/`, or by its bare file name, and never inside a longer name (`reproducer.rs` is not `producer.rs`).
+/// At most [`MENTION_CAP`] decisions per path, the ones that write the most of the path first and then the
+/// newest. `docs/decisions.md`, `docs/decision-links.toml` and `CHANGELOG.md` are never matched, as every job
+/// plans them. This is a search by name: it says a decision talks about the file, not that a change reverses
+/// it.
+pub fn mentioning(log: &str, planned: &[String]) -> Vec<Governing> {
+    scan(log, planned, &BTreeSet::new(), &BTreeSet::new())
+}
+
+/// What the producer's brief lists: the decisions of the base list that govern a planned path
+/// ([`governing`]; none when the list does not parse), then the decisions of the base log that only name one
+/// ([`mentioning`]). An id listed as a link is not listed again. The older side of a `superseded` link goes
+/// last among the hits for a path, so it never takes a slot from a decision that still stands.
+pub fn briefed(base_links: &str, base_log: &str, planned: &[String]) -> Vec<Governing> {
+    let mut out = governing(base_links, planned).unwrap_or_default();
+    let linked: BTreeSet<String> = out.iter().map(|g| g.decision.clone()).collect();
+    out.extend(scan(
+        base_log,
+        planned,
+        &linked,
+        &superseded_ids(base_links),
+    ));
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -799,7 +1007,8 @@ status = \"amended\"
             found,
             [Governing {
                 decision: "D02".into(),
-                paths: planned(&["README.md"])
+                paths: planned(&["README.md"]),
+                how: GovernedBy::Link,
             }]
         );
     }
@@ -844,6 +1053,356 @@ status = \"amended\"
         assert!(governing(LIST, &[]).unwrap().is_empty());
         assert!(governing("", &planned(&["README.md"])).unwrap().is_empty());
         assert!(governing("not = [toml", &planned(&["README.md"])).is_err());
+    }
+
+    // -- decisions that only name a planned file ------------------------------------------------------------
+
+    /// A small log in the shape of the real one: a header, then entries with a Provenance bullet each.
+    fn log_of(entries: &[(&str, &str, &str)]) -> String {
+        let mut log = String::from("# Decisions\n\nThe header names `main.rs` and `README.md`.\n");
+        for (id, body, provenance) in entries {
+            log.push_str(&format!(
+                "\n## {id} · title\n\n- **Decision:** {body}\n\n- **Provenance:** {provenance}\n"
+            ));
+        }
+        log
+    }
+
+    fn mention_ids(found: &[Governing]) -> Vec<&str> {
+        found.iter().map(|g| g.decision.as_str()).collect()
+    }
+
+    const REAL_LOG: &str = include_str!("../../../docs/decisions.md");
+    const REAL_LINKS: &str = include_str!("../../../docs/decision-links.toml");
+
+    #[test]
+    fn a_decision_that_restates_help_text_and_names_main_rs_is_listed_without_a_governs_entry() {
+        // The shape of the stale-help-text case: a decision describes what `athena drain --help` says and
+        // names the file, no `[[governs]]` entry covers it.
+        let log = log_of(&[
+            (
+                "D20",
+                "`athena drain --help` says the ceiling is 8 (`main.rs`).",
+                "a",
+            ),
+            ("D21", "The reader prints `docs/other.md`.", "b"),
+        ]);
+        let found = mentioning(&log, &planned(&["crates/athena-cli/src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D20"]);
+        assert_eq!(found[0].how, GovernedBy::Mention);
+        assert_eq!(found[0].paths, ["crates/athena-cli/src/main.rs"]);
+        // Without a mention of any planned file nothing is listed.
+        assert!(mentioning(&log, &planned(&["crates/athena-cli/src/lib.rs"])).is_empty());
+        assert!(mentioning(&log, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_decision_that_describes_a_decision_log_style_file_in_prose_is_listed() {
+        let log = log_of(&[(
+            "D30",
+            "The send-back reads `run/producer.rs` and keeps `docs/roles.md` as it is.",
+            "x",
+        )]);
+        let found = mentioning(&log, &planned(&["docs/roles.md", "docs/decisions.md"]));
+        assert_eq!(mention_ids(&found), ["D30"]);
+        assert_eq!(found[0].paths, ["docs/roles.md"]);
+    }
+
+    #[test]
+    fn a_partial_path_from_a_slash_boundary_names_the_planned_file() {
+        let planned_path = planned(&["crates/athena-core/src/run/producer.rs"]);
+        for text in [
+            "In the producer loop (`run/producer.rs`), after every report.",
+            "It writes `src/run/producer.rs`.",
+            "It writes `crates/athena-core/src/run/producer.rs`.",
+            "It writes ./run/producer.rs, then stops.",
+            "It writes `producer.rs`.",
+        ] {
+            let log = log_of(&[("D40", text, "p")]);
+            assert_eq!(
+                mention_ids(&mentioning(&log, &planned_path)),
+                ["D40"],
+                "{text}"
+            );
+        }
+    }
+
+    /// One row per form of text the matcher meets: the line, the planned path, the segments it writes of that
+    /// path (`None` for no match).
+    const MENTION_CASES: [(&str, &str, Option<usize>); 17] = [
+        (
+            "`crates/a/src/run/producer.rs` loops",
+            "crates/a/src/run/producer.rs",
+            Some(5),
+        ),
+        (
+            "see `run/producer.rs`.",
+            "crates/a/src/run/producer.rs",
+            Some(2),
+        ),
+        (
+            "see src/run/producer.rs, then",
+            "crates/a/src/run/producer.rs",
+            Some(3),
+        ),
+        ("the `main.rs` help", "crates/cli/src/main.rs", Some(1)),
+        ("main.rs", "crates/cli/src/main.rs", Some(1)),
+        (
+            "`reproducer.rs` is another file",
+            "crates/a/src/run/producer.rs",
+            None,
+        ),
+        (
+            "`my-main.rs` is another file",
+            "crates/cli/src/main.rs",
+            None,
+        ),
+        (
+            "`reading/checks.rs` is another file",
+            "crates/a/src/run/checks.rs",
+            None,
+        ),
+        (
+            "`producer.rs.bak` is a backup",
+            "crates/a/src/run/producer.rs",
+            None,
+        ),
+        (
+            "`producer.rss` is a feed",
+            "crates/a/src/run/producer.rs",
+            None,
+        ),
+        (
+            "the file is producer.rs: it loops",
+            "crates/a/src/run/producer.rs",
+            Some(1),
+        ),
+        (
+            "files: a.rs, producer.rs",
+            "crates/a/src/run/producer.rs",
+            Some(1),
+        ),
+        (
+            "it ends with producer.rs.",
+            "crates/a/src/run/producer.rs",
+            Some(1),
+        ),
+        (
+            "H · `run/checks.rs` and bare checks.rs",
+            "crates/a/src/run/checks.rs",
+            Some(2),
+        ),
+        ("· wide dash · `main.rs`", "crates/cli/src/main.rs", Some(1)),
+        ("é.é/main.rs", "crates/cli/src/main.rs", Some(1)),
+        ("nothing here", "crates/cli/src/main.rs", None),
+    ];
+
+    #[test]
+    fn the_name_matcher_accepts_the_forms_the_log_writes_and_rejects_longer_names() {
+        for (line, path, expected) in MENTION_CASES {
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(name_match(line, name, path), expected, "{line} / {path}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_the_entry_heading_counts_and_the_header_before_it_does_not() {
+        let log =
+            "# Log\n\nThe header says main.rs.\n\n## D05 · The main.rs text\n\n- **Decision:** x\n";
+        let found = mentioning(log, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D05"]);
+        let only_header =
+            "# Log\n\nThe header says main.rs.\n\n## D05 · Other\n\n- **Decision:** x\n";
+        assert!(mentioning(only_header, &planned(&["src/main.rs"])).is_empty());
+    }
+
+    #[test]
+    fn provenance_bullets_are_not_searched_but_the_bullets_after_one_are() {
+        let log = "# Log\n\n\
+            ## D01 · a\n\n- **Provenance:** Read: `src/main.rs`.\n\n\
+            ## D02 · b\n\n- **Provenance:** Read: `README.md`,\n  `src/main.rs` and more.\n\n\
+            ## D03 · c\n\n- **Provenance:** Read: x.\n- **Revised** the `src/main.rs` text.\n\n\
+            ## D04 · d\n\n- **Provenance:** Read: x.\n\nProse after a blank line names `src/main.rs`.\n";
+        let found = mentioning(log, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D04", "D03"]);
+    }
+
+    #[test]
+    fn newer_provenance_only_entries_do_not_hide_an_older_decision_text_entry() {
+        let mut entries = vec![(
+            "D10".to_string(),
+            "The `src/main.rs` text is X.".to_string(),
+        )];
+        for n in 11..=17 {
+            entries.push((format!("D{n}"), "Other.".to_string()));
+        }
+        let mut log = String::from("# Log\n");
+        for (id, body) in &entries {
+            let prov = if id == "D10" {
+                "a"
+            } else {
+                "Read: `src/main.rs`."
+            };
+            log.push_str(&format!(
+                "\n## {id} · t\n\n- **Decision:** {body}\n\n- **Provenance:** {prov}\n"
+            ));
+        }
+        let found = mentioning(&log, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D10"]);
+    }
+
+    #[test]
+    fn the_result_is_ranked_by_path_written_then_newest_and_capped_per_path() {
+        let mut log = String::from("# Log\n");
+        // D10 writes the bare name; D11 to D18 write `run/mod.rs`, a longer match.
+        for n in 10..=18 {
+            let body = if n == 10 {
+                "bare mod.rs only.".to_string()
+            } else {
+                format!("`run/mod.rs` text {n}.")
+            };
+            log.push_str(&format!(
+                "\n## D{n} · t\n\n- **Decision:** {body}\n\n- **Provenance:** p\n"
+            ));
+        }
+        let found = mentioning(&log, &planned(&["crates/x/src/run/mod.rs"]));
+        assert_eq!(found.len(), MENTION_CAP);
+        assert_eq!(MENTION_CAP, 5);
+        assert_eq!(mention_ids(&found), ["D18", "D17", "D16", "D15", "D14"]);
+        // The cap is per path: a second path gets its own five.
+        // `run/mod.rs` is not the tail of `crates/y/src/mod.rs`, so that path finds only the bare name.
+        let three = mentioning(
+            &log,
+            &planned(&[
+                "crates/x/src/run/mod.rs",
+                "crates/y/src/run/mod.rs",
+                "crates/y/src/mod.rs",
+            ]),
+        );
+        assert_eq!(three.len(), 6, "{three:?}");
+        let d18 = three.iter().find(|g| g.decision == "D18").unwrap();
+        assert_eq!(
+            d18.paths,
+            ["crates/x/src/run/mod.rs", "crates/y/src/run/mod.rs"]
+        );
+        let d10 = three.iter().find(|g| g.decision == "D10").unwrap();
+        assert_eq!(d10.paths, ["crates/y/src/mod.rs"]);
+    }
+
+    #[test]
+    fn the_files_every_job_plans_and_an_empty_or_directory_path_are_never_matched() {
+        let log = log_of(&[(
+            "D50",
+            "`docs/decisions.md`, `docs/decision-links.toml` and `CHANGELOG.md` are edited; `crates/` too.",
+            "p",
+        )]);
+        for path in [
+            "docs/decisions.md",
+            "docs/decision-links.toml",
+            "CHANGELOG.md",
+            "crates/",
+            "",
+        ] {
+            assert!(mentioning(&log, &planned(&[path])).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_line_with_non_ascii_text_before_the_name_does_not_split_a_character() {
+        let log = log_of(&[("D60", "· é · `main.rs` · é", "p")]);
+        let found = mentioning(&log, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D60"]);
+    }
+
+    #[test]
+    fn briefed_lists_a_linked_decision_once_and_first_then_the_prose_only_ones() {
+        let log = "# Log\n\n\
+            ## D02 · a\n\n- **Decision:** `README.md` says X.\n\n- **Provenance:** a\n\n\
+            ## D14 · b\n\n- **Decision:** `README.md` says Y.\n\n- **Provenance:** a\n\n\
+            ## D15 · c\n\n- **Decision:** `docs/other.md` says Z.\n\n- **Provenance:** a\n";
+        let found = briefed(LIST, log, &planned(&["README.md"]));
+        assert_eq!(mention_ids(&found), ["D02", "D14"]);
+        assert_eq!(found[0].how, GovernedBy::Link);
+        assert_eq!(found[1].how, GovernedBy::Mention);
+        assert_eq!(found[1].paths, ["README.md"]);
+    }
+
+    #[test]
+    fn the_older_side_of_a_superseded_link_goes_last_and_never_takes_a_slot_from_a_live_decision() {
+        let mut log = String::from("# Log\n");
+        for n in 10..=16 {
+            log.push_str(&format!(
+                "\n## D{n} · t\n\n- **Decision:** `src/main.rs` text.\n\n- **Provenance:** p\n"
+            ));
+        }
+        // D16 is the newest, and the older side of a superseded link.
+        let links = "[[link]]\nolder = \"D16\"\nnewer = \"D17\"\nstatus = \"superseded\"\n";
+        let found = briefed(links, &log, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D15", "D14", "D13", "D12", "D11"]);
+        // With room left it is still listed, last.
+        let short = "# Log\n\n## D10 · t\n\n- **Decision:** `src/main.rs` text.\n\n\
+            ## D16 · t\n\n- **Decision:** `src/main.rs` text.\n";
+        let found = briefed(links, short, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D10", "D16"]);
+    }
+
+    #[test]
+    fn a_list_that_does_not_parse_gives_no_link_part_and_the_mentions_still_come() {
+        let log = log_of(&[("D70", "`src/main.rs` prints it.", "p")]);
+        let found = briefed("this is = not [ toml", &log, &planned(&["src/main.rs"]));
+        assert_eq!(mention_ids(&found), ["D70"]);
+        assert!(briefed("", "", &planned(&["src/main.rs"])).is_empty());
+    }
+
+    fn real_hit_ids(path: &str) -> Vec<String> {
+        hits_for_path(REAL_LOG, path)
+            .into_iter()
+            .map(|h| h.id)
+            .collect()
+    }
+
+    #[test]
+    fn the_real_log_names_d152_for_the_ontology_test_that_no_governs_entry_covers() {
+        // The ontology-test case: D152 says what `claim_problems` in this file does, and the list has no
+        // `[[governs]]` entry for it, so before the search the producer was shown nothing.
+        let path = "crates/athena-cli/tests/ontology.rs";
+        let hits = real_hit_ids(path);
+        for id in ["D109", "D152", "D158"] {
+            assert!(hits.iter().any(|h| h == id), "{id} missing from {hits:?}");
+        }
+        assert!(
+            governing(REAL_LINKS, &planned(&[path])).unwrap().is_empty(),
+            "a [[governs]] entry now covers the file; pick another file for this test"
+        );
+        let brief = briefed(REAL_LINKS, REAL_LOG, &planned(&[path]));
+        assert!(!brief.is_empty());
+        assert!(brief.iter().all(|g| g.how == GovernedBy::Mention));
+    }
+
+    #[test]
+    fn the_real_log_lists_decisions_that_write_run_producer_rs_and_not_those_that_only_read_it() {
+        let hits = real_hit_ids("crates/athena-core/src/run/producer.rs");
+        for id in ["D158", "D187", "D191"] {
+            assert!(hits.iter().any(|h| h == id), "{id} missing from {hits:?}");
+        }
+        // These name the file only in a Provenance bullet.
+        for id in ["D151", "D162", "D171", "D182", "D183"] {
+            assert!(!hits.iter().any(|h| h == id), "{id} found in {hits:?}");
+        }
+    }
+
+    #[test]
+    fn the_real_list_shows_d08_first_as_a_link_for_snapshot_rs_and_the_checked_entries_as_mentions()
+    {
+        let path = "crates/athena-git/src/snapshot.rs";
+        let found = briefed(REAL_LINKS, REAL_LOG, &planned(&[path]));
+        assert_eq!(found[0].decision, "D08");
+        assert_eq!(found[0].how, GovernedBy::Link);
+        assert_eq!(found.iter().filter(|g| g.decision == "D08").count(), 1);
+        assert!(
+            real_hit_ids(path).iter().any(|h| h == "D157"),
+            "D157 names snapshot.rs"
+        );
     }
 
     #[test]
