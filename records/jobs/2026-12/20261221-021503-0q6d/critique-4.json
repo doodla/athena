@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021503-0q6d",
+  "round": 4,
+  "at": "2026-12-21T03:00:25.630702184Z",
+  "invocation_seq": 10,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "In the recorded shape, the between sweep before item C updates A, not the end sweep. Test (A)'s expected call list and phase order therefore fail on correct code.",
+      "evidence": "`drain` calls `drain_with(&d, steps, 1, ..)` (drain.rs:3819), so each item is its own wave. Before every wave after the first, `sweep_unmerged(Sweep::Between)` runs (drain.rs:4004-4005). It keeps a job whose line index is below `wave_from` and whose landing is neither `landed` nor `not landed` (drain.rs:2366-2373). `wave_from` is set to `jobs.len()` before each wave (drain.rs:4021-4022). Walk through test (A), with A, B and C queued. Before B's wave, A is in the wave that just ran and is skipped. Before C's wave, A's line (index 0) is below wave_from (1) and reads `waiting to merge`, so it is swept. By then `moves_main_after(a)` has made A behind. Under decision 11 the between sweep uses Look::Once: update a (logged), then land_once a, which the `fresh` rule answers with Waiting, and A goes into `unwaited`. The end sweep then waits (Look::Wait). Its update answers Current and is not logged, then the full `land` lands A. The real call list is `[land a, update a, land_once a, land a]`, and the `fake host: update` line comes before `drain      sweep (end)`. Assertions (a) and (b) fail. The Risk on call lists allows the producer to reorder lists but forbids changing the intent ('in the end sweep'), and that intent does not hold for this shape. Fix: Pick the shape on purpose and say which phase updates. Option 1: queue only one later item (B, held for low disk), so no between sweep reaches A before the end sweep; then the expected list `[land a, update a, land a]` and order (b) hold. Option 2: run B and C in one wave with `drain_concurrent` and max_concurrency 2. Option 3: keep three serial items and assert the real sequence, where the between sweep updates and looks once, and the end sweep waits and lands. In that case, state in the demonstration and in D216 that criterion 1 is met by the update in the between sweep plus the full wait in the end sweep. Under any option, keep the held-items, QueueEmpty and display assertions.",
+      "location": "Demonstrations, criterion 1, test (A) assertions (a) and (b); Decision 8; crates/athena-cli/src/drain.rs:3819, 4004-4005, 4021-4022, 2360-2375",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A3 writes out a full call list and then says it is NOT asserted verbatim. A reader can misread which list is expected.",
+      "evidence": "The text gives `[update a, land_once a, update b, land_once b, land a, land_once b]`, then says it 'is NOT asserted verbatim' and asserts only that the end sweep has one full `land` (A's) and that B's end-sweep call is `land_once`. Under the `fresh` rule and decision 11 (e), that list is in fact what the code produces. Fix: Either assert the list exactly, which pins the order of the start and end sweeps, or drop it from the text and keep only the two assertions.",
+      "location": "Demonstrations, criterion 1, test (A3)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 4 resolves both round-3 majors. For finding 1, the Look rule and the `unwaited` set make the end sweep run the full checks wait (`Steps::land`) after an update. The fake now answers Waiting to a one-look landing on a freshly updated head, so a design that only looks once after the update would fail the test. For finding 2, the dependents list now names `pr_check.rs:112-137` and the `pr-head` CI job as readers whose result changes. The plan also checks the history and attribution checks, which I confirmed against `records.rs:178-219` (the intent compares trees and bases, not the verified fingerprint), and pins the `pr-head` result with real-git tests. The two round-3 minors (the owing re-check wording, and keying `confirm_existing_merge` on `link.head`) are also answered. One new defect is in the changed criterion-1 demonstration. `drain` dispatches one item per wave (drain.rs:3819), and a between sweep runs before every wave after the first (drain.rs:4004-4005). It includes an earlier wave's job that is waiting to merge (drain.rs:2366-2373, wave_from set at 4021-4022). So with items A, B and C queued, the between sweep before C's wave is the phase that updates A, with one look. Test (A)'s expected calls `[land a, update a, land a]` and its check that the update follows `sweep (end)` would both fail on correct code. Criterion 1 ('updated and landed by the end sweep') would then go unshown as planned. Verdict: revise."
+}

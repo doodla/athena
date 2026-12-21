@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021503-0q6d",
+  "round": 3,
+  "at": "2026-12-21T02:50:49.117408212Z",
+  "invocation_seq": 8,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "In production the end sweep updates the behind PR but does not land it in the same sweep. The criterion-1 test hides this with a scripted Landed answer.",
+      "evidence": "sweep_unmerged sets `once = phase != Sweep::End || waited || this_run(\"waiting to merge\")` (drain.rs:2444). In the recorded shape, A's own landing answered Waiting, so its line starts with 'waiting to merge' and the end sweep calls land_once. PrLander::land_once calls land_pr with `Poll { attempts: 1, delay: ZERO }` (drain.rs:4348-4357): it reads the checks once and never waits. Right after the update-branch PUT, the host's CI on the new head has only just started; the plan's own Risk 3 says the first read is Pending. land_pr therefore returns Waiting, and the job becomes a 'still unmerged' note. It merges only in a later run's sweep. Decision 3 exit (7) says the end sweep waits the full window for its first unpolled job, but A was polled, so that wait does not apply. In test (A), SweepLander answers Landed to the land_once straight after `update`, which a real host would not do. Criterion 1 ('updated and landed by the end sweep') is therefore shown only through the double. Fix: After an update that moved the branch, make Drain::land use the full wait (Steps::land, the checks poll) for that job, whatever `once` says. For example, update_before_landing could return a flag that forces `once = false`. Alternatively, sweep_unmerged could treat a job whose branch just moved as unpolled. Then make SweepLander answer Pending (Waiting) to any land_once after an update, and Landed only to a full-wait `land`. Assert that the call list holds `update` followed by `land`, not `land_once`, so that the test fails if a one-look landing is used after the update. State in D216 how long that wait can hold the end sweep.",
+      "location": "Decision 3 exit (7); Demonstrations, criterion 1 (A), script [Waiting, Landed]; crates/athena-cli/src/drain.rs:2444, 4348-4357",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents entry wrongly says pr_check behaves as before. Its head-content rule reports an offence on every head the host updates.",
+      "evidence": "check_pr_head compares `fingerprint(git, head, &parent)` with the last landing's verification.verified_fingerprint. If they differ, it records the offence 'the head's content ... differs from the content this job landing verified' (pr_check.rs:112-137). After the update, the head holds the sibling's governed changes, so the two never match, and the `pr-head` CI job reports a failure on every updated PR. Today that job is continue-on-error and not required (ci.yml:686-691), and the client treats a failed optional check as a note (client.rs:1238-1299), so the merge still goes ahead. But the workflow says the job 'becomes a required check at the cutover', and at that point every updated PR would be blocked. The plan's entry claims 'The plan changes none of these functions ... each commit still adds its job's closing records and classifies as before'. Commit classification is indeed unchanged, but this head rule breaks, and no test covers it. Fix: Correct the dependents entry. Name pr_check.rs:112-137 and the `pr-head` job (ci.yml:685-719) as a reader that changes outcome. State the conflict in D216 and the CHANGELOG: an updated head fails the not-yet-required pr-head check, and making that check required needs pr_check to accept a recorded replay, which is outside this job. Either propose that follow-up, or add a gh/tests.rs or real-git assertion that pins the current result, a pr-head offence reported only as an optional-check note, so the gap cannot pass unnoticed. Also check whether the attribution check on main (ci.yml:640-683) compares the squash commit with the verified fingerprint. Record what you find.",
+      "location": "Dependents: 'PR head shape after the update' (names pr_check.rs:70-140); crates/athena-core/src/pr_check.rs:112-137; .github/workflows/ci.yml:685-719",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The User question presents 'the owing re-check passes' as a gate, but the real re-check is a no-op.",
+      "evidence": "In RealSteps, rerun_checks is the default `Check::pass(\"no checks to run again\")` (drain.rs:947-952), and the plan keeps it that way. So in production, the only content check on the combined tree is the host's CI. Risk 1 admits this, but the question the user is asked to accept lists the owing re-check as one of the conditions. Fix: Reword the User question and D216: in production the gate is a clean replay, the host's tree equal to that replay, and host CI green on the new head. The owing re-check runs real checks only for steps that implement rerun_checks, and RealSteps does not.",
+      "location": "Open question (User); Approach (2); Risk 1",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Passing the mark's fingerprint to confirm_existing_merge is not keyed on a landing commit, which contradicts table row (f).",
+      "evidence": "confirm_existing_merge runs only when landed_commit_for failed (landing.rs:927), so the landing commit is unknown at that point. The plan passes the mark's fingerprint 'when a mark with updated exists', so a mark left by an older landing commit could be used there. Row (f) and the Risk on stale marks say such a mark is ignored. Fix: Use the mark there only when the merged commit's first parent is the expected base, or when the link's head equals the mark's `updated`. Otherwise use the verified fingerprint. Add the matching gh/tests.rs case.",
+      "location": "Decision 4 reader (b); Step 3; crates/athena-core/src/gh/landing.rs:899-936",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3. All earlier blockers and majors are resolved. Round 1: the D10 gate, the Stop::Environment assertion, the early head, and the missing land_pr callers. Round 2: the fingerprint gate refused every real behind PR, and criterion 1 rested only on a double. The new design replays the job's commits on main and accepts the host's head only when its tree equals that replay. The merge check then expects the recorded fingerprint, and D10 is amended in D216, with a User question asking the user to accept the amendment. I checked this design against the code (landing.rs:180-320 and 666-751, pr.rs:375-467, records.rs:128-219, client.rs:22-100) and it holds together. Two new defects remain. First, on the recorded shape the end sweep in production would update the PR but not land it. Job A's own landing left its line at 'waiting to merge', so the end sweep uses land_once (drain.rs:2444). land_once looks at the checks once (drain.rs:4348-4357). Right after an update the host's CI has only just started, so the answer is Waiting. The drain-level test passes only because SweepLander is scripted to answer Landed straight after the update. Second, the dependents entry says pr_check is unchanged. In fact its head-content rule (pr_check.rs:112-137) reports an offence on every updated head. Verdict: revise."
+}

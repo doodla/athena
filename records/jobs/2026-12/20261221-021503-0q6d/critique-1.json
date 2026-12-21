@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021503-0q6d",
+  "round": 1,
+  "at": "2026-12-21T02:29:36.401168074Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "blocker",
+      "summary": "An updated head is accepted and merged without checking that its governed content is the verified content. That breaks D10, and a PR can merge on the host but be recorded MergedUnverified.",
+      "evidence": "fingerprint() is SHA-256 over every governed tree entry (attrs.rs:135-139). observe_merge marks a merge whose fingerprint differs from verification.verified_fingerprint as MergedButNotVerified, then MergedUnverified (pr.rs:426-449). D10 (decisions.md:276-285) requires that the landed governed content has the verified fingerprint. decision-links.toml:200-201 says D10 stands and that D198 carries a stale job onto the new tip and re-verifies it. Today the guard (landing.rs:229) accepts only the landing commit, so the squash content equals the verified tree. Under the plan, the head is main' plus the job's commits. land_pr merges it once checks are green (landing.rs:248-264), with no fingerprint check before the merge. When main' holds governed content the job's base did not have, the host merges code that was never verified. The next look records MergedUnverified, landing_from_report gives NotLanded (drain.rs:4382), and landable_work stops listing the job (D207). The plan's re-check does not close this gap: RealSteps::rerun_checks stays at its default pass. No demonstration covers this case; SweepLander fakes the whole land_pr. Fix: Before accepting an updated head, fetch it (ensure_commit) and compute its governed fingerprint under the job's base rules (GitContent / attrs::fingerprint). Accept the head in the guard, and record it in pr-update.json, only when that fingerprint equals verification.verified_fingerprint. Otherwise return Updated::Refused naming the mismatch and pointing to re-verification, or route the job to the D198 carry-and-reverify path. Add a gh/tests.rs case where the updated head's fingerprint differs: no merge call is made and the guard refuses. Add a drain test where a mismatched update is a note, not a landing. State in D216 how this relates to D10.",
+      "location": "Decision 1 (row b) and Decision 4; Steps 1-2; crates/athena-core/src/gh/landing.rs:229-264, crates/athena-core/src/pr.rs:417-435, crates/athena-git/src/attrs.rs:135-139",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The recorded-shape test asserts an environment stop that a low-disk hold at dispatch never sets.",
+      "evidence": "drain.rs:362-366: a low-disk hold ends the item as `environment: low disk` and \"stops nothing\". The only place Stop::Environment is set for disk is ItemEnd::Failed after two failures (drain.rs:3477-3482). The existing hold test the_real_steps_hold_a_job_on_low_disk_... (tests/drain.rs:3917-3943) asserts no stop. In the plan, B and C are held at dispatch, so the run ends with QueueEmpty and the assertion fails on correct code. Fix: Either assert the stop the code actually gives (QueueEmpty) and keep the held-outcome and display assertions, or build the shape where an item fails twice for low disk (as environment_stopped does) if Stop::Environment is the recorded shape. Say which one the recorded shape is.",
+      "location": "Demonstrations, criterion 1 (assertion `report.stop == Stop::Environment`)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The update can rebase the job's unverified early-push head, and the new guard would then accept it in place of the landing commit.",
+      "evidence": "land_pr replaces the early head only when the remote head equals load_early (landing.rs:217-223). The early mark is cleared only after the replace (landing.rs:224-226). A link can be stored with the early head still on the branch: load_link_or_adopt_early stores the link before the replace (pr.rs:144-154), and replace_early can fail. In that state update_open_pr sees an Open, behind link and sends a PUT with expected_head_sha set to the early head. Afterwards the head no longer equals early_head, so no replace happens, and own_update_head accepts the rebased early candidate. Row (d) assumes the early replace always runs first. Fix: In update_open_pr, return Current (or Refused) when the remote head equals load_early(state, job). More generally, only update when the current head is the job's landing commit or the recorded updated head. Add this as a table row and add a gh/tests.rs case: an early mark plus a behind state gives no PUT.",
+      "location": "Decision 1 commit-shape table, row (d); Decision 2 exit (1); Step 1 `update_open_pr`",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The dependents list omits two direct callers of land_pr.",
+      "evidence": "crates/athena-cli/tests/external_calls.rs:461-509 calls land_pr(&LandPr{..}) and asserts the gh calls it makes (calls_to(\"repos/example/project/pulls/7/merge\")). crates/athena-core/src/run_pin_tests.rs:440-475 builds a LandPr and calls the landing flow. Neither is in the list; the entry names only commands.rs:327, PrLander and test_support.rs:644. Fix: Add both files to this dependents entry, and name `cargo test -p athena-cli --test external_calls` and the run_pin_tests module as tests that must stay green with no pr-update.json present.",
+      "location": "Dependents: \"The head guard now accepts the head recorded by an update\"",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Late adoption widens the guard beyond the stated wait window.",
+      "evidence": "A mark with to=None and any head different from `from` is adopted on any later call, possibly runs later after a crash. A foreign push made at any time before that call would be accepted, not only during the 60 s window the Risks section describes. Fix: Adopt a late head only when its governed fingerprint equals the verified one (see the blocker), or only when its first parent is the current main tip and its commit count equals that of `from`; otherwise refuse with refusal_text.",
+      "location": "Decision 4 (late adoption when `to` is None); Step 1 `own_update_head`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A write call to the host is labelled as a read operation.",
+      "evidence": "The update-branch PUT goes under HostOperation::ReadPr with log: None. Today nothing records it, but any later change that attaches a HostErrorLog to this client would file a refused branch write as a PR read, and the watcher keys on the operation. Fix: Say so in the doc comment on update_branch and in D216, or note it as a known limit tied to keeping `log: None`.",
+      "location": "Decision 5 (HostOperation::ReadPr for the PUT)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. It puts the update at the right gate: Drain::land in drain.rs:2239 is where every landing passes, under the landing lock and before recheck_after_rebase. It correctly prefers a host rebase to a merge update, and its test seams exist (SweepLander, Stub with Default, environment_stopped, FakeRemote/Rig). Four problems remain.\n\n1. **Blocker:** a verified PR can merge with content that was never verified. Today the head guard accepts only the job's landing commit, whose governed content is the verified content, so the merged content equals the verified fingerprint. That is the rule in D10 (decisions.md:276-285; decision-links.toml:200), and fingerprint() in attrs.rs:135-139 hashes the whole governed tree. After a host rebase onto a main that gained governed content the job was not verified on, the new head's tree differs. land_pr (landing.rs:248-264) would merge it on GitHub anyway. Only afterwards would observe_merge mark the link MergedUnverified; landing_from_report then gives NotLanded, and landable_work drops the job. The plan lists observe_merge as a safety net but never shows the fingerprint matches after an update.\n2. **Major:** the criterion 1 test asserts `report.stop == Stop::Environment` for items held at dispatch. A low-disk hold \"stops nothing\" (drain.rs:362-366). Stop::Environment is set only when an item fails twice for that cause (drain.rs:3477-3482). So the test would fail on correct code.\n3. **Major:** the commit-shape table misses one case. If the PR head is still the job's early push (an early mark exists, landing.rs:217-223), the update rebases the unverified early candidate. The new guard would then accept that head, so the landing commit never replaces it.\n4. **Major:** the dependents list for the head guard leaves out two direct callers of land_pr: crates/athena-cli/tests/external_calls.rs and crates/athena-core/src/run_pin_tests.rs.\n\nThe remaining findings are minor."
+}

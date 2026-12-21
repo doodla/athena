@@ -1,0 +1,357 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-021503-0q6d",
+  "round": 1,
+  "at": "2026-12-21T02:26:10.782887478Z",
+  "invocation_seq": 3,
+  "approach": "Add a host-side \"update the branch\" step to the landing path in two layers. (1) crates/athena-core/src/gh/landing.rs gets `Athena::update_pr` and a pure `update_open_pr`. Both read the PR's `mergeable_state`. When it is `behind`, one `PUT pulls/N/update-branch` goes out through `GhClient::api` with `expected_head_sha` and `update_method=rebase`. The call then waits for the branch head to move (ls-remote through the `Remote` trait), records the new head beside the PR link, and sets `link.head`. `land_pr`'s head guard (landing.rs:229-237) accepts that recorded head and nothing else new. (2) crates/athena-cli/src/drain.rs gets `Updated` {Current, Moved{candidate,touched}, Refused(why)}, with default-method hooks `Lander::update` and `Steps::update_branch`, so every existing fake keeps compiling and answers Current. `PrLander` and `RealSteps` implement the real hooks. `Drain::land` (drain.rs:2239) calls a new `update_before_landing` under the landing lock, before `recheck_after_rebase` (drain.rs:2189). A Moved result is counted like a rebase and puts the job in `owing` when `rebase_needs_recheck` (drain.rs:1049) says so, so the existing re-check rule runs before the landing. A Refused result is `LandStep::NotLanded` with the job id and the host's words; `sweep_unmerged` (drain.rs:2355) already turns NotLanded into a note, and the next run lists the job again. Tests: `SweepLander` gains a fake host that refuses to merge a \"behind\" job until it was updated; a real-drain test on the recorded shape; refusal tests; a scripted `Stub` for the owing and stop rules; gh/tests.rs for the single update call. Docs: CHANGELOG entry, decision D216 amending D207, and an amends link. Revision (round 2): the only finding was that criterion 7's demonstration named no test seam. It now names the check stage that runs the configured fmt, clippy and test specs on the final tree (athena.toml:93-109, run/mod.rs:2243-2281, routing.rs:256, checks.rs:603) as its seam, exists today, with no double. Every other part of the round-1 plan is kept.",
+  "decisions": [
+    {
+      "choice": "The host rebases the branch (`update_method=rebase`) and Athena records the new head as the job's own. The default merge update is not used. Commit-shape table for the head guard at landing.rs:229, one line per shape: (a) head == the job's landing commit: accepted, as before. (b) head == the recorded updated head: accepted, new. (c) head carries an intervention commit, a records-only commit or an owner-path commit pushed later and not recorded: refused with `refusal_text`, as before. (d) the job's own early head: replaced and pinned, as before (landing.rs:217-223). (e) retry-after-block landing: `Steps::run` lands locally first; the PR head is unchanged until the sweep updates it, so the shape is (a) then (b).",
+      "reason": "A merge-update head holds a host merge commit M. `pr_commits` (land.rs:437-449) classifies every commit of `base..head` against its first parent (`classify_pre_merge`, gate invariant.rs:320-347). M adds everything main gained, so it reads as the closing records of other jobs (`SeveralJobs`) or as an uncovered governed change (`GovernedChange`). `GitLandingRecords::intent` (gh/records.rs:178-179, via `commits`) then errors before any merge (landing.rs:252-258), and the pr_check gate refuses it (pr_check.rs:70-109). A rebase update replays the job's own landing commits on the new main tip, the shape `plan_rebase` (landing.rs:666-751) already produces; each replayed commit still adds its job's closing records, so the classification and the history gate are unchanged. The guard test in gh/tests.rs covers shapes (a), (b) and (c). Where the fixture differs from the real repository: it has no host. Head SHAs are scripted through `FakeRemote`, and the rebased commits' classification is argued from plan_rebase and land.rs:437, not re-run.",
+      "rejected": [
+        {
+          "option": "Default `update_method=merge`",
+          "why": "The merge commit fails `pr_commits` and the landing-intent step, as above; the PR could not merge."
+        },
+        {
+          "option": "Athena rebases locally and pushes (rebase_job_branch, landing.rs:762)",
+          "why": "It refuses a published work branch (landing.rs:783-790), a push of rewritten history is a force the push guard forbids (`check_push`), and the brief says to use the host's update-branch call."
+        },
+        {
+          "option": "Add a field to `PrLink` (pr.rs:40)",
+          "why": "15 struct-literal sites across 11 files, most outside the deliverables, would stop compiling. A small file beside the link, written from landing.rs, avoids that."
+        }
+      ]
+    },
+    {
+      "choice": "The update runs inside `Drain::land` (drain.rs:2239) under the landing lock, before `recheck_after_rebase`, not in `sweep_unmerged` alone. Exits of the new `update_before_landing` and of `update_open_pr`, one per line: (1) Current: no link, link not Open, state not behind, or the state read failed (ui warning). Nothing is written, `land` goes on; the next reader is `recheck_after_rebase` / `Steps::land`. (2) Moved: `st.rebases.total += 1`; when `rebase_needs_recheck` (drain.rs:1049) holds, `rechecked += 1` and `owing.insert(job)`. The next reader is `recheck_after_rebase` (drain.rs:2199), which reserves the cap, runs `rerun_checks`, then lands (pass) or returns NotLanded / Budget. Outside the drain, `pr-update.json` and `link.head` are read by `land_pr` (landing.rs:209-237, 240). (3) Refused (dirty, 403 or 422, a stale `expected_head_sha`, or a head that did not move within the looks): `jobs[at].landing = \"not landed: the pull request's branch could not be updated: <why>\"`, a ui line, and `LandStep::NotLanded`. The next reader is `sweep_unmerged`, whose `note_once` names the job id and the text after `: ` (drain.rs:2447-2451, 2473-2476). The end sweep skips a job already `not landed` this run (drain.rs:2414), `landable_work` (steward.rs:645) keeps an Open link listed, and the next run's start sweep asks again. For an item's own landing NotLanded counts as a failed attempt (drain.rs:2626-2629), the same class as today's host refusal of a behind PR. (4) Interrupt: a stop requested during the update does not undo it and the job in hand lands; the loop top then breaks (drain.rs:2398-2403) before the next job's update. A kill between the PUT and the head record leaves `pr-update.json` with `to: None`; the next `update_open_pr` or guard call adopts the moved head, so the job is not stuck. A requested stop before the sweep never reaches an update: the stop check (drain.rs:2398) and `sweep_blocked` (drain.rs:2404-2406) run before `land`. (5) Budget: only through `recheck_after_rebase`, unchanged (LandStep::Budget, finish(ItemEnd::Budget), sweep ends). (6) Error: no path returns an Err out of `update_before_landing`; every error becomes Refused, so the drain never fails on it.",
+      "reason": "Every landing (the item's own, the start, between and end sweeps, `drain`, `drain_concurrent` and `run_parallel`) funnels through `Drain::land` (callers drain.rs:2446 and 2617). So the fix sits at the one gate where a verified job's branch is judged against main. A per-sweep patch would leave the item's own landing and the concurrent path behind. The update must come before `recheck_after_rebase` so the re-check sees the owing mark the update sets.",
+      "rejected": [
+        {
+          "option": "Update inside `sweep_unmerged` only",
+          "why": "The item's own landing and the concurrent path (`drain_concurrent`, drain.rs:3837) would still meet a behind PR; the gate is `Drain::land`."
+        },
+        {
+          "option": "Update after a merge refusal inside `land_pr`",
+          "why": "The refusal text varies (rule violation or 405), `is_rule_violation` (landing.rs:471) is only a text match, and `land_pr` would have to wait and re-read checks on a new head in one call. Reading `mergeable_state` first is one explicit read."
+        }
+      ]
+    },
+    {
+      "choice": "Seam for the drain tests: `Lander::update` and `Steps::update_branch` are default methods returning `Updated::Current`. The fake host in the tests (SweepLander, tests/drain.rs:12827) keeps a set of \"behind\" jobs; `answer` refuses to land a behind job with the host's words, and only `update` clears the flag.",
+      "reason": "The production decision (Drain::land calling the update, owing, NotLanded, notes) runs in the real drain over real records and link files. Only the host is faked, and the fake holds no logic under test: it models GitHub refusing a behind PR. The test fails if the drain never calls the update (nothing lands), which a plain scripted answer would not show. The defaults keep the existing `Steps` and `Lander` impls in crates/athena-cli/tests/drain.rs and src/drain.rs unchanged. Existing tests that assert exact call lists see no extra entry, because a fake logs `update` only for a job it was told is behind or refused.",
+      "rejected": [
+        {
+          "option": "Make `update` a required trait method",
+          "why": "It would force edits to about 20 existing impls, most outside the deliverables, for no behavior."
+        },
+        {
+          "option": "Script the SweepLander's land answers only",
+          "why": "The base code would pass the landed assertions, so the test would not fail on the base."
+        }
+      ]
+    },
+    {
+      "choice": "The updated head and any pending update are kept in a small file `pr-update.json` beside the job's `pr-link.json` (`link_path(state, job).with_file_name(...)`). It holds `from` and an optional `to`. `land_pr`'s guard asks one helper whether the remote head is the job's own.",
+      "reason": "The guard (landing.rs:229) refuses any head other than the landing commit so a later push is never squashed in. The recorded head is the one Athena saw right after its own update call. If the host finished late (`to` still None, head != from), the helper adopts that head, so a slow host cannot strand the job. Content is still judged after the merge by `observe_merge` (pr.rs:455-467): a merged fingerprint that is not the verified one is `MergedUnverified`. Reuse of an existing field: `link.head` is documented 'The commit id that was pushed as the pull request's head' (pr.rs:44-45); after the update it is set to the new head, which still matches that meaning, so the stored link needs no new key.",
+      "rejected": [
+        {
+          "option": "Trust any head that descends from the old head",
+          "why": "A rebased head does not descend from it, and an unrelated later push would pass."
+        }
+      ]
+    },
+    {
+      "choice": "Detection reads `GET pulls/N` `mergeable_state`: `behind` triggers the PUT, `dirty` is a refusal with no PUT, and anything else (including `unknown`) is Current. The read and the PUT go under `HostOperation::ReadPr`, and the update client keeps no host-error log (`log: None`).",
+      "reason": "The host-operation list is closed (client.rs:882-883 comment; data records/core.rs:18-36); `close_pr` and `rerun_failed` already use ReadPr. A refused update is reported through the drain note, so it needs no watcher entry. A failed read falls back to Current so a transient read error never blocks a landing the host would take.",
+      "rejected": [
+        {
+          "option": "A new HostOperation variant",
+          "why": "It changes the recorded-record schema in athena-data, outside scope."
+        }
+      ]
+    },
+    {
+      "choice": "Disk hold and after-merge assumption (goes into D216). Disk holds on later items do not block the end sweep: `sweep_blocked` (drain.rs:2310-2319) is unchanged and keeps `Stop::Environment` out of its stop list. The update runs before the merge, so only the work branch on the host is rewritten; the after-merge state (`after_merge`, `rebuild_after_merge`, the landing records) takes the same inputs as a PR merged over a moved main.",
+      "reason": "The update is host and git work and runs no producer or build. `rebuild_after_merge(job, landed, merged)` reads the local landing commit and the host's merged commit, neither of which the update changes. A squash of a PR over a main that moved is the case `after_merge` already handles (landing.rs:982-986). `RealSteps` keeps `rerun_checks` at its default pass, so the re-check of a moved branch is the host's CI on the new head, which the landing waits for through `wait_for_checks` (landing.rs:240). D214 says only a job already owing a re-check reaches the re-check; that stays true.",
+      "rejected": [
+        {
+          "option": "Treat a disk hold as Stop::Environment or change sweep_blocked's stop list",
+          "why": "Out of scope in the brief."
+        }
+      ]
+    },
+    {
+      "choice": "No refusal or matching rule is added, so there is no refusal_corpus mapping.",
+      "reason": "The change gives the sweep a missing step (update) instead of refusing work. The input forms that exist are host states, each a test case in the demonstrations: behind, dirty, clean, unknown, PUT accepted, PUT refused, head never moves. `cargo test -p athena-core --test refusal_corpus` is untouched because no reading rule, parser or stop list changes.",
+      "rejected": []
+    },
+    {
+      "choice": "Answer to the round-1 finding: criterion 7 (outcome-check) is demonstrated through the production check stage on the final tree, with no test double. Seam: entry point is the verification run's routed check call (`crate::routing::run_routed_with_record`, routing.rs:256, called at run/mod.rs:2272-2281 over a `SnapExec` built at run/mod.rs:2243), which runs `run_check` (checks.rs:603) for the three specs of `[[capabilities.change.checks]]` in athena.toml:93-109 (fmt, clippy, test). The fixture is the final tree itself and the real cargo; the verifier runs the same three commands in its own snapshot (athena.toml:86 lets it run `cargo fmt` only with `--check`). Guards: fmt and clippy skip a change of only docs/ or .md files (athena.toml:97, 102), which this change is not (it edits .rs files); the test check never skips (athena.toml:104-109). The seam exists today (read); no plan step adds it.",
+      "reason": "The outcome-check criterion asks for the result of the configured checks, not for a model of them. A fake cargo runner would put the logic under test in a double and would show nothing about the tree.",
+      "rejected": [
+        {
+          "option": "A fake runner that answers pass for cargo",
+          "why": "It proves nothing about the tree; the real commands on the real tree are the only evidence."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "purpose": "Add `PrUpdate`, `update_branch` (one PUT), the `mergeable_state` read, `update_open_pr` (read, PUT, wait for the head to move through `Remote::remote_head`, record `pr-update.json`, set `link.head`), `Athena::update_pr`, and the head guard change in `land_pr`; update docs.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/tests.rs",
+      "action": "modify",
+      "purpose": "Tests of the single update call, the behind, clean, unknown, dirty, refused and never-moved cases, and the `land_pr` head guard (recorded, unrecorded with extras, late adopted). Names contain `update_open_pr`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Add `Updated`, `Steps::update_branch`, `Lander::update`, `PrLander::update`, `RealSteps::update_branch` (skips when `off_branch`), `Drain::update_before_landing` and its call in `Drain::land`; update docs on `sweep_unmerged`, `land` and the module header; fix the stale 'does not rebase' wording.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Extend `SweepLander` (behind set, refusals, `update`) and `Stub` (updates, rerun results, stop during update); add the recorded-shape test, the refusal tests and the owing/stop tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Doc comment only on `Athena::landable_work`: the listed jobs are the ones the sweep updates and lands. No behavior change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New bullet under [Unreleased] > Added naming the root cause, the fix, the limits and the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D216 (amends D207) with the exits, the disk and after-merge assumption, alternatives and provenance; no existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Append the D207 -> D216 amends link (no [[governs]] path is touched).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "landing.rs: add constants `UPDATE_WAIT_LOOKS = 12` and `UPDATE_WAIT_DELAY = 5 s`; `PrUpdate`; `update_branch(client, number, expected_head)` (one `client.api(HostOperation::ReadPr, \"PUT\", &client.repo_path(\"pulls/N/update-branch\"), &[(\"expected_head_sha\", ..), (\"update_method\", \"rebase\")])`); `pr_merge_state(client, number)` (GET `pulls/N`, `mergeable_state`); the `pr-update.json` helpers (`UpdateMark {from, to: Option}` stored with `link_path(state, job).with_file_name`); `update_open_pr` (no link or not Open -> Current; `behind` -> write the mark with `from`, PUT, poll `remote_head`, write `to`, set and store `link.head`; `dirty` -> Err without a PUT; other states and a failed read -> Current); and `own_update_head(state, job, remote_head)`, which also adopts a late head when `to` is None and the head differs from `from`.",
+    "landing.rs: change the guard at `land_pr` (landing.rs:229) to `head != job.commit && !own_update_head(...)`. Add `Athena::update_pr(job_ref, runner, poll, ui) -> Result<PrUpdate>`: `refuse_if_stopped`, resolve the job like `land_pr`, `try_lock_job`, `own_origin_repository`, `GhClient` with `log: None`, `GitRemote`; after an update, `git.ensure_commit(\"origin\", new)`, `candidate` from the job's candidate change paths and `touched` from `crate::land::governed_changes_since(&git, old, new)` (on any error use the candidate paths, so the re-check is not skipped). Document each item with its exits.",
+    "drain.rs: add `pub enum Updated {Current, Moved{candidate,touched}, Refused(String)}`; the default methods `Steps::update_branch` and `Lander::update`; `PrLander::update` (calls `athena.update_pr` with an `UPDATE_WAIT_*` poll and maps `Err` to `Refused(one_line(..))`); `RealSteps::update_branch` (returns Current when `off_branch(job)` is Some, otherwise `lander.update`).",
+    "drain.rs: add `Drain::update_before_landing(job, at) -> Option<LandStep>` and call it in `Drain::land` right after the landing lock and before `recheck_after_rebase`: Moved does `rebases.total += 1` and, when `rebase_needs_recheck`, `rechecked += 1` and `owing.insert`; Refused sets `jobs[at].landing = \"not landed: the pull request's branch could not be updated: <why>\"`, prints a ui line and returns `Some(LandStep::NotLanded)`. Update the docs on `sweep_unmerged`, `land`, the new items and the module header; fix the stale 'does not rebase' wording at drain.rs:934-936.",
+    "steward.rs: doc-only edit to `Athena::landable_work` (steward.rs:640-645).",
+    "tests/drain.rs: extend `SweepLander` (`behind`, `refuse_update`, `allow_update`, `Lander::update`, the refusal in `answer`) and `Stub` (`updates`, `rerun_results`, `stop_when_updating`, `update_branch`, `rerun_checks`); add the recorded-shape test, the refusal tests (two reasons, three runs) and the owing/stop tests (a)-(e).",
+    "gh/tests.rs: add the recording `UpdateRunner` and the tests (1)-(7) of criterion 4, all named with `update_open_pr`, including the `land_pr` guard test on `Rig`.",
+    "Docs: CHANGELOG.md bullet; D216 appended to docs/decisions.md after D215 (amends D207; Provenance states the disk and after-merge assumption; mirror D214's sections); the `[[link]]` in docs/decision-links.toml.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core`, `cargo test -p athena-cli --test drain`, and last `cargo test --locked`. The system-facts budget test must stay green (no prompt or facts text changed)."
+  ],
+  "risks": [
+    {
+      "risk": "The host may refuse or delay `update_method=rebase`, or the rebased head may differ from what the history gate expects.",
+      "mitigation": "A refused update, a dirty PR and a head that does not move are all `Updated::Refused`: a note with the job id and the host's words, not a failure, and the next run lists the job again (landable_work keeps an Open link). `pr-update.json` with `to: None` lets a later call adopt a head the host moved late. The Host question names the one thing the code cannot show."
+    },
+    {
+      "risk": "The guard now accepts a head that is not the job's landing commit.",
+      "mitigation": "The recorded head is the one seen right after Athena's own call, and `from`/`to` are written before and after the PUT. Content is still checked after the merge by `observe_merge` (pr.rs:455-467). An unrecorded head still gets the existing refusal. The risk is limited to a foreign push in the short wait window (12 looks of 5 s, set as constants in landing.rs)."
+    },
+    {
+      "risk": "The owing re-check is a pass at no cost in the real steps, and `owing` is memory-only.",
+      "mitigation": "`RealSteps::rerun_checks` stays at its default (pass at no cost), so for the real drain the re-check of a moved branch is the host's CI on the new head, which `land` waits for (`wait_for_checks`, landing.rs:240); a restart loses `owing`, as D214 already states. The scripted tests show the owing rule itself. D216 and the CHANGELOG say this; wiring a real re-check is out of scope."
+    },
+    {
+      "risk": "A refused update on an item's own landing counts as a failed attempt and may trigger the item's second attempt.",
+      "mitigation": "A refused update is NotLanded and a failed attempt, the same class as today's host refusal of a behind PR (drain.rs:2626-2629). The tests assert the sweep path (no failure); the item path is unchanged in class and covered by the existing attempts tests with Current as the default."
+    },
+    {
+      "risk": "One more `GET pulls/N` per landing, and `mergeable_state` may read `unknown` right after a push.",
+      "mitigation": "A failed read returns Current with a ui warning, so a transient error never blocks a landing the host would accept; `unknown` is also Current. The next sweep (start, between, end) or the next run asks again."
+    },
+    {
+      "risk": "Manual `athena land` still meets a behind PR without updating it.",
+      "mitigation": "`athena land` (commands.rs:327) is not changed; the brief and the reading name the drain sweep only. D216 says so."
+    },
+    {
+      "risk": "A clippy or fmt failure from the new code and tests blocks criterion 7.",
+      "mitigation": "Plan step 9 runs `cargo fmt --all` and `cargo clippy --all-targets --locked -- -D warnings` before the tests; the new `Stub` fields are all read by the new tests so none is unused."
+    },
+    {
+      "risk": "Scope: files outside the deliverable list would be needed for a cleaner design.",
+      "mitigation": "The brief lists steward.rs and decision-links.toml, and the plan edits both (a doc comment, and the link, which is dropped if the links check refuses a second D207 link). The plan does not edit pr.rs, client.rs, land.rs or early.rs; the update call goes through `GhClient::api`, already `pub(super)`."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Drain::land now asks the update before the re-check",
+      "dependent": "crates/athena-cli/src/drain.rs `Drain::land` callers: `sweep_unmerged` (drain.rs:2446) and `attempts` (drain.rs:2617), reached by `drain`, `drain_concurrent` and `run_parallel` (`[parallel] max_concurrency`) through the same `Drain`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain: the new unmerged:: and env_stop_sweep_an_update tests, and the existing unmerged::, env_stop_sweep_ and rebase_recheck:: tests. Their fakes answer Current by default, so their call lists and logs do not change.",
+      "reason": null
+    },
+    {
+      "name": "New default methods `Steps::update_branch` and `Lander::update`",
+      "dependent": "All `impl Steps` and `impl Lander` in crates/athena-cli/src/drain.rs (tests inside the file, for example at drain.rs:6248, 6312, 6432, 6537, 6629, 7763, 8415, 9490, 9817) and crates/athena-cli/tests/drain.rs, plus any in other tests/*.rs that implement them",
+      "kind": "code",
+      "test": null,
+      "reason": "Both are default methods returning `Updated::Current`, so no existing impl needs an edit and none changes behavior. Only `RealSteps`, `PrLander` and the tests' `SweepLander` and `Stub` override them."
+    },
+    {
+      "name": "The head guard now accepts the head recorded by an update (`pr-update.json`)",
+      "dependent": "crates/athena-core/src/gh/landing.rs `land_pr` head guard (landing.rs:229-237), reached from crates/athena-cli/src/commands.rs:327 (`athena land`), drain.rs `PrLander` (drain.rs:4338, 4349) and crates/athena-core/src/test_support.rs:644 (`land_through_pr`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core update_open_pr (the guard tests: recorded head, unrecorded head with extras, late-adopted head) and the existing gh/tests.rs refusal tests (the extras refusal and `an_open_pull_request_or_no_link_keeps_the_not_landed_error`). With no mark file the guard is exactly as before.",
+      "reason": null
+    },
+    {
+      "name": "PR head shape after the update (replayed job commits)",
+      "dependent": "crates/athena-core/src/gh/records.rs `GitLandingRecords::intent`/`commits` (records.rs:128-143, 178-219), `pr_commits` (land.rs:437), `classify_pre_merge` (athena-gate invariant.rs:320-353) and `pr_check` (pr_check.rs:70-140): the history gate and attribution",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan changes none of these functions. `update_method=rebase` replays the job's landing commits on the new main tip, as `plan_rebase` (landing.rs:666-751) does, so each commit still adds its job's closing records and classifies as before. The merge-commit update, which would not classify, is rejected (decision 1; commit-shape table there). The host's rebase is not run in tests, so this rests on reading plus the Host question in open_questions."
+    },
+    {
+      "name": "pr-link.json: `link.head` is rewritten to the updated head; no new key",
+      "dependent": "crates/athena-core/src/pr.rs `PrLink` (pr.rs:40) and its readers: steward.rs `landable_work` (steward.rs:645-667), scope_guard.rs, display.rs and `observe_merge` (pr.rs:455)",
+      "kind": "code",
+      "test": "cargo test -p athena-core unmerged_work (steward.rs:2889, 2950) and cargo test -p athena-core pr::tests (existing)",
+      "reason": "`PrLink` gains no field, so the 15 struct-literal sites and old link files are unaffected. The link stays Open until merged, so `landable_work` keeps listing it; `observe_merge` finds the merge by pull request number, not by head."
+    },
+    {
+      "name": "A Moved update is counted in the rebase tally",
+      "dependent": "crates/athena-cli/src/drain.rs `RebaseTally` (drain.rs:1034-1040), the `rebases:` note in the drain summary (tests/drain.rs `share_line`) and `Report.rebases`",
+      "kind": "code",
+      "test": "The new (a) and (c) Stub tests assert `report.rebases`; the existing rebase_recheck:: tests still pass (the real local rebase path is unchanged).",
+      "reason": null
+    },
+    {
+      "name": "Host operation of the update calls (ReadPr)",
+      "dependent": "crates/athena-data/src/records/core.rs `HostOperation` (core.rs:18-36) and crates/athena-core/src/watcher.rs, which read host-operation records",
+      "kind": "code",
+      "test": null,
+      "reason": "No variant is added, and the update client keeps no `HostErrorLog` (`log: None`), so no record of a new shape is written and the watcher (which keys on Merge and CreatePr, watcher.rs:262-697) sees nothing new."
+    },
+    {
+      "name": "After-merge state of a job whose PR branch the host rebased",
+      "dependent": "crates/athena-core/src/land.rs `rebuild_after_merge`/`rebuild` (land.rs:500-560) and `Athena::after_merge` (landing.rs:971-996), run after a merge",
+      "kind": "code",
+      "test": "cargo test -p athena-core after_merge and cargo test -p athena-core land:: (existing; crates/athena-core/src/gh/after_merge_tests.rs:88, 155, 193)",
+      "reason": "Their inputs are the local landing commit and the host's merged commit, and the update changes neither: the local branch is not touched and the merged commit is the host's squash. A squash over a main that moved is the case `after_merge` already handles (landing.rs:982-986). They do not read `link.head`."
+    },
+    {
+      "name": "D216 amends D207's limit that a behind PR is only noted",
+      "dependent": "docs/decisions.md D207 and D214; docs/decision-links.toml (D207 -> D214 link at lines 248-254); crates/athena-cli/src/decisions.rs log guard (decisions.rs:249-262) and link check (decisions.rs:588-614); crates/athena-data/src/decision_links.rs",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli the_decision_log_is_well_formed_and_only_appended_to and cargo test -p athena-cli the_real_list_and_log_leave_no_link_unresolved: both read the real docs and run in `cargo test --locked` over the appended D216 and the new link.",
+      "reason": null
+    },
+    {
+      "name": "Disk-hold gating of the end sweep",
+      "dependent": "crates/athena-cli/src/drain.rs `sweep_blocked` (drain.rs:2310-2319), the end-sweep skip of a job already `not landed` this run (drain.rs:2414) and `Stop::Environment` handling",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test drain env_stop_sweep (the existing seven tests plus the new ones)",
+      "reason": "Unchanged on purpose (out of scope). The update runs after the `sweep_blocked` check and the stop check in each sweep iteration (drain.rs:2398-2406), so a stop or an environment-blocked sweep never reaches an update. A job refused at the start sweep is skipped by the end sweep of the same run (drain.rs:2414) and asked again by the next run."
+    },
+    {
+      "name": "The host's update-branch call",
+      "dependent": "Host setting: main requires up-to-date branches and linear history and the host squash-merges (docs/system-facts.md 'Host merge rules'); GitHub's update-branch permission and `update_method=rebase` for this repository",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-core update_open_pr (the 422 refusal, dirty and never-moved cases)",
+      "reason": "The call is made with the same authenticated runner as the merge, which needs write access to the PR branch and no producer login. When the host refuses it, the result is Refused: a note and a retry on the next run (criterion 2), never a failure."
+    },
+    {
+      "name": "fmt, clippy and test checks recorded on the final tree (criterion 7)",
+      "dependent": "athena.toml `[[capabilities.change.checks]]` (athena.toml:93-109) and the check stage `run_routed_with_record` (routing.rs:256, run/mod.rs:2272-2281)",
+      "kind": "rule",
+      "test": "cargo test --locked (and the separate `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` the verifier runs)",
+      "reason": "Unchanged: the plan does not edit athena.toml, defaults.toml or a workflow. The checks only read the final tree."
+    },
+    {
+      "name": "Banned-word, personal-data and prompt-budget checks",
+      "dependent": "xtask policy scans and the prompt budgets (docs/system-facts.md budget lines; crates/athena-cli/tests/budgets.rs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No prompt, brief or system-facts text is changed. The new docs and code carry no email, no machine name and no brand word."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New test in `mod unmerged` (tests/drain.rs:12806). Fixture: `Fixture::with_config(&with_min_free_gb(&test_config(), 10))`, with `athena.state = athena.state.clone().with_free_space(simulated_free)` (simulated_free at tests/drain.rs:3383, set_free at 3907). Drain 1, with room: job A passes through the real `drain::drain`, its PR is pending (`lander.script(&a, &[Waiting, Waiting])`). Then `lander.behind(&a)` (main moved), jobs B and C are queued with `queue_steward_request`, and `set_free(&athena, 3_000_000_000)`. Drain 2 uses `drain::drain(&steps, work_everything(), &ui)` with the lander script `[Waiting, Landed]`. Assertions: `SweepLander::how_and_job(&lander.take())` is `[(\"update\",a),(\"land_once\",a),(\"land_once\",a)]` (the start sweep updates the behind job once and sees it waiting; the end sweep waits and lands it); `report.landed == 1` and A's job line has `landing == \"landed\"`; `producer_runs` is unchanged by drain 2; the B job line has outcome `environment: low disk` and `report.stop == Stop::Environment`, and `display::drain(&report)` contains `environment: low disk`; `landable(&fx,&athena)` (tests/drain.rs:12945) is empty afterwards.",
+      "command": "cargo test -p athena-cli --test drain unmerged::a_behind_green_pull_request_is_updated_and_landed_by_the_end_sweep_while_later_items_stay_held_for_disk",
+      "observes": "The real drain, real records and real link files, with the production `Drain::land`, `update_before_landing`, `sweep_unmerged` and `RealSteps::update_branch`. The update was asked once, the end sweep landed the job, and the held items are still reported held.",
+      "fails_without": "If `Drain::land` never calls `Steps::update_branch` (the base code), the fake host keeps refusing the behind job: `land_once` answers NotLanded, `report.landed` is 0, no `update` call is recorded, and the call-list, landed and landing-line assertions fail. If the end sweep skipped a waiting job, the final Landed answer would never be asked for.",
+      "seam": "Entry point: `drain::drain` over `RealSteps { athena, ui, page:&StubPage, lander:&SweepLander }` (the `steps()` helper in `mod unmerged`), exists. Fake: `SweepLander` (exists, tests/drain.rs:12827), injected as the `lander` field of `RealSteps`. Plan step 6 adds to it a `behind` set, `fn behind(&self, job)`, a `Lander::update` impl that logs an `update` call only for a behind or refused job, and a refusal in `answer` for a behind job. The disk fixture helpers exist (tests/drain.rs:3383, 3907). The default `Lander::update` and `Steps::update_branch` and `Drain::update_before_landing` are added by plan steps 3 and 4. The fake only models the host refusing a behind PR; the update, the landing and the held-item reporting are production code."
+    },
+    {
+      "criterion": 2,
+      "method": "New tests in `mod unmerged`, looping over two reasons: a refusal (`403 Resource not accessible by integration`) and a conflict (`merge conflict between base and head`). Job A is verified with a pending PR and `lander.behind(&a)`; `lander.refuse_update(&a, reason)`. Run `drain::drain(...).unwrap()` (the drain must not fail). Assert: `how_and_job(&lander.take()) == [(\"update\",a)]` (no `land_once` or `land`); `report.stop == Stop::QueueEmpty`; the job line's `landing` starts with `not landed`; `report.notes` has one note holding both the job id and the reason text; `landable(&fx,&athena)` still lists A; a second `drain::drain` asks `update` again and still lands nothing; after `lander.allow_update(&a)` a third drain gives `[update, land_once]` and `report.landed == 1`. A Stub-level twin (`late_unmerged` job with `updates` scripted `Refused(\"...\")`) asserts the log has no `land j-late` and that the note names `j-late`.",
+      "command": "cargo test -p athena-cli --test drain unmerged::an_update_the_host_refuses",
+      "observes": "The drain leaves the job unlanded with a note naming the job id and the reason, ends normally, and lists the job on the next run.",
+      "fails_without": "If a refused update fell through to the landing, the fake host would be asked to land a behind job: a `land_once` call would appear and the call-list assertion would fail. If Refused were an Err or a panic, `drain::drain(...).unwrap()` would fail. If the note lacked the job id or the reason, the note assertion would fail. If the job were dropped from the work list, the 'next run lists it again' assertion would fail.",
+      "seam": "Entry point: `drain::drain` over `RealSteps` with `SweepLander` (both exist). Plan step 6 adds `refuse_update` and `allow_update` to the fake and the `Stub` fields; `Updated::Refused` and the `Drain::update_before_landing` mapping to NotLanded are added by plan steps 3 and 4. The fake returns canned refusal text only; the NotLanded mapping, the note and the re-listing are production code."
+    },
+    {
+      "criterion": 3,
+      "method": "New tests at the top level of tests/drain.rs, next to `env_stop_sweep_*` (tests/drain.rs:1326-1484). They build on `environment_stopped(...)` with struct update syntax over `Stub`, which gains `updates: RefCell<HashMap<String, VecDeque<drain::Updated>>>`, `rerun_results: RefCell<VecDeque<Check>>` and `stop_when_updating: Option<&'static str>`. In `impl Steps for Stub`, `update_branch` pops the scripted answer and logs `update <job>` only when one was scripted, and `rerun_checks` logs `rerun <job>`. (a) Moved{candidate:[\"src/a.rs\"],touched:[\"src/a.rs\"]} for `j-green`: the log tail is `update j-green, rerun j-green, land j-green` and `report.rebases == RebaseTally{total:1,rechecked:1}`. (b) the same with `rerun_results = [Check::fail(\"tests red\")]`: the log has `rerun j-green` and no `land j-green`, `report.landed == 0`, and a note names `j-green` and `checks failed after rebase`. (c) touched disjoint (`docs/x.md`): the log is `update, land`, with no `rerun`. (d) a requested stop (`stop_when_running: Some(\"a\")`) with a `late_unmerged` job that has a scripted update: the log has no `update j-late` and no `land j-late`, and `report.stop == Stop::Requested`. (e) `stop_when_updating: Some(\"j-first\")` with `j-first` and `j-second`: the log has `update j-first` and `land j-first` but no `update j-second`.",
+      "command": "cargo test -p athena-cli --test drain env_stop_sweep_an_update",
+      "observes": "The production `Drain::update_before_landing`, `recheck_after_rebase`, `sweep_unmerged` and `sweep_blocked` order: update, then the owing re-check, then land; and a stop blocks the sweep before any update.",
+      "fails_without": "If a Moved update did not put the job in `owing`, `land j-green` would come with no `rerun j-green` before it and the log-order assertion would fail. If the re-check ran after the landing, the order assertion would fail. If a failed re-check still landed, `land j-green` would be in the log. If the sweep ran an update after a requested stop, the stop test would see `update j-late` in the log.",
+      "seam": "Entry point: `drain::drain(&stub, limits(5.0), &ui)`, as the existing `env_stop_sweep_*` tests do (exists). Fake: `Stub` (exists, tests/drain.rs, `impl Steps`), injected by passing it as the `Steps` argument. Plan step 6 adds the `updates`, `rerun_results` and `stop_when_updating` fields and the `update_branch` and `rerun_checks` overrides; `Steps::update_branch` and `Updated` are added by plan step 3. The fake only returns scripted answers; the owing, ordering and stop logic is production code in Drain."
+    },
+    {
+      "criterion": 4,
+      "method": "New tests in crates/athena-core/src/gh/tests.rs, every name containing `update_open_pr`. They use a recording `UpdateRunner` (modelled on `FakeRunner`, tests.rs:64-101) that answers `GET repos/example/project/pulls/7` with `{\"mergeable_state\":\"behind\"}` and the update path with `{\"message\":\"Updating pull request branch.\"}`, plus the existing `FakeRemote` scripted to report an old head and then a new one. (1) `update_branch(&client, 7, \"abc\")` makes exactly one call whose args are `api --method PUT repos/example/project/pulls/7/update-branch -f expected_head_sha=abc -f update_method=rebase`; none contain `pr`, `--auto`, `auth`, a token or a producer, and every arg passes the same shape checks as `the_client_runs_only_gh_api_with_rest_paths` (tests.rs:131-136). (2) `update_open_pr` on a behind PR makes exactly two calls (the read, then the PUT) and returns `Updated` with the new head; it writes `pr-update.json` and sets `link.head`. (3) `clean` and `unknown` states: one call, no PUT, `Current`. (4) `dirty`: no PUT and an `Err` naming the conflict. (5) a runner error on the PUT (a 422 `GhFailure`): `Err` whose text holds the host's words. (6) head never moves within the looks: `Err` and a mark with `to: None`. (7) the `land_pr` guard with a `Rig`: the head is the recorded updated head -> it proceeds to the checks and the merge; an unrecorded head with extra commits -> the existing refusal text; a head that moved after a `from`-only mark -> adopted and accepted.",
+      "command": "cargo test -p athena-core update_open_pr",
+      "observes": "The update step issues only the update call (plus one read of the PR state in `update_open_pr`), through the gh runner, with no producer or agent in reach.",
+      "fails_without": "If the update step also issued a merge, a repository read or a check read, the exact-call assertion (`[GET pulls/7, PUT pulls/7/update-branch]`, and for `update_branch` alone a single PUT) fails. If it needed a producer login or an agent, it could not be built from a `GhClient` and a runner alone, since the test passes only those. If `not behind` still sent a PUT, the no-PUT assertions fail.",
+      "seam": "Entry points: `update_branch` and `update_open_pr` in landing.rs (new, plan step 1), called with `GhClient::new(&runner, repo)` (exists, client.rs:592) and `FakeRemote` (exists in gh/tests.rs). Runner fake: a new recording `UpdateRunner` in gh/tests.rs (plan step 7), injected as the `Runner` argument of the client; it only returns canned replies and records the argument lists. The `land_pr` guard test reuses `Rig` and `FakeHost` (exist, tests.rs:1280-1480)."
+    },
+    {
+      "criterion": 5,
+      "method": "Plan step 8 edits CHANGELOG.md, docs/decisions.md and docs/decision-links.toml. (a) CHANGELOG.md: a new bullet at the top of `### Added` under `[Unreleased]`, headed by job 20261221-021503-0q6d (a retry of 20261219-085152-gm3f), naming D216 and the tests and the root cause: a green verified PR behind its base was never updated, so no sweep could merge it, whichever drain run it was (the real drain does not rebase, and `rebase_job_branch` refuses a published branch, landing.rs:783-790). It also says no refusal rule is added. (b) docs/decisions.md: a new `## D216 · ...` appended after D215 (the last entry, line 6887; no existing entry is edited), built like D214 (Status, Case, Decision, Alternatives, Tradeoff, Reversal cost, Provenance). The Provenance bullet says `Amends D207` and states the disk and after-merge assumption (disk holds on later items do not stop the end sweep; the update runs before the merge, so only the work branch changes and the after-merge state is as before). (c) docs/decision-links.toml: append `[[link]] older = \"D207\" newer = \"D216\" status = \"amended\"` with a comment, as D214 has at lines 248-254. No changed path is a `[[governs]]` path (no match in the file for drain.rs, gh/ or steward.rs), so no `[[governs]]` edit is made. The verifier reads `git diff -- CHANGELOG.md docs/decisions.md docs/decision-links.toml` and runs the named test; the log guard `the_decision_log_is_well_formed_and_only_appended_to` (crates/athena-cli/src/decisions.rs:250) runs in the full `cargo test --locked` and checks the appended entry.",
+      "command": "cargo test -p athena-cli the_real_list_and_log_leave_no_link_unresolved",
+      "observes": "`git diff` shows an appended decision, one new changelog bullet and one new link; the decision-link check over the real list and log (decisions.rs:589) passes with D216 and the new link, and the log guard accepts the append.",
+      "fails_without": "Content criterion. With no CHANGELOG entry or D216 the diff reading fails. A malformed decision, a missing Provenance bullet, an edited older entry or an unresolved link fails `the_decision_log_is_well_formed_and_only_appended_to` or `the_real_list_and_log_leave_no_link_unresolved`."
+    },
+    {
+      "criterion": 6,
+      "method": "The verifier reads the diff and checks that each doc comment matches the code. `Drain::sweep_unmerged` (drain.rs:2321-2354): add a paragraph that each job goes through `Drain::land`, which first updates a behind pull request's branch (the host rebases it), counts it as a rebase, re-checks an owing job, and treats a refused update as a note with the job id and reason, not a failure; change the stale sentence that a behind PR 'shows as a note'. `Drain::land` (drain.rs:2237-2238): under the landing lock it asks `Steps::update_branch`, then `recheck_after_rebase`, then lands. `update_before_landing`, `Updated`, `Steps::update_branch` and `Lander::update` get their own docs. In landing.rs, the `land_pr` doc (landing.rs:170-179) says a head equal to the recorded updated head is the job's own; `update_open_pr`, `update_branch`, `PrUpdate`, `Athena::update_pr` and the `pr-update.json` helper are documented with their exits. The drain module docs near drain.rs:120-135 and 241-247 get one sentence, and the stale 'does not rebase' wording at drain.rs:934-936 is fixed. In steward.rs, `Athena::landable_work` (steward.rs:640-645) says the listed jobs are those the sweep updates and lands.",
+      "command": "git diff",
+      "observes": "Each doc comment names the behavior the code has; no doc says the real steps do not rebase without also naming the update.",
+      "fails_without": "Content criterion. A missing or stale doc comment is found by reading the diff against the code."
+    },
+    {
+      "criterion": 7,
+      "method": "Athena runs the three configured checks on the final tree (D115). The verifier runs the same three commands, each as its own simple command: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` (athena.toml:93-109). No double is involved: the real cargo runs over the real final tree. The existing `Steps` and `Lander` fakes compile unchanged because the new trait methods have defaults; `PrLink` is not changed, so no struct literal in other files is touched; the xtask policy scans (banned words, personal data) see no new word, because the plan adds no email or brand text; no prompt or system-facts text changes, so `system_facts_budgets_match_computed` stays green.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0 on the final tree, matching what Athena records in the check runs of the verification stage.",
+      "fails_without": "A formatting drift in any touched file fails `cargo fmt --all --check`. A clippy warning (for example an unused field in `Updated` or the new `Stub` fields, a needless clone, or too many arguments) fails `cargo clippy ... -D warnings`. A new trait method without a default that breaks an existing fake, a broken existing test, or a failing new test fails `cargo test --locked`.",
+      "seam": "Production entry point: the verification run's routed check call, `crate::routing::run_routed_with_record` (routing.rs:256), called at run/mod.rs:2272-2281 over a `SnapExec` built at run/mod.rs:2243; it reaches `run_check` (checks.rs:603) for the specs `fmt`, `clippy` and `test` of `[[capabilities.change.checks]]` in athena.toml:93-109. Guards and preconditions: fmt and clippy skip a change of only docs/ or .md files (athena.toml:97, 102), which this change is not; the test check never skips (athena.toml:104-109); each job builds in its own `CARGO_TARGET_DIR` (athena.toml:88-91). Fixture: the final tree itself with the real cargo, injected by Athena running the check stage (and, for the verifier, by running the same commands in its snapshot). No fake is used, so no logic under test sits in a double. The seam exists today (read the code); no plan step adds it."
+    }
+  ],
+  "open_questions": [
+    "Host: does GitHub accept `PUT /repos/{owner}/{repo}/pulls/{n}/update-branch` with `update_method=rebase` on this repository, which allows only squash merges and requires linear history and up-to-date branches on main? The code cannot show this. If it is refused, every behind PR becomes a Refused note naming the host's words and is listed again on the next run, so nothing breaks; but the PR still would not merge."
+  ],
+  "producer_section_sha256": "89deb2e4ab872578951dfce6cdaefc86ebb4578865176e1381304fb3698ae112"
+}
