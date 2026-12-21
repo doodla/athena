@@ -1,0 +1,169 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261221-190641-h7a4",
+  "n": 1,
+  "at": "2026-12-21T19:07:23.626248677Z",
+  "invocation_seq": 1,
+  "base_commit": "47341d87c53aca991dec5e9a0259c043a668755d",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Retry 6dka: show producers decisions naming their files; fix flaky disk",
+  "summary": "Retries job 20261217-223501-6dka (rejected only because the recorded full `cargo test --locked` failed on disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free, a file the change never touched). The reading keeps the 6dka change (producer brief lists decisions that mention planned files, advisory only) and adds a test-only fix that makes the disk test reliable under parallel runs. Goal: the producer sees prose decisions that name the files it changes; audience: producers and verifiers of later jobs.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check that the brief lists mentioned decisions and that the full test run passes, not that functions exist."
+    },
+    {
+      "id": "tested",
+      "how": "Unit tests for the new matching and brief section; fmt, clippy and the full test run must pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Behavior criteria name the commands and recorded checks that must run."
+    },
+    {
+      "id": "mechanism",
+      "how": "The new brief text is built by code and asserted by tests; it is marked advisory, not a gate."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous result, job 20261217-223501-6dka: its fmt and clippy checks passed. It failed because the recorded `cargo test --locked` failed on a disk test (disk.rs:1405) and criterion 6 then could not cite a passing run (D43). Its minor findings: bare-name matching is noisy; run/tests.rs changed but was unlisted; run/producer.rs was listed but did not change. This retry addresses them: the disk test is fixed and the full test run is repeated; run/tests.rs is added as a deliverable; run/producer.rs is dropped from the deliverables because the plan did not need it. The bare-name noise is not fixed beyond the 6dka cap of 5 and specificity ranking, because it is advisory text only and a tracked-file uniqueness rule needs a file list the producer brief does not have; this is listed in out_of_scope.",
+    "Candidate files of 6dka, kept or dropped: CHANGELOG.md, crates/athena-context/src/briefs.rs, crates/athena-core/src/run/checks.rs, crates/athena-core/src/run/tests.rs, crates/athena-data/src/decision_links.rs, docs/decision-links.toml, docs/decisions.md and docs/enforcement.md are all kept as deliverables. The work is redone from the base, since the candidate was discarded.",
+    "Code survey: read crates/athena-core/src/disk.rs (test at lines 1390-1406, `hold_the_folder` at 1341, `build_folder_queue` at 655), crates/athena-core/src/slots.rs (`try_acquire` 172, `try_slots` 221, `enqueue` 246, `live_tickets` 274) and crates/athena-data/src/decision_links.rs (`governing` at 192, `parse_governs` at 92, `link_problems` at 416). The test already uses its own `tempfile::tempdir()` state, so state is not shared by path. `try_acquire` returns None if any live ticket exists or the slot flock is WouldBlock. The most likely cause (an estimate, not measured here) is that a parallel test forks a child (a git or cargo spawn) while this test holds the slot lock file. The child holds a copy of the open file description until it execs, so the flock outlives `drop(folder)` and `try_lock` returns WouldBlock. The window widens in the 886 s loaded shard run. The producer must confirm or refute this by running the test repeatedly and under load before naming the cause in the changelog. Records validation: no record or data file is added under crates/, so check_record_file and AnyRecord are not touched. Properties are measured directly: the brief text is asserted in unit tests, and the flake is measured by repeated full runs.",
+    "Existing code: extends crates/athena-data/src/decision_links.rs (`governing`, `parse_governs`), crates/athena-context/src/briefs.rs (producer brief governing-decisions section) and docs/decision-links.toml; reuses the existing decision gate in crates/athena-core/src/run/checks.rs unchanged in behavior.",
+    "The disk fix is test-only (a bounded retry or poll of `try_acquire` in the test, or an equivalent isolation fix) with no production change to slots.rs or disk.rs outside #[cfg(test)]. If the producer finds the cause is a real production race, it reports that and the changelog names it; it does not weaken the assertion to hide it.",
+    "The 6dka design stands: decision_links.rs gains pure functions (`mentioning`, `briefed`) that match the full path, a `/` suffix or the bare file name against the base decision log, skip Provenance bullets and the header, and cap at 5 per path. No refusal rule is added: 0% of newly refused readings.",
+    "Environment: none needed; the work edits files, and the checks run in CI shards that Athena records."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new appended entry in docs/decisions.md (with a Provenance bullet, no edit to existing entries) names the root cause: decisions are prose with no link to the files they govern, and the producer brief listed only decisions linked by path in [[governs]]. It cites introspections 20261106-042756-h268, 20261106-191104-tvy1 and 20261217-223443-dqwx and jobs 20261010-225741-yvk0, 20261105-180339-w5h7 and 20261102-223344-sqs9. CHANGELOG.md names the same cause and also names the cause of the disk test flake.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-data/src/decision_links.rs has a new pub function that takes the decision log text and the planned paths and returns each decision whose prose names a planned path (full path, `/` suffix or bare file name), skipping Provenance bullets. The producer brief built in crates/athena-context/src/briefs.rs lists those decisions (id and matched path) under the governing-decisions heading and tells the producer to amend, supersede or reword them in the same change.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-data` and `cargo test -p athena-context`. New unit tests in decision_links.rs and briefs.rs show that a decision mentioning a planned file only in prose (no [[governs]] entry; fixtures use main.rs help text and decisions.md-style mentions) appears in the producer brief. They also show that a decision naming no planned path is not listed and that a longer file name or another directory is not matched. The tests fail when the new function is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The change adds no refusal or gate rule: the diff of crates/athena-core/src/run/checks.rs (and run/tests.rs) leaves the decision gate refusing the same readings as before (expected 0% of newly refused readings); the new information is advisory brief text only.",
+      "kind": "content"
+    },
+    {
+      "text": "The test `disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free` in crates/athena-core/src/disk.rs passes reliably under parallel load. Evidence: run `cargo test -p athena-core --lib disk::tests` and the recorded `cargo test --locked` check passing on the final tree. The diff in disk.rs is inside #[cfg(test)] only, and the assertion on the freed slot is not removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The recorded Athena checks `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --locked` all pass on the same final tree, including crates/athena-cli/tests/budgets.rs, with the full `cargo test --locked` result cited (a recorded passing check on that tree counts under D115).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-data/src/decision_links.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "docs/enforcement.md",
+      "action": "modify",
+      "p": 0.6
+    }
+  ],
+  "out_of_scope": [
+    "Any new refusal or gate rule on docs/decisions.md",
+    "Redoing or re-landing the candidates of jobs 20261010-225741-yvk0, 20261105-180339-w5h7 and 20261102-223344-sqs9",
+    "Editing existing entries in docs/decisions.md",
+    "Changes to athena.toml, defaults.toml, workflows, or prompt files",
+    "Changes to production behavior of crates/athena-core/src/slots.rs or non-test code in disk.rs",
+    "Making help text derive from the ceiling constant",
+    "Restricting bare file-name matching to names unique among tracked files (the 6dka minor finding); the cap of 5, specificity ranking and advisory wording stay",
+    "crates/athena-core/src/run/producer.rs (listed in 6dka but not needed; dropped)"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 1.0,
+        "p50": 2.6,
+        "p90": 8.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 7500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6811377245508982,
+      "p_user_intervenes": 0.09112903225806451,
+      "cost_usd": {
+        "p10": 0.5601708514320531,
+        "p50": 1.6800541,
+        "p90": 7.900431797547143
+      },
+      "wall_time_s": {
+        "p10": 627.0668037635569,
+        "p50": 2365.410759750732,
+        "p90": 5514.431935385437
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference: the full test run took about 886 s in CI, the job spans two concerns (the 6dka feature and the flake), and a rerun may be needed. Pass rate is lower because the flake cause is unconfirmed.",
+  "urgent_reason": "It cuts a rejected attempt: 6dka failed only on a flaky unrelated test, and fixing that test stops further redo-work retries.",
+  "hard_reason": "It changes the producer brief (how a job is produced) and the flaky test sits on the slot queue the run pipeline relies on, so a mistake is costly and hard to see.",
+  "producer_effort": "high"
+}
