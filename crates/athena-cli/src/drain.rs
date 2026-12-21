@@ -133,8 +133,11 @@
 //!   twice. Every rebase that moved a branch is counted, and so is every one that needed a re-check: the share
 //!   is [`Report::rebases`] and a line in [`Report::notes`] naming the rule. It is kept for the run only. With
 //!   one job at a time nothing changes unless `rebase` answers `Moved`. The real steps keep the default
-//!   `Unchanged` until the drain wiring of the landing rebase exists, so the share is not measured in a live
-//!   drain yet; a rebase conflict is that wiring's matter.
+//!   `Unchanged`: a published work branch is never rewritten locally. A pull request behind its base is brought
+//!   up to date by [`Steps::update_branch`] instead (decision D216): it runs first under the landing lock, a
+//!   branch it moves is counted like a rebase and puts an overlapping job in `owing`, and a refused update is a
+//!   `not landed` line and a note, not a failure. In production [`Steps::rerun_checks`] is the default pass, so
+//!   the host's checks on the new head are the check.
 //! - **The pass reads unread requests that are underspecified.** An unread request whose own words give no
 //!   acceptance (or no rung) is read first, within the budget and job limit, and planned again from its
 //!   reading. If the plan is still incomplete it is refused with the reason, so the queue
@@ -240,6 +243,11 @@
 //!   the job id, not a failure; the next run's start sweep lists the job again. A stop asked for ends the
 //!   sweep even behind an environment stop, and so does a landed config this build cannot read. The
 //!   usage-limit stop was never in the gate.
+//! - **A green pull request that fell behind its base is updated by the sweep that first reaches it.** Root
+//!   cause of green pull requests never merging: nothing updated a branch behind its base, so the host kept
+//!   refusing the merge, whichever drain run it was. Every sweep landing goes through [`Drain::land`], which
+//!   updates the branch first ([`Steps::update_branch`]) and then lands it. The start and between sweeps look
+//!   once afterwards (the new head's checks have only started); the end sweep waits for them.
 //! - **A pull request that turns green during a run is merged between jobs, not at the end of the run.** Root
 //!   cause of the delay (pull request 727 had every check green at 18:59 UTC on 18 December and was still
 //!   unmerged at 22:51 UTC): the sweep ran only at run start and run end, so a pull request that turned green
@@ -932,10 +940,20 @@ pub trait Steps {
     fn item_over(&self, _job: &str) {}
     /// Rebases `job`'s branch onto the latest main before it lands and says what that moved. Asked under the
     /// landing lock, before [`Steps::land`]. The default does not rebase ([`Rebased::Unchanged`]). The real
-    /// steps keep the default until the drain wiring of the landing rebase exists; a rebase conflict is also
-    /// that wiring's matter (it holds the job), not this method's.
+    /// steps keep the default: a verified job's work branch is published once its pull request is open and a
+    /// published branch is never rewritten locally, so a pull request that fell behind main is brought up to
+    /// date by [`Steps::update_branch`] instead.
     fn rebase(&self, _job: &str) -> Rebased {
         Rebased::Unchanged
+    }
+    /// Brings a job's open pull request up to date with its base when the host says it is behind, and says
+    /// what that moved ([`Updated`]). Asked under the landing lock by [`Drain::land`], before the re-check
+    /// ([`Steps::rerun_checks`]) and the landing. The host rebases the branch, and only when Athena's own
+    /// replay of it is clean and the host's head equals that replay; the verifier is not run again. A job
+    /// that is not behind, has no open pull request or sits off its dispatch branch is [`Updated::Current`].
+    /// The default is [`Updated::Current`], as for steps with no host.
+    fn update_branch(&self, _job: &str) -> Updated {
+        Updated::Current
     }
     /// For `job`, a verified job that went stale: the files its kept candidate changed and the governed files
     /// the branch changed since its base ([`StaleChanges`]), when a retry can merge that candidate onto the
@@ -1031,8 +1049,26 @@ pub enum Rebased {
     },
 }
 
-/// How many rebases moved a branch in a drain, and how many of them needed the checks run again. Kept in
-/// memory for the run and printed in the drain summary; no record is written.
+/// What [`Steps::update_branch`] did for a job's open pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Updated {
+    /// Nothing to do: no open pull request, not behind its base, or the branch is not the job's own to
+    /// update. Nothing was written; the landing goes on.
+    Current,
+    /// The host rebased the branch, as Athena's own replay did. `candidate` is the paths the branch
+    /// changed; `touched` the governed paths main gained. The new head's checks have just started.
+    Moved {
+        candidate: Vec<String>,
+        touched: Vec<String>,
+    },
+    /// The update was refused or conflicts, or the host's head is not Athena's replay. The text says why.
+    /// The job is not landed; it is not a failure, and the next run asks again.
+    Refused(String),
+}
+
+/// How many rebases moved a branch in a drain, and how many of them needed the checks run again. A branch the
+/// host updated onto main ([`Updated::Moved`]) counts as a rebase too. Kept in memory for the run and
+/// printed in the drain summary; no record is written.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseTally {
     pub total: u32,
@@ -1565,6 +1601,9 @@ struct State {
     /// passes. The landing retry asks `Steps::rebase` again, and a branch already moved answers `Unchanged`,
     /// so without this a candidate whose re-check failed would land unchecked on the second try.
     owing: BTreeSet<String>,
+    /// Jobs whose branch was updated in a call that looked at the checks once. The end sweep gives each of
+    /// them the full wait, because the checks of the new head have only just started.
+    unwaited: BTreeSet<String>,
     /// The index in `jobs` of the first line of the wave being dispatched. The between-waves sweep leaves the
     /// lines at or after it, because that wave's own landing step looked at its pull request moments ago.
     wave_from: usize,
@@ -1750,6 +1789,20 @@ enum LandStep {
     NotLanded,
     /// The checks owed after a rebase could not start: spend has reached the budget.
     Budget,
+}
+
+/// How [`Drain::land`] reads a pull request's checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// One look, no wait ([`Steps::land_once`]): the start and between sweeps, so a pending pull request
+    /// cannot hold up new work.
+    Once,
+    /// Wait for the checks ([`Steps::land`]): an item's own landing, and the end sweep's first job it did
+    /// not poll.
+    Wait,
+    /// One look, unless this call moved the branch: the checks of the new head have only just started, so a
+    /// look would find them pending and merge nothing, and the call waits.
+    OnceUnlessUpdated,
 }
 
 /// When the sweep of unmerged jobs runs ([`Drain::sweep_unmerged`]).
@@ -2182,19 +2235,56 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         }
     }
 
+    /// Counts a rebase that moved `job`'s branch: one more in the tally, and, when it touched a path the
+    /// candidate changed ([`rebase_needs_recheck`]), one more re-check owed and the job in `owing`. Used for a
+    /// local rebase ([`Steps::rebase`]) and for a branch the host updated ([`Steps::update_branch`]).
+    fn count_rebase(&self, job: &str, candidate: &[String], touched: &[String]) {
+        let needed = rebase_needs_recheck(candidate, touched);
+        let mut st = self.st();
+        st.rebases.total += 1;
+        if needed {
+            st.rebases.rechecked += 1;
+            st.owing.insert(job.to_string());
+        }
+    }
+
+    /// The update step of a landing, run under the landing lock before [`Drain::recheck_after_rebase`] so a
+    /// job in `owing` is re-checked after its branch changed. Asks [`Steps::update_branch`]:
+    ///
+    /// - [`Updated::Current`]: `Ok(false)`; nothing is written and the landing goes on.
+    /// - [`Updated::Moved`]: the update is counted as a rebase ([`Drain::count_rebase`], so an overlap with the
+    ///   candidate puts the job in `owing`), a line says so, and `Ok(true)`.
+    /// - [`Updated::Refused`]: the job's line says `not landed: the pull request's branch could not be
+    ///   updated: <why>`, a line names the job and the reason, and the landing ends as
+    ///   [`LandStep::NotLanded`]. The job is not failed: its link stays open, so the next run lists it again.
+    ///
+    /// It returns no error of its own, so the drain never fails on it, and it costs no model call.
+    fn update_before_landing(&self, job: &str, at: usize) -> Result<bool, LandStep> {
+        match self.steps.update_branch(job) {
+            Updated::Current => Ok(false),
+            Updated::Moved { candidate, touched } => {
+                self.count_rebase(job, &candidate, &touched);
+                self.ui.line(&format!(
+                    "drain      {job} its pull request's branch was updated onto main"
+                ));
+                Ok(true)
+            }
+            Updated::Refused(why) => {
+                let why = format!("the pull request's branch could not be updated: {why}");
+                self.ui.line(&format!("drain      {job} not landed: {why}"));
+                self.st().jobs[at].landing = format!("not landed: {why}");
+                Err(LandStep::NotLanded)
+            }
+        }
+    }
+
     /// The re-check rule after a rebase, run under the landing lock before the job is landed. Asks
     /// [`Steps::rebase`]; a rebase that moved the branch is counted, and one that touched a path the candidate
     /// changed ([`rebase_needs_recheck`]) puts the job in `owing`. A job in `owing` has its checks run again
     /// ([`Steps::rerun_checks`]) before it lands. None means the landing goes on; Some ends this attempt.
     fn recheck_after_rebase(&self, job: &str, at: usize) -> Option<LandStep> {
         if let Rebased::Moved { candidate, touched } = self.steps.rebase(job) {
-            let needed = rebase_needs_recheck(&candidate, &touched);
-            let mut st = self.st();
-            st.rebases.total += 1;
-            if needed {
-                st.rebases.rechecked += 1;
-                st.owing.insert(job.to_string());
-            }
+            self.count_rebase(job, &candidate, &touched);
         }
         if !self.st().owing.contains(job) {
             return None;
@@ -2234,18 +2324,49 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
         Some(LandStep::NotLanded)
     }
 
-    /// Lands `job`, whose line is `at`. With `once` the pull request's checks are looked at once and not
-    /// waited for ([`Steps::land_once`]); the sweep of unmerged jobs asks for that.
-    fn land(&self, job: &str, at: usize, once: bool) -> LandStep {
+    /// Lands `job`, whose line is `at`, and says whether it waited for the checks. Every landing of the drain
+    /// (an item's own, and the start, between and end sweeps; serial, concurrent and parallel) comes through
+    /// here. Under the landing lock it runs, in this order: the update of the pull request's branch onto its
+    /// base when the host says it is behind ([`Drain::update_before_landing`]; a refused update ends the
+    /// attempt as not landed), the re-check an owing job is due ([`Drain::recheck_after_rebase`]), and the
+    /// landing. `look` says how the checks are read: [`Look::Once`] looks once ([`Steps::land_once`]),
+    /// [`Look::Wait`] waits ([`Steps::land`]), and [`Look::OnceUnlessUpdated`] looks once unless this call
+    /// moved the branch, whose new checks have only just started, in which case it waits. A branch moved by a
+    /// call that only looked once puts the job in `unwaited`, for the end sweep to wait for. The second value
+    /// is true when the call waited.
+    fn land(&self, job: &str, at: usize, look: Look) -> (LandStep, bool) {
         let _one_at_a_time = self.landing.lock().unwrap_or_else(PoisonError::into_inner);
+        let moved = match self.update_before_landing(job, at) {
+            Ok(moved) => moved,
+            Err(step) => return (step, false),
+        };
         if let Some(step) = self.recheck_after_rebase(job, at) {
-            return step;
+            return (step, false);
+        }
+        let once = match look {
+            Look::Once => true,
+            Look::Wait => false,
+            Look::OnceUnlessUpdated => !moved,
+        };
+        {
+            let mut st = self.st();
+            if !once {
+                st.unwaited.remove(job);
+            } else if moved {
+                st.unwaited.insert(job.to_string());
+            }
         }
         let landing = if once {
             self.steps.land_once(job)
         } else {
             self.steps.land(job)
         };
+        (self.finish_landing(job, at, landing), !once)
+    }
+
+    /// The result of [`Drain::land`]: records the landing on the job's line and, for a landed job, the
+    /// follow-up that every landing owes.
+    fn finish_landing(&self, job: &str, at: usize, landing: Landing) -> LandStep {
         match landing {
             Landing::Landed { changed } => {
                 let outcome = changes_outcome(&changed);
@@ -2327,13 +2448,26 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
     /// 22:51 UTC on 18 December).
     ///
     /// Each job goes through [`Drain::land`], the ordinary landing step, and is never run again. A blocked job
-    /// first has its landing retried through [`Steps::run`]; it is landed only if that lands it locally. The
-    /// start and between sweeps look once at each pull request ([`Steps::land_once`]), so a pending one cannot
-    /// hold up new work. The end sweep waits for the checks once ([`Steps::land`]) for the first job this run
-    /// did not poll, and looks once at every other, so a sweep waits at most one full window. Only the newest
-    /// verified job of a line is landed (the older ones are noted), so a second copy of the same work cannot
-    /// merge. The end sweep leaves a job this run's own landing step found not landed, which would only
-    /// repeat it.
+    /// first has its landing retried through [`Steps::run`]; it is landed only if that lands it locally.
+    /// `Drain::land` first updates a pull request that the host says is behind its base
+    /// ([`Steps::update_branch`]: the host rebases the branch, only when Athena's own replay of it is clean and
+    /// the host's head equals that replay), counts the update as a rebase, and re-checks an owing job. Root
+    /// cause this closes: a green pull request behind its base was only noted and never updated, so the host
+    /// kept refusing its merge and no sweep could land it. A refused update is a note with the job id and the
+    /// reason, not a failure; the job stays listed for the next run. The first sweep that reaches a job after
+    /// main moved takes the update: the between sweep when a later wave follows (a job of the wave that just
+    /// ran is left to the next sweep, so with three items the sweep before the third reaches the first), else
+    /// the end sweep.
+    ///
+    /// The start and between sweeps look once at each pull request ([`Steps::land_once`], [`Look::Once`]), so
+    /// a pending one cannot hold up new work; the checks of a branch just updated have only started, so such a
+    /// job gets one look and is remembered in `unwaited`. The end sweep waits for the checks once
+    /// ([`Steps::land`]) for the first job this run did not poll, for a job in `unwaited`, and for a job whose
+    /// branch it just updated ([`Look::OnceUnlessUpdated`]); it looks once at every other, and at every job
+    /// after a full wait that ended pending, so a sweep waits at most one full window that ends pending (a wait
+    /// is at most 10 minutes). Only the newest verified job of a line is landed (the older ones are noted), so
+    /// a second copy of the same work cannot merge. The end sweep leaves a job this run's own landing step
+    /// found not landed, which would only repeat it.
     ///
     /// The between sweep also leaves three kinds of job, because a look would only repeat work or could hold
     /// the next job: a blocked job (its retry runs [`Steps::run`], which `Start` and `End` keep), a job whose
@@ -2441,9 +2575,17 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                     landing: "not attempted".into(),
                 }),
             };
-            let once = phase != Sweep::End || waited || this_run("waiting to merge");
+            let unwaited = self.st().unwaited.contains(&work.job);
+            let once = phase != Sweep::End || waited || (this_run("waiting to merge") && !unwaited);
+            let look = if !once {
+                Look::Wait
+            } else if phase == Sweep::End && !waited {
+                Look::OnceUnlessUpdated
+            } else {
+                Look::Once
+            };
             let item = Item::queued(&work.job, &work.title);
-            let step = self.land(&work.job, at, once);
+            let (step, full_wait) = self.land(&work.job, at, look);
             let shown = self.st().jobs[at].landing.clone();
             let why = shown
                 .split_once(": ")
@@ -2468,7 +2610,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                         "job {} is verified and its pull request is still unmerged: {why}",
                         work.job
                     ));
-                    waited |= !once;
+                    waited |= full_wait;
                 }
                 LandStep::NotLanded => self.note_once(format!(
                     "job {} is verified and its pull request is unmerged, and landing it failed: {why}",
@@ -2614,7 +2756,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             }
             if let Some((job, at, slot)) = &passed {
                 self.await_head(job, slot);
-                match self.land(job, *at, false) {
+                match self.land(job, *at, Look::Wait).0 {
                     LandStep::Landed => {
                         self.st().landed.push(item.job.clone());
                         return ItemEnd::Landed;
@@ -3336,6 +3478,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 queue: LandingQueue::default(),
                 rebases: RebaseTally::default(),
                 owing: BTreeSet::new(),
+                unwaited: BTreeSet::new(),
                 wave_from: 0,
             }),
             landing: Mutex::new(()),
@@ -4323,6 +4466,11 @@ pub trait Lander {
     fn land_once(&self, athena: &Athena, job: &str, ui: &dyn Ui) -> Landing {
         self.land(athena, job, ui)
     }
+    /// Updates the job's open pull request onto its base when it is behind ([`Steps::update_branch`]). The
+    /// default is [`Updated::Current`], so a lander that cannot update leaves the landing as it was.
+    fn update(&self, _athena: &Athena, _job: &str, _ui: &dyn Ui) -> Updated {
+        Updated::Current
+    }
 }
 
 /// Lands through the pull-request path of `athena land --pr`: push the job's branch, open the pull request,
@@ -4357,6 +4505,17 @@ impl Lander for PrLander {
             ui,
         );
         landing_from_report(report)
+    }
+
+    /// The update step: [`Athena::update_pr`] through the gh runner. A branch the host moved is
+    /// [`Updated::Moved`], nothing to do is [`Updated::Current`], and any error (a refusal, a conflict, a head
+    /// that is not Athena's replay) is [`Updated::Refused`] with its text on one line.
+    fn update(&self, athena: &Athena, job: &str, ui: &dyn Ui) -> Updated {
+        match athena.update_pr(job, &GhCli, ui) {
+            Ok(Some((candidate, touched))) => Updated::Moved { candidate, touched },
+            Ok(None) => Updated::Current,
+            Err(problem) => Updated::Refused(one_line(&format!("{problem:#}"))),
+        }
     }
 }
 
@@ -5873,6 +6032,16 @@ impl Steps for RealSteps<'_> {
 
     fn land_once(&self, job: &str) -> Landing {
         self.land_with(job, true)
+    }
+
+    /// Asks the lander to update the job's pull request branch ([`Lander::update`]), unless the working copy
+    /// is off the job's dispatch branch (the landing refuses that case, and an update would only move work
+    /// that cannot land). No model call is made.
+    fn update_branch(&self, job: &str) -> Updated {
+        if self.off_branch(job).is_some() {
+            return Updated::Current;
+        }
+        self.lander.update(self.athena, job, self.ui)
     }
 
     /// Asks [`Athena::landable_work`], which derives the list from the records and the pull-request link

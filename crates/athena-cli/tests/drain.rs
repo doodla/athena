@@ -130,6 +130,11 @@ struct Stub {
     /// When set, the next rating finds the checkout moved on by a landing of another process: the installed
     /// build is behind again, and this many rebuilds leave it so.
     moves_head_on_rate: Cell<Option<u32>>,
+    /// The answers of the update step, taken from the front the first time a job is asked; a job with none
+    /// scripted is current. A job that has one logs `update <job>` when asked.
+    updates: RefCell<Vec<(&'static str, drain::Updated)>>,
+    /// When set, a stop is asked for as soon as this job's branch is asked to update.
+    stop_when_updating: Option<&'static str>,
 }
 
 impl Stub {
@@ -320,6 +325,17 @@ impl Steps for Stub {
                 changed: paths.into_iter().map(String::from).collect(),
             }
         }
+    }
+    fn update_branch(&self, job: &str) -> drain::Updated {
+        let at = self.updates.borrow().iter().position(|(j, _)| *j == job);
+        let Some(at) = at else {
+            return drain::Updated::Current;
+        };
+        self.log.borrow_mut().push(format!("update {job}"));
+        if self.stop_when_updating == Some(job) {
+            self.stop.set(true);
+        }
+        self.updates.borrow_mut().remove(at).1
     }
     fn config_after_landing(&self) -> Option<String> {
         // Asked only after a landing, so the stub need not check that it was.
@@ -1440,6 +1456,114 @@ fn env_stop_sweep_a_stop_asked_for_during_the_sweep_ends_it_after_an_environment
     assert!(!log.contains(&"land j-second".to_string()), "{log:?}");
     assert_eq!(report.landed, 1);
     assert_eq!(report.stop, Stop::Environment);
+}
+
+/// A moved branch for the stub's update step: the candidate changed `src/a.rs` and main gained `src/other.rs`.
+fn moved() -> drain::Updated {
+    drain::Updated::Moved {
+        candidate: vec!["src/a.rs".into()],
+        touched: vec!["src/other.rs".into()],
+    }
+}
+
+#[test]
+fn env_stop_sweep_an_update_runs_after_an_environment_stop_and_the_job_then_lands() {
+    // A green pull request that is behind main is updated and then landed by the sweep that follows an
+    // environment stop, and the update is counted as a rebase (disjoint from the candidate: no re-check).
+    let stub = Stub {
+        updates: RefCell::new(vec![("j-green", moved())]),
+        ..environment_stopped("environment: low disk", vec![("j-green", false)], vec![])
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    assert_eq!(
+        stub.log(),
+        [
+            "read a",
+            "run a",
+            "reread a",
+            "run a-retry",
+            "update j-green",
+            "land j-green"
+        ]
+    );
+    assert_eq!(report.stop, Stop::Environment);
+    assert_eq!(report.landed, 1);
+    assert_eq!(
+        report.rebases,
+        drain::RebaseTally {
+            total: 1,
+            rechecked: 0
+        }
+    );
+}
+
+#[test]
+fn env_stop_sweep_an_update_is_not_asked_after_a_requested_stop() {
+    let stub = Stub {
+        items: vec!["a", "b", "c"],
+        outcomes: passing(),
+        ratings: RefCell::new(vec![1, 1, 1]),
+        stop_when_running: Some("a"),
+        late_unmerged: vec![("j-late", false)],
+        updates: RefCell::new(vec![("j-late", moved())]),
+        ..Stub::default()
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    assert_eq!(stub.log(), ["read a", "run a", "land a", "rate"]);
+    assert_eq!(report.stop, Stop::Requested);
+}
+
+#[test]
+fn env_stop_sweep_a_stop_asked_for_during_an_update_lands_that_job_and_updates_no_later_one() {
+    let stub = Stub {
+        stop_when_updating: Some("j-first"),
+        updates: RefCell::new(vec![("j-first", moved()), ("j-second", moved())]),
+        ..environment_stopped(
+            "environment: low disk",
+            vec![("j-first", false), ("j-second", false)],
+            vec![],
+        )
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert!(log.contains(&"update j-first".to_string()), "{log:?}");
+    assert!(log.contains(&"land j-first".to_string()), "{log:?}");
+    assert!(!log.contains(&"update j-second".to_string()), "{log:?}");
+    assert!(!log.contains(&"land j-second".to_string()), "{log:?}");
+    assert_eq!(report.landed, 1);
+    assert_eq!(report.stop, Stop::Environment);
+}
+
+#[test]
+fn env_stop_sweep_an_update_the_host_refuses_leaves_the_job_unlanded_with_a_note_and_no_failure() {
+    let stub = Stub {
+        updates: RefCell::new(vec![(
+            "j-late",
+            drain::Updated::Refused("403 Resource not accessible".into()),
+        )]),
+        ..environment_stopped("environment: low disk", vec![("j-late", false)], vec![])
+    };
+    let report = drain::drain(&stub, limits(5.0), &Quiet).unwrap();
+    let log = stub.log();
+    assert!(log.contains(&"update j-late".to_string()), "{log:?}");
+    assert!(!log.contains(&"land j-late".to_string()), "{log:?}");
+    assert_eq!(report.landed, 0);
+    assert_eq!(report.stop, Stop::Environment);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("j-late") && n.contains("403 Resource not accessible")),
+        "{:?}",
+        report.notes
+    );
+    let line = report.jobs.iter().find(|l| l.job == "j-late").unwrap();
+    assert!(
+        line.landing
+            .starts_with("not landed: the pull request's branch could not be updated"),
+        "{}",
+        line.landing
+    );
 }
 
 #[test]
@@ -11120,6 +11244,9 @@ mod rebase_recheck {
         plan: Vec<PlanEntry>,
         rebases: Mutex<HashMap<String, VecDeque<drain::Rebased>>>,
         checks: Mutex<HashMap<String, VecDeque<Check>>>,
+        /// The answers of the update step per job; a job with none is not asked about in the log and is
+        /// current.
+        updates: Mutex<HashMap<String, VecDeque<drain::Updated>>>,
         /// What `rerun_cap` answers.
         cap: f64,
         /// Runs of these jobs take longer, so they pass after the others.
@@ -11152,6 +11279,17 @@ mod rebase_recheck {
                     candidate: candidate.iter().map(|p| p.to_string()).collect(),
                     touched: touched.iter().map(|p| p.to_string()).collect(),
                 });
+            self
+        }
+
+        /// The next `update_branch` of `job` gives this answer.
+        fn updated(self, job: &str, answer: drain::Updated) -> Rebasing {
+            self.updates
+                .lock()
+                .unwrap()
+                .entry(job.to_string())
+                .or_default()
+                .push_back(answer);
             self
         }
 
@@ -11240,6 +11378,19 @@ mod rebase_recheck {
                 ..Run::default()
             }
         }
+        fn update_branch(&self, job: &str) -> drain::Updated {
+            let answer = self
+                .updates
+                .lock()
+                .unwrap()
+                .get_mut(job)
+                .and_then(VecDeque::pop_front);
+            let Some(answer) = answer else {
+                return drain::Updated::Current;
+            };
+            self.log.lock().unwrap().push(format!("update {job}"));
+            answer
+        }
         fn rebase(&self, job: &str) -> drain::Rebased {
             self.log.lock().unwrap().push(format!("rebase {job}"));
             self.rebases
@@ -11297,6 +11448,103 @@ mod rebase_recheck {
             .find(|j| j.item == item)
             .map(|j| j.landing.as_str())
             .unwrap_or_else(|| panic!("no job line for {item}: {:?}", report.jobs))
+    }
+
+    fn moved(candidate: &[&str], touched: &[&str]) -> drain::Updated {
+        drain::Updated::Moved {
+            candidate: candidate.iter().map(|p| p.to_string()).collect(),
+            touched: touched.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn an_update_that_touched_a_candidate_path_runs_the_checks_again_after_it_and_before_landing() {
+        let steps = Rebasing::with(&["a"]).updated("a", moved(&["src/a.rs"], &["src/a.rs"]));
+        let report = drain::drain(&steps, limits(9.0), &Quiet).unwrap();
+        assert_eq!(
+            steps.log(),
+            ["run a", "update a", "rebase a", "rerun a", "land a"],
+            "the update, then the re-check, then the landing"
+        );
+        assert_eq!(report.landed, 1);
+        assert_eq!(
+            report.rebases,
+            drain::RebaseTally {
+                total: 1,
+                rechecked: 1
+            }
+        );
+    }
+
+    #[test]
+    fn an_update_that_touched_no_candidate_path_lands_with_no_checks_run_again() {
+        let steps = Rebasing::with(&["a"]).updated("a", moved(&["src/a.rs"], &["docs/other.md"]));
+        let report = drain::drain(&steps, limits(9.0), &Quiet).unwrap();
+        assert_eq!(steps.log(), ["run a", "update a", "rebase a", "land a"]);
+        assert_eq!(report.landed, 1);
+        assert_eq!(
+            report.rebases,
+            drain::RebaseTally {
+                total: 1,
+                rechecked: 0
+            }
+        );
+    }
+
+    #[test]
+    fn an_update_re_checks_a_job_already_owing_from_a_rebase() {
+        // The rebase owed a re-check that failed; the landing retry updates the branch again and the job is
+        // checked again after it, before any landing.
+        let steps = Rebasing::with(&["a"])
+            .moves("a", &["src/a.rs"], &["src/a.rs"])
+            .checks("a", Check::fail("a test broke"))
+            .updated("a", drain::Updated::Current)
+            .updated("a", moved(&["src/a.rs"], &["docs/other.md"]));
+        let report = drain::drain(&steps, limits(9.0), &Quiet).unwrap();
+        let log = steps.log();
+        assert_eq!(report.landed, 1, "{log:?}");
+        // The second attempt's update came before its re-check, and the landing came last.
+        let second_update = log.iter().rposition(|e| e == "update a").unwrap();
+        let last_rerun = log.iter().rposition(|e| e == "rerun a").unwrap();
+        assert!(second_update < last_rerun, "{log:?}");
+        assert_eq!(log.last().unwrap(), "land a");
+        assert_eq!(steps.count("land a"), 1, "{log:?}");
+    }
+
+    #[test]
+    fn an_update_whose_re_check_fails_is_not_landed() {
+        let steps = Rebasing::with(&["a"])
+            .updated("a", moved(&["src/a.rs"], &["src/a.rs"]))
+            .checks("a", Check::fail("tests red"))
+            .checks("a", Check::fail("tests red"));
+        let report = drain::drain(&steps, limits(9.0), &Quiet).unwrap();
+        assert_eq!(steps.count("land a"), 0, "{:?}", steps.log());
+        assert!(steps.count("rerun a") >= 1, "{:?}", steps.log());
+        assert_eq!(report.landed, 0);
+        assert!(
+            landing_of(&report, "a").starts_with("not landed: checks failed after rebase"),
+            "{:?}",
+            report.jobs
+        );
+    }
+
+    #[test]
+    fn an_update_the_host_refuses_ends_the_attempt_before_any_re_check_or_landing() {
+        let steps = Rebasing::with(&["a"])
+            .updated("a", drain::Updated::Refused("403 no access".into()))
+            .updated("a", drain::Updated::Refused("403 no access".into()));
+        let report = drain::drain(&steps, limits(9.0), &Quiet).unwrap();
+        assert_eq!(steps.count("land a"), 0, "{:?}", steps.log());
+        assert_eq!(steps.count("rerun a"), 0, "{:?}", steps.log());
+        assert_eq!(steps.count("rebase a"), 0, "{:?}", steps.log());
+        assert_eq!(report.landed, 0);
+        assert_eq!(report.stop, Stop::QueueEmpty);
+        assert!(
+            landing_of(&report, "a")
+                .starts_with("not landed: the pull request's branch could not be updated: 403"),
+            "{:?}",
+            report.jobs
+        );
     }
 
     #[test]
@@ -12807,7 +13055,7 @@ mod unmerged {
     use super::line_hold::{Lines, WORDS, numbered};
     use super::*;
     use athena_core::pr::{LinkState, PrLink, load_link, store_link};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::Mutex;
 
     #[derive(Clone, Copy)]
@@ -12822,6 +13070,9 @@ mod unmerged {
     /// the fake agent had made when it was asked.
     type Call = (String, String, usize);
 
+    /// The paths a branch update moved: what the candidate changed and what main gained.
+    type MovedPaths = (Vec<String>, Vec<String>);
+
     /// A land step that answers from a script kept per job, and leaves the pull-request link a real landing
     /// leaves: open when the host did not take the job, landed (with the earlier jobs it carried) when it did.
     struct SweepLander {
@@ -12829,6 +13080,20 @@ mod unmerged {
         carried: Mutex<HashMap<String, Vec<String>>>,
         calls: Mutex<Vec<Call>>,
         invocations: Arc<Mutex<Vec<Role>>>,
+        /// The fake host's state. A job in `behind` has a pull request behind main: the host refuses to merge
+        /// it (without consuming its script) until `update` brings it up to date.
+        behind: Mutex<HashSet<String>>,
+        /// Jobs that fall behind main after their first scripted answer (main moves on).
+        moves_main: Mutex<HashSet<String>>,
+        /// Jobs whose first scripted answer is followed by the free disk dropping to this many bytes.
+        fills_disk: Mutex<HashMap<String, u64>>,
+        /// Why the host refuses to update a behind job.
+        refusals: Mutex<HashMap<String, String>>,
+        /// What the update moved, for a behind job the host will update: candidate and touched paths.
+        allowed: Mutex<HashMap<String, MovedPaths>>,
+        /// Jobs just updated: the checks of their new head have only started, so a look finds them pending
+        /// and only a full wait reads the script.
+        fresh: Mutex<HashSet<String>>,
     }
 
     impl SweepLander {
@@ -12838,7 +13103,52 @@ mod unmerged {
                 carried: Mutex::default(),
                 calls: Mutex::default(),
                 invocations: invocations.clone(),
+                behind: Mutex::default(),
+                moves_main: Mutex::default(),
+                fills_disk: Mutex::default(),
+                refusals: Mutex::default(),
+                allowed: Mutex::default(),
+                fresh: Mutex::default(),
             }
+        }
+
+        /// `job`'s pull request is behind main now.
+        fn behind(&self, job: &str) {
+            self.behind.lock().unwrap().insert(job.into());
+        }
+
+        /// Main moves on after the first answer for `job`: its pull request is behind from then on.
+        fn moves_main_after(&self, job: &str) {
+            self.moves_main.lock().unwrap().insert(job.into());
+        }
+
+        /// The free disk drops to `bytes` after the first answer for `job`.
+        fn fills_disk_after(&self, job: &str, bytes: u64) {
+            self.fills_disk.lock().unwrap().insert(job.into(), bytes);
+        }
+
+        /// The host refuses to update `job`'s branch, for `why`.
+        fn refuse_update(&self, job: &str, why: &str) {
+            self.refusals.lock().unwrap().insert(job.into(), why.into());
+        }
+
+        /// The host accepts the update of `job`'s branch; it moves `candidate` and main gained `touched`.
+        fn allow_update(&self, job: &str, candidate: &[&str], touched: &[&str]) {
+            self.refusals.lock().unwrap().remove(job);
+            self.allowed.lock().unwrap().insert(
+                job.into(),
+                (
+                    candidate.iter().map(|p| p.to_string()).collect(),
+                    touched.iter().map(|p| p.to_string()).collect(),
+                ),
+            );
+        }
+
+        fn log_call(&self, how: &str, job: &str) -> u64 {
+            let runs = producer_runs(&self.invocations);
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((how.into(), job.into(), runs));
+            200 + calls.len() as u64
         }
 
         /// What the host says to `job`, one answer per call; not landed once they run out.
@@ -12867,19 +13177,35 @@ mod unmerged {
         }
 
         fn answer(&self, athena: &Athena, how: &str, job: &str) -> Landing {
-            let runs = producer_runs(&self.invocations);
-            let number = {
-                let mut calls = self.calls.lock().unwrap();
-                calls.push((how.into(), job.into(), runs));
-                200 + calls.len() as u64
+            let number = self.log_call(how, job);
+            // A behind pull request is refused by the host's own rule; a freshly updated one is still
+            // running its checks, so one look finds them pending. Neither reads the script.
+            let refused_as_behind = self.behind.lock().unwrap().contains(job);
+            let pending_after_update =
+                how == "land_once" && self.fresh.lock().unwrap().contains(job);
+            let answer = if refused_as_behind {
+                NotLanded
+            } else if pending_after_update {
+                Waiting
+            } else {
+                if how == "land" {
+                    self.fresh.lock().unwrap().remove(job);
+                }
+                let answer = self
+                    .scripted
+                    .lock()
+                    .unwrap()
+                    .get_mut(job)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or(NotLanded);
+                if self.moves_main.lock().unwrap().remove(job) {
+                    self.behind.lock().unwrap().insert(job.into());
+                }
+                if let Some(bytes) = self.fills_disk.lock().unwrap().remove(job) {
+                    set_free(athena, bytes);
+                }
+                answer
             };
-            let answer = self
-                .scripted
-                .lock()
-                .unwrap()
-                .get_mut(job)
-                .and_then(VecDeque::pop_front)
-                .unwrap_or(NotLanded);
             let id = athena_data::JobId::parse(job).unwrap();
             let mut link = load_link(&athena.state, &id)
                 .unwrap()
@@ -12908,6 +13234,9 @@ mod unmerged {
                 Landed => Landing::Landed {
                     changed: Vec::new(),
                 },
+                NotLanded if refused_as_behind => Landing::NotLanded(
+                    "the head branch is not up to date with the base branch".into(),
+                ),
                 NotLanded => Landing::NotLanded("another landing changed the same lines".into()),
                 Waiting => Landing::Waiting("its checks have not finished".into()),
             }
@@ -12915,6 +13244,24 @@ mod unmerged {
     }
 
     impl Lander for SweepLander {
+        /// A behind job is refused or updated; any other job is current and the call is not logged.
+        fn update(&self, _: &Athena, job: &str, ui: &dyn athena_core::Ui) -> drain::Updated {
+            if !self.behind.lock().unwrap().contains(job) {
+                return drain::Updated::Current;
+            }
+            self.log_call("update", job);
+            ui.line(&format!("fake host: update {job}"));
+            if let Some(why) = self.refusals.lock().unwrap().get(job) {
+                return drain::Updated::Refused(why.clone());
+            }
+            let Some((candidate, touched)) = self.allowed.lock().unwrap().get(job).cloned() else {
+                return drain::Updated::Refused("the host would not update the branch".into());
+            };
+            self.behind.lock().unwrap().remove(job);
+            self.fresh.lock().unwrap().insert(job.into());
+            drain::Updated::Moved { candidate, touched }
+        }
+
         fn land(&self, athena: &Athena, job: &str, _: &dyn athena_core::Ui) -> Landing {
             self.answer(athena, "land", job)
         }
@@ -12994,6 +13341,317 @@ mod unmerged {
         assert_eq!(report.jobs[0].job, a, "{}", display::drain(&report));
         assert_eq!(report.landed, 2, "{}", display::drain(&report));
         assert!(landable(&fx, &athena).is_empty());
+    }
+
+    // A verified job's green pull request that fell behind main is updated and merged by the sweeps, whichever
+    // run it was verified in. Root cause under test: nothing ever updated such a branch (the real drain does
+    // not rebase a published branch), so the host kept refusing its merge and no sweep could land it. The
+    // real drain, records and link files run; only the host is faked, and it models three facts: it refuses
+    // to merge a pull request that is behind, it accepts the update, and the checks of a new head have only
+    // just started.
+
+    /// An athena whose free space follows `simulated_free`, with the producer calls counted.
+    fn low_disk_athena(fx: &Fixture) -> (Athena, Arc<Mutex<Vec<Role>>>) {
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let mut athena = fx.athena(numbered(scenario.script()));
+        athena.state = athena.state.clone().with_free_space(simulated_free);
+        (athena, invocations)
+    }
+
+    /// The job line of `item` in `report`.
+    fn line_of<'a>(report: &'a drain::Report, item: &str) -> &'a drain::JobLine {
+        report
+            .jobs
+            .iter()
+            .find(|l| l.item == item || l.job == item)
+            .unwrap_or_else(|| panic!("no job line for {item}: {:?}", report.jobs))
+    }
+
+    /// The assertions both recorded-shape tests share: A landed, the later items held for low disk with no
+    /// environment stop, nothing left to land, and no producer ran after A's own landing.
+    fn assert_recorded_shape(
+        fx: &Fixture,
+        athena: &Athena,
+        report: &drain::Report,
+        calls: &[Call],
+        a: &str,
+        held: &[&str],
+    ) {
+        let shown = display::drain(report);
+        assert_eq!(report.landed, 1, "{shown}");
+        assert_eq!(line_of(report, a).landing, "landed", "{shown}");
+        assert_eq!(report.stop, Stop::QueueEmpty, "{shown}");
+        for item in held {
+            let line = line_of(report, item);
+            assert_eq!(line.outcome, "environment: low disk", "{shown}");
+        }
+        for needle in ["environment: low disk", "3.0 GB", "10.0 GB"] {
+            assert!(shown.contains(needle), "{needle}: {shown}");
+        }
+        assert!(
+            calls.iter().all(|c| c.2 == calls[0].2),
+            "no producer ran after A: {calls:?}"
+        );
+        assert!(landable(fx, athena).is_empty());
+    }
+
+    #[test]
+    fn a_behind_green_pull_request_is_updated_in_the_between_sweep_and_landed_by_the_end_sweep_while_later_items_stay_held()
+     {
+        let fx = disk_fixture();
+        let (athena, invocations) = low_disk_athena(&fx);
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        let b = queue_steward_request(&athena, "Add a farewell to the README.");
+        let c = queue_steward_request(&athena, "Add a thank-you note to the README.");
+        // A's own landing waits; then main moves on (A is behind) and the disk fills, so B and C are held.
+        lander.script(&a, &[Waiting, Landed]);
+        lander.moves_main_after(&a);
+        lander.fills_disk_after(&a, 3_000_000_000);
+        lander.allow_update(&a, &["src/a.rs"], &["src/other.rs"]);
+
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let calls = lander.take();
+        let shown = format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+        // The between sweep before the third item is the first to reach A: it updates the branch and looks
+        // once (the new head's checks are pending). The end sweep waits for them and lands it.
+        assert_eq!(
+            SweepLander::how_and_job(&calls),
+            [
+                pair("land", &a),
+                pair("update", &a),
+                pair("land_once", &a),
+                pair("land", &a)
+            ],
+            "{shown}"
+        );
+        let lines = ui.all();
+        let between = position(&lines, "drain      sweep (between)");
+        let updated = position(&lines, &format!("fake host: update {a}"));
+        let counted = position(
+            &lines,
+            &format!("drain      {a} its pull request's branch was updated onto main"),
+        );
+        let end = position(&lines, "drain      sweep (end)");
+        assert!(
+            between < updated && updated < counted && counted < end,
+            "{shown}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("fake host: update"))
+                .count(),
+            1
+        );
+        assert_recorded_shape(&fx, &athena, &report, &calls, &a, &[&b, &c]);
+        assert_eq!(
+            report.rebases,
+            drain::RebaseTally {
+                total: 1,
+                rechecked: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_behind_green_pull_request_is_updated_and_landed_by_the_end_sweep_while_the_later_item_stays_held()
+     {
+        let fx = disk_fixture();
+        let (athena, invocations) = low_disk_athena(&fx);
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        let b = queue_steward_request(&athena, "Add a farewell to the README.");
+        lander.script(&a, &[Waiting, Landed]);
+        lander.moves_main_after(&a);
+        lander.fills_disk_after(&a, 3_000_000_000);
+        lander.allow_update(&a, &["src/a.rs"], &["src/other.rs"]);
+
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let calls = lander.take();
+        let shown = format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+        // No sweep reaches A before the end: the update, the wait for the new head's checks and the landing
+        // are all the end sweep's, and no look follows the update.
+        assert_eq!(
+            SweepLander::how_and_job(&calls),
+            [pair("land", &a), pair("update", &a), pair("land", &a)],
+            "{shown}"
+        );
+        let lines = ui.all();
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with("drain      sweep (between)")),
+            "{shown}"
+        );
+        let end = position(&lines, "drain      sweep (end)");
+        let updated = position(&lines, &format!("fake host: update {a}"));
+        let counted = position(
+            &lines,
+            &format!("drain      {a} its pull request's branch was updated onto main"),
+        );
+        assert!(end < updated && updated < counted, "{shown}");
+        assert_recorded_shape(&fx, &athena, &report, &calls, &a, &[&b]);
+        assert_eq!(
+            report.rebases,
+            drain::RebaseTally {
+                total: 1,
+                rechecked: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_behind_green_pull_request_updated_at_the_start_is_waited_for_by_the_end_sweep() {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        let a = queue_steward_request(&athena, WORDS);
+        lander.script(&a, &[Waiting, Waiting]);
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("land", &a), pair("land_once", &a)]
+        );
+
+        // Main moved on while the pull request waited. The start sweep updates it and looks once (the new
+        // head's checks are pending); the end sweep, which waits, merges it.
+        lander.behind(&a);
+        lander.allow_update(&a, &["src/a.rs"], &["src/other.rs"]);
+        lander.script(&a, &[Landed]);
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        assert_eq!(
+            SweepLander::how_and_job(&lander.take()),
+            [pair("update", &a), pair("land_once", &a), pair("land", &a)],
+            "{}",
+            ui.all().join("\n")
+        );
+        assert_eq!(report.landed, 1, "{}", display::drain(&report));
+        assert!(landable(&fx, &athena).is_empty());
+    }
+
+    #[test]
+    fn a_behind_green_pull_request_after_a_full_wait_that_ended_pending_gets_one_look_for_the_next()
+    {
+        let fx = Fixture::new();
+        let scenario = Scenario::default();
+        let invocations = scenario.invocations.clone();
+        let athena = fx.athena(numbered(scenario.script()));
+        let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+        let steps = steps(&athena, &ui, &lander);
+        for words in [WORDS, "Add a farewell to the README."] {
+            let id = queue_steward_request(&athena, words);
+            lander.script(&id, &[Waiting, Waiting]);
+        }
+        drain::drain(&steps, work_everything(), &ui).unwrap();
+        lander.take();
+        let ids: Vec<String> = landable(&fx, &athena)
+            .iter()
+            .map(|w| w.job.as_str().to_string())
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let (x, y) = (&ids[0], &ids[1]);
+
+        for id in [x, y] {
+            lander.behind(id);
+            lander.allow_update(id, &["src/a.rs"], &["src/other.rs"]);
+            lander.script(id, &[Waiting]);
+        }
+        let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+        let calls = SweepLander::how_and_job(&lander.take());
+        // The start sweep updates and looks once at both; the end sweep waits for x (still pending), so y
+        // gets one look.
+        assert_eq!(
+            calls,
+            [
+                pair("update", x),
+                pair("land_once", x),
+                pair("update", y),
+                pair("land_once", y),
+                pair("land", x),
+                pair("land_once", y)
+            ],
+            "{}",
+            ui.all().join("\n")
+        );
+        assert_eq!(calls.iter().filter(|c| c.0 == "land").count(), 1);
+        assert_eq!(report.landed, 0);
+        assert_eq!(landable(&fx, &athena).len(), 2);
+    }
+
+    /// An update the host refuses, for each of three reasons: the job is not landed, a note names the job id
+    /// and the reason, the drain does not fail, and the next run lists the job and asks again.
+    #[test]
+    fn an_update_the_host_refuses_or_that_conflicts_leaves_the_job_listed_for_the_next_run() {
+        let reasons = [
+            "403 Resource not accessible by integration",
+            "main gained changes that conflict with the job (commit abc conflicts with main); re-verify it \
+             on the new tip with athena retry JOB",
+            "the host's update is not the replay Athena checked",
+        ];
+        for reason in reasons {
+            let fx = Fixture::new();
+            let scenario = Scenario::default();
+            let invocations = scenario.invocations.clone();
+            let athena = fx.athena(numbered(scenario.script()));
+            let (lander, ui) = (SweepLander::new(&invocations), Lines::default());
+            let steps = steps(&athena, &ui, &lander);
+            let a = queue_steward_request(&athena, WORDS);
+            lander.script(&a, &[Waiting, Waiting]);
+            drain::drain(&steps, work_everything(), &ui).unwrap();
+            lander.take();
+
+            lander.behind(&a);
+            lander.refuse_update(&a, &reason.replace("JOB", &a));
+            for _ in 0..2 {
+                let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+                let shown = format!("{}\n{}", display::drain(&report), ui.all().join("\n"));
+                assert_eq!(
+                    SweepLander::how_and_job(&lander.take()),
+                    [pair("update", &a)],
+                    "no landing is asked of a job whose update was refused: {shown}"
+                );
+                assert_eq!(report.stop, Stop::QueueEmpty, "{shown}");
+                assert_eq!(report.landed, 0, "{shown}");
+                let line = line_of(&report, &a);
+                assert!(
+                    line.landing
+                        .starts_with("not landed: the pull request's branch could not be updated"),
+                    "{shown}"
+                );
+                let first_words = reason.split(';').next().unwrap();
+                let notes: Vec<&String> = report
+                    .notes
+                    .iter()
+                    .filter(|n| n.contains(&a) && n.contains(first_words))
+                    .collect();
+                assert_eq!(notes.len(), 1, "{:?}", report.notes);
+                if reason.contains("athena retry") {
+                    assert!(notes[0].contains("athena retry"), "{}", notes[0]);
+                }
+                // Still listed: the pull request is open, so the next run asks again.
+                assert_eq!(landable(&fx, &athena).len(), 1);
+            }
+
+            // The host accepts at last: the start sweep updates and looks once, the end sweep waits and lands.
+            lander.allow_update(&a, &["src/a.rs"], &["src/other.rs"]);
+            lander.script(&a, &[Landed]);
+            let report = drain::drain(&steps, work_everything(), &ui).unwrap();
+            assert_eq!(
+                SweepLander::how_and_job(&lander.take()),
+                [pair("update", &a), pair("land_once", &a), pair("land", &a)],
+                "{}",
+                ui.all().join("\n")
+            );
+            assert_eq!(report.landed, 1);
+            assert!(landable(&fx, &athena).is_empty());
+        }
     }
 
     #[test]

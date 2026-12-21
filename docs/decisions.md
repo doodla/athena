@@ -6980,3 +6980,123 @@ should replace those estimates with its figures.
   a replay over the evidence snapshot (`Records::load_dir`: both jobs listed, no hold, pause or flag, plans
   neither refused), the new tests (which fail on the previous list order at the listing assertion, and pass), and
   the checks. Not run: a kill of the real machine.
+
+## D216 · A verified job's green pull request that is behind its base is updated before it is landed
+
+- **Status:** accepted and built. Amends D207 (the sweep lands the jobs it lists, and now updates a behind branch
+  first) and narrows D10 for a head the host made. Files: `crates/athena-core/src/gh/landing.rs`
+  (`update_open_pr`, `UpdateJudge`, `GitUpdateJudge`, `Athena::update_pr`, the head guard and merge check of
+  `land_pr`, `confirm_existing_merge`), `crates/athena-cli/src/drain.rs` (`Steps::update_branch`,
+  `Lander::update`, `Updated`, `Look`, `Drain::update_before_landing`, `Drain::land`, `Drain::sweep_unmerged`),
+  `crates/athena-core/src/steward.rs` (a doc comment), `crates/athena-core/src/gh/tests.rs`,
+  `crates/athena-cli/tests/drain.rs`.
+- **Case:** Failure class drain-ends-before-merging-green-pr-main-behind-base-later-jobs-held-for-disk, seen again
+  after D207 added the sweep and D214 let it run after an environment stop (jobs 20261216-121029-kr5f,
+  20261217-162035-bhbx, 20261218-085718-q11n, and the retries 20261218-225320-4p14 and 20261219-085152-gm3f).
+  Root cause: a green verified pull request that fell behind its base was never updated, so no sweep could merge
+  it, whichever drain run it was. The host's rules (linear history, branches up to date, squash only) refuse the
+  merge of a behind branch. The sweep only noted such a pull request and landed it again, and the real drain does
+  not rebase: `rebase_job_branch` refuses a branch that is published, which a verified job's work branch is once
+  its pull request is open, and `Steps::rebase` is the default (`Rebased::Unchanged`) for the real steps. The two
+  changes before this one made the sweep reach the job (D207) and reach it after an environment stop (D214); the
+  step that the job needed, bringing the branch up to date, existed nowhere.
+- **Decision:** Every landing of the drain goes through `Drain::land`. Under the landing lock it now first asks
+  `Steps::update_branch` (the real steps: `Lander::update`, then `Athena::update_pr` and `update_open_pr`), then
+  runs the re-check an owing job is due (`recheck_after_rebase`), then lands. The update acts only on an open
+  pull request whose head is the job's landing commit or a head Athena recorded itself, and only when the host
+  reports `mergeable_state` `behind`. Before it sends anything it replays the head onto the default branch's tip
+  with `plan_rebase`, the replay the drain already trusts. A conflict, or a replay that would drop an earlier
+  commit's code, is a refusal with no call to the host. Otherwise it sends one `PUT pulls/N/update-branch` with
+  `update_method=rebase`, waits (12 looks, 5 s apart, through the injected sleep) for the head to move, and
+  accepts the new head only if it is a rebase (one parent, the old head not an ancestor) whose tree equals the
+  replay's tree. It records the head and the replay's governed fingerprint in `pr-update.json` beside the link
+  (not a record, like the link file). The call needs write access to the branch and no producer login.
+  - **Exits of `update_open_pr`:** no link or a link not open (nothing, nothing written); the branch is not on the
+    remote (nothing; `land_pr` says so); the head is the job's early push (nothing; `land_pr` replaces it); a
+    foreign head, neither the landing commit nor recorded for it (nothing; the guard refuses it); a pending
+    update whose head has appeared (adopted, with no host call, only when it is a rebase with the replay's
+    tree); the pull request cannot be read (error); `dirty` (error naming the conflict and `athena retry <job>`,
+    no call); any state but `behind` (nothing); `behind` with a conflicting replay (error, no call, nothing
+    written); the host refuses the call (error with its words, the pending mark cleared); the head does not move
+    (error, pending kept so a late move is adopted); the head moved to something that is not the replay (error,
+    not recorded, not merged); the head moved to the replay (recorded, the paths returned).
+  - **In the drain:** `Updated::Current` changes nothing. `Updated::Moved` counts as a rebase
+    (`Drain::count_rebase`: a path the candidate changed, or a manifest, puts the job in `owing`, so it is
+    re-checked after the update and before the landing). `Updated::Refused` ends the attempt as not landed with
+    the line `not landed: the pull request's branch could not be updated: <why>`, a line naming the job, and a
+    note with the job id and the reason from the sweep; the drain does not fail, the link stays open, and the next
+    run lists the job again and asks again. For an item's own landing a refusal counts as a failed attempt, the
+    same class as the host's refusal of a behind pull request before. A freshly verified item has no link yet or
+    only the early one, so the update is a no-op with no host call.
+  - **Which sweep updates and how it waits:** the first sweep that reaches the job after main moved takes the
+    update: the between sweep when a later wave follows (a job of the wave that just ran is left to the next
+    sweep, so with three items the between sweep before the third reaches the first), else the end sweep. A
+    start or between sweep looks once at the new head's checks (`Look::Once`), which have only just started and
+    so are pending, so it holds up no new work, and records the job in `unwaited`. The end sweep waits for the
+    checks of a branch it just updated or one in `unwaited` (`Steps::land`, at most 30 looks of 20 s, 10
+    minutes), unless a full wait in that sweep already ended pending, in which case the rest get one look. The
+    item's own landing already waits and is not lengthened. Held items stay held: `sweep_blocked` is unchanged.
+  - **Content gate for a head the host made (amends D10 for this case):** D10 and design `native-pr-landing.md`
+    section 5.4 judge a merge by the verified fingerprint. A sibling's governed landing changes the whole-tree
+    fingerprint, so main plus the job's diff never has the fingerprint the job was verified at (D198 carries and
+    re-verifies a stale job, which needs a model call; a sweep makes none). The repository already says that a
+    replay over a moved main may hold content that differs from what was verified and that the caller decides
+    whether to re-check (`plan_rebase`; `per-job-landing-branches.md` section 2.5). For a recorded updated head
+    the gate is therefore: a clean replay, the host's head tree equal to Athena's replay tree, host CI green on
+    the new head (`land_pr` waits for it and requires green), and a merged commit whose fingerprint equals the
+    recorded one (otherwise `MergedUnverified`, as before). The head guard accepts a recorded head only while its
+    fingerprint is still the recorded one; any later push is refused as before. The verifier is not run again.
+    The drain's re-check after the update is wired, but `RealSteps::rerun_checks` is the default pass, so in
+    production it adds no check: host CI is the check. What is no longer checked for an updated head is that its
+    whole-tree content is the content the verifier judged.
+  - **The mark is keyed:** `land_pr` uses the recorded fingerprint only for a mark whose landing commit is the
+    job's current one; `confirm_existing_merge`, where the landing commit is unknown, only when the mark's
+    updated head is the head the link holds. A mark of an older landing commit is never used.
+  - **History checks that read an updated head:** `check_pr_head` (`pr_check.rs`, the CI job `pr-head`) compares
+    the head's fingerprint with the last job landing's verified fingerprint, so a head updated over a sibling's
+    governed landing is reported as differing. The job is `continue-on-error` and not yet required, so the merge
+    goes ahead; it is to become required at the cutover. Follow-up, outside this change: make `check_pr_head`
+    compare with the replay of the job landing's own diff, before `pr-head` is required. The `history` job
+    classifies commits by their closing records and the attribution check matches the squash commit to the
+    landing-intent record, which `land_pr` writes from the updated head, so neither reads the verified
+    fingerprint. Read from the code; not run against the real host.
+  - **Host operation:** the update's two calls are filed under the pull-request read operation, because the
+    operation list is closed. That is safe only while the update client keeps no host-error log, and
+    `update_client` builds it with none (a test asserts it).
+  - **Disk holds and after-merge state (assumption):** a disk hold on later items does not block the end sweep:
+    `sweep_blocked` is unchanged and keeps `Stop::Environment` out of its stop list, and the update runs no
+    producer and no build. The update runs before the merge, so only the work branch on the host is rewritten;
+    the state after the merge (`after_merge`, `rebuild_after_merge`, the landing records) takes the same inputs as
+    a pull request merged over a moved main, namely the local landing commit and the host's merged commit, and
+    neither changes.
+  - Manual `athena land` still meets a behind pull request without updating it; only the drain's landing does. It
+    does read the mark, so a hand landing of an updated head works.
+- **Alternatives:**
+  - (a) Keep the verified fingerprint as the gate for the updated head: rejected, it refuses nearly every real
+    behind pull request, so the root cause would stay.
+  - (b) Carry the job and re-verify it from the sweep (D198): rejected, it needs a stale close and a verifier
+    call, and the sweep makes none.
+  - (c) Update only inside `sweep_unmerged`: rejected, an item's own landing and the concurrent path would still
+    meet a behind pull request. `Drain::land` is the one gate.
+  - (d) Accept any head the host produced and compare after the merge: rejected, the merge would run before
+    Athena knows the head is its replay, and the link would read `MergedUnverified`.
+  - (e) Treat a disk hold as an environment stop, or add a refusal rule: rejected, out of scope; the change gives
+    the sweep the missing step and refuses nothing.
+- **Tradeoff:** The gate for an updated head is weaker than the verified fingerprint: an interaction between the
+  job and a sibling's change is caught only by host CI on the new head. The end sweep can hold up to 10 minutes
+  for each updated job whose checks finish late. If the host ignores `update_method=rebase` or makes another
+  tree, every update is refused with a note, nothing unchecked is merged, and such a pull request still does not
+  merge.
+- **Reversal cost:** Make `Steps::update_branch` answer `Updated::Current` (the default) and the old behavior
+  returns. Records and links are unchanged; `pr-update.json` files are left unread. No reading rule is added or
+  changed: expected share of past accepted readings newly refused, 0%.
+- **Provenance:** Amends D207. Request: "try again on 20261219-085152-gm3f" (a retry of 20261218-225320-4p14).
+  Read: `Drain::land`, `sweep_unmerged`, `sweep_blocked`, `recheck_after_rebase`, the `Lander` trait in `drain.rs`;
+  `land_pr`, `plan_rebase`, `rebase_job_branch`, `confirm_existing_merge` in `gh/landing.rs`; `observe_merge` and
+  `check_merged` in `pr.rs`; `check_pr_head` in `pr_check.rs`; D10, D198, D207, D214. Ran: the new tests in
+  `crates/athena-core/src/gh/tests.rs` (`update_open_pr`, with real git) and `crates/athena-cli/tests/drain.rs`
+  (`unmerged::a_behind_green_pull_request`, `unmerged::an_update_the_host`, `rebase_recheck::an_update_`,
+  `env_stop_sweep_an_update`). Assumption stated: a disk hold on later items does not block the end sweep, and
+  the update happens before the merge, so only the branch updates and the state after the merge is unchanged. Not
+  run: a real host, so whether it honours `update_method=rebase` and makes Athena's tree, and whether `pr-head` is
+  required in branch protection, are open questions.

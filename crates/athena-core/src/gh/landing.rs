@@ -17,9 +17,11 @@ use crate::state::StateDir;
 use crate::{Athena, Ui};
 use anyhow::{Context, Result, bail};
 use athena_data::JobId;
+use athena_data::records::HostOperation;
 use athena_data::records::{Verdict, WorkPhase};
+use athena_git::attrs::fingerprint;
 use athena_git::{CommitText, Git};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// The branch Athena pushes for a job: the only one the push guard allows.
@@ -177,9 +179,17 @@ pub struct PrReport {
 /// `merge_requested` set and a warning, and it is not an error. The same refusal with the checks settled stays
 /// an error. The client logs each such refusal with the pending mark on the merge call's own entry, so the
 /// watcher does not read it as a refused merge method.
+///
+/// A head the host made by updating the branch onto main ([`update_open_pr`]) is the job's own: it is
+/// accepted when `pr-update.json` records it for this landing commit and its content still has the
+/// fingerprint recorded with it ([`recorded_update`]). The merge check then expects that recorded
+/// fingerprint ([`expected_fingerprint`]) and not the verified one, which main's moved governed content
+/// has changed. Any other head, recorded or not, is refused as before.
 pub fn land_pr(job: &LandPr) -> Result<PrReport> {
     // The commit an early push left on the branch at verification start, if any.
     let early = load_early(job.state, job.job)?;
+    // The fingerprint a merge must show: the verified one, or the recorded one of an updated head.
+    let expected = expected_fingerprint(job.state, job.job, job.commit, job.verified_fingerprint)?;
     let mut warnings = Vec::new();
     let mut link = match load_link_or_adopt_early(job.state, job.job)? {
         Some(link) => link,
@@ -193,7 +203,7 @@ pub fn land_pr(job: &LandPr) -> Result<PrReport> {
     let mut merge_requested = false;
     let mut reruns = 0;
     let mut failing_test = None;
-    observe_merge(job.host, job.content, &mut link, job.verified_fingerprint)?;
+    observe_merge(job.host, job.content, &mut link, &expected)?;
     if matches!(link.state, LinkState::Open | LinkState::Landed) {
         // Record, now that the landing commit is known, the earlier jobs this one is built on. The
         // reconciliation after the merge reads them from the link.
@@ -226,7 +236,7 @@ pub fn land_pr(job: &LandPr) -> Result<PrReport> {
         }
         link.head = head.clone();
         store_link(job.state, job.job, &link)?;
-        if head != job.commit {
+        if head != job.commit && !recorded_update(job, &head)? {
             let seen = job.host.checks(&head);
             let extras = job
                 .remote
@@ -305,7 +315,7 @@ pub fn land_pr(job: &LandPr) -> Result<PrReport> {
                 }
             };
             if let Some(method) = method {
-                observe_merge(job.host, job.content, &mut link, job.verified_fingerprint)?;
+                observe_merge(job.host, job.content, &mut link, &expected)?;
                 if let Some((records, expected_base, intent)) = intent {
                     match (&link.state, &link.merged_commit) {
                     (LinkState::Landed, Some(host_commit)) => {
@@ -476,6 +486,10 @@ pub(super) fn is_rule_violation(refusal: &anyhow::Error) -> bool {
 /// exists, asks the host whether it merged and runs the merged-content check. Returns the report when the
 /// link is no longer open (landed, or merged but not verified), and stores it. Returns `None` when there is
 /// no link or the pull request is still open, so the caller keeps its "not landed" error. Nothing is pushed.
+///
+/// The fingerprint a merge must show is the verified one, except for the head the link holds when that head
+/// is the one `pr-update.json` records as made by an update: then it is the recorded fingerprint. A mark that
+/// records another head (an older landing's) is not used, because the landing commit is unknown here.
 pub fn confirm_existing_merge(
     state: &StateDir,
     job: &JobId,
@@ -486,7 +500,13 @@ pub fn confirm_existing_merge(
     let Some(mut link) = load_link(state, job)? else {
         return Ok(None);
     };
-    observe_merge(host, content, &mut link, verified_fingerprint)?;
+    let expected = match load_mark(state, job)? {
+        Some(mark) if mark.updated.as_deref() == Some(link.head.as_str()) => mark
+            .fingerprint
+            .unwrap_or_else(|| verified_fingerprint.to_string()),
+        _ => verified_fingerprint.to_string(),
+    };
+    observe_merge(host, content, &mut link, &expected)?;
     if link.state == LinkState::Open {
         return Ok(None);
     }
@@ -825,6 +845,466 @@ pub fn rebase_job_branch(
         }
     }
     Ok(plan)
+}
+
+/// How many times [`update_open_pr`] looks for the branch to move after the update call.
+pub(super) const UPDATE_WAIT_LOOKS: u32 = 12;
+/// How long [`update_open_pr`] waits between two of those looks.
+pub(super) const UPDATE_WAIT_DELAY: Duration = Duration::from_secs(5);
+
+/// What the replay of a pull request's head onto the default branch's tip shows ([`UpdateJudge::preview`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Preview {
+    /// Nothing to replay: the head already holds main, or main already holds the head.
+    Nothing,
+    /// The replay conflicts, or drops the code of an earlier commit. `String` says why.
+    Conflict(String),
+    /// The replay is clean. `tree` and `fingerprint` are the replayed tip's; `candidate` the paths the
+    /// branch changed and `touched` the governed paths main gained since the branch forked.
+    Rebased {
+        tree: String,
+        fingerprint: String,
+        candidate: Vec<String>,
+        touched: Vec<String>,
+    },
+}
+
+/// What a head the host made looks like ([`UpdateJudge::made`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Made {
+    pub tree: String,
+    pub fingerprint: String,
+    /// True when the new head has one parent and the old head is not an ancestor of it: a rebase, not a
+    /// merge commit or a push on top.
+    pub rebased: bool,
+}
+
+/// The git questions [`update_open_pr`] asks: what the replay of a head onto main would be, and what a head
+/// the host made is. Tests answer them from a script; [`GitUpdateJudge`] answers them from real git.
+pub(super) trait UpdateJudge {
+    /// Replays `head` onto the default branch's tip, in memory, and says what that gives.
+    fn preview(&self, head: &str) -> Result<Preview>;
+    /// What `new_head`, which the host made from `old_head`, is.
+    fn made(&self, old_head: &str, new_head: &str) -> Result<Made>;
+}
+
+/// [`UpdateJudge`] over a real repository. The replay is [`plan_rebase`], the one the drain already trusts; a
+/// replay that keeps an earlier commit as records only drops that commit's code, which is a conflict here.
+pub(super) struct GitUpdateJudge<'a> {
+    pub git: &'a Git,
+    pub host: &'a dyn PrHost,
+    pub remote_name: &'a str,
+    /// The job's base: the rules the fingerprint is taken under.
+    pub rules_commit: &'a str,
+}
+
+impl UpdateJudge for GitUpdateJudge<'_> {
+    fn preview(&self, head: &str) -> Result<Preview> {
+        self.git.ensure_commit(self.remote_name, head)?;
+        let default = self.host.default_branch()?;
+        let Some(onto) = self.git.fetch_remote_branch(self.remote_name, &default)? else {
+            bail!("{} has no branch {default}", self.remote_name);
+        };
+        match plan_rebase(self.git, &onto, head, head, false)? {
+            Rebase::Current => Ok(Preview::Nothing),
+            Rebase::Conflict { text, .. } => Ok(Preview::Conflict(text)),
+            Rebase::Unchecked(why) => bail!("{why}"),
+            Rebase::Moved { records_only, .. } if !records_only.is_empty() => {
+                Ok(Preview::Conflict(format!(
+                    "the code of {} earlier commit(s) of the branch would be dropped",
+                    records_only.len()
+                )))
+            }
+            Rebase::Moved { tip, .. } => {
+                let fork = self
+                    .git
+                    .run(["merge-base", onto.as_str(), head])?
+                    .trim()
+                    .to_string();
+                let candidate = self
+                    .git
+                    .diff_tree(&fork, head)?
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect();
+                Ok(Preview::Rebased {
+                    tree: self.git.tree_of(&tip)?,
+                    fingerprint: fingerprint(self.git, &tip, self.rules_commit)?,
+                    candidate,
+                    touched: crate::land::governed_changes_since(self.git, &fork, &onto)?,
+                })
+            }
+        }
+    }
+
+    fn made(&self, old_head: &str, new_head: &str) -> Result<Made> {
+        self.git.ensure_commit(self.remote_name, new_head)?;
+        let rebased =
+            self.git.parents(new_head)?.len() == 1 && !self.git.is_ancestor(old_head, new_head)?;
+        Ok(Made {
+            tree: self.git.tree_of(new_head)?,
+            fingerprint: fingerprint(self.git, new_head, self.rules_commit)?,
+            rebased,
+        })
+    }
+}
+
+/// A replay that was sent to the host and not yet seen as the branch's head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingUpdate {
+    /// The head the update was asked for.
+    from: String,
+    tree: String,
+    fingerprint: String,
+    candidate: Vec<String>,
+    touched: Vec<String>,
+}
+
+/// What Athena kept about the updates of a job's pull request: `pr-update.json` beside `pr-link.json`. It is
+/// not a record (like the link file). Keyed on `landing`, the job's landing commit the mark came from, so a
+/// mark of an older landing is never used for a newer one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdateMark {
+    landing: String,
+    /// The head the host made that Athena checked against its own replay.
+    updated: Option<String>,
+    /// The replay's governed fingerprint of `updated`; a merge of that head must show it.
+    fingerprint: Option<String>,
+    pending: Option<PendingUpdate>,
+}
+
+fn mark_path(state: &StateDir, job: &JobId) -> std::path::PathBuf {
+    crate::pr::link_path(state, job).with_file_name("pr-update.json")
+}
+
+/// The job's update mark, or `None` when none was written.
+fn load_mark(state: &StateDir, job: &JobId) -> Result<Option<UpdateMark>> {
+    let path = mark_path(state, job);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing {}", path.display()))?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn store_mark(state: &StateDir, job: &JobId, mark: &UpdateMark) -> Result<()> {
+    let path = mark_path(state, job);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = serde_json::to_string_pretty(mark)?;
+    text.push('\n');
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The fingerprint a merge of the job's pull request must show: the recorded one when the mark for this
+/// landing commit records an updated head, else `verified`.
+pub(super) fn expected_fingerprint(
+    state: &StateDir,
+    job: &JobId,
+    landing: &str,
+    verified: &str,
+) -> Result<String> {
+    Ok(match load_mark(state, job)? {
+        Some(mark) if mark.landing == landing && mark.updated.is_some() => {
+            mark.fingerprint.unwrap_or_else(|| verified.to_string())
+        }
+        _ => verified.to_string(),
+    })
+}
+
+/// Whether `head`, which is not the job's landing commit, is a head [`update_open_pr`] recorded for this
+/// landing commit and whose content still has the fingerprint recorded with it. The file is read only here,
+/// when the head differs from the landing commit.
+fn recorded_update(job: &LandPr, head: &str) -> Result<bool> {
+    let Some(mark) = load_mark(job.state, job.job)? else {
+        return Ok(false);
+    };
+    if mark.landing != job.commit || mark.updated.as_deref() != Some(head) {
+        return Ok(false);
+    }
+    let Some(recorded) = mark.fingerprint else {
+        return Ok(false);
+    };
+    Ok(job.content.fingerprint_of(head)? == recorded)
+}
+
+/// The host client for the update calls. It keeps no [`HostErrorLog`]: the update's write call is filed under
+/// the pull-request read operation, because the operation list is closed, and a log entry under that label
+/// would read as a refused read.
+pub(super) fn update_client<'a>(
+    runner: &'a dyn Runner,
+    repository: String,
+    ui: &'a dyn Ui,
+) -> GhClient<'a> {
+    GhClient {
+        ui: Some(ui),
+        ..GhClient::new(runner, repository)
+    }
+}
+
+/// The host's `mergeable_state` of pull request `number` (`behind`, `dirty`, `clean`, ...); one `GET`.
+pub(super) fn pr_merge_state(client: &GhClient, number: u64) -> Result<String> {
+    let pull = client.api(
+        HostOperation::ReadPr,
+        "GET",
+        &client.repo_path(&format!("pulls/{number}")),
+        &[],
+    )?;
+    Ok(pull["mergeable_state"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string())
+}
+
+/// Asks the host to rebase the pull request's branch onto its base: one `PUT pulls/N/update-branch` with
+/// `update_method=rebase`, pinned to `expected_head` so a branch that moved is refused. It needs write access
+/// to the branch and no producer login. Known limit: the call is a host write filed under
+/// [`HostOperation::ReadPr`], because the operation list is closed; that is safe only while the client keeps
+/// no [`HostErrorLog`] ([`update_client`]).
+pub(super) fn update_branch(client: &GhClient, number: u64, expected_head: &str) -> Result<()> {
+    client.api(
+        HostOperation::ReadPr,
+        "PUT",
+        &client.repo_path(&format!("pulls/{number}/update-branch")),
+        &[
+            ("expected_head_sha", expected_head),
+            ("update_method", "rebase"),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Everything [`update_open_pr`] needs for one job.
+pub(super) struct UpdateRequest<'a> {
+    pub state: &'a StateDir,
+    pub job: &'a JobId,
+    pub branch: &'a str,
+    /// The job's landing commit: the head the branch is published at.
+    pub landing: &'a str,
+}
+
+/// Updates a green job's pull request onto its base when the host says it is behind, so the landing that
+/// follows can merge it. Root cause this closes: a verified job's pull request that fell behind main was
+/// never updated, so no sweep could merge it.
+///
+/// Returns `Some((candidate, touched))` when this call moved the branch, `None` when there was nothing to do,
+/// and an error, with nothing merged, when the update is refused. The exits, in order:
+///
+/// 1. No link, or a link that is not open: `None`; nothing is written.
+/// 2. The branch is not on the remote: `None`; `land_pr` says so in its own words.
+/// 3. The head is the job's early push and not its landing commit: `None`; `land_pr` replaces it.
+/// 4. The head is neither the landing commit nor the head recorded for this landing commit, and no pending
+///    update fits: `None`, a foreign head; `land_pr`'s guard refuses it.
+/// 5. A pending update from head F, and the head is now H (not F, not the landing commit): H is adopted, with
+///    no host call, only when it is a rebase whose tree is the pending replay's; otherwise an error.
+/// 6. The pull request cannot be read: an error.
+/// 7. `dirty`: an error naming the conflict, no update. Any state but `behind`: `None`.
+/// 8. `behind`, and the replay is nothing: `None`; a conflict, including a replay that drops an earlier
+///    commit's code: an error naming it, no update, nothing written.
+/// 9. The replay is written as pending, and one update call is sent. A refusal clears the pending mark and
+///    is an error with the host's words.
+/// 10. The head does not move in [`UPDATE_WAIT_LOOKS`] looks: an error; pending is kept so exit 5 can adopt
+///     a late move.
+/// 11. The head moved: it is recorded (with the replay's fingerprint) only when it is a rebase whose tree is
+///     the replay's; a merge commit or another tree is an error and is not recorded.
+/// 12. The stop flag is the caller's ([`Athena::update_pr`]); this function never reads it. A kill between
+///     exits 9 and 11 leaves the pending mark, which exit 5 handles.
+pub(super) fn update_open_pr(
+    req: &UpdateRequest,
+    client: &GhClient,
+    remote: &dyn Remote,
+    judge: &dyn UpdateJudge,
+    poll: &Poll,
+) -> Result<Option<(Vec<String>, Vec<String>)>> {
+    let Some(link) = load_link(req.state, req.job)? else {
+        return Ok(None);
+    };
+    if link.state != LinkState::Open {
+        return Ok(None);
+    }
+    let Some(head) = remote.remote_head(req.branch)? else {
+        return Ok(None);
+    };
+    if head != req.landing && load_early(req.state, req.job)?.as_deref() == Some(head.as_str()) {
+        return Ok(None);
+    }
+    let mut mark = load_mark(req.state, req.job)?
+        .filter(|mark| mark.landing == req.landing)
+        .unwrap_or_else(|| UpdateMark {
+            landing: req.landing.to_string(),
+            ..UpdateMark::default()
+        });
+    let own = head == req.landing || mark.updated.as_deref() == Some(head.as_str());
+    if !own {
+        let Some(pending) = mark.pending.clone().filter(|p| p.from != head) else {
+            return Ok(None);
+        };
+        let made = judge.made(&pending.from, &head)?;
+        if !made.rebased || made.tree != pending.tree {
+            bail!(
+                "the branch head {} is not the update Athena asked for; it is not adopted",
+                short(&head)
+            );
+        }
+        mark.updated = Some(head);
+        mark.fingerprint = Some(pending.fingerprint);
+        mark.pending = None;
+        store_mark(req.state, req.job, &mark)?;
+        return Ok(Some((pending.candidate, pending.touched)));
+    }
+    let state = pr_merge_state(client, link.pr_number)?;
+    if state == "dirty" {
+        bail!(
+            "the host reports a conflict between the branch and main; re-verify the job on the new tip \
+             with athena retry {}",
+            req.job
+        );
+    }
+    if state != "behind" {
+        return Ok(None);
+    }
+    let (tree, fingerprint, candidate, touched) = match judge.preview(&head)? {
+        Preview::Nothing => return Ok(None),
+        Preview::Conflict(text) => bail!(
+            "main gained changes that conflict with the job ({text}); re-verify it on the new tip with \
+             athena retry {}",
+            req.job
+        ),
+        Preview::Rebased {
+            tree,
+            fingerprint,
+            candidate,
+            touched,
+        } => (tree, fingerprint, candidate, touched),
+    };
+    mark.pending = Some(PendingUpdate {
+        from: head.clone(),
+        tree: tree.clone(),
+        fingerprint: fingerprint.clone(),
+        candidate: candidate.clone(),
+        touched: touched.clone(),
+    });
+    store_mark(req.state, req.job, &mark)?;
+    if let Err(refusal) = update_branch(client, link.pr_number, &head) {
+        mark.pending = None;
+        store_mark(req.state, req.job, &mark)?;
+        return Err(refusal.context("the host refused to update the pull request's branch"));
+    }
+    let attempts = poll.attempts.max(1);
+    let mut moved = None;
+    for look in 0..attempts {
+        if look > 0 {
+            (poll.sleep)(poll.delay);
+        }
+        match remote.remote_head(req.branch)? {
+            Some(now) if now != head => {
+                moved = Some(now);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(new_head) = moved else {
+        bail!(
+            "the host accepted the update but the branch head did not move in {attempts} looks; the next \
+             run looks again"
+        );
+    };
+    let made = judge.made(&head, &new_head)?;
+    if !made.rebased || made.tree != tree {
+        bail!(
+            "the host's update is not the replay Athena checked (head {}); it is not recorded and not \
+             merged",
+            short(&new_head)
+        );
+    }
+    mark.updated = Some(new_head);
+    mark.fingerprint = Some(fingerprint);
+    mark.pending = None;
+    store_mark(req.state, req.job, &mark)?;
+    Ok(Some((candidate, touched)))
+}
+
+fn short(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+impl Athena {
+    /// Updates the job's pull request branch onto its base when the host says it is behind: the update step
+    /// of the drain's landing ([`update_open_pr`]). It refuses when a stop is requested (as
+    /// [`Athena::land_pr`] does), takes the job's lock, and does nothing (`None`) for a job with no
+    /// verification or landing commit. Returns `Some((candidate paths, touched paths))` when the branch
+    /// moved. Needs no producer login: it issues the host's update call and reads, nothing else.
+    pub fn update_pr(
+        &self,
+        job_ref: &str,
+        runner: &dyn Runner,
+        ui: &dyn Ui,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        self.refuse_if_stopped()?;
+        let head = self.head()?;
+        let worktree = athena_data::paths::records_worktree(self.state.root());
+        let records = crate::store::Records::load_current(&self.git, &head, &worktree)?;
+        let id = records.resolve(job_ref)?;
+        let Some(_lock) = self.state.try_lock_job(&id)? else {
+            bail!("job {id} is busy in another athena process");
+        };
+        let job = records.jobs.get(id.as_str()).expect("resolved");
+        let (Some(verification), Some(candidate)) =
+            (job.verification.as_ref(), job.candidate.as_ref())
+        else {
+            return Ok(None);
+        };
+        if verification.final_verdict != Verdict::Pass {
+            return Ok(None);
+        }
+        let Ok(landed) =
+            landed_commit_for(&self.git, &head, &id, &verification.verified_fingerprint)
+        else {
+            return Ok(None);
+        };
+        let remote_name = "origin";
+        let (_, repository) = own_origin_repository(&self.git)?;
+        let client = update_client(runner, repository, ui);
+        let remote = GitRemote {
+            git: &self.git,
+            name: remote_name,
+        };
+        let judge = GitUpdateJudge {
+            git: &self.git,
+            host: &client,
+            remote_name,
+            rules_commit: &candidate.base_commit,
+        };
+        let branch = work_branch(&id);
+        let poll = Poll {
+            attempts: UPDATE_WAIT_LOOKS,
+            delay: UPDATE_WAIT_DELAY,
+            sleep: &std::thread::sleep,
+        };
+        let moved = update_open_pr(
+            &UpdateRequest {
+                state: &self.state,
+                job: &id,
+                branch: &branch,
+                landing: &landed,
+            },
+            &client,
+            &remote,
+            &judge,
+            &poll,
+        )?;
+        if moved.is_some() {
+            ui.line(&format!(
+                "the pull request branch of job {id} was updated onto the default branch"
+            ));
+        }
+        Ok(moved)
+    }
 }
 
 impl Athena {
