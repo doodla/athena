@@ -1642,7 +1642,7 @@ pub fn producer_prompt_with_governing(
 /// the budget lines in it against the computed ones.
 pub const SYSTEM_FACTS: &str = include_str!("../../../docs/system-facts.md");
 
-/// The planner's and critic's briefs both carry the system facts, after the request and the reading.
+/// The reader's, planner's and critic's briefs all carry the system facts.
 fn system_facts_section(out: &mut String) {
     let _ = writeln!(out, "## System facts\n\n{}\n", SYSTEM_FACTS.trim_end());
 }
@@ -4733,6 +4733,37 @@ mod tests {
         let mut empty = glossary_inputs("add a changelog");
         empty.glossary = vec![];
         assert_eq!(with_glossary, reader_brief(&empty));
+    }
+
+    #[test]
+    fn the_reader_brief_carries_the_system_facts_whole() {
+        let brief = reader_brief(&reader_inputs(&reading()));
+        assert!(
+            brief.contains("## System facts\n"),
+            "reader brief lacks the System facts heading: {brief}"
+        );
+        assert!(
+            brief.contains(SYSTEM_FACTS.trim_end()),
+            "reader brief lacks the whole system facts text"
+        );
+        let flat = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("A detached worker does NOT survive a container reclaim or restart"),
+            "reader brief lacks the long-run fact"
+        );
+        // The embedded `# System facts` title counts as a heading for any slice at `\n# `.
+        let rules = brief.find(READING_RULES_HEADING).unwrap();
+        let facts = brief.find("## System facts").unwrap();
+        let listing = brief.find("# Repository top level").unwrap();
+        assert!(
+            rules < facts && facts < listing,
+            "reader brief places the facts outside rules < facts < listing"
+        );
+        let facts_end = facts + SYSTEM_FACTS.trim_end().len();
+        assert!(
+            facts_end <= listing,
+            "reader brief's facts run past the repository listing"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The reader brief now prints how many deliverables each carried job recorded: `Allowed change scope, deliverables (N recorded):` for each retried or named job, and `Deliverables it listed (N recorded):` for the retried job's own reading. N is the length of the recorded list, and a job with none keeps its `none recorded for it` line, now with `(0 recorded)`. A plain clarity improvement in `prior_result_section` and the earlier-attempt section of `crates/athena-context/src/briefs/reader.rs`; no failure is claimed and no refusal rule is added. Tests: `cargo test -p athena-context recorded_deliverable_count` and `cargo test -p athena-context listed_deliverables_show_their_count`.
+- The reader brief now carries the system facts (the shared section the planner and critic already had), so a reading no longer assumes a detached run survives a container reclaim (job 20261221-100029-2efj, a retry of 20261220-092414-8g1f; decision D217). Root cause of the failure class untracked-long-run-killed-by-container-reclaim: Athena has no supervised, automatically relaunched long runs (D213). This is a reader-brief addition and a partial mitigation for readings only; the class is not fixed and the effect on readings is not measured. No reading rule is added (0% of past accepted readings newly refused). Not built: automatic relaunch, proposed as the next request. Test: `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`.
 
 ### Added
 
