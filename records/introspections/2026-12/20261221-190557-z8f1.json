@@ -1,0 +1,43 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261221-190557-z8f1",
+  "at": "2026-12-21T19:05:57.662960428Z",
+  "trigger": "rejection",
+  "job": "20261217-223501-6dka",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "The job was meant to show producers the decisions that mention files they change. It was rejected at the final verdict. One of 6 acceptance criteria was unmet: the recorded checks (`cargo fmt --check`, `cargo clippy`, `cargo test`) must pass on the final tree, including the budgets test. The producer marked it met. It had run fmt, clippy and the budgets test itself. It said the full `cargo test --locked` ran in the background and reported exit code 0, but it could not read the output. The verifier gave two major findings and no blockers. First, behavior criterion 6 is unmet because its evidence must cite commands that ran (D43). Second, the recorded `cargo test --locked` check failed at crates/athena-core/src/disk.rs:1405. The failed check is a test: `disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free` asserted that `build_folder_queue(&state).try_acquire().unwrap().is_some()`, and the assertion failed. A second item, \"xtask test-shard 5 6\", is listed as not finished.",
+  "failure_class": "20261215-163839-r3hz",
+  "new_class": false,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "The disk test failed in a part of the code the job was not meant to touch. The most likely reason is that it shares state with other tests: a build-folder slot queue, holder files or a state directory. Under the full parallel `cargo test --locked` run it can lose the slot to another test, though it passes alone. The producer ran only the budgets test and a background full run whose output it could not read, so it never saw the failing test. Nothing makes the producer read the full test result, or compare a failing test with a baseline from main, before it reports the criterion met. The failure surfaced only at the final verdict.",
+  "other_causes": [
+    "The producer reported an unread background exit code of 0 as evidence. That does not match what the recorded check found, and D43 accepts only commands that ran with visible results.",
+    "The producer ran tests in a background process whose output file it could not read, so its self-check could not be verified."
+  ],
+  "open_hypotheses": [
+    "The disk test may be flaky or order-dependent, sharing the build-folder queue or holder file with other tests in parallel, rather than broken by this job.",
+    "The job's own change may have affected the disk test indirectly, for example through shared state or a decisions file the test reads. The fields do not show whether the test also fails on main.",
+    "The xtask test-shard 5 6 item did not finish. It may be a timeout or a separate fault, and the fields do not show which."
+  ],
+  "contradictions": [
+    "The producer says the background full `cargo test --locked` run reported exit code 0, but the recorded check shows a failing test.",
+    "The job's purpose concerns decisions shown to producers, and the failing test is in disk.rs about build folders. That points away from the job's own change as the cause."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Two protections together would prevent the whole class. First, the producer must run the full `cargo test --locked` in the foreground, or a tracked run, and read its output. It may report a test-based criterion met only from output it has seen. Second, tests that use a shared slot queue, holder files or other global state must use per-test isolated state directories. A repeat run in parallel, or a run in a random order, should be part of the checks for any new or changed test. The `test` gate has 0 disagreements over 54 ends, so no gate should be relaxed or removed.",
+  "proposed_request": "Make the disk test `disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free` in crates/athena-core/src/disk.rs reliable under parallel runs. First find out why `build_folder_queue(&state).try_acquire().unwrap().is_some()` fails at line 1405 during the full `cargo test --locked`. Check whether it shares a state directory, slot or holder file with other tests, and whether it also fails on main. Name the cause in the changelog. Fix it so the test uses its own isolated state, with no change to production behavior. Run the full `cargo test --locked` in the foreground at least twice, and cite the commands and their pass counts in the criteria evidence. Then redo the job 20261217-223501-6dka, which shows producers the decisions that mention the files they change, and confirm that `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and `cargo test --locked` pass on the final tree.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.162786,
+    "input_tokens": 2,
+    "output_tokens": 1735
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
