@@ -642,6 +642,10 @@ impl Athena {
     /// It reads the jobs' pull-request link files and the landing records and asks no host. `open` is every job
     /// recorded landed that has no job-landing record and whose link is open; `carried` comes from every
     /// landed link's `base_jobs`. A link that cannot be read leaves its job out, as the scope guard does.
+    ///
+    /// The listed jobs are the ones the sweep updates and lands: the drain first updates a pull request that
+    /// is behind its base, then lands it. A job whose update the host refuses keeps its open link, so it is
+    /// listed again by the next run.
     pub fn landable_work(&self, records: &Records) -> Vec<LandableWork> {
         let landed: std::collections::HashSet<&str> = records
             .landings

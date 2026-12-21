@@ -4315,6 +4315,849 @@ mod records_flow {
     }
 }
 
+/// The update of a green pull request that is behind its base (`update_open_pr`). Root cause under test: a
+/// verified job's pull request that fell behind main was never updated, so the host kept refusing its merge
+/// and no sweep could land it. The doubles are the host client's runner (it records each call and answers
+/// from a script), the remote's head, and (in the first tests) the judge; the real-git tests at the end use
+/// the real judge, the real remote and real content.
+mod updating {
+    use super::*;
+    use crate::land::fixtures::{self, File, plain};
+    use crate::pr::{GitContent, load_link, store_early, store_link};
+    use std::time::Duration;
+
+    use super::super::landing::{
+        GitUpdateJudge, Made, Preview, UPDATE_WAIT_LOOKS, UpdateJudge, UpdateRequest,
+        expected_fingerprint, update_branch, update_client, update_open_pr,
+    };
+
+    /// A runner for the update calls: `GET pulls/7` answers `mergeable_state`, the update call either moves
+    /// the branch (`on_put`) or is refused. Every argument list is recorded.
+    struct UpdateRunner<'a> {
+        calls: RefCell<Vec<Vec<String>>>,
+        state: &'static str,
+        put_refusal: Option<&'static str>,
+        on_put: RefCell<Option<Box<dyn Fn() + 'a>>>,
+    }
+
+    impl<'a> UpdateRunner<'a> {
+        fn new(state: &'static str) -> Self {
+            UpdateRunner {
+                calls: RefCell::new(vec![]),
+                state,
+                put_refusal: None,
+                on_put: RefCell::new(None),
+            }
+        }
+
+        fn moving(self, hook: impl Fn() + 'a) -> Self {
+            *self.on_put.borrow_mut() = Some(Box::new(hook));
+            self
+        }
+
+        /// The method and path of each call.
+        fn seen(&self) -> Vec<String> {
+            self.calls
+                .borrow()
+                .iter()
+                .map(|args| format!("{} {}", args[2], args[3]))
+                .collect()
+        }
+    }
+
+    impl Runner for UpdateRunner<'_> {
+        fn gh(&self, args: &[String]) -> Result<String> {
+            self.calls.borrow_mut().push(args.to_vec());
+            let path = args[3].clone();
+            if path.ends_with("/update-branch") {
+                if let Some(text) = self.put_refusal {
+                    return Err(GhFailure {
+                        call: path,
+                        status_code: Some(422),
+                        text: text.to_string(),
+                    }
+                    .into());
+                }
+                if let Some(hook) = self.on_put.borrow().as_ref() {
+                    hook();
+                }
+                return Ok(r#"{"message": "Updating pull request branch."}"#.to_string());
+            }
+            Ok(json!({"number": 7, "mergeable_state": self.state}).to_string())
+        }
+    }
+
+    /// A judge that answers from a script and records what it was asked.
+    struct FakeJudge {
+        preview: Preview,
+        made: Made,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl FakeJudge {
+        fn clean() -> Self {
+            FakeJudge {
+                preview: replay("t1", "fp1"),
+                made: Made {
+                    tree: "t1".into(),
+                    fingerprint: "fp1".into(),
+                    rebased: true,
+                },
+                asked: RefCell::new(vec![]),
+            }
+        }
+    }
+
+    impl UpdateJudge for FakeJudge {
+        fn preview(&self, head: &str) -> Result<Preview> {
+            self.asked.borrow_mut().push(format!("preview {head}"));
+            Ok(self.preview.clone())
+        }
+        fn made(&self, old: &str, new: &str) -> Result<Made> {
+            self.asked.borrow_mut().push(format!("made {old} {new}"));
+            Ok(self.made.clone())
+        }
+    }
+
+    fn replay(tree: &str, fingerprint: &str) -> Preview {
+        Preview::Rebased {
+            tree: tree.into(),
+            fingerprint: fingerprint.into(),
+            candidate: vec!["a.rs".into()],
+            touched: vec!["b.rs".into()],
+        }
+    }
+
+    /// A rig whose job has an open pull request 7 at `cand1`, with the branch on the remote at `cand1`.
+    fn setup() -> (Rig, StateDir) {
+        let rig = Rig::new();
+        let state = StateDir::new(rig.dir.path().to_path_buf());
+        let link = PrLink {
+            pr_number: 7,
+            host: HOST.into(),
+            repository: "example/project".into(),
+            head: "cand1".into(),
+            job: rig.job.as_str().into(),
+            state: LinkState::Open,
+            merged_commit: None,
+            base_jobs: Vec::new(),
+        };
+        store_link(&state, &rig.job, &link).unwrap();
+        *rig.remote.head.borrow_mut() = Some("cand1".into());
+        (rig, state)
+    }
+
+    fn mark_file(state: &StateDir, job: &JobId) -> std::path::PathBuf {
+        state.job_dir(job).join("pr-update.json")
+    }
+
+    fn read_mark(state: &StateDir, job: &JobId) -> Option<Value> {
+        std::fs::read(mark_file(state, job))
+            .ok()
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn write_mark(state: &StateDir, job: &JobId, mark: Value) {
+        std::fs::write(mark_file(state, job), mark.to_string()).unwrap();
+    }
+
+    /// Runs the update with `judge` against `runner`, with looks that sleep into the rig's log.
+    fn update(
+        rig: &Rig,
+        state: &StateDir,
+        runner: &UpdateRunner,
+        judge: &dyn UpdateJudge,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        let client = GhClient::new(runner, "example/project".into());
+        let nap = |d: Duration| rig.log.borrow_mut().push(format!("sleep {}", d.as_secs()));
+        update_open_pr(
+            &UpdateRequest {
+                state,
+                job: &rig.job,
+                branch: "athena/bootstrap",
+                landing: "cand1",
+            },
+            &client,
+            &rig.remote,
+            judge,
+            &Poll {
+                attempts: 3,
+                delay: Duration::from_secs(5),
+                sleep: &nap,
+            },
+        )
+    }
+
+    fn moves_head_to<'a>(rig: &'a Rig, head: &'static str) -> impl Fn() + 'a {
+        move || *rig.remote.head.borrow_mut() = Some(head.into())
+    }
+
+    #[test]
+    fn update_open_pr_the_update_step_makes_exactly_one_call_and_needs_no_login_or_producer() {
+        let runner = UpdateRunner::new("behind");
+        let client = GhClient::new(&runner, "example/project".into());
+        update_branch(&client, 7, "abc").unwrap();
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            [
+                "api",
+                "--method",
+                "PUT",
+                "repos/example/project/pulls/7/update-branch",
+                "-f",
+                "expected_head_sha=abc",
+                "-f",
+                "update_method=rebase"
+            ]
+        );
+        for arg in &calls[0] {
+            for forbidden in ["pr", "--auto", "auth", "login", "token", "producer"] {
+                assert_ne!(arg, forbidden, "{:?}", calls[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn update_open_pr_a_behind_pull_request_with_a_clean_replay_is_updated_and_recorded() {
+        let (rig, state) = setup();
+        let runner = UpdateRunner::new("behind").moving(moves_head_to(&rig, "new1"));
+        let judge = FakeJudge::clean();
+        let moved = update(&rig, &state, &runner, &judge).unwrap();
+        assert_eq!(moved, Some((vec!["a.rs".into()], vec!["b.rs".into()])));
+        // One read of the pull request and the one update call: nothing else.
+        assert_eq!(
+            runner.seen(),
+            [
+                "GET repos/example/project/pulls/7",
+                "PUT repos/example/project/pulls/7/update-branch"
+            ]
+        );
+        assert_eq!(*judge.asked.borrow(), ["preview cand1", "made cand1 new1"]);
+        let mark = read_mark(&state, &rig.job).unwrap();
+        assert_eq!(mark["landing"], "cand1");
+        assert_eq!(mark["updated"], "new1");
+        assert_eq!(mark["fingerprint"], "fp1");
+        assert!(mark["pending"].is_null(), "{mark}");
+        assert_eq!(
+            expected_fingerprint(&state, &rig.job, "cand1", "verified").unwrap(),
+            "fp1"
+        );
+    }
+
+    #[test]
+    fn update_open_pr_a_pull_request_that_is_not_behind_gets_no_update_call() {
+        for host_state in [
+            "clean",
+            "blocked",
+            "unknown",
+            "unstable",
+            "has_hooks",
+            "draft",
+        ] {
+            let (rig, state) = setup();
+            let runner = UpdateRunner::new(host_state);
+            let judge = FakeJudge::clean();
+            assert_eq!(update(&rig, &state, &runner, &judge).unwrap(), None);
+            assert_eq!(
+                runner.seen(),
+                ["GET repos/example/project/pulls/7"],
+                "{host_state}"
+            );
+            assert!(read_mark(&state, &rig.job).is_none());
+            assert!(judge.asked.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn update_open_pr_a_conflict_the_host_reports_is_an_error_with_no_update_call() {
+        let (rig, state) = setup();
+        let runner = UpdateRunner::new("dirty");
+        let error = update(&rig, &state, &runner, &FakeJudge::clean()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("conflict"), "{text}");
+        assert!(text.contains("athena retry bootstrap"), "{text}");
+        assert_eq!(runner.seen(), ["GET repos/example/project/pulls/7"]);
+    }
+
+    #[test]
+    fn update_open_pr_a_refused_update_is_an_error_with_the_hosts_words_and_no_pending_mark() {
+        let (rig, state) = setup();
+        let mut runner = UpdateRunner::new("behind");
+        runner.put_refusal = Some("Validation Failed: expected head sha didn't match");
+        let error = update(&rig, &state, &runner, &FakeJudge::clean()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("expected head sha didn't match"), "{text}");
+        let mark = read_mark(&state, &rig.job).unwrap();
+        assert!(mark["pending"].is_null(), "{mark}");
+        assert!(mark["updated"].is_null(), "{mark}");
+    }
+
+    #[test]
+    fn update_open_pr_a_branch_that_never_moves_is_an_error_and_keeps_the_pending_mark() {
+        let (rig, state) = setup();
+        let runner = UpdateRunner::new("behind");
+        let error = update(&rig, &state, &runner, &FakeJudge::clean()).unwrap_err();
+        assert!(format!("{error:#}").contains("did not move"), "{error:#}");
+        // Three looks, a sleep between each pair: the injected sleep, not the clock.
+        assert_eq!(*rig.log.borrow(), ["sleep 5", "sleep 5"]);
+        let mark = read_mark(&state, &rig.job).unwrap();
+        assert_eq!(mark["pending"]["from"], "cand1");
+        assert!(mark["updated"].is_null());
+        assert_eq!(UPDATE_WAIT_LOOKS, 12);
+    }
+
+    #[test]
+    fn update_open_pr_a_replay_that_conflicts_or_drops_code_sends_no_update_and_writes_nothing() {
+        let (rig, state) = setup();
+        let runner = UpdateRunner::new("behind");
+        let judge = FakeJudge {
+            preview: Preview::Conflict("commit c1 conflicts with main".into()),
+            ..FakeJudge::clean()
+        };
+        let error = update(&rig, &state, &runner, &judge).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("commit c1 conflicts with main"), "{text}");
+        assert!(text.contains("re-verify"), "{text}");
+        assert_eq!(runner.seen(), ["GET repos/example/project/pulls/7"]);
+        assert!(read_mark(&state, &rig.job).is_none());
+    }
+
+    #[test]
+    fn update_open_pr_a_host_head_that_is_not_the_replay_is_not_recorded_and_not_merged() {
+        let (rig, state) = setup();
+        let runner = UpdateRunner::new("behind").moving(moves_head_to(&rig, "new1"));
+        let judge = FakeJudge {
+            made: Made {
+                tree: "other-tree".into(),
+                fingerprint: "other".into(),
+                rebased: true,
+            },
+            ..FakeJudge::clean()
+        };
+        let error = update(&rig, &state, &runner, &judge).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not the replay Athena checked"),
+            "{error:#}"
+        );
+        assert!(read_mark(&state, &rig.job).unwrap()["updated"].is_null());
+        // The landing that follows refuses that head and asks the host for no merge.
+        let host = FakeHost::new(Checks::Green);
+        let landed = rig.run(&host, true, "athena/bootstrap");
+        assert!(landed.is_err());
+        assert_eq!(host.merges.get(), 0);
+        assert!(format!("{:#}", landed.unwrap_err()).contains("is not the job's landing commit"));
+    }
+
+    #[test]
+    fn update_open_pr_a_merge_commit_the_host_made_is_not_recorded() {
+        let (rig, state) = setup();
+        let runner = UpdateRunner::new("behind").moving(moves_head_to(&rig, "new1"));
+        let judge = FakeJudge {
+            made: Made {
+                tree: "t1".into(),
+                fingerprint: "fp1".into(),
+                rebased: false,
+            },
+            ..FakeJudge::clean()
+        };
+        assert!(update(&rig, &state, &runner, &judge).is_err());
+        assert!(read_mark(&state, &rig.job).unwrap()["updated"].is_null());
+    }
+
+    #[test]
+    fn update_open_pr_an_early_head_and_a_foreign_head_get_no_update_call() {
+        // The branch still holds the job's own early push: the landing replaces it, no update is sent.
+        let (rig, state) = setup();
+        store_early(&state, &rig.job, "early1").unwrap();
+        *rig.remote.head.borrow_mut() = Some("early1".into());
+        let runner = UpdateRunner::new("behind");
+        assert_eq!(
+            update(&rig, &state, &runner, &FakeJudge::clean()).unwrap(),
+            None
+        );
+        assert!(runner.calls.borrow().is_empty());
+
+        // A head somebody else pushed: not the landing commit and not recorded, so it is never rebased.
+        let (rig, state) = setup();
+        *rig.remote.head.borrow_mut() = Some("foreign".into());
+        let runner = UpdateRunner::new("behind");
+        assert_eq!(
+            update(&rig, &state, &runner, &FakeJudge::clean()).unwrap(),
+            None
+        );
+        assert!(runner.calls.borrow().is_empty());
+        assert!(read_mark(&state, &rig.job).is_none());
+    }
+
+    #[test]
+    fn update_open_pr_a_late_move_is_adopted_only_when_it_is_the_replay() {
+        let pending = |state: &StateDir, rig: &Rig| {
+            write_mark(
+                state,
+                &rig.job,
+                json!({"landing": "cand1", "updated": null, "fingerprint": null,
+                    "pending": {"from": "cand1", "tree": "t1", "fingerprint": "fp1",
+                        "candidate": ["a.rs"], "touched": ["b.rs"]}}),
+            );
+            *rig.remote.head.borrow_mut() = Some("new1".into());
+        };
+        // The replay: adopted with no host call.
+        let (rig, state) = setup();
+        pending(&state, &rig);
+        let runner = UpdateRunner::new("behind");
+        let moved = update(&rig, &state, &runner, &FakeJudge::clean()).unwrap();
+        assert_eq!(moved, Some((vec!["a.rs".into()], vec!["b.rs".into()])));
+        assert!(runner.calls.borrow().is_empty());
+        let mark = read_mark(&state, &rig.job).unwrap();
+        assert_eq!(mark["updated"], "new1");
+        assert!(mark["pending"].is_null());
+
+        // A push on top of the old head (not a rebase), and a different tree: refused, nothing adopted.
+        for made in [
+            Made {
+                tree: "t1".into(),
+                fingerprint: "fp1".into(),
+                rebased: false,
+            },
+            Made {
+                tree: "t2".into(),
+                fingerprint: "fp2".into(),
+                rebased: true,
+            },
+        ] {
+            let (rig, state) = setup();
+            pending(&state, &rig);
+            let judge = FakeJudge {
+                made,
+                ..FakeJudge::clean()
+            };
+            assert!(update(&rig, &state, &UpdateRunner::new("behind"), &judge).is_err());
+            assert!(read_mark(&state, &rig.job).unwrap()["updated"].is_null());
+        }
+    }
+
+    /// Runs `land_pr` over the rig with `content` and a green host that merges as `merged1`.
+    fn land_with(
+        rig: &mut Rig,
+        content: &[(&'static str, &'static str)],
+    ) -> (FakeHost, Result<PrReport>) {
+        rig.content = FakeContent(content.iter().copied().collect());
+        let host = FakeHost::new(Checks::Green);
+        let report = rig.run(&host, true, "athena/bootstrap");
+        (host, report)
+    }
+
+    fn recorded(state: &StateDir, rig: &Rig, landing: &str, updated: &str) {
+        write_mark(
+            state,
+            &rig.job,
+            json!({"landing": landing, "updated": updated, "fingerprint": "fp1", "pending": null}),
+        );
+    }
+
+    #[test]
+    fn update_open_pr_land_pr_merges_a_recorded_head_and_reads_the_merge_as_landed() {
+        let (mut rig, state) = setup();
+        recorded(&state, &rig, "cand1", "new1");
+        *rig.remote.head.borrow_mut() = Some("new1".into());
+        let (host, report) = land_with(&mut rig, &[("new1", "fp1"), ("merged1", "fp1")]);
+        let report = report.unwrap();
+        assert_eq!(*host.merge_heads.borrow(), ["new1"]);
+        assert_eq!(report.link.state, LinkState::Landed);
+        // Control: the same merged content with no mark is not the verified content.
+        let (mut rig, _state) = setup();
+        let (host, report) = land_with(&mut rig, &[("merged1", "fp1")]);
+        assert_eq!(host.merges.get(), 1);
+        assert_eq!(report.unwrap().link.state, LinkState::MergedUnverified);
+    }
+
+    #[test]
+    fn update_open_pr_land_pr_refuses_a_recorded_head_whose_content_changed() {
+        let (mut rig, state) = setup();
+        recorded(&state, &rig, "cand1", "new1");
+        *rig.remote.head.borrow_mut() = Some("new1".into());
+        let (host, report) = land_with(&mut rig, &[("new1", "changed"), ("merged1", "fp1")]);
+        assert!(report.is_err());
+        assert_eq!(host.merges.get(), 0);
+    }
+
+    #[test]
+    fn update_open_pr_land_pr_ignores_a_mark_of_another_landing_commit() {
+        let (mut rig, state) = setup();
+        recorded(&state, &rig, "older-landing", "new1");
+        *rig.remote.head.borrow_mut() = Some("new1".into());
+        let (host, report) = land_with(&mut rig, &[("new1", "fp1"), ("merged1", "fp1")]);
+        assert!(report.is_err());
+        assert_eq!(host.merges.get(), 0);
+    }
+
+    #[test]
+    fn update_open_pr_land_pr_refuses_a_foreign_push_after_a_recorded_head_and_keeps_the_extras_text()
+     {
+        let (mut rig, state) = setup();
+        recorded(&state, &rig, "cand1", "new1");
+        *rig.remote.head.borrow_mut() = Some("newer".into());
+        rig.remote
+            .extras
+            .borrow_mut()
+            .push(("x".repeat(40), "an intervention".into()));
+        let (host, report) = land_with(&mut rig, &[("newer", "fp1"), ("merged1", "fp1")]);
+        let text = format!("{:#}", report.unwrap_err());
+        assert!(
+            text.contains("Extra commits after the landing commit"),
+            "{text}"
+        );
+        assert!(text.contains("an intervention"), "{text}");
+        assert_eq!(host.merges.get(), 0);
+    }
+
+    #[test]
+    fn update_open_pr_confirm_existing_merge_uses_the_mark_only_for_the_linked_head() {
+        let merged = |mark: Option<&str>| {
+            let (mut rig, state) = setup();
+            rig.content = FakeContent(BTreeMap::from([("merged1", "fp1")]));
+            // The head land_pr last stored.
+            let mut link = load_link(&state, &rig.job).unwrap().unwrap();
+            link.head = "new1".into();
+            store_link(&state, &rig.job, &link).unwrap();
+            if let Some(updated) = mark {
+                recorded(&state, &rig, "cand1", updated);
+            }
+            let host = FakeHost::new(Checks::Green);
+            *host.merged.borrow_mut() = Some("merged1".into());
+            confirm_existing_merge(&state, &rig.job, &host, &rig.content, "verified")
+                .unwrap()
+                .unwrap()
+                .link
+                .state
+        };
+        assert_eq!(merged(Some("new1")), LinkState::Landed);
+        assert_eq!(merged(Some("an-older-head")), LinkState::MergedUnverified);
+        assert_eq!(merged(None), LinkState::MergedUnverified);
+    }
+
+    #[test]
+    fn update_open_pr_client_keeps_no_host_error_log() {
+        let runner = UpdateRunner::new("behind");
+        let client = update_client(&runner, "example/project".into(), &crate::Quiet);
+        assert!(client.log.is_none());
+    }
+
+    // ---- real git: the real judge, the real remote and the real content; only the host is scripted ----
+
+    const JOB: &str = "bootstrap";
+
+    /// A bare origin whose default branch is `trunk` (as the fake host says), a work clone, and a second
+    /// clone that moves trunk. `base` holds an owner path rule and `records/` as excluded.
+    struct GitWorld {
+        tmp: tempfile::TempDir,
+        work: Git,
+        base: String,
+    }
+
+    fn git_world() -> GitWorld {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let bare = Git::isolated(dir("origin.git"));
+        bare.run(["init", "-q", "--bare", "-b", "trunk"]).unwrap();
+        let work = Git::isolated(dir("work"));
+        work.run(["init", "-q", "-b", "trunk"]).unwrap();
+        work.run(["remote", "add", "origin", bare.dir().to_str().unwrap()])
+            .unwrap();
+        let base = fixtures::commit(
+            &work,
+            &[
+                plain(".gitattributes", "/PRIVATE.md athena-exclude\n"),
+                plain("records/.gitattributes", "* athena-exclude\n"),
+                plain("code.txt", "one\ntwo\nthree\n"),
+            ],
+            "base",
+        );
+        work.run(["push", "-q", "origin", "trunk"]).unwrap();
+        GitWorld { tmp, work, base }
+    }
+
+    impl GitWorld {
+        /// Another clone pushes a commit with `files` to origin's trunk; returns it.
+        fn move_main(&self, files: &[File]) -> String {
+            let path = self.tmp.path().join("other");
+            std::fs::create_dir_all(&path).unwrap();
+            let other = Git::isolated(path);
+            if other.head().unwrap().is_none() {
+                let url = self.work.run(["remote", "get-url", "origin"]).unwrap();
+                other.run(["clone", "-q", url.trim(), "."]).unwrap();
+            } else {
+                other.run(["pull", "-q", "origin", "trunk"]).unwrap();
+            }
+            fixtures::commit(&other, files, "main moves");
+            other.run(["push", "-q", "origin", "trunk"]).unwrap();
+            other.head().unwrap().unwrap()
+        }
+
+        /// The job's landing commit on top of the base, publishing it as the work branch.
+        fn landing(&self, files: &[File]) -> String {
+            let id = JobId::parse(JOB).unwrap();
+            let mut all = fixtures::landed(&id);
+            all.extend(files.iter().cloned());
+            let commit = fixtures::commit(&self.work, &all, "Job landing");
+            self.work
+                .run([
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{commit}:refs/heads/athena/{JOB}"),
+                ])
+                .unwrap();
+            commit
+        }
+
+        fn fingerprint(&self, commit: &str) -> String {
+            athena_git::attrs::fingerprint(&self.work, commit, &self.base).unwrap()
+        }
+
+        /// What the host does for an update: replays the branch onto `onto` and publishes the result,
+        /// adding `extra` to the tree when given (a host that does not make Athena's replay).
+        fn host_rebase(&self, onto: &str, head: &str, extra: Option<File>) {
+            let tip = match super::super::landing::plan_rebase(&self.work, onto, head, head, false)
+                .unwrap()
+            {
+                super::super::landing::Rebase::Moved { tip, .. } => tip,
+                other => panic!("expected a replay, got {other:?}"),
+            };
+            let tip = match extra {
+                None => tip,
+                Some((path, text)) => {
+                    self.work.run(["checkout", "-q", "--detach", &tip]).unwrap();
+                    fixtures::commit(&self.work, &[(path, text)], "the host adds a file")
+                }
+            };
+            self.work
+                .run([
+                    "push",
+                    "-q",
+                    "--force",
+                    "origin",
+                    &format!("{tip}:refs/heads/athena/{JOB}"),
+                ])
+                .unwrap();
+        }
+    }
+
+    fn judge<'a>(w: &'a GitWorld, host: &'a FakeHost) -> GitUpdateJudge<'a> {
+        GitUpdateJudge {
+            git: &w.work,
+            host,
+            remote_name: "origin",
+            rules_commit: &w.base,
+        }
+    }
+
+    #[test]
+    fn update_open_pr_real_git_the_replay_of_each_kind_of_move_is_judged_as_it_is() {
+        let host = FakeHost::new(Checks::Green);
+        // A sibling's governed landing (a code file and the changelog): a clean replay whose governed content
+        // is not the verified one, because main's governed content is now in it.
+        let w = git_world();
+        let job = w.landing(&[plain("feature.txt", "f\n")]);
+        let sibling = w.move_main(&[plain("sibling.txt", "s\n"), plain("CHANGELOG.md", "c\n")]);
+        let Preview::Rebased {
+            tree,
+            fingerprint,
+            candidate,
+            touched,
+        } = judge(&w, &host).preview(&job).unwrap()
+        else {
+            panic!("expected a clean replay");
+        };
+        assert_eq!(touched, ["CHANGELOG.md", "sibling.txt"]);
+        assert!(
+            candidate.contains(&"feature.txt".to_string()),
+            "{candidate:?}"
+        );
+        assert_ne!(
+            fingerprint,
+            w.fingerprint(&job),
+            "main's governed content is in it"
+        );
+        // The replay is what the host's own rebase makes, and it is the same content.
+        w.host_rebase(&sibling, &job, None);
+        let head = GitRemote {
+            git: &w.work,
+            name: "origin",
+        }
+        .remote_head(&format!("athena/{JOB}"))
+        .unwrap()
+        .unwrap();
+        let made = judge(&w, &host).made(&job, &head).unwrap();
+        assert!(made.rebased);
+        assert_eq!(made.tree, tree);
+        assert_eq!(made.fingerprint, fingerprint);
+
+        // An owner-path commit and a records-only commit on main: replayed, with the governed content
+        // unchanged and nothing governed touched.
+        for file in [
+            plain("PRIVATE.md", "mine\n"),
+            plain("records/introspections/x.json", "{}\n"),
+        ] {
+            let w = git_world();
+            let job = w.landing(&[plain("feature.txt", "f\n")]);
+            w.move_main(&[file]);
+            match judge(&w, &host).preview(&job).unwrap() {
+                Preview::Rebased {
+                    fingerprint,
+                    touched,
+                    ..
+                } => {
+                    assert!(touched.is_empty(), "{touched:?}");
+                    assert_eq!(fingerprint, w.fingerprint(&job));
+                }
+                other => panic!("expected a clean replay, got {other:?}"),
+            }
+        }
+
+        // Main not moved: nothing to replay.
+        let w = git_world();
+        let job = w.landing(&[plain("feature.txt", "f\n")]);
+        assert_eq!(judge(&w, &host).preview(&job).unwrap(), Preview::Nothing);
+
+        // A conflicting edit.
+        let w = git_world();
+        let job = w.landing(&[plain("code.txt", "one\nJOB\nthree\n")]);
+        w.move_main(&[plain("code.txt", "one\nMAIN\nthree\n")]);
+        assert!(matches!(
+            judge(&w, &host).preview(&job).unwrap(),
+            Preview::Conflict(_)
+        ));
+    }
+
+    #[test]
+    fn update_open_pr_real_git_a_replay_that_drops_an_earlier_commits_code_is_a_conflict() {
+        let host = FakeHost::new(Checks::Green);
+        let w = git_world();
+        // An earlier landing edits code.txt; the job's own landing adds a file.
+        let earlier = fixtures::commit(
+            &w.work,
+            &[plain("code.txt", "one\nEARLIER\nthree\n")],
+            "earlier landing",
+        );
+        let job = w.landing(&[plain("feature.txt", "f\n")]);
+        w.move_main(&[plain("code.txt", "one\nMAIN\nthree\n")]);
+        match judge(&w, &host).preview(&job).unwrap() {
+            Preview::Conflict(text) => assert!(text.contains("dropped"), "{text} ({earlier})"),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_open_pr_real_git_a_merge_commit_is_not_a_rebase() {
+        let host = FakeHost::new(Checks::Green);
+        let w = git_world();
+        let job = w.landing(&[plain("feature.txt", "f\n")]);
+        let main = w.move_main(&[plain("sibling.txt", "s\n")]);
+        w.work.run(["fetch", "-q", "origin", "trunk"]).unwrap();
+        let tree = w.work.tree_of(&job).unwrap();
+        let merge = w
+            .work
+            .run(["commit-tree", &tree, "-p", &main, "-p", &job, "-m", "merge"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!judge(&w, &host).made(&job, &merge).unwrap().rebased);
+    }
+
+    #[test]
+    fn update_open_pr_real_git_a_sibling_governed_landing_is_updated_and_recorded_only_for_the_replay()
+     {
+        let host = FakeHost::new(Checks::Green);
+        // The host's rebase is the replay: the head is recorded with the replay's fingerprint, which the real
+        // content reads off the new head, and which is not the verified one.
+        let w = git_world();
+        let job = w.landing(&[plain("feature.txt", "f\n")]);
+        let sibling = w.move_main(&[plain("sibling.txt", "s\n"), plain("CHANGELOG.md", "c\n")]);
+        let state = StateDir::new(w.tmp.path().join("state"));
+        let id = JobId::parse(JOB).unwrap();
+        let link = PrLink {
+            pr_number: 7,
+            host: HOST.into(),
+            repository: "example/project".into(),
+            head: job.clone(),
+            job: JOB.into(),
+            state: LinkState::Open,
+            merged_commit: None,
+            base_jobs: Vec::new(),
+        };
+        store_link(&state, &id, &link).unwrap();
+        let remote = GitRemote {
+            git: &w.work,
+            name: "origin",
+        };
+        let nap = |_: Duration| {};
+        let poll = Poll {
+            attempts: 1,
+            delay: Duration::ZERO,
+            sleep: &nap,
+        };
+        let request = UpdateRequest {
+            state: &state,
+            job: &id,
+            branch: &format!("athena/{JOB}"),
+            landing: &job,
+        };
+        let judge = judge(&w, &host);
+
+        // Control: a host that adds a file to the replay makes another tree. It is refused and not recorded.
+        let runner = UpdateRunner::new("behind").moving(|| {
+            w.host_rebase(&sibling, &job, Some(plain("extra.txt", "x\n")));
+        });
+        let client = GhClient::new(&runner, "example/project".into());
+        let error = update_open_pr(&request, &client, &remote, &judge, &poll).unwrap_err();
+        assert!(format!("{error:#}").contains("not the replay"), "{error:#}");
+        assert_eq!(
+            expected_fingerprint(&state, &id, &job, "verified").unwrap(),
+            "verified"
+        );
+        // Put the branch back at the landing commit for the real run.
+        w.work
+            .run([
+                "push",
+                "-q",
+                "--force",
+                "origin",
+                &format!("{job}:refs/heads/athena/{JOB}"),
+            ])
+            .unwrap();
+        std::fs::remove_file(mark_file(&state, &id)).unwrap();
+
+        let runner = UpdateRunner::new("behind").moving(|| w.host_rebase(&sibling, &job, None));
+        let client = GhClient::new(&runner, "example/project".into());
+        let moved = update_open_pr(&request, &client, &remote, &judge, &poll)
+            .unwrap()
+            .expect("the branch moved");
+        assert_eq!(moved.1, ["CHANGELOG.md", "sibling.txt"]);
+        let head = remote
+            .remote_head(&format!("athena/{JOB}"))
+            .unwrap()
+            .unwrap();
+        let recorded = expected_fingerprint(&state, &id, &job, "verified").unwrap();
+        assert_ne!(recorded, "verified");
+        assert_ne!(recorded, w.fingerprint(&job));
+        let content = GitContent {
+            git: &w.work,
+            rules_commit: &w.base,
+            remote: "origin",
+        };
+        assert_eq!(content.fingerprint_of(&head).unwrap(), recorded);
+        let mark = read_mark(&state, &id).unwrap();
+        assert_eq!(mark["updated"], head.as_str());
+    }
+}
+
 /// Jobs built on an earlier job's unmerged branch: the dependency is recorded when the later job lands, and
 /// the earlier pull requests its merge carries are closed.
 mod stacked {
