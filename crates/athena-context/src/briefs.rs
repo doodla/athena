@@ -3725,6 +3725,16 @@ mod tests {
     }
 
     #[test]
+    fn reader_brief_carries_the_system_facts_whole() {
+        let brief = reader_brief(&reader_inputs(&reading()));
+        assert!(brief.contains("## System facts\n"));
+        assert!(brief.contains(SYSTEM_FACTS.trim_end()));
+        assert!(
+            brief.contains("A detached worker does NOT survive a container reclaim or restart")
+        );
+    }
+
+    #[test]
     fn planner_and_critic_briefs_carry_the_system_facts_whole() {
         let planner = planner_brief(&planner_inputs(None));
         let critic = critic_brief(&critic_inputs());

@@ -6980,3 +6980,105 @@ should replace those estimates with its figures.
   a replay over the evidence snapshot (`Records::load_dir`: both jobs listed, no hold, pause or flag, plans
   neither refused), the new tests (which fail on the previous list order at the listing assertion, and pass), and
   the checks. Not run: a kill of the real machine.
+
+## D216 · An introspection that keeps a class its own contradictions doubt is asked once more, flagged, and left out of repeat counts until a label confirms it
+
+- **Status:** accepted and built. Files: `crates/athena-core/src/introspect.rs` (`weak_fit_contradictions`,
+  `weak_fit_pending`, `counted_introspections`, `counted_class_summaries`, `ask_again`, the re-ask in
+  `Athena::introspect`, the label read and the filter in `read_records`), `crates/athena-core/src/hestia.rs`
+  (`cause_key`), `crates/athena-core/src/status.rs` (`later_similar_task_line`) and `crates/athena-core/src/run/mod.rs`
+  (the producer brief's class summaries, one expression).
+- **Case:** Proposal 20261220-171034-1cbp (the steward's, priority high): six December introspections file an event
+  under an existing class while their own `contradictions` say the fit is weak: 20261220-171014-0nm0 (class
+  20261017-075355-rwrh, "so the fit is weak"), 20261220-092355-x3m7 ("so the match is uncertain"),
+  20261219-194301-mckt ("does not fit that class well"), 20261217-095525-v17n, 20261216-124824-ps8v and
+  20261214-205158-hn30. They count as cases of the class, so repeat counts rise on a class the model itself doubted.
+  The records were read from the request's copies of them, not from a count of the whole registry.
+- **Root cause:** `Athena::introspect` stored the first answer as it came. Nothing read the answer's own
+  `contradictions` against the class it chose, so a class kept against its own note counted as one more case in every
+  reader that counts a class's repeats from introspections.
+- **Decision:**
+  - After the first answer is recorded with `new_class` false, `weak_fit_contradictions` looks at the stored
+    contradictions. One counts when it holds a listed weak-fit wording (case-insensitive: "fit is weak", "fits weakly",
+    "weak fit", "poor fit", "fits poorly", "does not fit", "do not fit", "not a good fit", "match is uncertain", "fit is
+    uncertain") and names no registry class, or names the chosen one. One that names only other registry classes (by
+    full id, by the last segment of an id as a word, or by registry name as a whole phrase) is about them and is
+    skipped. If one counts, `ask_again` makes exactly one more `driver.invoke`, with the first prompt plus a `recheck`
+    key (the chosen class, the contradiction, an instruction to keep the class only if it fits). The instruction travels
+    as data in the user prompt; no prompt file changed. The call uses `seq` 1 so the real driver's scratch files stay
+    apart.
+  - The second answer goes through the same `apply_answer`, on a copy of the record taken before the first. Another
+    registry class or `new`: the copy is stored and not flagged. The same class: stored with `WEAK_FIT_FLAG`. A failed
+    call, the kill switch, no answer, an invalid or rejected answer: the first answer stands with `WEAK_FIT_FLAG` and
+    `REASK_FAILED_FLAG` and the introspection does not fail, because the first answer is already a valid record. The
+    second call's cost and tokens are added to the kept record's `evidence`. The flags are fixed strings; the reason
+    goes only to the screen, so no unredacted text enters a record.
+  - `weak_fit_pending(record, labels)` is true for a record with `WEAK_FIT_FLAG` unless the counting label for it
+    (`labeled::newest_labels`) is from a person or a stronger model and names the record's own class. An
+    evidence-derived label never confirms: `evidence_labels::derive` stamps every vote with the record's own class, so
+    one `athena score-jev --derive` run would clear almost every flag. A later judgement label naming another class
+    makes the record pending again. No label workflow is built; the existing `athena review` path finds a flagged
+    record, since `labeled::unreviewed` reads no flags.
+  - Where a pending record is left out: `cause_key` (repeat detection, Hestia's error review and backfill, and the
+    repeated-cause section of `athena status`); `read_records` (`Records.cases`: the proposal counts, the proposal
+    source check, and the earlier cases the model is shown and the earlier-case check, because the record field
+    `earlier_cases` means earlier events in the same class and a record whose class is in doubt must not carry the
+    inflated repeat forward); `later_similar_task_line`; and the producer brief's recurring failure classes. A pending
+    proposal source that a later label removes fails source validation with "not a recorded introspection", which is
+    accepted: the label says the record no longer supports that class's proposal. `read_records` reads
+    `records/class-labels` leniently (an unreadable file or one of another type is ignored), so a bad label file never
+    turns into a failed introspection or a failed proposal run.
+  - With no record carrying the flag, which holds for every stored record today, every reader gets the same input as
+    before (`counted_introspections` returns the slice borrowed).
+- **Not changed, with the reason:**
+  - The evidence-label votes (`retry_vote` and `recurrence_vote` in `evidence_labels.rs`): they count no class for any
+    repeat detector and carry the record's own class, so a flagged record changes at most whether an evidence label
+    exists for an earlier record and its prose. They feed Jev scoring, which is out of scope.
+  - The steward's own per-failure-class counts: `repeated_failures` groups jobs by class of work and reads no
+    introspection, and the steward model counts failure classes itself from raw copies of `records/introspections` and
+    `records/failure-classes`; no code computes a per-class count for it, so there is nothing to filter. A computed
+    section would be new steward prompt text, which the request puts out of scope. The flag text is inside each record
+    it reads. Follow-up proposed: a code-counted per-failure-class section for the steward built from
+    `counted_introspections`.
+  - Records under `records/`: the six December introspections keep their class; the change applies to introspections
+    filed from now on.
+- **Limits:** The weak fit is read from a fixed list of wordings in the stored text, so a weak fit worded otherwise
+  (the hn30 contradiction) is not caught. A registry name or an id suffix that is also an ordinary phrase can suppress
+  a re-ask but can never cause a flag. A model that ignores the re-check keeps the class and the record is flagged,
+  the cautious outcome. A flagged record stays out of counts until a person or a stronger model labels it, so a real
+  repeat can stay hidden until then; the flag is shown by `athena status <job>` and the record is still listed for
+  review. A wrong class label by a person confirms a record that does not fit.
+- **Alternatives:**
+  - (a) Add a `fit_confidence` field to the answer schema: changes the prompt and the schema, both out of scope, and
+    needs a record schema change.
+  - (b) Match a bare "weak" or "uncertain": re-asks on "the evidence is weak" and spends calls for nothing.
+  - (c) Loop until the model stops listing a weak fit: the request says once; a loop has no bound on cost.
+  - (d) Count any label as confirmation: an evidence label carries the unjudged class, so one derive run clears the
+    flag.
+  - (e) Re-ask inside `apply_answer`: it is a pure checker with no driver and many tests call it directly.
+- **Reversal cost:** Remove the guarded re-ask in `Athena::introspect` and the `weak_fit_pending` conditions; no record
+  or configuration changed, and a stored flag is an ordinary string in `flags`. No reading rule is added or changed:
+  expected share of past accepted readings newly refused, 0%.
+- **Provenance:** Proposal 20261220-171034-1cbp and the six introspections it cites. Read: `introspect.rs`
+  (`introspect`, `apply_answer`, `read_records`, `introspection_spec`), `hestia.rs` (`cause_key`, `repeated_causes`),
+  `labeled.rs` (`newest_labels`, `unreviewed`), `evidence_labels.rs` (`derive` and the votes), `status.rs`
+  (`later_similar_task_line`), `athena-data` `later_similar_task` and `Labeler::is_judgement`, `briefs.rs`
+  (`class_summaries`), `steward.rs` (`repeated_failures` and the source list). Ran: `cargo test -p athena-core
+  weak_fit` and the checks. Not run: a live introspection against a real model, so how often the second look moves a
+  class is not measured.
+
+## D217 · The reader brief carries the system facts, so readings stop assuming a detached run survives a container reclaim
+
+- **Status:** accepted and built. Files: `crates/athena-context/src/briefs/reader.rs` (`reader_brief` calls
+  `system_facts_section`) and a test in `crates/athena-context/src/briefs.rs`.
+- **Case:** Failure class untracked-long-run-killed-by-container-reclaim: 11 events in 10 jobs, among them
+  20261026-100656-h9wq, 20261214-225903-mtq2 and 20261108-164918-yakx.
+- **Root cause:** The planner and critic briefs carry `docs/system-facts.md`, including the fact on long runs and
+  container reclaim. The reader brief did not. The reader was not shown the long-run and container-reclaim fact, so it
+  wrote readings and criteria that assume a detached or time-limited run survives.
+- **Decision:** `reader_brief` adds the same `## System facts` section, by the same function, after the reference and
+  rules section. No refusal rule, no check function and no prompt file change.
+- **Reversal cost:** Remove the one call and the test. No record or configuration changed. Expected share of past
+  accepted readings newly refused: 0%.
+- **Provenance:** Read: `briefs.rs`, `briefs/planner.rs`, `briefs/reader.rs`. Ran: `cargo test -p athena-context`.
+  Not measured: how far the reader's readings change with the fact shown.

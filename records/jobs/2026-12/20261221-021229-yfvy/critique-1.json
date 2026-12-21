@@ -1,0 +1,69 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021229-yfvy",
+  "round": 1,
+  "at": "2026-12-21T07:06:52.890126854Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Any class label confirms a flagged record, including evidence-derived labels that never judge class fit, so the flag can be cleared without anyone checking the fit.",
+      "evidence": "`derive` builds every vote with `class` set to the introspection's own `failure_class` (evidence_labels.rs:377, 387-389, 422). `retry_vote` (156) fires when any retry lands. `findings_vote` (312) checks only cause-word overlap. Neither checks whether the class fits. `newest_labels` (labeled.rs:174) returns an evidence label when no person's label exists. Under the plan's rule, one `athena score-jev --derive` run would 'confirm' almost every flagged record with its own class and return it to repeat counts. That undoes the change for exactly the records the request is about. Fix: Count a label as confirmation only when `labeled_by.is_judgement()` (a person or a stronger model) and its `class` equals the record's class. Add a criterion 3 case where an evidence label naming the same class keeps the record excluded. Record this rule in D216.",
+      "location": "Plan Decision 4 / Step 1 `weak_fit_pending`; crates/athena-core/src/evidence_labels.rs:372-427",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The plan does not cover or list the steward's per-class counts, which the request and the reading name explicitly.",
+      "evidence": "The steward's workspace is a raw copy of `records/introspections` and `records/failure-classes` (SOURCES, `GitView::workspace`). The only count Athena computes for it is `repeated_failures`, grouped by class of work, not by failure class. The steward model therefore counts failure classes itself from the raw JSON, with no instruction to skip flagged records. The plan treats proposals.rs:273 and `read_records` as 'the per-class counts the steward reads', but the steward reads neither. steward.rs is not in the dependents list. Fix: Add steward.rs to the dependents. Either give the steward a code-computed per-failure-class count, under 'Counted by Athena', that leaves out unconfirmed weak-fit records (a code change, not a prompt-file change), with a test that a flagged record is not counted, or state in the plan, D216 and the change description that the steward's own counts are a remaining path, and why.",
+      "location": "Plan Dependents list; crates/athena-core/src/steward.rs:174-208, 253-271, 1060-1076, 1376-1387, 1495-1502",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Soundness: the phrase matcher fires on contradictions about a rejected alternative class, not the chosen one, so correct records get flagged and real repeats are undercounted.",
+      "evidence": "In the plan's own December evidence, 'does not fit' appears in v17n ('that class does not fit'), ps8v ('so it does not fit this planning-stage event') and mckt. Each time it describes a class the model rejected (all three have new_class true). A record that keeps class Y while noting 'The registry class Z does not fit because ...' would be re-asked. If the model keeps Y, the record is flagged and left out of repeat detection. That is the opposite harm: a real repeat is hidden. No planned test covers this input. Fix: Require that a matching contradiction does not name only a different registry class id. That is, it names the chosen class id or name, or names no class id at all (x3m7's 'The assigned class ... so the match is uncertain' still matches). Add a test where a contradiction says 'The registry class <other id> does not fit' while the chosen class is kept: exactly one call and no flag.",
+      "location": "Plan Decision 1 (`weak_fit_contradictions`) and the Criterion 2 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The second call's cost and tokens are lost when the second answer is adopted.",
+      "evidence": "Step 3 takes `base = record.clone()` before applying the first answer, which is after `record.evidence` is set at introspect.rs:1802. Step 4 adds the second call's cost to `record.evidence` and then runs `record = trial`. `trial` comes from `base` and carries only the first call's evidence, so the added cost disappears whenever the second answer is stored. Fix: Add the second call's cost and tokens after choosing which record to keep, or add them to `trial.evidence` as well. Assert in the criterion 1 and 2 tests that the stored `evidence.cost_usd` is the sum of both fake calls.",
+      "location": "Plan Steps 3-4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The reason for leaving the producer-brief class counts unfixed is wrong: the filter can be applied on the core side.",
+      "evidence": "`class_summaries(&records.introspections, &records.classes)` is called from athena-core (run/mod.rs:1340), which can see `weak_fit_pending` and `records.class_labels`. Filtering that slice before the call requires no change to athena-context and no move of the constant. Fix: Filter `records.introspections` with `!weak_fit_pending(..)` at run/mod.rs:1340 and add run/mod.rs to the files, or keep it out of scope but drop the 'crate cannot see core' reason.",
+      "location": "Plan Decision 4 (rejected option), Risks, Dependents entry for briefs.rs; crates/athena-core/src/run/mod.rs:1340",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`read_records` gains a new failure: a malformed or wrong-type class-label file would now fail every introspection, proposal run and backtest.",
+      "evidence": "`introspect` calls `read_records(&root)?` at line 1742. If the new `class-labels` loop bails the way labeled.rs:80-84 does, a bad label file turns into a failed introspection and failed proposal generation, where today these ignore class labels. The backtest's error tests (athena-cli/tests/backtest.rs:893, 903) exercise `read_records` errors. Fix: Either skip unparseable class-label files with a logged line, or state the new error path and list `cargo test -p athena-cli --test backtest` against it in the dependents.",
+      "location": "Plan Step 2; crates/athena-core/src/introspect.rs:1742",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The exclusion is not monotonic: a later label naming another class re-excludes a record that a pending proposal already cites.",
+      "evidence": "Proposal validation requires each source to be in `records.cases`. A flagged record confirmed by a label can later get a newer label naming a different class. It then drops out of `cases`, and a pending proposal citing it fails with 'source ... is not a recorded introspection'. Fix: Name this case in the dependents and either accept it with a reason or test that validating a pending proposal over such a record gives the expected result.",
+      "location": "Plan Decision 4; crates/athena-core/src/proposals.rs:185-196",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Both invocations use `seq: 0` and the same scratch directory.",
+      "evidence": "`introspection_spec` hard-codes `seq: 0` and reuses `scratch`. The second call must also run before `remove_dir_all(&scratch)` at line 1836, and `prompt` is moved into the first spec at 1796, so it must be cloned first. Fix: Clone the prompt before building the first spec, make the re-ask before line 1836, and say so in Step 3.",
+      "location": "introspect.rs:2080, 2095; Plan Step 3",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. It puts the re-ask where the fault starts, in `Athena::introspect` (introspect.rs:1799-1835), and adds one guarded call there. It filters through `cause_key` (hestia.rs:811), which is the single reader for `repeated_causes`, `try_error_review` (3080), the backfill and `athena status` (status.rs:1303). The seams it names exist: the public `driver` field (lib.rs:236), `FakeAgentDriver::new` (fake.rs:60), `athena_with_outcome` (introspect.rs:2304) and the hestia test helpers (hestia.rs:3564, 3905-3969). The demonstrations would fail without the change. Three design problems remain. (1) \"Until a label confirms it\" accepts any newest class label. Evidence-derived labels (`evidence_labels::derive`) always vote the introspection's own class and never judge class fit, so one `score-jev --derive` run would clear the flag without anyone checking the fit. (2) The request names the steward's per-class counts. The steward reads raw `records/introspections` in its workspace (steward.rs:188-191, 260-271), and the only count Athena gives it is grouped by class of work (steward.rs:1060, 1499). The plan does not cover or list this reader. (3) The phrase matcher counts any \"does not fit\" sentence. The plan's own December evidence shows that phrase mostly describes a rejected alternative class (v17n, ps8v, mckt). So a record that correctly rejected class Z and kept Y would be flagged and dropped from repeat counts. There are also smaller issues: the second call's cost is lost when the trial record is adopted, the reason for skipping `class_summaries` is wrong, and `read_records` gains a new way to fail."
+}
