@@ -114,3 +114,34 @@ fn status_prints_the_improvement_cycle_line_for_both_outcomes() {
         "improvement cycle: shown"
     );
 }
+
+#[test]
+fn status_prints_the_later_similar_task_line_from_the_view() {
+    use athena_core::status::later_similar_task_line;
+
+    let fx = Fixture::new();
+    let athena = fx.athena(Scenario::default().script());
+    let mut view = athena.status().unwrap();
+    let find = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("later similar task:"))
+            .unwrap_or_else(|| panic!("no later similar task line in:\n{text}"))
+            .to_string()
+    };
+
+    // No records: no accepted proposal, so the real status shows nothing.
+    let line = find(&athena_cli::display::status(&view));
+    assert_eq!(line, view.later_similar_task);
+    assert_eq!(line, "later similar task: not shown");
+    assert_eq!(
+        line,
+        later_similar_task_line(&athena_core::store::Records::default())
+    );
+
+    // The printed line follows the field, whatever it holds.
+    view.later_similar_task = "later similar task: prevented".into();
+    assert_eq!(
+        find(&athena_cli::display::status(&view)),
+        view.later_similar_task
+    );
+}

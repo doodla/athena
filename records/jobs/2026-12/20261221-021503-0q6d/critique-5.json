@@ -1,0 +1,20 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021503-0q6d",
+  "round": 5,
+  "at": "2026-12-21T03:07:20.233971623Z",
+  "invocation_seq": 12,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "GitHub's REST update-branch call may ignore `update_method=rebase` and do a merge update. Every production update would then be refused, and the PR branch would be left rewritten with an unrecorded head that the guard refuses until someone runs `athena retry`.",
+      "evidence": "I recall, from outside the repository and without checking, that GitHub's REST `PUT /pulls/{n}/update-branch` documents only `expected_head_sha` as a body field, and that the rebase choice is offered through the GraphQL `updatePullRequestBranch(updateMethod: REBASE)` mutation. The client cannot use GraphQL: the agent policy denies graphql (crates/athena-agent/src/policy.rs:881-883), and gh/tests.rs `the_client_runs_only_gh_api_with_rest_paths` pins REST paths. Nothing in the repository mentions update-branch, so this cannot be checked from the code. If the field is ignored, the host makes a merge commit. made() then says rebased=false (exit 11), the head is never recorded, and pending is kept, so exit (5) refuses again on every later run. The guard at landing.rs:229 refuses the new head forever. The PR is then stuck until `athena retry`, and the request's goal is not met in production even though every test passes. Fix: In D216 and the CHANGELOG, state that a host merge-update leaves the branch holding an unrecorded head that needs `athena retry`. Make the refusal note say that too, for exit (11)'s merge-commit case. Also consider accepting a two-parent head whose first parent is the old head, whose second parent is the default-branch tip the replay used, and whose tree equals the replay tree. The squash result would be the same tree, so the step would work whatever update method the host uses. Pin what check_pr_head and classify_pre_merge do with such a head in the real-git tests. Treat Host question 1 as a rollout prerequisite, not only an open question.",
+      "location": "Decision 2 exits (9)-(11); Step 1 `update_branch`; Risk 4; Host open question 1",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 5 resolves both round-4 findings. For finding 1 (major), I read drain.rs:2360-2375, 3819 and 4001-4023. wave_from is set to jobs.len() just before each wave and after the between sweep. So the between sweep before B's wave sees wave_from 0 and skips A, and the between sweep before C's wave sees wave_from 1 and sweeps A. Test (A) now pins `[land a, update a, land_once a, land a]` with the between sweep doing the update. Test (A1) pins the two-item shape, where the end sweep does the update and the full wait. Both keep the QueueEmpty, held-line and display assertions. The doc at drain.rs:362-366 confirms that a hold at dispatch stops nothing and leaves the job queued. For finding 2 (minor), A3 now asserts its exact list, which matches the fresh rule and decision 11 (e). The helpers the tests rely on exist in tests/drain.rs: disk_fixture 3395, position 3408, set_free 3907, SweepLander 12827, how_and_job 12865 and landable 12945. The earlier blockers and majors from rounds 2-4 (the D10 gate, the early head, dependents, the pr-head reader and the one-look landing after an update) remain addressed in unchanged form. I have one new finding. It concerns whether GitHub's REST update-branch call honours `update_method=rebase`. The repository holds no evidence for that call, so I report it as minor. If the host does a merge update instead, every update is refused in production and leaves the branch rewritten. The plan should name that outcome and how to recover from it."
+}

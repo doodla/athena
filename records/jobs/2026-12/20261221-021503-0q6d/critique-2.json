@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021503-0q6d",
+  "round": 2,
+  "at": "2026-12-21T02:41:29.989976658Z",
+  "invocation_seq": 6,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "blocker",
+      "summary": "With the fingerprint check as designed, the update almost never succeeds in this repository. In the recorded shape (main moved ahead by another job's landing) the preview refuses, so the request's goal is not met.",
+      "evidence": "attrs.rs:135-138: the fingerprint covers 'everything except records/ and owner paths'. .gitattributes:4: the only excluded path is /CLAUDE.md. System facts and D119: records live on athena/records, not main. Every main commit listed in HISTORY.txt (for example bc8f41ecc, 8da1f55f7, 5f5c07327, 1dd72607e) changes governed files such as crates/ and docs/. D198 (decisions.md:5997-6009) records that sibling landings on disjoint files still change the fingerprint. D207 (decisions.md:6457-6459, 6481) names the failure class 'main behind base' and says a behind PR stays 'listed again until another landing moves the base', which is a governed move. So decision 2 exit (8), 'fingerprint != verified gives Err, no PUT', is the outcome for essentially every real behind PR. The plan's own Risk 2 admits 'most behind PRs in a busy drain ... stay unmerged with a note'. That is today's behaviour with a different note text, so the root cause (no sweep can merge such a PR) is not fixed. Fix: Pick a design that updates the branch and also re-establishes verification on the new tip. One option is to route a governed move to D198's carry-and-reverify path: Steps::stale_changes and Athena::stale_seed exist, and drain.rs is a deliverable. Another is an explicit, recorded amendment of D10 for PR landings: after the host update, re-run the checks and the verifier on the updated head and record its fingerprint as the verified one before merging. If the planner judges either option outside one producer run, get the user's answer to Open question 1 before planning further, and state plainly that criterion 1 cannot be met on the recorded shape under the current design.",
+      "location": "Approach ('Honest limit'); Decision 1 (preview and fingerprint check); Decision 2 exit (8); Open question 1",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The criterion-1 test shows 'updated and landed' only because the fake lander answers the update. On the shape it claims to record, the production judge would refuse.",
+      "evidence": "In the plan's criterion-1 test, SweepLander.update clears the behind flag and the next land_once lands. The call path PrLander::update -> Athena::update_pr -> update_open_pr -> GitUpdateJudge never runs in the drain (Risk 5 admits update_pr is not run end to end). The test never models what moved main. The recorded shape has main moved by a sibling landing (D207 Provenance, decisions.md:6481), and there the real preview returns a fingerprint mismatch (see the blocker). So the test passes on code that would give 'not landed: ... could not be updated' for the real recorded shape. The decisive outcome is shown only through a double. Fix: Once the design is fixed, demonstrate criterion 1 with the main move modelled as recorded: a sibling job's governed landing on main. Use a real-git test that runs the real judge and update-and-land path, or the chosen re-verify path, and asserts the job lands. Do not rely only on a fake that answers Moved. Keep the drain-level test for the end-sweep phase and the disk-hold assertions.",
+      "location": "Demonstrations, criterion 1 (SweepLander update override); Decision 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The refusal note will read 'landing it failed: the pull request's branch could not be updated: <why>'. Under the current design this will be the common outcome, so its wording matters to operators.",
+      "evidence": "sweep_unmerged takes the text after the first ': ' of the job line (drain.rs:2448-2451) and wraps it as 'landing it failed: {why}' (drain.rs:2473-2476). Under the current design, nearly every sweep landing of a behind PR produces this note, saying to re-verify with athena retry. Fix: If the D10-limited design is kept, make the note say plainly that the job needs `athena retry <job>` because main gained governed code. Assert that wording in the criterion-2 test.",
+      "location": "Decision 3 exit (3); sweep_unmerged note (drain.rs:2447-2451, 2473-2476)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. The plan resolves all five earlier findings. (1) The D10 blocker is answered by a fingerprint check at three points: a preview before the PUT, a judgement of the head after it, and the land_pr guard. (2) The criterion-1 assertion is now Stop::QueueEmpty, which matches drain.rs:362-366. (3) Exit (3) and table row (e) close the early-head case. (4) external_calls.rs and run_pin_tests.rs are now in the dependents list. (5) and (6) are answered too. The names the plan uses exist: Drain::land at drain.rs:2239, recheck_after_rebase at 2189, sweep_unmerged at 2355, SweepLander at 12827, Rebasing at 11118, Stub at 41, set_free and simulated_free, and plan_rebase at landing.rs:666. The order of steps inside Drain::land is right. The new design has a soundness problem, though. fingerprint() covers everything except records/ and owner paths (attrs.rs:135-138). In this repository the only owner path is /CLAUDE.md (.gitattributes:4), and records live on athena/records. So main moves only by governed commits: every commit listed in HISTORY.txt touches governed files. The preview will therefore refuse almost every real case where a PR is behind its base, including the recorded failure: main moved ahead by another job's landing (D207, decisions.md:6457-6459, 6481). The goal, green verified PRs merging when main has moved ahead, would not be met in practice. Criterion 1 passes only because the SweepLander fake answers the update without the fingerprint check. The plan asks the user about this scope but still claims criterion 1. The plan needs either a design that re-establishes verification on the new tip (for example the D198 carry-and-reverify path, reachable from drain.rs, which is a deliverable) or the user's answer before it is written. Verdict: revise."
+}
