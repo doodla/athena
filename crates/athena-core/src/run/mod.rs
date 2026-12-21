@@ -1256,6 +1256,9 @@ impl Athena {
             } else {
                 None
             };
+        // The jobs the request names by id carry their recorded deliverables, out-of-scope items and changed
+        // files into the producer brief. The retried job is carried too: the retry blocks print findings only.
+        let cited_jobs = crate::reading::referenced_jobs(records, request_text, None, &redactor)?;
 
         // Every role reads the request from `job`: a structural pass carries the fresh numbers, not the ones it
         // was queued with. The stored request is unchanged.
@@ -1337,6 +1340,7 @@ impl Athena {
                     findings,
                 }),
                 failure_classes: crate::introspect::counted_class_summaries(records),
+                cited_jobs,
             },
             Some(&evidence_stored),
         );

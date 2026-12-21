@@ -528,8 +528,9 @@ pub fn continued_jobs<'a>(
 /// The jobs a request names by full id, other than `skip` (the retried job): each one's request and
 /// final findings, redacted. Ids that match no job (or a job without a request) are ignored. At most
 /// [`MAX_REFERENCED_JOBS`] are carried; jobs the request says it follows up come first so the cap never
-/// drops one. Carrying a job only shows it to the reader: [`continued_jobs`] decides which of them the
-/// reading must account for.
+/// drops one. The reader sees each carried job, and [`continued_jobs`] decides which of them the reading
+/// must account for. The producer brief also gets each carried job's recorded deliverables, out-of-scope
+/// items and changed files; `dispatch` passes no `skip`, so a retried job is carried there too.
 pub fn referenced_jobs(
     records: &Records,
     request: &str,
