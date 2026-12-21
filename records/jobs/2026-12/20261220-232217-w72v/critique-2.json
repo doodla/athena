@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261220-232217-w72v",
+  "round": 2,
+  "at": "2026-12-20T23:42:10.676046206Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The ruled-out list does not mention the drain-wide job limit and budget, although the reading names 'the drain's ordering or wave limits' as a candidate cause",
+      "evidence": "In `prepare`, items are not read when `st.started < self.limits.max_jobs && st.budget.fits(reserve)` fails (drain.rs:2937-2945). `attempts` ends an item with `RunStep::JobLimit`/`Budget` → `ItemEnd::JobLimit`/`Budget` (drain.rs:2538-2539). Decision 1 (f) covers only `Plan::build_improving` reordering and demotion. Fix: Add a ruled-out item (l) to D215 for the job limit and budget stops. Say that they end the run with a stop reason the report prints, so the Host question's 'stop reason' tells them apart from the hold. Cite drain.rs:2937-2945 and 2538-2539.",
+      "location": "Decision 1 (f) 'order and caps' / Open question 1",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "D215 should name the in-memory carry exemption. A stale job carried in the loop skips the hold once, and a restart loses that exemption.",
+      "evidence": "`carrying` is set when a stale verified job is carried (drain.rs:2587-2588), and `!std::mem::take(&mut carrying)` skips `held_reason` once (2517). This lives only in memory. If the drain is killed during the carried retry, the restarted drain asks `held` with no exemption. That plausibly matches the reported 'merge-sweep retry' (a stale carry), and the Limit kind is still not exempted after this fix. Fix: Say in D215 that a carried retry skipped the hold in the run that made it, and that after a restart the fix restores this only for Waiting holds. A carried retry interrupted on a Limit line is still closed, as Decision 2 intends.",
+      "location": "Decision 1 / D215 text; drain.rs:2498-2500, 2517",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The scripted lander answers [no for the sweep's look at A, yes for R] could be consumed in a different order, by a Between sweep or the free landing retry",
+      "evidence": "`ScriptedLander::land` pops answers in call order (tests/drain.rs:11710). `sweep_unmerged(Sweep::Between)` can look at listed jobs again between waves (drain.rs:2346-2361). A landing that is not landed gets a second, free look (tests/drain.rs:11831: 'A and C asked twice each'). Fix: Key the answers by job, for example a map from job id to answers, or reuse `SweepLander::script(&job, ...)` from tests/drain.rs:12789-12802, rather than a global queue. That way the sweep's look at A and R's landing cannot swap answers.",
+      "location": "Demonstration 3, replay 1 lander script",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the plan against the snapshot using Read and Grep only; I ran nothing. Both round-1 majors are resolved. (1) D215's list of ruled-out causes now covers the line pause, the set-aside rule, the user hold, plan refusals, the line flag and the plan order, each with file:line evidence. The three causes that code alone cannot settle (pause file, hold record, plan refusal) are named, along with the host fact that tells them apart. Each replay test asserts that none of them applies in its fixture. (2) The merge-sweep shape is now argued from code, and the code bears it out. `sweep_unmerged` (drain.rs:2341-2469) only lands verified jobs or re-runs blocked ones. A blocked job stays Blocked because the outcome takes precedence over dispatch (store.rs:153-158). `landable_from` excludes dispatched jobs (steward.rs:562-586). So a Dispatched job must be a retry made through `queue_retry`, which is what replay 1 builds. Both round-1 minors are also answered. The code supports the fix's mechanics: `RealSteps::held` (drain.rs:5455) is the only caller of `line_holds` outside its own unit tests (drain.rs:5460). `Drain::prepare` (2896) and `held_reason` (2641) both go through it. `leftover_row_outcome` returns Retry exactly when `interrupted_work` lists the job (steward.rs:688-727). The Waiting arm holds every job asked (scope_guard.rs:1383-1387), and `LineHold::on_hold` is available for the user-hold guard (scope_guard.rs:1409). The existing tests that assert holds (tests/drain.rs:11978, 12758, 12799) use queued or verified-and-closed jobs, never Dispatched ones, so the filter does not touch them. The `interrupt` helper (tests/drain.rs:6937) and `killing_producer` (6923) exist as the plan describes. The plan is honest that the diagnosis comes from code and the brief, not from records. It builds a real skip path, and its open questions name the one host fact that would confirm or refute the cause. I found only minor gaps, listed below; none blocks the plan."
+}

@@ -1,0 +1,159 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261220-232217-w72v",
+  "base_commit": "7bb3d498c82fde838232ef964157412321cfd7e6",
+  "base_fingerprint": "sha256:fe3b537a8535190c5064e8f64f81af73376d5da3945845e6b7837992252bdbce",
+  "previous_job": "20261220-184517-ztc8",
+  "candidate_commit": "ed6b0c7b95bb7a6237a0951d9665f87d68917c84",
+  "candidate_tree": "5c1ebf28808b7343c1bbba7678ffc4c4642c05cd",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 613204
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 447514
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 526345
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 615688
+    },
+    {
+      "path": "docs/design/restart-tolerance.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 19355
+    }
+  ],
+  "fingerprint": "sha256:7480a98132438fa63c774ad03d1225ef57af85384879aef0da20ab23dbd729d8",
+  "violations": [],
+  "producer_report": {
+    "summary": "Root cause: the drain's `RealSteps::queue` built its work list as approved work, then every queued request, then every interrupted job. The plan reads a place in that list as the item's age, so it breaks ties of priority and rung, and fills the urgent (3) and high (10) caps, by place. A job cut short by a restart therefore always stood behind every queued request of its tier, however much newer. The drain re-plans after each dispatch, so with new requests arriving it was never reached.\n\nI read the real records in the evidence snapshot. Jobs 20261219-085152-gm3f and 20261219-220436-8t5d are retries on the cli channel, dispatched at 2026-12-20T02:40Z and 14:23Z with no outcome. No request names either, so the first candidate's closed-retry cause does not apply. Their lines hold nothing back: gm3f has one failed attempt, and 8t5d has two rejected attempts, a rung that holds only a fresh request. No pause applies, and both are listed by `interrupted_work`. The dispatch times show the drain taking seven queued requests received after gm3f's and three after 8t5d's, and neither job.\n\nFix, in `RealSteps::queue` only: the queued and interrupted jobs are sorted together by request received time, then job id; approved work stays first. Nothing else changed: the plan, tiers and caps, holds, limits, `interrupted_work`, `retries_by_job` and retry counting. The rejected candidate's changes were reverted.\n\nD215 records the diagnosis, the CHANGELOG has the entry, and restart-tolerance.md has a new section 10. The tests are in `mod resume_order`: one replay per job shape, plus a live-process test (job lock held, then a live registry process). With the sort made a no-op, all three fail at the listing order; with it restored they pass.\n\nThe cause is read from the records, code and a replay with a killed fake producer, not from a kill run. After this change a drain also reaches the 40 older interrupted jobs first, within their tier; D215 says so.",
+    "files": [
+      "crates/athena-cli/src/drain.rs",
+      "crates/athena-cli/tests/drain.rs",
+      "docs/decisions.md",
+      "CHANGELOG.md",
+      "docs/design/restart-tolerance.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "clean after the last edit"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "no warnings"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed (boundary scan)"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain",
+        "result": "pass",
+        "note": "277 passed in 580 s, including the three new resume_order tests"
+      },
+      {
+        "command": "cargo test -p athena-cli --lib",
+        "result": "pass",
+        "note": "183 passed, including the decision-log and decision-links checks"
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain resume_order (with the sort in RealSteps::queue made a no-op)",
+        "result": "pass",
+        "note": "all three resume_order tests failed at the listing-order assertion; they pass with the sort restored"
+      },
+      {
+        "command": "cargo test --locked (whole workspace)",
+        "result": "not-run",
+        "note": "two attempts were stopped at the tool time limits (10 minute background, 20 minute foreground) and did not finish. Left to Athena's checks; the crates touched were run above."
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A diagnosis is appended to docs/decisions.md as a new entry (no existing entry edited) with a Provenance bullet. It cites, for each of jobs 20261219-085152-gm3f and 20261219-220436-8t5d, the recorded facts (dispatch time, channel, state, line holds or limits, liveness) and names the single step that skipped it after the restart. It states whether it was read from records or from code. Check with git diff on docs/decisions.md.",
+        "status": "met",
+        "evidence": "git diff docs/decisions.md is additions only: D215 follows D214. It gives, per job, the request text and receipt time, channel cli, dispatch time (2026-12-20T02:40:38Z and 2026-12-20T14:23:51Z), no outcome, the line (attempts, hold rung, signals T1 to T5) and liveness. It names the one step, `RealSteps::queue` in crates/athena-cli/src/drain.rs, which appended interrupted jobs after all queued requests while the plan reads the place as age. It says it was read from the two jobs' records (evidence snapshot), code and a replay with a killed fake producer, not from a kill run, lists the steps ruled out, and ends with a Provenance bullet. The `decisions::tests` log checks pass."
+      },
+      {
+        "criterion": "The non-test diff is confined to the step the diagnosis names, in crates/athena-core/src/steward.rs and/or crates/athena-cli/src/drain.rs. It does not change crates/athena-core/src/reading/retry.rs (retries_by_job), crates/athena-core/src/reading.rs, or how closing or stale retries are counted, unless the diagnosis entry names that as the cause and CHANGELOG.md says so. Check with git diff.",
+        "status": "met",
+        "evidence": "git diff --stat lists CHANGELOG.md, crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs, docs/decisions.md and docs/design/restart-tolerance.md. The only non-test code hunk is in `RealSteps::queue` (drain.rs): `let approved = items.len();` and a sort of `items[approved..]` by (request.received_at, job id), plus a module-note bullet. steward.rs, reading.rs and reading/retry.rs are untouched; the rejected candidate's changes to them were reverted to the base."
+      },
+      {
+        "criterion": "New tests in crates/athena-cli/tests/drain.rs (and/or unit tests in crates/athena-core/src/steward.rs) rebuild the recorded state of each reported job (one for the merge-sweep retry, one for the later-similar-task retry, including the line holds or limits that applied), run the drain's listing or queue path, and assert each job is listed and run once after a simulated restart. Run `cargo test`; they pass on the final tree.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the whole `cargo test`. Targeted: `cargo test -p athena-cli --test drain resume_order` passes 3 of 3, and the whole drain test file passed 277 of 277. `a_merge_sweep_retry_a_restart_cut_short_is_resumed_once_before_newer_requests` builds a failed job, its retry cut short by a killed producer, and newer cli requests; `a_later_similar_task_retry_a_restart_cut_short_is_resumed_once_before_newer_requests` builds two rejected attempts, a fresh same-words request, a retry cut after its code was written, and newer requests. Each asserts the recorded state (dispatched, no outcome, cli, `try again on <job>`, no retry names it), the line (one failed attempt; two rejected attempts with `HoldKind::RetryOwed` on the fresh request and none on the retry, the line flagged), `steps.paused/held/set_aside` empty, a complete plan entry, then `steps.queue()` order, a drain with room for one job (item is the interrupted job, one retry made, one landing, newer requests passed over) and a second drain."
+      },
+      {
+        "criterion": "Each replay test fails on the base commit and passes with the fix. Check with `cargo test` on the final tree, and read the test assertions to confirm they assert the old outcome (job left interrupted) is gone.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded run. I ran both replay tests (and the live-process test) with the sort in `RealSteps::queue` made a no-op: all three failed at the listing assertion (`left: [newer, newer, interrupted]`, `right: [interrupted, newer, newer]`); with the sort they pass. After the drain the tests assert the interrupted job is the item run, `retries_of(records, job)` is exactly the one new job, `ui.passed_over(job)` is None and the newer requests were not started."
+      },
+      {
+        "criterion": "A test shows a job whose process is still running (worked_on true) is never listed, and a job that the drain already resumed is not resumed a second time. Run `cargo test`.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the whole `cargo test`. `a_job_a_live_process_works_on_is_never_listed_or_resumed_whatever_its_age` holds the real job lock (`try_lock_job`) and then a live registry entry (a sleeping child in its own group): `worked_on` is true, `listed(&steps)` omits the job, a one-job drain runs the oldest newer request and makes no retry of it, and once the process is gone it is listed first. Both replay tests then restart again: the resumed job is not listed and a drain makes no second retry (`retries_of(...).len() == 1`). Passed in the 277-test drain run."
+      },
+      {
+        "criterion": "`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass on the final tree (recorded Athena checks on the same tree count, D115).",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean), `cargo test -p xtask --test policy` (22 passed), `cargo test -p athena-cli --test mirrors` (4 passed), `cargo test -p athena-cli --test drain` (277 passed) and `cargo test -p athena-cli --lib` (183 passed). The whole-workspace `cargo test --locked` did not finish inside the tool time limits here."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry naming the cause found, the fix, and that jobs 20261219-085152-gm3f and 20261219-220436-8t5d are the reported cases. docs/design/restart-tolerance.md, if edited, appends its text after the last existing bullet and states which rows are built and that the cause was read from records, code or a kill run.",
+        "status": "met",
+        "evidence": "git diff CHANGELOG.md adds one entry at the top of `### Fixed` under Unreleased: the cause (`RealSteps::queue` listed interrupted jobs after all queued requests; the plan reads place as age), the fix (sort by `received_at`, then job id; approved work first), both job ids as the reported cases, the limits (40 older interrupted jobs go first; tier caps still decide) and the tests. git diff docs/design/restart-tolerance.md appends `## 10` after the last bullet ('Temporal figures are recall...'): row 3's queue order built, rows 8, 9, 10b, 11 and relaunch not built, cause read from records, code and a test replay with no kill run."
+      },
+      {
+        "criterion": "No governance file (athena.toml, defaults.toml, .github/workflows, prompts) and nothing under records/ is changed. Check with git diff --stat.",
+        "status": "met",
+        "evidence": "git diff --stat shows only CHANGELOG.md, crates/athena-cli/src/drain.rs, crates/athena-cli/tests/drain.rs, docs/decisions.md and docs/design/restart-tolerance.md. The working copy has no records/ and no governance file changed."
+      }
+    ],
+    "open_issues": [
+      "The whole-workspace `cargo test --locked` was not completed in this run (it exceeds the tool time limits); crates touched were run (athena-cli drain 277 tests, athena-cli lib 183, xtask policy 22, mirrors 4). Athena's own run decides.",
+      "Consequence to be aware of: the snapshot lists 40 other interrupted jobs older than both reported ones (requests from 27 October on). Ordering by request age puts them ahead of the two, so a drain now takes them first as far as its job limit and budget go; `athena close <job>` retires one that is not wanted. D215 and the CHANGELOG say this. Whether the two reported jobs are reached in a given drain also depends on their tier: both are urgent by their readings and only three jobs hold the urgent tier.",
+      "The cause is read from the records, code and a test replay, not from a kill run or the drain's printed plan lines, which the records do not hold; D215, the CHANGELOG, the drain.rs note and restart-tolerance.md say so.",
+      "The plan listed crates/athena-core/src/reading/retry.rs and docs/decision-links.toml as possible deliverables; neither changed (see unchanged_planned_files)."
+    ],
+    "mistakes": [
+      "I first planned a fix from the earlier plan (a hold exemption) before reading the records; the records, which were in the evidence snapshot, ruled it out (no hold applies to either line), and I discarded that approach and the rejected candidate's changes.",
+      "I started two whole-workspace `cargo test --locked` runs that hit tool time limits and did not complete; I relied on the crate-level runs instead."
+    ],
+    "learnings": [
+      "The evidence snapshot did hold the two jobs' records (the plan assumed it did not), and `Records::load_dir(<snapshot dir>)` loads them so `interrupted_work`, `request_records`, `group_lines` and `Plan::build_improving` can be replayed over the real data in a throwaway unit test.",
+      "Both reported jobs are retries (`try again on <job>`) with an urgent priority from their readings' urgent_reason; their lines carry no hold, pause or flag (gm3f: one failed attempt, signals none; 8t5d: two rejected attempts, retry-owed rung which does not hold retries, T1 and T4 flag only).",
+      "`RealSteps::queue` listed approved, queued, then interrupted work, and `Plan::build_with`/`build_capped` use list position as age for ties and for filling the urgent (3) and high (10) caps, so interrupted jobs always trail queued requests of their tier.",
+      "The snapshot lists 42 interrupted jobs (40 older than the two, requests from 27 October), so after the fix a drain takes those older ones first within their tier.",
+      "Dispatch times on 20 December show the queue taking requests received after gm3f's (seven) and after 8t5d's (three) while both stayed dispatched; q3mb and ztc8 were dispatched within a minute of their requests and are not from the queue.",
+      "The Bash tool here refuses redirection to paths outside the working copy and refuses `head`, `tail`, `grep` and command substitution; `git show HEAD:<file> > <file>` works to restore a file to base. A background cargo run is stopped after 10 minutes and its output file is outside the readable area."
+    ],
+    "desires": [
+      "A way to read the background test output, or a longer foreground limit: the whole-workspace `cargo test --locked` takes more than 20 minutes here, so I could not complete it.",
+      "The drain's own printed plan lines and the queue's tiers for 20 December: the records do not hold them, so the exact place of each job in each plan could not be reproduced."
+    ]
+  }
+}
