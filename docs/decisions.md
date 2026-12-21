@@ -7095,3 +7095,28 @@ should replace those estimates with its figures.
 - **Provenance:** Request 20261221-100029-2efj, a retry of 20261220-092414-8g1f. Read: `briefs.rs`, `briefs/reader.rs`,
   `docs/system-facts.md`, D213. Ran: `cargo test -p athena-context the_reader_brief_carries_the_system_facts_whole`
   and the checks. Not measured: the effect on readings, and how often a reclaim kills a run.
+
+## D218 · The producer brief carries guidance on tests that touch shared process or machine state; the cause of new-test-shares-global-state-order-dependent-fails-in-parallel-run is that the brief gave none
+
+- **Status:** Accepted and built; information only. Files: `crates/athena-context/src/briefs.rs` and `CHANGELOG.md`.
+- **Case:** Jobs 20261109-054532-zryy and 20261217-223501-6dka ended with tests that touch state shared by the test
+  process or the machine and that passed alone but failed in the parallel run.
+- **Root cause:** The producer brief said nothing about tests that touch process-wide or machine-wide state (lock files,
+  `flock`, environment variables, the current directory, inherited file descriptors), so the producer did not isolate
+  that state per test and did not run the crate's tests in parallel before reporting.
+- **Decision:** The producer brief gains `shared_state_tests_section`, after the existing-tests section. It says to
+  isolate the state per test, or serialize or poll, to run `cargo test -p <crate>` in parallel and read the output, and
+  to report a test criterion met only from output seen. No refusal rule or check is added. The effect on producers is not
+  measured.
+- **Limits:** A producer can still skip the run. The section stays at crate level; a full-suite criterion stays left to
+  Athena's checks, as the `criteria_check` section says.
+- **Follow-ups:** A check that runs changed tests in shuffled parallel order (introspection 20261215-163825-b9hg) is not
+  built.
+- **Alternatives:** The shuffled parallel check: rejected, it is a new gate and information can prevent the failure.
+  Telling the producer to run the full `cargo test --locked`: rejected, it contradicts the `criteria_check` section.
+  Redoing the working-copy marker guard: rejected, it is one instance, not the class.
+- **Tradeoff:** The producer brief grows by one short paragraph (an estimate).
+- **Reversal cost:** Delete the call, the function, the test, this entry's code reference and the changelog bullet.
+  Expected share of past accepted readings newly refused, 0%.
+- **Provenance:** Request 20261221-190619-k3s4. Read: `briefs.rs`, `run/mod.rs`, `mirrors.rs`. Ran:
+  `cargo test -p athena-context producer_brief` and the checks. Not measured: the effect on producers.

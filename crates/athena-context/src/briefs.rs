@@ -763,6 +763,7 @@ pub fn producer_brief_with_evidence(inputs: &ProducerInputs, evidence: Option<&s
     );
     let _ = writeln!(out, "{}", replay_while_working_section());
     let _ = writeln!(out, "{}", existing_tests_section());
+    let _ = writeln!(out, "{}", shared_state_tests_section());
     let _ = writeln!(out, "## Commands Bash may run\n");
     list(&mut out, &inputs.commands, "(none)");
     match &inputs.retry_from {
@@ -855,6 +856,24 @@ fn existing_tests_section() -> String {
          compares whole output, so look for those first. Cite each command, and the name and assertion of any \
          failing test, in your `criteria_check` evidence.\n"
     )
+}
+
+/// The producer brief's note on tests that touch state shared by the test process or the machine. Without it a
+/// producer wrote tests for lock files, environment variables or inherited descriptors that passed alone and
+/// failed in the parallel run of the suite.
+fn shared_state_tests_section() -> String {
+    "## Tests that touch shared process or machine state\n\n\
+     Cargo runs a crate's tests in parallel in one process. A test that touches state shared by that process or by \
+     the machine passes alone and can fail in the whole run, or in some orders. That state is lock files and \
+     `flock`, environment variables, the current directory, fixed paths or ports, and file descriptors that child \
+     processes inherit. For each test you add or change that touches such state, isolate the state per test (a \
+     per-test temporary directory, or a path passed in), or serialize the tests that share it, or poll for the \
+     state with a bounded wait. Before you report, run the whole crate with `cargo test -p <crate>`, in parallel as \
+     cargo runs it and not with `--test-threads=1`, in the foreground or as a tracked run, and read the output. \
+     Report a criterion that a test shows as met only from output you have seen; a test that fails in that run is \
+     not met, even if it passes alone. A criterion that only Athena's recorded checks can show stays left to them, \
+     as the `criteria_check` section says.\n"
+        .to_string()
 }
 
 /// The part of the producer's send-back that reports the replay of accepted readings: the measured share,
@@ -4757,6 +4776,44 @@ mod tests {
                     "the section omits {text}: {section}"
                 );
             }
+            assert!(brief.find("## Checks Athena will run").unwrap() < at);
+            assert!(at < brief.find("## Commands Bash may run").unwrap());
+        }
+    }
+
+    #[test]
+    fn producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state() {
+        let plain = producer_brief(&producer_inputs(None));
+        let mut retry = producer_inputs(None);
+        retry.retry_from = Some(seed());
+        let retried = producer_brief(&retry);
+        let with_evidence = producer_brief_with_evidence(&producer_inputs(None), Some("/tmp/ev"));
+        for brief in [plain, retried, with_evidence] {
+            let at = brief
+                .find("## Tests that touch shared process or machine state")
+                .expect("the producer brief has the shared-state section");
+            let section = &brief[at..];
+            let section = &section[..section[3..].find("\n## ").map_or(section.len(), |e| e + 3)];
+            for text in [
+                "lock files",
+                "flock",
+                "environment variables",
+                "current directory",
+                "file descriptors",
+                "per test",
+                "serialize",
+                "poll",
+                "cargo test -p <crate>",
+                "in parallel",
+                "read the output",
+                "criteria_check",
+            ] {
+                assert!(
+                    section.contains(text),
+                    "the section omits {text}: {section}"
+                );
+            }
+            assert!(!section.contains("cargo test --locked"));
             assert!(brief.find("## Checks Athena will run").unwrap() < at);
             assert!(at < brief.find("## Commands Bash may run").unwrap());
         }
