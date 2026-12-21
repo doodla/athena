@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-021229-yfvy",
+  "round": 2,
+  "at": "2026-12-21T07:13:50.486693484Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/mod.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/mod.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Two readers that count a class's recurrences from raw introspections are left out of the dependents list and the filter. A flagged weak-fit record still counts as a repeat in both.",
+      "evidence": "First reader: `later_similar_task_line` passes `&records.introspections` unfiltered to `athena_data::records::later_similar_task` (status.rs:423-428). That function counts every Recorded introspection of the proposal's failure class on a later job as a recurrence (introspection.rs:805-811), so the `athena status` line 'later similar task' can read 'not shown' or 'detected earlier' because of a record whose own contradictions say it does not belong to the class. Second reader: `recurrence_vote` (evidence_labels.rs:259-268) counts later Recorded introspections of the class as 'kept recurring', and `retry_vote` (202-210) treats a retry's introspection of the same class as 'failed for the same cause'. Neither goes through `cause_key` or `Records.cases`, and none of these readers appears in the dependents list. The request is about inflated repeat counts, and these are per-class repeat counts. Fix: At status.rs:423, pass `crate::introspect::counted_introspections(&records.introspections, &records.class_labels)`. This is core-side, like run/mod.rs:1340. In `recurrence_vote` and `retry_vote`, skip records where `weak_fit_pending` is true. Add both to the dependents with a test: a flagged later recurrence does not block 'prevented' and casts no recurrence vote. Alternatively, list them with a stated reason why they should keep counting flagged records.",
+      "location": "Plan Dependents list and Decision 5; crates/athena-core/src/status.rs:413-430; crates/athena-data/src/records/introspection.rs:805-815; crates/athena-core/src/evidence_labels.rs:202-210, 259-268",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The matcher recognises a class only by its id, not by its name, so a contradiction that names a rejected alternative by name still triggers a re-ask and can flag a correct record.",
+      "evidence": "Round-1 finding 3 asked the matcher to recognise 'the chosen class id or name'. `ClassRow` has a `name` field (introspect.rs:257), and the December records refer to classes by name (mckt mentions 'drain-ends-before-merging-green-PR'). Suppose a record keeps class Y and writes 'the drain-ends-before-merging-green-PR class does not fit'. Under the plan's rule this names no class, so it counts: the record is re-asked and, if the model keeps Y, flagged and hidden from repeats. Fix: Treat a contradiction as naming a class when it contains the class's registry name, matched case-insensitively as a whole phrase, as well as when it contains the id or the 4-character suffix. Add a name-based case to the `weak_fit_phrases_match_the_december_wordings` table.",
+      "location": "Plan Decision 1 and Step 1 (`weak_fit_contradictions`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The reason given for leaving the steward's per-class counts unchanged is weak: a code-computed count could be added without changing `brief` or its tests.",
+      "evidence": "`consult` builds `user_prompt` by calling `brief(...)` at steward.rs:1495-1502. It could append a section counted by Athena, per failure class and using `counted_introspections`, without changing the signature of `brief`. That would leave its test calls at 2675 and 2695 untouched. The section is code in steward.rs, not a prompt file. Fix: Either add that appended section in `consult` with a test that a flagged record is not counted, or reword the reason in Decision 6, D216 and the CHANGELOG entry so that it does not claim a test or prompt-file edit is unavoidable.",
+      "location": "Plan Decision 6; crates/athena-core/src/steward.rs:1495-1502",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Taking pending records out of `Records.cases` also hides them from the earlier cases the model sees and from the earlier-case check. That changes classification behavior beyond the request's two counts.",
+      "evidence": "The request asks that repeat detection and the steward's per-class counts leave a flagged record out. `read_records` feeds `narrow_cases` (1743). The plan therefore also removes flagged cases from future prompts, and an `earlier_cases` id naming one is dropped. Criterion 5 says 'changes no other behavior'. The dependents list names this effect but does not give a reason for it. Fix: State in Decision 5 and D216 why hiding flagged cases from the model is wanted. Otherwise keep them in the case list used for prompts and filter only the counting readers, `proposals::generate` and source validation.",
+      "location": "Plan Decision 5 / Step 2; introspect.rs:1743 (`narrow_cases`), 1979",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-2 plan resolves all three round-1 majors. (1) A record now counts as confirmed only when a judgement label names its own class. `Labeler::is_judgement` exists at athena-data introspection.rs:357, and `newest_labels` ranks judgement labels first (labeled.rs:178). (2) The steward's own counts are stated as a remaining path, with a reason, which the round-1 fix allowed. (3) The matcher now skips a contradiction that names only another registry class. It also resolves the round-1 minors: the spend is added after the record is chosen, the class-label read is lenient, run/mod.rs:1340 is filtered on the core side, `seq = 1` is used and the prompt is cloned. I checked the code it names: `introspect` at introspect.rs:1738-1870, the scratch removal at 1836, the prompt move at 1796, `cause_key` at hestia.rs:811, `read_records` at 324-423, `ClassRow` at 255, the test fixture `athena_with_outcome` at 2304 with an assignable `driver`, and `FakeTurn` with cost and usage. All exist as described, and the criterion 1-4 tests go through production code and would fail on the base tree. One new major remains, in the changed dependents list. Two more readers count a class's recurrences straight from `records.introspections`, so a flagged record still counts as a repeat there: `later_similar_task` (called from status.rs:423) and the evidence-label votes in evidence_labels.rs. The plan neither lists nor filters them. There are also minor gaps: class names are not matched, the reason for leaving the steward unchanged rests on a weak premise, and the plan also hides flagged records from the earlier cases the model sees."
+}

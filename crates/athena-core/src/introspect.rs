@@ -50,7 +50,7 @@ use athena_agent::env::{EnvSpec, Side};
 use athena_agent::{AgentInvocation, NoSink};
 use athena_context::briefs::plain_boundary_text;
 use athena_data::records::{
-    AnyRecord, CONTEXT_PREVENTION_OUTCOMES, ClassStatus, FailureClass, HostError,
+    AnyRecord, CONTEXT_PREVENTION_OUTCOMES, ClassLabel, ClassStatus, FailureClass, HostError,
     INTROSPECTION_LIST_CAP, INTROSPECTION_PROSE_FIELDS, INTROSPECTION_SCHEMA, InterventionCategory,
     IntrospectionEvidence, IntrospectionJev, IntrospectionRecord, IntrospectionStatus,
     IntrospectionTrigger, JevClassAnswer, JevContextAnswer, OutcomeState, PreventionKind,
@@ -64,12 +64,137 @@ use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The most earlier cases passed to the model (an estimate; `defaults-loop.md` section 3.3).
 pub const CASE_CAP: usize = 5;
+
+// ---------------------------------------------------------------------------------------------------------
+// A class kept despite the record's own contradictions (D216).
+// ---------------------------------------------------------------------------------------------------------
+
+/// The flag on a recorded introspection that kept its class although its own contradictions say the class fits
+/// weakly or uncertainly, even after the class question was asked once more. Such a record is not counted as a
+/// case of its class until a label from a person or a stronger model confirms the class ([`weak_fit_pending`]).
+pub const WEAK_FIT_FLAG: &str = "the class fit is weak and was kept after a second look";
+/// The flag added beside [`WEAK_FIT_FLAG`] when the second look could not be used (the call failed or its answer
+/// was invalid), so the first answer stands.
+pub const REASK_FAILED_FLAG: &str = "the second look at the class failed; the first answer stands";
+
+/// Wordings of a weak or uncertain fit, matched in lower case. A bare "weak" or "uncertain" is not listed: the
+/// evidence can be weak without the class being so.
+const WEAK_FIT_PHRASES: [&str; 10] = [
+    "fit is weak",
+    "fits weakly",
+    "weak fit",
+    "poor fit",
+    "fits poorly",
+    "does not fit",
+    "do not fit",
+    "not a good fit",
+    "match is uncertain",
+    "fit is uncertain",
+];
+
+/// Whether `text` (lower case) holds `needle` with a non-alphanumeric character, or the edge of the text, on
+/// both sides.
+fn holds_whole_phrase(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    text.match_indices(needle).any(|(at, found)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + found.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// Whether the contradiction (lower case) names the class: by its full id or its last segment as a word, or by
+/// its registry name as a whole phrase.
+fn names_class(text: &str, class: &ClassRow) -> bool {
+    let id = class.id.to_lowercase();
+    let suffix = id.rsplit('-').next().unwrap_or(&id).to_string();
+    let by_id = text.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| !c.is_alphanumeric());
+        !token.is_empty() && (token == id || token == suffix)
+    });
+    by_id || holds_whole_phrase(text, &class.name.trim().to_lowercase())
+}
+
+/// The contradictions that say the chosen class fits weakly or uncertainly. A contradiction counts when it holds
+/// a weak-fit wording and names no registry class, or names the chosen one. One that names other registry
+/// classes only (a rejected alternative) is about them, not about the chosen class, and is left out. A class is
+/// named by its id, by the last segment of its id or by its registry name.
+///
+/// The test is a fixed phrase list over the stored text. A short registry name that is also an ordinary phrase
+/// can suppress a re-ask but never causes a flag, and a weak fit worded without a listed phrase is not caught.
+pub fn weak_fit_contradictions(
+    contradictions: &[String],
+    chosen: &RecordId,
+    classes: &[ClassRow],
+) -> Vec<String> {
+    contradictions
+        .iter()
+        .filter(|text| {
+            let lower = text.to_lowercase();
+            if !WEAK_FIT_PHRASES.iter().any(|p| lower.contains(p)) {
+                return false;
+            }
+            let named: Vec<&ClassRow> = classes
+                .iter()
+                .filter(|class| names_class(&lower, class))
+                .collect();
+            named.is_empty() || named.iter().any(|class| class.id == chosen.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a recorded introspection carries [`WEAK_FIT_FLAG`] and no label confirms its class. The label that
+/// confirms is the counting label ([`crate::labeled::newest_labels`]) when it is from a person or a stronger
+/// model and names the record's own class. An evidence-derived label never confirms: it carries the record's own
+/// class without judging it.
+pub fn weak_fit_pending(i: &IntrospectionRecord, labels: &[ClassLabel]) -> bool {
+    if !i.flags.iter().any(|f| f == WEAK_FIT_FLAG) {
+        return false;
+    }
+    let newest = crate::labeled::newest_labels(labels);
+    !newest.get(&i.id.to_string()).is_some_and(|label| {
+        label.labeled_by.is_judgement() && label.class.is_some() && label.class == i.failure_class
+    })
+}
+
+/// The introspections that count toward a class's repeats: all of them, borrowed as they are, when none is
+/// pending a label ([`weak_fit_pending`]); otherwise a copy without the pending ones.
+pub fn counted_introspections<'a>(
+    introspections: &'a [IntrospectionRecord],
+    labels: &[ClassLabel],
+) -> Cow<'a, [IntrospectionRecord]> {
+    if introspections.iter().any(|i| weak_fit_pending(i, labels)) {
+        Cow::Owned(
+            introspections
+                .iter()
+                .filter(|i| !weak_fit_pending(i, labels))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(introspections)
+    }
+}
+
+/// The class summaries of the producer brief, over the introspections that count.
+pub fn counted_class_summaries(
+    records: &crate::store::Records,
+) -> Vec<athena_context::briefs::ClassSummary> {
+    athena_context::briefs::class_summaries(
+        &counted_introspections(&records.introspections, &records.class_labels),
+        &records.classes,
+    )
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // The typed header (decision-sets.md section 2), for D87 and D88 only.
@@ -389,17 +514,29 @@ pub fn read_records(root: &Path) -> Result<Records> {
     records
         .derived_host_errors
         .sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    // The labels that can confirm a record flagged as a weak fit. A file that cannot be read or is not a class
+    // label is ignored here: reading cases never fails because of a label.
+    let labels: Vec<ClassLabel> = month_files(root, "class-labels")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(path, bytes)| match AnyRecord::parse(&path, &bytes) {
+            Ok(AnyRecord::ClassLabel(label)) => Some(label),
+            _ => None,
+        })
+        .collect();
     for (path, bytes) in month_files(root, "introspections")? {
         match AnyRecord::parse(&path, &bytes)? {
             AnyRecord::Introspection(i) => {
                 // Only a written record in a class is a case; the fields kept are the listed ones. A proposal
-                // to relax or remove a gate is evidence about a check, not a case for a new default.
+                // to relax or remove a gate is evidence about a check, not a case for a new default. A record
+                // flagged as a weak fit is not a case until a label confirms its class.
                 if let (IntrospectionStatus::Recorded, Some(class), Some(what), Some(cause)) = (
                     i.status,
                     i.failure_class.as_ref(),
                     i.what_happened.as_deref(),
                     i.cause.as_deref(),
                 ) && !i.prevention_kind.is_some_and(PreventionKind::loosens)
+                    && !weak_fit_pending(&i, &labels)
                 {
                     if let Some(intervention) = &i.intervention {
                         records
@@ -1793,6 +1930,7 @@ impl Athena {
             .map(|jev| ask_jev(jev, &prompt, &past.classes));
         let scratch = self.state.root().join("introspect").join(id.as_str());
         std::fs::create_dir_all(&scratch)?;
+        let first_prompt = prompt.clone();
         let spec = self.introspection_spec(&config, &event, &id, prompt, &scratch)?;
         let model = spec.model.clone();
         let mut new_class = None;
@@ -1819,6 +1957,7 @@ impl Athena {
                     }
                     Some(Ok(answer)) => {
                         let passed: Vec<String> = cases.iter().map(|c| c.id.clone()).collect();
+                        let before = record.clone();
                         new_class = self.apply_answer(
                             &mut record,
                             answer,
@@ -1829,6 +1968,75 @@ impl Athena {
                             &redactor,
                             ui,
                         );
+                        // A class kept against the record's own contradictions is asked again, once.
+                        let chosen = record.failure_class.clone().filter(|_| {
+                            record.status == IntrospectionStatus::Recorded && !record.new_class
+                        });
+                        if let Some(chosen) = chosen {
+                            let weak = weak_fit_contradictions(
+                                &record.contradictions,
+                                &chosen,
+                                &past.classes,
+                            );
+                            if !weak.is_empty() {
+                                let look = SecondLook {
+                                    event: &event,
+                                    config: &config,
+                                    id: &id,
+                                    scratch: &scratch,
+                                    first_prompt: &first_prompt,
+                                    chosen: &chosen,
+                                    contradictions: &weak,
+                                };
+                                let (second, spend) = self.ask_again(&look);
+                                ui.line(&format!(
+                                    "introspect {id} asked about the class again: its contradictions say the fit is weak"
+                                ));
+                                let mut trial = before;
+                                let mut trial_class = None;
+                                let mut why = None;
+                                match second {
+                                    Ok(answer) => {
+                                        trial_class = self.apply_answer(
+                                            &mut trial,
+                                            answer,
+                                            &past,
+                                            &passed,
+                                            &candidates,
+                                            &gates,
+                                            &redactor,
+                                            ui,
+                                        );
+                                        if trial.status != IntrospectionStatus::Recorded {
+                                            why =
+                                                Some(trial.failure.clone().unwrap_or_else(|| {
+                                                    "the answer was not usable".into()
+                                                }));
+                                        }
+                                    }
+                                    Err(error) => why = Some(error),
+                                }
+                                match why {
+                                    None => {
+                                        let kept = !trial.new_class
+                                            && trial.failure_class.as_ref() == Some(&chosen);
+                                        record = trial;
+                                        new_class = trial_class;
+                                        if kept {
+                                            record.flags.push(WEAK_FIT_FLAG.into());
+                                        }
+                                    }
+                                    Some(why) => {
+                                        ui.line(&format!(
+                                            "introspect {id} could not ask about the class again: {why}"
+                                        ));
+                                        record.flags.push(WEAK_FIT_FLAG.into());
+                                        record.flags.push(REASK_FAILED_FLAG.into());
+                                    }
+                                }
+                                add_spend(&mut record, spend);
+                            }
+                        }
                     }
                 }
             }
@@ -2050,6 +2258,66 @@ impl Athena {
         added
     }
 
+    /// The one extra call of an introspection whose chosen class its own contradictions doubt: the first
+    /// prompt plus a `recheck` key that quotes the contradictions. Returns the answer, or why it cannot be used,
+    /// and what the call cost when it ran. It is called at most once per introspection and never retries.
+    fn ask_again(
+        &self,
+        look: &SecondLook,
+    ) -> (Result<Answer, String>, Option<IntrospectionEvidence>) {
+        let mut value: serde_json::Value = match serde_json::from_str(look.first_prompt) {
+            Ok(value) => value,
+            Err(error) => {
+                return (
+                    Err(format!("the first prompt could not be read: {error}")),
+                    None,
+                );
+            }
+        };
+        value["recheck"] = json!({
+            "chosen_class": look.chosen.as_str(),
+            "contradictions": look.contradictions,
+            "instruction": RECHECK_INSTRUCTION,
+        });
+        let prompt = serde_json::to_string_pretty(&value).expect("a JSON value serializes");
+        let mut spec =
+            match self.introspection_spec(look.config, look.event, look.id, prompt, look.scratch) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    return (
+                        Err(format!("the second call could not be built: {error}")),
+                        None,
+                    );
+                }
+            };
+        // The real driver names its scratch files by `seq`; 1 keeps the second call's files apart.
+        spec.seq = 1;
+        let model = spec.model.clone();
+        match self.driver.invoke(&spec, &mut NoSink) {
+            Err(error) => (Err(format!("the model could not run: {error}")), None),
+            Ok(output) => {
+                let spend = IntrospectionEvidence {
+                    model,
+                    cost_usd: output.cost_usd.unwrap_or(0.0),
+                    input_tokens: output.usage.input,
+                    output_tokens: output.usage.output,
+                };
+                let answer = if output.outcome != athena_data::records::InvocationOutcome::Success {
+                    Err(output
+                        .detail
+                        .unwrap_or_else(|| "the model did not complete".into()))
+                } else {
+                    match output.structured.map(serde_json::from_value::<Answer>) {
+                        None => Err("the model returned no answer".into()),
+                        Some(Err(error)) => Err(format!("the model's answer is invalid: {error}")),
+                        Some(Ok(answer)) => Ok(answer),
+                    }
+                };
+                (answer, Some(spend))
+            }
+        }
+    }
+
     fn introspection_spec(
         &self,
         config: &athena_data::Config,
@@ -2094,6 +2362,35 @@ impl Athena {
             json_schema: answer_schema(),
             scratch: scratch.to_path_buf(),
         })
+    }
+}
+
+/// What the second look at a doubted class is given.
+struct SecondLook<'a> {
+    event: &'a Event,
+    config: &'a athena_data::Config,
+    id: &'a RecordId,
+    scratch: &'a Path,
+    first_prompt: &'a str,
+    chosen: &'a RecordId,
+    contradictions: &'a [String],
+}
+
+/// What the `recheck` key of the second prompt asks. It travels in the user prompt as data.
+const RECHECK_INSTRUCTION: &str = "Your first answer chose chosen_class, but your own contradictions (listed here) \
+say it fits weakly or uncertainly. Look at the class registry again. Keep chosen_class only if it fits; \
+otherwise name another registry class, or `new` with a name and description. Answer in the same schema.";
+
+/// Adds what the second call cost to the record's evidence.
+fn add_spend(record: &mut IntrospectionRecord, spend: Option<IntrospectionEvidence>) {
+    let Some(spend) = spend else { return };
+    match &mut record.evidence {
+        Some(evidence) => {
+            evidence.cost_usd += spend.cost_usd;
+            evidence.input_tokens += spend.input_tokens;
+            evidence.output_tokens += spend.output_tokens;
+        }
+        None => record.evidence = Some(spend),
     }
 }
 
@@ -3390,5 +3687,624 @@ failures:\n    widget::breaks\n\nPost job cleanup.\n[command]/usr/bin/git versio
         // The decision started after the evidence: no match.
         starts.insert("D87".into(), "2026-10-02T00:00:00Z".parse().unwrap());
         assert!(decisions_matched(&records, &starts, "20261001-000000-i001").is_empty());
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // A class kept against the record's own contradictions: asked again once, flagged, and left out of counts.
+
+    const RWRH: &str = "20261017-075355-rwrh";
+    const RWRH_NAME: &str = "A failing repo check blocks every criterion";
+    const FIVE_RPP: &str = "20261016-161510-5rpp";
+    const FIVE_RPP_NAME: &str = "Untracked long run killed by container reclaim";
+    /// The first contradiction of introspection 20261220-171014-0nm0, which names the class it chose.
+    const WEAK_0NM0: &str = "The registry class 20261017-075355-rwrh is about a failing repo check that blocks all criteria with no baseline. Here no check failed and the verifier judged the criteria individually, so the fit is weak. Only the earlier case 20261219-115856-m2x7 resembles this event, and that case also sits in this class.";
+    /// The second contradiction of the same introspection: no wording of a weak fit.
+    const NOT_WEAK_0NM0: &str = "The producer reported 9 passing tests in the critique_ledger test file, which points against a wholly untested job. The failure is limited to the non-array `entry` case.";
+
+    fn class_row(id: &str, name: &str) -> ClassRow {
+        ClassRow {
+            id: id.into(),
+            name: name.into(),
+            description: "d".into(),
+        }
+    }
+
+    /// The answer of introspection 20261220-171014-0nm0 in shape, in `class`, with these contradictions.
+    fn weak_fit_answer(class: &str, contradictions: &[&str]) -> serde_json::Value {
+        json!({
+            "what_happened": "The retry of the critique ledger job was rejected at the final verdict with two unmet criteria.",
+            "failure_class": class,
+            "new_class": null,
+            "earlier_cases": [],
+            "decisions_matched": [],
+            "cause": "Nothing ties a criterion's named case to a test that exercises it, so the producer reports it met on proxy evidence.",
+            "other_causes": [],
+            "open_hypotheses": [],
+            "contradictions": contradictions,
+            "prevention_kind": "code-check",
+            "gate": null,
+            "prevention": "Add a code check before the verifier that runs each named test on the base tree and on the final tree.",
+            "proposed_request": "Retry the job and add a test that fails without the fix.",
+        })
+    }
+
+    fn weak_fit_new_class_answer(contradictions: &[&str]) -> serde_json::Value {
+        let mut answer = weak_fit_answer("new", contradictions);
+        answer["new_class"] = json!({
+            "name": "Proxy evidence stands for a named case",
+            "description": "A criterion is reported met on evidence that does not exercise the named case."
+        });
+        answer
+    }
+
+    /// A turn with this answer, which cost `cost` and used `input` and `output` tokens.
+    fn weak_fit_turn(answer: serde_json::Value, cost: f64, input: u64, output: u64) -> FakeTurn {
+        let mut turn = FakeTurn::output(answer);
+        turn.cost_usd = cost;
+        turn.usage = athena_agent::Usage {
+            input,
+            output,
+            ..athena_agent::Usage::default()
+        };
+        turn
+    }
+
+    /// What one `introspect` call left behind.
+    struct WeakFitRun {
+        record: IntrospectionRecord,
+        /// The user prompt of each model call, in order.
+        prompts: Vec<String>,
+        /// The record and the classes as committed.
+        stored: IntrospectionRecord,
+        classes: Vec<FailureClass>,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    fn weak_fit_event() -> Event {
+        Event {
+            trigger: IntrospectionTrigger::Rejection,
+            job: Some(JobId::parse(JOB).unwrap()),
+            intervention: None,
+            class_of_work: "code".into(),
+            category: "rejected".into(),
+            what: "The job was rejected at the final verdict.".into(),
+            why: "the job ended rejected".into(),
+            at: "2026-10-14T17:30:00Z".parse().unwrap(),
+            planning_stopped: false,
+        }
+    }
+
+    /// A repository with a committed registry of two classes, driven by `driver`, and one introspection of
+    /// a rejected job.
+    fn weak_fit_run_with(
+        driver: impl FnOnce(
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> std::sync::Arc<dyn athena_agent::AgentDriver>,
+    ) -> WeakFitRun {
+        let (dir, state, mut athena) = athena_with_outcome(
+            OutcomeState::Rejected,
+            "verification failed",
+            None,
+            None,
+            true,
+        );
+        put_class(dir.path(), RWRH, RWRH_NAME);
+        put_class(dir.path(), FIVE_RPP, FIVE_RPP_NAME);
+        athena.git.run(["add", "-A"]).unwrap();
+        athena
+            .git
+            .run(["commit", "-q", "-m", "Add the classes"])
+            .unwrap();
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        athena.driver = driver(prompts.clone());
+        let record = athena.introspect(weak_fit_event(), &crate::Quiet).unwrap();
+        let known = GitRecords::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let stored = known
+            .introspections
+            .iter()
+            .find(|i| i.id == record.id)
+            .expect("the record is committed")
+            .clone();
+        let prompts = prompts.lock().unwrap().clone();
+        WeakFitRun {
+            record,
+            prompts,
+            stored,
+            classes: known.classes.clone(),
+            _dirs: (dir, state),
+        }
+    }
+
+    /// As [`weak_fit_run_with`], playing `turns` in order (the last one repeats).
+    fn weak_fit_run(turns: Vec<FakeTurn>) -> WeakFitRun {
+        weak_fit_run_with(move |prompts| {
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            std::sync::Arc::new(FakeAgentDriver::new(Box::new(move |spec| {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                prompts.lock().unwrap().push(spec.user_prompt.clone());
+                turns[n.min(turns.len() - 1)].clone()
+            })))
+        })
+    }
+
+    #[test]
+    fn weak_fit_class_is_asked_again_with_the_contradiction_and_flagged_when_kept() {
+        let answer = weak_fit_answer(RWRH, &[WEAK_0NM0, NOT_WEAK_0NM0]);
+        let run = weak_fit_run(vec![
+            weak_fit_turn(answer.clone(), 0.10, 100, 10),
+            weak_fit_turn(answer, 0.05, 50, 5),
+        ]);
+        assert_eq!(run.prompts.len(), 2, "the class question is asked twice");
+        assert!(
+            run.prompts[1].contains("so the fit is weak"),
+            "{}",
+            run.prompts[1]
+        );
+        assert!(run.prompts[1].contains("recheck"));
+        assert!(
+            !run.prompts[0].contains("recheck"),
+            "the first prompt is unchanged"
+        );
+        for record in [&run.record, &run.stored] {
+            assert_eq!(record.status, IntrospectionStatus::Recorded);
+            assert_eq!(record.failure_class.as_ref().unwrap().as_str(), RWRH);
+            assert!(!record.new_class);
+            assert_eq!(record.flags, [WEAK_FIT_FLAG]);
+            let evidence = record.evidence.as_ref().unwrap();
+            assert!((evidence.cost_usd - 0.15).abs() < 1e-9, "{evidence:?}");
+            assert_eq!(evidence.input_tokens, 150);
+            assert_eq!(evidence.output_tokens, 15);
+        }
+    }
+
+    #[test]
+    fn weak_fit_second_answer_moves_to_another_class_is_not_flagged() {
+        let run = weak_fit_run(vec![
+            weak_fit_turn(weak_fit_answer(RWRH, &[WEAK_0NM0]), 0.10, 100, 10),
+            weak_fit_turn(weak_fit_answer(FIVE_RPP, &[]), 0.05, 50, 5),
+        ]);
+        assert_eq!(run.prompts.len(), 2);
+        for record in [&run.record, &run.stored] {
+            assert_eq!(record.status, IntrospectionStatus::Recorded);
+            assert_eq!(record.failure_class.as_ref().unwrap().as_str(), FIVE_RPP);
+            assert!(record.flags.is_empty(), "{:?}", record.flags);
+            assert!(
+                record.contradictions.is_empty(),
+                "the second answer is kept"
+            );
+            let evidence = record.evidence.as_ref().unwrap();
+            assert!((evidence.cost_usd - 0.15).abs() < 1e-9, "{evidence:?}");
+            assert_eq!(evidence.input_tokens, 150);
+        }
+    }
+
+    #[test]
+    fn weak_fit_second_answer_names_a_new_class_is_not_flagged() {
+        let run = weak_fit_run(vec![
+            weak_fit_turn(weak_fit_answer(RWRH, &[WEAK_0NM0]), 0.10, 100, 10),
+            weak_fit_turn(weak_fit_new_class_answer(&[]), 0.05, 50, 5),
+        ]);
+        assert_eq!(run.prompts.len(), 2);
+        for record in [&run.record, &run.stored] {
+            assert_eq!(record.status, IntrospectionStatus::Recorded);
+            assert!(record.new_class);
+            assert_ne!(record.failure_class.as_ref().unwrap().as_str(), RWRH);
+            assert!(record.flags.is_empty(), "{:?}", record.flags);
+        }
+        let new = run.stored.failure_class.as_ref().unwrap();
+        assert!(
+            run.classes
+                .iter()
+                .any(|c| &c.id == new && c.name == "Proxy evidence stands for a named case"),
+            "the new class is committed with the record"
+        );
+    }
+
+    /// One call, a kept class and no flag, for a first answer with these contradictions.
+    fn weak_fit_makes_one_call(contradictions: &[&str]) {
+        let run = weak_fit_run(vec![weak_fit_turn(
+            weak_fit_answer(RWRH, contradictions),
+            0.10,
+            100,
+            10,
+        )]);
+        assert_eq!(run.prompts.len(), 1, "{contradictions:?}");
+        assert_eq!(run.stored.status, IntrospectionStatus::Recorded);
+        assert_eq!(run.stored.failure_class.as_ref().unwrap().as_str(), RWRH);
+        assert!(run.stored.flags.is_empty(), "{:?}", run.stored.flags);
+        assert!(!run.prompts[0].contains("recheck"));
+        assert_eq!(run.stored.evidence.as_ref().unwrap().input_tokens, 100);
+    }
+
+    #[test]
+    fn weak_fit_absent_makes_one_call_and_no_flag() {
+        weak_fit_makes_one_call(&[NOT_WEAK_0NM0]);
+        weak_fit_makes_one_call(&[]);
+    }
+
+    #[test]
+    fn weak_fit_phrase_beside_a_new_class_answer_makes_one_call() {
+        let run = weak_fit_run(vec![weak_fit_turn(
+            weak_fit_new_class_answer(&[WEAK_0NM0]),
+            0.10,
+            100,
+            10,
+        )]);
+        assert_eq!(run.prompts.len(), 1);
+        assert!(run.stored.new_class);
+        assert!(run.stored.flags.is_empty());
+    }
+
+    #[test]
+    fn weak_fit_phrase_about_another_class_makes_one_call() {
+        weak_fit_makes_one_call(&[
+            "The registry class 20261016-161510-5rpp does not fit this event.",
+        ]);
+    }
+
+    #[test]
+    fn weak_fit_phrase_about_another_class_by_name_makes_one_call() {
+        weak_fit_makes_one_call(&[
+            "The untracked long run killed by container reclaim class does not fit this event.",
+        ]);
+    }
+
+    #[test]
+    fn weak_fit_phrases_match_the_december_wordings() {
+        let rows = [
+            class_row(RWRH, RWRH_NAME),
+            class_row(FIVE_RPP, FIVE_RPP_NAME),
+            class_row(
+                "20261213-192934-fgdy",
+                "Producer ends on invalid structured output",
+            ),
+            class_row(
+                "20261216-124835-870b",
+                "Planner ends on invalid structured output",
+            ),
+            class_row("20261217-095536-3st6", "Drain re-exec refuses to start"),
+        ];
+        let id = |s: &str| RecordId::parse(s).unwrap();
+        let matches = |text: &str, chosen: &str| -> bool {
+            !weak_fit_contradictions(&[text.to_string()], &id(chosen), &rows).is_empty()
+        };
+        // Wordings of a weak fit that name the chosen class, or no class.
+        assert!(matches(WEAK_0NM0, RWRH));
+        // x3m7 (chosen 5rpp) and mckt name no registry class.
+        assert!(matches(
+            "The assigned class is about untracked background runs killed by a container reclaim, but this event never says the cause was a reclaim. It could instead fit the class for time-limited foreground calls, so the match is uncertain.",
+            FIVE_RPP
+        ));
+        assert!(matches(
+            "The earlier cases with the same hand-filed pattern are all about relaying the owner's chat messages. This event is about Athena's own review output and a PR, so it does not fit that class well.",
+            RWRH
+        ));
+        assert!(matches("This does not fit.", RWRH));
+        assert!(matches("THE FIT IS WEAK here.", RWRH));
+        assert!(matches("The Fit Is Weak.", RWRH));
+        // A phrase beside the chosen class's registry name, or beside both classes.
+        assert!(matches(
+            "The a failing repo check blocks every criterion class fits poorly.",
+            RWRH
+        ));
+        assert!(matches(
+            "Class rwrh and class 5rpp: the fit is weak for both.",
+            RWRH
+        ));
+        // A phrase about another registry class only, by id, by abbreviation or by name, is about that class.
+        assert!(!matches(
+            "The registry class 20261016-161510-5rpp does not fit.",
+            RWRH
+        ));
+        assert!(!matches(
+            "The earlier cases in the registry class 5rpp are container-restart kills. This event was not a container restart, so that class does not fit even though the same drain was restarted by hand.",
+            "20261217-095536-3st6"
+        ));
+        assert!(!matches("Class 5rpp, does not fit.", RWRH));
+        assert!(!matches(
+            "The registry class 20261213-192934-fgdy covers the same error, but it is defined for the producer, not the planner, so it does not fit this planning-stage event.",
+            "20261216-124835-870b"
+        ));
+        assert!(!matches(
+            "The untracked long run killed by container reclaim class does not fit.",
+            RWRH
+        ));
+        assert!(!matches(
+            "THE UNTRACKED LONG RUN KILLED BY CONTAINER RECLAIM class does not fit.",
+            RWRH
+        ));
+        // No wording of a weak fit.
+        assert!(!matches(NOT_WEAK_0NM0, RWRH));
+        assert!(!matches("The evidence is weak.", RWRH));
+        assert!(!matches("The result is uncertain.", RWRH));
+        assert!(!matches(
+            "The producer marked the criterion met with passing tests, but the tests pin the real h23t shape as accepted, which is the opposite of what the criterion asks for.",
+            RWRH
+        ));
+        assert!(weak_fit_contradictions(&[], &id(RWRH), &rows).is_empty());
+        // The matching ones come back, and only those.
+        let both = [WEAK_0NM0.to_string(), NOT_WEAK_0NM0.to_string()];
+        assert_eq!(
+            weak_fit_contradictions(&both, &id(RWRH), &rows),
+            [WEAK_0NM0]
+        );
+    }
+
+    /// The second call fails in some way; the first answer stands, flagged twice, and nothing is retried.
+    fn weak_fit_failed_reask(second: FakeTurn, spent: (f64, u64)) {
+        let run = weak_fit_run(vec![
+            weak_fit_turn(weak_fit_answer(RWRH, &[WEAK_0NM0]), 0.10, 100, 10),
+            second,
+        ]);
+        assert_eq!(run.prompts.len(), 2, "one extra call and never a third");
+        for record in [&run.record, &run.stored] {
+            assert_eq!(record.status, IntrospectionStatus::Recorded);
+            assert_eq!(record.failure_class.as_ref().unwrap().as_str(), RWRH);
+            assert_eq!(record.flags, [WEAK_FIT_FLAG, REASK_FAILED_FLAG]);
+            assert!(record.failure.is_none());
+            assert!(record.cause.as_deref().unwrap().starts_with("Nothing ties"));
+            let evidence = record.evidence.as_ref().unwrap();
+            let (cost, input) = spent;
+            assert!((evidence.cost_usd - cost).abs() < 1e-9, "{evidence:?}");
+            assert_eq!(evidence.input_tokens, input);
+        }
+    }
+
+    #[test]
+    fn weak_fit_failed_reask_keeps_the_first_answer_and_flags_it_unparseable() {
+        weak_fit_failed_reask(
+            weak_fit_turn(json!({ "bogus": 1 }), 0.05, 50, 5),
+            (0.15, 150),
+        );
+    }
+
+    #[test]
+    fn weak_fit_failed_reask_keeps_the_first_answer_and_flags_it_timed_out() {
+        let mut turn = weak_fit_turn(json!({}), 0.05, 50, 5);
+        turn.outcome = athena_data::records::InvocationOutcome::TimedOut;
+        turn.structured = None;
+        turn.detail = Some("the deadline passed".into());
+        // The fake reports no cost for a call that did not succeed; its tokens are still counted.
+        weak_fit_failed_reask(turn, (0.10, 150));
+    }
+
+    #[test]
+    fn weak_fit_failed_reask_keeps_the_first_answer_and_flags_it_no_answer() {
+        let mut turn = weak_fit_turn(json!({}), 0.05, 50, 5);
+        turn.structured = None;
+        weak_fit_failed_reask(turn, (0.15, 150));
+    }
+
+    #[test]
+    fn weak_fit_failed_reask_keeps_the_first_answer_and_flags_it_rejected_answer() {
+        let mut empty_cause = weak_fit_answer(RWRH, &[]);
+        empty_cause["cause"] = json!("  ");
+        weak_fit_failed_reask(weak_fit_turn(empty_cause, 0.05, 50, 5), (0.15, 150));
+    }
+
+    /// A driver that plays the first call from a fake and refuses every later one as the kill switch does.
+    struct StopsAfterFirst {
+        first: FakeAgentDriver,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl athena_agent::AgentDriver for StopsAfterFirst {
+        fn info(&self) -> athena_data::records::DriverInfo {
+            self.first.info()
+        }
+
+        fn invoke(
+            &self,
+            spec: &AgentInvocation,
+            sink: &mut dyn athena_agent::UsageSink,
+        ) -> Result<athena_agent::AgentOutput, athena_agent::DriverError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.first.invoke(spec, sink)
+            } else {
+                Err(athena_agent::DriverError::Stopped)
+            }
+        }
+    }
+
+    #[test]
+    fn weak_fit_failed_reask_keeps_the_first_answer_and_flags_it_stopped() {
+        let run = weak_fit_run_with(|prompts| {
+            let first = weak_fit_turn(weak_fit_answer(RWRH, &[WEAK_0NM0]), 0.10, 100, 10);
+            std::sync::Arc::new(StopsAfterFirst {
+                first: FakeAgentDriver::new(Box::new(move |spec| {
+                    prompts.lock().unwrap().push(spec.user_prompt.clone());
+                    first.clone()
+                })),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        });
+        assert_eq!(
+            run.prompts.len(),
+            1,
+            "the stopped call never reached the fake"
+        );
+        for record in [&run.record, &run.stored] {
+            assert_eq!(record.status, IntrospectionStatus::Recorded);
+            assert_eq!(record.failure_class.as_ref().unwrap().as_str(), RWRH);
+            assert_eq!(record.flags, [WEAK_FIT_FLAG, REASK_FAILED_FLAG]);
+            let evidence = record.evidence.as_ref().unwrap();
+            assert!((evidence.cost_usd - 0.10).abs() < 1e-9, "{evidence:?}");
+        }
+    }
+
+    /// A recorded introspection of `class` about job number `job`, flagged as a weak fit when `flagged`.
+    fn weak_fit_case(class: &str, job: u32, flagged: bool) -> IntrospectionRecord {
+        let mut record = blank_record();
+        record.id = RecordId::parse(&format!("202610{job:02}-000000-1abc")).unwrap();
+        record.at = format!("2026-10-{job:02}T00:00:00Z").parse().unwrap();
+        record.job = Some(JobId::parse(&format!("202610{job:02}-000000-j{job:03}")).unwrap());
+        record.what_happened = Some("The job was rejected.".into());
+        record.failure_class = Some(RecordId::parse(class).unwrap());
+        record.cause = Some("The check is stricter than the rule.".into());
+        record.prevention_kind = Some(PreventionKind::CodeCheck);
+        record.prevention = Some("Change the check.".into());
+        record.proposed_request = Some("Change the check.".into());
+        record.status = IntrospectionStatus::Recorded;
+        if flagged {
+            record.flags = vec![WEAK_FIT_FLAG.into()];
+        }
+        record
+    }
+
+    /// As [`weak_fit_case`], written under `root`; returns its id.
+    fn put_weak_fit_case(root: &Path, class: &str, job: u32, flagged: bool) -> RecordId {
+        let record = weak_fit_case(class, job, flagged);
+        let id = record.id.clone();
+        put_record(root, &AnyRecord::Introspection(Box::new(record)));
+        id
+    }
+
+    /// A label for `of`, the `n`th second of 2026-10-31, from `by`, naming `class`.
+    fn weak_fit_class_label(
+        n: u32,
+        of: &RecordId,
+        class: Option<&str>,
+        by: athena_data::records::Labeler,
+    ) -> ClassLabel {
+        use athena_data::records::{EvidenceKind, LabelBasis, Labeler};
+        ClassLabel {
+            id: RecordId::parse(&format!("20261031-0000{n:02}-1abc")).unwrap(),
+            at: format!("2026-10-31T00:00:{n:02}Z").parse().unwrap(),
+            introspection: of.clone(),
+            class: class.map(|c| RecordId::parse(c).unwrap()),
+            labeled_by: by,
+            is_repeat: None,
+            note: None,
+            basis: if by == Labeler::Evidence {
+                vec![LabelBasis {
+                    kind: EvidenceKind::SameCauseFindings,
+                    records: vec![of.to_string()],
+                    detail: "the findings name the same cause".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn weak_fit_read_records_leaves_out_an_unconfirmed_case() {
+        use athena_data::records::Labeler;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put_class(root, RWRH, RWRH_NAME);
+        put_class(root, FIVE_RPP, FIVE_RPP_NAME);
+        let plain = put_weak_fit_case(root, RWRH, 2, false);
+        let flagged = put_weak_fit_case(root, RWRH, 3, true);
+        let ids = |root: &Path| -> Vec<String> {
+            read_records(root)
+                .unwrap()
+                .cases
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert_eq!(ids(root), [plain.to_string()]);
+        // An evidence label carries the record's own class without judging it.
+        put_record(
+            root,
+            &AnyRecord::ClassLabel(weak_fit_class_label(
+                1,
+                &flagged,
+                Some(RWRH),
+                Labeler::Evidence,
+            )),
+        );
+        assert_eq!(ids(root), [plain.to_string()]);
+        // A person's label for the record's own class confirms it.
+        put_record(
+            root,
+            &AnyRecord::ClassLabel(weak_fit_class_label(
+                2,
+                &flagged,
+                Some(RWRH),
+                Labeler::Person,
+            )),
+        );
+        assert_eq!(ids(root), [plain.to_string(), flagged.to_string()]);
+        // A later person's label for another class takes it out again.
+        put_record(
+            root,
+            &AnyRecord::ClassLabel(weak_fit_class_label(
+                3,
+                &flagged,
+                Some(FIVE_RPP),
+                Labeler::Person,
+            )),
+        );
+        assert_eq!(ids(root), [plain.to_string()]);
+        // A file that is not a readable class label never fails the read.
+        let bad = root.join("records/class-labels/2026-10");
+        std::fs::write(bad.join("garbage.json"), "{ not json").unwrap();
+        put_class(root, "20261001-000000-c009", "Not a label");
+        std::fs::copy(
+            root.join(
+                AnyRecord::FailureClass(FailureClass {
+                    id: RecordId::parse("20261001-000000-c009").unwrap(),
+                    at: "2026-10-01T00:00:00Z".parse().unwrap(),
+                    name: "Not a label".into(),
+                    description: "d".into(),
+                    status: ClassStatus::Proposed,
+                    proposed_by: RecordId::parse("20261001-000000-1abc").unwrap(),
+                })
+                .canonical_path(),
+            ),
+            bad.join("wrong-type.json"),
+        )
+        .unwrap();
+        assert_eq!(ids(root), [plain.to_string()]);
+    }
+
+    #[test]
+    fn weak_fit_counted_class_summaries_leave_out_an_unconfirmed_case() {
+        use athena_data::records::Labeler;
+        let class = FailureClass {
+            id: RecordId::parse(RWRH).unwrap(),
+            at: "2026-10-01T00:00:00Z".parse().unwrap(),
+            name: RWRH_NAME.into(),
+            description: "d".into(),
+            status: ClassStatus::Proposed,
+            proposed_by: RecordId::parse("20261001-000000-1abc").unwrap(),
+        };
+        let mut records = crate::store::Records {
+            classes: vec![class],
+            introspections: vec![weak_fit_case(RWRH, 2, false), weak_fit_case(RWRH, 3, true)],
+            ..crate::store::Records::default()
+        };
+        let counts = |records: &crate::store::Records| -> (usize, usize) {
+            let summaries = counted_class_summaries(records);
+            assert_eq!(summaries.len(), 1);
+            (summaries[0].cases, summaries[0].jobs)
+        };
+        assert_eq!(counts(&records), (1, 1), "the flagged case is left out");
+        // The unfiltered input counts both, so the filter is what leaves it out.
+        let unfiltered =
+            athena_context::briefs::class_summaries(&records.introspections, &records.classes);
+        assert_eq!((unfiltered[0].cases, unfiltered[0].jobs), (2, 2));
+        // A judgement label for the record's own class brings it back.
+        let flagged = records.introspections[1].id.clone();
+        records.class_labels = vec![weak_fit_class_label(
+            1,
+            &flagged,
+            Some(RWRH),
+            Labeler::Evidence,
+        )];
+        assert_eq!(
+            counts(&records),
+            (1, 1),
+            "an evidence label does not confirm"
+        );
+        records.class_labels = vec![weak_fit_class_label(
+            1,
+            &flagged,
+            Some(RWRH),
+            Labeler::StrongerModel,
+        )];
+        assert_eq!(counts(&records), (2, 2));
     }
 }

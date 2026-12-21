@@ -422,7 +422,7 @@ pub fn later_similar_task_line(records: &Records) -> String {
         .collect();
     let result = athena_data::records::later_similar_task(
         &landed,
-        &records.introspections,
+        &crate::introspect::counted_introspections(&records.introspections, &records.class_labels),
         &crate::proposals::current(&records.proposals),
         MIN_LATER_SAME_CLASS_JOBS,
     );
@@ -1986,6 +1986,23 @@ mod later_similar_task_line_tests {
         assert_eq!(same, "later similar task: prevented");
         assert_eq!(other, "later similar task: not shown");
         assert_ne!(same, other);
+    }
+
+    #[test]
+    fn weak_fit_flagged_later_recurrence_does_not_block_prevented() {
+        // A later introspection of the proposal's class on a later job is a recurrence and blocks `prevented`.
+        let mut records = records_with_later("code");
+        records.introspections.push(finding(20));
+        assert_eq!(
+            later_similar_task_line(&records),
+            "later similar task: not shown"
+        );
+        // The same record, flagged as a weak fit that no label confirmed, is not counted as a recurrence.
+        records.introspections[3].flags = vec![crate::introspect::WEAK_FIT_FLAG.into()];
+        assert_eq!(
+            later_similar_task_line(&records),
+            "later similar task: prevented"
+        );
     }
 
     #[test]

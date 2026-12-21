@@ -1,0 +1,410 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-021229-yfvy",
+  "round": 3,
+  "at": "2026-12-21T07:20:11.340743915Z",
+  "invocation_seq": 6,
+  "approach": "Fix at filing time in `Athena::introspect` (introspect.rs:1738-1870). After the first answer is applied and the record is `Recorded` with `new_class` false, a pure matcher looks at the stored contradictions. A contradiction counts when it holds a weak-fit phrase and does not name only some other registry class. The matcher recognises a class by full id, by the id's last 4-character segment, or by the class's registry name as a whole phrase (finding 3). If one counts, there is exactly one more `self.driver.invoke`. It uses the first prompt plus a `recheck` key that quotes the contradiction and the chosen class, and the call sits before `remove_dir_all(&scratch)` at 1836. The second answer is applied to a clone of the pre-answer record. If it names another class or `new`, the clone is stored with no flag. If it keeps the class, the clone is stored with `WEAK_FIT_FLAG`. If the second call or answer is unusable, the first-answer record stands with `WEAK_FIT_FLAG` and `REASK_FAILED_FLAG`, and the introspection does not fail. The second call's spend is added to the kept record. No schema field is added: `flags` is documented as problems code found in the model's answer (athena-data/src/records/introspection.rs:221-222). A flagged record is 'pending' until a judgement label (person or stronger model; `Labeler::is_judgement`, introspection.rs:357) names its own class; an evidence-derived label never confirms. `weak_fit_pending` is applied where a class's repeats are counted from introspections, in four core-side places: (1) `cause_key` (hestia.rs:811), which feeds `repeated_causes`, `try_error_review`, `error_review_backfill` and the status causes; (2) `read_records` (introspect.rs:324), so `Records.cases` (proposal counts and source checks) leaves it out; (3) `later_similar_task_line` (status.rs:413-430), new this round (finding 2); (4) the producer brief's `class_summaries` input at run/mod.rs:1340, through one helper. Two paths are named and left alone, each with a code-cited reason: the evidence-label votes (evidence_labels.rs:156, 246) and the steward's own count of failure classes from raw JSON.",
+  "decisions": [
+    {
+      "choice": "Detect a weak fit with a pure, case-insensitive phrase matcher over the stored (redacted, reworded) contradictions, and skip a contradiction that names only another registry class, by id, by 4-character id suffix or by registry name. Signature: `weak_fit_contradictions(contradictions: &[String], chosen: &RecordId, classes: &[ClassRow]) -> Vec<String>`. Phrases: 'fit is weak', 'fits weakly', 'weak fit', 'poor fit', 'fits poorly', 'does not fit', 'do not fit', 'not a good fit', 'match is uncertain', 'fit is uncertain'. A contradiction 'names' a registry class when (a) a whitespace token with edge punctuation trimmed equals the class id or the id's last '-' segment (the 'class 5rpp' form in v17n), or (b) the lower-cased text holds the class's registry `name` (`ClassRow.name`, introspect.rs:255-258) as a whole phrase, meaning the characters before and after the match are not alphanumeric. It counts when it names no registry class or names the chosen class. It is skipped when it names one or more registry classes and the chosen one is not among them.",
+      "reason": "Answers round-2 finding 3 (the critic's) and round-1 finding 3. December records refer to classes by name as well as by id: mckt writes 'drain-ends-before-merging-green-PR'. A record that keeps class Y and says 'the <name of Z> class does not fit' would otherwise be re-asked and, if the model keeps Y, flagged and hidden from repeats. The name test closes that. The record has only free text, so the accepted reading's small deterministic phrase test is the design. Input forms and how each behaves: 0nm0 contradiction 1 names the chosen id rwrh and matches; 0nm0 contradiction 2 ('9 passing tests ... points against a wholly untested job') has no phrase and does not; x3m7 ('so the match is uncertain', no class named) matches; v17n names only 5rpp, not the chosen 3st6, and does not match; ps8v names only fgdy, not the chosen 870b, and does not match; mckt ('does not fit that class well', no class named) matches. The limits go into D216: a short registry name that is also an ordinary phrase can suppress a re-ask but can never cause a flag, and a weak fit worded without a listed phrase (hn30) is not caught.",
+      "rejected": [
+        {
+          "option": "Recognise a class only by id or 4-character suffix",
+          "why": "This was the round-2 plan. It misses a rejected alternative named by registry name, so a correct record is re-asked and may be flagged."
+        },
+        {
+          "option": "Add a `fit_confidence` field to the answer schema",
+          "why": "It changes the prompt and answer schema, which are out of scope, and needs a record schema change and a round trip."
+        },
+        {
+          "option": "Match the bare words 'uncertain' or 'weak'",
+          "why": "It re-asks on 'the evidence is weak' and similar, spending model calls for nothing."
+        },
+        {
+          "option": "Match on any phrase whatever class the contradiction names",
+          "why": "It flags correct records that note a rejected alternative and hides real repeats."
+        }
+      ]
+    },
+    {
+      "choice": "Re-ask only inside `Athena::introspect`, after the first `apply_answer` leaves the record `Recorded` with `new_class` false and the matcher returns a non-empty list. In code: (a) `let first_prompt = prompt.clone()` before the first spec is built at 1796; (b) `let before = record.clone()` after `record.evidence` is set (1802) and just before the first `apply_answer`; (c) a helper `ask_again` takes one small context struct (event, config, id, scratch, first prompt, chosen class, matching contradictions) so the argument count stays under the lint. It parses the first prompt (pretty JSON from `user_prompt`, 1297-1327), adds `recheck = {chosen_class, contradictions, instruction}` and re-serialises. (d) It builds `spec2 = introspection_spec(...)` and sets `spec2.seq = 1`. (e) It makes one `self.driver.invoke(&spec2, &mut NoSink)` with the same Success, structured and `serde_json::from_value::<Answer>` checks as 1808-1819. (f) It returns the answer or an error text, plus the spend as `Option<IntrospectionEvidence>`. (g) The caller applies the answer to `trial = before.clone()`, chooses the record, then adds the spend to the chosen record's `evidence` (cost and both token counts). (h) `remove_dir_all(&scratch)` at 1836 runs after.",
+      "reason": "One guarded call site and no loop make 'at most once' true by construction (criterion 4). `apply_answer` (1874) stays a pure checker with no driver, and the unit tests that call it directly are untouched. The first prompt is cloned before it moves into the spec at 1796. The real driver names its scratch files by `seq` (claude.rs:548-550), so `seq = 1` keeps the second call's files apart. The spend is added after the choice because the base clone carries only the first call's evidence (set at 1802), so an add made before `record = trial` would be lost. The re-check instruction travels in the user prompt as data, so no prompt file changes. Jev is asked once, before the model call, with the first prompt (1790-1793).",
+      "rejected": [
+        {
+          "option": "Re-ask inside `apply_answer`",
+          "why": "It is a pure checker with no driver, and many tests call it directly."
+        },
+        {
+          "option": "Loop until the model stops listing a weak fit",
+          "why": "The request says once, and a loop has unbounded cost."
+        },
+        {
+          "option": "Re-ask on a first answer that `apply_answer` rejected",
+          "why": "A failed record is read by no count, so the call is wasted."
+        },
+        {
+          "option": "Append plain text after the JSON prompt",
+          "why": "It makes the user prompt invalid JSON; a `recheck` key keeps it well formed."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed `introspect` flow (line numbers are base lines in introspect.rs). Exit 1: the first `invoke` returns Err (1800): unchanged; record Failed ('the model could not run'); no re-ask; committed at 1863; `error_review` skipped (1866); a kill-switch failure is still requeued by `requeue_kill_switch_failures`. Exit 2: the first call is non-Success, has no structured output or invalid JSON (1808-1819): unchanged; Failed; no re-ask. Exit 3: the first answer is rejected by `apply_answer` (1822): unchanged; Failed; no re-ask. Exit 4: the first answer is Recorded and `new` (1839-1841): no re-ask, no flag, new class file committed with the record. Exit 5: Recorded, class kept, no counting contradiction: no re-ask, no flag. Exit 6: counting contradiction, so one re-ask. 6a: the second `invoke` returns Err, including a kill-switch stop: first-answer record, `WEAK_FIT_FLAG` and `REASK_FAILED_FLAG`, status Recorded, `ui.line` gives the reason, not requeued because a Recorded record is not a kill-switch failure. 6b: the second call is non-Success, has no structured output or is unparseable: same as 6a, and its spend is added. 6c: the second answer fails `apply_answer` (trial Failed): same as 6a. 6d: the second keeps the class: trial adopted with `WEAK_FIT_FLAG`. 6e: the second names another registry class: trial adopted, no flag. 6f: the second names a new class: trial adopted, no flag, the new class file committed in the same commit as the record. Exit 7: commit failure (1863): `Err`, unchanged; scratch already removed at 1836. Exit 8: after commit, `error_review` (1866-1868) reads a flagged record through `cause_key`, which returns None until a judgement label confirms it (hestia.rs:3080-3082), so no root-cause request is queued. Exit 9: hold cannot happen; `introspect` has no held state. Exit 10: interrupt (process killed) during the second call: nothing is committed and the scratch directory is left, the same state as a kill during the first call. The pending path (introspect.rs:1539, 1612-1626) calls `introspect`, so the re-ask runs there too.",
+      "reason": "The brief requires a table of every exit of the changed flow. A failed re-ask is recorded and never fails the introspection (criterion 4) because the first answer is already a valid record, and a failed introspection must never block the job that caused it. Every exit after the first answer is either unchanged or keeps a committed, valid Recorded record.",
+      "rejected": [
+        {
+          "option": "Fail the introspection when the re-ask fails",
+          "why": "It would discard a valid first answer and could block the job that caused it."
+        },
+        {
+          "option": "Requeue a record whose re-ask hit the kill switch",
+          "why": "The record is valid and carries the flag, so it stays excluded until labelled; a requeue is for failed records only."
+        }
+      ]
+    },
+    {
+      "choice": "The flag is the fixed constant `WEAK_FIT_FLAG`, matched by equality; a failed re-ask adds the fixed `REASK_FAILED_FLAG`. `weak_fit_pending(i, labels)` is true when the flag is present and the counting label for `i.id` (`labeled::newest_labels`, labeled.rs:174-185) is not a label with `labeled_by.is_judgement()` and `class` equal to `Some(i.failure_class)`. The flag check comes first, so `newest_labels` runs only for flagged records. `counted_introspections<'a>(&'a [IntrospectionRecord], &[ClassLabel]) -> Cow<'a, [IntrospectionRecord]>` returns the input borrowed when nothing is pending and an owned filtered copy otherwise.",
+      "reason": "`newest_labels` ranks a judgement label above an evidence label and otherwise takes the newest. `derive` builds every vote with the introspection's own `failure_class` (evidence_labels.rs:190, 213, 302, 418-427), so an evidence label never judges class fit. If any label confirmed, one `athena score-jev --derive` run would clear almost every flag and undo the change. Requiring a person or stronger-model label for the same class ties 'until a label confirms it' to the existing label path and builds no new workflow. The `Cow` makes the unflagged case (every record today) hand the old slice to the old readers unchanged. A fixed string cannot carry unredacted error text into a record; the reason goes only to `ui.line`. A flagged record stays labellable, because `labeled::unreviewed` (labeled.rs:189) reads no flags and `athena review` finds it through `review.rs:207-229`.",
+      "rejected": [
+        {
+          "option": "Any label for the introspection confirms it",
+          "why": "Evidence labels carry the record's own class unjudged, so one derive run clears the flag."
+        },
+        {
+          "option": "Put the error text in the flag",
+          "why": "Error text is unredacted free text and would be written into records."
+        },
+        {
+          "option": "Treat any non-empty `flags` as pending",
+          "why": "Failed records already carry 'the cause restates what_happened' (introspect.rs:2003); the test is the exact constant."
+        }
+      ]
+    },
+    {
+      "choice": "Apply the pending test at each reader that counts a class's repeats from introspections, all core-side. (1) `cause_key` (hestia.rs:811-824): after the `loosens` guard return None when `crate::introspect::weak_fit_pending(i, &records.class_labels)`; `records` is `store::Records`, whose `class_labels` field is at store.rs:273 and loads at 450. (2) `read_records` (introspect.rs:324-423): read `class-labels` first with `month_files(root, \"class-labels\").unwrap_or_default()`, keep only `Ok(AnyRecord::ClassLabel(l))`, and skip a pending record from `records.cases` and `case_interventions`. (3) status.rs:423-428: `later_similar_task_line` passes `&crate::introspect::counted_introspections(&records.introspections, &records.class_labels)` to `athena_data::records::later_similar_task`. (4) run/mod.rs:1340: replace `class_summaries(&records.introspections, &records.classes)` with `crate::introspect::counted_class_summaries(&records)`, a helper in introspect.rs that does exactly that call over the counted slice, so a test can drive the same code production runs.",
+      "reason": "Answers round-2 finding 2 (critic) and finding 1 (host). Finding 2: `later_similar_task` counts every Recorded introspection of the proposal's class on a later job as a recurrence (athena-data/src/records/introspection.rs:805-815), so a record whose own contradictions say it does not belong could turn the 'later similar task' line to 'not shown' or 'detected earlier'. status.rs is a listed deliverable, so the fix sits inside the listed files. Finding 1: run/mod.rs is not a listed deliverable. It is kept as a one-expression edit. The producer brief's 'Recurring failure classes' section is a per-class repeat count (classes seen in at least `CLASS_MIN_JOBS` = 3 distinct jobs, briefs.rs:383-384, 454-460) built from the same introspections, so leaving it would keep part of the inflation the request names. The accepted reading already expects counting code outside introspect.rs: 'a small edit in hestia.rs and possibly the status or steward counting code'. athena-context is untouched because the filter runs on the core side. Finding 5 (hiding flagged cases from the model): `Records.cases` is the one definition of 'a case of class X' for counting (`proposals::generate`, proposals.rs:274, and source validation, proposals.rs:185-196). It also feeds the earlier cases the model sees (`narrow_cases`, 867-876) and the earlier-case check (1978-1990). The record field `earlier_cases` is documented as 'Introspections of earlier events in the same class, by code' (athena-data/src/records/introspection.rs:200). A record whose class is in doubt and unconfirmed must not be offered as an earlier event of that class, or the next introspection would cite it and carry the same inflated repeat forward in its own `earlier_cases`. Keeping a second, model-only list would need proposals.rs edits, outside the deliverables, and would let a doubtful case in. The behavior change is bounded: only a record that carries the new flag is affected, and none exists before this change, so no existing prompt or count changes. D216 states this. Monotonicity: a later judgement label naming another class returns the record to pending, so it leaves `cases`. A pending proposal citing it then fails source validation with 'not a recorded introspection' (proposals.rs:190-195). That is accepted: the label says the record no longer supports that class's proposal.",
+      "rejected": [
+        {
+          "option": "Filter `repeated_causes` and `try_error_review` separately",
+          "why": "`cause_key` already defines 'is a case' for every cause reader; two edits could drift."
+        },
+        {
+          "option": "Drop the run/mod.rs edit and name the producer-brief counts as a remaining path",
+          "why": "The edit is one expression on the core side, and the section is a repeat count with a 3-job threshold; leaving it keeps part of the inflation."
+        },
+        {
+          "option": "Keep flagged records in `Records.cases` for prompts and filter only the counting readers",
+          "why": "It needs edits to proposals.rs, outside the deliverables, and shows the model a case of a class that its own contradictions doubt."
+        },
+        {
+          "option": "Bail on an unreadable class-label file in `read_records`, as labeled.rs:80-84 does",
+          "why": "It would turn a bad label file into failed introspections and failed proposal runs, which today ignore labels."
+        }
+      ]
+    },
+    {
+      "choice": "Do not change the steward's own per-failure-class counts. Name them in dependents, D216 and the CHANGELOG entry as a remaining path, with the true reason.",
+      "reason": "Answers round-2 finding 4. What Athena computes for the steward, `repeated_failures` (steward.rs:1060-1077), groups jobs that ended rejected or failed by class of work. It reads job outcomes, not introspections or failure classes, so a flagged record cannot inflate it. The steward's workspace holds raw copies of `records/introspections` and `records/failure-classes` (SOURCES, steward.rs:188-195, 253-271), and the steward model counts failure classes itself from that JSON. No code path produces a per-failure-class count for it, so there is nothing to filter. A code-computed section could be appended in `consult` (1495-1502) without changing the signature of `brief` or its test calls at 2675 and 2695. That claim is correct and is not the reason. The reason is that such a section is new text in the steward's user prompt, which sits under the request's out-of-scope item 'Changing prompts or other agent prompt files'. steward.rs is also not a listed deliverable. The stored `flags` text is inside each record, so the steward can see it. D216 proposes a follow-up: a code-counted per-failure-class section for the steward that uses `counted_introspections`.",
+      "rejected": [
+        {
+          "option": "Append a per-failure-class count section in `consult`",
+          "why": "It adds steward prompt text and edits steward.rs, outside the request's scope and the listed deliverables."
+        },
+        {
+          "option": "Say nothing about the steward",
+          "why": "The request names the steward's per-class counts, so the gap must be stated."
+        }
+      ]
+    },
+    {
+      "choice": "Leave the evidence-label votes unchanged: `retry_vote` (evidence_labels.rs:156-230) and `recurrence_vote` (246-309), and `derive` (372-432). List them in dependents with the reason.",
+      "reason": "Answers the second half of round-2 finding 2, by giving a stated reason as the finding allows. Neither vote counts a class's recurrences for any repeat detector or count. Every `Vote` carries the record's own class, `class.clone()` (evidence_labels.rs:190, 213, 302). A flagged later record can change only whether an evidence label exists for an earlier record and the prose of its `basis` ('kept recurring' against 'did not recur'), never a class or a count. Under decision 4 an evidence label can never confirm a flagged record, so these labels cannot undo the flag. They feed Jev scoring (labeled.rs), which is out of scope ('Changing the Jev shadow scoring'). Editing evidence_labels.rs would also leave the listed deliverables.",
+      "rejected": [
+        {
+          "option": "Skip pending records in `recurrence_vote` and `retry_vote`",
+          "why": "It edits a file outside the deliverables for no effect on any repeat count, since the votes keep the record's own class."
+        }
+      ]
+    },
+    {
+      "choice": "The weak-fit matcher is a matching rule over model output, not a request-reading check. Each input form maps to a named unit test in introspect.rs. `weak_fit_phrases_match_the_december_wordings` is a table test over: (a) 0nm0 contradiction 1, which names the chosen id and matches; (b) x3m7, no class named, which matches; (c) 'does not fit' with no class named, which matches; (d) upper-case and mixed-case phrases, which match; (e) a phrase beside another registry class's full id only, which does not match; (f) the same with 'class 5rpp', the abbreviated form, which does not match; (g) a phrase naming both the chosen and another class, which matches; (h) the 0nm0 contradiction 2 ('9 passing tests ... points against a wholly untested job'), which does not match; (i) 'the evidence is weak' and 'uncertain' alone, which do not match; (j) an empty list, which does not match; (k) a phrase beside another class named only by its registry name, such as 'The drain-ends-before-merging-green-PR class does not fit', which does not match; (l) the same name in different letter case, which does not match; (m) a phrase beside the chosen class's registry name, which matches.",
+      "reason": "I read crates/athena-core/tests/refusal_corpus.rs. Its only introspection cases are the request-text fixtures 'structural-term-introspection-line-in-the-corpus-copy-is-accepted' (line 1865) and 'ambiguous-name-introspection-line-is-accepted' (line 2084). They check how request text is read, which this change does not alter, so no corpus case exists for the matcher and none is added. `cargo test -p athena-core --test refusal_corpus` stays a demonstration that the producer and the verifier run, as a regression guard for those two cases and the rest. I cannot run it and cite no result.",
+      "rejected": [
+        {
+          "option": "Add refusal_corpus cases for the matcher",
+          "why": "That corpus checks how requests are read, and the matcher reads model output."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "Add `WEAK_FIT_FLAG`, `REASK_FAILED_FLAG`, `weak_fit_contradictions` (chosen-class aware, by id, 4-character suffix and registry name), `weak_fit_pending` (judgement label of the same class), `counted_introspections` (Cow) and `counted_class_summaries`; the single guarded re-ask in `Athena::introspect` with its helper, evidence summing and `seq = 1`; the lenient class-label read and the filter in `read_records`; new tests and small fixture helpers (commit helper, `ClassLabel` fixture, a test-only driver that errors on call 2). Existing tests are not edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "purpose": "`cause_key` returns None when `weak_fit_pending(i, &records.class_labels)`; update its doc comment; add the criterion 3 test with its control and label cases.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "`later_similar_task_line` passes `counted_introspections(...)` to `later_similar_task`; add one test to the existing `later_similar_task_line_tests` module showing a flagged later recurrence does not block 'prevented'.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "One expression at line 1340: `failure_classes: crate::introspect::counted_class_summaries(&records)`, so the producer brief's recurring-class counts leave out unconfirmed weak-fit records. This file is not a listed deliverable; the reason is in decision 5.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Under [Unreleased], an entry naming the weak-fit re-ask, the flag, which counts leave flagged records out until a person or stronger-model label confirms the class (repeat detection, proposal counts, the later-similar-task line, the producer brief's class counts), and the steward's own failure-class counts as a remaining path.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D216 after D215, in D215's layout (Status, Case, Root cause, Files): the root cause (a class kept despite the record's own contradictions counted as a repeat), the single re-ask, the flag, the judgement-label rule and why evidence labels do not confirm, why flagged cases leave the model's earlier cases, the lenient label read, the non-monotonic case, the matcher's limits (names, abbreviations, unlisted wordings), the evidence votes left unchanged, and the steward's per-class counts as the remaining path with the proposed follow-up.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In introspect.rs add the constants `WEAK_FIT_FLAG` and `REASK_FAILED_FLAG` and the phrase list. Add the pure `weak_fit_contradictions(&[String], &RecordId, &[ClassRow]) -> Vec<String>` with the chosen-class rule: a whitespace token (edge punctuation trimmed, lower-cased) equal to a registry id or its last '-' segment names that class, and so does the class's registry name found as a whole phrase (non-alphanumeric characters on both sides). A contradiction that names registry classes but not the chosen one is skipped. Add `pub fn weak_fit_pending(&IntrospectionRecord, &[ClassLabel]) -> bool` (flag present, and the label from `crate::labeled::newest_labels` is not a judgement label whose `class` equals `failure_class` and is `Some`). Add `pub fn counted_introspections<'a>(&'a [IntrospectionRecord], &[ClassLabel]) -> Cow<'a, [IntrospectionRecord]>` and `pub fn counted_class_summaries(&crate::store::Records) -> Vec<athena_context::briefs::ClassSummary>`, which calls `class_summaries` over the counted slice and `records.classes`.",
+    "In `read_records` (introspect.rs:324-423), read `class-labels` first with `month_files(root, \"class-labels\").unwrap_or_default()`, parse each file with `AnyRecord::parse` and keep only `Ok(AnyRecord::ClassLabel(l))`. In the introspection loop, skip a record from `records.cases` and `case_interventions` while `weak_fit_pending` is true. Do not drop it from any other collection.",
+    "In `Athena::introspect`, clone the prompt before building the first spec (1796). After `record.evidence` is set (1802) and before the first `apply_answer`, take `let before = record.clone()`. After the first `apply_answer`, when `record.status == Recorded && !record.new_class`, compute `weak_fit_contradictions(&record.contradictions, class, &past.classes)`. When it is non-empty, call the new helper `ask_again` with a small context struct, so the argument count stays under the lint. The helper adds the `recheck` key to the parsed first prompt (chosen class id, the matching contradictions, one instruction: keep the class only if it fits, else name another registry class or `new`, same schema), builds `spec2` with `introspection_spec`, sets `spec2.seq = 1`, makes the one `self.driver.invoke(&spec2, &mut NoSink)`, and applies the same Success, structured and `from_value::<Answer>` checks. It returns the answer or an error text, plus the spend as `Option<IntrospectionEvidence>`. Keep all of this before `remove_dir_all(&scratch)` at 1836.",
+    "In the caller, on `Ok(answer)`, apply it to `trial = before.clone()` with the same arguments (`self.apply_answer`). If `trial.status == Recorded`, adopt it (`record = trial`, `new_class = added`), and push `WEAK_FIT_FLAG` only when the class is kept (`!trial.new_class` and `trial.failure_class` equals the first class). Otherwise, and on `Err(why)`, keep the first-answer record, push `WEAK_FIT_FLAG` and `REASK_FAILED_FLAG`, and `ui.line` the reason (never the model's text in the flag). After choosing, add the spend (cost and input and output tokens) to the kept record's `evidence`. Never loop and never fail the record. Add a short `ui.line` when a re-ask starts.",
+    "In hestia.rs `cause_key` (811-824), after the `loosens` guard return None when `crate::introspect::weak_fit_pending(i, &records.class_labels)`. Update the doc comment to say that a record flagged as a weak fit is not a case until a person or stronger-model label confirms its class. In status.rs `later_similar_task_line` (423-428), pass `&crate::introspect::counted_introspections(&records.introspections, &records.class_labels)` in place of `&records.introspections`. In run/mod.rs:1340, replace the argument with `crate::introspect::counted_class_summaries(&records)`.",
+    "Add the tests; none edits an existing test. In introspect.rs: the criterion 1 test; the criterion 2 tests (a) to (g), including the name-based case and `weak_fit_phrases_match_the_december_wordings`; the five failed-re-ask variants, with the small test-only `AgentDriver` that delegates call 1 to a `FakeAgentDriver` and returns `DriverError::Stopped` on call 2; `weak_fit_read_records_leaves_out_an_unconfirmed_case`; `weak_fit_counted_class_summaries_leave_out_an_unconfirmed_case`. In hestia.rs: the criterion 3 test with its control and label cases. In status.rs: `weak_fit_flagged_later_recurrence_does_not_block_prevented` in the existing `later_similar_task_line_tests` module. Add small helpers for a committed class registry, a commit, and a `ClassLabel` fixture (an evidence label carries a valid non-empty `basis`). If the gated commit refuses in the `athena_with_outcome` fixture, use the hestia `athena_in` pattern.",
+    "Add the CHANGELOG.md entry under [Unreleased] and append D216 to docs/decisions.md after D215, in D215's layout. Name the root cause, the single re-ask, the judgement-label rule and why evidence labels do not confirm, why flagged cases leave the model's earlier cases (the `earlier_cases` meaning), the lenient label read, the non-monotonic case, the matcher's limits, the evidence votes left unchanged and why, and the steward's per-class counts as the remaining path with the true reason. Use no banned boundary word; write 'the person running Athena' where a person must be named.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Also run `cargo test -p athena-core weak_fit`, `cargo test -p athena-core introspect`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli --test introspection`, `cargo test -p athena-cli --test backtest` and `cargo test -p xtask`. Fix any failure at its source."
+  ],
+  "risks": [
+    {
+      "risk": "The phrase matcher is a judgement call. It catches the weak-fit wording of 0nm0 and x3m7 and the 'does not fit' wording, but not the hn30 contradiction ('the tests pin the real h23t shape as accepted ...'). A future model may word a weak fit differently. A short registry name that is also an ordinary phrase, or an id suffix that is an English word, can suppress a re-ask, but never causes a flag.",
+      "mitigation": "The matcher is one pure function with a table test over the real December wordings, including the name-based forms. D216 states the limits, and the phrase list can be extended without changing the flow."
+    },
+    {
+      "risk": "The steward's own per-failure-class counts still include flagged records, because it counts from raw JSON in its workspace and the only way to change that is new steward prompt text, which is out of scope.",
+      "mitigation": "Named as a remaining path in the dependents, the CHANGELOG entry and D216, with a proposed follow-up. Repeat detection, proposal counts, the later-similar-task line and the producer brief's class counts are covered."
+    },
+    {
+      "risk": "A flagged record stays excluded when no person or stronger model ever labels it, so a real repeat can stay hidden. A wrong class label by a person could confirm a record that does not fit.",
+      "mitigation": "The flag is on the record and printed by `athena status`; the record is still in `unreviewed`, so `athena review` shows it. Excluding until judged is the requested behavior. Evidence labels do not clear it."
+    },
+    {
+      "risk": "run/mod.rs is outside the listed deliverables, so the verifier could read the edit as scope growth.",
+      "mitigation": "The change is one expression in run/mod.rs, stated in decision 5. The `Cow` returns the old slice untouched when nothing is flagged, so with no flagged record (today's records) the producer brief and every run test are as before."
+    },
+    {
+      "risk": "The unit-test fixture `athena_with_outcome` may not satisfy the gated `commit_records` (commits.rs:255-276); no existing unit test in introspect.rs runs `introspect` end to end.",
+      "mitigation": "Step 6 moves the fixture to the hestia `athena_in` pattern, which already commits records and queues requests in plain tempdir repositories. The re-ask and flag live in `introspect`, so the code under test is the same."
+    },
+    {
+      "risk": "The extra model call adds cost to introspections with a weak-fit contradiction, up to twice the reader budget for one introspection.",
+      "mitigation": "At most one extra call, and only when the matcher fires. Its spend is added to `record.evidence`, so cost accounting stays accurate."
+    },
+    {
+      "risk": "Applying the second answer to a clone can log 'dropped earlier case' lines through `ui` twice.",
+      "mitigation": "The lines are informational only. The record keeps the dropped ids of the answer that is adopted."
+    },
+    {
+      "risk": "The re-check instruction travels in the user prompt because the system prompt is out of scope, so the model might ignore it.",
+      "mitigation": "A model that ignores it keeps the class and the record is flagged, which is the conservative outcome. The tests cover the code paths with a scripted driver; the model's behavior on the re-check is observable later from the stored flags."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`cause_key` returns None for a weak-fit-flagged record that no judgement label confirms",
+      "dependent": "crates/athena-core/src/hestia.rs `repeated_causes` (905), `Athena::try_error_review` (3075-3083), `error_review_backfill` (2919), the other readers of `repeated_causes` (978, 1896), crates/athena-core/src/status.rs:1303-1317 (causes and `learning::join`) and crates/athena-cli/src/display.rs:1211 `repeated_causes_section`",
+      "kind": "code",
+      "test": "cargo test -p athena-core weak_fit (the hestia test with its control, evidence-label, other-class, `None`-label, person-label and stronger-model-label cases). The existing hestia tests at 4597-4628, 4659, 4746, 4817, 4902, 4938 and 5037 run unchanged, since no record carries the flag. status.rs needs no edit for this path: it reads causes only through `repeated_causes`.",
+      "reason": null
+    },
+    {
+      "name": "`Records.cases` and `case_interventions` built by `read_records` leave out an unconfirmed weak-fit-flagged record",
+      "dependent": "crates/athena-core/src/proposals.rs:187 (source validation) and 274 (`generate`: cases per class, `REPEAT_THRESHOLD` 3 at proposals.rs:36) and 349-350 (`case_interventions`); `narrow_cases` (introspect.rs:867); the earlier-case check in `apply_answer` (1978-1990); crates/athena-cli/src/backtest.rs `introspection_for`; every caller of `read_records`",
+      "kind": "code",
+      "test": "cargo test -p athena-core weak_fit (the `read_records` test); cargo test -p athena-core proposals; cargo test -p athena-cli --test backtest. The filter drops only a record carrying the new flag, and none exists today, so existing proposals, backtest output and model prompts do not change. Hiding such a case from the model's earlier cases is intended (decision 5).",
+      "reason": null
+    },
+    {
+      "name": "A confirmed record drops out of `cases` again when a later judgement label names another class",
+      "dependent": "crates/athena-core/src/proposals.rs:185-196, the check that each proposal source is in `records.cases`",
+      "kind": "rule",
+      "test": null,
+      "reason": "Accepted. A pending proposal citing such a record fails source validation with 'not a recorded introspection', the same message as for any source that is not a case. A label saying the class is wrong means the record no longer supports that class's proposal. The `read_records` test asserts the record leaves `cases` after the later label, and D216 states the case."
+    },
+    {
+      "name": "`read_records` now reads `records/class-labels`",
+      "dependent": "crates/athena-core/src/introspect.rs:324-423 `read_records`; its callers crates/athena-cli/src/backtest.rs (error tests at crates/athena-cli/tests/backtest.rs:893 and 903), introspect.rs:1742 and proposals generation",
+      "kind": "code",
+      "test": "The class-label read is lenient (`month_files(..).unwrap_or_default()`, only `Ok(AnyRecord::ClassLabel)` kept), so there is no new error path. The new `read_records` test writes a garbage file and a wrong-type file under `records/class-labels/` and asserts Ok. Also cargo test -p athena-cli --test backtest.",
+      "reason": null
+    },
+    {
+      "name": "The 'later similar task' line counts later Recorded introspections of the proposal's class as recurrences",
+      "dependent": "crates/athena-core/src/status.rs:413-430 `later_similar_task_line`, called at 1418; `athena_data::records::later_similar_task` (athena-data/src/records/introspection.rs:781-825); crates/athena-cli/src/display.rs:1449 (prints the line); crates/athena-cli/tests/status_build_measurement.rs:119-145",
+      "kind": "code",
+      "test": "cargo test -p athena-core weak_fit (`weak_fit_flagged_later_recurrence_does_not_block_prevented`: unflagged 'not shown', flagged 'prevented'). The existing `later_similar_task_line_tests` (status.rs:1974-1997) and the cli test run unchanged: with no flagged record, `counted_introspections` returns the old slice borrowed.",
+      "reason": null
+    },
+    {
+      "name": "The improvement-cycle line reads introspections",
+      "dependent": "crates/athena-core/src/status.rs:1413 `improvement_cycle` and athena-data/src/records/introspection.rs:672-725",
+      "kind": "code",
+      "test": null,
+      "reason": "Unaffected. It asks whether any Recorded introspection with a class exists ('findings non-empty', 677-680, 711) and whether a proposal links to one. It is not a repeat count, and a flagged record is still a finding. It is not changed."
+    },
+    {
+      "name": "The producer brief's recurring-failure-class counts",
+      "dependent": "crates/athena-core/src/run/mod.rs:1340 and crates/athena-context/src/briefs.rs:406-440 `class_summaries`, listed from CLASS_MIN_JOBS (384) and `failure_classes_section` (454-460)",
+      "kind": "code",
+      "test": "cargo test -p athena-core weak_fit (`weak_fit_counted_class_summaries_leave_out_an_unconfirmed_case`, which drives the same `counted_class_summaries` helper that run/mod.rs now calls). briefs.rs and its tests (briefs.rs:2781 and 2838) are not edited. With no flagged record the input equals the old input, so the run tests are unchanged. run/mod.rs is outside the listed deliverables and is kept as a one-expression edit for the reason in decision 5.",
+      "reason": null
+    },
+    {
+      "name": "Evidence votes count later Recorded introspections of the class",
+      "dependent": "crates/athena-core/src/evidence_labels.rs `retry_vote` (156-230), `recurrence_vote` (246-309) and `derive` (372-432)",
+      "kind": "code",
+      "test": null,
+      "reason": "Not changed (decision 7). Every `Vote` carries the record's own class (190, 213, 302), so a flagged later record changes at most whether an evidence label exists for an earlier record and its `basis` prose, never a class or a count. The labels feed Jev scoring (shadow, out of scope). Under the plan's rule an evidence label cannot confirm a flagged record, so these labels cannot undo the flag. The existing evidence_labels tests run unchanged."
+    },
+    {
+      "name": "The steward's own per-failure-class counts",
+      "dependent": "crates/athena-core/src/steward.rs `repeated_failures` (1060-1077), `brief` (1333-1403; test calls at 2675 and 2695), `consult` (1473-1502), SOURCES (174-208), `GitView::workspace` (253-271)",
+      "kind": "code",
+      "test": null,
+      "reason": "Not changed; named as a remaining path in D216 and the CHANGELOG entry. `repeated_failures` groups jobs by class of work and reads no introspection, so it cannot be inflated by a flagged record. The steward counts failure classes itself from raw copies of `records/introspections` and `records/failure-classes`, so no code path exists to filter. A computed section appended in `consult` would be new steward prompt text, which is out of scope, in a file that is not a listed deliverable. The flag text is visible in each record's `flags`. D216 proposes the follow-up."
+    },
+    {
+      "name": "Other readers of `records.introspections`",
+      "dependent": "crates/athena-core/src/status/planning.rs:121 (`later_causes`), crates/athena-core/src/reading/retry.rs:91 and 143 (retry seed), crates/athena-core/src/review.rs:207-229 (`find`) and `labeled::unreviewed` (labeled.rs:189), crates/athena-core/src/class_trend.rs, context_load.rs and role_need.rs",
+      "kind": "code",
+      "test": null,
+      "reason": "Unaffected and not changed. planning.rs:121 looks for a later introspection that cites a landed job in its text. retry.rs picks the introspection of a given retried job as a retry seed. review.rs finds an introspection by id, and a flagged record must stay reviewable because a judgement label is what confirms it. `unreviewed` reads no flags. A search of class_trend.rs, context_load.rs, role_need.rs and learning.rs for `introspection`, `failure_class`, `cause_key` and `repeated_causes` found only a test fixture at learning.rs:90."
+    },
+    {
+      "name": "`Athena::introspect` may make one more model call",
+      "dependent": "crates/athena-core/src/run/mod.rs:461 `go_with_stages` and `introspect_job` (introspect.rs:1470); crates/athena-core/src/manage.rs:400 `intervene` and :513 `start_with` through `run_pending_introspections` (introspect.rs:1612-1626); crates/athena-core/src/reading.rs:1570 `correct`; crates/athena-cli/tests/introspection.rs",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test introspection. Every caller reaches the re-ask only through `introspect()`, and it fires only when the first answer is Recorded, not `new`, and holds a counting weak-fit contradiction. A search of crates/*/tests for `contradictions` found only empty lists, so no fixed-answer test reaches the re-ask; the new unit tests count calls exactly. It never fails a job.",
+      "reason": null
+    },
+    {
+      "name": "`record.flags` gains `WEAK_FIT_FLAG` and `REASK_FAILED_FLAG`",
+      "dependent": "crates/athena-core/src/status.rs:912 `IntrospectionView.flags` and crates/athena-cli/src/display.rs:1646",
+      "kind": "code",
+      "test": "cargo test -p athena-cli (the existing display tests print arbitrary flags); the criterion 1 test asserts the flag.",
+      "reason": "Both print every flag string unchanged, so the new flags show in `athena status <job>` with no code change. `flags` is an existing `Vec<String>` documented as 'Problems code found in the model's answer, such as a cause that restates the event' (athena-data/src/records/introspection.rs:221-222). A class kept despite the record's own contradictions is such a problem, so the meaning matches and no new field is needed."
+    },
+    {
+      "name": "Class-label records are read as the confirmation of a flagged class",
+      "dependent": "crates/athena-core/src/labeled.rs `newest_labels` (174) and `unreviewed` (189); crates/athena-core/src/evidence_labels.rs `derive` (372-432); crates/athena-core/src/review.rs; `store::Records.class_labels` (store.rs:273, loaded at 450)",
+      "kind": "code",
+      "test": "cargo test -p athena-core weak_fit (the evidence-label case keeps the record excluded); cargo test -p athena-core labeled; cargo test -p athena-core evidence_labels.",
+      "reason": "`newest_labels` is reused read-only. Only a label with `labeled_by.is_judgement()` (introspection.rs:357) that names the record's own class confirms. Evidence-derived labels never do, because `derive` stamps the record's own class on every vote. No label writer is changed."
+    },
+    {
+      "name": "Jev shadow questions and the stored `jev` field",
+      "dependent": "crates/athena-core/src/jev.rs and `ask_jev` (introspect.rs:1401, called at 1790-1793)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test labeled and --test introspection (the Jev cases).",
+      "reason": "Jev is asked once, before the model call, with the first prompt, and its answers are read by nothing in the re-ask. The re-ask changes neither Jev's questions nor its stored answers, which are out of scope."
+    },
+    {
+      "name": "Record schema",
+      "dependent": "crates/athena-data/src/records/introspection.rs `IntrospectionRecord` (field `flags`, 222) and the `athena.introspection/1` schema; `check_record_file`",
+      "kind": "rule",
+      "test": "cargo test -p athena-data",
+      "reason": "No field, schema name or version changes. `flags` is an existing `Vec<String>`, so the record round trip and `check_record_file` need no change."
+    },
+    {
+      "name": "The second call reuses the first call's spec settings",
+      "dependent": "crates/athena-core/src/introspect.rs:2053-2097 `introspection_spec`: athena.toml `[models] reader`, `reader_effort`, `[budget] reader_usd`, `reader_timeout_s`",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The helper calls `introspection_spec` with the same `config`, so it reads the same existing keys and changes none. Each call gets its own `reader_usd` budget and `reader_timeout_s` timeout, so the worst case is twice the first call's budget for one weak-fit introspection. The live athena.toml values are not edited (out of scope)."
+    },
+    {
+      "name": "New decisions entry and CHANGELOG text",
+      "dependent": "docs/decisions.md (new D216 after D215, line 6887), CHANGELOG.md; xtask/tests/policy.rs `boundary_words()` scan of tracked files",
+      "kind": "rule",
+      "test": "cargo test -p xtask (the boundary scan).",
+      "reason": "The new text must avoid the banned words; the producer writes 'the person running Athena' where it must refer to anyone. Existing entries are untouched."
+    },
+    {
+      "name": "Request-reading refusal corpus",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs: cases 'structural-term-introspection-line-in-the-corpus-copy-is-accepted' (line 1865) and 'ambiguous-name-introspection-line-is-accepted' (line 2084), and the `introspection(...)` fixture helpers",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": "The corpus checks how requests are read, with introspection lines only as request-text fixtures. The change does not alter any text those fixtures use."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New unit test `weak_fit_class_is_asked_again_with_the_contradiction_and_flagged_when_kept` in the `tests` module of introspect.rs. Fixture: `athena_with_outcome(OutcomeState::Rejected, \"verification failed\", None, None, true)` (introspect.rs:2304-2382; it commits athena.toml and defaults.toml, so the redactor and `JobConfig::at` work). Add the registry class `20261017-075355-rwrh` with the existing `put_class` (2862) and a second class for the criterion 2 tests, then commit with `git add -A` and `git commit` via a small commit helper. Build an `Event` (introspect.rs:807; job `JOB`, trigger Rejection, class_of_work code, category rejected) and call `athena.introspect(event, &crate::Quiet)`. The driver is injected by assigning `athena.driver = Arc::new(FakeAgentDriver::new(script))`. The script keeps an `AtomicUsize` counter and a `Mutex<Vec<String>>` of `spec.user_prompt`. It returns `FakeTurn::output(json!({...}))` with `cost_usd` 0.10 and 100 input tokens on call 1, and 0.05 and 50 on call 2 (`FakeTurn.cost_usd` and `usage`, athena-agent/src/fake.rs:16-25). The JSON is the shape of 0nm0: `failure_class` rwrh, `new_class` null, empty `earlier_cases`, and `contradictions` holding the two 0nm0 sentences ('... so the fit is weak.' naming rwrh, and the '9 passing tests ...' line). `cause` differs from `what_happened`, `prevention_kind` is code-check, and all other fields are non-empty. Both calls return the same answer, so the stub keeps the class. Asserts: the returned record is Recorded, `failure_class` is rwrh, `new_class` is false, `flags == [WEAK_FIT_FLAG]`; the counter is exactly 2; `prompts[1]` contains 'so the fit is weak' and the key `recheck`, and `prompts[0]` does not contain `recheck`; `evidence.cost_usd` is within 1e-9 of 0.15 and the tokens sum to 150. The stored record is read back with `Records::load(&athena.git, &athena.head().unwrap())` (as hestia tests do) and carries the flag.",
+      "command": "cargo test -p athena-core introspect",
+      "observes": "The returned and the committed record are Recorded, keep rwrh, and carry `WEAK_FIT_FLAG`. The driver ran exactly twice. The second prompt quotes the weak-fit contradiction and the first does not. The stored evidence is the sum of both calls.",
+      "fails_without": "Without the re-ask the call counter stays at 1, so the `prompts.len() == 2` assertion fails. Without the flag, `flags` lacks `WEAK_FIT_FLAG` and that assertion fails. Without the cost sum, `evidence.cost_usd` and the token counts equal the first call's only and the sum assertion fails. All three fail on the base tree.",
+      "seam": "Production entry `Athena::introspect` (introspect.rs:1738). Guards: first answer Recorded, `!record.new_class`, and a non-empty `weak_fit_contradictions`. Fixture: `athena_with_outcome` (exists, introspect.rs:2304) with the registry class from the existing `put_class` (2862) and a commit helper that step 6 adds. Injection: assigning the `driver` field of `Athena`, as the fixture itself does at 2365-2369 with `FakeAgentDriver::new(Box::new(|_| ...))`. `FakeAgentDriver` and `FakeTurn` exist and supply only the model's answers; the matcher, the re-ask, the flagging and the evidence sum are production code. The seam exists today; the plan adds the tests and the commit helper. Risk: no existing unit test in introspect.rs calls `introspect` end to end (only the cli test crate does), so if the gated `commit_records` (commits.rs:255-276) refuses in this fixture, step 6 moves the fixture to the hestia `athena_in` pattern, which commits records in a plain tempdir."
+    },
+    {
+      "criterion": 2,
+      "method": "Same module, fixture and driver seam as criterion 1; the second reply differs per test. (a) `weak_fit_second_answer_moves_to_another_class_is_not_flagged`: the second reply names a second committed registry class; assert `failure_class` is that class, `flags` is empty, 2 calls, and the summed evidence. (b) `weak_fit_second_answer_names_a_new_class_is_not_flagged`: the second reply is `failure_class: \"new\"` with `new_class {name, description}`; assert `new_class` true, no flag, 2 calls, and that `Records::load(...).classes` holds the new class. (c) `weak_fit_absent_makes_one_call_and_no_flag`: the first answer keeps rwrh with only the '9 passing tests ... points against a wholly untested job' contradiction; assert exactly 1 call and no flag. (d) `weak_fit_phrase_beside_a_new_class_answer_makes_one_call`: first answer `new` with a phrase; 1 call. (e) `weak_fit_phrase_about_another_class_makes_one_call`: the first answer keeps rwrh with 'The registry class <second class id> does not fit this event.'; exactly 1 call and no flag. (f) `weak_fit_phrase_about_another_class_by_name_makes_one_call` (finding 3): the first answer keeps rwrh with 'The <second class registry name> class does not fit this event.'; exactly 1 call and no flag. (g) `weak_fit_phrases_match_the_december_wordings`: a pure test of `weak_fit_contradictions` over input forms (a) to (m) of the matcher decision, using the real December texts from 0nm0, x3m7, v17n, ps8v, mckt and hn30 as inputs plus the name-based cases.",
+      "command": "cargo test -p athena-core introspect",
+      "observes": "In (a) and (b) the second answer's class is stored and `flags` is empty. In (c) to (f) the counter is exactly 1 and `flags` is empty. In (g) the 0nm0, x3m7, mckt, 'does not fit', mixed-case, chosen-name and both-classes forms match; the other-id, other-abbreviation, other-name, '9 passing tests', hn30, v17n, ps8v, 'the evidence is weak' and empty-list forms do not.",
+      "fails_without": "If the re-ask always flagged, the move and new-class tests see a flag and fail. If the matcher were missing or too loose, the no-weak, other-class and other-name tests see 2 calls and fail. If the second answer were ignored, the record keeps its first class and the move test fails. If the new-class file were not committed with the record, the `classes` assertion fails. All fail on the base tree or on a variant that drops the rule.",
+      "seam": "Production entry `Athena::introspect` with the same fixture and driver injection as criterion 1; the second `FakeTurn` is set per test. Test (g) calls the pure function `weak_fit_contradictions` with a `Vec<ClassRow>` built in the test and no driver. The seam exists today (see criterion 1); the plan adds the tests."
+    },
+    {
+      "criterion": 3,
+      "method": "(1) A hestia.rs test `weak_fit_flagged_introspection_is_left_out_of_repeat_detection_until_a_judgement_label_confirms_it`, beside the tests at hestia.rs:4684. It uses the existing `athena_in`, `class`, `introspection`, `put` and `put_introspection` helpers (hestia.rs:3564, 3905, 3917, 3955, 3969; the call pattern is at 4645-4652). Two jobs share class c and a cause (`REPEAT_JOBS` is 2, hestia.rs:741). Control: neither record is flagged, `error_review(&second)` returns Some and exactly one root-cause request exists. Flagged: the same fixture in a fresh repository with `second.flags = vec![WEAK_FIT_FLAG.into()]`, so `error_review(&second)` returns None, `request_jobs()` is empty and `repeated_causes(&records)` is empty. Then, each on a fresh repository: an evidence label (with a valid non-empty `basis`, naming the record's own class) keeps the record excluded; a person label naming another class keeps it excluded; a person label with `class: None` keeps it excluded; a person label naming the record's own class makes `repeated_causes` return one cause with 2 introspections and `error_review` queue one request; a stronger-model label naming its own class does the same. (2) introspect.rs test `weak_fit_read_records_leaves_out_an_unconfirmed_case`: write a flagged and an unflagged recorded introspection with `put_record` (2856) under `records/introspections/`; assert `read_records(root).cases` holds only the unflagged one. A person label file under `records/class-labels/` naming its own class brings it back. A later person label naming another class removes it again. An evidence label alone leaves it out. A garbage file and a wrong-type file under `records/class-labels/` leave `read_records` returning Ok with the record still out. (3) introspect.rs test `weak_fit_counted_class_summaries_leave_out_an_unconfirmed_case`: two recorded introspections of one class in two jobs, one flagged, in a `store::Records`; `counted_class_summaries(&records)` (the helper run/mod.rs:1340 now calls) reports 1 case; with a confirming person label, or with the unfiltered input, it reports 2. (4) status.rs test `weak_fit_flagged_later_recurrence_does_not_block_prevented`, added to the existing `later_similar_task_line_tests` module without editing its tests. It reuses `records_with_later(\"code\")` and its `finding(n)` fixture (status.rs:1906-1972) and adds `finding(20)`, a recorded introspection of `rid(9)` on `jid(20)`, which sorts after the accepting job `jid(10)`. Unflagged, the line is 'later similar task: not shown'; with `flags = [WEAK_FIT_FLAG]` it is 'later similar task: prevented'.",
+      "command": "cargo test -p athena-core weak_fit",
+      "observes": "`error_review` returns None for the flagged pair and Some for the control. `repeated_causes` is empty until a person or stronger-model label for the record's own class exists, then has one entry. `Records.cases`, the class summaries and the later-similar-task line omit the flagged record until then. On real records the measure does not change. The six December records quoted in the brief (0nm0, x3m7, mckt, v17n, ps8v, hn30) each show `\"flags\": []`, and the only flag text in code before this change is 'the cause restates what_happened' (introspect.rs:2003) on Failed records. The expected count of records carrying `WEAK_FIT_FLAG` is therefore 0 on the base and the final tree, so every stored count, proposal and cause is as before. The existing repeated-cause tests at hestia.rs:4597-4628, 4659, 4746, 4817, 4902 and 4938 and the existing status tests run unchanged as the independent check.",
+      "fails_without": "On the base tree the flagged half of the hestia test fails: with no `cause_key` change `error_review` queues a request and returns Some. The `read_records` and `counted_class_summaries` halves fail because the flagged case is still counted. The status half fails because the flagged recurrence still blocks 'prevented'. The evidence-label case fails if confirmation accepted any label. The control halves pass on both trees by design.",
+      "seam": "Production entries `Athena::error_review` (hestia.rs:2993), `repeated_causes` (905) and `cause_key` (811), `read_records` (introspect.rs:324), `counted_class_summaries` and `counted_introspections` (new, introspect.rs), and `later_similar_task_line` (status.rs:413). Fixtures: tempdir repositories from `athena_in`, `put_introspection` and `put` in hestia.rs, which exist and write records directly; `put_class` and `put_record` (introspect.rs:2856-2862) exist; `records_with_later` and `finding` in status.rs exist. No model or fake is involved; the introspection records are built with `flags` set. The `ClassLabel` fixture (fields as built at evidence_labels.rs:418-427) is a small helper the test step adds. The seams exist today except that helper."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff of introspect.rs: exactly one added `self.driver.invoke` in `introspect()`, inside an `if` on `record.status == Recorded`, `!record.new_class` and a non-empty `weak_fit_contradictions(..)`, with no loop around it. Then run the tests `weak_fit_failed_reask_keeps_the_first_answer_and_flags_it_*`. They have five variants on the same driver seam and fixture as criterion 1: (i) the second reply is `json!({\"bogus\": 1})`, which is unparseable as `Answer`; (ii) the second turn has outcome `TimedOut` with a detail; (iii) the second turn has `structured: None`; (iv) the second reply is a valid-shaped answer with an empty `cause`, which `apply_answer` rejects; (v) the second `invoke` returns `Err(DriverError::Stopped)` (the kill-switch arm), from a small test-only `AgentDriver` that delegates call 1 to a `FakeAgentDriver` and returns the error on call 2 (fake.rs:93 shows the real fake returns this error type when its registry is stopped).",
+      "command": "cargo test -p athena-core weak_fit",
+      "observes": "In every variant the record is Recorded, keeps the first answer's class and text, and `flags == [WEAK_FIT_FLAG, REASK_FAILED_FLAG]`. The counter is exactly 2 and never 3. In (i) to (iv) the stored evidence is the sum of both calls, and in (v) it is the first call's alone because there is no second output. The introspection did not fail and the record was committed.",
+      "fails_without": "A loop, a second call site or a retry of the re-ask would show in the diff and push the counter to 3 in the failure tests. Without the `REASK_FAILED_FLAG` handling, an unusable second answer would either fail the record or leave it unflagged, and the assertions fail.",
+      "seam": "Production entry `Athena::introspect`; the failure arrives as a scripted `FakeTurn` (outcome, structured output or answer body) or, for (v), from the test-only driver wrapper that returns the driver error. Fixture and injection as criterion 1. The scripted variants exist today; the wrapper driver is added by step 6."
+    },
+    {
+      "criterion": 5,
+      "method": "Read `git diff --stat` and `git diff -- CHANGELOG.md docs/decisions.md crates/athena-core/src/hestia.rs crates/athena-core/src/status.rs crates/athena-core/src/run/mod.rs`. Expected: introspect.rs (constants, matcher, `weak_fit_pending`, `counted_introspections`, `counted_class_summaries`, the re-ask, the `read_records` filter, new tests); hestia.rs (one condition in `cause_key`, its doc comment, one new test); status.rs (one expression in `later_similar_task_line` and one new test in the existing test module); run/mod.rs (one expression at line 1340); CHANGELOG.md (an Unreleased entry naming the weak-fit re-ask, the flag, which counts leave flagged records out until a judgement label confirms them, and the steward's own counts as a remaining path); docs/decisions.md (a new D216 after D215 at line 6887, existing entries untouched). No existing test body changes. Then run `cargo test -p athena-core --test refusal_corpus` (a regression guard; the cases read include 'structural-term-introspection-line-in-the-corpus-copy-is-accepted' and 'ambiguous-name-introspection-line-is-accepted'), `cargo test -p athena-core`, `cargo test -p athena-cli` (the introspection, backtest and labeled tests) and `cargo test -p xtask` (the boundary scan over tracked files).",
+      "command": "git diff --stat",
+      "observes": "The diff touches only the files named here and adds no edit to any existing test body. The existing introspect, hestia, status, proposals, backtest and cli introspection tests pass unchanged.",
+      "fails_without": "An edit to athena.toml, defaults.toml, an existing decisions entry, records/, steward.rs, evidence_labels.rs, proposals.rs or briefs.rs would show in the diff stat. A changed existing test would fail `cargo test` or show in the diff. A banned boundary word in the new text fails `cargo test -p xtask`.",
+      "seam": "No test seam: diff inspection plus the existing suites. The verifier compares the final tree with the base using `git diff`."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three checks Athena runs on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. The re-ask helper takes a small context struct, so no new `#[allow(clippy::too_many_arguments)]` is added (`apply_answer` already carries one, introspect.rs:1873). `apply_answer` is called a second time on the clone with the same arguments.",
+      "command": "cargo fmt --all --check",
+      "observes": "All three exit 0 on the final tree.",
+      "fails_without": "A formatting, lint or test failure on the final tree fails the matching check.",
+      "seam": "The existing check commands; no seam."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "9c0455ce69a18cdd5c283519727f0e3ef003eb50caf284afab81aaacb4219d67"
+}
