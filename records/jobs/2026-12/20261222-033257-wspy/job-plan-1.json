@@ -1,0 +1,260 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-033257-wspy",
+  "round": 1,
+  "at": "2026-12-22T03:37:21.820873403Z",
+  "invocation_seq": 2,
+  "approach": "Add `check_real_records_run(reading, request)` to crates/athena-core/src/reading/surveys.rs, and call it from `refusing_check` in checks.rs as one new `step!` line right after `check_records_measure`. READING_RULES in checks.rs gains the name in the same position (length 15 to 16). For each Behavior criterion the check asks two lexical questions on straight-lowercased text with backticks removed. (a) Does it run an athena read command: the token `athena` or `athena-cli`, then optional dash tokens such as `--`, then `status`, `plan`, `drain-status` or `drain`? This covers `athena status`, `cargo run -p athena-cli -- plan` and similar forms. (b) Does it name the live queue by one of `real records`, `live records`, `real queue`, `live queue`, `records/ queue` or `records/ directory`? A criterion that also holds `--snapshot`, `fixture(s)`, `temp dir`, `temp directory`, `tempdir`, `temporary`, `scratch` or `tmp` is not refused. That keeps `status --snapshot <evidence>` accepted: Athena's own real-records run selects those criteria (run/records_criteria.rs:11-17), and check_records_measure's example, reading.rs:9142 and corpus:375 use them. The one exemption is a `Depends on 20261030-070002-d103` line, read with `dependency_ids_in(request)` (topics.rs:25). The error names the criterion by number and text and says to depend on job 20261030-070002-d103 or run on a fixture or temp dir. Tests: new unit tests in reading.rs (e5sg and sz3z shapes), a new corpus function `real_records_run_cases()` with new INPUT_FORMS tags, and a declared-intended test like records_measure_refusal_is_declared_intended (corpus:3551). The check's doc comment and a CHANGELOG entry carry the declaration \"This check refuses more readings; the higher refusal rate is intended ... expected 3% of newly refused readings\", marked as an estimate. briefs.rs, briefs/reader.rs, run_pin_tests.rs and gate_counts.rs are not edited. The new check is looked up by name only through checks.rs's READING_RULES, which gate_counts.rs:350 and its tests at 870 and 971 read without hard-coded counts. The reader brief's own READING_RULES is a separate 15-line array pinned at 15 by briefs.rs:5327 and 5814, with a 3900-byte and baseline-plus-three-lines size bound at briefs.rs:5385 and 5398. The reader prompt has 2 tokens of budget left. The refusal text is what teaches the reader, on its one re-read.",
+  "decisions": [
+    {
+      "choice": "Place the new `step!(check_real_records_run(reading, request))` immediately after `check_records_measure` in refusing_check, and in the same position in `READING_RULES` (checks.rs:513-529).",
+      "reason": "READING_RULES documents the steps in order (checks.rs:510-512). `every_reading_check_step_is_in_the_reading_rule_list` (gate_counts.rs:971) fails if the step and the list disagree. Earlier checks (survey, history fixture, records measure) are gated on code readings and cannot fire first on the docs-class readings the new tests use. `an_extra_check_with_no_case_is_reported` (corpus:3339) anchors on `step!(check_reading_references(`, which does not move.",
+      "rejected": [
+        {
+          "option": "Last step, after check_reading_references",
+          "why": "A reading that needs repo files could be refused for another reason first, and the topical order (records checks together) would break."
+        },
+        {
+          "option": "Before check_environment_reach",
+          "why": "Gains nothing: the e5sg and sz3z shapes name no host action or located source (surveys.rs:1198-1215 does not list `real records`), so the Environment check does not fire first."
+        }
+      ]
+    },
+    {
+      "choice": "Trigger only on Behavior criteria that hold BOTH an athena read command AND a live-queue phrase, unless they also hold a not-live phrase (`--snapshot`, fixture, temp dir and similar).",
+      "reason": "Existing accepted shapes must stay accepted. Examples: reading.rs:6079 and corpus:2876 (`Run athena status` over `job records`, no `real records`); `status --snapshot evidence` on `real records` (reading.rs:9142, 9204, 9216; corpus:375, 462; run/tests.rs:6585; the surveys.rs:594 example). check_records_measure itself requires the words `real records` (surveys.rs:416), so a bare 'real records + athena' rule would contradict it. Content criteria run nothing, so they are not refused.",
+      "rejected": [
+        {
+          "option": "Refuse any criterion that names `athena status` or `athena plan`",
+          "why": "Would refuse corpus:2876 and reading.rs:6079, whose criteria run the product over fixture job records, and would produce a much higher refusal rate than the declared 3%."
+        },
+        {
+          "option": "Refuse every criterion containing `real records`",
+          "why": "Contradicts check_records_measure, which requires `real records` in the satisfying criterion, and the Athena real-records run (records_criteria.rs:11-17)."
+        }
+      ]
+    },
+    {
+      "choice": "Exempt only when `dependency_ids_in(request)` holds 20261030-070002-d103; do not look the job up in records.",
+      "reason": "The brief makes this the only exemption and puts the landed-or-not question to admission's Depends-on hold (plan.rs:22). The check reads the Reading and request text only, like check_records_measure (surveys.rs:503). `dependency_ids_in` also counts the retry link of a `try again on <job>` request (topics.rs:33-39); the doc comment says so.",
+      "rejected": [
+        {
+          "option": "Exempt when the request merely cites d103 (`job_ids_in`)",
+          "why": "topics.rs:21-24 says a cited id is a reference, not a dependency, so the producer would still be set a criterion it cannot run."
+        },
+        {
+          "option": "Check in the check whether d103 has landed",
+          "why": "Out of scope and needs records, which the reading gate and the plain-copy readers do not have."
+        }
+      ]
+    },
+    {
+      "choice": "Do not add a line to the reader brief's READING_RULES (briefs/reader.rs:305) and do not edit briefs.rs, run_pin_tests.rs or gate_counts.rs.",
+      "reason": "A 16th line breaks briefs.rs:5327 and 5814 (`len() == 15`), 5299 (lines equal rules) and the size bound at 5398 unless those tests change. The brief says the reader prompt has 2 tokens left. The brief's rule list is not required to cover every check: the check-name list at briefs.rs:5312 omits check_timing_claim and check_history_fixture. The refusal error carries the repair and the reader gets one seeded re-read. No test in gate_counts.rs or run_pin_tests.rs pins the rule count.",
+      "rejected": [
+        {
+          "option": "Add a prose rule line and raise the pinned counts and byte bounds",
+          "why": "Touches four more files and the byte bounds, and risks the reader prompt budget, for no check the brief's tests require."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the new check (a reading check, not a stage; no hold, interrupt or error exit exists). Success: no behavior criterion matches, returns Ok, the next step runs (checks.rs step order). Success by exemption: the Depends-on line is found, returns Ok. Refusal: bails with the criterion number and text, `refusing_check` returns `Some((\"check_real_records_run\", err))`, and `read_once` (reading.rs:777) re-reads once with the refusal as correction.",
+      "reason": "Each exit's reader: `check_reading_acceptance` (checks.rs:493) drops the name; `read_once` records it as `reading_attempt.refusal.rule` (gate_counts.rs reads it); stored readings are re-checked through replay.rs:55 `check_reading_text`, used by steward.rs:428 `queued_work`, the drain, and `athena check-reading` (main.rs:782), which holds the item out of the queue until a new read. Error, hold and interrupt exits cannot happen: the function does no I/O, calls no model and reads no records.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading/surveys.rs",
+      "action": "modify",
+      "purpose": "Add `check_real_records_run(reading, request)` with its constants (athena read commands, live-queue phrases, not-live phrases, the d103 job id), a doc comment with the root cause, the limits, the declaration `expected 3% of newly refused readings` (estimate), and the refusal text naming the criterion number and text.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "action": "modify",
+      "purpose": "Add one `step!(check_real_records_run(reading, request));` after `check_records_measure`; add the name to `READING_RULES` (`[&str; 16]`) in the same position; update the check-order doc comment of `check_reading_acceptance`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `real_records_run_*` unit tests in `mod tests` (e5sg and sz3z shapes refused without Depends, accepted with it; fixture, temp dir, `--snapshot` and job-records criteria accepted; error text; gate and check agree).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "purpose": "Add `real_records_run_cases()` wired into `cases()`, the new form tags in `INPUT_FORMS` with its array length, and `real_records_run_step_and_declaration`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an entry under [Unreleased] / Changed for `reading::check_real_records_run`, with the declaration, the estimate label, the exemption and the limits.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In crates/athena-core/src/reading/surveys.rs, after `check_records_measure`, add the constants: `EVIDENCE_SNAPSHOT_JOB = \"20261030-070002-d103\"`, `ATHENA_READ_COMMANDS = [\"status\", \"plan\", \"drain-status\", \"drain\"]`, `LIVE_QUEUE_PHRASES = [\"real records\", \"live records\", \"real queue\", \"live queue\", \"records/ queue\", \"records/ directory\"]` and `NOT_LIVE_PHRASES = [\"--snapshot\", \"fixture\", \"fixtures\", \"temp dir\", \"temp directory\", \"tempdir\", \"temporary\", \"scratch\", \"tmp\"]`.",
+    "Add the helper `athena_command_in(text) -> Option<String>`: split the straight-lowercased text, with backticks replaced by spaces, on white space; trim each token of characters that are neither alphanumeric nor `-`; at a token `athena` or `athena-cli`, skip the following tokens that start with `-` and return `athena <cmd>` if the next token is in `ATHENA_READ_COMMANDS`. Add the doc comment with the root cause, the limits, and the paragraph `This check refuses more readings; the higher refusal rate is intended. ... expected 3% of newly refused readings` marked as an estimate.",
+    "Add `pub fn check_real_records_run(reading: &Reading, request: &str) -> Result<()>`: return Ok when `dependency_ids_in(request)` holds `RecordId::parse(EVIDENCE_SNAPSHOT_JOB)`; otherwise take the first Behavior criterion (numbered from 1 in `acceptance_criteria`) that has an athena read command, holds a `LIVE_QUEUE_PHRASES` phrase (`has_phrase`) and holds no `NOT_LIVE_PHRASES` phrase, and `bail!` with `the reading was refused because criterion N (\"<text>\") runs `<command>` against the real records/ queue, which the producer's copy does not have; depend on job 20261030-070002-d103 (a line `Depends on 20261030-070002-d103` in the request) or run the command on a fixture or a temporary directory`.",
+    "In crates/athena-core/src/reading/checks.rs add `step!(check_real_records_run(reading, request));` directly after the `check_records_measure` step and `\"check_real_records_run\"` after `\"check_records_measure\"` in READING_RULES (`[&str; 16]`); update the order sentence in the `check_reading_acceptance` doc comment.",
+    "In crates/athena-core/src/reading.rs `mod tests` add `real_records_run_*` tests with `behavior_reading` and `refuser_for`: e5sg shape ('Run `athena status` on the real records and list the open jobs') and sz3z shape ('Run `athena plan` against the real records/ queue: the new item is listed held') refused with the check name; the same with the request `Fix the listing.\\nDepends on 20261030-070002-d103` accepted; a cited-only d103 id and a Depends line for another job still refused; fixture, temp dir, `--snapshot evidence` and `job records` criteria accepted; a content-kind criterion not refused; the error holds `criterion 1`, the quoted text, the d103 id, `depend on job` and `fixture`; the gate wrapper gives the same error text.",
+    "In crates/athena-core/tests/refusal_corpus.rs add the form tags (`athena-run-real-records`, `athena-plan-real-queue`, `cargo-run-athena-cli-real-records`, `depends-on-d103-line`, `d103-cited-without-depends`, `athena-run-fixture-or-temp-dir`, `athena-run-snapshot-directory`, `athena-job-records-no-real-records`) to INPUT_FORMS and set its array length to the new count.",
+    "Add `real_records_run_cases()`, built with `case()` and one changed field each (the first criterion becomes a Behavior criterion; the request carries a bullet for it): three Refuse cases (`athena status`, `athena plan` on `records/ queue`, `cargo run -p athena-cli -- status`), and Accept cases for the Depends-on d103 line, a fixture, a temp dir, `--snapshot`, and job records. Wire it into `cases()` (corpus:323). Give each case a source, either `rebuilt from the job brief` for the e5sg and sz3z shapes or its own source for the others, and `bullets_expected`.",
+    "Add the test `real_records_run_step_and_declaration` modelled on `records_measure_refusal_is_declared_intended` (corpus:3551): the step is in `acceptance_check_names(reading_source())`, the doc comment holds the declaration and the estimate wording and parses to `share == Some(3)` through `replay_declaration`, and CHANGELOG.md holds `reading::check_real_records_run`, `20261030-070002-d103`, `higher refusal rate is intended` and `expected 3% of newly refused readings`.",
+    "Add the CHANGELOG.md entry under [Unreleased] / Changed: failure (criteria the records-free producer copy cannot run), the check and its position, the command and queue phrases, the not-live words, the one exemption, the 3% estimate, the limits, and the tests to run.",
+    "Run `cargo fmt --all`, `cargo test -p athena-core`, `cargo test -p athena-core --test refusal_corpus`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`; leave briefs.rs, briefs/reader.rs, run_pin_tests.rs and gate_counts.rs unchanged unless a test fails there, and if one does, edit only what that test pins."
+  ],
+  "risks": [
+    {
+      "risk": "False positives: a legitimate criterion that mentions `real records` and an athena command is refused.",
+      "mitigation": "The match needs both an athena read command and a live-queue phrase on one Behavior criterion, and `--snapshot`, fixture and temp words exempt it. The corpus pins the accepted shapes: `job records`, `--snapshot` and a fixture. The declared 3% is an estimate, and the replay at verification measures the real share."
+    },
+    {
+      "risk": "False negatives: paraphrases and a not-live word elsewhere in the same criterion are missed.",
+      "mitigation": "Documented as a limit in the doc comment and the CHANGELOG entry. The check is lexical, like check_records_measure. It cannot read negation or a command written in other words (`the status command`), and a not-live word (fixture, tmp) in the same criterion exempts it. The verifier and Athena's own real-records run still judge the criterion."
+    },
+    {
+      "risk": "The INPUT_FORMS array length (77 now) must be updated exactly, or the corpus does not compile.",
+      "mitigation": "The producer must set the length to the real number of tags and add each new tag to at least one case. Both are caught at compile time or by `corpus_covers_the_listed_input_forms`."
+    },
+    {
+      "risk": "surveys.rs is already 86847 bytes, so the code-health size limit may flag it.",
+      "mitigation": "The new function stays under 120 lines with small helpers; if Athena's structural pass flags the file after landing, it follows up on its own. No test fails on file size."
+    },
+    {
+      "risk": "`dependency_ids_in` also counts a `try again on <job>` retry link, so a retry request of d103 itself is exempt.",
+      "mitigation": "`dependency_ids_in` is the specified source. The doc comment and a unit test state this: a request that is itself a retry of d103 counts as depending on it."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "refusing_check step list (new step)",
+      "dependent": "crates/athena-core/src/reading.rs:777 `read_once` (calls `refusing_check`) and checks.rs:493 `check_reading_acceptance`",
+      "kind": "code",
+      "test": "cargo test -p athena-core real_records_run; cargo test -p athena-core --test refusal_corpus (`the_wrapper_agrees_with_refusing_check_on_every_case`, corpus:3188)",
+      "reason": null
+    },
+    {
+      "name": "stored readings re-checked by the gate",
+      "dependent": "crates/athena-core/src/reading/replay.rs:55 `check_reading_text` -> crates/athena-core/src/steward.rs:428 `queued_work`, the drain, and crates/athena-cli/src/main.rs:782 `check_reading_command`",
+      "kind": "code",
+      "test": "New corpus cases run the stored shape through `refusing_check`; the existing drain test `a_proposed_request_whose_latest_reading_fails_a_reading_check_is_not_run_by_the_batch` (crates/athena-cli/tests/drain.rs:5847) covers the hold path for any failing check. Stored readings with such a criterion leave the queue until a new read, as for any failing check.",
+      "reason": null
+    },
+    {
+      "name": "refusal-rate declaration",
+      "dependent": "crates/athena-core/src/reading/replay.rs:273 `replay_declaration` and the replay at verification (holds a job that newly refuses over 10% unless its criteria declare a share)",
+      "kind": "rule",
+      "test": "Criterion 5 of the brief declares `expected 3% of newly refused readings`; the new test `real_records_run_step_and_declaration` parses the doc comment through `athena_core::reading::replay_declaration` and asserts `share == Some(3)`, as corpus:3551 does for check_records_measure.",
+      "reason": null
+    },
+    {
+      "name": "READING_RULES (core), length 15 to 16",
+      "dependent": "crates/athena-core/src/reading/checks.rs:513 `READING_RULES` read by crates/athena-core/src/gate_counts.rs:27, 350, 873, 981-991",
+      "kind": "code",
+      "test": "cargo test -p athena-core gate_counts (`reading_rules_are_not_measured_when_no_reading_attempt_was_recorded`, `every_reading_check_step_is_in_the_reading_rule_list`). They iterate the list and hard-code no count, so gate_counts.rs is not edited. crates/athena-core/src/hestia.rs:314, 608 uses only READING_RULES_CHECK_ID and reads rule names from the records.",
+      "reason": null
+    },
+    {
+      "name": "reader brief rule lines and prompt budget",
+      "dependent": "crates/athena-context/src/briefs/reader.rs:305 `READING_RULES` (reader brief), briefs.rs:5299, 5327, 5385-5412, 5814 and the reader budget in docs/system-facts.md (1998 of 2000)",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged: the reader brief's rule array is a separate constant, pinned at 15 lines, and this plan does not touch it or prompts/reader.md, so the budget line stays and `system_facts_budgets_match_computed` is unaffected."
+    },
+    {
+      "name": "criteria shape `status --snapshot` on real records",
+      "dependent": "crates/athena-core/src/run/records_criteria.rs:11-17 (Athena runs behavior criteria that hold `status --snapshot` and `real records`) and the example in `check_records_measure`'s error (surveys.rs:594)",
+      "kind": "code",
+      "test": "Existing tests reading.rs:9204, 9216, 9318-9370 and run/tests.rs:6585; new corpus case `real-records-run-snapshot-accepted`.",
+      "reason": "The new check exempts a criterion holding `--snapshot`, so this shape stays accepted and Athena's own real-records run still receives it."
+    },
+    {
+      "name": "corpus coverage mechanism",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:96 `INPUT_FORMS`, :3213 `corpus_covers_the_listed_input_forms`, :3292 `every_acceptance_check_has_a_refusing_corpus_case`, :3339 `an_extra_check_with_no_case_is_reported`, :3719 `no_check_bypasses_refusing_check`",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus",
+      "reason": null
+    },
+    {
+      "name": "dependency_ids_in as the exemption source",
+      "dependent": "crates/athena-core/src/reading/topics.rs:25 `dependency_ids_in` (also used by plan.rs:22 for the admission hold and topics.rs:376 `plan_entry`)",
+      "kind": "code",
+      "test": null,
+      "reason": "Read only; the plan adds a caller and changes no behavior of the function."
+    },
+    {
+      "name": "governance files",
+      "dependent": "athena.toml, defaults.toml, .github/workflows",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Unchanged: no config key, check name for the CI or host setting is added or read; the new check name appears only in READING_RULES, docs and tests."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff: `check_real_records_run` is `pub fn` in surveys.rs and is exported by `pub use surveys::*` (reading.rs:72). checks.rs has exactly one new `step!(check_real_records_run(reading, request));` line in `refusing_check`, plus the READING_RULES entry. Also run `cargo test -p athena-core --test refusal_corpus real_records_run_step_and_declaration`, which checks that `acceptance_check_names(reading_source())` holds `check_real_records_run` and that `check_reading_acceptance`'s body names no check directly (the existing `no_check_bypasses_refusing_check`, corpus:3719).",
+      "command": "git diff -- crates/athena-core/src/reading/surveys.rs crates/athena-core/src/reading/checks.rs",
+      "observes": "The diff shows one new step line and one new public function taking `(reading: &Reading, request: &str)`. The corpus tests pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "The new unit tests in reading.rs check the error text (`refuser_for` and `check_real_records_run(..).unwrap_err()`). They assert it holds the criterion number (`criterion 2`), the criterion's quoted text, `20261030-070002-d103` and the words `depend on job` and `fixture`. They then assert that a request with `Depends on 20261030-070002-d103` on its own line passes, while all of these are still refused: the id only cited in prose (`see job 20261030-070002-d103`), `Depends on` another job's id, and a Depends line for d103 whose criterion is in a content-kind criterion (not refused, as content criteria run nothing).",
+      "command": "cargo test -p athena-core real_records_run",
+      "observes": "Tests pass: refusal text complete; the single exemption works; citation without a Depends line does not exempt.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "In the `mod tests` of crates/athena-core/src/reading.rs add `real_records_run_*` tests built on the existing helper `behavior_reading(&[text])` (reading.rs:5797, a docs reading that passes every other check) and `refuser_for(reading, request)` (reading.rs:8059). Cases: e5sg shape without a Depends line gives `Some(\"check_real_records_run\")`; the sz3z shape gives the same; both with request text `Fix the listing.\\nDepends on 20261030-070002-d103` give `None`; `cargo run -p athena-cli -- status` with `real records` is refused; criteria that run athena on `a fixture`, `a temp dir`, `--snapshot evidence` or over `job records` give `None`; and the third assertion passes through `check_reading_acceptance` so the gate and the check agree.",
+      "command": "cargo test -p athena-core real_records_run",
+      "observes": "The tests pass: refused without Depends, accepted with it, fixture/temp/snapshot not refused.",
+      "fails_without": "Without the check, the e5sg-shaped criterion ('Run `athena status` on the real records and list the open jobs') and the sz3z-shaped one ('Run `athena plan` against the real records/ queue: the new item is listed held') are accepted, so `assert_eq!(refuser_for(..), Some(\"check_real_records_run\"))` fails. If the exemption were missing, the Depends-on assertion `None` fails. If fixture, temp dir or `--snapshot` were not excluded, the not-refused assertions fail.",
+      "seam": "Production entry points `refusing_check` and `check_reading_acceptance` (checks.rs:546, 493), called through the existing test helpers `refuser_for` and `behavior_reading` in reading.rs `mod tests`. The Reading is built in the test, the request is a plain string; no fake or double. The seam exists today (read at reading.rs:5797, 8059); the new tests are added in plan step 5."
+    },
+    {
+      "criterion": 4,
+      "method": "Add `real_records_run_cases()` to refusal_corpus.rs, wired into `cases()` (corpus:323). Each case is built with `case(id, source, forms, request, bullets_expected, expected)` (corpus:261). The cases are the Refuse cases for e5sg, sz3z and `cargo run -p athena-cli -- status` with `real records`, and the Accept cases for Depends-on d103, cited-only-in-prose (a Refuse case), fixture, temp dir, `--snapshot`, and job records. Add the new form tags to `INPUT_FORMS` (corpus:96) and grow its array length to the new count. Add the test `real_records_run_step_and_declaration` (same shape as corpus:3551): step present, doc comment holds the declaration and `expected 3% of newly refused readings`, CHANGELOG holds the check name.",
+      "command": "cargo test -p athena-core --test refusal_corpus",
+      "observes": "All corpus tests pass, including coverage of the new step by a case in which it refuses.",
+      "fails_without": "Without the `step!` line, the new case that expects `Expected::Refuse(\"check_real_records_run\")` is accepted, so `corpus_cases_get_the_expected_outcome` (corpus:3168) reports a mismatch. With the step but no refusing case, `every_acceptance_check_has_a_refusing_corpus_case` (corpus:3292) fails and names the check.",
+      "seam": "Production entry point `refusing_check` through the corpus's `run(c)` (corpus:3157); fixture `case()` and `base_reading()` (corpus:192, 261) exist today; the new cases and tags are added in step 7."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the full workspace tests. The existing readings listed in the dependents were found by searching for criteria that hold both an athena command and a real-records word; they all carry `--snapshot` or `job records`. gate_counts tests iterate `READING_RULES` without a count (gate_counts.rs:873-886, 971-991) and the briefs tests use the reader brief's own array, which is unchanged.",
+      "command": "cargo test",
+      "observes": "No existing test fails. The doc comment and CHANGELOG state `This check refuses more readings; the higher refusal rate is intended` and `expected 3% of newly refused readings`, an estimate since only a replay of past accepted readings at verification measures it.",
+      "fails_without": "If the check also refused `status --snapshot` or `job records` criteria, the existing tests at reading.rs:9204, 9216, corpus:375, 462, 2876 and run/tests.rs:6585 would fail.",
+      "seam": "Production entry points are the whole test suite; no new seam."
+    },
+    {
+      "criterion": 6,
+      "method": "Run `git status` and `git diff -- CHANGELOG.md`. The only changed paths are: surveys.rs, checks.rs, reading.rs, refusal_corpus.rs, CHANGELOG.md. The CHANGELOG diff adds one entry under [Unreleased] / Changed naming `reading::check_real_records_run`, d103, the criterion shapes, the exemption, the declaration, and the limits. No path under records/, athena.toml, defaults.toml or .github/workflows appears.",
+      "command": "git status",
+      "observes": "The status lists exactly those paths.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run `cargo fmt --all --check`, then `cargo clippy --all-targets --locked -- -D warnings`, as Athena's recorded checks do. Both must pass on the final tree.",
+      "command": "cargo fmt --all --check",
+      "observes": "Both exit 0.",
+      "fails_without": "Unformatted code, an unused helper, a dead constant, or a missing `INPUT_FORMS` length fails these.",
+      "seam": "Production entry points are the cargo commands themselves; no new seam."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "92f266dacb52d3daf31c3f73e66fc9c3de58aa75554481c509ce6ee18b54fdae"
+}

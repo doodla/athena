@@ -1,0 +1,141 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261222-031839-764r",
+  "n": 1,
+  "at": "2026-12-22T03:19:06.503607606Z",
+  "invocation_seq": 1,
+  "base_commit": "d55081d9992b18aa69bab519e0687651ca609e09",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Number each correction from existing corrections so a second one lands",
+  "summary": "Fix `athena correct` (crates/athena-core/src/reading.rs) so each correction gets the next free correction-<n>.json instead of reusing the latest reading's number, while still recording which reading it corrects. A refused re-reading leaves the job open for another correction, with a message saying so. This retries the queued job 20261222-025445-ppk0 and follows up 20261221-162251-83z9, which was dropped because it could not be corrected twice.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Tests added for two corrections in a row and for a refused re-reading; cargo test and clippy are criteria."
+    },
+    {
+      "id": "root-cause",
+      "how": "Numbering comes from existing correction records, not a one-off patch."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criteria run the real `correct` path twice and check the files recorded."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena must be able to correct a job any number of times; they judge it by a second `athena correct` committing after a refused re-reading.",
+    "Code survey: read crates/athena-core/src/reading.rs (`correct`, ~lines 1441-1580: it sets `n: previous.n`, builds the `corrections` map keyed by reading number, calls `read_for` with `n + 1`), crates/athena-data/src/records.rs (`Correction` ~line 506; its path is `<job>/correction-{n}.json` ~line 1313, which `AnyRecord` parses with unknown fields denied) and crates/athena-core/src/steward.rs:371 (`job.corrections.iter().any(|c| c.n == previous.n)`). A change to the `Correction` fields is covered by the `AnyRecord` round-trip tests and the records gate (`check_record_file`).",
+    "Design choice: `n` becomes the correction's own sequence number (max existing correction n + 1, from `job.corrections`), and a new optional field (named `reading`, serde default so old records still parse) holds the reading it corrects. Old records without it are read as `reading = n`. The history map in `correct` and the steward check at steward.rs:371 then use the reading link.",
+    "Field meaning: `Correction.n` is documented 'The reading this line corrects' (records.rs:508). It is redefined to the correction's own number, and the old meaning moves to the new `reading` field; no athena.toml key is involved.",
+    "Job 20261221-162251-83z9 (dropped, superseded by a refiled request) is not revived: its weekly-review deliverables are excluded. The problem it hit, that a request could not be corrected twice, is the one fixed here. Job 20261222-025445-ppk0 (queued, no candidate) is covered by this reading.",
+    "The approved proposal's step to check that every file path named in a correction exists is left out because job 20261222-025445-ppk0 does not ask for it and path extraction from free text is a separate design. Refusal of a reading is not tightened, so no refusal-rate change is expected."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new unit test in crates/athena-core/src/reading.rs corrects one job twice with the first re-reading refused (reader failure). Both corrections are recorded as distinct files (correction-1.json and correction-2.json), the records gate accepts the commits, and the job stays proposed. Run `cargo test -p athena-core` and cite the test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test corrects a job twice with successful re-readings and checks the second re-reading's history carries the latest correction text against the right reading. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "In `correct`, the Correction's `n` is the next free number computed from `job.corrections` (not `previous.n`), and a field records the reading corrected; the `Correction` type in crates/athena-data/src/records.rs and its path rule are updated, and records written before the change still parse (an AnyRecord round-trip test covers a correction with no reading field).",
+      "kind": "content"
+    },
+    {
+      "text": "When a re-reading after a correction is refused, the output of `athena correct` tells the user the correction was recorded and the job is still open for another correction. Consumers of `Correction.n` (crates/athena-core/src/steward.rs:371 and the history map in reading.rs) use the reading link and keep their behavior.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new Unreleased entry describing that a request can now be corrected more than once.",
+      "kind": "content"
+    },
+    {
+      "text": "No unrelated behavior changes: `cargo test`, `cargo clippy` and `cargo fmt --check` pass (Athena's recorded checks on the final tree count, D115).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "The weekly Steward review of job 20261221-162251-83z9 (weekly_review.rs, hestia.rs, code_health.rs, roles.rs, status.rs, docs/design/weekly-review.md): dropped, not kept.",
+    "Checking that file paths named in a correction exist before re-reading.",
+    "Relaxing or changing the append-only records gate.",
+    "Changing athena.toml, defaults.toml or CI workflows.",
+    "Rewriting existing records under records/."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.62,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2300.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6805970149253732,
+      "p_user_intervenes": 0.09088471849865952,
+      "cost_usd": {
+        "p10": 0.5606460310904166,
+        "p50": 1.6840777000000002,
+        "p90": 7.899014877592725
+      },
+      "wall_time_s": {
+        "p10": 629.7497705234612,
+        "p50": 2370.5068926825556,
+        "p90": 5534.762182595036
+      }
+    }
+  },
+  "departures": "The change touches a record's schema and path, so a slightly lower pass chance than the reference.",
+  "urgent_reason": "It cuts failed retries: a second correction after a refused re-reading is refused by the append-only gate, forcing the user to close and refile.",
+  "hard_reason": "It changes the correction record's identity and file path, which the append-only records gate checks, and the run of `athena correct`.",
+  "producer_effort": "high"
+}
