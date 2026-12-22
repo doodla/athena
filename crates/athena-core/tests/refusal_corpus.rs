@@ -93,7 +93,7 @@ struct Case {
 
 /// The input forms the corpus must hold. A form no case carries fails `corpus_covers_the_listed_input_forms`;
 /// a case tag outside this list fails it too, so a typo cannot hide a gap.
-const INPUT_FORMS: [&str; 77] = [
+const INPUT_FORMS: [&str; 91] = [
     "dash-bullet",
     "star-bullet",
     "number-dot-parts",
@@ -171,6 +171,20 @@ const INPUT_FORMS: [&str; 77] = [
     "shorten-text-not-time",
     "steward-slowdown-request",
     "earlier-as-adjective",
+    "athena-run-real-records",
+    "athena-plan-real-queue",
+    "cargo-run-athena-cli-real-records",
+    "real-records-contrasted-with-fixture",
+    "athena-plan-snapshot-flag",
+    "snapshot-status-and-live-plan",
+    "athena-status-snapshot-real-records",
+    "depends-on-d103-line",
+    "retry-link-to-d103",
+    "d103-cited-without-depends",
+    "depends-on-other-job",
+    "athena-run-fixture-or-temp-dir",
+    "athena-bare-command-job-records",
+    "real-records-in-content-criterion",
 ];
 
 const RETRIED_JOB: &str = "20261030-060751-5389";
@@ -329,7 +343,160 @@ fn cases() -> Vec<Case> {
     out.extend(scope_limit_cases());
     out.extend(records_measure_cases());
     out.extend(timing_claim_cases());
+    out.extend(real_records_run_cases());
     out
+}
+
+/// Behavior criteria that run athena against the real `records/` queue (`check_real_records_run`). The producer
+/// works in a copy of the repository with no `records/`, so a criterion such as "run `athena status` on the real
+/// records" cannot be run there (jobs e5sg and sz3z). The refusing cases run `athena status`, `athena plan` or
+/// a cargo form of them on the real records, with no `Depends on 20261030-070002-d103` line. The accepting cases
+/// carry that line, run `status --snapshot`, run athena on a fixture or a temporary directory, hold a bare
+/// command with no live target (a documented limit), or are content criteria. Both criterion texts are rebuilt
+/// from the job brief: the records of e5sg and sz3z are not part of the repository snapshot.
+fn real_records_run_cases() -> Vec<Case> {
+    const SOURCE: &str = "jobs e5sg and sz3z, criteria that run athena on the real records; rebuilt from the job brief";
+    const DEPENDS: &str = "Depends on 20261030-070002-d103";
+    // A docs reading whose first criterion is this text, of this kind, for a request of these head lines and
+    // this one bullet. The Depends line, when there is one, is a head line and never a bullet.
+    let run_case = |id: &'static str,
+                    forms: &'static [&'static str],
+                    head: &[&str],
+                    criterion: &str,
+                    kind: CriterionKind,
+                    expected: Expected| {
+        let mut text: Vec<String> = head.iter().map(|l| l.to_string()).collect();
+        text.push(format!("- {criterion}"));
+        let mut c = case(id, SOURCE, forms, &text.join("\n"), 1, expected);
+        c.reading.acceptance_criteria[0].kind = kind;
+        c.repo_files = None;
+        c
+    };
+    let behavior = CriterionKind::Behavior;
+    let refuse = Expected::Refuse("check_real_records_run");
+    let e5sg = "Run `athena status` on the real records and list the open jobs";
+    vec![
+        run_case(
+            "real-records-run-athena-status-e5sg",
+            &["dash-bullet", "athena-run-real-records"],
+            &["Review the guide"],
+            e5sg,
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-athena-plan-queue-sz3z",
+            &["dash-bullet", "athena-plan-real-queue"],
+            &["Review the guide"],
+            "Run `athena plan` against the real records/ queue: the new item is listed held",
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-cargo-athena-cli-status",
+            &["dash-bullet", "cargo-run-athena-cli-real-records"],
+            &["Review the guide"],
+            "Run `cargo run -p athena-cli -- status` on the real records and read the throughput",
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-contrasted-with-fixture",
+            &["dash-bullet", "real-records-contrasted-with-fixture"],
+            &["Review the guide"],
+            "Run `athena status` on the real records, not a fixture, and list the open jobs",
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-plan-with-snapshot-flag",
+            &["dash-bullet", "athena-plan-snapshot-flag"],
+            &["Review the guide"],
+            "Run `athena plan --snapshot evidence` on the real records",
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-snapshot-status-and-live-plan",
+            &["dash-bullet", "snapshot-status-and-live-plan"],
+            &["Review the guide"],
+            "Run `athena status --snapshot e` and then `athena plan` on the real records",
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-d103-cited-not-depended",
+            &["dash-bullet", "d103-cited-without-depends"],
+            &["Review the guide; job 20261030-070002-d103 built the evidence snapshot"],
+            e5sg,
+            behavior,
+            refuse.clone(),
+        ),
+        run_case(
+            "real-records-run-depends-on-other-job",
+            &["dash-bullet", "depends-on-other-job"],
+            &["Review the guide", "Depends on 20261029-111202-2bpc"],
+            e5sg,
+            behavior,
+            refuse,
+        ),
+        run_case(
+            "real-records-run-status-snapshot-accepted",
+            &["dash-bullet", "athena-status-snapshot-real-records"],
+            &["Review the guide"],
+            "Run `athena status --snapshot evidence` on the real records and list the open jobs",
+            behavior,
+            Expected::Accept,
+        ),
+        run_case(
+            "real-records-run-depends-on-d103",
+            &["dash-bullet", "depends-on-d103-line"],
+            &["Review the guide", DEPENDS],
+            e5sg,
+            behavior,
+            Expected::Accept,
+        ),
+        run_case(
+            "real-records-run-retry-of-d103",
+            &["dash-bullet", "retry-link-to-d103"],
+            &["try again on 20261030-070002-d103"],
+            e5sg,
+            behavior,
+            Expected::Accept,
+        ),
+        run_case(
+            "real-records-run-on-a-fixture",
+            &["dash-bullet", "athena-run-fixture-or-temp-dir"],
+            &["Review the guide"],
+            "Run `athena status` on a fixture of three jobs and check the counts",
+            behavior,
+            Expected::Accept,
+        ),
+        run_case(
+            "real-records-run-on-a-temp-dir",
+            &["dash-bullet", "athena-run-fixture-or-temp-dir"],
+            &["Review the guide"],
+            "Run `athena plan` in a temp dir the test builds, and read the held item",
+            behavior,
+            Expected::Accept,
+        ),
+        run_case(
+            "real-records-run-bare-command-job-records",
+            &["dash-bullet", "athena-bare-command-job-records"],
+            &["Review the guide"],
+            "Run `athena status`: rounds per landed job are computed from the job records",
+            behavior,
+            Expected::Accept,
+        ),
+        run_case(
+            "real-records-run-content-criterion-accepted",
+            &["dash-bullet", "real-records-in-content-criterion"],
+            &["Review the guide"],
+            e5sg,
+            CriterionKind::Content,
+            Expected::Accept,
+        ),
+    ]
 }
 
 /// A change reading in the production shape for a request whose bullets are `criteria` after the `head` lines,
@@ -3614,6 +3781,56 @@ fn records_measure_refusal_is_declared_intended() {
         "history.json",
         "status --snapshot",
         "split",
+    ] {
+        assert!(changelog.contains(needle), "the changelog lacks {needle:?}");
+    }
+}
+
+#[test]
+fn real_records_run_step_and_declaration() {
+    // The step line is in refusing_check, and the doc comment names the cause, the limits and the estimate.
+    assert!(
+        acceptance_check_names(reading_source()).contains(&"check_real_records_run".to_string())
+    );
+    let doc = reading_source()
+        .split("pub fn check_real_records_run(")
+        .next()
+        .unwrap()
+        .lines()
+        .rev()
+        .take_while(|l| l.starts_with("///"))
+        .map(|l| l.trim_start_matches('/').trim())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "This check refuses more readings; the higher refusal rate is intended.",
+        "expected 3% of newly refused readings",
+        "estimate",
+        "Limits:",
+        "20261030-070002-d103",
+    ] {
+        assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
+    }
+    // The doc's own declaration parses to the declared share.
+    let declared = athena_core::reading::replay_declaration(
+        &[Criterion {
+            text: doc,
+            kind: CriterionKind::Content,
+        }],
+        &[],
+    );
+    assert_eq!(declared.share, Some(3));
+    let changelog = collapsed(include_str!("../../../CHANGELOG.md"));
+    for needle in [
+        "reading::check_real_records_run",
+        "20261030-070002-d103",
+        "higher refusal rate is intended",
+        "expected 3% of newly refused readings",
+        "status --snapshot",
+        "Depends on",
     ] {
         assert!(changelog.contains(needle), "the changelog lacks {needle:?}");
     }

@@ -601,6 +601,129 @@ pub fn check_records_measure(reading: &Reading) -> Result<()> {
     )
 }
 
+/// The job whose evidence snapshot gives a producer a read-only copy of the real records.
+const EVIDENCE_SNAPSHOT_JOB: &str = "20261030-070002-d103";
+
+/// The subcommands that read the queue: `athena status`, `athena plan` and `athena drain`.
+const ATHENA_READ_COMMANDS: [&str; 3] = ["status", "plan", "drain"];
+
+/// Phrases that name the live `records/` queue as the place a command runs. Each is a whole-word phrase on
+/// lowercase text.
+const LIVE_QUEUE_PHRASES: [&str; 6] = [
+    "real records",
+    "live records",
+    "real queue",
+    "live queue",
+    "records/ queue",
+    "records/ directory",
+];
+
+/// The athena read command a criterion runs, as `athena <command>`, if it runs one: `athena` or `athena-cli`,
+/// then at most one lone `--`, then `status`, `plan` or `drain`, all as whole words on lowercase text in which
+/// backticks read as spaces. A `status` command that has `--snapshot` among its own words (up to the next
+/// `athena` word) reads the evidence snapshot, not the queue, and is skipped; `--snapshot` belongs to `status`
+/// alone, so a `plan` or `drain` command is never exempt.
+fn live_athena_command(text: &str) -> Option<String> {
+    let lowered = straight_lowercase(&text.replace('`', " "));
+    let words: Vec<&str> = lowered
+        .split(' ')
+        .map(|w| w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let is_athena = |w: &str| w == "athena" || w == "athena-cli";
+    for (at, word) in words.iter().enumerate() {
+        if !is_athena(word) {
+            continue;
+        }
+        let mut next = at + 1;
+        if words.get(next) == Some(&"--") {
+            next += 1;
+        }
+        let Some(command) = words.get(next).filter(|w| ATHENA_READ_COMMANDS.contains(w)) else {
+            continue;
+        };
+        let end = words[next + 1..]
+            .iter()
+            .position(|w| is_athena(w))
+            .map_or(words.len(), |p| next + 1 + p);
+        if *command == "status" && words[next + 1..end].contains(&"--snapshot") {
+            continue;
+        }
+        return Some(format!("athena {command}"));
+    }
+    None
+}
+
+/// Whether `text` names the live `records/` queue (see [`LIVE_QUEUE_PHRASES`]).
+fn names_live_queue(text: &str) -> bool {
+    let lowered = straight_lowercase(text.replace('`', " ").as_str());
+    LIVE_QUEUE_PHRASES.iter().any(|p| has_phrase(&lowered, p))
+}
+
+/// Refuses a reading with a behavior criterion that runs `athena status`, `athena plan` or `athena drain`
+/// against the real `records/` queue, unless the request depends on job 20261030-070002-d103.
+///
+/// Root cause this check removes: a reader set a criterion that the producer cannot run. The producer works in
+/// a copy of the repository that has no `records/`, so a criterion such as "run `athena status` on the real
+/// records" (job e5sg) or "run `athena plan` against the real records/ queue" (job sz3z) could not be run
+/// there, and the job failed at verification. Job 20261030-070002-d103 adds the read-only evidence snapshot
+/// and `athena status --snapshot <evidence directory>`, which is the supported way to read the real records
+/// from the copy. The rule sits where readings are accepted, so a later reader cannot skip it.
+///
+/// It reads the [`Reading`] and the request text only: no model call, no repository, no records and no
+/// network. It looks at behavior criteria. A criterion is refused when it holds both an athena read command
+/// (see [`live_athena_command`]) and a live-queue phrase (see [`LIVE_QUEUE_PHRASES`]). The error names the
+/// first such criterion by number and text. Two things exempt it. A `status` command that gives `--snapshot`
+/// reads the evidence snapshot. And the request has a line `Depends on 20261030-070002-d103`, read through
+/// [`dependency_ids_in`], which also counts the retry link of `try again on <job>`; a job id cited anywhere
+/// else, or a `Depends on` line for another job, exempts nothing. Whether that job has landed is left to the
+/// Depends-on hold at admission. A criterion that runs athena on a fixture or a temporary directory names no
+/// live-queue phrase and is accepted.
+///
+/// Limits: the check is lexical, with no reading of negation. A criterion that names the real records and
+/// also a fixture (`on the real records, not a fixture`) is refused, because it still asks for the contrast
+/// the producer's copy cannot run. A bare `athena status` or `athena plan` with no stated live target is
+/// accepted, although it reads `records/` when it runs; so is a paraphrase (`the status command`,
+/// `real-records`, `live data`) and a subcommand other than the three. A `cargo test -p athena-cli -- status`
+/// filter written exactly that way reads as `athena status`. A content criterion runs nothing and is not
+/// looked at. The verifier still judges what the criterion needs.
+///
+/// This check refuses more readings; the higher refusal rate is intended. A replay of accepted readings
+/// (`replay`) holds a job that newly refuses more than 10% unless the job's criteria declare a share. Declared
+/// here: expected 3% of newly refused readings. That is an estimate, not measured: the records are not in the
+/// producer's copy, and the replay at verification measures the real share. Stored readings of queued requests
+/// with such a criterion leave the drain queue until `athena go` or a new read, as for any failing check.
+///
+/// The error names the criterion by number and text and gives the repairs: depend on job
+/// 20261030-070002-d103, use `status --snapshot <evidence directory>`, or use a fixture or a temporary
+/// directory.
+pub fn check_real_records_run(reading: &Reading, request: &str) -> Result<()> {
+    if dependency_ids_in(request)
+        .iter()
+        .any(|id| id.as_str() == EVIDENCE_SNAPSHOT_JOB)
+    {
+        return Ok(());
+    }
+    for (index, criterion) in reading.acceptance_criteria.iter().enumerate() {
+        if criterion.kind != CriterionKind::Behavior || !names_live_queue(&criterion.text) {
+            continue;
+        }
+        let Some(command) = live_athena_command(&criterion.text) else {
+            continue;
+        };
+        bail!(
+            "the reading was refused because criterion {} (\"{}\") runs `{command}` against the real records/ \
+             queue, which the producer's copy does not have, so the producer cannot run it. Repair: depend on \
+             job {EVIDENCE_SNAPSHOT_JOB} (a line `Depends on {EVIDENCE_SNAPSHOT_JOB}` in the request), which \
+             adds the read-only evidence snapshot; or, for `status`, give `status --snapshot <evidence \
+             directory>`; or use a fixture or a temporary directory the criterion builds",
+            index + 1,
+            criterion.text
+        );
+    }
+    Ok(())
+}
+
 /// Phrases that claim a job, check or stage is slow or must go faster. Each is matched on whole words of
 /// lowercase text in which a hyphen, an underscore and any other mark read as a word break, so `speed-up`
 /// matches `speed up`. Inflected forms are listed one by one, since whole-word matching does not

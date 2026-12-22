@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-033257-wspy",
+  "round": 1,
+  "at": "2026-12-22T03:39:13.423477455Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The plan's NOT_LIVE_PHRASES list only adds false negatives: a criterion that names the real records and also says 'not a fixture' would be exempted.",
+      "evidence": "The trigger already needs a live-queue phrase ('real records', 'records/ queue', ...). So a fixture or temp-dir criterion without one is accepted without any exemption list. The list only matters when a criterion holds both kinds of phrase. That is usually a contrast, such as \"Run `athena status` on the real records, not a fixture\" or \"...against the real records/ queue rather than a temp dir\", or a criterion that runs both. Both are exactly the criteria the producer copy cannot run, and a reader stressing 'real records' would naturally contrast it with fixtures. Matching is by has_phrase on whole words (surveys.rs:39), so words like `temporary`, `scratch` and `tmp` anywhere in the criterion (\"the temporary hold is listed\") also exempt it. The only exemption with evidence behind it is `--snapshot`: run/records_criteria.rs:11-17 selects `status --snapshot` + `real records` criteria, and reading.rs:9204/9216, corpus:375/462 and run/tests.rs:6585 use that shape. The plan admits the false negative as a 'limit', but the list it comes from does no useful work. Fix: Remove fixture/fixtures/temp dir/temp directory/tempdir/temporary/scratch/tmp from the exemption list and keep only `--snapshot`. Fixture and temp-dir criteria stay accepted because they hold no live-queue phrase. Add a unit test and a corpus case showing that \"Run `athena status` on the real records, not a fixture\" is refused, and keep the existing fixture and temp-dir accept cases, which then have no live phrase.",
+      "location": "Plan Decision 2 and Step 1 (NOT_LIVE_PHRASES); Risks 'False negatives'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Decision 2's reason for rejecting a broader trigger misdescribes its evidence.",
+      "evidence": "corpus:2876 and reading.rs:6079 read \"Run `athena status`: rounds per landed job are computed from the job records\". Neither names a fixture. A bare `athena status` in the repository reads the real records/ directory, which the producer copy lacks. These are Accept cases for check_environment_reach's wording, not fixture runs. The plan's trigger needs an explicit live-queue phrase, so the most common unrunnable form (bare `athena status` with no target) still passes. Fix: Correct the reason: the narrow trigger is a scope choice that follows the reading's 'against the real records/ queue'. Add 'a bare athena command with no stated target is not refused' to the documented limits in the doc comment and the CHANGELOG.",
+      "location": "Plan Decision 2, 'Rejected: Refuse any criterion that names athena status'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Step 2 attaches the declaration doc comment to the helper, but the declaration test reads the doc above `pub fn check_real_records_run(`.",
+      "evidence": "Step 2 says 'Add the helper athena_command_in ... Add the doc comment with the root cause, the limits, and the paragraph This check refuses more readings...'. The model test (corpus:3565-3577) takes the `///` lines just above the `pub fn check_...(` heading. If the doc sits on the helper, or the helper sits between the doc and the pub fn, the new test finds no declaration. Fix: Put the root-cause, limits and declaration doc comment directly above `pub fn check_real_records_run`, and place the helper elsewhere, before the doc block or after the function.",
+      "location": "Plan Steps 2-3 and Step 8",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 2 demonstration lists contradictory cases.",
+      "evidence": "It lists among the cases 'still refused' 'a Depends line for d103 whose criterion is in a content-kind criterion (not refused, as content criteria run nothing)'. That case cannot be both refused and not refused. Step 5 separately says a content-kind criterion is not refused. Fix: Split this into a separate accept case: a content-kind criterion naming `athena status` on the real records, with no Depends line, is not refused.",
+      "location": "Plan Demonstrations, Criterion 2",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "`athena plan --snapshot` would be exempted even though only `status` has `--snapshot`.",
+      "evidence": "In main.rs, `snapshot: Option<PathBuf>` at :465-468 is used only by status (:1348-1351). records_criteria.rs runs only `status --snapshot`. The plan exempts any criterion holding `--snapshot`, whatever the command. Fix: Exempt `--snapshot` only when the matched command is `status`.",
+      "location": "Plan Decision 2 (`--snapshot` exemption)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Verdict: revise, for one major finding. I checked the plan's claims against the snapshot and they hold:\n- refusing_check has 14 step! lines (checks.rs:560-576), and READING_RULES is [&str; 15] (checks.rs:513).\n- gate_counts.rs iterates READING_RULES with no hard-coded count (:873, :982-986).\n- The reader brief's separate READING_RULES is pinned at 15 (briefs.rs:5327), and the new check is not in the required list at :5312.\n- dependency_ids_in counts only 'Depends on' lines and the retry link (topics.rs:21-60).\n- The test helpers behavior_reading and refuser_for exist (reading.rs:5797, 8059), as do the corpus seams case() and run() (corpus:261, 3157) and the declaration test model (corpus:3551).\n- A search for existing criteria that name both an athena read command and a live-queue phrase found only the `status --snapshot` shapes the plan exempts.\n- 'records/' does not trip check_reading_references, because path_tokens trims the trailing slash.\nThe dependents list covers the readers I found, and the plan's tests would fail without the behavior. The major problem is in the design: the generic exemption words (fixture, temp dir, tmp, temporary, scratch) do nothing for criteria that lack a live phrase, since those pass anyway. They only exempt criteria that contrast the real records with a fixture ('on the real records, not a fixture'), which is the likeliest unrunnable phrasing. Keep only the `--snapshot` exemption. The minor findings are a misstated reason for rejecting the broader trigger, the doc-comment placement the declaration test depends on, a contradictory demonstration entry, and `--snapshot` being exempted for commands other than status."
+}
