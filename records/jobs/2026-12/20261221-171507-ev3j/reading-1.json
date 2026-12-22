@@ -1,0 +1,184 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261221-171507-ev3j",
+  "n": 1,
+  "at": "2026-12-21T21:44:43.603568811Z",
+  "invocation_seq": 1,
+  "base_commit": "d064325449ab0480955ed499beb5633f5b671001",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Add a weekly design-review pass to the Steward that queues up to 3",
+  "summary": "The Steward's instructions live in code: `STEWARD_PROMPT` and `steward()` in crates/athena-data/src/roles.rs, plus `brief()`, `SOURCES`, `validate_items` and `run` in crates/athena-core/src/steward.rs. I read the request as adding a review pass to that role, not a new role. The pass runs weekly and when one area keeps getting patched. It reads the week's changes to main, job outcomes, interventions and design notes, then queues at most three design-level requests with evidence through the existing queue. Sri is not asked. The audience is Sri and whoever reads the week's history.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "lazy-requests",
+      "how": "Located the Steward's instructions in roles.rs and steward.rs from the repository rather than asking."
+    },
+    {
+      "id": "tested",
+      "how": "Criteria require cargo test, clippy and fmt --check to pass, with new unit tests for the review pass."
+    },
+    {
+      "id": "outcome-check",
+      "how": "Criteria check that the review queues requests with evidence and stops at three, not that the code exists."
+    },
+    {
+      "id": "mechanism",
+      "how": "The three-request cap and the minimum evidence are enforced in code and tested."
+    },
+    {
+      "id": "strangers",
+      "how": "Docs and a new decision entry explain the pass for outside readers."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri (and whoever judges Athena's week) wants repeat patching to fall. The Steward reads the week and queues design-level requests that Athena builds like any other job.",
+    "Where the instructions live: the prompt is `STEWARD_PROMPT` in crates/athena-data/src/roles.rs, and the role definition is `steward()`, version 3, cadence 5 finished tasks, highest rung DefaultsConventions. The brief is built by `brief()` in crates/athena-core/src/steward.rs, and `note_finished` decides when it runs. This is the whole of the Steward's instruction text, not a file under docs/.",
+    "Code survey: I read crates/athena-core/src/steward.rs (`note_finished`, `tick`, `SOURCES`, `GitView::workspace`, `repeated_failures`, `validate_items`, `validate_item`, `brief`, `consult`, `run`), crates/athena-data/src/roles.rs (`STEWARD_PROMPT`, `steward`, and the role tests that assert the path steward-3.json), and the header of crates/athena-core/src/code_health.rs. Entry point: `note_finished` runs the Steward every 5 landed or rejected jobs in the background, then `run` calls `consult` and `decide`. The records allow-list needs no new record type. Review requests are ordinary `WorkItem`s (`AnyRecord::WorkItem`, kind Proposal) with the existing REQUEST_CHANNEL requests. A new role version writes a `Role` record that is already covered by the existing round-trip test.",
+    "Existing code: the change extends crates/athena-core/src/steward.rs (`brief`, `validate_items`, `run`, `note_finished`) and crates/athena-data/src/roles.rs (`STEWARD_PROMPT`, `steward`). It adds no new `Role` variant and no new role. The queue, `decide`, `RequestQueue` and the evidence rule `MIN_EVIDENCE` are reused unchanged. Design context is in docs/design/roles-and-ladder.md.",
+    "Rung: `steward()` may change only DefaultsConventions and Implementation, so a request at DesignDecisions would only be recorded and never built. I assume review requests are written at the Implementation rung. The request's text carries the design-level change and the evidence, so Athena builds it. The limit is not raised.",
+    "Trigger design (assumption): the weekly trigger is a per-state-directory timestamp of the last review. It is checked in `note_finished` alongside the existing task-count tick. The 'one area keeps getting patched' trigger counts how many landed commits in the recent log touch the same area, using the git log. Both thresholds are named constants. A review run is the same invocation as a normal Steward run with an extra brief section, not a separate role or binary.",
+    "Brief content: the review section tells the Steward to read the week's commits to main (the log with file names, not only subjects, since the squash merge drops the commit tag), job outcomes, `records/interventions`, `records/restarts` and `docs/design/`. It names each area patched repeatedly and the design fact underneath. It notes which design notes describe the fix but were never built, and queues at most 3 requests, each citing at least 2 job or commit references.",
+    "Cap: the review queues at most 3 requests per pass, enforced in code. `MAX_ITEMS` (20) stays the cap for an ordinary run. Prose alone would not hold the cap, so a test checks it.",
+    "The role version goes to 4 and the prompt changes with it, because the prompt is meant to stay fixed per version (steward-3.json). The tests that assert the path steward-3.json move to steward-4.json.",
+    "Terms: the Steward's `Role` in the Rust enum is unchanged and no new role is added. Sri's 21 December answer ('part of one of the named agents', 'feed into Athena') is read as: no new role, the Steward runs the pass, and its requests go to Athena's own queue as the Steward's. Sri is not asked to decide them, so no brief is written for these items.",
+    "Records measure: the success measure (repeat patching falling afterwards) cannot be shown inside this change. It is recorded as the follow-up judgement and is not an acceptance criterion. The code-health check's missing landings (it looks for a tag that squash merges drop) is a related root cause, but it is a separate change to crates/athena-core/src/code_health.rs.",
+    "Consumers: none found for new config keys. The change uses constants in the code, not new athena.toml keys. athena.toml and defaults.toml do not change."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-data/src/roles.rs: `STEWARD_PROMPT` now tells the Steward to review the week's changes to main, job outcomes, interventions and design notes, to name the repeatedly patched areas and the design fact under each, and to queue at most three design-level requests with evidence. `steward()` has version 4, and the role tests that assert `records/roles/steward-3.json` assert steward-4.json. Grep shows no remaining `steward-3` in the tests.",
+      "kind": "content"
+    },
+    {
+      "text": "crates/athena-core/src/steward.rs: the review section of `brief()` names the sources to read, including the git log with changed file names, `records/interventions`, `records/restarts` and docs/design, and says Sri is not asked. No review item carries a brief for the owner. Grep for the review section and the `3` cap constant.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-core steward` and `cargo test -p athena-cli --test steward`. A new test runs the review pass through `run` with a fake driver that reports four review items with at least 2 job references each. It checks that exactly three queue as requests on REQUEST_CHANNEL at the Implementation rung and that the fourth is rejected with a reason. A second test checks that an item citing one instance is rejected. The cap test fails if the cap check is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core steward`. A new test checks both triggers with a temporary state directory. A review starts when 7 days have passed since the recorded last review and not before. It also starts when the log shows one area patched at least the named threshold of times in the window. Each trigger fails the test when the other is removed. After a review, the last-review timestamp is written, so the next call before 7 days does not start one.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test` for the workspace, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`. The recorded Athena checks on the final tree pass, and the existing steward tests (cadence, validation, blind spots) are unchanged in behavior.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new decision is appended to docs/decisions.md with a Provenance bullet quoting Sri's 21 December words ('Don't send it to me. It should feed into Athena'). It records the choices: no new role, the Implementation rung, the cap of 3, and the two triggers. docs/design/roles-and-ladder.md describes the review pass and where the Steward's instructions live. No existing decisions entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an Unreleased entry for the Steward's review pass. The deliverables are the only files changed: athena.toml, defaults.toml and .github/workflows are untouched, because the triggers and caps are code constants.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-data/src/roles.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/steward.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/design/roles-and-ladder.md",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-context/src/outputs.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/spec.toml",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Fixing the code-health check that looks for a commit tag that squash merges drop (crates/athena-core/src/code_health.rs); it is a separate root cause.",
+    "Building the fixes the review will propose for restart recovery, flaky tests, failure-cause filing or merging job records after a landing; the Steward queues those later.",
+    "Adding a new role, or raising the Steward's highest rung.",
+    "Changes to athena.toml, defaults.toml or CI workflows.",
+    "Measuring whether repeat patching falls afterwards; that is judged on later weeks' records."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.5,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.0,
+        "p90": 10.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 8000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.680119581464873,
+      "p_user_intervenes": 0.09100671140939597,
+      "cost_usd": {
+        "p10": 0.5604083908971385,
+        "p50": 1.6820646969137574,
+        "p90": 7.899723305802015
+      },
+      "wall_time_s": {
+        "p10": 628.4068552880213,
+        "p50": 2366.0466796639994,
+        "p90": 5530.189341979985
+      }
+    }
+  },
+  "departures": "Higher cost and time than the reference. The change touches the Steward's run, trigger and prompt across two crates, with tests needing a fake driver and a clock. Verification is likelier to fail because the triggers and the role-version test updates are both easy to get wrong.",
+  "urgent_reason": "It targets the repeated patching, repeat failure causes and manual interventions that wasted $149 of $430 last week.",
+  "hard_reason": "It changes the Steward, a pipeline role that decides what Athena queues and builds, and adds a trigger that decides when it runs, so a mistake would be costly and hard to see.",
+  "producer_effort": "high"
+}

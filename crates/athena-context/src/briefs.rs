@@ -763,6 +763,7 @@ pub fn producer_brief_with_evidence(inputs: &ProducerInputs, evidence: Option<&s
     );
     let _ = writeln!(out, "{}", replay_while_working_section());
     let _ = writeln!(out, "{}", existing_tests_section());
+    let _ = writeln!(out, "{}", shared_state_tests_section());
     let _ = writeln!(out, "## Commands Bash may run\n");
     list(&mut out, &inputs.commands, "(none)");
     match &inputs.retry_from {
@@ -855,6 +856,24 @@ fn existing_tests_section() -> String {
          compares whole output, so look for those first. Cite each command, and the name and assertion of any \
          failing test, in your `criteria_check` evidence.\n"
     )
+}
+
+/// The producer brief's note on tests that touch state shared by the test process or the machine. Without it a
+/// producer wrote tests for lock files, environment variables or inherited descriptors that passed alone and
+/// failed in the parallel run of the suite.
+fn shared_state_tests_section() -> String {
+    "## Tests that touch shared process or machine state\n\n\
+     Cargo runs a crate's tests in parallel in one process. A test that touches state shared by that process or by \
+     the machine passes alone and can fail in the whole run, or in some orders. That state is lock files and \
+     `flock`, environment variables, the current directory, fixed paths or ports, and file descriptors that child \
+     processes inherit. For each test you add or change that touches such state, isolate the state per test (a \
+     per-test temporary directory, or a path passed in), or serialize the tests that share it, or poll for the \
+     state with a bounded wait. Before you report, run the whole crate with `cargo test -p <crate>`, in parallel as \
+     cargo runs it and not with `--test-threads=1`, in the foreground or as a tracked run, and read the output. \
+     Report a criterion that a test shows as met only from output you have seen; a test that fails in that run is \
+     not met, even if it passes alone. A criterion that only Athena's recorded checks can show stays left to them, \
+     as the `criteria_check` section says.\n"
+        .to_string()
 }
 
 /// The part of the producer's send-back that reports the replay of accepted readings: the measured share,
@@ -1661,25 +1680,61 @@ pub const GOVERNING_HEADING: &str = "## Decisions that govern files you will cha
 /// decision its id, the planned paths it governs, and the rule for reconciling it. The rule is the one the
 /// decision gate applies before the verifier starts; the section says that one send-back is allowed.
 /// Empty `governing` gives an empty section.
+///
+/// A `[[governs]]` entry (`from_log` false) is gated, so it gets the reconcile rule and one line with its paths.
+/// A decision derived from the log (`from_log` true) is advice: the section lists, for each planned path, every
+/// decision whose log entry cites it, with the rule for a statement the change makes false. No decision is
+/// left out for being old: the oldest entries hold the statements a change most often reverses.
 pub fn governing_decisions_section(governing: &[athena_data::decision_links::Governing]) -> String {
     if governing.is_empty() {
         return String::new();
     }
-    let mut out = format!(
-        "{GOVERNING_HEADING}\n\nA decision in `docs/decisions.md` governs each path listed below. A change \
-         that touches one of them fails before the verifier starts unless the same change reconciles the \
-         decision: add an entry (`## D<n> · title`) to `docs/decisions.md` that amends or supersedes the \
-         decision, or says it was checked and stands, and add a `[[link]]` to `docs/decision-links.toml` \
-         whose `older` is the decision's id and whose `newer` is the new entry's id. Do this in the same \
-         change, the first time. A change that still leaves one unreconciled is sent back once with the \
-         gate's message, and then fails.\n\n"
-    );
-    for g in governing {
-        out.push_str(&format!(
-            "- {} governs {}\n",
-            g.decision,
-            g.paths.join(", ")
-        ));
+    let mut out = format!("{GOVERNING_HEADING}\n\n");
+    let gated: Vec<_> = governing.iter().filter(|g| !g.from_log).collect();
+    if !gated.is_empty() {
+        out.push_str(
+            "A decision in `docs/decisions.md` governs each path listed below. A change \
+             that touches one of them fails before the verifier starts unless the same change reconciles the \
+             decision: add an entry (`## D<n> · title`) to `docs/decisions.md` that amends or supersedes the \
+             decision, or says it was checked and stands, and add a `[[link]]` to `docs/decision-links.toml` \
+             whose `older` is the decision's id and whose `newer` is the new entry's id. Do this in the same \
+             change, the first time. A change that still leaves one unreconciled is sent back once with the \
+             gate's message, and then fails.\n\n",
+        );
+        for g in &gated {
+            out.push_str(&format!(
+                "- {} governs {}\n",
+                g.decision,
+                g.paths.join(", ")
+            ));
+        }
+    }
+    let mut cited: Vec<(&str, Vec<&str>)> = Vec::new();
+    for g in governing.iter().filter(|g| g.from_log) {
+        for path in &g.paths {
+            match cited.iter_mut().find(|(p, _)| p == path) {
+                Some((_, ids)) => ids.push(&g.decision),
+                None => cited.push((path, vec![&g.decision])),
+            }
+        }
+    }
+    if !cited.is_empty() {
+        if !gated.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(
+            "Entries of `docs/decisions.md` cite each path listed below in backticks, in the decisions listed \
+             with it. Search the log for the path and read those entries before you change the file. If none \
+             of their statements turns false, add nothing. If one does, update the other text that repeats \
+             it, and append an entry to the log (`## D<n> · title`, the next id, with a Provenance bullet) \
+             that says `Amends D<m>` or `Supersedes D<m>`, and add a `[[link]]` to `docs/decision-links.toml` \
+             whose `older` is D<m> and whose `newer` is the new entry. Every such phrase, `Amends D<m> in \
+             prose only` included, needs its link, or the link check holds the change. The reconcile gate \
+             reads only the `[[governs]]` list, so it does not read this one.\n\n",
+        );
+        for (path, ids) in cited {
+            out.push_str(&format!("- {path}: {}\n", ids.join(", ")));
+        }
     }
     out
 }
@@ -4066,6 +4121,7 @@ mod tests {
         let governing = [Governing {
             decision: "D08".into(),
             paths: vec!["crates/athena-git/src/snapshot.rs".into()],
+            from_log: false,
         }];
         let section = governing_decisions_section(&governing);
         assert!(section.starts_with(GOVERNING_HEADING), "{section}");
@@ -4087,6 +4143,101 @@ mod tests {
         assert!(!section.contains("crates/athena-core"));
         let prompt = producer_prompt_with_governing("PROMPT", &governing);
         assert_eq!(prompt, format!("PROMPT\n\n{section}"));
+    }
+
+    fn from_log(decision: &str, paths: &[&str]) -> athena_data::decision_links::Governing {
+        athena_data::decision_links::Governing {
+            decision: decision.into(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            from_log: true,
+        }
+    }
+
+    #[test]
+    fn governing_decisions_from_the_log_list_every_id_by_path_as_advice() {
+        let mut found = vec![from_log("D12", &["crates/x.rs"])];
+        found.push(from_log("D45", &["crates/x.rs", "crates/y.rs"]));
+        found.push(from_log("D152", &["crates/x.rs"]));
+        let section = governing_decisions_section(&found);
+        assert!(section.starts_with(GOVERNING_HEADING), "{section}");
+        assert!(
+            section.contains("\n- crates/x.rs: D12, D45, D152\n"),
+            "{section}"
+        );
+        assert!(section.contains("\n- crates/y.rs: D45\n"), "{section}");
+        for text in [
+            "Search the log for the path",
+            "add nothing",
+            "`Amends D<m>` or `Supersedes D<m>`",
+            "`older` is D<m>",
+            "`newer` is the new entry",
+            "`Amends D<m> in prose only` included, needs its link",
+            "reads only the `[[governs]]` list",
+        ] {
+            assert!(
+                section.contains(text),
+                "the section omits {text}: {section}"
+            );
+        }
+        for text in [
+            "fails",
+            "sent back once",
+            "no check refuses",
+            "governs crates",
+        ] {
+            assert!(
+                !section.contains(text),
+                "the section holds {text}: {section}"
+            );
+        }
+        // Every id is listed: no cap, however many entries cite the path.
+        let many: Vec<_> = (10..30)
+            .map(|n| from_log(&format!("D{n}"), &["a/b.rs"]))
+            .collect();
+        let section = governing_decisions_section(&many);
+        for n in 10..30 {
+            assert!(section.contains(&format!("D{n}")), "{section}");
+        }
+        assert!(!section.contains("more"), "{section}");
+    }
+
+    #[test]
+    fn governing_decisions_keep_the_gated_text_when_the_log_adds_advice() {
+        use athena_data::decision_links::Governing;
+        let gated = Governing {
+            decision: "D08".into(),
+            paths: vec!["crates/x.rs".into()],
+            from_log: false,
+        };
+        let only_gated = governing_decisions_section(std::slice::from_ref(&gated));
+        let mixed = governing_decisions_section(&[gated, from_log("D12", &["crates/x.rs"])]);
+        assert!(mixed.starts_with(&only_gated), "{mixed}");
+        assert!(mixed.contains("- D08 governs crates/x.rs\n\n"), "{mixed}");
+        assert!(mixed.ends_with("- crates/x.rs: D12\n"), "{mixed}");
+        assert_eq!(mixed.matches(GOVERNING_HEADING).count(), 1);
+    }
+
+    #[test]
+    fn governing_decisions_from_the_log_reach_the_producer_prompt_for_a_cited_file_only() {
+        use athena_data::decision_links::decisions_for;
+        let ontology = "crates/athena-cli/tests/ontology.rs".to_string();
+        let log = "# log\n\n## D08 · b\n\n- No path.\n\n## D152 · ontology\n\n- The test `crates/athena-cli/tests/ontology.rs` checks terms.\n";
+        let list = "[[governs]]\ndecision = \"D08\"\npaths = [\"crates/git/snapshot.rs\"]\n";
+        let found = decisions_for(list, log, std::slice::from_ref(&ontology));
+        let prompt = producer_prompt_with_governing("PROMPT", &found);
+        assert!(prompt.starts_with("PROMPT\n\n"), "{prompt}");
+        assert!(prompt.contains(GOVERNING_HEADING), "{prompt}");
+        assert!(
+            prompt.contains("- crates/athena-cli/tests/ontology.rs: D152\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("D08"), "{prompt}");
+        let unrelated = decisions_for(list, log, &["crates/unrelated.rs".to_string()]);
+        assert!(unrelated.is_empty());
+        assert_eq!(
+            producer_prompt_with_governing("PROMPT", &unrelated),
+            "PROMPT"
+        );
     }
 
     #[test]
@@ -4757,6 +4908,44 @@ mod tests {
                     "the section omits {text}: {section}"
                 );
             }
+            assert!(brief.find("## Checks Athena will run").unwrap() < at);
+            assert!(at < brief.find("## Commands Bash may run").unwrap());
+        }
+    }
+
+    #[test]
+    fn producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state() {
+        let plain = producer_brief(&producer_inputs(None));
+        let mut retry = producer_inputs(None);
+        retry.retry_from = Some(seed());
+        let retried = producer_brief(&retry);
+        let with_evidence = producer_brief_with_evidence(&producer_inputs(None), Some("/tmp/ev"));
+        for brief in [plain, retried, with_evidence] {
+            let at = brief
+                .find("## Tests that touch shared process or machine state")
+                .expect("the producer brief has the shared-state section");
+            let section = &brief[at..];
+            let section = &section[..section[3..].find("\n## ").map_or(section.len(), |e| e + 3)];
+            for text in [
+                "lock files",
+                "flock",
+                "environment variables",
+                "current directory",
+                "file descriptors",
+                "per test",
+                "serialize",
+                "poll",
+                "cargo test -p <crate>",
+                "in parallel",
+                "read the output",
+                "criteria_check",
+            ] {
+                assert!(
+                    section.contains(text),
+                    "the section omits {text}: {section}"
+                );
+            }
+            assert!(!section.contains("cargo test --locked"));
             assert!(brief.find("## Checks Athena will run").unwrap() < at);
             assert!(at < brief.find("## Commands Bash may run").unwrap());
         }

@@ -1,0 +1,45 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261221-214233-10b3",
+  "at": "2026-12-21T21:42:33.9485446Z",
+  "trigger": "rejection",
+  "job": "20261221-190641-h7a4",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "This job retried 6dka. It was meant to show producers the decisions that name their files, and to fix a flaky disk test. It was rejected at the final verdict. Two of 6 acceptance criteria were unmet. The first was that the disk test passes reliably under parallel load. The second was that fmt, clippy and the full `cargo test --locked` pass on the final tree. The producer marked both met. Its evidence was the disk::tests module run (38 passed) and a background full test run that reported exit code 0. It could not read that run's output. The verifier gave three major findings and no blockers. Criteria 5 and 6 cite no command that ran (D43). The recorded full `cargo test --locked` failed. The failing check was a test, not a criterion: `a_failed_check_retries_from_the_base` at crates/athena-cli/tests/retry.rs:1006, which expected 3 and got 2. The `xtask test-shard 0 6` run also did not finish. The disk test the job targeted is not named as failing this time.",
+  "failure_class": "20261215-163839-r3hz",
+  "new_class": false,
+  "earlier_cases": [
+    "20261221-190557-z8f1"
+  ],
+  "decisions_matched": [],
+  "cause": "Nothing makes the producer read the full test result, or compare a failing test with a baseline from main, before it reports a test-pass criterion met. The producer relied on a background exit code it could not read, and the retry reading carried over the same unreadable-evidence pattern. The failing retry test probably shares state, or is timing-sensitive, under the full parallel run (69s). It is outside the job's files, so the producer's narrow runs never exercised it. Only the final verdict ran the full suite and read it.",
+  "other_causes": [
+    "The criterion required a full-suite pass, but the producer's environment gave it only a background exit code, not readable output.",
+    "The retry repeated the earlier attempt's pattern of fixing one flaky test without a baseline run of the whole suite, so other flaky tests were not seen."
+  ],
+  "open_hypotheses": [
+    "The retry.rs failure may be a pre-existing flaky test on main, or it may have been caused by the job's changes. The fields cannot tell which.",
+    "The count 2 versus 3 may come from shared state or timing under parallel load, but no evidence shows this.",
+    "The exit code 0 reported by the background run conflicts with the recorded failure. Either the run was on a different tree or the failure is intermittent."
+  ],
+  "contradictions": [
+    "The producer reported exit code 0 for the full `cargo test --locked`, but the recorded check failed on the same tree.",
+    "The disk test the job fixed is not named as failing. The failure is in an unrelated retry test."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Before a producer may mark a test-pass criterion met, Athena should run the full suite in the foreground. It should keep the failing-test names and output and give them to the producer. On a failure, it should rerun the failing tests on main as a baseline and on the tree, and report whether they are flaky or pre-existing. A criterion that needs a full-suite result should be met only from a readable recorded check, never from a background exit code. A flaky test should be fixed at its shared state, such as isolated state directories and slots, or serialized.",
+  "proposed_request": "Make the Athena test suite reliable under the full parallel `cargo test --locked` run. First, run `cargo test --locked` in the foreground and keep the output. List every test that fails or times out, including `a_failed_check_retries_from_the_base` in crates/athena-cli/tests/retry.rs (expected 3, got 2) and the `xtask test-shard 0 6` run that did not finish. Run each failing test alone and on main, and say whether it is flaky or was already failing. Name the shared state or timing cause for each, such as the build-folder slot, holder files or a state directory. Fix the cause with per-test isolated state, not retries. Then show the decisions that name a producer's files, as in retry 6dka, keeping the disk test fix from that job. Acceptance: the full `cargo test --locked` passes on the final tree with its result cited from a recorded check. fmt and clippy are clean. A CHANGELOG entry is added.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.165006,
+    "input_tokens": 2,
+    "output_tokens": 1615
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

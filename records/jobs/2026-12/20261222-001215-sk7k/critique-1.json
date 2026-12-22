@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-001215-sk7k",
+  "round": 1,
+  "at": "2026-12-22T00:21:25.537453706Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The brief's 'Amends <id> in prose only' option without a link is refused by the existing link check, so 'no check refuses the job' is false, and the wording asks for an entry for every listed decision",
+      "evidence": "Step 3 tells the producer to 'either append a new decision that says `Amends <id>` with a `[[link]]` ... or write 'Amends <id> in prose only' in the new entry'. `parse_supersessions` turns 'Amends D152 in prose only' into an Amends hit (decision_links.rs:320-347). `link_problems` reports any new hit whose pair has no `[[link]]` as `NoLink`, and the job is held before the verifier (decision_links.rs:440-450; decision-links.toml:16-19). The convention already in use pairs 'in prose only' with an `amended` link (decision-links.toml:13-14, 30-31), and the fixture at run/tests.rs:4418-4424 does the same. The plan's paragraph also says no check refuses the job for these decisions; for a producer that follows the second option, that is false. Finally, the instruction is to search each listed decision 'and then either append ... or write ...'. That reads as one entry per listed decision, even when nothing is reversed. briefs.rs alone is cited 16 times in the log (Grep count), so a producer that follows it literally would append around a dozen Amends entries and links for every change to briefs.rs. Fix: Reword the paragraph and its test. Only when the change makes a statement of a listed decision false, append an entry that says 'Amends <id>' (or 'Supersedes <id>') and add a matching `[[link]]` (older = id, newer = new entry). Every such phrase, including 'Amends <id> in prose only', needs its link, or the job is held before the verifier. When nothing is reversed, no entry is needed. Keep the statement that the governs gate does not read this list, but drop 'no check refuses the job'. Add assertions in the criterion 3 test that the advisory text names the link for every Amends phrase and says nothing is needed when nothing is reversed.",
+      "location": "Plan step 3 / Decision 1 (advisory paragraph wording); crates/athena-data/src/decision_links.rs:416-450 `link_problems`",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Nothing shows that `governing_decisions` reads the base commit's log and that the log-derived decisions reach the producer prompt",
+      "evidence": "The plan's 'fails without' claim for criterion 2 says that in the athena-core run 'governing_decisions would no longer list the cited decision'. But the fixture log `DECISIONS` (run/tests.rs:4401-4402) cites no path, and the plan says D12 'is still absent'. No athena-core test has a decision cited in the log, so a checks.rs change that never calls `decisions_for`, or passes `DECISION_LINKS` where the log should go, keeps every listed test green. The `decisions_for` unit tests take strings directly and never touch checks.rs or mod.rs:1503. This is the one place the fix reaches the producer. Fix: Add an athena-core run test on a variant of `governed_repo`. Give it a planned path that contains `/` (for example a deliverable `src/lib.rs`), a log in which D12 cites `src/lib.rs` in backticks, and a list that governs only D02. Assert that the first producer prompt contains the governing heading and D12 with that path. As a control, assert that the same repository with the citation removed has no D12. Run it with `cargo test -p athena-core --lib governed`.",
+      "location": "Demonstration for criterion 2; crates/athena-core/src/run/tests.rs:4401-4410, 5001-5025",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Whether an entry is skipped as superseded comes from log phrases, though the links file says its `status` decides; 2 of the 3 entries skipped today are listed as amended and still active",
+      "evidence": "decision-links.toml:7 says 'The phrase in the log does not decide the status: this list does.' The phrase hits that would cause a skip are D11 ('superseded by D39's invariant', decisions.md:322; its link is `amended`, toml:35-38), D46 (by D79, `superseded`, toml:41-44) and D87 ('Superseded by D88 for the landing shape', decisions.md:1909, 1930). So D11, and probably D87, would be dropped from the brief although the list keeps them active. `decisions_for` already receives `base_links`. Fix: Keep `citing_decisions(log, planned)` as it is for criterion 1. In `decisions_for`, drop log-derived ids whose base-list link has `status = \"superseded\"` (parse the status alongside `Pair`). Fall back to the phrase rule only when the list does not parse. Add a test in which a phrase says 'superseded by' but the link is `amended`.",
+      "location": "Plan Decision 3 (superseded detection from log phrases)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Requiring a `/` drops top-level files even though matching is exact against planned paths, so it adds misses without removing false matches",
+      "evidence": "Tokens are matched only by equality with a planned path, or by a prefix ending in `/`, so a bare token such as `athena.toml` can match only when `athena.toml` is planned. Decisions cite top-level files often (D80 and D84 headings name `athena.toml`, D110). The w5h7 job changed athena.toml (reading assumptions). The `/` rule throws these real matches away. Fix: Accept any backticked token that equals a planned path exactly. Keep the at-least-two-segment rule for directory prefixes only. Exclude files that nearly every change touches (CHANGELOG.md, docs/decisions.md, docs/decision-links.toml).",
+      "location": "Plan step 1 (path-token shape: must contain `/`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The cap drops the oldest citing decisions, which hold the long-standing statements most likely to be contradicted",
+      "evidence": "Grep counts 16 citations of `crates/athena-context/src/briefs.rs` and 24 of run/mod.rs and run/checks.rs in decisions.md. A plan touching those files easily passes 12 distinct entries. The contradicted decisions in the six cited jobs were older ones (D08, D152). One line per decision costs roughly 60 bytes (estimate), so listing every id is cheap compared with losing the decision the brief exists to show. Fix: List every matching decision. If size matters, group by path and print the ids only ('crates/x.rs: D12, D45, D152'), with no truncation, or set the cap high (for example 40) and test the grouped form.",
+      "location": "Plan Decision 4 (cap of 12, newest first)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot using Read and Grep only. The approach fits the request: it gives the producer the missing information instead of adding a refusal rule. The things it names exist: `Governing` (decision_links.rs:182), `governing` (192), `entry_heading` (298), `parse_supersessions` (305), `Athena::governing_decisions` (checks.rs:816), the call at mod.rs:1503 and `governing_decisions_section` (briefs.rs:1683). The only `Governing` struct literals are at decision_links.rs:211/800 and briefs.rs:4085, and D152 does cite ontology.rs at decisions.md:4124. Two problems are major. First, the new brief paragraph offers \"write 'Amends <id> in prose only'\" as an alternative to adding a `[[link]]`, and it says no check refuses the job. But `link_problems` holds any new Amends phrase that has no link (the D187 check). The paragraph also reads as asking for an entry for every listed decision, which would fill the log with unneeded entries. Second, the athena-core wiring that reads the base commit's log is never exercised: the fixture log (run/tests.rs:4401) cites no path, so a broken checks.rs change would still pass every test the plan lists. The minor findings: the supersession skip works from log phrases, although the links file says its status field decides; the `/` rule drops top-level files; and the newest-first cap of 12 cuts the older decisions."
+}

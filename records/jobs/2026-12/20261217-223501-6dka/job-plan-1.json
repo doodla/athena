@@ -1,0 +1,265 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261217-223501-6dka",
+  "round": 1,
+  "at": "2026-12-21T16:45:16.309426512Z",
+  "invocation_seq": 3,
+  "approach": "Root cause: `docs/decisions.md` is prose, and the producer brief names only the decisions that `docs/decision-links.toml` links to a path (`governing`, decision_links.rs:192, called from `governing_decisions`, checks.rs:816, at run/mod.rs:1503). A decision that merely names the file, help text or check a change edits is never shown, so the contradiction surfaces at the final verdict. This is the class of jobs yvk0, w5h7 and sqs9. Fix, as information and not a refusal: add `athena_data::decision_links::mentioning(log, planned)`, which finds log entries whose text names a planned path or its file name, with a name-boundary rule, a per-path cap and newest-first order. Add `briefed(links, log, planned)`, which returns the linked decisions first and the prose-only mentions after, skipping any id already linked. `Governing` gets a `how` field (link or mention) so the brief can tell them apart. `governing_decisions_section` keeps the linked part byte-for-byte and appends a mention part under the same heading. That part lists id and matched path and tells the producer to read each entry and, if the change makes it false, amend or supersede it in a new entry (with a `[[link]]`) or reword the text that restates it. `Athena::governing_decisions` in checks.rs calls `briefed` with the base's links and log, so run/mod.rs:1503 is untouched and its return type is unchanged. `decision_gate` and every refusal path are untouched. The change records itself in a new D218 that amends D156 (D156's alternative (b), scanning prose, was rejected as a gate; here it is advisory only), with a `[[link]]` D156→D218 in decision-links.toml, a CHANGELOG bullet and an enforcement.md prose-only bullet. producer.rs needs no edit: its send-back (producer.rs:245) reads only the gate. The producer states it unchanged in `unchanged_planned_files`.",
+  "decisions": [
+    {
+      "choice": "Advisory brief text only; no new gate. `decision_gate` (checks.rs:80-115) and `unreconciled`/`link_problems` are not edited.",
+      "reason": "The failing stage lacked information, not a rule, and giving it the information can prevent the failure. A prose mention is not proof of a contradiction, so refusing on it would refuse correct changes. Expected share of past accepted readings newly refused: 0%, because no reading check, gate or admission rule is touched.",
+      "rejected": [
+        {
+          "option": "Refuse a job whose change touches a file a decision names unless the decision is amended",
+          "why": "A mention is not a reversal; this would block valid work (about 0% is new only because it is not built), and it works around the missing information."
+        },
+        {
+          "option": "Make the decision log machine-readable with a path field on every entry",
+          "why": "Needs editing existing entries, which is out of scope, and a hand-kept field drifts like the prose it replaces."
+        }
+      ]
+    },
+    {
+      "choice": "Match rule: a planned path matches an entry that holds the full path or the file name. The match must start where the previous character is not alphanumeric, `_`, `-`, `/` or `.`, and end before a non-alphanumeric, non-`_` character, so `reproducer.rs` does not match `producer.rs` and `reading/checks.rs` does not match `run/checks.rs`. A full-path match for a name-only needle is allowed only when the text holds the whole planned path. Per planned path: full-path matches first, then name-only matches, newest entry first, at most 5 each path. Skipped as match targets: `docs/decisions.md`, `docs/decision-links.toml`, `CHANGELOG.md`, which every job plans.",
+      "reason": "Generic names (`main.rs`, `mod.rs`) and the always-planned log files would otherwise list dozens of decisions and bury the useful ones; the cap keeps the brief short (at most about 5 lines per planned path), and the section text tells the producer to search the log for the file name for the rest.",
+      "rejected": [
+        {
+          "option": "Match by identifier or word overlap",
+          "why": "Finds statements, not code, which is the reason D156 rejected prose scanning as a gate; the file name is the one stable handle the log uses."
+        },
+        {
+          "option": "List every match with no cap",
+          "why": "`main.rs` is named in many entries of a 600 KB log; the brief would grow without limit."
+        }
+      ]
+    },
+    {
+      "choice": "Add `how: GovernedBy {Link, Mention}` to `Governing` and have `governing_decisions` return both kinds, instead of changing the signature of `producer_prompt_with_governing` and the call in run/mod.rs.",
+      "reason": "The call site at run/mod.rs:1503-1509 is not a listed deliverable; keeping the types means only the listed files change. The linked part of the section stays identical, which `governing_decisions_name_the_id_the_path_and_the_reconcile_rule` (briefs.rs:4064) and run/tests.rs:5001 assert.",
+      "rejected": [
+        {
+          "option": "A second `Vec<Mention>` argument through `producer_prompt_with_governing`",
+          "why": "Edits run/mod.rs, outside the deliverables, and three callers."
+        }
+      ]
+    },
+    {
+      "choice": "The mention search runs over the base log (`ctx.prediction` commit), in the same helper that reads the base links, and a base with no log or no links yields no mentions and no output.",
+      "reason": "Same state the existing lookup reads (`committed_text(base, DECISION_LINKS)`, checks.rs:821). An unreadable links list still gives mentions, since the log search does not read it; the gate at the candidate remains where an unreadable list is reported.",
+      "rejected": [
+        {
+          "option": "Search the log at the candidate",
+          "why": "The producer brief is built before the candidate exists."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed stage (the brief build in `dispatch`): success lists link then mention entries; no planned path matches: no section, prompt unchanged; log or links absent: that part empty, no line printed; links text does not parse: link part empty (as today, checks.rs:821-822) and the mention part still built; interrupt or hold: the brief is rebuilt on the next dispatch from the same base, no state is written.",
+      "reason": "The helper is pure over two strings and a path list and writes no record; the stored brief and its hash are made at dispatch before this text is added (run/mod.rs:1500-1502), so nothing downstream reads a new state.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-data/src/decision_links.rs",
+      "action": "modify",
+      "purpose": "Add `GovernedBy` and `Governing.how`; add pub `mentioning(log, planned)` and pub `briefed(links, log, planned)` with a private entry splitter built on `entry_heading`; add unit tests for the three job shapes, boundaries, caps, order and dedupe.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Extend `governing_decisions_section` to print mention entries (id and matched path) under `GOVERNING_HEADING` with the amend, supersede or reword instruction; keep the link-only text identical; add tests, including the composed `briefed` to prompt test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "`governing_decisions` calls `briefed` with the base's links and log text; update its doc comment. No gate change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Under Unreleased/Changed: the root cause, the fix, the limits (cap, name match), 0% newly refused, the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D218 (amends D156) with Root cause, Decision, Alternatives, Tradeoff, Reversal cost, expected share newly refused 0%, and a Provenance bullet citing the three introspections and three jobs. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add `[[link]]` older D156, newer D218, status amended, with a one-line comment; no `[[governs]]` change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/enforcement.md",
+      "action": "modify",
+      "purpose": "Add one prose-only bullet: decisions that name a planned file are shown to the producer as advice, not enforced.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read decision_links.rs lines 1-220 and 258-305 (`governing`, `take_id`, `entry_heading`), briefs.rs 1657-1697 and the tests at 4063-4096, and checks.rs 813-823.",
+    "In decision_links.rs add `pub enum GovernedBy { Link, Mention }` and `pub how: GovernedBy` on `Governing`; make `governing` set `Link`. Add a private splitter that yields (id, entry text) for each `## D<n>` entry, ignoring text before the first one. Add `pub fn mentioning(log: &str, planned: &[String]) -> Vec<Governing>` with the boundary rule and caps from the decisions, skipping `docs/decisions.md`, `docs/decision-links.toml` and `CHANGELOG.md` as targets, and returning `how: Mention`. Add `pub fn briefed(base_links: &str, base_log: &str, planned: &[String]) -> Vec<Governing>` = `governing(..).unwrap_or_default()` followed by the mentions whose id is not already present. Add the unit tests of criterion 3 and 5 (names `yvk0_shape`, `w5h7_shape`, `sqs9_shape`, boundary, cap, order, dedupe, empty).",
+    "In briefs.rs update `governing_decisions_section`: split by `how`; with link entries print the existing paragraph and list unchanged; with mention entries print a paragraph (these decisions are linked to no path, but their text names a path you will change or its file name; read each in `docs/decisions.md` before changing the file; if the change makes a statement of one false, amend or supersede it in a new entry with a `[[link]]` or reword the text that restates it, in the same change; nothing refuses a change for these; at most 5 per path, newest first, search the log for the file name for the rest) and the lines `- D<n> names <paths>`. Heading once, only when either part is non-empty. Update the existing test literal to `how: GovernedBy::Link` and add the section and composed tests.",
+    "In checks.rs replace the body of `governing_decisions` with `athena_data::decision_links::briefed(&self.committed_text(base, DECISION_LINKS), &self.committed_text(base, DECISION_LOG), planned)`; update the doc comment to say it also lists decisions whose text names a planned path.",
+    "Append D218 to docs/decisions.md after D217 in the form of D217 (Status, Case, Root cause, Decision, Alternatives, Tradeoff, Reversal cost with 'expected share of past accepted readings newly refused, 0%', Provenance). Write `Amends D156` once, in a statement that names the id; do not use `supersedes`, `amends` or `superseded by` anywhere else in prose.",
+    "Add the `[[link]]` D156→D218 `amended` to docs/decision-links.toml; add the CHANGELOG bullet and the enforcement.md prose-only bullet (no unknown test names).",
+    "Run `cargo fmt --all`, `cargo test -p athena-data decision_links`, `cargo test -p athena-context governing`, `cargo test -p athena-core --lib governed`, `cargo test -p athena-core --test refusal_corpus`, then clippy and the full suite. In the report, list producer.rs under `unchanged_planned_files` with the reason."
+  ],
+  "risks": [
+    {
+      "risk": "A generic name such as `main.rs` or `mod.rs` matches many entries, so the list is long and the useful decision is buried.",
+      "mitigation": "Cap of 5 per planned path, full-path matches first, newest first; the section says the cap and tells the producer to search the log by file name for more. The three always-planned files are not match targets."
+    },
+    {
+      "risk": "A prose mention is not a contradiction, so some listed decisions are not reversed by the change.",
+      "mitigation": "Show id and path only and tell the producer to read the entry; the text calls the list a search by name, not a finding. The cost of a false hit is one read of an entry."
+    },
+    {
+      "risk": "A decision already superseded is still listed if it names a planned file.",
+      "mitigation": "Accepted: the producer sees the 'Superseded by' note in the entry. A later step can read link status; not built here to keep the change small."
+    },
+    {
+      "risk": "The new D218 entry's wording trips `link_problems` (a supersession phrase with no id, or a phrase with no link).",
+      "mitigation": "A producer note in the steps names the D187 rule; `link_problems` runs on this job's own candidate before the verifier, so a wrong phrase is found at the producer's step."
+    },
+    {
+      "risk": "The planned-file check flags producer.rs as left unchanged.",
+      "mitigation": "`producer.rs` is a listed deliverable but needs no edit; the producer reports it under `unchanged_planned_files` with the reason (its send-back reads only the gate), so the unchanged-planned-files check does not send the job back."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`Governing` gains `how`; `governing_decisions` can return mention entries",
+      "dependent": "crates/athena-core/src/run/mod.rs:1503-1509 (`dispatch`, the only caller of `governing_decisions` and `producer_prompt_with_governing`)",
+      "kind": "code",
+      "test": null,
+      "reason": "Types and signatures stay the same, so the call compiles unchanged. With no matches the prompt is returned exactly as before (`producer_prompt_with_governing` returns the prompt when the list is empty, briefs.rs:1693)."
+    },
+    {
+      "name": "producer prompt governing section",
+      "dependent": "crates/athena-core/src/run/tests.rs:5001 `the_producer_prompt_names_the_decisions_governing_the_planned_files` and its fixture DECISIONS (tests.rs:4401)",
+      "kind": "code",
+      "test": "The same test run in `cargo test --locked`: the fixture log names no planned path (`README` without `.md`), so only the linked D02 is listed, D12 stays absent, and a repository without a list or log keeps no section.",
+      "reason": null
+    },
+    {
+      "name": "`governing_decisions_section` output for link-only input",
+      "dependent": "crates/athena-context/src/briefs.rs:4064-4096 (existing governing-section tests)",
+      "kind": "code",
+      "test": "`governing_decisions_name_the_id_the_path_and_the_reconcile_rule` and `governing_decisions_add_nothing_when_no_planned_file_is_governed` keep their assertions; the first test's struct literal gains `how: GovernedBy::Link` (the only edit).",
+      "reason": null
+    },
+    {
+      "name": "the decision gate and its send-back",
+      "dependent": "crates/athena-core/src/run/checks.rs `decision_gate` (lines 80-115), `unreconciled_decisions` (697) and `unreconciled_in_snapshot` (734), and the producer loop send-back at producer.rs:245 and 496",
+      "kind": "rule",
+      "test": "`cargo test -p athena-core --lib governed`, which includes `governed_edit_with_an_amending_entry_and_link_reaches_the_verifier`.",
+      "reason": "Not edited. They call `unreconciled`, `link_problems`, `new_hits` and `citation_notes`, none of which read `Governing` or the new functions, so what they refuse is unchanged."
+    },
+    {
+      "name": "this change's own new entry D218 and its `Amends D156` phrase",
+      "dependent": "crates/athena-core/src/run/checks.rs `link_problems` run on any change that edits docs/decisions.md; docs/decision-links.toml header (lines 16-19)",
+      "kind": "rule",
+      "test": "The check runs on this job's candidate: D218's phrase `Amends D156` has the `[[link]]` D156→D218 added in the same change, so the pair resolves. Producer note: write `Amends`, `Supersedes` or `Superseded by` only in a statement that names an id (D187 rule), and do not edit existing entries.",
+      "reason": null
+    },
+    {
+      "name": "form of the new docs/decisions.md entry",
+      "dependent": "crates/athena-core/src/mirrors.rs decision-entry rule (needs a `- **Provenance:**` bullet inside each new entry, mirrors.rs:393-396) and the xtask boundary and personal-data scans",
+      "kind": "rule",
+      "test": "The mirrors tests (`mirrors_a_decision_inserted_inside_another_is_sent_back...` family, run/tests.rs:4962-4998) and the xtask policy tests in `cargo test --locked`; the entry is appended after D217 with a Provenance bullet and holds no banned word or address.",
+      "reason": null
+    },
+    {
+      "name": "the new prose-only bullet on advisory decision mentions",
+      "dependent": "docs/enforcement.md and xtask test `every_test_named_in_the_enforcement_map_exists`",
+      "kind": "rule",
+      "test": "`cargo test --locked` (xtask enforcement-map test).",
+      "reason": "The bullet is added under `## Prose-only in v0` (it is not a mechanism row) and names no test in backticks except tests that exist; the map test reads names, so it is unaffected."
+    },
+    {
+      "name": "prompt-set budgets",
+      "dependent": "Budget sets and docs/system-facts.md (`system_facts_budgets_match_computed`, crates/athena-cli/tests/budgets.rs)",
+      "kind": "rule",
+      "test": "crates/athena-cli/tests/budgets.rs `every_role_set_is_within_its_budget` in `cargo test --locked`.",
+      "reason": "No prompt file or system-facts line is edited; the section is brief text, which sits outside every budget set (docs/system-facts.md, 'Prompt sets and budgets')."
+    },
+    {
+      "name": "decision_links.rs public functions",
+      "dependent": "crates/athena-cli/src/decisions.rs, backtest.rs, and run/mod.rs `replay_run` (callers of `governing`/`covers`/`parse_governs`)",
+      "kind": "code",
+      "test": "`cargo test -p athena-data decision_links` (existing `governing_*` tests at decision_links.rs:796-838) and `cargo test -p athena-cli --bin athena governs`.",
+      "reason": "Existing functions are not changed in signature or behavior; `mentioning` and `briefed` are added beside `governing`. `governing` sets `how: Link` and nothing else."
+    },
+    {
+      "name": "the producer prompt built in `dispatch`",
+      "dependent": "Records of past jobs and the drain's `[parallel] max_concurrency` path (parallel jobs reach `dispatch` and build the brief for each job)",
+      "kind": "code",
+      "test": null,
+      "reason": "The helper is pure over the base commit's two files and a path list. It writes no record and reads no job state, so concurrent jobs do not interact. The stored brief and hash are fixed before this text is appended (run/mod.rs:1500-1502)."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of the new entry, the changelog bullet and the link.",
+      "command": "git diff -- docs/decisions.md CHANGELOG.md docs/decision-links.toml",
+      "observes": "A new entry D218 appended after D217, with a Root cause line (decisions are prose with no link to the files and behaviors they govern; the producer was shown only path-linked decisions), the six ids (introspections 20261106-042756-h268, 20261106-191104-tvy1, 20261217-223443-dqwx; jobs 20261010-225741-yvk0, 20261105-180339-w5h7, 20261102-223344-sqs9) and a `- **Provenance:**` bullet. A `[[link]]` older D156, newer D218, amended is added. The changelog bullet names the same cause and says 0% of past accepted readings are newly refused. Existing entries are not edited.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff for the new pub function, the brief text and the call.",
+      "command": "git diff -- crates/athena-data/src/decision_links.rs crates/athena-context/src/briefs.rs crates/athena-core/src/run/checks.rs",
+      "observes": "`pub fn mentioning(log, planned)` and `pub fn briefed(links, log, planned)` in decision_links.rs; `governing_decisions_section` printing `- D<n> names <path>` lines under `GOVERNING_HEADING` plus the sentence to amend, supersede or reword in the same change; `Athena::governing_decisions` calling `briefed`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Unit tests drive the production functions on literal log and links strings. decision_links.rs tests: (a) a log where D08 says agents lose history and names `snapshot.rs`, with a links text holding no `[[governs]]` for it, gives D08 for planned `crates/athena-git/src/snapshot.rs` (job yvk0 shape); (b) D40 names `main.rs` help text (\"at most 8\") and planned `crates/athena-cli/src/main.rs` gives D40 (w5h7 shape); (c) a decision naming `producer.rs` in prose, planned `crates/athena-core/src/run/producer.rs` (sqs9 shape); (d) a decision naming no planned path is not listed; (e) `reproducer.rs`, `reading/checks.rs` for planned `run/checks.rs`, and `docs/decisions.md` as a planned path give nothing; (f) a full-path match ranks before a name-only one, newest first, cap of 5 per path; (g) `briefed` lists an id once when it is both linked and named, link first; (h) an empty log or empty planned list gives nothing. briefs.rs tests: the section with mention entries starts with `GOVERNING_HEADING`, lists the id and the matched path and says amend, supersede or reword, and a section with link entries only is byte-identical to today's; the composed test calls `athena_data::decision_links::briefed(links, log, planned)` and `producer_prompt_with_governing(\"PROMPT\", &that)` and asserts the prompt holds the prose-only decision and not a decision naming no planned path.",
+      "command": "cargo test -p athena-data decision_links && cargo test -p athena-context governing",
+      "observes": "All new tests pass, including the existing `governing_*` tests and run/tests.rs `the_producer_prompt_names_the_decisions_governing_the_planned_files` (it runs under the core crate in criterion 6, where D02 stays listed once and D12 stays absent).",
+      "fails_without": "Without `mentioning`/`briefed` the tests do not compile; with a stub that returns nothing, `a_decision_that_only_names_a_planned_file_in_prose_reaches_the_producer_prompt` fails because the id is absent from the prompt, and the cap and boundary tests fail.",
+      "seam": "Production entry points `athena_data::decision_links::briefed` and `mentioning` (added by plan step 2) and `athena_context::briefs::governing_decisions_section` / `producer_prompt_with_governing` (exist, briefs.rs:1664 and 1689). Fixtures are string literals for the log and the links text passed as arguments; no double stands in for the search."
+    },
+    {
+      "criterion": 4,
+      "method": "Show that the gate is unchanged by reading the diff of checks.rs and running the existing gate and reading-gate tests. `decision_gate` and `link_problems` appear nowhere in the diff, and only `governing_decisions` changes in checks.rs. The mention search feeds the producer prompt only, not any reading check, so no corpus case maps to it (the corpus runs the reading gate `refusing_check`, per its header at refusal_corpus.rs:1-3). The corpus run is a guard that no reading result changed.",
+      "command": "cargo test -p athena-core --lib governed && cargo test -p athena-core --test refusal_corpus",
+      "observes": "The existing governed-gate tests (`governed_edit_with_an_amending_entry_and_link_reaches_the_verifier` and its refusal siblings in run/tests.rs) and the corpus pass with no edits to their expectations: 0% of newly refused readings.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "The fixtures of criterion 3 (a), (b) and (c) are named after the three cases: `yvk0_shape`, `w5h7_shape` and `sqs9_shape` in the test names, each a decision that names a changed file in prose with no `[[governs]]` entry. The candidate code of those jobs is not applied: no file other than the listed deliverables changes.",
+      "command": "cargo test -p athena-data decision_links && cargo test -p athena-context governing",
+      "observes": "Each of the three shapes reaches the producer prompt; `git diff --stat` shows no change to snapshot.rs, candidate.rs or main.rs.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three Athena checks on the final tree.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All pass, including budgets.rs and the xtask policy and enforcement-map tests that read docs/enforcement.md and decisions.md.",
+      "fails_without": "Unformatted code or a new clippy warning fails fmt or clippy. `every_role_set_is_within_its_budget` and `system_facts_budgets_match_computed` (crates/athena-cli/tests/budgets.rs) fail if a prompt or `docs/system-facts.md` changed by mistake; neither is edited, so they stay as they are.",
+      "seam": "The Athena checks themselves, the cargo commands listed above; they exist today."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "3c2d1e0ccd7757a3e29e1117d69265443dcebc78382bee9f7880cc2c44065545"
+}

@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261217-223501-6dka",
+  "round": 1,
+  "at": "2026-12-21T16:47:02.647049268Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The boundary rule misses the partial paths the decision log usually writes, so real governing mentions are never listed.",
+      "evidence": "The rule needs a name match to start after a character that is not `/`. It allows a full-path match only when the text holds the whole planned path. D158's Decision text says \"In the producer loop (`run/producer.rs`), after every report...\" (docs/decisions.md:4351). For planned `crates/athena-core/src/run/producer.rs`, the name `producer.rs` follows `/` and is rejected, and the text does not hold the full path. So D158 is not listed. A grep for backticked `run|src|tests/<name>.rs` partial paths found 18 in the log, and D187 also writes `run/producer.rs`, `run/checks.rs` and `send_back.rs` (decisions.md:5487, 5508). Fix: Match any suffix of the planned path that starts at a `/` boundary, including the bare file name. The previous character must not be alphanumeric, `_`, `-` or `.`; a `/` is allowed only when the text's segments before it are also a suffix of the planned path. That still rejects `reading/checks.rs` for `run/checks.rs` and accepts `run/producer.rs`. Add a test case built from the D158 line.",
+      "location": "Plan Decision 2 (match rule) / Step 2 `mentioning`",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Mentions in Provenance \"Read:\" lists count as governing mentions, and newest-first ordering with a cap of 5 lets them push out the decisions that state behavior.",
+      "evidence": "For `crates/athena-core/src/run/producer.rs`, the newest full-path mentions are mostly Provenance or Read lists: decisions.md:5728, 5374 and 5310 (`- **Provenance:** Read: ...`) and 4963 (`- **Provenance:** Read: D08, D160, ...`). A decision that only read a file does not govern it. Under newest-first with a cap of 5, these fill the slots before the older decisions whose Decision text describes the file's behavior. D156 itself rejected prose scanning because it \"finds statements, not the code they describe\" (decisions.md:4295). Fix: Do not match inside the `- **Provenance:**` bullet, or rank matches in Case, Decision and Tradeoff text before Provenance matches and drop Provenance matches when the cap is reached. Add a test where a Provenance-only mention of a newer entry does not hide an older Decision-text mention.",
+      "location": "Plan Decision 2 (ordering and cap) / Risks",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The motivating fixtures are invented and do not reproduce the real cases, so the tests can pass while the mechanism misses the real log.",
+      "evidence": "The real D08 (decisions.md:217-244) names no file; it speaks of `athena-git`'s workspace function and the loss of `git log`. It is already linked by `[[governs]]` to snapshot.rs (decision-links.toml:259-261, from D156). The w5h7 failure was the `athena drain --help` text in main.rs saying \"at most 8\" (decisions.md:4273). That is code, not a decision entry, so a search of docs/decisions.md cannot surface it. Only sqs9 matches the mechanism: D152 names `crates/athena-cli/tests/ontology.rs` (decisions.md:4124). The plan's yvk0 fixture writes a D08 that names `snapshot.rs`, which the real entry does not do. Fix: Add a test that runs `mentioning` on the real log, for example `include_str!` of docs/decisions.md in an athena-data or athena-core test. Assert that D152 is listed for `crates/athena-cli/tests/ontology.rs` and that D158 is listed for `crates/athena-core/src/run/producer.rs` once the match-rule fix is in. In D218 and the CHANGELOG, say which cited cases the change reaches: sqs9 directly; yvk0 is already covered by the D08 `[[governs]]` entry; w5h7's help text is out of this search's reach and was fixed by D156's constant.",
+      "location": "Demonstrations for criteria 3 and 5 (fixtures `yvk0_shape`, `w5h7_shape`, `sqs9_shape`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The filter would skip the composed test named in the demonstration.",
+      "evidence": "The test `a_decision_that_only_names_a_planned_file_in_prose_reaches_the_producer_prompt` does not contain `governing`, so `cargo test -p athena-context governing` does not run it. Only the full suite in criterion 6 would. Fix: Put `governing` in each new briefs.rs test name, or run `cargo test -p athena-context briefs` in the demonstration.",
+      "location": "Demonstration for criterion 3, run command `cargo test -p athena-context governing`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A superseded decision is listed even though the links text that would filter it is already passed to `briefed`.",
+      "evidence": "`briefed(base_links, base_log, planned)` already receives the links text, and the `[[link]]` tables carry `status` (for example decision-links.toml:231, 238). Listing a superseded decision uses one of the 5 slots for that path. Fix: In `briefed`, list a mention whose decision is the `older` of a `superseded` link after the others, or point to the newer id. Otherwise, explain in D218 why this is left out.",
+      "location": "Plan Risks: \"A decision already superseded is still listed\"",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan targets the right place. `governing` (decision_links.rs:192) is reached only through `Athena::governing_decisions` (checks.rs:816-823), which `dispatch` calls at run/mod.rs:1503-1509. The plan adds advisory brief text and no refusal rule. It keeps the types, so the only caller compiles unchanged, and its dependents list matches what I found in the code. The weak part is the match rule, which is where the feature succeeds or fails. I read three problems in the snapshot. (1) The boundary rule rejects a file name that follows `/`, and it accepts a path only when the text holds the whole planned path. So the partial paths the log usually writes, such as `run/producer.rs` in D158's Decision text (docs/decisions.md:4351), never match. (2) Matches in Provenance \"Read:\" lists count as mentions. With newest-first ordering and a cap of 5, those lists fill the slots for a file like producer.rs. (3) Two of the three motivating fixtures are invented and do not match the real cases. The real D08 names no file (decisions.md:217-244) and already has a `[[governs]]` entry (decision-links.toml:259-261). Job w5h7's stale statement was help text in main.rs, which a search of the decision log cannot find. Only sqs9 is a real catch: D152 names `crates/athena-cli/tests/ontology.rs` at decisions.md:4124. The tests use only synthetic strings, so they would pass while the mechanism still misses real entries. The plan should fix the match rule, rank or skip Provenance matches, and add a test over the real decision log."
+}

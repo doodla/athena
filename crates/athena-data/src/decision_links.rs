@@ -19,6 +19,11 @@
 //! backtest's condition (a) uses too). [`link_problems`] is the producer-side check of that, run for a change
 //! that edits the log; [`citation_notes`] is the advisory list of docs lines that still cite a decision the
 //! change amends or supersedes.
+//!
+//! The `[[governs]]` list is kept by hand and names few decisions, so it cannot be the producer's only view of
+//! the decisions about the files it will change. The log itself cites files in backticks, so
+//! [`citing_decisions`] derives that second link from the log, and [`decisions_for`] merges both for the
+//! producer's brief. The derived link is advice only: [`unreconciled`] and the gate never read it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -71,12 +76,14 @@ impl Governs {
     }
 }
 
-/// An older and newer entry id of one `[[link]]` table: the key of the link. Other fields (the `status`, and
-/// a `line` that older lists still carry and nothing reads) are ignored here.
+/// An older and newer entry id of one `[[link]]` table: the key of the link, and its `status`, which only
+/// [`superseded_ids`] reads. Other fields (a `line` that older lists still carry) are ignored.
 #[derive(Debug, Deserialize)]
 struct Pair {
     older: String,
     newer: String,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +108,18 @@ pub fn parse_governs(text: &str) -> Result<Vec<Governs>, String> {
 pub fn link_pairs(text: &str) -> Result<BTreeSet<(String, String)>, String> {
     let file: File = toml::from_str(text).map_err(|e| format!("reading [[link]]: {e}"))?;
     Ok(file.link.into_iter().map(|p| (p.older, p.newer)).collect())
+}
+
+/// The `older` ids of the `[[link]]` tables whose `status` is `superseded`: the decisions the list says are no
+/// longer in force. A link with any other status, or none, names none.
+pub fn superseded_ids(base_links: &str) -> Result<BTreeSet<String>, String> {
+    let file: File = toml::from_str(base_links).map_err(|e| format!("reading [[link]]: {e}"))?;
+    Ok(file
+        .link
+        .into_iter()
+        .filter(|p| p.status.as_deref() == Some("superseded"))
+        .map(|p| p.older)
+        .collect())
 }
 
 /// The ids of the `## D<n> · ` headings of the log text.
@@ -177,12 +196,15 @@ pub fn unreconciled(
     Ok(out)
 }
 
-/// A governed decision and the planned paths it governs.
+/// A decision and the planned paths it governs or cites.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Governing {
     pub decision: String,
-    /// The planned paths the decision governs, in the order given.
+    /// The planned paths the decision governs or cites, in the order given.
     pub paths: Vec<String>,
+    /// False for a `[[governs]]` entry, which the gate enforces; true for a decision whose log entry cites the
+    /// paths in backticks, which is advice only.
+    pub from_log: bool,
 }
 
 /// The decisions of the base list that govern at least one of the `planned` paths, in the list's order, each
@@ -211,10 +233,163 @@ pub fn governing(base_links: &str, planned: &[String]) -> Result<Vec<Governing>,
             None => out.push(Governing {
                 decision: entry.decision.clone(),
                 paths,
+                from_log: false,
             }),
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The link derived from the log: the decisions whose entries cite a planned file.
+// ---------------------------------------------------------------------------------------------------------
+
+/// Files almost every change touches, so a decision citing one of them says nothing about the change.
+const ALWAYS_CITED: [&str; 3] = [
+    "CHANGELOG.md",
+    "docs/decisions.md",
+    "docs/decision-links.toml",
+];
+
+/// A trailing `:<n>` or `:<n>-<m>` of a cited path is removed.
+fn strip_line_suffix(token: &str) -> &str {
+    let Some((head, tail)) = token.rsplit_once(':') else {
+        return token;
+    };
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let is_number = match tail.split_once('-') {
+        Some((a, b)) => digits(a) && digits(b),
+        None => digits(tail),
+    };
+    if is_number && !head.is_empty() {
+        head
+    } else {
+        token
+    }
+}
+
+/// The path-like backticked tokens of one line of the log: an odd-indexed segment between backticks with no
+/// whitespace and none of `* < > { } $` (an unclosed backtick opens nothing), with a trailing line number or range and a trailing `::item` removed.
+/// A fence line gives none.
+fn path_tokens(line: &str) -> Vec<String> {
+    if line.trim_start().starts_with("```") {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = line.split('`').collect();
+    parts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 1 && index + 1 < parts.len())
+        .filter_map(|(_, segment)| {
+            if segment.is_empty()
+                || segment
+                    .chars()
+                    .any(|c| c.is_whitespace() || "*<>{}$".contains(c))
+            {
+                return None;
+            }
+            let token = segment.split("::").next().unwrap_or("");
+            let token = strip_line_suffix(token);
+            (!token.is_empty()).then(|| token.to_string())
+        })
+        .collect()
+}
+
+/// Whether `token` cites `path`: it equals the path, or it is a directory prefix (ends in `/`, at least two
+/// non-empty segments) of the path.
+fn token_cites(token: &str, path: &str) -> bool {
+    if token == path {
+        return true;
+    }
+    token.ends_with('/')
+        && token.split('/').filter(|part| !part.is_empty()).count() >= 2
+        && path.starts_with(token)
+}
+
+/// Every entry of the log that cites a planned path in backticks, once, in log order, with the planned paths it
+/// cites in the order given. Superseded entries are not removed here.
+fn scan(log: &str, planned: &[String]) -> Vec<Governing> {
+    let mut cited: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in log.lines() {
+        if let Some(id) = entry_heading(line) {
+            cited.push((id, Vec::new()));
+            current = Some(cited.len() - 1);
+        }
+        let Some(at) = current else { continue };
+        for token in path_tokens(line) {
+            for path in planned {
+                if ALWAYS_CITED.contains(&path.as_str())
+                    || !token_cites(&token, path)
+                    || cited[at].1.contains(path)
+                {
+                    continue;
+                }
+                cited[at].1.push(path.clone());
+            }
+        }
+    }
+    cited
+        .into_iter()
+        .filter(|(_, hit)| !hit.is_empty())
+        .map(|(decision, hit)| Governing {
+            paths: planned
+                .iter()
+                .filter(|p| hit.contains(p))
+                .cloned()
+                .collect(),
+            decision,
+            from_log: true,
+        })
+        .collect()
+}
+
+/// The entries a phrase of the log marks superseded: the `older` of each "Superseded by" and "Supersedes" hit.
+/// An "Amends" hit leaves its older entry in force.
+fn phrase_superseded(log: &str) -> BTreeSet<String> {
+    parse_supersessions(log)
+        .hits
+        .into_iter()
+        .filter(|h| h.kind != HitKind::Amends)
+        .map(|h| h.older)
+        .collect()
+}
+
+/// The decisions whose entries in `log` cite a planned path in backticks, in log order, each once with the
+/// planned paths it cites. A path is cited by an exact token (any shape, a top-level file included) or by a
+/// directory-prefix token ending in `/` with two or more segments. A trailing `:<n>`, `:<n>-<m>` or `::item` of
+/// a token is ignored; a token with whitespace or one of `* < > { } $` is not a path. `CHANGELOG.md`,
+/// `docs/decisions.md` and `docs/decision-links.toml` are never matched: nearly every change touches them.
+/// An entry that a "Superseded by" or "Supersedes" phrase marks superseded is skipped; an "Amends" phrase does
+/// not skip its older entry. The result is advice for the producer: nothing here is a gate.
+pub fn citing_decisions(log: &str, planned: &[String]) -> Vec<Governing> {
+    let superseded = phrase_superseded(log);
+    scan(log, planned)
+        .into_iter()
+        .filter(|g| !superseded.contains(&g.decision))
+        .collect()
+}
+
+/// The decisions for the producer's brief: the `[[governs]]` entries of the list that cover the planned paths
+/// ([`governing`]), then the decisions the log cites for them ([`citing_decisions`]) that are not already
+/// there, each decision once. The list decides what is superseded: a log-derived decision is dropped when a
+/// `[[link]]` with status `superseded` names it as `older`, and only when the list does not parse does the
+/// phrase of the log decide. An empty list text gives nothing, so a repository without the list gets no
+/// section; a list that does not parse gives the log-derived decisions alone. It never fails.
+pub fn decisions_for(base_links: &str, log: &str, planned: &[String]) -> Vec<Governing> {
+    if base_links.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out = governing(base_links, planned).unwrap_or_default();
+    let superseded = superseded_ids(base_links).unwrap_or_else(|_| phrase_superseded(log));
+    for found in scan(log, planned) {
+        if superseded.contains(&found.decision) || out.iter().any(|g| g.decision == found.decision)
+        {
+            continue;
+        }
+        out.push(found);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -799,7 +974,8 @@ status = \"amended\"
             found,
             [Governing {
                 decision: "D02".into(),
-                paths: planned(&["README.md"])
+                paths: planned(&["README.md"]),
+                from_log: false,
             }]
         );
     }
@@ -1150,5 +1326,206 @@ status = \"amended\"
         assert_eq!(notes.len(), 8, "{notes:#?}");
         assert!(notes.iter().all(|n| n.contains("which D13")));
         assert!(citation_notes(&[], &eight_lines()).is_empty());
+    }
+
+    // -- the link derived from the log ---------------------------------------------------------------------
+
+    const ONTOLOGY: &str = "crates/athena-cli/tests/ontology.rs";
+    /// A log in which D152 cites the ontology test and D08 and D20 cite nothing planned.
+    const CITING_LOG: &str = "# log\n\n## D08 · b\n\n- No path here.\n\n## D20 · other\n\n\
+        - See `crates/other/x.rs`.\n\n## D152 · ontology\n\n\
+        - The test `crates/athena-cli/tests/ontology.rs` checks the terms.\n";
+    /// A list that governs D08 only: it says nothing of D152.
+    const D08_ONLY: &str =
+        "[[governs]]\ndecision = \"D08\"\npaths = [\"crates/git/snapshot.rs\"]\n";
+
+    fn ids_of(found: &[Governing]) -> Vec<&str> {
+        found.iter().map(|g| g.decision.as_str()).collect()
+    }
+
+    fn log_entry(id: &str, text: &str) -> String {
+        format!("## {id} · t\n\n{text}\n\n")
+    }
+
+    #[test]
+    fn a_decision_citing_a_planned_file_in_the_log_is_found_without_a_governs_entry() {
+        assert!(
+            governing(D08_ONLY, &planned(&[ONTOLOGY]))
+                .unwrap()
+                .is_empty()
+        );
+        let found = citing_decisions(CITING_LOG, &planned(&[ONTOLOGY]));
+        assert_eq!(
+            found,
+            [Governing {
+                decision: "D152".into(),
+                paths: planned(&[ONTOLOGY]),
+                from_log: true,
+            }]
+        );
+        assert!(citing_decisions(CITING_LOG, &planned(&["crates/unrelated.rs"])).is_empty());
+        assert!(citing_decisions("", &planned(&[ONTOLOGY])).is_empty());
+        assert!(citing_decisions(CITING_LOG, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_real_log_cites_d152_for_the_ontology_test() {
+        let log = include_str!("../../../docs/decisions.md");
+        let found = citing_decisions(log, &planned(&[ONTOLOGY]));
+        assert!(ids_of(&found).contains(&"D152"), "{:?}", ids_of(&found));
+        assert!(!phrase_superseded(log).contains("D152"));
+        assert!(found.iter().all(|g| g.from_log && g.paths == [ONTOLOGY]));
+    }
+
+    #[test]
+    fn citing_decisions_find_exact_files_and_directory_prefixes_and_not_siblings() {
+        let log = [
+            log_entry("D10", "- Exact `crates/core/run/mod.rs` file."),
+            log_entry("D11", "- A directory `crates/core/run/` of files."),
+            log_entry("D12", "- A sibling `crates/core/runtime.rs` file."),
+            log_entry(
+                "D13",
+                "- A directory `crates/core/ru/` that is not a prefix of a name.",
+            ),
+        ]
+        .concat();
+        let found = citing_decisions(&log, &planned(&["crates/core/run/mod.rs"]));
+        assert_eq!(ids_of(&found), ["D10", "D11"]);
+        let found = citing_decisions(&log, &planned(&["crates/core/runtime.rs"]));
+        assert_eq!(ids_of(&found), ["D12"]);
+        assert!(
+            citing_decisions(&log, &planned(&["crates/core/run/a/b.rs"]))
+                .iter()
+                .all(|g| g.decision == "D11")
+        );
+    }
+
+    #[test]
+    fn citing_decisions_read_top_level_files_and_strip_line_and_item_suffixes() {
+        let log = [
+            log_entry("D10", "- The file `README.md` and `athena.toml`."),
+            log_entry("D11", "- At `crates/a/b.rs:123` and `crates/c/d.rs:12-20`."),
+            log_entry("D12", "- The item `crates/e/f.rs::name` is cited."),
+        ]
+        .concat();
+        let all = planned(&[
+            "README.md",
+            "athena.toml",
+            "crates/a/b.rs",
+            "crates/c/d.rs",
+            "crates/e/f.rs",
+        ]);
+        let found = citing_decisions(&log, &all);
+        assert_eq!(ids_of(&found), ["D10", "D11", "D12"]);
+        assert_eq!(found[0].paths, ["README.md", "athena.toml"]);
+        assert_eq!(found[1].paths, ["crates/a/b.rs", "crates/c/d.rs"]);
+        assert_eq!(found[2].paths, ["crates/e/f.rs"]);
+    }
+
+    #[test]
+    fn citing_decisions_ignore_tokens_that_are_not_paths_and_the_always_cited_files() {
+        let log = [
+            log_entry("D10", "- One segment `crates/` is no prefix."),
+            log_entry(
+                "D11",
+                "- A glob `src/*.rs` and a placeholder `docs/<name>.md`.",
+            ),
+            log_entry("D12", "- A command `cat src/lib.rs` has spaces."),
+            log_entry("D13", "```src/lib.rs```"),
+            log_entry(
+                "D14",
+                "- Always `CHANGELOG.md`, `docs/decisions.md`, `docs/decision-links.toml`.",
+            ),
+            log_entry("D15", "- A bare name `lib.rs` and an unclosed `src/lib.rs"),
+        ]
+        .concat();
+        let all = planned(&[
+            "crates/x.rs",
+            "src/a.rs",
+            "docs/a.md",
+            "src/lib.rs",
+            "CHANGELOG.md",
+            "docs/decisions.md",
+            "docs/decision-links.toml",
+        ]);
+        assert!(citing_decisions(&log, &all).is_empty());
+    }
+
+    #[test]
+    fn citing_decisions_skip_a_superseded_entry_and_keep_an_amended_one() {
+        let log = [
+            log_entry(
+                "D10",
+                "- Cites `src/a.rs`. Superseded by D90 for all of it.",
+            ),
+            log_entry("D11", "- Cites `src/a.rs`."),
+            log_entry(
+                "D90",
+                "- Amends D11 in prose only. Cites `src/a.rs`.\n- Supersedes D10",
+            ),
+        ]
+        .concat();
+        let found = citing_decisions(&log, &planned(&["src/a.rs"]));
+        assert_eq!(ids_of(&found), ["D11", "D90"]);
+    }
+
+    #[test]
+    fn citing_decisions_list_a_decision_once_with_its_paths_in_planned_order() {
+        let log = log_entry(
+            "D10",
+            "- Cites `src/b.rs`, `src/a.rs` and `src/b.rs` again.",
+        );
+        let found = citing_decisions(&log, &planned(&["src/a.rs", "x.rs", "src/b.rs"]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].paths, ["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn decisions_for_lists_a_decision_in_both_sources_once_and_first() {
+        let log = [
+            log_entry("D02", "- Cites `README.md`."),
+            log_entry("D12", "- Cites `README.md`."),
+        ]
+        .concat();
+        let found = decisions_for(LIST, &log, &planned(&["README.md"]));
+        assert_eq!(ids_of(&found), ["D02", "D12"]);
+        assert!(!found[0].from_log);
+        assert!(found[1].from_log);
+    }
+
+    #[test]
+    fn decisions_for_lets_the_list_decide_what_is_superseded() {
+        let log = log_entry("D10", "- Cites `src/a.rs`. Superseded by D90 in part.");
+        let amended = list_with_link("D10", "D90", "amended");
+        let found = decisions_for(&amended, &log, &planned(&["src/a.rs"]));
+        assert!(ids_of(&found).contains(&"D10"), "{found:?}");
+        let superseded = list_with_link("D10", "D90", "superseded");
+        let found = decisions_for(&superseded, &log, &planned(&["src/a.rs"]));
+        assert!(!ids_of(&found).contains(&"D10"), "{found:?}");
+        // A link with no status is not superseded.
+        let bare = format!("{LIST}\n[[link]]\nolder = \"D10\"\nnewer = \"D90\"\n");
+        assert!(superseded_ids(&bare).unwrap().is_empty());
+        assert_eq!(link_pairs(&bare).unwrap().len(), 2);
+        // A list that does not parse leaves the phrase of the log to decide.
+        let found = decisions_for("not = [toml", &log, &planned(&["src/a.rs"]));
+        assert!(found.is_empty(), "{found:?}");
+        let kept = log_entry("D11", "- Cites `src/a.rs`.");
+        let found = decisions_for("not = [toml", &kept, &planned(&["src/a.rs"]));
+        assert_eq!(ids_of(&found), ["D11"]);
+    }
+
+    #[test]
+    fn decisions_for_gives_nothing_for_an_empty_list_text() {
+        let log = log_entry("D10", "- Cites `src/a.rs`.");
+        assert!(decisions_for("", &log, &planned(&["src/a.rs"])).is_empty());
+        assert!(decisions_for("  \n", &log, &planned(&["src/a.rs"])).is_empty());
+    }
+
+    #[test]
+    fn a_decision_cited_only_in_the_log_is_never_unreconciled() {
+        let changed = planned(&[ONTOLOGY]);
+        assert!(!citing_decisions(CITING_LOG, &changed).is_empty());
+        let found = unreconciled(D08_ONLY, D08_ONLY, CITING_LOG, CITING_LOG, &changed).unwrap();
+        assert!(found.is_empty(), "{found:?}");
     }
 }
