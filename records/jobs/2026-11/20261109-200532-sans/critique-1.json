@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261109-200532-sans",
+  "round": 1,
+  "at": "2026-12-22T06:36:25.133725266Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The claim that grep -f's file value is always confined is false for the attached form: dash-prefixed words skip confine().",
+      "evidence": "In the generic branch, every word that starts with '-' is skipped before confine (policy.rs:638-640: `if arg.starts_with('-') { continue; }`). So `grep -f/etc/passwd -r src`, `grep --file=/etc/passwd src`, `grep --exclude-from=/x src` and `wc --files0-from=/x` name a path outside the snapshot that is never checked. The tests the plan cites (`grep -r foo ..`, `grep foo /etc/passwd`) cover only the separate-word form. What leaks is limited: a match oracle for grep -f, and sizes or line counts for wc --files0-from. It is still a read outside the snapshot that the new allow-list opens. Fix: Correct the risk text. Say plainly that a file named in an attached option value (`-fFILE`, `--file=FILE`, `--exclude-from=FILE`, `wc --files0-from=FILE`) is not confined by the current policy. Record this limit in the CHANGELOG entry and the doc row. Changing confinement is out of scope, so if the maintainer wants it closed, list it as an open follow-up. Optionally add one test that pins down the current behavior, so a later fix shows up as a deliberate change.",
+      "location": "Plan, Risks bullet 2 (grep -f); crates/athena-agent/src/policy.rs:637-640",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The new allow and deny tests use a `with_filters` helper rather than adding the filters to `policy()`, as criterion 2's wording says.",
+      "evidence": "Adding tail to `policy()` would make `cargo test | tail -5` (policy.rs:1166) allowed and break `unclassifiable_commands_are_denied`. The plan explains this and adds the shipped-config test to cover the real lists. Fix: No change needed. In the CHANGELOG or the test comment, note why `policy()` stays filter-free, so the verifier can see that criterion 2 is met in substance.",
+      "location": "Plan, Decision 1 vs criterion 2",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read policy.rs (tokenize, confine, check_bash, check_segment, check_redirect, allowed_tool_rules, describe_commands and the tests module), athena.toml lines 84/86/117/118, config.rs (parse, capability, the list types), the cap-change grant test, the athena-agent Cargo.toml and CHANGELOG.md, and I grepped for every reader of the command lists. The plan's claims hold. Filters are new keys in the existing inline tables. Pipes split into segments, and a program other than cargo, git or gh takes the generic branch, which confines non-dash words. `.git` reads are denied. A verifier redirect is denied. describe_commands and allowed_tool_rules render `*` entries as the plan says. Config::parse is public, and athena-data is already a dependency of athena-agent. The plan keeps `policy()` unchanged so that `unclassifiable_commands_are_denied` (policy.rs:1166) still passes. That departs from criterion 2's wording, but it is justified and well reasoned. The shipped-config test covers what the helper-only tests cannot, namely that athena.toml itself changed, plus the sed exclusion and the rendered brief lines. The dependents list matches the readers I found: cap-change, cap-study, planning.rs, reading.rs, briefs and the doc row. No brief test asserts the shipped list (briefs.rs:3539 uses a literal). The demonstrations use the production `evaluate` and real parsing, and each would fail without the change. One conclusion in the plan's risks is wrong: option values written in the attached form skip confinement. That is a minor finding. It does not block, because changing confinement is out of scope and the user's premise accepts the existing policy."
+}
