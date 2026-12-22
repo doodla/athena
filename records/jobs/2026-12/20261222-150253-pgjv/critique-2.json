@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-150253-pgjv",
+  "round": 2,
+  "at": "2026-12-22T15:21:45.337302237Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/introspect.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/introspect.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The pending marker has a second gap that the plan does not name: from the job's closing commit until the introspection process registers.",
+      "evidence": "`go_with_stages` returns from `go_job` (which releases the job's run) and then calls `introspect_job`. That loads the event, builds the prompt and a scratch directory, and only then reaches the driver's `register` (claude.rs:732). In that interval there is no queue file and no registry entry, so a hand retry passes the guard. The risks name only the interval after `unregister` (claude.rs:788). Fix: Add this interval to the risks and the CHANGELOG limits. Alternatively, hold a marker for the whole `introspect_job` call, for example by registering the job under the introspection role before the event is built, if a cheap marker can be found. Do not widen the scope for it.",
+      "location": "Decision 2 / Risks (live window); crates/athena-core/src/run/mod.rs:454-460; crates/athena-core/src/introspect.rs:1607-1636",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The registry check matches any reader-role entry under job X, including an intervention introspection, so it can refuse as 'failure review pending' when no failure review is running.",
+      "evidence": "`introspect_intervention` builds its spec through the same `introspection_spec`, with `job` set to the event's job and `role` Reader. If someone runs `athena intervene` on failed job X whose failure introspection was never Recorded, the registry holds a Reader entry for X while that model call runs. The plan's claim that 'a closed rejected or failed job has no other reader-role entry' leaves this case out. The refusal clears when the process ends, so it is not stuck. Fix: Narrow the claim in Decision 2, or name the case in the risks. If a cheap distinguisher exists (for example, registering under a distinct `what` for the rejection and failure triggers), use it. Otherwise accept the case and document it.",
+      "location": "Decision 2 (registry part of the pending definition); crates/athena-core/src/introspect.rs:1616-1625, 2343-2349",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`athena retry F` checks the open retries of `retry_target(F)`, but `athena ask \"try again on F\"` checks those of F itself. For a job stopped at the preflight, the two commands can therefore disagree.",
+      "evidence": "`retry_request` maps a preflight-stopped retry to the job it retried (reading.rs:1413). The plan's `hand_text_override` calls the guard with `id == target` taken straight from `retried_job`. So a queued retry of E blocks `athena retry F` (where F is a preflight-stopped retry of E) but not `athena ask \"try again on F\"`. Fix: In `hand_text_override`, compute `target = retry_target(records, &id)` as `retry_request` does. Alternatively, state why the ask path does not need it. Add one assertion to the retry-of-a-retry test.",
+      "location": "Decision 3 / Decision 5 (target of the ask path); crates/athena-core/src/preflight.rs:300-329; crates/athena-core/src/reading.rs:1413",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Treating Declined and Proposed retries as blocking goes beyond the brief's 'queued or running'. A Declined retry can sit open indefinitely and block every unforced hand retry.",
+      "evidence": "`JobState::Declined` means 'No capability fits; waiting for a correction or close' (store.rs:61-62). A retry left in that state blocks hand retries of its target until it is closed, and each `--force` writes an intervention. The plan acknowledges the widening but gives no test or message wording for it. Fix: Either limit the block to Queued, Dispatched and Blocked (plus Proposed, since a proposal is waiting for `go`), or keep Declined and make sure the refusal names `athena correct` or `athena close` for it through `retry_follow_up`. Cover one Declined case in a test so the chosen behaviour is shown.",
+      "location": "Decision 3 (what counts as open)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the round-2 plan against the snapshot using Read and Grep only. All three round-1 majors are resolved. (1) \"Failure review pending\" now covers both the deferred queue file and the live window. Three claims behind this hold in the code: claude.rs:732 registers `spec.job` and `spec.role.as_str()`; `introspection_spec` uses `Role::Reader` and the failed job's id (introspect.rs:2342-2349); and `go_with_stages` runs `introspect_job` after the close (run/mod.rs:454-460). The kill switch is now checked first, and `refuse_if_stopped` exists at lib.rs:304. (2) The re-ask path goes through new core wrappers with library tests for mixed case, trailing punctuation and retry-of-retry. `retry_reference` (retry.rs:560-580) does handle those input forms. (3) Binary tests run `athena retry` and `athena ask` nested, so `commands.rs` is exercised. The round-1 minors are also addressed: the plan scans all open retries instead of only `retries_by_job`, gives the ask path one core entry point per mode, reads the pending set once, and explains in the CHANGELOG why records/core.rs and steward.rs are not edited. The seams the tests rely on exist: `Script` receives the real `AgentInvocation` (fake.rs:43), `Event` is public and serialisable (introspect.rs:944), and `introspect_pending_dir` and `registry()` live under the state root (state.rs:102-110). `code_health::tests::set_up` and `commit_in_tree` are `pub(crate)`. The non-test callers of `ask`, `queue`, `retry` and `queue_retry` match the dependents list. The callers it does not name (hestia.rs, code_health.rs) are automatic queues that this change leaves alone. Four minor gaps remain. The pending marker misses the window before the introspection process registers. An unrelated intervention introspection on the job can cause a false \"pending\" refusal. The retry and ask paths can resolve different targets for a job stopped at the preflight. Declined and Proposed retries count as blocking, which goes beyond \"queued or running\"."
+}
