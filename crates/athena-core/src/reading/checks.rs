@@ -479,7 +479,8 @@ pub fn check_reading_references(
 /// attribution rule is tested on ([`check_history_fixture`]), then the real-records criterion a change to a
 /// measure computed from the records rests on ([`check_records_measure`]), then the timeline of stages and
 /// durations a request that claims a delay or a speed-up rests on ([`check_timing_claim`]), then the
-/// governance files the outcome needs
+/// criteria that run athena against the real records the producer's copy lacks
+/// ([`check_real_records_run`]), then the governance files the outcome needs
 /// ([`check_governance_coverage`]), then the observable state a delivery request needs
 /// ([`check_outcome_state`]), then the place, permissions and data reach of each action or source the reading
 /// assigns ([`check_environment_reach`]), then the structural terms the request uses and the reading leaves
@@ -510,13 +511,14 @@ pub const READING_SIZE_RULE: &str = "check_reading_size";
 /// Every reading rule's name as the reader invocation records it in `reading_attempt.refusal.rule`: the
 /// steps of [`refusing_check`] in order, then [`READING_SIZE_RULE`]. The gate report (`crate::gate_counts`)
 /// lists these. A test there fails when a `step!` line of [`refusing_check`] is missing from this list.
-pub const READING_RULES: [&str; 15] = [
+pub const READING_RULES: [&str; 16] = [
     "check_prior_result_and_scope",
     "check_criteria_evidence",
     "check_code_survey",
     "check_history_fixture",
     "check_records_measure",
     "check_timing_claim",
+    "check_real_records_run",
     "check_design_existing_code",
     "check_governance_coverage",
     "check_outcome_state",
@@ -566,6 +568,7 @@ pub fn refusing_check(
     step!(check_history_fixture(reading));
     step!(check_records_measure(reading));
     step!(check_timing_claim(reading, request));
+    step!(check_real_records_run(reading, request));
     step!(check_design_existing_code(reading));
     step!(check_governance_coverage(reading, request));
     step!(check_outcome_state(reading, request));

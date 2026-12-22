@@ -10582,4 +10582,236 @@ mod tests {
         let glossary = repository_glossary(dir.path());
         assert!(glossary.iter().any(|t| t.name == "Hermes"), "{glossary:?}");
     }
+
+    /// The criterion of job e5sg, rebuilt from the job brief: it runs athena on the real records.
+    const E5SG_CRITERION: &str = "Run `athena status` on the real records and list the open jobs";
+    /// The criterion of job sz3z, rebuilt from the job brief: it runs `athena plan` against the real
+    /// records/ queue.
+    const SZ3Z_CRITERION: &str =
+        "Run `athena plan` against the real records/ queue: the new item is listed held";
+    const REAL_RECORDS_PLAIN_REQUEST: &str = "Review the guide";
+    const REAL_RECORDS_DEPENDING_REQUEST: &str =
+        "Review the guide\nDepends on 20261030-070002-d103";
+
+    /// The rule that refuses a docs reading holding this one behavior criterion, for this request.
+    fn real_records_refuser(criterion: &str, request: &str) -> Option<&'static str> {
+        refuser_for(&behavior_reading(&[criterion]), request)
+    }
+
+    #[test]
+    fn real_records_run_refuses_the_e5sg_and_sz3z_shapes_without_a_depends_line_and_accepts_them_with_one()
+     {
+        for criterion in [E5SG_CRITERION, SZ3Z_CRITERION] {
+            assert_eq!(
+                real_records_refuser(criterion, REAL_RECORDS_PLAIN_REQUEST),
+                Some("check_real_records_run"),
+                "{criterion}"
+            );
+            assert_eq!(
+                real_records_refuser(criterion, REAL_RECORDS_DEPENDING_REQUEST),
+                None,
+                "{criterion}"
+            );
+        }
+        // The cargo form and a lone `--` read as the same command.
+        assert_eq!(
+            real_records_refuser(
+                "Run `cargo run -p athena-cli -- status` on the real records",
+                REAL_RECORDS_PLAIN_REQUEST
+            ),
+            Some("check_real_records_run")
+        );
+        assert_eq!(
+            real_records_refuser(
+                "Run `athena-cli drain` against the live queue",
+                REAL_RECORDS_PLAIN_REQUEST
+            ),
+            Some("check_real_records_run")
+        );
+    }
+
+    #[test]
+    fn real_records_run_only_a_depends_line_for_d103_exempts() {
+        for request in [
+            "Review the guide\nDepends on 20261030-070002-d103",
+            "Review the guide\n- Depends on 20261030-070002-d103",
+            "Review the guide\n2. DEPENDS ON: 20261030-070002-d103",
+            "try again on 20261030-070002-d103",
+        ] {
+            assert_eq!(
+                real_records_refuser(E5SG_CRITERION, request),
+                None,
+                "{request}"
+            );
+        }
+        for request in [
+            "Review the guide, see job 20261030-070002-d103",
+            "Review the guide\nDepends on 20261030-070001-aaaa",
+            "Review the guide\nIt depends on 20261030-070002-d103 for data",
+        ] {
+            assert_eq!(
+                real_records_refuser(E5SG_CRITERION, request),
+                Some("check_real_records_run"),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_records_run_error_names_the_criterion_and_the_repairs() {
+        let reading = behavior_reading(&[E5SG_CRITERION]);
+        // The reading's own criteria come first, so the number is the criterion's place in the list.
+        let number = reading
+            .acceptance_criteria
+            .iter()
+            .position(|c| c.text == E5SG_CRITERION)
+            .unwrap()
+            + 1;
+        assert!(number > 1, "{number}");
+        let error = check_real_records_run(&reading, REAL_RECORDS_PLAIN_REQUEST)
+            .unwrap_err()
+            .to_string();
+        let numbered = format!("criterion {number} (");
+        for needle in [
+            numbered.as_str(),
+            E5SG_CRITERION,
+            "20261030-070002-d103",
+            "depend on job",
+            "fixture",
+            "--snapshot",
+            "`athena status`",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        let gate = check_reading_acceptance(&reading, REAL_RECORDS_PLAIN_REQUEST, None, &[], None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(gate, error);
+        match check_reading_text(&reading, REAL_RECORDS_PLAIN_REQUEST) {
+            ReadingCheck::Refuse(reason) => assert!(reason.contains(&numbered), "{reason}"),
+            ReadingCheck::Accept => panic!("a stored reading that runs athena on the real records"),
+        }
+    }
+
+    #[test]
+    fn real_records_run_does_not_refuse_fixture_temp_dir_snapshot_job_records_or_content() {
+        for criterion in [
+            "Run `athena status` on a fixture of three jobs and check the counts",
+            "Run `athena plan` in a temp dir the test builds, and read the held item",
+            "Run `athena status --snapshot evidence` on the real records",
+            "Run `cargo run -p athena-cli -- status --snapshot evidence` on the real records",
+            // A bare command names no live target: a documented limit of the check.
+            "Run `athena status`: rounds per landed job are computed from the job records",
+            "Run `athena status` and read the records/ path it prints",
+            "Run `cargo test -p athena-cli --test drain` on the real records",
+        ] {
+            assert_eq!(
+                real_records_refuser(criterion, REAL_RECORDS_PLAIN_REQUEST),
+                None,
+                "{criterion}"
+            );
+        }
+        // A content criterion says what a file holds and runs nothing.
+        let mut reading = behavior_reading(&[]);
+        add_content(&mut reading, E5SG_CRITERION);
+        assert_eq!(refuser_for(&reading, REAL_RECORDS_PLAIN_REQUEST), None);
+    }
+
+    #[test]
+    fn real_records_run_refuses_a_contrast_with_a_fixture_and_a_snapshot_flag_on_another_command() {
+        for criterion in [
+            "Run `athena status` on the real records, not a fixture",
+            "Run `athena status` on the real records rather than a temp dir",
+            "Run `athena plan --snapshot evidence` on the real records",
+            "Run `athena status --snapshot e` and `athena plan` on the real records",
+        ] {
+            assert_eq!(
+                real_records_refuser(criterion, REAL_RECORDS_PLAIN_REQUEST),
+                Some("check_real_records_run"),
+                "{criterion}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_records_run_matches_whole_words_only() {
+        for criterion in [
+            "Run `athenas status` on the real records",
+            "Run `athena status` on the unreal records",
+            "Run `athena-core status` on the real records",
+            "Run `athena statuses` on the real records",
+        ] {
+            assert_eq!(
+                real_records_refuser(criterion, REAL_RECORDS_PLAIN_REQUEST),
+                None,
+                "{criterion}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_records_run_has_one_step_line() {
+        let source = reading_source();
+        let body = source
+            .split("pub fn refusing_check(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        let steps: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("step!(check_"))
+            .collect();
+        let line = "step!(check_real_records_run(reading, request));";
+        assert_eq!(steps.iter().filter(|l| **l == line).count(), 1, "{steps:?}");
+        let timing = steps
+            .iter()
+            .position(|l| *l == "step!(check_timing_claim(reading, request));")
+            .unwrap();
+        assert_eq!(steps[timing + 1], line);
+        assert!(READING_RULES.contains(&"check_real_records_run"));
+        assert!(source.contains(
+            "pub fn check_real_records_run(reading: &Reading, request: &str) -> Result<()>"
+        ));
+        let acceptance_doc = source
+            .split("pub fn check_reading_acceptance(")
+            .next()
+            .unwrap();
+        assert!(acceptance_doc.contains("[`check_real_records_run`]"));
+    }
+
+    #[test]
+    fn real_records_run_refusal_is_declared_intended() {
+        let doc = reading_source()
+            .split("pub fn check_real_records_run(")
+            .next()
+            .unwrap()
+            .lines()
+            .rev()
+            .take_while(|l| l.starts_with("///"))
+            .map(|l| l.trim_start_matches('/').trim())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for needle in [
+            "This check refuses more readings; the higher refusal rate is intended.",
+            "expected 3% of newly refused readings",
+            "estimate",
+            "Limits:",
+            "20261030-070002-d103",
+            "bare `athena status`",
+        ] {
+            assert!(doc.contains(needle), "the doc comment lacks {needle:?}");
+        }
+        let declared = replay_declaration(
+            &[Criterion {
+                text: doc,
+                kind: CriterionKind::Content,
+            }],
+            &[],
+        );
+        assert_eq!(declared.share, Some(3));
+    }
 }
