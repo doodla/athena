@@ -1497,9 +1497,10 @@ impl Athena {
                 return self.close_dispatched(&ctx, closing);
             }
         }
-        // The decisions that govern the files the plan and the deliverables expect to change, so the
-        // producer reconciles them the first time. It is added to the prompt only: the stored brief and its
-        // hash are the ones committed at dispatch.
+        // The decisions that govern the files the plan and the deliverables expect to change, and the ones
+        // whose log entries cite those files, so the producer reconciles the governed ones the first time and
+        // searches the cited ones for statements its change reverses. It is added to the prompt only: the
+        // stored brief and its hash are the ones committed at dispatch.
         producer_prompt = producer_prompt_with_governing(
             &producer_prompt,
             &self.governing_decisions(

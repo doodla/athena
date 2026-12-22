@@ -810,16 +810,21 @@ impl Athena {
             .collect()
     }
 
-    /// The decisions of the base's list that govern the `planned` paths, for the producer's brief. A base with
-    /// no list, or one that cannot be read, gives none and prints nothing: the gate at the candidate is where
-    /// an unreadable list is reported.
+    /// The decisions for the producer's brief about the `planned` paths: the base's `[[governs]]` entries that
+    /// cover them, then the decisions whose entries in the base's log cite them in backticks, each decision
+    /// once (`decisions_for`). Both are read from the base commit. A base with no list gives none and prints
+    /// nothing; an unreadable list gives the log-derived decisions alone, and the gate at the candidate is
+    /// where an unreadable list is reported. Only the `[[governs]]` entries are gated.
     pub(super) fn governing_decisions(
         &self,
         base: &str,
         planned: &[String],
     ) -> Vec<athena_data::decision_links::Governing> {
-        athena_data::decision_links::governing(&self.committed_text(base, DECISION_LINKS), planned)
-            .unwrap_or_default()
+        athena_data::decision_links::decisions_for(
+            &self.committed_text(base, DECISION_LINKS),
+            &self.committed_text(base, DECISION_LOG),
+            planned,
+        )
     }
 
     /// The text of `path` at `commit`; empty when the file is absent or cannot be read.

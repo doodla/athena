@@ -4403,11 +4403,22 @@ mod produce_and_verify_order_tests {
 
     /// The test repository with `links` and a decision log committed under `docs/`.
     fn governed_repo(links: &str) -> tempfile::TempDir {
+        governed_repo_with_log(links, DECISIONS)
+    }
+
+    /// The test repository with `links` and `log` committed under `docs/`.
+    fn governed_repo_with_log(links: &str, log: &str) -> tempfile::TempDir {
         let repo = repo();
         commit_file(&repo, "docs/decision-links.toml", links);
-        commit_file(&repo, "docs/decisions.md", DECISIONS);
+        commit_file(&repo, "docs/decisions.md", log);
         repo
     }
+
+    /// [`DECISIONS`] with D02 citing `README.md` and D12 citing `src/lib.rs` in backticks.
+    const CITING_DECISIONS: &str = "# Decisions\n\n## D02 · The README\n\n- Describes `README.md`.\n\
+                                    - **Provenance:** a\n\n\
+                                    ## D12 · The source\n\n- Describes `src/lib.rs`.\n\
+                                    - **Provenance:** b\n";
 
     /// What a producer adds to reconcile D02: a new log entry that checks it, and a link from D02 to it.
     fn reconciling_edits() -> Vec<(String, Option<String>)> {
@@ -5022,6 +5033,46 @@ mod produce_and_verify_order_tests {
         let _ = governed_job_with(&self::repo(), editing(counts, prompts.clone(), Vec::new()));
         let first = prompts.lock().unwrap()[0].clone();
         assert!(!first.contains(GOVERNING_HEADING), "{first}");
+    }
+
+    #[test]
+    fn the_producer_prompt_names_the_decisions_the_log_cites_for_the_planned_files() {
+        use athena_context::briefs::GOVERNING_HEADING;
+        // The list governs `src/` only; the log cites the README for D02 and `src/lib.rs` for D12.
+        let repo = governed_repo_with_log(GOVERNING_SRC, CITING_DECISIONS);
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let counts = Arc::new(Counts::default());
+        let (done, said) =
+            governed_job_with(&repo, editing(counts.clone(), prompts.clone(), Vec::new()));
+        let first = prompts.lock().unwrap()[0].clone();
+        let at = first
+            .find(GOVERNING_HEADING)
+            .unwrap_or_else(|| panic!("no governing section in the producer prompt:\n{first}"));
+        let section = &first[at..];
+        assert!(section.contains("\n- README.md: D02\n"), "{section}");
+        // D12 cites `src/lib.rs`, which no planned file is.
+        assert!(!section.contains("D12"), "{section}");
+        // The log-derived decision is advice: the job is not refused and the verifier runs once.
+        assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+        assert_eq!(counts.all().3, 1, "the verifier ran once: {said:#?}");
+
+        // Control: the same list with a log that cites no path gives no section.
+        let repo = governed_repo_with_log(GOVERNING_SRC, DECISIONS);
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let counts = Arc::new(Counts::default());
+        let _ = governed_job_with(&repo, editing(counts, prompts.clone(), Vec::new()));
+        let first = prompts.lock().unwrap()[0].clone();
+        assert!(!first.contains(GOVERNING_HEADING), "{first}");
+
+        // Control: a list that governs the README and a log that cites it name D02 once.
+        let repo = governed_repo_with_log(GOVERNING, CITING_DECISIONS);
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let counts = Arc::new(Counts::default());
+        let _ = governed_job_with(&repo, editing(counts, prompts.clone(), Vec::new()));
+        let first = prompts.lock().unwrap()[0].clone();
+        let section = &first[first.find(GOVERNING_HEADING).unwrap()..];
+        assert!(section.contains("D02 governs README.md"), "{section}");
+        assert_eq!(section.matches("D02").count(), 1, "{section}");
     }
 
     #[test]

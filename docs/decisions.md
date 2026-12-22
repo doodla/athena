@@ -7120,3 +7120,45 @@ should replace those estimates with its figures.
   Expected share of past accepted readings newly refused, 0%.
 - **Provenance:** Request 20261221-190619-k3s4. Read: `briefs.rs`, `run/mod.rs`, `mirrors.rs`. Ran:
   `cargo test -p athena-context producer_brief` and the checks. Not measured: the effect on producers.
+
+## D219 · The producer brief lists the decisions whose log entries cite the files it will change; the cause of behavior-change-leaves-contradicting-decision-record-caught-only-at-final-verdict is a hand-kept link list
+
+- **Status:** Accepted and built; information only. Files: `crates/athena-data/src/decision_links.rs`,
+  `crates/athena-core/src/run/checks.rs`, `crates/athena-core/src/run/mod.rs`, `crates/athena-context/src/briefs.rs`,
+  `docs/decision-links.toml` and `CHANGELOG.md`. Amends D156 in prose only: the `[[governs]]` list and its gate are as
+  D156 made them.
+- **Case:** Six jobs ended with a change that reversed a statement of a decision, found only at the final verdict.
+  The introspections are 20261104-153423-esay (job 20261010-225741-yvk0), 20261106-012825-ay9k (job
+  20261105-180339-w5h7), 20261106-042756-h268 (job 20261102-223344-sqs9), 20261106-191104-tvy1 (job
+  20261106-185252-bhjf), 20261108-010633-1v8s (job 20261108-004822-e16j) and 20261217-223443-dqwx (job
+  20261215-091445-50y0).
+- **Root cause:** The only link from a decision to code was the hand-kept `[[governs]]` list, which names one
+  decision. The producer's brief therefore listed almost no decisions about the files in its plan, and it had no
+  prompt to search the log for statements its change reverses. The log itself already cites files in backticks (for
+  example D152 cites `crates/athena-cli/tests/ontology.rs`), so the link existed in the text and no code read it.
+- **Decision:** `citing_decisions(log, planned)` in `crates/athena-data/src/decision_links.rs` reads each entry of
+  the log and returns the planned paths it names in backticks, by exact token or by a directory-prefix token with at
+  least two segments. A trailing line number, line range or `::item` is ignored. A token with whitespace or one of
+  `* < > { } $` is not a path. `CHANGELOG.md`, `docs/decisions.md` and `docs/decision-links.toml` are never matched.
+  An entry that a phrase marks superseded is skipped. `decisions_for` merges these with the `[[governs]]` entries,
+  each decision once, and lets the confirmed list decide what is superseded. `Athena::governing_decisions` calls it
+  on the base commit's list and log. The brief's governing-decisions section prints, for log-derived decisions, one
+  line per planned path with every id, and says to search the log for the path, to add nothing when no statement
+  turns false, and otherwise to append an entry with a phrase and its `[[link]]`. The gate (`unreconciled`) still
+  reads `[[governs]]` only.
+- **Limits:** Only a decision that cites the file by its full path is found. A bare file name, a help text or constant
+  that no entry names by path, and an entry superseded only in part under a phrase are not covered. The effect on
+  producers is not measured. A heavily cited file gives a long list of ids.
+- **Alternatives:** Making `unreconciled` read log citations: rejected, it is a new refusal rule, and information can
+  prevent the failure. Backfilling `[[governs]]` for every decision: rejected, it repeats the hand-kept list that is
+  the cause. A new data file for the link: rejected, it is another hand-kept list. A cap on the ids listed: rejected,
+  the oldest entries hold the statements most often reversed.
+- **Tradeoff:** The producer brief grows by one paragraph and one line per cited path (an estimate of about 100 bytes
+  per path).
+- **Reversal cost:** Delete `citing_decisions`, `decisions_for`, `superseded_ids` and the `from_log` field, restore
+  the call in `governing_decisions`, and remove the tests, the link, this entry and the changelog bullet. Expected
+  share of past accepted readings newly refused, 0%.
+- **Provenance:** Request 20261222-001215-sk7k. Read: `decision_links.rs`, `run/checks.rs`, `run/mod.rs`, `briefs.rs`,
+  `docs/decision-links.toml`. Ran: `cargo test -p athena-data decision_links`,
+  `cargo test -p athena-context governing` and `cargo test -p athena-core --lib -- the_producer_prompt_names governed`.
+  Not measured: the effect on producers.
