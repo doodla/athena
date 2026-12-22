@@ -219,7 +219,8 @@ pub struct Proposal {
 
 /// Why one run of the reader made no reading.
 enum ReadError {
-    /// The reader did not complete or returned nothing. Another run would not repair it.
+    /// The reader did not complete or returned nothing. Another run would not repair it. The text is also
+    /// stored in the `detail` of the reader's invocation record, which is marked failed.
     Failed(String),
     /// The reader returned a reading that a reading rule refused. The text says what to fix; the rule that
     /// refused it is kept in the invocation record's `reading_attempt`.
@@ -741,16 +742,18 @@ impl Athena {
                 .detail
                 .clone()
                 .unwrap_or_else(|| "the reader did not complete".into());
+            fail_record(&mut record, &why);
             return Ok((None, record, Some(ReadError::Failed(why))));
         }
         let Some(structured) = output.structured.clone() else {
-            return Ok((
-                None,
-                record,
-                Some(ReadError::Failed(
-                    "the reader returned no structured reading".into(),
-                )),
-            ));
+            // The invocation ended without the reading it was asked for, so it is stored as a failed one,
+            // with the driver's own account of why when it gave one.
+            let why = match record.detail.as_deref() {
+                Some(detail) if !detail.is_empty() => format!("{NO_STRUCTURED_READING}: {detail}"),
+                _ => NO_STRUCTURED_READING.to_string(),
+            };
+            fail_record(&mut record, &why);
+            return Ok((None, record, Some(ReadError::Failed(why))));
         };
         let judged = match self.build_reading(
             jc,
@@ -1578,6 +1581,20 @@ impl Athena {
             commit,
         })
     }
+}
+
+/// The reader's error when its invocation ended without a structured reading.
+const NO_STRUCTURED_READING: &str = "the reader returned no structured reading";
+
+/// Store a read that gave no reading as a failed invocation. A record whose outcome is `Success` becomes an
+/// `Error`; one that already failed keeps its outcome (`Error`, `TimedOut` or `Killed`). The error text goes
+/// in `detail`, so the invocation file says why the read failed and `athena status` counts it as a failure.
+/// `why` comes from the driver's already redacted detail and fixed text, so it needs no second redaction.
+fn fail_record(record: &mut Invocation, why: &str) {
+    if record.outcome == athena_data::records::InvocationOutcome::Success {
+        record.outcome = athena_data::records::InvocationOutcome::Error;
+    }
+    record.detail = Some(why.to_string());
 }
 
 /// The longest reader error a commit body carries, in characters.

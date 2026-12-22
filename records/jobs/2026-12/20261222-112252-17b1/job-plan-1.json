@@ -1,0 +1,247 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-112252-17b1",
+  "round": 1,
+  "at": "2026-12-22T11:27:13.716046744Z",
+  "invocation_seq": 2,
+  "approach": "Two changes, both at the point where the reason is lost. (1) In `read_once` (crates/athena-core/src/reading.rs:739-754), when the reader gives no reading, the stored invocation record gets outcome `Error` (it stays `Success` today when `structured` is missing) and `detail` set to the error text. This is done through one small helper, so every path that stores a read's invocation (first read, read after a correction, re-read after a config change) carries it. (2) At the origin of the missing reason, `output_from_result` (crates/athena-agent/src/claude.rs:242-288) returns outcome Success and detail None for a result with subtype `success`, `is_error` false and no `structured_output`, and drops the agent's closing words (`ResultEvent.text`, stream.rs:28) at that point. For that case only, it now sets `detail` to `no structured output after N turns: <first 300 chars of the closing text>`. The outcome stays Success there, so the producer, verifier and planner failure paths (producer.rs:419, verification.rs:277, planning.rs:574) are not changed. The reader's error then reads `the reader returned no structured reading: <that detail>`, and the stored record shows why. The stored error texts live on the `athena/records` branch and are absent from this snapshot, so no single cause of a missing reading can be named from code. The CHANGELOG entry says so, says what was checked, and says the next stored error names the cause. `athena status` already prints each invocation's outcome (status.rs:1005), so failed reads are visible and countable as `error`. The reader prompt is not changed: the reader prompt set is 1998 of 2000 tokens (system facts) and the contract already says to end with the structured output.",
+  "decisions": [
+    {
+      "choice": "Set outcome and detail on the record in read_once, through a helper `fail_record(record, why)`, before the record is returned (and so before first_reading stores it).",
+      "reason": "read_once (reading.rs:623) is the one place all stored reads pass through. read_seeded (548) calls it. first_reading (1283), the correction read (about 1556, via invocation_files at 1603), run/pin.rs:230 and run/mod.rs:1177 all store its records. A fix in first_reading alone would miss the correction path. Exits of read_once, one line each: (a) invoke_and_record returns a DriverError (736): bail, no record exists, unchanged; (b) outcome not Success (739-745): record already Error, TimedOut or Killed with the driver's detail, the fallback text is now also stored, and ReadError::Failed goes to first_reading, which commits it with the record; (c) Success with structured None (746-754): record is now Error with detail, ReadError::Failed, first_reading commits the record and the error in the body, run/mod.rs:514 reads it again; (d) a reading the checks refuse (806-817): the invocation did succeed, so the record stays Success with reading_attempt.refusal, read_ends (1630) counts it, unchanged; (e) a good reading (799-805): unchanged. Exit (c) is the only exit whose stored record changes.",
+      "rejected": [
+        {
+          "option": "Set the outcome in first_reading where the files are built (1320).",
+          "why": "Misses the correction path and the re-read paths, which build their own file lists from read_seeded's invocations."
+        },
+        {
+          "option": "Set the outcome in invoke_and_record (invocation.rs:231) for every role that has no structured output.",
+          "why": "The producer, verifier and fake-driver tests treat Success without a report as their own failure (producer.rs:448-457, run/tests.rs:8888); the change would reach every role and the three non-reader roles' stores."
+        }
+      ]
+    },
+    {
+      "choice": "In output_from_result, give a successful result with no structured output a detail naming the missing output, the turn count and the closing text, and keep the outcome Success.",
+      "reason": "This is where the agent's own words are dropped, for any role, so the stored reason can finally name the cause. Keeping Success leaves the checks at producer.rs:419, verification.rs:277, planning.rs:574 and steward.rs:1551 on their present path. The detail starts `no structured output`, not `success: `, so api_error_status (claude.rs:300) and usage_limit_hit (415) never read the model's prose as an API error or a limit; claude.rs:569 retries only on an Error outcome. Existing tests that parse success results without structured output (invocation.rs:352, 358) assert no detail, and the 401/429/limit tests use is_error true (claude.rs:940-961, disk.rs:631), so they are unaffected.",
+      "rejected": [
+        {
+          "option": "Make the driver return outcome Error for success without structured output.",
+          "why": "Changes producer, verifier and planner flows (producer_stop_reason, hold and failure paths) beyond the request; the reader needs the outcome change only in read_once."
+        },
+        {
+          "option": "Edit the reader prompt or briefs.rs to say the structured output is mandatory.",
+          "why": "No stored error shows a prompt cause; the contract's rule 8 already says it; the reader prompt set is 1998 of 2000 tokens, so an added line would break `system_facts_budgets_match_computed` and the budget test."
+        }
+      ]
+    },
+    {
+      "choice": "Tests: two in run/tests.rs (names contain `no_structured`), one in claude.rs, one in stream.rs. Nothing in run_pin_tests.rs.",
+      "reason": "run/tests.rs is a listed deliverable and has the helpers (athena_with at 192, base_script at 225, Records::load used at 657). run_pin_tests.rs is not listed, so its test a_reader_that_returns_no_reading_commits_its_error (2255) stays as the regression guard and is not edited.",
+      "rejected": [
+        {
+          "option": "Add the new test beside the existing reader-failure tests in run_pin_tests.rs.",
+          "why": "That file is not a listed deliverable; an unlisted changed path counts against the job."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `fail_record` and call it at the two no-reading exits of read_once (739-754), so the stored record has a non-Success outcome and the error text in detail. Update the ReadError::Failed doc comment (221-223).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-agent/src/claude.rs",
+      "action": "modify",
+      "purpose": "In output_from_result (242-288), give a successful result with no structured output a detail with the turn count and the first 300 characters of the closing text, prefix `no structured output`. Update the doc comment; add the unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-agent/src/stream.rs",
+      "action": "modify",
+      "purpose": "Test only: a success result line with no `structured_output` parses with structured None and its text kept, which is what the claude.rs change relies on. No production change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Two new tests with `no_structured` in their names, using the existing athena_with, base_script and Records::load.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One new bullet first under `## [Unreleased]` / `### Changed`: failed reads recorded as failed invocations with the error in detail; the root-cause statement, saying that no single cause can be shown from the snapshot and what was checked; the fix in output_from_result; the tests; limits.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "reading.rs: add a private fn `fail_record(record: &mut Invocation, why: &str)` near failed_reading_body (about line 1590) that sets `record.outcome = InvocationOutcome::Error` when it is Success and sets `record.detail = Some(why.to_string())`. Use `NO_STRUCTURED_READING: &str = \"the reader returned no structured reading\"` as a constant.",
+    "reading.rs read_once, non-success exit (739-745): compute `why` as now (record.detail or `the reader did not complete`), call `fail_record(&mut record, &why)`, then return as now. `record` is already `mut` (734).",
+    "reading.rs read_once, structured-None exit (746-754): build `why` as `NO_STRUCTURED_READING` plus `: <record.detail>` when the driver left a detail, call `fail_record(&mut record, &why)`, and return `ReadError::Failed(why)`. Do not redact again: record.detail was redacted in invocation_record (invocation.rs:152-157) and the commit body is redacted by failed_reading_body. Update the doc comment of ReadError::Failed.",
+    "claude.rs output_from_result: when `ok` and `result.structured.is_none()`, set detail to `no structured output after {turns} turns: {first 300 chars of result.text}` (omit `after N turns` when turns is None; use `(no closing text)` when the text is empty); keep outcome Success; leave the not-ok branch as it is. Update the doc comment above the function.",
+    "claude.rs tests (module near line 1283 or the first `mod tests`): add `a_success_result_with_no_structured_output_says_so_and_keeps_the_agents_words` as described in the demonstration for criterion 4, including the two controls (structured present gives detail None; is_error true keeps the `success: ...` detail and `api_error_status` still reads it).",
+    "stream.rs tests: add `a_success_result_without_structured_output_keeps_its_text` (feeds a result line like RESULT at line 245 without `structured_output`, asserts `structured` None, `text` Some and `is_error` false).",
+    "run/tests.rs: add the two tests `a_reader_with_no_structured_reading_is_recorded_as_a_failed_invocation_with_the_error` and `a_reader_with_no_structured_reading_keeps_the_agents_own_words_in_detail`, near the other reader tests that use `athena_with` and `Records::load` (around 620-745). Take the reader invocation as `records.jobs[id].invocations.iter().find(|i| i.role == Role::Reader)`. Check that the first test fails on the old code by stating its asserts on outcome and detail first.",
+    "CHANGELOG.md: add the bullet first under `## [Unreleased]` / `### Changed`, in the style of the neighbouring entries (job id, the retry link, root cause, fix, limits, tests, `0% of past accepted readings are newly refused`, since no reading rule changed). Do not write email addresses.",
+    "Run `cargo fmt --all`, `cargo test -p athena-agent`, `cargo test -p athena-core`, `cargo test -p athena-cli --test drain` and `cargo clippy --all-targets --locked -- -D warnings`; fix any failure. In the report, give the reason that briefs.rs and the stream.rs production code are unchanged."
+  ],
+  "risks": [
+    {
+      "risk": "The cause of a missing structured output cannot be shown from code; the change makes the cause recorded rather than removing it.",
+      "mitigation": "The first tests set an outcome and detail the fake driver produces itself, and the claude.rs test covers the real parser path. The CHANGELOG states the limit: the next real failure's stored detail names the cause, and the effect on the reader's failure rate is not measured. The plan does not claim a repair."
+    },
+    {
+      "risk": "Two listed deliverables (briefs.rs and, for production code, stream.rs) are not changed; the producer loop (producer.rs:466) sends the producer back for expected deliverables that are unchanged and have no reason in the report.",
+      "mitigation": "The producer's report gives `no_change`-style reasons for the two listed deliverables it does not edit: briefs.rs (reader prompt budget 1998 of 2000, no prompt cause shown) and the production code of stream.rs (parser already keeps `text`; only a test is added there)."
+    },
+    {
+      "risk": "The agent's closing text, now stored in `detail`, can hold secrets or request text.",
+      "mitigation": "The detail is built from `result.text`, which invocation_record redacts together with the other free text (invocation.rs:152-157), and reading.rs adds only constant text; the commit body goes through failed_reading_body's redactor (1590-1600). The producer must not build the detail anywhere that bypasses that path."
+    },
+    {
+      "risk": "A long closing text enlarges the stored record and commit body.",
+      "mitigation": "The detail is cut to 300 characters like the existing error details (claude.rs:258-264), and the commit body cut at READER_ERROR_MAX (1000) still applies."
+    },
+    {
+      "risk": "A test elsewhere matches the exact reader error text or a success record with no detail.",
+      "mitigation": "Run `cargo test -p athena-core`, `-p athena-agent` and `cargo test -p athena-cli --test drain` before finishing; `contains` is used at drain.rs:4872-4909 and the fake gives no detail there."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "read_once's returned invocation record (outcome and detail when the reader gives no reading)",
+      "dependent": "crates/athena-core/src/reading.rs: first_reading (1283), the correction read (about 1556) and `read_seeded` callers run/pin.rs:230 and run/mod.rs:1177, which store read_once's record via invocation_files (1603)",
+      "kind": "code",
+      "test": "cargo test -p athena-core no_structured (new); run_pin_tests.rs:2231, 2255, 2283 (existing: read count, commit body, re-read by go)",
+      "reason": null
+    },
+    {
+      "name": "reader invocation outcome",
+      "dependent": "crates/athena-core/src/reading.rs read_ends (1630) and refusal_seed (1301): they read reader invocations' `reading_attempt`, not outcome or detail",
+      "kind": "code",
+      "test": null,
+      "reason": "Neither function reads `outcome` or `detail`; the failed read still has `reading_attempt` None, so it is counted as an end that is not a refusal, as before (doc comment 1624-1629). No change to the refusal-streak or give-up counts (scope_guard `REFUSED_READS_GIVE_UP`)."
+    },
+    {
+      "name": "invocation outcome shown to the user",
+      "dependent": "crates/athena-core/src/status.rs:1005 (invocation_line prints outcome), crates/athena-cli/src/display.rs:570 and 1966",
+      "kind": "code",
+      "test": null,
+      "reason": "They print the stored outcome by name, so the failed read now shows as `error`, which is the requested visibility; no code branches on it."
+    },
+    {
+      "name": "Checks on invocation outcome Success",
+      "dependent": "crates/athena-gate/src/invariant.rs:721 and crates/athena-core/src/scope_guard.rs:838",
+      "kind": "rule",
+      "test": null,
+      "reason": "Both look at Verifier invocations only; a reader record is never reached."
+    },
+    {
+      "name": "error text `the reader returned no structured reading`",
+      "dependent": "crates/athena-cli/tests/drain.rs:4823-4909 (NO_STRUCTURED_READING)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain (4822-4911)",
+      "reason": "Every check uses `contains`, and the text is a prefix of the new text; the fake driver gives detail None, so the text is unchanged in those tests. Count at 4881 is on the commit message, which holds the error once per commit as before."
+    },
+    {
+      "name": "output_from_result detail for a successful result without structured output",
+      "dependent": "crates/athena-agent/src/claude.rs:737 (invoke_once), crates/athena-core/src/invocation.rs:411, crates/athena-core/src/disk.rs:654, crates/athena-cli/tests/retry.rs:1353",
+      "kind": "code",
+      "test": "cargo test -p athena-core invocation; cargo test -p athena-agent",
+      "reason": "disk.rs and retry.rs build is_error true results, so they take the unchanged error branch; invocation.rs (AGREEING, DISAGREEING) builds success results with no structured output and asserts nothing about detail (grep detail: only 154-221, 329, 465); the cost uses output.detail only when the cost is None (invocation.rs:190-193) and these have a cost."
+    },
+    {
+      "name": "detail text classification (401, 429, usage limit)",
+      "dependent": "crates/athena-agent/src/claude.rs:300 api_error_status and :415 usage_limit_hit, crates/athena-core/src/disk.rs:549-592 (StopCause::of, producer_stop_reason)",
+      "kind": "rule",
+      "test": "cargo test -p athena-agent (the usage-limit and 401 tests at 1283-1312)",
+      "reason": "The new detail starts `no structured output`, not `success: ` or `error: `, and neither parser matches that start; claude.rs:569 retries only on outcome Error. A model's closing text under it is never read as an API error or a limit."
+    },
+    {
+      "name": "outcome of a successful result with no structured output, for the other roles",
+      "dependent": "crates/athena-core/src/run/producer.rs:419-457, run/verification.rs:277, run/planning.rs:574 and 778, steward.rs:1551, auditor.rs:397, audience.rs:285, introspect.rs:1947, pin.rs:476, hestia.rs:2889",
+      "kind": "code",
+      "test": "cargo test -p athena-core (run/tests.rs:8888 case `a report that is missing`)",
+      "reason": "The outcome stays Success; each reads `structured` after the outcome check, as before. Only the stored `detail` of such a record is now set, and none of them reads detail on a Success outcome."
+    },
+    {
+      "name": "live copy of the invocation in the state directory",
+      "dependent": "crates/athena-core/src/invocation.rs:260 (write_live mirror of the record written before read_once changes it)",
+      "kind": "code",
+      "test": null,
+      "reason": "The mirror is written inside invoke_and_record and keeps outcome Success; it is partial-usage and crash state, not the stored record. manage.rs:301 and 368 read the partial-usage file and the recorded invocations, not this mirror's outcome. The records branch copy, which `athena status` reads, carries the new outcome."
+    },
+    {
+      "name": "refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs",
+      "kind": "rule",
+      "test": null,
+      "reason": "No refusal, matching or reading rule is added or changed; the reading checks (`refusing_check`) are untouched, so there are no input forms to map and no corpus case to add. `cargo test -p athena-core --test refusal_corpus` is run as part of `cargo test --locked`."
+    },
+    {
+      "name": "reader cap and time limit",
+      "dependent": "athena.toml `reader_usd`, `reader_timeout_s`, `models.reader` and defaults.toml",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Read only (athena.toml:12, 44, 50: 2.00 USD, 86400 s); no config key is changed or reused."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Content check of the diff in read_once: both no-reading exits call the helper, which sets a non-Success outcome and the error text in detail before the record is returned. `git diff -- crates/athena-core/src/reading.rs` shows the same.",
+      "command": "grep -n \"fail_record\\|InvocationOutcome::Error\\|no structured reading\" crates/athena-core/src/reading.rs",
+      "observes": "A helper that sets `record.outcome = InvocationOutcome::Error` when it was Success and `record.detail = Some(why)`, called at the non-success exit (about line 744) and the structured-None exit (about line 746-754), whose text starts `the reader returned no structured reading`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Test `a_reader_with_no_structured_reading_is_recorded_as_a_failed_invocation_with_the_error` in run/tests.rs: build an Athena with `athena_with(&repo, &state, PASSES, crate::test_support::plenty_of_space, script)`, where `script` wraps `base_script()` (run/tests.rs:225) and sets `turn.structured = None` when `spec.role == Role::Reader`. Call `athena.ask(\"describe the demo\", &Quiet)`, load `Records::load(&athena.git, &athena.head().unwrap())`, take the job's reader invocation from `records.jobs[proposal.job.as_str()].invocations`, and assert `outcome == InvocationOutcome::Error`, `detail` contains `the reader returned no structured reading`, and `proposal.reader_error` equals that text. A second test, `a_reader_with_no_structured_reading_keeps_the_agents_own_words_in_detail`, sets `turn.detail = Some(\"no structured output after 3 turns: Which file do you mean?\")` on the reader turn and asserts the stored detail holds both the fixed text and the agent's words.",
+      "command": "cargo test -p athena-core no_structured",
+      "observes": "Both tests pass; the stored record is read back from the committed records, not from the in-memory value.",
+      "fails_without": "On the old code the stored reader invocation has outcome Success and detail None, so both asserts of the first test fail; the second test fails on the missing detail text.",
+      "seam": "Production entry point `Athena::ask` (reading.rs:993) through first_reading and read_once. The fake is `FakeAgentDriver` built by `athena_with` (run/tests.rs:192), driven by a `Script` closure injected as its last argument; it only removes the reader's structured output, and read_once's own code produces the record fields. The seam exists today (run/tests.rs:192, 225, 657 read by me); no step adds it."
+    },
+    {
+      "criterion": 3,
+      "method": "Content check. The entry sits first under `## [Unreleased]` / `### Changed`. It names job 20261222-112252-17b1 as a retry of 20261103-015135-qhhy (never verified, no findings; its changes dropped and redone). It says failed reads are now recorded as failed invocations with the error in `detail`. It states the root cause as follows. The stored error text was always `the reader returned no structured reading`, which carries no reason; no single cause of the missing reading can be shown, because the stored errors are on the `athena/records` branch and not in the producer's copy. It lists what was checked: the result subtypes (non-success results already carry their subtype and text), the `--json-schema` argument (claude.rs:134), the reader's cap (`reader_usd = 2.00`, `reader_timeout_s = 86400`) and the reader prompt budget (1998 of 2000 tokens). It names the fix in `output_from_result` and the new tests, and gives `cargo test -p athena-core no_structured` and `cargo test -p athena-agent no_structured`.",
+      "command": "grep -n \"failed invocation\" CHANGELOG.md",
+      "observes": "One new bullet with the sentences above, in the file's existing entry style.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Content check that the diff is in `output_from_result` in crates/athena-agent/src/claude.rs, plus a unit test there, `a_success_result_with_no_structured_output_says_so_and_keeps_the_agents_words`. It builds a `ResultEvent` (subtype `success`, is_error false, structured None, text of 400 characters, turns Some(3)) and asserts outcome Success, detail starting `no structured output after 3 turns:` with the text cut to 300 characters, and structured None. It also asserts that a result with structured output has detail None and that a result with is_error true keeps its `success: ...` detail. A test in stream.rs, `a_success_result_without_structured_output_keeps_its_text`, feeds a result line with no `structured_output` to `StreamState::on_line` and asserts `result.structured` is None and `result.text` is kept.",
+      "command": "cargo test -p athena-agent no_structured",
+      "observes": "Both tests pass; `git diff` shows the change in claude.rs and no edit to the reader prompt or briefs.rs.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Content check. The changed files are reading.rs, claude.rs, stream.rs (test only), run/tests.rs and CHANGELOG.md. README.md, studies/firstmate-work-handling/intro.json, xtask/src/site.rs, xtask/tests/site_page.rs, athena.toml and defaults.toml are absent from the list. No new file, record type or data file.",
+      "command": "git diff --stat",
+      "observes": "`git status` shows only modified files, with no untracked file and none of the excluded paths.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "The producer and verifier run `cargo test -p athena-core` and `cargo test -p athena-agent`, then Athena's fmt, clippy and test checks. The existing guards: run_pin_tests.rs:2231 (a reader that does not complete is not read again), 2255 (the failed-reading commit names the error), 2283 (go reads again and commits the error again); crates/athena-cli/tests/drain.rs:4823-4909 (matches the error text with `contains`, so the added suffix is harmless); invocation.rs tests over success results.",
+      "command": "cargo test -p athena-core",
+      "observes": "All tests pass, with fmt and clippy clean.",
+      "fails_without": "A changed record that breaks an existing reading test (for example the drain tests that match the text `the reader returned no structured reading`) fails this run. The full set is `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, which Athena runs.",
+      "seam": "Existing tests, which drive `Athena::ask` and `go` through the fake driver (run_pin_tests.rs:2231-2346) and the driver's parser through `output_from_result` (invocation.rs:411); they exist today."
+    }
+  ],
+  "open_questions": [
+    "Host: What text do the stored reader errors hold on the `athena/records` branch (the commit bodies headed `The reader gave no usable reading:`, for example in job 20261103-015135-qhhy and the jobs that ran before it)? The producer's copy has no `records/`, so the plan cannot name a single cause of the missing reading. If those texts show one cause, name it in the CHANGELOG entry and fix it in the place the text points to."
+  ],
+  "producer_section_sha256": "081a2818760d1ca5d9168f0aa5b88a5d4af74cb7076e450970f6c0fd054e0b09"
+}
