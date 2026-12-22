@@ -491,9 +491,11 @@ impl Athena {
         };
         let job = records.jobs.get(id.as_str()).expect("resolved").clone();
         match job.state() {
-            JobState::Queued => self
-                .read_queued(&job, ui)
-                .map(|p| GoResult::Reread(Box::new(p))),
+            JobState::Queued => {
+                self.refuse_expired_login(ui)?;
+                self.read_queued(&job, ui)
+                    .map(|p| GoResult::Reread(Box::new(p)))
+            }
             JobState::Blocked => {
                 stages.enter(&id, Stage::Landing);
                 self.retry_landing(&records, &job, ui)
@@ -510,9 +512,11 @@ impl Athena {
                 ),
                 Some(_) => unreachable!("a reading without a capability is declined"),
                 // The first read gave no reading (the reader failed): read it again, as for a queued job.
-                None => self
-                    .read_unread(&job, ui)
-                    .map(|p| GoResult::Reread(Box::new(p))),
+                None => {
+                    self.refuse_expired_login(ui)?;
+                    self.read_unread(&job, ui)
+                        .map(|p| GoResult::Reread(Box::new(p)))
+                }
             },
             JobState::Declined => bail!(
                 "job {id} was declined: {}. Correct it with `athena correct {id} \"<line>\"`, or `athena close {id} --why \"...\"`",
@@ -533,6 +537,10 @@ impl Athena {
                         "job {id} is held: {}. A drain resumes it when a build slot is free (from its kept candidate if it has one, from the start if not); `athena retry {id}` does the same by hand, or `athena close {id} --why \"...\"` records what happened",
                         wait.text()
                     ),
+                    Some(crate::disk::AnyHold::Login(login)) => bail!(
+                        "job {id} is held: {}. Re-authenticate, then a drain resumes it (from its kept candidate if it has one, from the start if not); `athena retry {id}` does the same by hand, or `athena close {id} --why \"...\"` records what happened",
+                        login.text()
+                    ),
                     None => {}
                 }
                 bail!(
@@ -540,6 +548,19 @@ impl Athena {
                 )
             }
             JobState::Closed(state) => bail!("job {id} is already closed ({})", state.as_str()),
+        }
+    }
+
+    /// Refuses to start the reader when the agent login has already expired and cannot renew itself
+    /// ([`Athena::login_gate`] with no time to run). The job keeps its state and no marker is written: a later
+    /// drain asks again. Prints the `held` line and returns the [`LoginExpired`](crate::disk::LoginExpired) hold.
+    pub fn refuse_expired_login(&self, ui: &dyn Ui) -> Result<()> {
+        match self.login_gate(Duration::ZERO) {
+            None => Ok(()),
+            Some(expired) => {
+                ui.line(&format!("held       {}", expired.text()));
+                Err(expired.into())
+            }
         }
     }
 
@@ -1126,6 +1147,15 @@ impl Athena {
             bail!("{}", self.pause_refusal(&pause));
         }
         let jc = JobConfig::at(&self.git, head)?;
+        // The agent login, before the disk gate and before any agent runs (this includes the reader that a
+        // changed configuration starts below). Asked with no time to run, so it holds only a login that has
+        // already expired and cannot renew itself; each later stage asks for its own time limit. A hold here
+        // commits nothing: the job stays proposed, a marker records it, and a later drain picks it up.
+        if let Some(expired) = self.login_gate(Duration::ZERO) {
+            crate::disk::write_login_hold(&self.state, &id, &expired);
+            ui.line(&format!("held       {}", expired.text()));
+            return Err(expired.into());
+        }
         let redactor = self.redactor(&jc.config, Some(&id))?;
         // A structural pass is measured again here: a reading made on other numbers is read again.
         let fresh = self.fresh_structural(head, records, job.request.as_ref(), &redactor)?;
@@ -1468,6 +1498,16 @@ impl Athena {
                 findings: s.findings,
                 resumed_from: Some(s.job),
             });
+            // The planner must find the login alive for as long as it may run, or the job is held now.
+            let planner_limit = Duration::from_secs(
+                jc.config
+                    .job_plan
+                    .as_ref()
+                    .map_or(0, |p| p.planner_timeout_s),
+            );
+            if let Some(expired) = self.login_gate(planner_limit) {
+                return Err(self.hold_for_login(&ctx, closing, expired));
+            }
             let section = match self.plan_round(
                 &ctx,
                 &accepted,
@@ -1999,6 +2039,13 @@ impl Athena {
         // After any planning invocations the closing already holds.
         let seq = ctx.next_seq(&closing);
 
+        // The agent login, before the baseline build and the producer: a login that cannot renew itself and
+        // ends inside the producer's time limit holds the job here, with no candidate and no resume mark,
+        // and a job that cannot run spends no baseline build.
+        let producer_limit = Duration::from_secs(producer::producer_deadline_s(ctx.jc));
+        if let Some(expired) = self.login_gate(producer_limit) {
+            return Err(self.hold_for_login(ctx, closing, expired));
+        }
         self.baseline_stage(ctx, &job_dir, seq, &mut closing);
         // Free disk space, before the producer. The baseline builds on the base commit and the planner ran, so
         // the disk can be short now though it was not at dispatch. After the idle build directories are removed,
@@ -2370,6 +2417,16 @@ impl Athena {
                 built.recorded_checks = Some(check_runs.clone());
                 self.write_resume_mark(ctx, &closing, &built);
             }
+        }
+
+        // The agent login, before the verifier stage (the replay's two builds are skipped too). A login that
+        // cannot renew itself and ends inside the verifier's time limit holds the job; the resume mark written
+        // above (or by the producer stage) stays, so the next drain resumes at the checks or the verifier with
+        // no new producer run.
+        let verifier_limit = Duration::from_secs(jc.config.budget.verifier_timeout_s);
+        if let Some(expired) = self.login_gate(verifier_limit) {
+            let _ = crate::pin::remove_tree(&verify_dir);
+            return Err(self.hold_for_login(ctx, closing, expired));
         }
 
         // The replay of the newest accepted readings through the base and candidate reading rules. It runs

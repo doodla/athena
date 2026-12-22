@@ -312,6 +312,87 @@ pub fn api_error_status(detail: &str) -> Option<u16> {
     digits[..end].parse().ok()
 }
 
+/// What the stored agent login says about itself before a stage starts (see [`login_status_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStatus {
+    /// The login is usable, can renew itself, or cannot be read: the stage may start.
+    Valid,
+    /// The login cannot renew itself and is expired or expires inside the asked time. `remaining_s` is the
+    /// time left in whole seconds, negative when it is already past.
+    Expired { remaining_s: i64 },
+}
+
+/// The variables that give the agent child a login of its own, with no stored file. The agent child gets
+/// them when they are set, so a non-empty one means the login is not the stored one.
+const LOGIN_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+
+/// Reads the stored login in `credentials` (the text of `~/.claude/.credentials.json`) at `now_ms` (milliseconds
+/// since the epoch) and says whether it lasts `within`.
+///
+/// The answer is [`LoginStatus::Expired`] only when the login cannot renew itself: the access token's expiry
+/// (`claudeAiOauth.expiresAt`, in milliseconds) is at or inside `within` from `now_ms`, and the file holds no
+/// non-empty refresh token (`claudeAiOauth.refreshToken`). A login with a refresh token renews at the next call,
+/// so it is Valid even when its access token has expired. A missing field, an empty text or text that is not
+/// JSON is unknown, and unknown is Valid: the mid-run retry after a 401 still applies.
+pub fn login_status_at(credentials: &str, now_ms: i64, within: Duration) -> LoginStatus {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(credentials) else {
+        return LoginStatus::Valid;
+    };
+    let oauth = &json["claudeAiOauth"];
+    if oauth["refreshToken"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty())
+    {
+        return LoginStatus::Valid;
+    }
+    let Some(expires_at_ms) = oauth["expiresAt"].as_i64() else {
+        return LoginStatus::Valid;
+    };
+    let left_ms = expires_at_ms.saturating_sub(now_ms);
+    let within_ms = i64::try_from(within.as_millis()).unwrap_or(i64::MAX);
+    if left_ms <= within_ms {
+        LoginStatus::Expired {
+            remaining_s: left_ms.div_euclid(1000),
+        }
+    } else {
+        LoginStatus::Valid
+    }
+}
+
+/// [`login_status_at`] for the stored login of the home directory that `lookup` names, reading nothing from
+/// the process environment but through `lookup`. A non-empty API key or OAuth token variable is a login that
+/// needs no file, so it is Valid. No `HOME` or an unreadable file is unknown, which is Valid.
+pub fn login_status_from(
+    lookup: impl Fn(&str) -> Option<String>,
+    now_ms: i64,
+    within: Duration,
+) -> LoginStatus {
+    if LOGIN_ENV
+        .iter()
+        .any(|name| lookup(name).is_some_and(|v| !v.is_empty()))
+    {
+        return LoginStatus::Valid;
+    }
+    let Some(home) = lookup("HOME").filter(|h| !h.is_empty()) else {
+        return LoginStatus::Valid;
+    };
+    let file = Path::new(&home).join(".claude").join(".credentials.json");
+    match std::fs::read_to_string(file) {
+        Ok(text) => login_status_at(&text, now_ms, within),
+        Err(_) => LoginStatus::Valid,
+    }
+}
+
+/// [`login_status_from`] for this process: its environment and the clock now.
+pub fn login_status(within: Duration) -> LoginStatus {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    login_status_from(|name| std::env::var(name).ok(), now_ms, within)
+}
+
 /// A reply that says the weekly or session usage limit was reached (see [`usage_limit_hit`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageLimit {
@@ -491,6 +572,10 @@ impl AgentDriver for ClaudeCodeDriver {
             return Ok(first);
         }
         self.retry_after_login_expiry(spec, sink, first, began)
+    }
+
+    fn login_status(&self, within: Duration) -> LoginStatus {
+        login_status(within)
     }
 }
 
@@ -1445,6 +1530,158 @@ echo '{"type":"result","subtype":"success","is_error":false,"num_turns":2,"durat
         assert_eq!(
             check_pinned(&stand_in(dir.path()), "2.1.299").unwrap(),
             "2.1.299"
+        );
+    }
+}
+
+#[cfg(test)]
+mod login_status_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn creds(expires_at: i64, refresh: Option<&str>) -> String {
+        let mut oauth = serde_json::json!({"accessToken": "x", "expiresAt": expires_at});
+        if let Some(token) = refresh {
+            oauth["refreshToken"] = token.into();
+        }
+        serde_json::json!({ "claudeAiOauth": oauth }).to_string()
+    }
+
+    fn hours(h: u64) -> Duration {
+        Duration::from_secs(h * 3600)
+    }
+
+    #[test]
+    fn login_status_expired_with_a_refresh_token_is_valid() {
+        let text = creds(NOW - 5_000, Some("refresh"));
+        assert_eq!(login_status_at(&text, NOW, hours(1)), LoginStatus::Valid);
+    }
+
+    #[test]
+    fn login_status_expired_with_no_refresh_token_is_expired() {
+        let text = creds(NOW - 5_000, None);
+        assert_eq!(
+            login_status_at(&text, NOW, Duration::ZERO),
+            LoginStatus::Expired { remaining_s: -5 }
+        );
+    }
+
+    #[test]
+    fn login_status_an_empty_refresh_token_counts_as_none() {
+        let text = creds(NOW - 1_000, Some(""));
+        assert!(matches!(
+            login_status_at(&text, NOW, Duration::ZERO),
+            LoginStatus::Expired { .. }
+        ));
+    }
+
+    #[test]
+    fn login_status_inside_the_deadline_with_no_refresh_token_is_expired() {
+        let text = creds(NOW + 600_000, None);
+        assert_eq!(
+            login_status_at(&text, NOW, hours(1)),
+            LoginStatus::Expired { remaining_s: 600 }
+        );
+    }
+
+    #[test]
+    fn login_status_beyond_the_deadline_is_valid() {
+        let text = creds(NOW + 7_200_000, None);
+        assert_eq!(login_status_at(&text, NOW, hours(1)), LoginStatus::Valid);
+    }
+
+    #[test]
+    fn login_status_remaining_equal_to_the_deadline_is_expired() {
+        let text = creds(NOW + 3_600_000, None);
+        assert!(matches!(
+            login_status_at(&text, NOW, hours(1)),
+            LoginStatus::Expired { remaining_s: 3600 }
+        ));
+        assert_eq!(
+            login_status_at(&text, NOW, Duration::from_secs(3599)),
+            LoginStatus::Valid
+        );
+    }
+
+    #[test]
+    fn login_status_unknown_is_valid() {
+        for text in [
+            "",
+            "not json",
+            "{}",
+            r#"{"claudeAiOauth": {}}"#,
+            r#"{"claudeAiOauth": {"expiresAt": "soon"}}"#,
+        ] {
+            assert_eq!(
+                login_status_at(text, NOW, hours(1)),
+                LoginStatus::Valid,
+                "{text:?}"
+            );
+        }
+    }
+
+    fn home_with(text: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".credentials.json"), text).unwrap();
+        home
+    }
+
+    #[test]
+    fn login_status_from_reads_the_home_through_the_lookup() {
+        let home = home_with(&creds(NOW - 1_000, None));
+        let path = home.path().to_string_lossy().into_owned();
+        let lookup = |name: &str| (name == "HOME").then(|| path.clone());
+        assert_eq!(
+            login_status_from(lookup, NOW, Duration::ZERO),
+            LoginStatus::Expired { remaining_s: -1 }
+        );
+    }
+
+    #[test]
+    fn login_status_from_an_api_key_or_oauth_token_variable_is_valid() {
+        let home = home_with(&creds(NOW - 1_000, None));
+        let path = home.path().to_string_lossy().into_owned();
+        for var in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            let lookup = |name: &str| match name {
+                "HOME" => Some(path.clone()),
+                n if n == var => Some("secret".to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                login_status_from(lookup, NOW, Duration::ZERO),
+                LoginStatus::Valid,
+                "{var}"
+            );
+        }
+        let empty = |name: &str| match name {
+            "HOME" => Some(path.clone()),
+            "ANTHROPIC_API_KEY" => Some(String::new()),
+            _ => None,
+        };
+        assert!(matches!(
+            login_status_from(empty, NOW, Duration::ZERO),
+            LoginStatus::Expired { .. }
+        ));
+    }
+
+    #[test]
+    fn login_status_from_a_missing_file_or_home_is_valid() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_string_lossy().into_owned();
+        assert_eq!(
+            login_status_from(
+                |name| (name == "HOME").then(|| path.clone()),
+                NOW,
+                Duration::ZERO
+            ),
+            LoginStatus::Valid
+        );
+        assert_eq!(
+            login_status_from(|_| None, NOW, Duration::ZERO),
+            LoginStatus::Valid
         );
     }
 }

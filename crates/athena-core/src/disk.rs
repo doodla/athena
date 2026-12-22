@@ -57,6 +57,12 @@
 //! ([`BUILD_SLOT_WAIT`], [`SlotWait`]; the queue is [`crate::slots`]). The job is held the way a low-disk job
 //! is: records committed, no outcome, no attempt used, and a later drain resumes it from its kept candidate.
 //!
+//! An expired login holds a job before an agent stage starts ([`LoginExpired`], [`Athena::login_gate`]): the
+//! driver's login probe says the stored login has expired, or ends within the stage's time limit, and holds no
+//! refresh token that could renew it. The hold is the same kind of stop as a low-disk hold, with its own
+//! marker; no producer or other agent runs, no candidate and no resume mark is made, and a drain retries the
+//! job once someone has logged in again. A login that can renew itself, or one that cannot be read, never holds.
+//!
 //! A fifth and sixth sit beside them: a producer that stops on an expired login (API error 401) or a usage
 //! limit (API error 429). These say nothing about the work either. [`StopCause`] is the one classifier of all
 //! of them; the scope guard and `athena retry` both use it, so no second list of environment reasons exists.
@@ -330,11 +336,73 @@ pub fn read_slot_hold(state: &StateDir, job: &JobId) -> Option<SlotWait> {
     serde_json::from_str(&text).ok()
 }
 
-/// Either kind of hold marker.
+/// The status text of a job held because the agent login is expired or ends before the stage does.
+pub const LOGIN_EXPIRED: &str = "environment: login expired";
+
+/// The stored agent login is expired, or expires within the time a stage may run, and holds no refresh token
+/// to renew itself. The job is held before the stage starts and no agent runs. It stays as it was, so a later
+/// drain picks it up once someone has logged in again. It is no failure and uses no attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginExpired {
+    /// Whole seconds the login has left; negative when it is already past.
+    pub remaining_s: i64,
+    /// The seconds the stage may run, which the login had to outlast (0 at the gates that ask only whether
+    /// the login has expired).
+    pub within_s: u64,
+}
+
+impl LoginExpired {
+    /// "environment: login expired: the agent login expired 5s ago; re-authenticate (log in to Claude Code
+    /// again)".
+    pub fn text(&self) -> String {
+        let state = if self.remaining_s <= 0 {
+            format!("the agent login expired {}s ago", -self.remaining_s)
+        } else {
+            format!(
+                "the agent login expires in {}s, within the {}s the stage may run",
+                self.remaining_s, self.within_s
+            )
+        };
+        format!("{LOGIN_EXPIRED}: {state}; re-authenticate (log in to Claude Code again)")
+    }
+}
+
+impl std::fmt::Display for LoginExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; the job stays queued and is not rejected: a later drain picks it up",
+            self.text()
+        )
+    }
+}
+
+impl std::error::Error for LoginExpired {}
+
+/// Records that `job` was held for an expired login. The marker uses the same file as [`write_hold`] with a
+/// different shape, so the other two readers read none of it and [`read_login_hold`] reads only this kind.
+pub fn write_login_hold(state: &StateDir, job: &JobId, hold: &LoginExpired) {
+    let path = state.hold_file(job);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(hold) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// The expired-login hold recorded for `job`, if any.
+pub fn read_login_hold(state: &StateDir, job: &JobId) -> Option<LoginExpired> {
+    let text = std::fs::read_to_string(state.hold_file(job)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Any kind of hold marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnyHold {
     Disk(LowDisk),
     SlotWait(SlotWait),
+    Login(LoginExpired),
 }
 
 impl AnyHold {
@@ -343,15 +411,17 @@ impl AnyHold {
         match self {
             AnyHold::Disk(low) => low.text(),
             AnyHold::SlotWait(wait) => wait.text(),
+            AnyHold::Login(login) => login.text(),
         }
     }
 }
 
-/// The hold recorded for `job`, of either kind. Display sites use this one reader.
+/// The hold recorded for `job`, of any kind. Display sites use this one reader.
 pub fn read_any_hold(state: &StateDir, job: &JobId) -> Option<AnyHold> {
     read_hold(state, job)
         .map(AnyHold::Disk)
         .or_else(|| read_slot_hold(state, job).map(AnyHold::SlotWait))
+        .or_else(|| read_login_hold(state, job).map(AnyHold::Login))
 }
 
 /// Removes the hold marker of `job`.
@@ -613,6 +683,19 @@ fn gate(state: &StateDir, required_gb: u64, job: &JobId, ui: &dyn Ui) -> Option<
 }
 
 impl Athena {
+    /// Asks the driver whether its stored login lasts `within` (the time the next stage may run; zero asks
+    /// only whether it has expired). `Some` means the stage must not start: the login cannot renew itself
+    /// and ends too soon. A driver with no stored login, or a login that cannot be read, gives `None`.
+    pub fn login_gate(&self, within: Duration) -> Option<LoginExpired> {
+        match self.driver.login_status(within) {
+            athena_agent::claude::LoginStatus::Valid => None,
+            athena_agent::claude::LoginStatus::Expired { remaining_s } => Some(LoginExpired {
+                remaining_s,
+                within_s: within.as_secs(),
+            }),
+        }
+    }
+
     /// Checks free disk space against `required_gb`: the one gate that dispatch, the checks and the verifier
     /// all use. See [`gate`].
     pub(crate) fn disk_gate(&self, required_gb: u64, job: &JobId, ui: &dyn Ui) -> Option<LowDisk> {
@@ -2301,6 +2384,62 @@ mod tests {
         assert_eq!(read_hold(&state, &job), None);
         let text = hold.text();
         assert_eq!(text, "environment: low disk: 3.0 GB free, 10.0 GB required");
+    }
+
+    #[test]
+    fn login_hold_marker_round_trips_and_is_read_only_by_its_own_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let job = id(1);
+        let login = LoginExpired {
+            remaining_s: -5,
+            within_s: 0,
+        };
+        write_login_hold(&state, &job, &login);
+        assert_eq!(read_login_hold(&state, &job), Some(login));
+        assert_eq!(read_hold(&state, &job), None, "not a low-disk marker");
+        assert_eq!(read_slot_hold(&state, &job), None, "not a slot marker");
+        assert_eq!(read_any_hold(&state, &job), Some(AnyHold::Login(login)));
+        assert_eq!(AnyHold::Login(login).text(), login.text());
+        clear_hold(&state, &job);
+        assert_eq!(read_any_hold(&state, &job), None);
+
+        let low = LowDisk {
+            free: GB,
+            required: 10 * GB,
+        };
+        write_hold(&state, &job, &low);
+        assert_eq!(read_login_hold(&state, &job), None, "not a login marker");
+        let wait = SlotWait {
+            waited_s: 1,
+            limit_s: 2,
+        };
+        write_slot_hold(&state, &job, &wait);
+        assert_eq!(read_login_hold(&state, &job), None, "not a login marker");
+    }
+
+    #[test]
+    fn login_hold_text_is_an_environment_reason_and_not_producer_auth() {
+        let expired = LoginExpired {
+            remaining_s: -5,
+            within_s: 0,
+        };
+        let text = expired.text();
+        assert!(text.starts_with(LOGIN_EXPIRED), "{text}");
+        assert!(text.contains("re-authenticate"), "{text}");
+        assert!(text.contains("expired 5s ago"), "{text}");
+        let soon = LoginExpired {
+            remaining_s: 600,
+            within_s: 3600,
+        }
+        .text();
+        assert!(soon.contains("expires in 600s"), "{soon}");
+        assert!(soon.contains("3600s"), "{soon}");
+        assert!(expired.to_string().starts_with(&text));
+        assert!(expired.to_string().contains("not rejected"));
+        assert_eq!(StopCause::of(&text), StopCause::OtherEnvironment);
+        assert!(is_environment_reason(&text));
+        assert!(!keeps_unfinished_work(JobState::Dispatched, Some(&text)));
     }
 
     #[test]

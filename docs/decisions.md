@@ -7162,3 +7162,66 @@ should replace those estimates with its figures.
   `docs/decision-links.toml`. Ran: `cargo test -p athena-data decision_links`,
   `cargo test -p athena-context governing` and `cargo test -p athena-core --lib -- the_producer_prompt_names governed`.
   Not measured: the effect on producers.
+
+## D220 · An agent stage starts only when the login probe says the login is valid; an expired login holds the job as an environment stop
+
+- **Status:** Accepted and built. Files: `crates/athena-agent/src/claude.rs`, `crates/athena-agent/src/lib.rs`,
+  `crates/athena-cli/src/wiring.rs`, `crates/athena-core/src/disk.rs`, `crates/athena-core/src/run/close.rs`,
+  `crates/athena-core/src/run/mod.rs`, `crates/athena-cli/src/drain.rs` and `CHANGELOG.md`. The mid-run retry after a
+  401 in `crates/athena-agent/src/claude.rs` is unchanged.
+- **Case:** Job 20261101-163757-483n was dispatched and never verified, and recorded no findings; this entry comes
+  from its retry. The request asked that a job not start an agent when the login is expired.
+- **Root cause:** Nothing looked at the login before an agent stage. The first sign of an expired login was a 401 in
+  the middle of a stage, after time and money were spent; the driver then retried the call once. A drain over several
+  jobs met the same 401 in each.
+- **Decision:** `login_status_at`, `login_status_from` and `login_status` in `crates/athena-agent/src/claude.rs`
+  read `~/.claude/.credentials.json` and answer `Valid` or `Expired`. `AgentDriver::login_status` in
+  `crates/athena-agent/src/lib.rs` has a default that answers `Valid`; `ClaudeCodeDriver` and the deferred driver in
+  `crates/athena-cli/src/wiring.rs` override it. `Athena::login_gate` in `crates/athena-core/src/disk.rs` turns an
+  `Expired` answer into the `LoginExpired` hold, text `environment: login expired`, with a marker of its own in the
+  hold file. The gate is called before the reader (`go_job`, and the drain's retry read in
+  `crates/athena-cli/src/drain.rs`) and at dispatch, before `dispatch_disk_gate`, with no time to run, so it asks
+  only whether the login has already expired. It is called again before the planner, the producer (before the
+  baseline build) and the verifier (before the replay), each with that stage's own time limit
+  (`planner_timeout_s`, `producer_timeout_s`, `verifier_timeout_s`). A hold at dispatch or at a reader commits
+  nothing. A hold at a later stage goes through `hold_for_login` in `crates/athena-core/src/run/close.rs`, built on
+  the same `commit_hold` as the disk and slot holds: the records are committed with no outcome and no score, no
+  candidate is built and no resume mark is written, so the job stays dispatched with no process and the next drain
+  retries it. A resume mark an earlier stage wrote stays, so a hold before the verifier resumes at the verifier. The
+  drain counts the hold as held, labels it `environment: login expired`, does not end the run and does not count a
+  failure. The message tells the user to re-authenticate (log in to Claude Code again).
+- **Limits:** The probe says `Expired` only when the login cannot renew itself: the access token's expiry is at or
+  inside the asked time and the file holds no non-empty refresh token. A refresh token, a non-empty
+  `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` in the environment (the agent child gets both when set), a missing
+  file or field and text that is not JSON all answer `Valid`, so the driver's own refresh and the mid-run retry stay
+  the fallback. The file location and the field names (`claudeAiOauth.expiresAt` in milliseconds and
+  `claudeAiOauth.refreshToken`) are taken from the form Claude Code is known to write and are not verified against the
+  pinned version; a login kept elsewhere is never held. A revoked refresh token is not visible in the file, so that
+  case still shows as a 401 mid-stage. With the live stage limits of 86400 s, a login with no refresh token and less
+  than a day left is held at the first stage; the hold clears when the user logs in again. A login that is valid now
+  but ends inside a later stage's limit lets the reader run on each drain pass (the reader gate asks with no time)
+  before the stage gate holds the retry again. The critic, later planning rounds, a producer send-back pass and a
+  second verifier run are not probed again. Interactive `athena ask` and `athena retry` are not gated. Nothing is
+  re-authenticated by Athena. The effect is not measured.
+- **Alternatives:** Hold whenever the access token's expiry is inside the stage limit, whatever the refresh token:
+  rejected, it holds almost every job under 86400 s limits and a held drain makes no call that could refresh the
+  token, so the hold would feed itself. A trivial authenticated call as the probe: rejected, it costs money and
+  time and cannot be tested without the real service. Treating an unreadable expiry as expired: rejected, it would
+  hold every job on a host that keeps its login elsewhere. One probe inside the driver's `invoke`: rejected, it runs
+  after a stage has started and would change the 401 path. A probe chosen by the driver's name: rejected, a test
+  double that reports the name would read real credentials. Ending the drain at the first login hold: left as a
+  follow-up, it changes the sweep rules of D214.
+- **Tradeoff:** One local file read before each agent stage and before each reader call. The trait gains one default
+  method.
+- **Reversal cost:** Delete `login_status_at`, `login_status_from`, `login_status` and the trait method, the two
+  overrides, `LoginExpired`, `login_gate`, `hold_for_login`, the gate calls in `crates/athena-core/src/run/mod.rs`, the
+  drain's label and hold test, the tests, this entry and the changelog bullet. Expected share of past accepted
+  readings newly refused, 0%.
+- **Provenance:** Request 20261222-080628-pyjp, a retry of 20261101-163757-483n. Rule: an agent stage starts only
+  when the login probe says `Valid`; when it says `Expired`, the job is held as an environment stop with a
+  re-authenticate message, never failed, and no producer or other agent starts for that stage; the probe says
+  `Expired` only for a login that cannot renew itself (no refresh token and an expiry inside the stage's time
+  limit). Read: `claude.rs`, `disk.rs`, `run/mod.rs`, `run/close.rs`, `drain.rs`, `wiring.rs`. Ran:
+  `cargo test -p athena-agent login_status`, `cargo test -p athena-core login_` and
+  `cargo test -p athena-cli --lib login_`. Not measured: how often a stored login lacks a refresh token, and the
+  effect on drains.

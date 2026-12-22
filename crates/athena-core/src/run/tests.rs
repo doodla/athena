@@ -13018,6 +13018,402 @@ echo '--> src/x.rs:120:9' >&2"#
             assert_eq!(clock.elapsed(), Duration::ZERO);
         }
     }
+
+    /// The login gate: before the reader and before each agent stage, a login that has expired (and cannot
+    /// renew itself) holds the job as an environment stop and no agent of that stage runs.
+    mod login_gate {
+        use super::*;
+        use athena_agent::claude::LoginStatus;
+
+        const EXPIRED: LoginStatus = LoginStatus::Expired { remaining_s: -30 };
+
+        /// A driver over the fake one that answers each login probe from a list (the last answer repeats)
+        /// and records the time each probe asked the login to last.
+        struct LoginStub {
+            inner: FakeAgentDriver,
+            answers: Vec<LoginStatus>,
+            seen: Mutex<Vec<Duration>>,
+        }
+
+        impl athena_agent::AgentDriver for LoginStub {
+            fn info(&self) -> athena_data::records::DriverInfo {
+                self.inner.info()
+            }
+
+            fn invoke(
+                &self,
+                spec: &AgentInvocation,
+                sink: &mut dyn athena_agent::UsageSink,
+            ) -> Result<athena_agent::AgentOutput, athena_agent::DriverError> {
+                self.inner.invoke(spec, sink)
+            }
+
+            fn login_status(&self, within: Duration) -> LoginStatus {
+                let mut seen = self.seen.lock().unwrap();
+                let at = seen.len().min(self.answers.len() - 1);
+                seen.push(within);
+                self.answers[at]
+            }
+        }
+
+        impl LoginStub {
+            fn deadlines(&self) -> Vec<Duration> {
+                self.seen.lock().unwrap().clone()
+            }
+        }
+
+        /// An Athena over `repo` whose agents follow `script` and whose login probe answers from `answers`.
+        fn athena_with_login(
+            repo: &tempfile::TempDir,
+            state: &tempfile::TempDir,
+            check: &'static [&'static str],
+            script: athena_agent::fake::Script,
+            answers: Vec<LoginStatus>,
+        ) -> (Athena, Arc<LoginStub>) {
+            let mut athena = athena_with(
+                repo,
+                state,
+                check,
+                crate::test_support::plenty_of_space,
+                base_script(),
+            );
+            let stub = Arc::new(LoginStub {
+                inner: FakeAgentDriver::new(script).with_registry(athena.state.registry()),
+                answers,
+                seen: Mutex::new(Vec::new()),
+            });
+            athena.driver = stub.clone();
+            (athena, stub)
+        }
+
+        fn limits(athena: &Athena) -> (Duration, Duration) {
+            let jc = JobConfig::at(&athena.git, &athena.head().unwrap()).unwrap();
+            (
+                Duration::from_secs(jc.config.budget.producer_timeout_s),
+                Duration::from_secs(jc.config.budget.verifier_timeout_s),
+            )
+        }
+
+        fn held_subjects(athena: &Athena) -> Vec<String> {
+            athena
+                .git
+                .run(["log", "--format=%s"])
+                .unwrap()
+                .lines()
+                .filter(|s| s.starts_with("Held:"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn said_held_login(ui: &Lines) -> bool {
+            ui.0.lock().unwrap().iter().any(|l| {
+                l.starts_with("held       environment: login expired")
+                    && l.contains("re-authenticate")
+            })
+        }
+
+        #[test]
+        fn login_gate_expired_at_dispatch_holds_the_job_and_starts_no_producer() {
+            let repo = repo();
+            let state = tempfile::tempdir().unwrap();
+            let counts = Arc::new(Counts::default());
+            let (athena, stub) = athena_with_login(
+                &repo,
+                &state,
+                PASSES,
+                counting(counts.clone(), None),
+                vec![EXPIRED],
+            );
+            let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+            let id = proposal.job.clone();
+            let ui = Lines::default();
+            let error = athena
+                .go(id.as_str(), AcceptedBy::User, &ui)
+                .expect_err("an expired login holds the job");
+            let expired = error
+                .downcast_ref::<crate::disk::LoginExpired>()
+                .copied()
+                .unwrap_or_else(|| panic!("not a login hold: {error:#}"));
+            assert_eq!(expired.remaining_s, -30);
+            assert!(said_held_login(&ui), "{:#?}", ui.0.lock().unwrap());
+            // The dispatch gate asked first, with no time to run; no later gate was reached.
+            assert_eq!(stub.deadlines(), vec![Duration::ZERO]);
+            // The reader ran once, at `ask`; no planner, producer or verifier ran.
+            assert_eq!(counts.all(), (0, 0, 1, 0));
+
+            // The job is as it was: proposed, with no outcome, no candidate and no 'Held' commit.
+            let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+            let held = &records.jobs[id.as_str()];
+            assert_eq!(held.state(), JobState::Proposed);
+            assert!(held.outcome.is_none() && held.candidate.is_none());
+            assert!(!held.invocations.iter().any(|i| i.role == Role::Producer));
+            assert!(held_subjects(&athena).is_empty());
+            assert_eq!(athena.state.read_resume(&id), None);
+            assert_eq!(
+                crate::disk::read_any_hold(&athena.state, &id),
+                Some(crate::disk::AnyHold::Login(expired))
+            );
+            let status = athena.status().unwrap();
+            let line = status
+                .open
+                .iter()
+                .find(|l| l.id == id.as_str())
+                .expect("the held job is open work");
+            assert_eq!(line.hold.as_deref(), Some(expired.text().as_str()));
+        }
+
+        #[test]
+        fn login_gate_expired_before_the_planner_holds_with_no_planner_call() {
+            let repo = repo_with_planning(1);
+            let state = tempfile::tempdir().unwrap();
+            let calls = Calls::default();
+            let (athena, stub) = athena_with_login(
+                &repo,
+                &state,
+                PASSES,
+                planning_script(vec![good_plan()], vec![], calls.clone()),
+                vec![LoginStatus::Valid, EXPIRED],
+            );
+            let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+            let id = proposal.job.clone();
+            let ui = Lines::default();
+            let error = athena
+                .go(id.as_str(), AcceptedBy::User, &ui)
+                .expect_err("an expired login holds the job before the planner");
+            let expired = error
+                .downcast_ref::<crate::disk::LoginExpired>()
+                .copied()
+                .unwrap_or_else(|| panic!("not a login hold: {error:#}"));
+            assert_eq!(expired.within_s, 600, "the planner's own time limit");
+            assert!(said_held_login(&ui), "{:#?}", ui.0.lock().unwrap());
+            assert_eq!(
+                stub.deadlines(),
+                vec![Duration::ZERO, Duration::from_secs(600)]
+            );
+            let calls = calls.lock().unwrap().clone();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|(role, _)| matches!(role, Role::Planner | Role::Producer)),
+                "{calls:?}"
+            );
+            let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+            let held = &records.jobs[id.as_str()];
+            assert_eq!(held.state(), JobState::Dispatched);
+            assert!(held.outcome.is_none() && held.candidate.is_none());
+            assert_eq!(held_subjects(&athena).len(), 1);
+            assert_eq!(athena.state.read_resume(&id), None);
+            assert_eq!(
+                crate::disk::read_any_hold(&athena.state, &id),
+                Some(crate::disk::AnyHold::Login(expired))
+            );
+        }
+
+        #[test]
+        fn login_gate_expired_before_the_producer_holds_without_a_candidate() {
+            let repo = repo();
+            let state = tempfile::tempdir().unwrap();
+            let counts = Arc::new(Counts::default());
+            let (athena, stub) = athena_with_login(
+                &repo,
+                &state,
+                MARKS_BASELINE,
+                counting(counts.clone(), None),
+                vec![LoginStatus::Valid, EXPIRED],
+            );
+            let (producer_limit, _) = limits(&athena);
+            let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+            let id = proposal.job.clone();
+            let ui = Lines::default();
+            let error = athena
+                .go(id.as_str(), AcceptedBy::User, &ui)
+                .expect_err("an expired login holds the job before the producer");
+            let expired = error
+                .downcast_ref::<crate::disk::LoginExpired>()
+                .copied()
+                .unwrap_or_else(|| panic!("not a login hold: {error:#}"));
+            assert_eq!(expired.within_s, producer_limit.as_secs());
+            assert!(said_held_login(&ui), "{:#?}", ui.0.lock().unwrap());
+            assert_eq!(stub.deadlines(), vec![Duration::ZERO, producer_limit]);
+            // No producer, and no baseline build either: the gate sits before it.
+            let (_, producer, _, verifier) = counts.all();
+            assert_eq!((producer, verifier), (0, 0));
+            let said = ui.0.lock().unwrap().clone();
+            assert!(
+                !said.iter().any(|l| l.starts_with("baseline   ")),
+                "{said:#?}"
+            );
+            assert!(!athena.state.job_dir(&id).join("baseline-ran").exists());
+
+            let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+            let held = &records.jobs[id.as_str()];
+            assert_eq!(held.state(), JobState::Dispatched);
+            assert!(held.outcome.is_none() && held.latest_score().is_none());
+            assert!(held.candidate.is_none());
+            assert!(!held.invocations.iter().any(|i| i.role == Role::Producer));
+            assert_eq!(athena.state.read_resume(&id), None);
+            assert_eq!(
+                crate::disk::read_any_hold(&athena.state, &id),
+                Some(crate::disk::AnyHold::Login(expired))
+            );
+            let status = athena.status().unwrap();
+            let line = status
+                .open
+                .iter()
+                .find(|l| l.id == id.as_str())
+                .expect("the held job is open work");
+            assert_eq!(line.state, "interrupted");
+            assert_eq!(line.hold.as_deref(), Some(expired.text().as_str()));
+            // `go` on the held job names the hold and says to re-authenticate.
+            let again = athena
+                .go(id.as_str(), AcceptedBy::User, &Quiet)
+                .expect_err("a held job is not run by `go`");
+            assert!(
+                format!("{again:#}").contains("re-authenticate"),
+                "{again:#}"
+            );
+        }
+
+        #[test]
+        fn login_gate_expired_before_the_verifier_holds_and_a_retry_resumes() {
+            let repo = repo();
+            let state = tempfile::tempdir().unwrap();
+            let counts = Arc::new(Counts::default());
+            // Dispatch and producer gates pass, the verifier gate fails; the retry's gates pass.
+            let (athena, stub) = athena_with_login(
+                &repo,
+                &state,
+                PASSES,
+                counting(counts.clone(), None),
+                vec![
+                    LoginStatus::Valid,
+                    LoginStatus::Valid,
+                    EXPIRED,
+                    LoginStatus::Valid,
+                ],
+            );
+            let (producer_limit, verifier_limit) = limits(&athena);
+            let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+            let first = proposal.job.clone();
+            let ui = Lines::default();
+            let error = athena
+                .go(first.as_str(), AcceptedBy::User, &ui)
+                .expect_err("an expired login holds the job before the verifier");
+            let expired = error
+                .downcast_ref::<crate::disk::LoginExpired>()
+                .copied()
+                .unwrap_or_else(|| panic!("not a login hold: {error:#}"));
+            assert_eq!(expired.within_s, verifier_limit.as_secs());
+            assert!(said_held_login(&ui), "{:#?}", ui.0.lock().unwrap());
+            assert_eq!(
+                stub.deadlines(),
+                vec![Duration::ZERO, producer_limit, verifier_limit]
+            );
+            // The producer ran once; the verifier never started.
+            let (planner, producer, read_before, verifier) = counts.all();
+            assert_eq!((planner, producer, verifier), (0, 1, 0));
+            let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+            let held = &records.jobs[first.as_str()];
+            assert_eq!(held.state(), JobState::Dispatched);
+            assert!(held.outcome.is_none() && held.latest_score().is_none());
+            assert!(!held.invocations.iter().any(|i| i.role == Role::Verifier));
+            assert!(!athena.state.job_dir(&first).join("verify").exists());
+            // The candidate the producer made is kept, with its resume mark.
+            assert_eq!(
+                athena.state.read_resume(&first).map(|m| m.stage),
+                Some(crate::state::ResumeStage::Verifier)
+            );
+            assert_eq!(
+                crate::disk::read_any_hold(&athena.state, &first),
+                Some(crate::disk::AnyHold::Login(expired))
+            );
+
+            // After a login: the retry resumes at the verifier, with no second producer.
+            let (retry, _) = athena.retry(first.as_str(), &Quiet).unwrap();
+            let (_, _, read_after, _) = counts.all();
+            assert!(read_after > read_before, "the retry read the request again");
+            let done = finished(
+                athena
+                    .go(retry.job.as_str(), AcceptedBy::User, &Quiet)
+                    .unwrap(),
+            );
+            assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+            assert_eq!(counts.all(), (0, 1, read_after, 1));
+            assert_eq!(athena.state.read_resume(&first), None);
+            assert_eq!(crate::disk::read_any_hold(&athena.state, &first), None);
+            assert_eq!(
+                stub.deadlines()[3..],
+                [Duration::ZERO, verifier_limit],
+                "a resumed job meets the dispatch and verifier gates only"
+            );
+        }
+
+        #[test]
+        fn login_gate_expired_before_the_reader_holds_a_queued_job_and_runs_no_reader() {
+            let repo = repo();
+            let state = tempfile::tempdir().unwrap();
+            let counts = Arc::new(Counts::default());
+            let (athena, stub) = athena_with_login(
+                &repo,
+                &state,
+                PASSES,
+                counting(counts.clone(), None),
+                vec![EXPIRED, LoginStatus::Valid],
+            );
+            let (job, _) = athena.queue_to_run("describe the demo").unwrap();
+            let ui = Lines::default();
+            let error = athena
+                .go(job.as_str(), AcceptedBy::User, &ui)
+                .expect_err("an expired login holds the read");
+            assert!(
+                error.downcast_ref::<crate::disk::LoginExpired>().is_some(),
+                "{error:#}"
+            );
+            assert!(said_held_login(&ui), "{:#?}", ui.0.lock().unwrap());
+            assert_eq!(counts.all(), (0, 0, 0, 0), "no reader ran");
+            assert_eq!(stub.deadlines(), vec![Duration::ZERO]);
+            let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+            assert_eq!(records.jobs[job.as_str()].state(), JobState::Queued);
+            assert_eq!(crate::disk::read_any_hold(&athena.state, &job), None);
+            // With a valid login the next call reads it.
+            match athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() {
+                GoResult::Reread(p) => assert!(p.reading.is_some(), "{:?}", p.reader_error),
+                other => panic!("expected a reading, got {other:?}"),
+            }
+            assert_eq!(counts.all(), (0, 0, 1, 0));
+        }
+
+        #[test]
+        fn login_gate_valid_login_runs_the_producer_once_and_the_job_proceeds() {
+            let repo = repo();
+            let state = tempfile::tempdir().unwrap();
+            let counts = Arc::new(Counts::default());
+            let (athena, stub) = athena_with_login(
+                &repo,
+                &state,
+                PASSES,
+                counting(counts.clone(), None),
+                vec![LoginStatus::Valid],
+            );
+            let (producer_limit, verifier_limit) = limits(&athena);
+            let (job, done) = finished_job(&athena);
+            assert_eq!(done.state, OutcomeState::Landed, "{}", done.reason);
+            // One producer, one verifier, and the same result as a job over an ordinary driver.
+            assert_eq!(counts.all(), (0, 1, 1, 1));
+            assert_eq!(
+                stub.deadlines(),
+                vec![Duration::ZERO, producer_limit, verifier_limit]
+            );
+            assert_eq!(crate::disk::read_any_hold(&athena.state, &job), None);
+            assert!(readme_at_head(&athena).contains("A demo."));
+            let plain_repo = super::repo();
+            let plain_state = tempfile::tempdir().unwrap();
+            let plain = super::athena(&plain_repo, &plain_state);
+            let (_, plain_done) = finished_job(&plain);
+            assert_eq!(plain_done.state, done.state);
+            assert!(held_subjects(&athena).is_empty());
+        }
+    }
 }
 
 #[cfg(test)]

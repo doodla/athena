@@ -371,6 +371,15 @@
 //!   retry`. That skips the rebuild only while the main branch has changed nothing outside `records/` since
 //!   the job's base; otherwise the retry plans and produces again, as any retry does. Space that stays short
 //!   holds the job again.
+//! - **An expired login holds a job.** Before the reader, and before each agent stage (the planner, the
+//!   producer and the verifier), the driver's login probe asks whether the stored login can last. A login
+//!   that is expired, or ends within the stage's time limit, and holds no refresh token to renew itself makes
+//!   `athena go` return [`athena_core::disk::LoginExpired`], and a retry's read is refused the same way. The
+//!   item ends held (outcome `environment: login expired`, with the re-authenticate message); that is not a
+//!   failure, uses no attempt, and does not end the drain. No agent runs for it. A hold at dispatch leaves
+//!   the job proposed; a hold at a later stage leaves it dispatched with no process, so the next pass
+//!   retries it by itself once someone has logged in again. Nothing in the hold is a candidate or a resume
+//!   mark.
 //! - **A build-slot wait holds a job.** Each local check takes one of `[drain.pipeline] max_check_slots` build
 //!   slots ([`athena_core::slots`]). A check that waits longer than `build_wait_s` (default 1800) makes `athena
 //!   go` return [`athena_core::disk::SlotWait`]. The item ends held (outcome `environment: build slot wait`, not
@@ -1778,6 +1787,39 @@ impl Sweep {
 /// start of the reason a run held for it gives.
 const BUDGET_SHORT: &str = "budget short";
 
+/// The outcome label and the fallback note of a held run, from the start of its reason. The reason says which
+/// hold it is, so an expired login or a slot wait is never counted as low disk.
+fn held_outcome(reason: &str) -> (&'static str, &'static str) {
+    if reason.starts_with(BUDGET_SHORT) {
+        (
+            BUDGET_SHORT,
+            "the job's budget does not cover the whole path",
+        )
+    } else if reason.starts_with(athena_core::disk::BUILD_SLOT_WAIT) {
+        (
+            athena_core::disk::BUILD_SLOT_WAIT,
+            "no build slot became free in time",
+        )
+    } else if reason.starts_with(athena_core::disk::LOGIN_EXPIRED) {
+        (
+            athena_core::disk::LOGIN_EXPIRED,
+            "the agent login has expired; re-authenticate (log in to Claude Code again)",
+        )
+    } else {
+        (
+            athena_core::disk::LOW_DISK,
+            "free disk space is below the minimum",
+        )
+    }
+}
+
+/// Whether `error` is the expired-login hold ([`athena_core::disk::LoginExpired`]).
+fn is_login_hold(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<athena_core::disk::LoginExpired>()
+        .is_some()
+}
+
 enum RunStep {
     /// The job passed; its line is at this index.
     Passed(String, usize),
@@ -2036,7 +2078,17 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
                 // Refused before any money was spent because the budget does not cover the whole path: the
                 // item stays queued with its reason on one line, and the next item runs.
                 if read.held {
-                    line.outcome = BUDGET_SHORT.into();
+                    // An expired login holds the read the same way; the reason says which hold it is.
+                    line.outcome = if line
+                        .reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(athena_core::disk::LOGIN_EXPIRED))
+                    {
+                        athena_core::disk::LOGIN_EXPIRED
+                    } else {
+                        BUDGET_SHORT
+                    }
+                    .into();
                     self.note(format!(
                         "item {} is left queued: {}",
                         item.job,
@@ -2108,22 +2160,7 @@ impl<S: Steps + ?Sized, U: Ui + ?Sized> Drain<'_, S, U> {
             }
             _ if run.held => {
                 // The reason says which hold it is, so a slot wait is never counted as low disk.
-                let (outcome, fallback) = if run.reason.starts_with(BUDGET_SHORT) {
-                    (
-                        BUDGET_SHORT,
-                        "the job's budget does not cover the whole path",
-                    )
-                } else if run.reason.starts_with(athena_core::disk::BUILD_SLOT_WAIT) {
-                    (
-                        athena_core::disk::BUILD_SLOT_WAIT,
-                        "no build slot became free in time",
-                    )
-                } else {
-                    (
-                        athena_core::disk::LOW_DISK,
-                        "free disk space is below the minimum",
-                    )
-                };
+                let (outcome, fallback) = held_outcome(&run.reason);
                 line.outcome = outcome.into();
                 self.note(format!(
                     "item {} is left queued: {}",
@@ -5725,7 +5762,15 @@ impl Steps for RealSteps<'_> {
                 },
                 self.job_cost(job),
             ),
-            ReadOf::Retry(job) => (self.athena.retry(job, self.ui).map(|(p, _)| p), 0.0),
+            // A retry reads the request again, which is an agent call: an expired login that cannot renew
+            // itself holds it first, as the first read of a queued job is held in `go`.
+            ReadOf::Retry(job) => (
+                match self.athena.refuse_expired_login(self.ui) {
+                    Ok(()) => self.athena.retry(job, self.ui).map(|(p, _)| p),
+                    Err(held) => Err(held),
+                },
+                0.0,
+            ),
         };
         if let ReadOf::Retry(old) = what {
             // The retry is a new job. A row waiting for it (the checks or verifier the old job reached) goes
@@ -5761,7 +5806,8 @@ impl Steps for RealSteps<'_> {
                 error: Some(format!("{error:#}")),
                 held: error
                     .downcast_ref::<athena_core::reading::BudgetShort>()
-                    .is_some(),
+                    .is_some()
+                    || is_login_hold(&error),
             },
         }
     }
@@ -5860,7 +5906,8 @@ impl Steps for RealSteps<'_> {
                         || error.downcast_ref::<athena_core::disk::LowDisk>().is_some()
                         || error
                             .downcast_ref::<athena_core::disk::SlotWait>()
-                            .is_some(),
+                            .is_some()
+                        || is_login_hold(&error),
                     job: successor,
                 }
             }
@@ -7989,6 +8036,123 @@ mod stale_carry_tests {
         // A job id no record names, and a job id that is no id at all: neither is stale.
         assert!(steps.stale_changes("20261216-100000-abcd").is_none());
         assert!(steps.stale_changes("not-a-job").is_none());
+    }
+
+    /// A driver whose stored login is expired and which counts the agent calls it gets.
+    struct ExpiredLogin {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl athena_agent::AgentDriver for ExpiredLogin {
+        fn info(&self) -> athena_data::records::DriverInfo {
+            athena_data::records::DriverInfo {
+                name: "expired-login-stub".into(),
+                version: "0".into(),
+            }
+        }
+
+        fn invoke(
+            &self,
+            _spec: &athena_agent::AgentInvocation,
+            _sink: &mut dyn athena_agent::UsageSink,
+        ) -> Result<athena_agent::AgentOutput, athena_agent::DriverError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(athena_agent::DriverError::Stopped)
+        }
+
+        fn login_status(&self, _within: Duration) -> athena_agent::claude::LoginStatus {
+            athena_agent::claude::LoginStatus::Expired { remaining_s: -30 }
+        }
+    }
+
+    fn readme_repository() -> (tempfile::TempDir, athena_git::Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = athena_git::Git::at(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Test User"),
+            ("user.email", "noreply@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git.run(["config", key, value]).unwrap();
+        }
+        std::fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-q", "-m", "Start"]).unwrap();
+        (dir, git)
+    }
+
+    #[test]
+    fn login_hold_in_a_read_is_held_and_the_retry_reader_never_runs() {
+        let (_dir, git) = readme_repository();
+        let state = tempfile::tempdir().unwrap();
+        let mut athena = athena_core::test_support::make_athena(
+            &git,
+            state.path(),
+            Vec::new(),
+            Box::new(|_| unreachable!("nothing is read or run")),
+        );
+        let stub = std::sync::Arc::new(ExpiredLogin {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        athena.driver = stub.clone();
+        let steps = RealSteps::live(&athena, &Quiet);
+        let read = steps.read(ReadOf::Retry("20261216-100000-abcd"));
+        assert!(read.held, "an expired login is a hold: {:?}", read.error);
+        assert!(read.job.is_none());
+        let error = read.error.expect("the hold says why");
+        assert!(
+            error.starts_with(athena_core::disk::LOGIN_EXPIRED),
+            "{error}"
+        );
+        assert!(error.contains("re-authenticate"), "{error}");
+        assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn login_hold_is_absent_for_a_valid_login_so_the_retry_goes_on() {
+        let (_dir, git) = readme_repository();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_core::test_support::make_athena(
+            &git,
+            state.path(),
+            Vec::new(),
+            Box::new(|_| unreachable!("nothing is read or run")),
+        );
+        let steps = RealSteps::live(&athena, &Quiet);
+        // The job does not exist, so the retry itself fails; the point is that it is no login hold.
+        let read = steps.read(ReadOf::Retry("20261216-100000-abcd"));
+        assert!(!read.held, "{:?}", read.error);
+        assert!(read.error.is_some());
+    }
+
+    #[test]
+    fn login_hold_is_a_hold_labelled_environment_login_expired() {
+        let expired = athena_core::disk::LoginExpired {
+            remaining_s: -5,
+            within_s: 0,
+        };
+        let error = anyhow::Error::new(expired);
+        assert!(is_login_hold(&error));
+        assert!(!is_login_hold(&anyhow::anyhow!("something else")));
+        let (outcome, fallback) = held_outcome(&format!("{error:#}"));
+        assert_eq!(outcome, "environment: login expired");
+        assert!(fallback.contains("re-authenticate"), "{fallback}");
+    }
+
+    #[test]
+    fn login_hold_leaves_the_other_hold_labels_as_they_were() {
+        assert_eq!(held_outcome("budget short: x").0, "budget short");
+        assert_eq!(
+            held_outcome("environment: build slot wait: no slot").0,
+            "environment: build slot wait"
+        );
+        assert_eq!(
+            held_outcome("environment: low disk: 1 GB").0,
+            "environment: low disk"
+        );
+        assert_eq!(held_outcome("anything else").0, "environment: low disk");
     }
 }
 
