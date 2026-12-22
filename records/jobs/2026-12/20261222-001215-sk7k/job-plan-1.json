@@ -1,0 +1,278 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-001215-sk7k",
+  "round": 1,
+  "at": "2026-12-22T00:19:04.439837991Z",
+  "invocation_seq": 2,
+  "approach": "Root cause: the log's only link to code is the hand-kept `[[governs]]` list (one decision, D08), so `governing_decisions` shows a producer almost no decisions about the files it will change. Fix: derive the link from the log itself. Add `citing_decisions(log, planned)` and a merge function `decisions_for(base_links, log, planned)` to `athena_data::decision_links`. `citing_decisions` reads each `## D<n>` entry, skips an entry that a supersession phrase marks superseded (`parse_supersessions` with kind SupersededBy or Supersedes), and collects the backticked path tokens. A token counts only if it contains `/` and has a known extension, or ends in `/` with at least two segments. A trailing `:line` is stripped, and `docs/decisions.md` and `docs/decision-links.toml` are excluded because nearly every entry cites them. A planned path matches an exact token or lies under a directory-prefix token. `Governing` gains `from_log: bool`. `Athena::governing_decisions` in checks.rs calls the merge with the base commit's list and log. `governing_decisions_section` keeps today's text for `[[governs]]` entries and adds an advisory paragraph for log-derived ones. The paragraph says to search that decision for statements the change reverses, then either append a new decision with `Amends <id>` and a `[[link]]`, or write 'Amends <id> in prose only'. It states plainly that no check refuses the job. The section lists at most 12 log-derived decisions, newest first, and says how many it omitted. The gate (`unreconciled`, `decision_gate`) is not touched, so the change adds no refusal (0% of past accepted readings newly refused). Record the change as D219 in decisions.md (a link D156→D219 in decision-links.toml) and in CHANGELOG.md.",
+  "decisions": [
+    {
+      "choice": "Derive the link from backticked path tokens in the log and show the result as advisory information in the producer brief. Leave the gate unchanged.",
+      "reason": "The cause is a hand-kept list that names one decision. The log already cites paths in backticks (D152 cites `crates/athena-cli/tests/ontology.rs` at decisions.md:4124). The brief builder is the single place a producer's inputs are composed (run/mod.rs:1503). The brief wording is the only enforcement, so it must stay accurate: the new paragraph never says a change 'fails' for a log-derived decision, because the gate does not read the log (decision_links.rs:131-178 reads only `parse_governs`).",
+      "rejected": [
+        {
+          "option": "Make `unreconciled` also read log citations, so a change touching a cited file must link an amending entry.",
+          "why": "A new refusal rule. Information can prevent the failure, and the request prefers it. Cited paths like briefs.rs appear in dozens of entries, so the share of past jobs refused would be large and unmeasured."
+        },
+        {
+          "option": "Backfill `[[governs]]` entries for all decisions.",
+          "why": "Out of scope. It repeats the hand-kept list, which is the cause."
+        },
+        {
+          "option": "A new machine-readable field in the log or a new data file.",
+          "why": "It would be another hand-kept link, with a new record kind and `check_record_file` consequences."
+        }
+      ]
+    },
+    {
+      "choice": "Add `from_log: bool` to `Governing`. Update the two existing struct literals (decision_links.rs:800 and briefs.rs:4085) with `from_log: false`.",
+      "reason": "The brief must word the two kinds differently, since only `[[governs]]` ones are gated. A field keeps one type and one list through the dispatch call path (checks.rs:816-823, mod.rs:1503). Only those two literals build the struct (Grep over `Governing\\b`).",
+      "rejected": [
+        {
+          "option": "A second type and a second argument to `producer_prompt_with_governing`.",
+          "why": "More signature churn for one caller. The existing literals would still need editing for any change."
+        }
+      ]
+    },
+    {
+      "choice": "`citing_decisions` takes the log text and skips an entry that a SupersededBy or Supersedes hit of `parse_supersessions` names as `older`. An Amends hit does not skip it. It reads no toml.",
+      "reason": "Matches criterion 1's 'Entries marked superseded are skipped' using the one existing phrase parser (decision_links.rs:305-353). The signature stays `(log, planned)`. Known limit: an entry with a partial 'Superseded by' note (such as the decisions.md:1909 case, 'for the landing shape') drops out of the brief.",
+      "rejected": [
+        {
+          "option": "Read each link's `status` in decision-links.toml.",
+          "why": "It needs a second input and changes the signature in criterion 1. Many links are listed 'for the user to confirm' (toml header)."
+        }
+      ]
+    },
+    {
+      "choice": "Cap the log-derived part of the section at 12 decisions, newest first, and print 'N more not listed; search docs/decisions.md for the path'. The cap is in `briefs.rs`. `citing_decisions` returns all matches.",
+      "reason": "A file like briefs.rs may be cited by dozens of entries; an unbounded list would crowd the brief. The newest entries are the likeliest to describe current code. The producer's snapshot holds docs/decisions.md (base commit), so it can grep.",
+      "rejected": [
+        {
+          "option": "No cap.",
+          "why": "Brief size grows with the log (about 218 entries today, so the growth is real but unmeasured)."
+        }
+      ]
+    },
+    {
+      "choice": "The merge lives in athena-data (`decisions_for(base_links, log, planned) -> Vec<Governing>`). It is infallible: `governing(..).unwrap_or_default()` followed by the log-derived entries whose id is not already present. `Athena::governing_decisions` becomes a thin call (checks.rs:816-823).",
+      "reason": "It can be unit-tested without git. A list that does not parse must not hide the log-derived decisions. Today an unreadable list gives none and the gate reports it later (checks.rs:813-815), and that stays so for the gate. A decision in both sources is listed once, as the `[[governs]]` entry.",
+      "rejected": [
+        {
+          "option": "Merge inside checks.rs.",
+          "why": "Not testable without a git fixture, and it puts the dedupe rule in the wrong crate."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed `governing_decisions` flow. The change adds no stage and no new exit; each existing exit is listed. (1) Success with matches: the producer prompt gains the section; read next by the producer at mod.rs:1513. (2) No list and no log (a repository without them): both inputs are empty, nothing is added, and the prompt is unchanged (briefs.rs:1712). (3) The list does not parse: `unwrap_or_default` gives no governs entries, log-derived ones still show, and the gate warns at checks.rs:721-725. (4) The log is unreadable: `committed_text` gives an empty string (checks.rs:826-833), so there are no log-derived ones. (5) Fail, error, hold, interrupt: none inside this function, which is pure and called once at mod.rs:1505. The surrounding dispatch exits are unchanged.",
+      "reason": "Required exit tabulation for a changed core flow.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-data/src/decision_links.rs",
+      "action": "modify",
+      "purpose": "Add `from_log` to `Governing`, plus `citing_decisions(log, planned)`, the infallible merge `decisions_for(base_links, log, planned)`, the backtick path-token reader, and unit tests (including one against the real log and the no-refusal test). Update the module doc to say what the function does and that the gate is unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "`governing_decisions` reads the base commit's list and log (`committed_text`) and returns `decisions_for(..)`. Update its doc comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Update the comment at mod.rs:1500-1503. The call itself is unchanged; it already passes the result to `producer_prompt_with_governing`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "`governing_decisions_section` splits gated and log-derived entries, with the advisory paragraph and the 12-entry cap. Add tests, and add `from_log: false` to the existing literal at briefs.rs:4085.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet under [Unreleased] 'Changed' naming the root cause, the fix, its limits, 0% newly refused, and the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D219 only (never edit earlier text, which is pinned by hash): root cause, decision, alternatives, limits, 'Amends D156' with the id, Provenance.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add `[[link]]` older D156, newer D219, status amended, and a header comment line on the log-derived advisory list.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In decision_links.rs add `pub from_log: bool` to `Governing`; set `from_log: false` in `governing()` (line 211) and in the test literal at line 800. Add `citing_decisions(log: &str, planned: &[String]) -> Vec<Governing>`: scan lines, track the current `## D<n>` entry (reuse `entry_heading`), skip entries named as `older` by a SupersededBy or Supersedes hit of `parse_supersessions(log)`, extract odd-indexed backtick segments, strip a trailing `:\\d+(-\\d+)?`, accept path-shaped tokens (contains `/`, and either ends in `/` with at least two segments or has a known extension: rs, md, toml, json, sh, yml, yaml, txt), drop `docs/decisions.md` and `docs/decision-links.toml`, and match each planned path by exact equality or directory prefix (`covers` logic). Each decision once, with its planned paths in planned order, in log order. Add `decisions_for(base_links, log, planned)` returning `governing(..).unwrap_or_default()` followed by the citing entries whose id is not already present. Write the unit tests of demonstrations 1, 2, 4 and 6, including the `include_str!` real-log test for D152 and the no-refusal test.",
+    "In checks.rs change `governing_decisions` (line 816) to call `athena_data::decision_links::decisions_for(&self.committed_text(base, DECISION_LINKS), &self.committed_text(base, DECISION_LOG), planned)` and fix the doc comment. In mod.rs update the comment at lines 1500-1503 to say the list is the gated governs entries plus the decisions that cite the planned files in the log.",
+    "In briefs.rs rewrite `governing_decisions_section`: split `governing` by `from_log`. For the gated ones print the existing paragraph and `- Dn governs ...` lines exactly as today (keeps the old test passing). For the log-derived ones print a second paragraph under the same `GOVERNING_HEADING`. The paragraph says `docs/decisions.md` entries cite these paths, no check refuses the job for them, to search each decision (grep the path in docs/decisions.md) for statements the change reverses, and then either append a new decision that says `Amends <id>` with a `[[link]]` in docs/decision-links.toml whose `older` is that id and `newer` is the new entry, or write 'Amends <id> in prose only' in the new entry. List `- Dn cites ...` for at most 12 (a `const`), newest first by id, and say how many are not listed. Return an empty string when both lists are empty. Add the tests of demonstrations 3 and 5, and add `from_log: false` to the literal at line 4085.",
+    "Run `cargo fmt --all`, then `cargo test -p athena-data decision_links`, `cargo test -p athena-context governing`, `cargo test -p athena-core --lib governed` and `cargo test -p athena-cli decisions` and fix failures.",
+    "Append D219 to docs/decisions.md (id after D218, Status, Case with the six introspections and jobs from the request, Root cause, Decision, Limits, Alternatives, Reversal cost with '0% newly refused', Provenance; include 'Amends D156' with its id and avoid any other supersession wording). Add the `[[link]]` D156 → D219 `amended` and a header comment to decision-links.toml (no 'line number' or '(line ' text). Add the CHANGELOG bullet. Run `cargo test -p athena-cli --test backtest`, `cargo test -p athena-cli decisions`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`."
+  ],
+  "risks": [
+    {
+      "risk": "A heavily cited file such as briefs.rs matches many entries, so the section is long and noisy.",
+      "mitigation": "The cap is 12 newest entries with an omitted count. Excluded: the two docs files, bare names without `/`, and directory tokens under two segments. The brief says 'advisory'. Brief size is not measured."
+    },
+    {
+      "risk": "The reading's help-text case (stale 'at most 8') is not found unless a decision cites the file.",
+      "mitigation": "A limit stated in D219 and the changelog: only decisions that name the file are found. The 'w5h7' help-text case is covered only where an entry names the file. Not claimed to fix the class entirely."
+    },
+    {
+      "risk": "D219 text itself accidentally creates a supersession hit with no link, or a link no phrase names.",
+      "mitigation": "Lower-case phrase handling is reused from `parse_supersessions`. D219 must avoid stray 'amends'/'supersedes' wording. The tests at decisions.rs:589 and tests/backtest.rs:141 catch it, and the producer runs them."
+    },
+    {
+      "risk": "An entry marked 'Superseded by' for one clause is dropped though other clauses still stand.",
+      "mitigation": "An entry superseded only in part is skipped; a limit written in D219. The `[[governs]]` entries are unaffected by that rule."
+    },
+    {
+      "risk": "Backtick tokens that look like paths but are not files (a glob or a placeholder) give false matches.",
+      "mitigation": "The extractor splits on backticks and requires path shape and extension. Tokens like `a/b` with spaces, `*` or `<` are skipped. Tests cover a prefix, a sibling and a `:123` suffix."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`governing` call and `Governing` struct (new field `from_log`)",
+      "dependent": "crates/athena-core/src/run/checks.rs:816 `Athena::governing_decisions`, the only caller of `governing` (mod.rs:1505, in dispatch)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib governed (the_producer_prompt_names_the_decisions_governing_the_planned_files, run/tests.rs:5001) and the new decision_links and briefs tests",
+      "reason": null
+    },
+    {
+      "name": "The governing-decisions section text and its input type",
+      "dependent": "crates/athena-context/src/briefs.rs:1683-1716 `governing_decisions_section`, `producer_prompt_with_governing`, and their tests at briefs.rs:4082-4115",
+      "kind": "code",
+      "test": "cargo test -p athena-context governing; the governs-only wording is kept verbatim, so the existing test (briefs.rs:4083) passes after adding `from_log: false` to its literal",
+      "reason": null
+    },
+    {
+      "name": "The gate over `[[governs]]`",
+      "dependent": "crates/athena-core/src/run/checks.rs:80-115 `decision_gate` (calls `unreconciled`, `link_problems`, `new_hits`, `citation_notes`), reached from `unreconciled_decisions` (checks.rs:697) and `unreconciled_in_snapshot` (checks.rs:734)",
+      "kind": "code",
+      "test": "cargo test -p athena-data decision_links (new no-refusal test) and cargo test -p athena-core --lib governed",
+      "reason": "It reads only `parse_governs` and the link pairs. `citing_decisions` and `decisions_for` are new, separate functions that the gate never calls, so gate outcomes cannot change."
+    },
+    {
+      "name": "docs/decisions.md and docs/decision-links.toml, which gain D219 and one link",
+      "dependent": "crates/athena-cli/src/decisions.rs tests (the pinned prefix check at line 250, the real list and log link checks at 485-620)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli decisions; cargo test -p athena-cli --test backtest. D219 is appended after the pinned prefix, ids ascend from D218, and it carries a Provenance bullet. The new link's pair is named by the 'Amends D156' phrase, so hit pairs and link pairs stay equal.",
+      "reason": null
+    },
+    {
+      "name": "Decision-entry shape rule",
+      "dependent": "crates/athena-core/src/mirrors.rs `decision_log_problems` (line 354) and the `decision entries` mirror rule, run at the producer step",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --lib mirrors (the registry rules test at mirrors.rs:2020); D219 has a heading `## D219 · ...`, a Provenance bullet and an ascending id",
+      "reason": null
+    },
+    {
+      "name": "Reading and refusal rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs (parser, reading-check and delivery cases)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The change adds no reading rule, refusal or input-form matcher over requests. The path-token reader scans the decision log text, not request text, and the corpus holds no case on governing decisions (the only matches for `governing`, `decision_links` and `citing` are unrelated request-citing cases, 2277 and 4019). The corpus is therefore not extended and not a demonstration."
+    },
+    {
+      "name": "Prompt-set token budgets",
+      "dependent": "docs/system-facts.md budget lines and crates/athena-cli/tests/budgets.rs",
+      "kind": "rule",
+      "test": null,
+      "reason": "The producer's always-loaded set is prompt files under crates/*/prompts, which this change does not edit. The new section is composed in code at dispatch time and sits outside the sets (system facts, 'Prompt sets and budgets')."
+    },
+    {
+      "name": "Config keys and records",
+      "dependent": "athena.toml, defaults.toml, workflows, records/ and `AnyRecord`/`check_record_file`",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No config key, record kind or stored brief changes: the section is added to the prompt only, after the stored brief and its hash are committed (mod.rs:1500-1503)."
+    },
+    {
+      "name": "`parse_supersessions`, `parse_governs`, `headings`, `governing` (reused, unchanged)",
+      "dependent": "crates/athena-cli/src/backtest.rs and crates/athena-cli/src/decisions.rs callers of `parse_supersessions` and `parse_governs`",
+      "kind": "code",
+      "test": null,
+      "reason": "`citing_decisions` only calls `parse_supersessions` and does not change it or its output shape."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Unit tests in decision_links.rs `mod tests` call `citing_decisions(log, planned)` on a small log. They cover: an exact file, a path under a directory-prefix token, no match on a sibling directory, a `:123` suffix stripped, a token with no `/` or no known extension ignored, `docs/decisions.md` excluded, an entry marked 'Superseded by D90' skipped while an entry that 'Amends D90' stays, one id once with its planned paths in the order given, and an empty result for no match or an empty log.",
+      "command": "cargo test -p athena-data decision_links",
+      "observes": "The returned `Governing` values with `from_log: true`, and nothing for the skipped or non-matching cases.",
+      "fails_without": "Without `citing_decisions` the new tests do not compile and fail. A version that ignored the supersession phrase would return the superseded entry's id, and the assertion on the superseded fixture entry would fail.",
+      "seam": "Production entry point: `athena_data::decision_links::citing_decisions`, a pure function on strings. No fake or fixture is needed beyond log text literals in the test module. The seam is added by plan step 1."
+    },
+    {
+      "criterion": 2,
+      "method": "Unit tests call `decisions_for(LIST, log, planned)`. They show a decision that is both in `[[governs]]` and cited in the log appears once, the governs ones come first, a decision cited only in the log is added with `from_log: true`, and a list that does not parse still returns the log-derived ones. The existing athena-core run test `the_producer_prompt_names_the_decisions_governing_the_planned_files` (run/tests.rs:5001) stays green. Its repository's log (run/tests.rs:4401) cites no path, so D12 is still absent. A new test in decision_links.rs reads the real `docs/decisions.md` through `include_str!(\"../../../docs/decisions.md\")` and asserts that `crates/athena-cli/tests/ontology.rs` yields D152.",
+      "command": "cargo test -p athena-data decision_links && cargo test -p athena-core --lib governed",
+      "observes": "The merged list, and the athena-core test's producer prompt.",
+      "fails_without": "Without the merge, `decisions_for` would not exist and the log-derived decision would be absent from the list. In the athena-core run, `governing_decisions` would no longer list the cited decision.",
+      "seam": "Production entry points: `decisions_for`, `Athena::governing_decisions` and dispatch (mod.rs:1503-1509). The fake is the existing governed_repo test repository (run/tests.rs:4405) and the editing script, injected through `athena_with` as today. It exists. `decisions_for` is added by plan step 1."
+    },
+    {
+      "criterion": 3,
+      "method": "Tests in briefs.rs call `governing_decisions_section` and `producer_prompt_with_governing`. The log-derived case names the id and the path, says to search the decision for statements the change reverses, mentions both 'Amends <id> in prose only' and appending a new decision with a `[[link]]`, and does not say the change fails for it. A mixed case keeps the existing gated wording for the `[[governs]]` entry. An over-cap case lists 12 and says how many are not listed. `governing_decisions_add_nothing_when_no_planned_file_is_governed` (briefs.rs:4112) still holds.",
+      "command": "cargo test -p athena-context governing",
+      "observes": "Text of the section and the prompt.",
+      "fails_without": "If the section ignored `from_log`, the log-derived test would miss the advisory wording and the search instruction. If the section were non-empty with no input, the empty-section test would fail.",
+      "seam": "Production entry points: `athena_context::briefs::governing_decisions_section` and `producer_prompt_with_governing` (briefs.rs:1683, 1708). The input is a `Governing` literal, the same way the existing test builds it (briefs.rs:4085). It exists; the wording is added by plan step 3."
+    },
+    {
+      "criterion": 4,
+      "method": "Test `a_decision_citing_a_planned_file_in_the_log_is_found_without_a_governs_entry`. The log is small: D08 with no paths, D152 citing `crates/athena-cli/tests/ontology.rs`, and an unrelated D20. The list is governs-only for D08. Planned is the ontology file. It asserts `governing(list, planned)` is empty and `citing_decisions(log, planned)` is [D152 with that path, from_log true]. A second assertion plans an unrelated file and gets an empty list. The real-log test of criterion 2 covers the same cause on the actual log, not only this fixture.",
+      "command": "cargo test -p athena-data decision_links",
+      "observes": "D152 returned for the ontology file, nothing for the unrelated one.",
+      "fails_without": "With `citing_decisions` removed or never matching the cited path, the test finds no D152 and fails. The test uses a base list in which D08 is the only `[[governs]]` entry, so `governing` alone also returns nothing for the ontology file. That proves the log-derived path is the one that finds it.",
+      "seam": "Production entry points: `citing_decisions` and `governing`. The fixture is string literals. The seam is added by plan step 1."
+    },
+    {
+      "criterion": 5,
+      "method": "Test A builds a log string in which D152 cites a path and no list lists it. It calls `athena_data::decision_links::citing_decisions(log, [planned file])` and then `producer_prompt_with_governing(\"PROMPT\", &found)`, and asserts the prompt contains `GOVERNING_HEADING`, `D152` and the path. Test B plans an unrelated file, gets an empty list, and asserts the prompt equals `PROMPT` exactly. Athena-context depends on athena-data (system facts, Crate reach), so both calls are reachable.",
+      "command": "cargo test -p athena-context governing",
+      "observes": "The producer prompt text, with and without the section.",
+      "fails_without": "If the brief did not carry log-derived decisions, the first test's prompt would lack the decision id and fail. If an unrelated file produced a section, the second test would fail.",
+      "seam": "Production entry points: `citing_decisions` (athena-data) and `producer_prompt_with_governing` (athena-context). The fixture is a log text literal passed directly. Nothing is injected or doubled. Both functions exist after plan steps 1 and 3."
+    },
+    {
+      "criterion": 6,
+      "method": "A new test `a_decision_cited_only_in_the_log_is_never_unreconciled` calls `unreconciled(LIST, LIST, log_citing_the_path, log_citing_the_path, [that path])` and asserts the result is empty, so the gate adds no refusal. The existing `unreconciled`, `governing` and `link_problems` tests in decision_links.rs and the `governed_*` tests in athena-core/src/run/tests.rs (4398-5100) pass unchanged. Expected share of past accepted readings and jobs newly refused: 0%. The log-derived list is never read by `decision_gate` (checks.rs:80, 104-115).",
+      "command": "cargo test -p athena-data decision_links && cargo test -p athena-core --lib governed",
+      "observes": "The `unreconciled` output is empty for a path that is log-cited only. The earlier governed tests still pass.",
+      "fails_without": "If `unreconciled` were changed to read log citations, the new no-refusal test would report a decision for a log-cited, unlisted path. The athena-core governed tests would then change their outcomes.",
+      "seam": "Production entry points: `unreconciled`, and the dispatch path through `decision_gate` in the athena-core tests via the existing governed_repo fixture. Both exist today."
+    },
+    {
+      "criterion": 7,
+      "method": "Add a CHANGELOG bullet under `[Unreleased]`, `### Changed`. It names the root cause (a hand-kept `[[governs]]` list, so the producer brief lists almost no decisions about the planned files), the fix, its limits, '0% newly refused', the six jobs/introspections, and the tests. Append D219 to docs/decisions.md (id one above D218, Provenance bullet, 'Amends D156' with the id) and add the matching `[[link]]` D156→D219 `amended` in decision-links.toml, keys `older`, `newer`, `status` only. The new toml comment text must avoid the phrases 'line number' and '(line ' (decisions.rs:565).",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "fmt, clippy and the full test run are green. The CHANGELOG diff shows the root-cause sentence.",
+      "fails_without": "If CHANGELOG.md has no entry, the verifier's content check finds no root cause. If D219 or its link is malformed, `the_decision_log_is_well_formed_and_only_appended_to` (athena-cli decisions.rs:250), `the_real_list_and_log_leave_no_link_unresolved` and the backtest hit-pairs equality (athena-cli/tests/backtest.rs:141) fail.",
+      "seam": "Production entry points: `cargo fmt`, `cargo clippy` and `cargo test` as Athena's recorded checks. The fixtures are the real docs files. They exist today and the entries are added by plan step 5."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "7e4152b3c18d0b3fe019e2f6931a4764815932f367e0c99472b54d020b8b99b8"
+}
