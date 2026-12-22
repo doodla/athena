@@ -478,6 +478,217 @@ mod tests {
         }
     }
 
+    /// Words the steward prompt (`crates/athena-data/src/roles.rs`) tells it to keep out of a brief, as Athena's
+    /// own terms for its internals: the owner does not know them.
+    const JARGON: &[&str] = &[
+        "rung",
+        "ladder",
+        "work item",
+        "work-item",
+        "records branch",
+        "json",
+        "schema",
+    ];
+
+    /// How long one card may take to render.
+    const RENDER_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Runs `work` on its own thread and waits at most `limit`; a render that does not finish is an `Err`.
+    fn within_limit<F>(limit: std::time::Duration, work: F) -> Result<String, String>
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(result) => result,
+            Err(_) => Err(format!("the card did not finish in {limit:?}")),
+        }
+    }
+
+    /// Every fault in the questions of the cards: one `"title": reason` line per fault. Each entry is a title
+    /// and its question, or the reason the card could not be made.
+    fn card_faults(cards: &[(String, Result<String, String>)]) -> Vec<String> {
+        let mut faults = Vec::new();
+        for (title, question) in cards {
+            let question = match question {
+                Ok(q) => q,
+                Err(why) => {
+                    faults.push(format!("{title:?}: {why}"));
+                    continue;
+                }
+            };
+            if question.trim().is_empty() {
+                faults.push(format!("{title:?}: the question is empty"));
+                continue;
+            }
+            if !question.trim_end().ends_with('?') {
+                faults.push(format!("{title:?}: the question does not end with '?'"));
+            }
+            let lower = question.to_lowercase();
+            for word in JARGON.iter().filter(|w| lower.contains(**w)) {
+                faults.push(format!("{title:?}: the question uses the jargon {word:?}"));
+            }
+            for (other, other_question) in cards {
+                if let Ok(q) = other_question
+                    && other != title
+                    && q.trim() == question.trim()
+                {
+                    faults.push(format!(
+                        "{title:?}: the question is identical to that of {other:?}"
+                    ));
+                }
+            }
+        }
+        faults
+    }
+
+    fn assert_no_faults(cards: &[(String, Result<String, String>)]) {
+        let faults = card_faults(cards);
+        assert!(
+            faults.is_empty(),
+            "{} card(s) fail:\n{}",
+            faults.len(),
+            faults.join("\n")
+        );
+    }
+
+    /// The question on the card of `found`, rendered under the time limit.
+    fn question_on_card(
+        found: &Found,
+        tip: &str,
+        roles: &[RoleDefinition],
+    ) -> Result<String, String> {
+        let (item, path, tip, roles) = (
+            found.item.clone(),
+            found.path.clone(),
+            tip.to_string(),
+            roles.to_vec(),
+        );
+        within_limit(RENDER_LIMIT, move || {
+            let brief = Brief::new(&item, &path, &tip, &roles).map_err(|e| e.to_string())?;
+            let html = brief.html();
+            let question = brief.owner.as_ref().map(|o| o.question.clone());
+            match question {
+                Some(q) if html.contains(&escape(&q)) => Ok(q),
+                Some(q) if q.is_empty() => Ok(q),
+                Some(_) => Err("the card does not show its question".to_string()),
+                None => Ok(String::new()),
+            }
+        })
+    }
+
+    #[test]
+    fn every_real_proposal_card_has_a_plain_distinct_question() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let snapshot = match locate(root) {
+            Records::Read(snapshot) => snapshot,
+            Records::Missing(why) => {
+                // A checkout without the records branch (a job snapshot) has no
+                // real titles to judge. Say so loudly; set REQUIRE_REAL_PROPOSALS
+                // to make that a failure where the branch is meant to be there.
+                assert!(
+                    std::env::var_os("REQUIRE_REAL_PROPOSALS").is_none(),
+                    "the real proposals could not be read, so no card was judged (fetch the records branch): {why}"
+                );
+                eprintln!("NOT JUDGED: no real proposals to render a card for: {why}");
+                return;
+            }
+        };
+        let cards: Vec<(String, Result<String, String>)> = snapshot
+            .proposals
+            .iter()
+            .filter(|f| needs_owner(&f.item))
+            .map(|f| {
+                (
+                    f.item.title.clone(),
+                    question_on_card(f, &snapshot.tip, &snapshot.roles),
+                )
+            })
+            .collect();
+        assert!(
+            !cards.is_empty(),
+            "the records branch holds no open proposal for the owner, so no card was judged"
+        );
+        assert_no_faults(&cards);
+    }
+
+    fn ok(title: &str, question: &str) -> (String, Result<String, String>) {
+        (title.to_string(), Ok(question.to_string()))
+    }
+
+    #[test]
+    fn good_questions_have_no_fault() {
+        let cards = [
+            ok("One", "Should the steward retry a check?"),
+            ok("Two", "Do you want a weekly review?"),
+        ];
+        assert!(card_faults(&cards).is_empty());
+        assert_no_faults(&cards);
+    }
+
+    #[test]
+    fn an_empty_question_is_named() {
+        let faults = card_faults(&[ok("Empty one", "  ")]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(faults[0].contains("Empty one") && faults[0].contains("empty"));
+    }
+
+    #[test]
+    fn a_question_without_a_question_mark_is_named() {
+        let faults = card_faults(&[ok("No mark", "Retry the check.")]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(faults[0].contains("No mark") && faults[0].contains("'?'"));
+    }
+
+    #[test]
+    fn a_jargon_token_is_named() {
+        let faults = card_faults(&[ok("Jargon one", "Should it raise the Rung of a work item?")]);
+        assert!(
+            faults.iter().all(|f| f.contains("Jargon one")),
+            "{faults:?}"
+        );
+        assert!(faults.iter().any(|f| f.contains("\"rung\"")), "{faults:?}");
+    }
+
+    #[test]
+    fn the_same_question_under_two_titles_names_both() {
+        let faults = card_faults(&[
+            ok("First title", "Should it change?"),
+            ok("Second title", "Should it change?"),
+            ok("Third title", "Should it stay?"),
+        ]);
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        assert!(faults.iter().any(|f| f.starts_with("\"First title\"")));
+        assert!(faults.iter().any(|f| f.starts_with("\"Second title\"")));
+        assert!(!faults.iter().any(|f| f.contains("Third title\":")));
+    }
+
+    #[test]
+    fn a_render_that_never_finishes_is_a_failing_title() {
+        let hung = within_limit(std::time::Duration::from_millis(50), || {
+            std::thread::park();
+            Ok("Never?".to_string())
+        });
+        assert!(hung.is_err());
+        let faults = card_faults(&[("Hangs".to_string(), hung)]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(faults[0].contains("Hangs") && faults[0].contains("did not finish"));
+        let done = within_limit(
+            std::time::Duration::from_secs(5),
+            || Ok("Fine?".to_string()),
+        );
+        assert_eq!(done.unwrap(), "Fine?");
+    }
+
+    #[test]
+    #[should_panic(expected = "Bad title")]
+    fn the_final_assertion_panics_with_the_failing_title() {
+        assert_no_faults(&[ok("Bad title", "no mark")]);
+    }
+
     #[test]
     fn a_steward_brief_is_shown_before_any_path_and_the_paths_are_collapsed() {
         let roles = [role("steward", Ladder::DefaultsConventions)];
