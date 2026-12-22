@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-080628-pyjp",
+  "round": 1,
+  "at": "2026-12-22T08:13:50.655206906Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-agent/src/lib.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-agent/src/lib.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/close.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/close.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Soundness: the probe treats the OAuth access-token expiry (`claudeAiOauth.expiresAt`) as the login expiry. That token refreshes itself, so the gate will hold jobs that would have run, and the hold can feed itself.",
+      "evidence": "claude.rs:498-500 (read) says 'The login usually refreshes by itself within minutes'. The plan's own open question names this risk, yet step 1 still sets Expired when `expires_at_ms - now_ms <= within_ms`, with within = producer_deadline_s. Every agent stage after dispatch is gated, so in a drain whose items are all held no Claude Code call runs that could refresh the token. Nothing clears the hold until a person runs Claude Code by hand, and every job is held for as long as the access token sits within one stage deadline of its expiry. Fix: Report Expired only when the login cannot recover by itself. For example: the access token is past expiry AND there is no refresh token. Or use a cheap authenticated call, which refreshes the token as a side effect. Report Valid whenever a refresh token is present. Add unit tests for 'expired access token with refresh token gives Valid' and 'expired with no refresh token gives Expired'. State the rule in D220.",
+      "location": "Plan Approach (1), Decision 2/4, Step 1; Open question 2",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The reader stage is not gated. A job held at the planner, producer or verifier gate is resumed through `retry` → `ask` → the reader, so on the next drain pass a still-expired login runs the reader into a 401 and a reader failure instead of a hold.",
+      "evidence": "drain.rs:5728 (read): `ReadOf::Retry(job) => self.athena.retry(job, self.ui)`. reading.rs:1361-1363: `retry` calls `self.ask`, and `first_reading` (reading.rs:1283-1315) calls `read_seeded`, an agent call, with no probe. Queued items are read inside `go` via `read_queued` (mod.rs:495). drain.rs:2049-2057 counts 'a retry whose reader failed'. The reading asks for the probe 'before each agent stage'. The drain's Read hold site at drain.rs:5762-5764 (`held: error.downcast_ref::<BudgetShort>()`) is a second hold classification that the dependents list leaves out. The plan lists only 5859. Fix: Call the login gate in `first_reading` before `read_seeded`, returning a `LoginExpired` hold with nothing committed. Add `LoginExpired` to the `Read.held` classification at drain.rs:5762. Add a test: a login-held Dispatched job retried while the login is still expired is held again, and the reader count does not grow. If reading.rs is ruled out of scope, say so as a stated limit and get the user's agreement, because the resume path depends on it.",
+      "location": "Plan Approach (4), Decision 5, exit tables (PLANNER/PRODUCER/VERIFIER 'next reader'), Dependents",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Criterion 3's 'fails without' claim is inaccurate. If the dispatch gate is removed, the producer gate still holds, because the stub keeps answering Expired, so the producer counter stays 0.",
+      "evidence": "Step 7: `login_status` returns `answers[min(i, len-1)]`. With answers [Expired] every probe is Expired, so with the dispatch gate removed the producer gate (after mod.rs:2009) holds. `go` still returns Err(LoginExpired) and producers stay 0. Only the `JobState::Proposed` assertion would catch the removal. Fix: Correct the claim. Also assert that the stub saw exactly one probe and that the job is still Proposed with no 'Held:' commit, so removing the dispatch gate is caught directly.",
+      "location": "Demonstration for Criterion 3, 'Fails without the behavior'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The dispatch gate always uses the producer deadline, including for a resumed job that only runs the checks and the verifier.",
+      "evidence": "mod.rs:1214-1219: the resume and seed choice comes after the planned gate position at 1183. A resumed job skips the planner and producer (`resume_candidate`, per the plan). It would still be held whenever producer_timeout_s is longer than the time left on the login, even though the verifier deadline fits. Fix: Move the dispatch probe after the resume decision and pass verifier_timeout_s when a resume candidate exists, or document this as a known false hold.",
+      "location": "Step 5(a), Decision 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The trait default picks the real probe by testing the name string `info().name == \"claude-code\"`, which is fragile.",
+      "evidence": "wiring.rs:196-201 (DeferredDriver) and claude.rs:474-476 report 'claude-code'. Any future test double that reports that name, for realism, would silently read the developer's real $HOME credentials in tests. Record fixtures already use that name widely (status.rs:2423, landing.rs:1483). Fix: Override `login_status` on `ClaudeCodeDriver` and delegate from `DeferredDriver` with a one-line method that does not need the driver initialised. Keep the default as Valid. If wiring.rs must stay untouched, document the name dispatch and add a test that the default for a 'claude-code' name is the only path to the file read.",
+      "location": "Decision 1, Step 2",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan is detailed, and its cited sites check out in the snapshot: dispatch_disk_gate at mod.rs:1183, the producer disk gate at mod.rs:2007, replay_stage at mod.rs:2381, the go_job hold match at mod.rs:527, commit_hold at close.rs:216, the hold classification at drain.rs:2109-2126 and 5859, and the marker shapes in disk.rs (no serde defaults, so a third shape is not misread by the existing readers). Two design gaps need revising. First, the probe reads the OAuth access-token expiry, which Claude Code refreshes by itself (claude.rs:498-500 says so). The gate would hold runnable jobs, and since every gated stage stops the CLI from running, the hold can feed itself. Second, the reader is not gated. A job held after dispatch is resumed by the drain through retry → ask → reader (drain.rs:5728, reading.rs:1361), so an expired login turns the hold into a reader 401 and a reader failure. The plan also leaves out the drain's second hold-classification site (drain.rs:5762). Minor points: the claim about what fails without the dispatch gate in criterion 3 is inaccurate, the dispatch gate's deadline is wrong for a resumed job, and the real probe is chosen by name string. Verdict: revise."
+}

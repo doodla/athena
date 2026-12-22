@@ -1,0 +1,298 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261109-200532-sans",
+  "round": 1,
+  "at": "2026-12-22T06:35:17.692368972Z",
+  "invocation_seq": 4,
+  "approach": "Config change plus tests, with no change to policy logic. In athena.toml add `head = [\"*\"], tail = [\"*\"], wc = [\"*\"], grep = [\"*\"]` to the four inline tables that hold producer_commands and verifier_commands: [capabilities.change] (lines 84, 86) and [capabilities.study] (lines 117, 118). I read all four lines. check_bash turns each `|` into a Separator and check_segment looks up each segment's program in policy.commands (policy.rs:597-603). A program other than cargo, git and gh takes the generic branch (policy.rs:615-650). There `*` allows any arguments and every non-dash word goes through confine() (policy.rs:637-647). confine() denies a `~` path (policy.rs:421-425), a path that resolves outside the snapshot (policy.rs:454-458) and a path under `.git`, reads included (policy.rs:459-464). The four filters are not in the `writes` list (policy.rs:628), so they need no write role. A redirect after a filter is still checked by check_redirect (policy.rs:575-577, 944-955). describe_commands renders `head (paths inside your working directory)` (policy.rs:978-979) and allowed_tool_rules yields `Bash(head:*)` (policy.rs:959-969). The 'Commands Bash may run' section follows the config because briefs.rs:767-768 and 1667-1668 only print the lines they are given. Tests go in the policy.rs tests module through two new helpers placed beside the unchanged `policy()` helper. `with_filters` wraps `policy()` and inserts the four filters. `shipped` builds a Policy from the real athena.toml for a capability and role. Add a CHANGELOG Unreleased entry and extend the doc row at docs/design/agent-and-build-slots.md:30. Revision: the one finding (criterion 6 named a command the verifier may not run, because it joined three commands) is answered by giving criterion 6 one plain command, `cargo test --locked`. fmt and clippy are named in the method as two further whole commands run one at a time.",
+  "decisions": [
+    {
+      "choice": "Leave the tests module's `policy()` helper (policy.rs:992-1023) unchanged. Add `with_filters(role, root)` that calls `policy()` and inserts head, tail, wc and grep as [\"*\"], and use it in the new allow tests.",
+      "reason": "The existing test `unclassifiable_commands_are_denied` (policy.rs:1153-1174) asserts that `cargo test | tail -5` (line 1166) is denied under the helper's list, which has no filters. If tail were added to `policy()`, that entry would be allowed and the test would fail, and removing the entry would weaken an existing test, which criterion 6 forbids. The test keeps its meaning: tail is denied where a list omits it. This departs from criterion 2's wording (filters added to policy()). The new tests run in the same tests module on the same Policy type, and the shipped-config test below covers the real lists.",
+      "rejected": [
+        {
+          "option": "Add the four filters to policy(), as the reading suggested",
+          "why": "It makes policy.rs:1166 fail, so that entry would have to be edited or removed, which weakens an existing test."
+        },
+        {
+          "option": "Add the filters to policy() and give the existing test its own filter-free helper",
+          "why": "It edits an existing test's setup for no gain; with_filters gives the same coverage and leaves existing tests untouched."
+        }
+      ]
+    },
+    {
+      "choice": "Add a test that parses the shipped athena.toml with `include_str!(\"../../../athena.toml\")` and `athena_data::Config::parse`, builds a Policy per capability (`change`, `study`) and role through a `shipped` helper, and checks the filters, `sed` absence and the rendered brief lines.",
+      "reason": "The with_filters tests would pass even if athena.toml were unchanged. The shipped-config test fails if any of the four lists lacks a filter or holds sed. It uses the pattern of crates/athena-cap-change/src/lib.rs:141 and :158, and the relative path is the same from crates/athena-agent/src/policy.rs. athena-data is a dependency of athena-agent (crates/athena-agent/Cargo.toml:11). `Config::parse` (config.rs:663) and `capability` (config.rs:878) are public. The lists are `BTreeMap<String, Vec<String>>` (config.rs:441, 443), the same type as `Policy.commands` (policy.rs:40), so they drop straight in.",
+      "rejected": [
+        {
+          "option": "Helper-only tests",
+          "why": "They do not show athena.toml changed."
+        },
+        {
+          "option": "Put the shipped-config checks in cap-change and cap-study",
+          "why": "It needs two tests, and neither crate's tests reach the agent crate's evaluate hook for each capability and role without more wiring."
+        }
+      ]
+    },
+    {
+      "choice": "Do not edit crates/athena-context/src/briefs.rs. Criterion 4 is shown by rendering the real lists with describe_commands in the shipped-config test.",
+      "reason": "The 'Commands Bash may run' section prints the lines it is passed (briefs.rs:767-768, 1667-1668, read in full this round: a heading and `list(...)`). The planner's 'Commands the verifier may run' does the same (briefs/planner.rs:197-200). A search of crates/athena-context/src for the heading, `pipe` and `head, tail` finds no prose that says filters are denied; the only pipe prose is reader.rs:353-354 about demonstrations. Brief tests use literal lists (briefs.rs:4704 holds `- cargo test`) and none reads athena.toml, so no rendered-list test needs updating. The new lines appear when athena.toml changes. briefs.rs is listed as an expected deliverable but is not planned as a file, because nothing in it is wrong.",
+      "rejected": [
+        {
+          "option": "Add prose to the brief naming the filters",
+          "why": "It repeats generated text, can drift from the config and adds nothing the generated list does not carry."
+        }
+      ]
+    },
+    {
+      "choice": "Add no sed. Test that `sed -i`, `sed -n` and `cargo test | sed -i ...` are denied for both roles and both capabilities under the shipped lists.",
+      "reason": "The request excludes sed because `sed -i` writes. With sed absent from policy.commands, check_segment denies it at policy.rs:597-603 before the generic branch. The generic branch has no flag filter that could forbid -i (policy.rs:637-648).",
+      "rejected": [
+        {
+          "option": "Allow sed but forbid -i",
+          "why": "The request says not to add sed, and adding flag logic would change policy logic, which is out of scope."
+        }
+      ]
+    },
+    {
+      "choice": "Accept that a grep or head pattern or count is a path-confined argument. Do not special-case it.",
+      "reason": "The generic branch confines every non-dash word (policy.rs:637-647). A pattern that starts with `/` or `~`, or holds `..` and resolves outside the snapshot, is denied. Ordinary patterns and counts (`foo`, the `5` in `tail -n 5`) resolve under the snapshot and pass, because confine accepts a non-existent path inside root (policy.rs:432-450). A quoted pattern holding `|` is one word, since the tokenizer splits only unquoted `|`. The brief line says `paths inside your working directory`. Changing confinement is out of scope.",
+      "rejected": [
+        {
+          "option": "Special-case the grep pattern in policy.rs",
+          "why": "It changes confinement logic, which is out of scope, for no need in the cases that matter."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 6 is demonstrated by one plain command, `cargo test --locked`. The verifier runs `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` as two further whole commands, one at a time and never joined. This answers finding 1.",
+      "reason": "The finding says a joined command line cannot be checked and is denied. A demonstration `command` therefore holds one simple command from the verifier's list (`cargo test`, `cargo clippy` and `cargo fmt` are on it), and the other two checks are named in the method as their own commands. `cargo test --locked` is the check that can fail on the loosening: the unchanged `unclassifiable_commands_are_denied` (policy.rs:1166) and the cap-change grant test (cap-change lib.rs:175-180) both run in it. The seam is the production `evaluate` (policy.rs:90) called through the existing `bash()` helper (policy.rs:1025) over a real Policy and the `snapshot()` tempdir (policy.rs:1029). No fake replaces the logic under test.",
+      "rejected": [
+        {
+          "option": "Keep the three checks in one command string, or chain them with `then` or `;`",
+          "why": "The verifier cannot check chains or groups, so it denies the command (the round-1 finding)."
+        },
+        {
+          "option": "Cite only `cargo test --locked` and drop fmt and clippy",
+          "why": "fmt and clippy are two of the three checks the criterion names, so they stay as separate commands in the method."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "purpose": "Governance file listed as a deliverable. Append head, tail, wc and grep (each [\"*\"]) to producer_commands and verifier_commands under [capabilities.change] (lines 84, 86) and [capabilities.study] (lines 117, 118). No sed.",
+      "governance": true,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-agent/src/policy.rs",
+      "action": "modify",
+      "purpose": "Tests module only: add the `with_filters` and `shipped` helpers and the new tests (allowed pipes, outside-path denial, verifier redirect denial, sed denial, shipped lists and rendered lines). No change to non-test code. `policy()` and the existing tests stay as they are.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an entry at the top of `### Changed` under `## [Unreleased]` (line 10 onward): the failure, the config-only fix, the limits and the tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "action": "modify",
+      "purpose": "Extend the row at line 30 to say the producer and verifier may also pipe through head, tail, wc and grep with paths confined to the snapshot, and that sed is excluded because `sed -i` writes. Other rows unchanged.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Edit athena.toml: in the four inline tables at lines 84, 86, 117 and 118, append `, head = [\"*\"], tail = [\"*\"], wc = [\"*\"], grep = [\"*\"]` before the closing brace. Do not add sed. Run `cargo test -p athena-cap-change -p athena-cap-study` to show the file still parses and the grant tests hold.",
+    "In the tests module of crates/athena-agent/src/policy.rs leave `policy()` (line 992) and `unclassifiable_commands_are_denied` (line 1153) unchanged. Add `fn with_filters(role: Role, root: &Path) -> Policy`, which calls `policy(role, root)` and inserts head, tail, wc and grep with vec![\"*\".into()]. Add `fn shipped(capability: &str, producer: bool, root: &Path) -> Policy`, which parses `include_str!(\"../../../athena.toml\")` with `athena_data::Config::parse`, takes `config.capability(capability).unwrap()`, uses producer_commands or verifier_commands, and sets role (Role::Producer or Role::Verifier) and `writes` (true only for the producer) to match, with `evidence: None`.",
+    "Add the tests. `read_only_filters_are_allowed_after_a_pipe_for_both_roles`: for both roles under with_filters, `cargo test | tail -n 5`, `cargo test 2>&1 | head -20`, `cargo test | wc -l`, `git log --oneline | grep fix` and `grep -rn foo src` give NoObjection. `read_only_filters_on_a_path_outside_the_snapshot_are_denied`: `grep foo /etc/passwd`, `grep -r foo ..`, `tail -n 3 /etc/hostname`, `head ~/x`, `cargo test | grep foo /etc/passwd` and `grep foo .git/config` give Deny, with a message holding `resolves outside your working directory`, `paths outside your working directory are not available` or `git directory`. `read_only_filters_cannot_redirect_output_for_the_verifier`: `grep foo src > out` is denied to the verifier. `sed_stays_denied_for_both_roles_and_both_capabilities`: loop `change` and `study`, producer and verifier, over `sed -i s/a/b/ src/lib.rs`, `sed -n 1p src/lib.rs` and `cargo test | sed -i x src/lib.rs`, each Deny. `shipped_lists_allow_read_only_filters_and_no_sed`: for the same loop, assert each of the four filters is [\"*\"] and `sed` is absent in the parsed lists, that the pipe commands above are NoObjection under `shipped`, that `grep foo /etc/passwd` is Deny, that `describe_commands` of the list holds `head (paths inside your working directory)`, `tail (...)`, `wc (...)` and `grep (...)`, and that `allowed_tool_rules` holds `Bash(tail:*)`.",
+    "Edit docs/design/agent-and-build-slots.md line 30 (first cell of the 'Agents may run' row): add that the producer and verifier may also pipe through the read-only filters head, tail, wc and grep with paths confined to the snapshot, and that sed is not allowed because `sed -i` writes. Do not touch other rows.",
+    "Add an entry at the top of `### Changed` under `## [Unreleased]` in CHANGELOG.md. Root cause: producers and verifiers pipe output to head, tail or grep, which were not on their lists, so the calls were denied in most jobs of 2026-11-08 and 2026-11-09. Fix: config only, four filters in four lists. Limits: patterns and counts are path-confined arguments, sed is excluded because `sed -i` writes, and confinement is unchanged. No refusal rule is added, so 0% of past accepted readings are newly refused. Tests: `cargo test -p athena-agent read_only_filters` and `cargo test -p athena-agent shipped_lists_allow_read_only_filters_and_no_sed`.",
+    "Run `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, each as its own whole command, one at a time. Fix any failure in the new tests and do not edit any existing assertion. `cargo test -p athena-core --test refusal_corpus` is not a demonstration here, because no refusal or matching rule is added or changed."
+  ],
+  "risks": [
+    {
+      "risk": "A grep or head argument that is not a path (the pattern, or a count such as the `5` in `tail -n 5`) goes through confine() (policy.rs:637-647). A pattern that starts with `/` or `~`, or is `..`, resolves outside the snapshot and is denied.",
+      "mitigation": "Ordinary patterns and counts are relative names that resolve under the snapshot (policy.rs:426-450). The tests cover `tail -n 5`, `grep -rn foo src` (allowed) and `grep -r foo ..` (denied). The brief line says `paths inside your working directory`. Changing this alters confinement logic, which is out of scope, and the denial is conservative."
+    },
+    {
+      "risk": "grep -f FILE reads patterns from a file and grep -r walks directories, so a filter could read outside the snapshot or in `.git`.",
+      "mitigation": "The value of -f is a non-dash word, so it is confined, and a file outside the snapshot is denied (tested with `grep -r foo ..` and `grep foo /etc/passwd`). Symlinks resolve through canonicalize before the root check (policy.rs:447-454). confine denies a named path under `.git` for reads too (policy.rs:459-464), and the new test includes `grep foo .git/config`. A `grep -r foo .` still walks `.git` inside the snapshot, as `ls -R` already can. That repository is the producer's own one-commit copy with no records or history (system facts, Producer snapshot)."
+    },
+    {
+      "risk": "A filter used with a redirect could write (`grep foo src > out`).",
+      "mitigation": "Redirects are checked by check_redirect for every segment (policy.rs:575-577, 944-955) whatever the program. A verifier, which does not write, is denied (policy.rs:950-953), and the producer is confined to the snapshot. The new test `read_only_filters_cannot_redirect_output_for_the_verifier` asserts the denial."
+    },
+    {
+      "risk": "The shipped-config test reads athena.toml at compile time with a relative `include_str!` path, so a moved athena.toml breaks the build of the agent crate's tests.",
+      "mitigation": "crates/athena-cap-change/src/lib.rs:141 and :158 already use the same path form, and `../../../athena.toml` resolves from crates/athena-agent/src/ to the repository root. The file is a required governance file."
+    },
+    {
+      "risk": "A future edit adds `sed` or a writing program to a list.",
+      "mitigation": "The shipped-config tests fail on a `sed` entry in any of the four lists, and the cap-change test fails on a writing program in a verifier list (lib.rs:175-180)."
+    },
+    {
+      "risk": "The criterion 6 demonstration names only `cargo test --locked` as its command, so fmt and clippy rest on the verifier running them as their own commands.",
+      "mitigation": "The method names both as whole commands to run one at a time. They are also two of the three checks Athena runs on the result (fmt, clippy, test), so a failure there blocks the job anyway."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "producer_commands and verifier_commands of capabilities.change",
+      "dependent": "crates/athena-cap-change/src/lib.rs:157-182 (test grants_come_from_the_configuration)",
+      "kind": "code",
+      "test": "cargo test -p athena-cap-change grants_come_from_the_configuration. It compares grant commands to the parsed section (lines 171, 174) and asserts the verifier list has none of rm, mv, chmod, cp, touch, mkdir (lines 175-180). head, tail, wc and grep are not in that list, so it passes.",
+      "reason": null
+    },
+    {
+      "name": "producer_commands and verifier_commands of capabilities.study",
+      "dependent": "crates/athena-cap-study/src/lib.rs:70, 81, 208-215",
+      "kind": "code",
+      "test": "cargo test -p athena-cap-study. The tests assert equality with the parsed section and a non-empty list, so they hold. The new shipped-config test also covers the study lists.",
+      "reason": null
+    },
+    {
+      "name": "commands table schema in athena.toml",
+      "dependent": "crates/athena-data/src/config.rs:439-443 (CapabilityConfig, BTreeMap<String, Vec<String>>)",
+      "kind": "code",
+      "test": null,
+      "reason": "The new entries use the existing shape (program to [\"*\"]), the same as `ls` in the same tables, so parsing is unchanged. The key set of athena.toml is unchanged. The new shipped-config test runs Config::parse on the file."
+    },
+    {
+      "name": "brief 'Commands Bash may run' section and the planner's 'Commands the verifier may run' list",
+      "dependent": "describe_commands callers: crates/athena-core/src/run/mod.rs:1306, run/verification.rs:83, run/planning.rs:494-525, reading.rs:680; crates/athena-context/src/briefs.rs:767-768, 1667-1668; briefs/planner.rs:197-200",
+      "kind": "code",
+      "test": null,
+      "reason": "These callers pass the config grant through describe_commands and hold no hard-coded list, so the new lines appear on their own. Brief tests use literal strings (briefs.rs:4704 and the other literal lists) and do not read athena.toml, so none asserts the old list."
+    },
+    {
+      "name": "Bash allow rules passed to the agent CLI",
+      "dependent": "crates/athena-core/src/reading.rs:460 (agent_spec) using policy.rs:959-971 (allowed_tool_rules)",
+      "kind": "code",
+      "test": "cargo test -p athena-agent permission_rules_follow_the_lists (policy.rs:1616) shows a `*` entry gives `Bash(program:*)`. The shipped-config test also asserts `Bash(tail:*)` is among the rules for the real lists. The hook still runs check_bash first and denies outside paths.",
+      "reason": null
+    },
+    {
+      "name": "hook decision for Bash",
+      "dependent": "crates/athena-cli/src/hooks.rs:67 (pre_tool_use calls evaluate)",
+      "kind": "code",
+      "test": "The new policy tests call `evaluate`, the same function the hook calls. cargo test -p athena-agent policy.",
+      "reason": null
+    },
+    {
+      "name": "denial of tail under a list without filters",
+      "dependent": "crates/athena-agent/src/policy.rs:1153-1174 (unclassifiable_commands_are_denied, entry `cargo test | tail -5` at line 1166)",
+      "kind": "code",
+      "test": "The same test, unchanged, still passes because `policy()` is unchanged. cargo test -p athena-agent unclassifiable_commands_are_denied.",
+      "reason": null
+    },
+    {
+      "name": "tests module helpers policy(), bash(), snapshot()",
+      "dependent": "crates/athena-agent/src/policy.rs:1025-1035 and the other tests that use `policy()` (listed_git_and_cargo_commands_are_allowed, escapes_to_the_users_repository_are_denied, live_tests_are_denied_to_every_role)",
+      "kind": "code",
+      "test": null,
+      "reason": "Not changed. The new helpers only wrap them, so every existing test sees the same lists as before."
+    },
+    {
+      "name": "demonstration rule for chained and piped commands",
+      "dependent": "crates/athena-context/src/briefs/reader.rs:353-354 and briefs.rs:5762 (the verifier sees a chained or piped command only as each whole simple command)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Not changed, and no refusal or matching rule is added or changed, so no refusal_corpus case applies. A demonstration of `cargo test | tail` is read as two simple commands, and the filters are now on the verifier's list. The test at briefs.rs:5762 checks only prompt text."
+    },
+    {
+      "name": "tests that mention a piped tail",
+      "dependent": "crates/athena-core/src/verify.rs:3204-3208 (passes_when_ran with `| tail -n 30`)",
+      "kind": "code",
+      "test": null,
+      "reason": "They test pure command-string matching in verify.rs and read neither athena.toml nor the policy."
+    },
+    {
+      "name": "documented agent command list",
+      "dependent": "docs/design/agent-and-build-slots.md:30 (row 'Agents may run cargo build ...')",
+      "kind": "rule",
+      "test": null,
+      "reason": "The row names cargo only. Step 4 adds the filters and the sed exclusion so the doc stays true. No test reads it."
+    },
+    {
+      "name": "athena.toml content",
+      "dependent": "xtask/tests/policy.rs boundary_words scan and the `[personal_data]` allow-list in athena.toml",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The added tokens head, tail, wc and grep are not banned words and hold no email-like text. The key set is unchanged, so no config schema test is affected."
+    },
+    {
+      "name": "prompt set budgets",
+      "dependent": "docs/system-facts.md budget lines (test system_facts_budgets_match_computed, crates/athena-cli/tests/budgets.rs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Budgets count the always-loaded prompt files, not athena.toml or the generated command lines of a brief, and no prompt file or docs/system-facts.md is touched."
+    },
+    {
+      "name": "integration tests that load the live athena.toml",
+      "dependent": "crates/athena-cli/tests/common/mod.rs and crates/athena-cli/tests/lifecycle.rs (copy or read the live athena.toml's command lists)",
+      "kind": "code",
+      "test": "cargo test --locked (the full suite, run by Athena's test check). They read the lists as data; an added key with the existing value shape does not change what they assert.",
+      "reason": null
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Run the shipped-config test. It parses athena.toml with Config::parse, reads producer_commands and verifier_commands for capabilities `change` and `study`, and asserts head, tail, wc and grep each equal [\"*\"] and `sed` is absent in all four lists. The verifier may also read `git diff -- athena.toml` as its own command and Grep for `sed` in athena.toml.",
+      "command": "cargo test -p athena-agent shipped_lists_allow_read_only_filters_and_no_sed",
+      "observes": "The test passes. The athena.toml diff changes four lines (84, 86, 117, 118), each gaining the four filters as [\"*\"] and nothing else, and Grep finds no `sed` entry in athena.toml.",
+      "fails_without": "The shipped-config test fails if any of the four lists (producer and verifier, change and study) lacks head, tail, wc or grep as [\"*\"], or if any list holds a `sed` key.",
+      "seam": "`athena_data::Config::parse` (crates/athena-data/src/config.rs:663) on `include_str!(\"../../../athena.toml\")`, the same pattern as crates/athena-cap-change/src/lib.rs:158. No fake. The pattern exists. The test and the `shipped` helper are added by plan steps 2 and 3."
+    },
+    {
+      "criterion": 2,
+      "method": "Run the new tests whose names hold `read_only_filters`. `read_only_filters_are_allowed_after_a_pipe_for_both_roles` builds with_filters for Role::Producer and Role::Verifier and evaluates `cargo test | tail -n 5`, `cargo test 2>&1 | head -20`, `cargo test | wc -l`, `git log --oneline | grep fix` and `grep -rn foo src`. `read_only_filters_on_a_path_outside_the_snapshot_are_denied` evaluates `grep foo /etc/passwd`, `grep -r foo ..`, `tail -n 3 /etc/hostname`, `head ~/x`, `cargo test | grep foo /etc/passwd` and `grep foo .git/config`. `read_only_filters_cannot_redirect_output_for_the_verifier` evaluates `grep foo src > out` for the verifier.",
+      "command": "cargo test -p athena-agent read_only_filters",
+      "observes": "The first test gives Decision::NoObjection for both roles. The second gives Decision::Deny for each command, with a message that contains `resolves outside your working directory`, `paths outside your working directory are not available` or `git directory` (the three messages at policy.rs:423, 456 and 462). The third gives Decision::Deny with `does not write files`. All tests pass.",
+      "fails_without": "The allow test fails if a filter is missing from the list (the denial reads `tail is not on the producer role's list`, policy.rs:597-603). The deny test fails if confine() were not applied to the generic branch's arguments (policy.rs:637-647). The redirect test fails if check_redirect were skipped for filters.",
+      "seam": "Production entry `evaluate` (policy.rs:90) through the tests module's `bash()` helper (policy.rs:1025). Guards: the tokenizer, the segment check and confine, all real. The Policy comes from the new `with_filters`, which wraps the unchanged `policy()` (policy.rs:992) and inserts the four filters. The `snapshot()` tempdir (policy.rs:1029) is the fixture. `evaluate`, `policy()`, `bash()` and `snapshot()` exist today. `with_filters` is added by plan step 2."
+    },
+    {
+      "criterion": 3,
+      "method": "Run all policy tests of the agent crate. The new tests call `evaluate` with a Bash tool input. The Policy is built in the test, from with_filters for the allow and deny cases and from the parsed athena.toml for the shipped-config case. The filesystem tempdir, the tokenizer and the confinement are real and nothing is mocked.",
+      "command": "cargo test -p athena-agent policy",
+      "observes": "All tests pass, including every existing test beside them. With the filters present, `cargo test | tail -n 5` gives NoObjection for both roles and `grep foo /etc/passwd` gives Deny.",
+      "fails_without": "The allow tests fail if the filters are missing from the policy or from athena.toml (for the shipped-config case). The deny tests fail if path confinement is not applied to grep's arguments.",
+      "seam": "Production entry `evaluate` (policy.rs:90), the function the hook calls (crates/athena-cli/src/hooks.rs:67), with `Policy { role, root, commands, writes, evidence }` (policy.rs:35-47). The injected fixtures are the tempdir snapshot and the commands map. `evaluate`, `policy()`, `bash()` and `snapshot()` exist today. `with_filters` and `shipped` are added by plan step 2."
+    },
+    {
+      "criterion": 4,
+      "method": "Run the shipped-config test. It passes the real producer and verifier lists of both capabilities to `describe_commands` (policy.rs:974) and asserts each output holds `head (paths inside your working directory)`, `tail (paths inside your working directory)`, `wc (...)` and `grep (...)`. The brief prints those lines (briefs.rs:767-768, 1667-1668) from the config grant (run/mod.rs:1306, run/verification.rs:83, run/planning.rs:525). The verifier then reads `git diff -- CHANGELOG.md` for the Unreleased entry under `### Changed` and the doc row diff as its own command. The athena-context tests, run as `cargo test -p athena-context`, use literal lists (briefs.rs:4704) and show no brief test depends on the old list.",
+      "command": "cargo test -p athena-agent shipped_lists_allow_read_only_filters_and_no_sed",
+      "observes": "The rendered lines hold all four filters for the producer and verifier in both capabilities. The CHANGELOG entry names the four filters, the exclusion of sed, the unchanged confinement and the tests.",
+      "fails_without": "The rendered-list assertions fail if athena.toml lacks any filter in any of the four lists.",
+      "seam": "Production function `describe_commands` (policy.rs:974) over the commands parsed from the real athena.toml by `Config::parse`. No double. The function exists. The test is added by plan step 3."
+    },
+    {
+      "criterion": 5,
+      "method": "Run `sed_stays_denied_for_both_roles_and_both_capabilities`. It builds a Policy per role from the shipped lists of `change` and `study` with the new `shipped` helper and evaluates `sed -i s/a/b/ src/lib.rs`, `sed -n 1p src/lib.rs` and `cargo test | sed -i x src/lib.rs`.",
+      "command": "cargo test -p athena-agent sed_stays_denied",
+      "observes": "Decision::Deny for each command, for the producer and the verifier in both capabilities, with a message that names `sed` as not on the role's list (policy.rs:597-603).",
+      "fails_without": "The test fails if a `sed` entry is added to any of the four lists, since `sed -i` on a path inside the snapshot would then be allowed by the generic branch (policy.rs:637-648).",
+      "seam": "Production entry `evaluate` (policy.rs:90) with a Policy built from the parsed athena.toml by the new `shipped` helper. `evaluate` and `Config::parse` exist. `shipped` is added by plan step 2. No double."
+    },
+    {
+      "criterion": 6,
+      "method": "The verifier runs three whole commands, each on its own and never joined: `cargo test --locked` (this demonstration's command), `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`. It also reads `git diff -- crates/athena-agent/src/policy.rs` as its own command to see that only new items and tests were added, and that `policy()` (line 992) and `unclassifiable_commands_are_denied` (lines 1153-1174) are untouched.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0. The unchanged `unclassifiable_commands_are_denied` still passes, because its filter-free `policy()` is unchanged. The cap-change and cap-study grant tests still pass with the new athena.toml entries. The policy.rs diff removes no assertion.",
+      "fails_without": "`cargo test --locked` fails if the filters were added to the shared `policy()` helper (policy.rs:1166 would then see `cargo test | tail -5` allowed), or if a writing program were put on a verifier list (crates/athena-cap-change/src/lib.rs:175-180 fails). The separate fmt and clippy commands fail if the new test code is unformatted or has a lint.",
+      "seam": "Production entry `evaluate` (policy.rs:90) called through the existing `bash()` helper (policy.rs:1025) over a real Policy from the unchanged `policy()` (policy.rs:992) and the `snapshot()` tempdir (policy.rs:1029). Also `Config::parse(include_str!(\"../../../athena.toml\"))` in the cap-change test (lib.rs:158) and the cap-study tests (crates/athena-cap-study/src/lib.rs:208-215). All exist today. The helpers `with_filters` and `shipped` are added by plan step 2 beside them. No double."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "e5f9f1adf3d35e1220bbb4de90e0990562b777edf4b31ee2949fcbfbde4c4799"
+}

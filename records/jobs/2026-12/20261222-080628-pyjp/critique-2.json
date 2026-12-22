@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-080628-pyjp",
+  "round": 2,
+  "at": "2026-12-22T08:25:10.299311164Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-agent/src/lib.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-agent/src/lib.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-cli/src/wiring.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-cli/src/wiring.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/close.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/close.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The stub is described as 'a FakeAgentDriver ... that returns Expired from login_status', but FakeAgentDriver cannot do that. It inherits the Valid default, and the plan adds no hook to it.",
+      "evidence": "fake.rs:79 `impl AgentDriver for FakeAgentDriver` gets the new default method. The plan keeps fake.rs untouched (Decision 9). The test also asserts 'the stub's reader count stays 0', which needs a counter the plain fake does not expose. Fix: Say that the cli test defines its own small wrapper struct, like run/tests.rs's LoginStub. The wrapper delegates `info` and `invoke` to a FakeAgentDriver, counts `invoke` calls, and returns Expired from `login_status`. Assert the counter is 0.",
+      "location": "Step 6(f), drain.rs test login_hold_in_a_read_is_held_and_the_retry_reader_never_runs",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The planner gate uses `planner_timeout_s`. That is only round 1's limit, while the planning stage can run several planner and critic calls, and an escalated revision call gets twice the limit.",
+      "evidence": "planning.rs:509-518: `timeout_s = cfg.planner_timeout_s`, multiplied by PLANNER_ESCALATED_TIMEOUT_FACTOR (2, planning.rs:929) for revision calls with raised effort. Fix: Either keep it and state in D220 that the planner gate covers the first planner call's limit only (the plan already lists later planning rounds as not probed), or pass planner_timeout_s × the factor. The first option is fine; just make the limit explicit.",
+      "location": "Step 5(c), Decision 3 (planner gate deadline)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Criterion 1's text says the probe returns expired when 'the login is expired'. Under the plan's rule, an expired access token with a refresh token returns Valid. A verifier reading literally could call that a miss.",
+      "evidence": "Decision 2: Valid whenever `refreshToken` is non-empty, even when `expiresAt` has passed. This is the correct design (round-1 finding 3, claude.rs:498-500), but it narrows the criterion's wording. Fix: In the `login_status_at` doc comment and in D220, define 'login expired' as 'cannot renew itself: no refresh token and the access-token expiry is past or inside the deadline'. Then the criterion-1 demonstration can point the verifier to that definition.",
+      "location": "Demonstration for criterion 1, D220",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The probe always reads `$HOME/.claude`. The driver's own `remove_host_traces` (claude.rs:197-204) uses `CLAUDE_CONFIG_DIR` when the child's env carries it.",
+      "evidence": "claude.rs:198-201 chooses CLAUDE_CONFIG_DIR before HOME/.claude. The plan relies on the live `env_pass` not passing CLAUDE_CONFIG_DIR. Fix: Have the lookup honour a non-empty CLAUDE_CONFIG_DIR the same way, so the probe and the cleanup agree on the config directory if the env pass list changes.",
+      "location": "Step 1, login_status_from",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2. Both round-1 majors are resolved. Finding 3 (the probe treated an access token that refreshes itself as an expired login): the probe now says Expired only when no refresh token is stored and the expiry falls inside the deadline. An API key or OAuth token in the environment, or any unknown, gives Valid. Unit tests cover the cases the finding asked for, and D220 states the rule. Finding 4 (the reader stage was not gated): `go_job` is now gated before `read_queued` (mod.rs:494) and `read_unread` (mod.rs:513), and so is the drain's retry read (`RealSteps::read`, drain.rs:5728). `Read.held` at drain.rs:5762 and `Run.held` at 5859 both class `LoginExpired` as a hold. Leaving reading.rs ungated is stated as a limit and raised as a question for the user. Round-1 minors 5, 6 and 7 are also handled: the test now asserts the recorded deadlines and the job state, gates before any stage use a zero deadline, and the probe override is explicit. I read the snapshot to confirm the anchors. The dispatch disk gate is at mod.rs:1183-1187. The resume path at 1454-1461 reaches `check_and_verify` (mod.rs:928). `baseline_stage` is at 2002, with the disk hold at 2007. `replay_stage` is at 2381, after the resume mark at 2371. `commit_hold` is private at close.rs:216. `DeferredDriver` at wiring.rs:196 and `FakeAgentDriver` are the only production and fake implementors of the trait, so no wrapping driver would hide the override. The drain labels at 2038 and 2111-2126 read the error's Display, which starts with the hold text, as `LowDisk` does at disk.rs:137-145. Status already shows a hold for proposed and interrupted jobs (status.rs:1208-1210). The remaining findings are minor: the drain test's stub description, the planner gate's deadline for an escalated revision call, and wording around criterion 1's literal text."
+}

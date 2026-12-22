@@ -149,11 +149,45 @@ pub trait AgentDriver: Send + Sync {
         spec: &AgentInvocation,
         sink: &mut dyn UsageSink,
     ) -> Result<AgentOutput, DriverError>;
+
+    /// Whether the driver's stored login lasts `within`, asked before an agent stage starts. A driver with
+    /// no stored login keeps this default, which says the login is valid. Only [`claude::ClaudeCodeDriver`]
+    /// and the deferred driver that wraps it read a stored login.
+    fn login_status(&self, _within: Duration) -> claude::LoginStatus {
+        claude::LoginStatus::Valid
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Minimal;
+
+    impl AgentDriver for Minimal {
+        fn info(&self) -> DriverInfo {
+            DriverInfo {
+                name: "minimal".into(),
+                version: "0".into(),
+            }
+        }
+
+        fn invoke(
+            &self,
+            _spec: &AgentInvocation,
+            _sink: &mut dyn UsageSink,
+        ) -> Result<AgentOutput, DriverError> {
+            Err(DriverError::Stopped)
+        }
+    }
+
+    #[test]
+    fn login_status_defaults_to_valid_for_a_driver_with_no_stored_login() {
+        assert_eq!(
+            Minimal.login_status(Duration::from_secs(86_400)),
+            claude::LoginStatus::Valid
+        );
+    }
 
     #[test]
     fn the_real_driver_refuses_under_the_nested_marker() {

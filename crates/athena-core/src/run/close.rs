@@ -211,7 +211,30 @@ impl Athena {
         }
     }
 
-    /// The part of a hold the two kinds share: commit the attempt's records with no outcome, write the marker
+    /// Holds a job because the agent login is expired, or ends before the next stage does, and cannot renew
+    /// itself ([`Athena::login_gate`]). The planner, producer or verifier gate calls it before that stage
+    /// starts. It is held the way [`Athena::hold_for_disk`] holds a job: the attempt's records are committed
+    /// with no score and no outcome, a marker records the login, and the job stays dispatched with no process.
+    /// It makes no candidate and writes no resume mark of its own; a resume mark an earlier stage of this run
+    /// wrote stays, so the next drain resumes at the checks or the verifier with no new producer run. The
+    /// error returned is the [`LoginExpired`] hold; the caller returns it from `go`.
+    ///
+    /// [`LoginExpired`]: crate::disk::LoginExpired
+    pub(super) fn hold_for_login(
+        &self,
+        ctx: &RunContext<'_>,
+        closing: Closing,
+        expired: crate::disk::LoginExpired,
+    ) -> anyhow::Error {
+        match self.commit_hold(ctx, closing, &expired.text(), "an expired login", |id| {
+            crate::disk::write_login_hold(&self.state, id, &expired)
+        }) {
+            Ok(()) => expired.into(),
+            Err(why) => why,
+        }
+    }
+
+    /// The part of a hold the kinds share: commit the attempt's records with no outcome, write the marker
     /// with `mark`, print the `held` line and settle the resume mark this run consumed.
     fn commit_hold(
         &self,

@@ -1,0 +1,147 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261222-080628-pyjp",
+  "n": 1,
+  "at": "2026-12-22T08:06:51.83468711Z",
+  "invocation_seq": 1,
+  "base_commit": "da1535c580c20e32410b6974ffe177854bfb1ce7",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Hold jobs as an environment stop when agent login is expired",
+  "summary": "Retry of job 20261101-163757-483n (dispatched, never verified, no findings, no candidate recorded): add a login-validity probe run before dispatch and before each agent stage. An expired login, or one expiring within the stage deadline, holds the job as an environment stop with a re-authenticate message and starts no producer. Audience: whoever drains jobs.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check the held job and the uncalled producer by running cargo test."
+    },
+    {
+      "id": "tested",
+      "how": "cargo test, clippy and fmt --check are criteria."
+    },
+    {
+      "id": "mechanism",
+      "how": "The login gate is enforced in the dispatch path and covered by a test."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous result, job 20261101-163757-483n: it was never verified, recorded no findings and no changed files, so there is nothing to fix or keep. This retry redoes the whole change from the base, with the same seven deliverables and out_of_scope items as that job.",
+    "Code survey: read crates/athena-core/src/run/mod.rs (dispatch at ~1183 calls dispatch_disk_gate, then start_hold, then clear_hold; stage gate at ~2007 returns hold_for_disk), crates/athena-core/src/run/close.rs (hold_for_disk), crates/athena-core/src/disk.rs (disk_gate, write_hold) and crates/athena-agent/src/claude.rs (ClaudeCodeDriver::invoke retries a 401 once via retry_after_login_expiry; api_error_status). No record or data file is added under crates/, so no records allow-list or round-trip test is affected. The property is measured directly: a stub login probe returns expired and a stub producer counts calls.",
+    "Existing code: crates/athena-core/src/disk.rs (disk_gate, write_hold, LowDisk), crates/athena-core/src/run/close.rs (hold_for_disk) and crates/athena-agent/src/claude.rs (ClaudeCodeDriver, the 401 handling) are extended or reused. The new hold follows the disk hold path, so a held job stays queued and a later drain picks it up.",
+    "Where the login expiry is read (a credentials file expiry time or a cheap authenticated call) is left to the producer. It is added as a method on the agent driver trait or a small probe in claude.rs, with a test stub for it. If the expiry is unknown, the probe passes, so the existing mid-run 401 retry still applies.",
+    "Drain output in crates/athena-cli/src/drain.rs shows the hold as an environment stop, not a failure. A hold changes no state."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "crates/athena-agent/src/claude.rs gains a login-validity probe that returns expired when the login is expired or expires within a given deadline. git diff shows crates/athena-core/src/run/mod.rs calling it before the dispatch_disk_gate/producer start and before each agent stage, not only after a 401.",
+      "kind": "content"
+    },
+    {
+      "text": "On an expired result the job is held through the existing environment-stop path modelled on hold_for_disk/write_hold, and the message tells the user to re-authenticate. The diff shows no candidate or resume mark is created on this path. crates/athena-cli/src/drain.rs reports it as an environment hold.",
+      "kind": "content"
+    },
+    {
+      "text": "A new test in crates/athena-core/src/run/tests.rs uses an expired-login stub. It asserts dispatch holds the job as an environment stop and the producer stub's call counter stays 0. Run `cargo test`: it passes, and it would fail if the gate call were removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second test with a valid-login stub shows the producer runs once and the job proceeds as before. Run `cargo test` and see it pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Existing tests pass and no unrelated behavior changes, including the mid-run 401 retry tests in claude.rs. Run `cargo test`, `cargo clippy` and `cargo fmt --check`, each as its own command; all pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md gains an entry. docs/decisions.md gets a new appended decision with a Provenance bullet that states the rule. No existing entry is edited, and nothing under records/ or athena.toml changes.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-agent/src/claude.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    }
+  ],
+  "out_of_scope": [
+    "Changing the existing mid-run 401 retry behavior",
+    "Automatic re-authentication or token refresh",
+    "Edits to records/ or athena.toml"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.0,
+        "p90": 7.0
+      },
+      "wall_time_s": {
+        "p10": 700.0,
+        "p50": 2600.0,
+        "p90": 5800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6810730253353204,
+      "p_user_intervenes": 0.09076305220883533,
+      "cost_usd": {
+        "p10": 0.5608837720546009,
+        "p50": 1.6903442907518398,
+        "p90": 7.898306512913578
+      },
+      "wall_time_s": {
+        "p10": 631.0955555896712,
+        "p50": 2374.9755136080003,
+        "p90": 5547.543311479016
+      }
+    }
+  },
+  "departures": "Slightly higher cost and lower pass odds than the reference. The change touches the run pipeline in a large mod.rs, and the earlier attempt was never verified.",
+  "hard_reason": "It adds a rule that holds work, a login gate in the dispatch and run pipeline.",
+  "producer_effort": "high"
+}

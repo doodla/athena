@@ -38,6 +38,18 @@ mod tests {
     }
 
     #[test]
+    fn login_status_of_the_deferred_driver_does_not_start_claude() {
+        let state = tempfile::tempdir().unwrap();
+        let driver = DeferredDriver::new("2.1.302".into(), Registry::new(state.path()));
+        // The answer depends on the host's login, so only its shape is checked.
+        let _ = driver.login_status(std::time::Duration::ZERO);
+        assert!(
+            driver.driver.get().is_none(),
+            "the probe must not create the real driver"
+        );
+    }
+
+    #[test]
     fn a_worker_that_never_makes_its_session_is_an_error_naming_the_log_and_the_foreground_way() {
         let dir = std::env::temp_dir().join(format!("athena-spawn-worker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -214,6 +226,12 @@ impl AgentDriver for DeferredDriver {
             Ok(driver) => driver.invoke(spec, sink),
             Err(message) => Err(DriverError::Spawn(message.clone())),
         }
+    }
+
+    /// Reads the stored login without starting Claude Code: the probe needs only the environment and one
+    /// file, so the driver stays uncreated.
+    fn login_status(&self, within: std::time::Duration) -> athena_agent::claude::LoginStatus {
+        athena_agent::claude::login_status(within)
     }
 }
 

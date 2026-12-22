@@ -1,0 +1,339 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-080628-pyjp",
+  "round": 1,
+  "at": "2026-12-22T08:11:55.556567382Z",
+  "invocation_seq": 2,
+  "approach": "Add a login-validity probe and hold the job through the existing environment-stop path when it says expired. (1) claude.rs gets `LoginStatus { Valid, Expired { remaining_s } }`, a pure `login_status_at(credentials_text, now_ms, within)` and `login_status(within)`. The pure function reads the stored expiry; the second reads it from the home directory's Claude credentials file. A missing file or field, or unparseable text, gives Valid, so the mid-run 401 retry (claude.rs:481-533) is untouched and still the fallback. (2) The `AgentDriver` trait (agent lib.rs:145) gets one default method `login_status(&self, within) -> LoginStatus`. Its default asks the real probe only when `self.info().name == \"claude-code\"` and returns Valid for any other driver. The production `DeferredDriver` (wiring.rs:196-201) reports that name, so it inherits the probe with no edit. Fake drivers and every existing test driver return Valid, so no existing test changes. (3) disk.rs gets a `LoginExpired { remaining_s, within_s }` hold, modelled on `LowDisk`/`SlotWait`, plus `LOGIN_EXPIRED = \"environment: login expired\"`, `write_login_hold`/`read_login_hold`, an `AnyHold::Login` variant and an `Athena::login_gate(within_s, job, ui) -> Option<LoginExpired>`. Its text tells the user to re-authenticate (log in to Claude Code again) and run the job again. (4) run/mod.rs calls the gate at four points: in `dispatch` immediately before `dispatch_disk_gate` (mod.rs:1183), then before `plan_round` when planned, after `disk_gate` before the producer (mod.rs:2007), and in `check_and_verify` before `replay_stage`/`verification_stage` (mod.rs:2381). The dispatch gate commits nothing: it writes the marker, prints `held`, and returns `Err(LoginExpired)`, as the disk hold does at mod.rs:1183-1187. The three later gates call a new `hold_for_login` in close.rs. It reuses `commit_hold` (close.rs:216) as `hold_for_disk` does: records are committed with no outcome and no score, and no candidate or resume mark is created. (5) drain.rs treats `LoginExpired` as a hold (`Run.held`, drain.rs:5859) and labels the outcome `environment: login expired` instead of falling into the low-disk branch (drain.rs:2121-2126). (6) Tests use a stub driver wrapping `FakeAgentDriver` whose `login_status` answers from a script and counts probes, with the existing `counting` script as the producer counter. (7) CHANGELOG entry and decision D220 (D218's layout, Provenance states the rule). No refusal or matching rule is added, so `refusal_corpus` is not relevant (0% of past readings newly refused). No record type or file under records/ is added.",
+  "decisions": [
+    {
+      "choice": "Put the probe in claude.rs, expose it through a default method on the `AgentDriver` trait, and let the trait default call the real probe only for a driver named `claude-code`.",
+      "reason": "The brief offers 'a method on the agent driver trait or a small probe in claude.rs, with a test stub'. Athena holds `driver: Arc<dyn AgentDriver>` (core lib.rs:236), so the trait is the one seam a test can replace without a new `Athena` field or a global. The production driver is `DeferredDriver` (wiring.rs:196), which reports `claude-code`, so the default reaches the real probe with no edit to wiring.rs. `FakeAgentDriver` (fake.rs:79, name `fake`), the test driver at introspect.rs:4092 and every `athena_with` fixture (tests.rs:192) inherit Valid, so existing tests behave as before.",
+      "rejected": [
+        {
+          "option": "A free function in claude.rs that core calls directly",
+          "why": "Core would need a global or thread-local override for the stub, and process-global test state is the order-dependent pattern D218 warns about."
+        },
+        {
+          "option": "A new field on `Athena` or `StateDir` holding a probe function, like `with_free_space`",
+          "why": "Athena is built in dozens of fixtures (run/tests.rs:202, run_pin_tests.rs:249, scope_guard.rs:2133, hestia.rs:3575 and more). That means a wide edit and extra non-deliverable files."
+        },
+        {
+          "option": "Override `login_status` on both `ClaudeCodeDriver` and `DeferredDriver`",
+          "why": "It needs a wiring.rs edit for no gain, and forgetting the `DeferredDriver` override would leave production with no probe at all."
+        },
+        {
+          "option": "Put the probe in `invoke_once` or `invoke`",
+          "why": "It would run only after a producer is already starting, and it would change the mid-run 401 path, which is out of scope."
+        }
+      ]
+    },
+    {
+      "choice": "When the expiry is unknown (no credentials file, no expiry field, unparseable text, no HOME) the probe says Valid.",
+      "reason": "The brief fixes this: the existing 401 retry (claude.rs:488-493, `api_error_status` 300-313) still covers an unreadable login. The probe can then only add holds, never block a job that would have run.",
+      "rejected": [
+        {
+          "option": "Treat an unreadable expiry as Expired",
+          "why": "It would hold every job on a machine whose login is stored elsewhere (a keychain, say) and could never be cleared."
+        }
+      ]
+    },
+    {
+      "choice": "A new `LoginExpired` hold type with its own marker shape and an `AnyHold::Login` variant. Its text starts with `environment: login expired`, which differs from `PRODUCER_AUTH` (`environment: producer login expired`, disk.rs:419).",
+      "reason": "`LowDisk` is `{free, required}` and `SlotWait` is `{waited_s, limit_s}` (disk.rs:121, 286). Both marker readers deserialize the shared hold file (disk.rs:275, 328), so a third shape `{remaining_s, within_s}` is rejected by each of them and the existing readers are unaffected. `read_any_hold` (disk.rs:351) feeds status.rs:1209 and run/mod.rs:527. The `environment:` prefix makes `StopCause::of` (disk.rs:462) return `OtherEnvironment`, so `is_environment_reason` is true and no `StopCause` variant is added. The text is not `PRODUCER_AUTH`, so `keeps_unfinished_work` (disk.rs:549) is never true for it.",
+      "rejected": [
+        {
+          "option": "Reuse `LowDisk` with free = 0",
+          "why": "It would print 'low disk' for a login problem and the drain would count it as disk."
+        },
+        {
+          "option": "Add a `StopCause::LoginExpired` variant",
+          "why": "A hold is not a closing reason. The enum has other matchers (drain.rs:3477, scope_guard), so a new variant is a wider edit with nothing to gain."
+        },
+        {
+          "option": "Reuse `PRODUCER_AUTH`",
+          "why": "That reason means a producer ran and kept its edits; a hold before any producer has none."
+        }
+      ]
+    },
+    {
+      "choice": "The deadline passed to the probe is the stage's own limit: `budget.producer_timeout_s` (`producer_deadline_s`, producer.rs:51) at dispatch and before the producer, `job_plan.planner_timeout_s` before planning, and `budget.verifier_timeout_s` (verification.rs:246) before the verifier. A login that is expired, or expires within that many seconds, is Expired.",
+      "reason": "This is the brief's 'expiring within the stage deadline', with the figure each stage already runs under.",
+      "rejected": [
+        {
+          "option": "A fixed margin",
+          "why": "It would be a new config key, and the stage limits already exist."
+        }
+      ]
+    },
+    {
+      "choice": "Hold semantics per stage. Dispatch: marker only and `Err(LoginExpired)`, no commit, as `dispatch_disk_gate` does at mod.rs:1183-1187. Planner, producer and verifier gates: `hold_for_login` using `commit_hold` (close.rs:216), a 'Held:' commit with no outcome and no score, which the status reads as 'interrupted' and the drain retries by itself. The verifier gate comes before `replay_stage` so the two builds are not spent first. The gate sits in `check_and_verify` rather than in verification.rs, which is not a deliverable. The critic and later planning rounds, a producer send-back pass and a second verifier run are not probed separately (they run inside one gated stage; the mid-run 401 retry still applies).",
+      "reason": "This matches the precedent for each position: producer.hold_for_disk at mod.rs:2007-2008 for 'no candidate and no resume mark'; verification hold at verification.rs:175-184 for 'candidate kept, resume at the stage'. A gate inside `planning_round` could only return an `Err` through `?` and would lose the planner invocation already pushed to `closing` (planning.rs:573), so it is not placed there.",
+      "rejected": [
+        {
+          "option": "Probe in `invoke_and_record` (invocation.rs:251) before every agent call",
+          "why": "It is also used by the audience, auditor, steward and Hestia, which have no hold path, and a failed probe there would lose spent records."
+        },
+        {
+          "option": "Put the verifier gate inside `verification_stage` next to `verifier_environment_problem`",
+          "why": "verification.rs is not a deliverable, and the check_and_verify placement saves the replay builds."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the new gates, one line per exit (success, fail, error, hold, interrupt).\nDISPATCH GATE (mod.rs, before 1183). Success: Valid or unknown, falls through to `dispatch_disk_gate`, whose `clear_hold` at mod.rs:1196 removes any stale login marker. Fail: cannot occur, because the probe only returns Valid or Expired. Error: the probe cannot error (an unreadable file gives Valid). Hold: marker written, `held` line printed, `Err(LoginExpired)` returned; the job stays Proposed with no commit; the next reader is drain.rs:5859 (`held: true`), then drain.rs:2109 labels it and `ItemEnd::Held` (drain.rs:3509) passes it over, and status.rs:1209 shows the marker for a proposed job. Interrupt: the probe does no process work and no kill switch check, so the kill switch is read at the next agent call as before.\nPLANNER GATE (mod.rs before `plan_round`, only when `planned`). Success: falls through to `plan_round`. Fail and Error: cannot occur. Hold: `hold_for_login` commits 'Held:' records with an empty closing, writes the marker, returns the error; the job is Dispatched with no process (reads 'interrupted'), no candidate, no resume mark; the next reader is the drain's interrupted-work retry (`resumable_stop` Dispatched => true, disk.rs:537) and run/mod.rs:527. If the commit fails the error carries 'held for login, but its records could not be committed'. Interrupt: as above.\nPRODUCER GATE (mod.rs after 2009, before `job_worktree`). Success: continues to `producer_loop`. Fail and Error: cannot occur. Hold: `hold_for_login(ctx, closing, expired)` with the plan and baseline records in `closing`; no candidate and no resume mark, so the next drain plans and produces again, as for the disk hold at 2007; the build folder is freed when `dispatch` drops `folder` (mod.rs:1517). Interrupt: as above.\nVERIFIER GATE (mod.rs before `replay_stage`, 2381). Success: continues to `replay_stage` and `verification_stage`. Fail and Error: cannot occur. Hold: `verify_dir` is removed (as at 2291) and `hold_for_login` commits the records. The resume mark written at 2371 (or at produce_and_verify 2066) is left alone, so the next drain resumes at the checks or the verifier without a producer run (`resume_candidate`, mod.rs:1457). Interrupt: as above.",
+      "reason": "It lists every exit of the four new gates, each with the file:line that handles it, the state left and the code that reads that state next, as the brief asks for a plan that adds a stage.",
+      "rejected": []
+    },
+    {
+      "choice": "Do not set `Stop::Environment` or end the drain on a login hold; only mark the item held.",
+      "reason": "The brief asks that the drain report the hold as an environment stop and not as a failure, and says a hold changes no state. A later job's probe is a cheap local read, so the following items are held the same way without any agent cost. Ending the drain would also touch the sweep rules of D214.",
+      "rejected": [
+        {
+          "option": "`set_stop(Stop::Environment)` at the first login hold, as for a failed twice job (drain.rs:3477-3482)",
+          "why": "It changes the drain's stop and sweep rules, which are out of scope; it can be a follow-up."
+        }
+      ]
+    },
+    {
+      "choice": "Touch three files beyond the seven expected deliverables: crates/athena-agent/src/lib.rs (the trait default method), crates/athena-core/src/run/close.rs (`hold_for_login`) and crates/athena-agent/src/fake.rs is NOT touched. The trait method needs lib.rs, and `commit_hold` is private to close.rs (close.rs:216) so the parent module mod.rs cannot call it.",
+      "reason": "The brief itself says the probe may be 'a method on the agent driver trait' and the hold is 'modelled on hold_for_disk', which live in those two files. Neither is a governance file. The plan keeps them to one small addition each.",
+      "rejected": [
+        {
+          "option": "Make `commit_hold` `pub(super)` and write the hold wrapper in mod.rs",
+          "why": "It still edits close.rs, and the hold wrapper belongs beside `hold_for_disk` and `hold_for_slot_wait`."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-agent/src/claude.rs",
+      "action": "modify",
+      "purpose": "Add `LoginStatus`, the pure `login_status_at(credentials_text, now_ms, within)` and `login_status(within)` that reads the home credentials file (unknown gives Valid), and unit tests for them. The 401 retry code is not touched.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-agent/src/lib.rs",
+      "action": "modify",
+      "purpose": "Add the default method `AgentDriver::login_status(&self, within: Duration) -> LoginStatus` (real probe only when `info().name == \"claude-code\"`, else Valid) and a small test that a non-claude driver returns Valid. Not on the brief's list; the brief allows 'a method on the agent driver trait'.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "purpose": "Add `LOGIN_EXPIRED`, `LoginExpired` (text with re-authenticate, Display, Error, serde), `write_login_hold`/`read_login_hold`, `AnyHold::Login`, the `read_any_hold` chain, `Athena::login_gate`, a module-doc paragraph and unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "purpose": "Add `hold_for_login` beside `hold_for_slot_wait`, using the private `commit_hold`; it builds no candidate and writes no resume mark. Not on the brief's list; `commit_hold` is private to this file.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Call `login_gate` in `dispatch` before `dispatch_disk_gate`, before `plan_round`, after `disk_gate` in `produce_and_verify`, and before `replay_stage` in `check_and_verify`; add the `AnyHold::Login` arm in `go_job` (mod.rs:527).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the `LoginStub` driver and the four `login_gate_*` tests (expired at dispatch, expired before the producer, expired before the verifier with resume, valid login).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Extract `is_hold` and `held_outcome` helpers from the existing branches (2109-2126 and 5859-5863), add the `LoginExpired` case and the `environment: login expired` label, update the module doc near line 364, and add unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One new bullet under `## [Unreleased]` for the login probe and hold.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D220 after D219 in D218's layout, with a Provenance bullet that states the rule. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read crates/athena-agent/src/claude.rs (api_error_status 300-313, invoke 481-495, retry_after_login_expiry 505-533) and crates/athena-core/src/disk.rs 110-360, then add to claude.rs: `pub enum LoginStatus { Valid, Expired { remaining_s: i64 } }`, `pub fn login_status_at(credentials: &str, now_ms: i64, within: Duration) -> LoginStatus` (parse JSON, read `claudeAiOauth.expiresAt` as milliseconds, Expired when `expires_at_ms - now_ms <= within_ms`, Valid on any missing or malformed input) and `pub fn login_status(within: Duration) -> LoginStatus` (read `$HOME/.claude/.credentials.json`, any read error gives Valid, now from `SystemTime`). Add unit tests (past, inside the deadline, beyond it, missing field, empty, malformed, exact boundary). Do not edit the retry code.",
+    "In crates/athena-agent/src/lib.rs add the default trait method `fn login_status(&self, within: Duration) -> claude::LoginStatus` returning the real probe when `self.info().name == \"claude-code\"` and Valid otherwise; add a test with a minimal driver named `fake` that returns Valid.",
+    "In crates/athena-core/src/disk.rs add `LOGIN_EXPIRED`, `LoginExpired { remaining_s: i64, within_s: u64 }` with `text()` ('environment: login expired: the agent login has expired or expires within the N s this stage may run; re-authenticate (log in to Claude Code again), then run the job again'), Display ('...; the job stays queued and is not rejected'), Error, serde; `write_login_hold`, `read_login_hold`, `AnyHold::Login` with its `text()`, and a third arm in `read_any_hold`; `impl Athena { pub(crate) fn login_gate(&self, within_s: u64, job: &JobId, ui: &dyn Ui) -> Option<LoginExpired> }` calling `self.driver.login_status(Duration::from_secs(within_s))` and printing one `login` line when it holds. Update the module doc. Add the unit tests named in demonstration 2.",
+    "In crates/athena-core/src/run/close.rs add `pub(super) fn hold_for_login(&self, ctx: &RunContext<'_>, closing: Closing, expired: LoginExpired) -> anyhow::Error` next to `hold_for_slot_wait`, calling `commit_hold(ctx, closing, &expired.text(), \"an expired login\", |id| write_login_hold(&self.state, id, &expired))`. It must not call `write_resume_mark` or `keep_unfinished_work`.",
+    "In crates/athena-core/src/run/mod.rs: (a) in `dispatch`, directly above the `dispatch_disk_gate` call (1183), call `self.login_gate(producer_deadline_s(&jc), &id, ui)`; on Some write the marker, print `held       {text}` and return `Err(expired.into())` (same shape as 1183-1187); (b) before `plan_round` (1471) when `planned`, call the gate with `cfg.planner_timeout_s` and on Some `return Err(self.hold_for_login(&ctx, closing, expired))`; (c) in `produce_and_verify` after the `disk_gate` block (2009) and before `job_worktree`, call the gate with `producer_deadline_s(ctx.jc)` and on Some return `Err(self.hold_for_login(ctx, closing, expired))`; (d) in `check_and_verify`, before `replay_stage` (2381), call the gate with `jc.config.budget.verifier_timeout_s`, and on Some remove `verify_dir` as at 2291 then return `Err(self.hold_for_login(ctx, closing, expired))`; (e) add the `AnyHold::Login` arm in `go_job` (527-537) with a message like the disk one.",
+    "In crates/athena-cli/src/drain.rs extract `fn is_hold(error: &anyhow::Error) -> bool` (the downcasts at 5859-5863 plus `LoginExpired`) and `fn held_outcome(reason: &str) -> (&'static str, &'static str)` (the branch at 2111-2126 plus a `LOGIN_EXPIRED` arm with the fallback 'the agent login has expired; re-authenticate'), use them at both sites, update the module doc near line 364, and add the unit tests for demonstration 2. Keep the existing three outcomes' labels and order unchanged.",
+    "Update the shared helpers in crates/athena-core/src/run/tests.rs only by adding: `struct LoginStub { inner: FakeAgentDriver, answers: Vec<LoginStatus>, probes: AtomicUsize }` implementing `AgentDriver` (info and invoke delegate to `inner`; `login_status` returns `answers[min(i, len-1)]` and counts) and a helper `athena_with_login(repo, state, counts, answers) -> Athena` that builds `athena_with(.., counting(counts, None))` and then replaces the `driver` field.",
+    "Add the four tests: login_gate_expired_at_dispatch_holds_the_job_and_starts_no_producer, login_gate_expired_before_the_producer_holds_without_a_candidate, login_gate_expired_before_the_verifier_holds_and_a_retry_resumes (model on tests.rs:7461-7566 and 7573-7632), and login_gate_valid_login_runs_the_producer_once_and_the_job_proceeds.",
+    "Append D220 to docs/decisions.md after D219 in D218's layout (Status, Case: job 20261101-163757-483n retry, Root cause: a job started a producer on an expired login and failed late with a 401, Decision, Limits, Follow-ups: stop the drain on a login hold and a refresh-aware probe, Alternatives, Tradeoff, Reversal cost, Provenance with the rule 'an agent stage starts only when the login probe says Valid; otherwise the job is held as an environment stop, never failed'). Add one bullet under `## [Unreleased]` in CHANGELOG.md. Edit no other entry; touch nothing under records/ or athena.toml.",
+    "Run `cargo test -p athena-agent`, `cargo test -p athena-core login`, `cargo test -p athena-cli --bin athena login_hold`, then `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`, each as its own command, and fix any failure."
+  ],
+  "risks": [
+    {
+      "risk": "Two files outside the expected deliverables (agent lib.rs and core close.rs) may fall outside the job's allowed paths, and `outside_allowed_paths` (producer.rs:494) would send the change back.",
+      "mitigation": "The plan adds lib.rs and close.rs to the seven expected deliverables, with the reason stated in a decision. If the job's allowed-path check refuses them, the fallback is the claude.rs-only free function with a thread-local override (rejected in decisions as weaker). That should be a user decision before the producer starts."
+    },
+    {
+      "risk": "A false hold: an expired access token that the CLI would refresh by itself would hold a job that could run, and the hold would not clear until the credentials file changes.",
+      "mitigation": "Unknown expiry gives Valid, and the probe only adds holds. The open Host questions record the unverified parts, and the changelog and D220 limits state that the credentials location is not verified and the effect is not measured."
+    },
+    {
+      "risk": "The critic, later planner rounds, producer send-back passes and a second verifier run are not probed again, so a login that expires between them still fails mid-run.",
+      "mitigation": "Document it in the limits (D220, CHANGELOG): the stage gates cover the first planner call, the first producer call and the first verifier call; the mid-run 401 retry remains for the rest."
+    },
+    {
+      "risk": "The drain keeps passing over later items one by one after the first login hold, filling the report with hold lines.",
+      "mitigation": "A drain with an expired login holds each queued item in turn, which costs only a file read per item and keeps every job queued. Ending the drain on a login hold is named as a follow-up in D220."
+    },
+    {
+      "risk": "A test on a machine with an expired real login would hold jobs and fail.",
+      "mitigation": "The test never reads real credentials: core tests use fake drivers (name `fake`) and the stub overrides `login_status`; the agent-crate tests pass credentials text and a fixed time to the pure function."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "AnyHold (new `Login` variant)",
+      "dependent": "crates/athena-core/src/run/mod.rs:523-541 (`go_job`, `JobState::Dispatched` arm, `match read_any_hold`)",
+      "kind": "code",
+      "test": "login_gate_expired_before_the_producer_holds_without_a_candidate calls `go` on the held Dispatched job and asserts the error text names the login hold and re-authenticate (new arm in the match; without it the match is non-exhaustive and does not compile).",
+      "reason": null
+    },
+    {
+      "name": "hold marker file shared by LowDisk, SlotWait and the new LoginExpired",
+      "dependent": "crates/athena-core/src/status.rs:1209 (`scan_jobs`, `line.hold = read_any_hold(..).map(|h| h.text())`)",
+      "kind": "code",
+      "test": "The status assertion in login_gate_expired_at_dispatch_holds_the_job_and_starts_no_producer (open line `hold` equals the login text for a proposed job) and the producer-gate test (state `interrupted`).",
+      "reason": null
+    },
+    {
+      "name": "hold marker file shapes",
+      "dependent": "crates/athena-core/src/disk.rs:275-331 (`read_hold`, `read_slot_hold`) and their tests at disk.rs:2282-2331",
+      "kind": "code",
+      "test": "New disk.rs test login_hold_marker_round_trips_and_is_read_only_by_its_own_reader also checks the three readers against all three shapes.",
+      "reason": "Each reader deserializes `{free, required}` or `{waited_s, limit_s}`. The new marker `{remaining_s, within_s}` has neither field set, so both return None for it, and the new reader returns None for theirs; the existing tests write only their own shapes."
+    },
+    {
+      "name": "drain hold classification",
+      "dependent": "crates/athena-cli/src/drain.rs:2109-2135 (outcome label branch) and 5845-5866 (`held` from downcast)",
+      "kind": "code",
+      "test": "New unit tests in drain.rs (login_hold_is_a_hold_labelled_environment_login_expired, plus one asserting the three existing reasons (budget short, build slot wait, low disk) still map to their labels). Without the change a login hold would not be `held` and would count as a failure, and the else branch would label it low disk.",
+      "reason": null
+    },
+    {
+      "name": "closing-reason classification by the `environment:` prefix",
+      "dependent": "crates/athena-core/src/disk.rs:462-484 (`StopCause::of`), 528 (`is_environment_reason`), 537 (`resumable_stop`), scope_guard.rs and reading/retry.rs:311 (`resumable_job`), drain.rs:3477 (`ItemEnd::Failed`)",
+      "kind": "rule",
+      "test": "New disk.rs test login_hold_text_is_an_environment_reason_and_not_producer_auth (StopCause::of == OtherEnvironment, keeps_unfinished_work false, is_environment_reason true).",
+      "reason": "A hold is not a closing reason: no outcome is recorded, so `StopCause::of` is not called on it except in tests. The text `environment: login expired` is deliberately not prefixed by `PRODUCER_AUTH`, so `keeps_unfinished_work` (disk.rs:549) is false and no candidate is built. `resumable_stop(Dispatched, _)` is already true for an interrupted job (disk.rs:537-540), so the drain resumes the held job."
+    },
+    {
+      "name": "AgentDriver trait (new default method `login_status`)",
+      "dependent": "crates/athena-agent/src/fake.rs:79, crates/athena-cli/src/wiring.rs:196 (`DeferredDriver`), crates/athena-core/src/introspect.rs:4092 (test driver) and every `athena_with` fixture (run/tests.rs:192, run_pin_tests.rs:154, hestia.rs:3575, scope_guard.rs:2133, reconcile.rs:929, invocation.rs:366)",
+      "kind": "code",
+      "test": "cargo test --locked (whole suite); new agent-crate test that a stub driver with the default method and name `fake` returns Valid.",
+      "reason": "A default method needs no change in implementors. Fake and test drivers report a name other than `claude-code`, so the default returns Valid and no gate holds in any existing test. `DeferredDriver` reports `claude-code` and inherits the real probe (the intended production path)."
+    },
+    {
+      "name": "mid-run 401 retry",
+      "dependent": "crates/athena-agent/src/claude.rs:481-533 (`invoke` and `retry_after_login_expiry`) and their tests",
+      "kind": "code",
+      "test": "Existing claude.rs retry tests and core tests.rs:8665 (producer login expiry), run in `cargo test --locked`.",
+      "reason": "Not edited. The probe is a separate function called before invoke by core, not by the driver, so a 401 still takes the existing retry path."
+    },
+    {
+      "name": "dispatch call paths reaching the new gates",
+      "dependent": "crates/athena-core/src/run/mod.rs:1454-1461 (`resume_from` path into `resume_candidate`) and the `[parallel] max_concurrency` path (drain.rs `run_parallel` into `go_job` 503 into `dispatch`)",
+      "kind": "code",
+      "test": "login_gate_expired_before_the_verifier_holds_and_a_retry_resumes (resume path); existing concurrency tests in run/tests.rs (e.g. two_jobs_plan_together_and_build_one_after_the_other, tests.rs:12584) run unchanged with the fake driver.",
+      "reason": "A resumed job passes the dispatch gate and then `check_and_verify`'s verifier gate; it has no producer and no planner, so those two gates are not reached. Concurrent workers each call `go` on their own job: the probe reads a file and holds no lock, and the marker is per job (`state.hold_file(job)`), so there is no shared state."
+    },
+    {
+      "name": "hold marker lifecycle",
+      "dependent": "crates/athena-core/src/run/mod.rs:968 (`settle_resume_marks`) and run/close.rs:236-239 (`commit_hold` clears the consumed resume's hold marker), mod.rs:1196 (`clear_hold` at dispatch)",
+      "kind": "code",
+      "test": "login_gate_valid_login... asserts no marker remains after a held-then-retried run in the verifier test.",
+      "reason": "Existing code removes the marker file by job id without reading its shape, so a login marker is cleared the same way when the job later passes dispatch or settles its resume mark."
+    },
+    {
+      "name": "documents and prompts",
+      "dependent": "crates/athena-context (prompt sets and budgets, docs/system-facts.md budget lines) and crates/athena-core/src/mirrors.rs:2020 (decision-entry rules), docs/decision-links.toml `[[governs]]` (only D08 paths, line 269 onward)",
+      "kind": "rule",
+      "test": "cargo test --locked (mirrors and budget tests) and cargo test -p athena-core mirrors.",
+      "reason": "No prompt, brief, system-facts line or governed path is changed, so no budget line moves. The new decision D220 follows D218's entry layout, which the mirror rules check, and states no `Amends`/`Supersedes`, so no `[[link]]` is needed."
+    },
+    {
+      "name": "no record or config key",
+      "dependent": "records/ and athena.toml (host settings)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The hold marker is a local state-directory file like the disk hold, not a record under records/, and no config key is added (stage limits come from existing `producer_timeout_s`, `planner_timeout_s` and `verifier_timeout_s`), so the records allow-list, round-trip tests and the live config pins are unaffected."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff and the unit tests of the probe. The grep lists the probe's definition in claude.rs and the four call sites in run/mod.rs; `git diff` shows the first call is placed above `dispatch_disk_gate` (the line `self.dispatch_disk_gate`) and the others above `plan_round`, `job_worktree` and `replay_stage`. The agent-crate unit tests (added in claude.rs) feed fixed credentials text and a fixed `now_ms` to the pure function `login_status_at`: expired in the past gives Expired, an expiry inside the deadline gives Expired, an expiry beyond it gives Valid, and a missing field, empty text or malformed JSON gives Valid.",
+      "command": "grep -n \"pub enum LoginStatus\\|pub fn login_status\" crates/athena-agent/src/claude.rs && grep -n \"login_gate\\|hold_for_login\" crates/athena-core/src/run/mod.rs && cargo test -p athena-agent login_status",
+      "observes": "The probe exists in claude.rs; mod.rs calls it before the disk gate and before each agent stage; the unit tests pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff of `hold_for_login` in close.rs: it calls `commit_hold` with the `LoginExpired` text and `write_login_hold` and contains no call to `write_resume_mark`, `keep_unfinished_work` or any candidate-building function. The text begins `environment: login expired` and tells the user to re-authenticate. Unit tests in disk.rs (`login_hold_marker_round_trips_and_is_read_only_by_its_own_reader`, `login_hold_text_is_an_environment_reason_and_not_producer_auth`) check marker round trip, `read_hold`/`read_slot_hold` returning None for it, `read_any_hold` returning `AnyHold::Login`, the re-authenticate wording, `StopCause::of` giving `OtherEnvironment` and `is_environment_reason` true. Unit tests in drain.rs (`login_hold_is_a_hold_labelled_environment_login_expired`) call two small pure helpers extracted from the existing code (`is_hold(&anyhow::Error)` and `held_outcome(reason)`) and check that a `LoginExpired` error is a hold and its reason maps to `environment: login expired`, not `environment: low disk`.",
+      "command": "git diff -- crates/athena-core/src/run/close.rs crates/athena-core/src/disk.rs crates/athena-cli/src/drain.rs && cargo test -p athena-core login_hold && cargo test -p athena-cli --bin athena login_hold",
+      "observes": "The hold message tells the user to re-authenticate, no candidate or resume mark is created on the path, the marker and `AnyHold` behave, and the drain reports an environment hold.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "New tests in crates/athena-core/src/run/tests.rs. `login_gate_expired_at_dispatch_holds_the_job_and_starts_no_producer`: build the Athena with the existing `athena_with(&repo, &state, PASSES, plenty_of_space, counting(counts.clone(), None))`, replace `athena.driver` with the new test stub `LoginStub` (defined in tests.rs) holding a `FakeAgentDriver` over the same `counting` script plus `with_registry(athena.state.registry())`, whose script answers `Expired { remaining_s: -60 }`; `athena.ask(...)` then `athena.go(job, AcceptedBy::User, &ui)`. Asserts: `go` is an error that downcasts to `crate::disk::LoginExpired`; the `ui` lines hold one starting `held       environment: login expired` and containing `re-authenticate`; `counts.all()` shows planner, producer and verifier all 0 (the reader ran once at `ask`); `Records::load` shows the job `JobState::Proposed` with no outcome, no candidate and no producer invocation; `read_resume` is None; `read_any_hold` is `Some(AnyHold::Login(_))`; `athena.status()` shows the job open with `hold` equal to the text. Two more tests of the same stub cover the other gates: `login_gate_expired_before_the_producer_holds_without_a_candidate` (probes answer Valid, then Expired, so dispatch passes and the producer gate holds: producer 0, job Dispatched, no resume mark, status line state `interrupted`) and `login_gate_expired_before_the_verifier_holds_and_a_retry_resumes` (Valid, Valid, Expired, then Valid: producer 1, verifier 0 and a resume mark kept; a `retry` with a valid login runs the verifier once and no second producer). Modelled on `low_disk_before_the_producer_holds_the_job_and_never_starts_the_producer` (tests.rs:7573) and the verifier-stage test at tests.rs:7461.",
+      "command": "cargo test -p athena-core login_gate_expired",
+      "observes": "The expired-login stub makes dispatch hold the job as an environment stop with a re-authenticate message and the producer counter stays 0; the later gates hold in the stated state.",
+      "fails_without": "If the dispatch gate call is removed from `dispatch` (mod.rs, before `dispatch_disk_gate`), `go` runs the fake producer: `counts.all().1` becomes 1 instead of 0 and `go` returns Ok, so `expect_err` panics. The same happens if the probe is not reached because the trait method is not called.",
+      "seam": "Production entry point: `Athena::go` (run/mod.rs, via `go_job` 503 into `dispatch` 1114). The fixture is the test-only `LoginStub` struct added to run/tests.rs in this plan, which wraps `FakeAgentDriver` and implements `AgentDriver::login_status` from a scripted list of answers while counting probes. It is injected by assigning the public field `Athena::driver` (core lib.rs:236) after `athena_with` builds the value. The trait method it overrides is added by this plan (step 2). The producer counter is `Counts`/`counting` (tests.rs:4318-4351), which exists. The logic under test (the gate, the hold, the marker) is production code in disk.rs, mod.rs and close.rs and is not in the stub."
+    },
+    {
+      "criterion": 4,
+      "method": "New test `login_gate_valid_login_runs_the_producer_once_and_the_job_proceeds` in tests.rs, using the same `LoginStub` with every answer Valid. It runs `ask` and `go` and asserts `go` is Ok and `finished` gives the same state as the existing happy-path test with `athena()` (the job's reason and `readme_at_head` contain the README change, as in the test around tests.rs:7563); `counts.all()` has producer == 1 and verifier == 1; the stub saw one probe per gate reached (dispatch, producer, verifier, so 3 on a plain unplanned job); no marker remains (`read_any_hold` None). A second existing path is covered by every old test that uses `FakeAgentDriver` (default Valid), which the full suite exercises.",
+      "command": "cargo test -p athena-core login_gate_valid",
+      "observes": "With a valid login the producer runs once and the job proceeds exactly as before.",
+      "fails_without": "If the gate holds a Valid login (for example an inverted check), the producer counter stays 0 and the job does not land or close: the assertion that the counter is 1 fails. If the stub's Valid answer were not honoured, the hold marker assertion fails.",
+      "seam": "Same as criterion 3: `Athena::go` entry, `LoginStub` in run/tests.rs (added by plan step 8), injected through the `driver` field; `Counts`/`counting` exist (tests.rs:4318-4351)."
+    },
+    {
+      "criterion": 5,
+      "method": "Run three separate commands: `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check`. The existing 401 retry tests in claude.rs (the `retry_after_login_expiry`/`retry_spec` tests and the stand-in-program tests) and core's `a_producer_login_expiry_keeps_its_edits_and_closes_as_an_environment_stop` (tests.rs:8665) are untouched and must still pass. `git diff` shows no hunk in `invoke`, `retry_after_login_expiry`, `retry_spec`, `api_error_status` or `StopCause`.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0.",
+      "fails_without": "If the trait default returned Expired for fake drivers, or the gate held for an unknown expiry, existing tests across athena-core and athena-cli would fail; if the 401 retry in claude.rs were edited, its existing tests would fail.",
+      "seam": "The existing test suite; no new seam. The only default-driver behavior change is the trait default method, which returns Valid for any driver not named `claude-code` (core fixtures use `FakeAgentDriver`, name `fake`, fake.rs:80)."
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff: CHANGELOG.md gains one new bullet at the top of `### Changed` under `## [Unreleased]` (CHANGELOG.md:8-12) or `### Added` (line 20): it names the request (job 20261101-163757-483n retry), the root cause (a producer started on an expired login and failed late with a 401), the fix (probe, four gates, hold, drain label), limits (unknown expiry passes; the critic and later rounds are not probed; the real credentials location is unverified) and the tests. docs/decisions.md gains `## D220 · ...` appended after D219 (line 7124 onward) in D218's layout (Status, Case, Root cause, Decision, Limits, Follow-ups, Alternatives, Tradeoff, Reversal cost, Provenance). The Provenance bullet states the rule: 'an agent stage starts only when the login probe says Valid, otherwise the job is held as an environment stop'. Nothing else in either file changes, and `git status` shows no path under records/ and no athena.toml.",
+      "command": "git diff -- CHANGELOG.md docs/decisions.md && git status",
+      "observes": "One CHANGELOG bullet and one appended decision; no existing entry edited; no records/ or athena.toml change.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "Host: where does the pinned Claude Code store the login, and in which field? The plan reads `$HOME/.claude/.credentials.json` and a millisecond expiry under `claudeAiOauth.expiresAt`. Nothing in the repository shows this (grep of crates/ for credentials and expiry found no such reader), so the producer's probe passes when the file or field is absent. If the login is kept in a keychain on the drain host, the gate never holds and only the mid-run 401 retry applies.",
+    "Host: does the pinned Claude Code refresh an expired access token on its own from a refresh token at the next call? If it does, an expired access-token time is not a real expiry, and the probe would hold jobs that would have run. The driver's own retry comment (claude.rs:498-500) says 'the login usually refreshes by itself within minutes', which suggests that is possible. The fix would be to read a different field or to pass when a refresh token is present."
+  ],
+  "producer_section_sha256": "3b63e3655fe8b3701625a73de1ab8c6732d102e9e0f39c494dbfc34742ef9c17"
+}

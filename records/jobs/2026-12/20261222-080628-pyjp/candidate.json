@@ -1,0 +1,196 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261222-080628-pyjp",
+  "base_commit": "6680c6cdd3853469af67f78fc0a721afb34c4625",
+  "base_fingerprint": "sha256:a6e9abbff4863ba87260577128f56389e2fdfc091257ed03f1550cb01c0ec691",
+  "previous_job": "20261109-200532-sans",
+  "candidate_commit": "f4a60e804cfab74001f58de4b02cbca4638a0130",
+  "candidate_tree": "7ef91770c3b485a9ab89a46fa04a3658e5c1b8e9",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 631810
+    },
+    {
+      "path": "crates/athena-agent/src/claude.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 68797
+    },
+    {
+      "path": "crates/athena-agent/src/lib.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 7064
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 454436
+    },
+    {
+      "path": "crates/athena-cli/src/wiring.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 11630
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 108928
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 33129
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 152077
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 581930
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 639393
+    }
+  ],
+  "fingerprint": "sha256:87acd5f62d17fdb6d55775b8faf0193d118c43e6d9cb74e6586c9caddcd19234",
+  "violations": [],
+  "producer_report": {
+    "summary": "Added a login-validity probe and hold. A job whose stored agent login is expired, or ends inside the stage's time limit, with no refresh token to renew it, is now held as an environment stop before any agent stage starts. The probe is in claude.rs (`LoginStatus`, `login_status_at`, `login_status_from`, `login_status`). The `AgentDriver` trait gets a default `login_status` that returns Valid. `ClaudeCodeDriver` and `DeferredDriver` override it. `Athena::login_gate` and the new `LoginExpired` hold, with the text `environment: login expired ... re-authenticate`, are in disk.rs. run/mod.rs asks before the reader (queued and unread jobs), at dispatch before `dispatch_disk_gate` (with a zero deadline), before the planner, before the producer's baseline build, and before the verifier replay (each with that stage's own limit). A hold at dispatch or at a reader commits nothing. The three stage holds go through the new `hold_for_login` in close.rs, built on `commit_hold`, with no candidate and no resume mark of its own. The drain's retry read is gated too. drain.rs counts the hold as held, labels it `environment: login expired`, and neither fails the item nor ends the run. The mid-run 401 retry is untouched. Added CHANGELOG bullet and decision D220. Not measured: the live effect, and the location and field names of the stored login (not verified against the pinned Claude Code).",
+    "files": [
+      "crates/athena-agent/src/claude.rs",
+      "crates/athena-agent/src/lib.rs",
+      "crates/athena-cli/src/wiring.rs",
+      "crates/athena-core/src/disk.rs",
+      "crates/athena-core/src/run/close.rs",
+      "crates/athena-core/src/run/mod.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "crates/athena-cli/src/drain.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-agent login_status",
+        "result": "pass",
+        "note": "11 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib login_",
+        "result": "pass",
+        "note": "15 passed, including the 6 new login_gate tests and 2 new disk tests"
+      },
+      {
+        "command": "cargo test -p athena-cli --lib login_",
+        "result": "pass",
+        "note": "5 passed (4 in drain.rs, 1 in wiring.rs)"
+      },
+      {
+        "command": "cargo test -p athena-core",
+        "result": "pass",
+        "note": "1712 passed, 1 ignored; integration tests ok"
+      },
+      {
+        "command": "cargo test -p athena-cli",
+        "result": "pass",
+        "note": "all test binaries ok"
+      },
+      {
+        "command": "cargo test -p athena-agent",
+        "result": "pass",
+        "note": "92 passed, 2 ignored"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib mirrors",
+        "result": "pass",
+        "note": "47 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed; no banned words"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "clean after `cargo fmt --all`"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "crates/athena-agent/src/claude.rs gains a login-validity probe that returns expired when the login is expired or expires within a given deadline. git diff shows crates/athena-core/src/run/mod.rs calling it before the dispatch_disk_gate/producer start and before each agent stage, not only after a 401.",
+        "status": "met",
+        "evidence": "claude.rs defines `pub enum LoginStatus`, `login_status_at` (Expired when expiry minus now is at or inside `within` and no non-empty refresh token), `login_status_from` and `login_status`, plus `fn login_status` in the `impl AgentDriver for ClaudeCodeDriver` block. mod.rs calls `login_gate`: in `dispatch` above `dispatch_disk_gate` (zero deadline), in `go_job` through `refuse_expired_login` before `read_queued` and `read_unread`, before `plan_round`, before `baseline_stage` and before `replay_stage`. The drain's retry read in drain.rs calls it too. No hunk in `invoke`, `retry_after_login_expiry`, `retry_spec` or `api_error_status`. Ran `cargo test -p athena-agent login_status`: 11 passed (expired, no refresh token, inside deadline, beyond deadline, equal to deadline, refresh token, API key and OAuth variables, missing file or field, bad JSON)."
+      },
+      {
+        "criterion": "On an expired result the job is held through the existing environment-stop path modelled on hold_for_disk/write_hold, and the message tells the user to re-authenticate. The diff shows no candidate or resume mark is created on this path. crates/athena-cli/src/drain.rs reports it as an environment hold.",
+        "status": "met",
+        "evidence": "close.rs `hold_for_login` calls `commit_hold` with `write_login_hold` and calls neither `write_resume_mark` nor `keep_unfinished_work`; it builds no candidate. disk.rs adds `LoginExpired` (text starts `environment: login expired`, contains `re-authenticate`), `write_login_hold` and `read_login_hold`, and `AnyHold::Login`. drain.rs adds `held_outcome`, which labels the hold `environment: login expired`, `is_login_hold`, and an OR into `Read.held` and `Run.held`; its module doc has a new bullet. Ran `cargo test -p athena-core --lib login_` (marker round trip, text, StopCause::OtherEnvironment, not keeps_unfinished_work) and `cargo test -p athena-cli --lib login_`: all pass."
+      },
+      {
+        "criterion": "A new test in crates/athena-core/src/run/tests.rs uses an expired-login stub. It asserts dispatch holds the job as an environment stop and the producer stub's call counter stays 0. Run `cargo test`: it passes, and it would fail if the gate call were removed.",
+        "status": "met",
+        "evidence": "`login_gate_expired_at_dispatch_holds_the_job_and_starts_no_producer` in run/tests.rs uses `LoginStub`, which answers Expired. It asserts the error downcasts to `LoginExpired`, the UI says `held       environment: login expired ... re-authenticate`, `counts.all() == (0, 0, 1, 0)` (the one reader call was at `ask`), the stub saw the deadlines `[Duration::ZERO]`, the job is Proposed with no candidate, no `Held:` commit and no resume mark, the marker is `AnyHold::Login`, and the status hold text matches. Sibling tests cover the planner, producer, verifier (with a retry that resumes) and reader gates. Ran `cargo test -p athena-core --lib login_`: 15 passed. Removing the dispatch gate would change the recorded deadlines from `[ZERO]` and leave the job Dispatched with a Held commit, so the test would fail. I did not run that mutation."
+      },
+      {
+        "criterion": "A second test with a valid-login stub shows the producer runs once and the job proceeds as before. Run `cargo test` and see it pass.",
+        "status": "met",
+        "evidence": "`login_gate_valid_login_runs_the_producer_once_and_the_job_proceeds` in run/tests.rs: Valid stub, job Landed, `counts.all() == (0, 1, 1, 1)`, deadlines `[ZERO, producer_timeout_s, verifier_timeout_s]`, no hold marker, no `Held:` commit, README edited, and the same state as a plain `athena()` job. Ran `cargo test -p athena-core --lib login_`: passes."
+      },
+      {
+        "criterion": "Existing tests pass and no unrelated behavior changes, including the mid-run 401 retry tests in claude.rs. Run `cargo test`, `cargo clippy` and `cargo fmt --check`, each as its own command; all pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded runs. Ran separately in the working copy: `cargo test -p athena-agent` (92 passed, 2 ignored), `cargo test -p athena-core` (1712 passed, 1 ignored, plus the integration tests), `cargo test -p athena-cli` (all test binaries ok, including `--test mirrors`), `cargo test -p xtask --test policy` (22 passed), `cargo clippy --all-targets --locked -- -D warnings` (clean) and `cargo fmt --all --check` (clean). The 401 retry code is unchanged."
+      },
+      {
+        "criterion": "CHANGELOG.md gains an entry. docs/decisions.md gets a new appended decision with a Provenance bullet that states the rule. No existing entry is edited, and nothing under records/ or athena.toml changes.",
+        "status": "met",
+        "evidence": "CHANGELOG.md has one new bullet at the top of `### Changed` under `## [Unreleased]`. docs/decisions.md has a new `## D220` appended after D219, with a Provenance bullet that states the rule: an agent stage starts only on Valid; Expired holds the job as an environment stop, never failed; the probe says Expired only for a login that cannot renew itself. `git status --short` lists only the ten files in `files`; nothing under records/ and no athena.toml. `cargo test -p athena-core --lib mirrors` (47 passed) and `cargo test -p athena-cli --test mirrors` (4 passed)."
+      }
+    ],
+    "open_issues": [
+      "Host: the credentials location (`~/.claude/.credentials.json`) and field names (`claudeAiOauth.expiresAt` in ms, `claudeAiOauth.refreshToken`) are taken from the form Claude Code is known to write and are not verified against the pinned 2.1.302. If they differ, the probe answers Valid and only the mid-run 401 retry applies. Stated in D220 and the CHANGELOG.",
+      "Departure from the plan: the dispatch gate sits at the top of `dispatch`, before the re-read branch and `dispatch_disk_gate`, not directly above `dispatch_disk_gate`, so it also covers the reader that a changed configuration starts. It is still before the disk gate.",
+      "The plan said `refuse_expired_login` would be private; it is `pub` on `Athena` because drain.rs calls it from the cli crate.",
+      "User question left open: interactive `athena ask` and `athena retry` are not gated; extending the gate to `first_reading` is a one-call follow-up.",
+      "Not run by me: the 'would fail if the gate call were removed' mutation of the dispatch gate."
+    ],
+    "mistakes": [
+      "The first compile of the new tests failed because the local `repo` variable shadowed the `repo()` helper. Fixed with `super::repo()` and `super::athena(..)`."
+    ],
+    "learnings": [
+      "The Bash hook refuses sed, echo and here-documents. New test code must go in through Edit.",
+      "drain.rs holds are classified by `Read.held` and `Run.held`; `held_outcome` now labels them by the start of the reason text.",
+      "`Athena.driver` is a pub `Arc<dyn AgentDriver>`, so a stub driver can be swapped into a fixture after construction.",
+      "In `login_gate` tests, locals named `repo` and `athena` shadow the module's helper functions; use `super::repo()` and `super::athena(..)` there."
+    ],
+    "desires": [
+      "A way to read the pinned Claude Code's real credentials layout, to verify the file path and field names the probe assumes."
+    ]
+  }
+}
