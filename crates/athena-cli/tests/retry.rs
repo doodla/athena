@@ -11,7 +11,11 @@ use athena_agent::fake::{FakeTurn, Script};
 use athena_core::Athena;
 use athena_core::run::GoResult;
 use athena_core::store::{JobState, Records};
-use athena_data::records::{AcceptedBy, InvocationOutcome, OutcomeState, Role};
+use athena_data::JobId;
+use athena_data::records::{
+    AcceptedBy, Intervention, InterventionCategory, InterventionSource, IntrospectionTrigger,
+    InvocationOutcome, OutcomeState, Role,
+};
 use common::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -1085,7 +1089,7 @@ fn the_retry_command_takes_a_job_and_the_same_options_as_ask() {
     let retry = run(&["retry", "--help"]);
     assert!(retry.contains("<JOB>"), "{retry}");
     let ask = run(&["ask", "--help"]);
-    for option in ["--yes", "--json"] {
+    for option in ["--yes", "--json", "--force"] {
         assert!(retry.contains(option), "retry lacks {option}");
         assert!(ask.contains(option));
     }
@@ -1454,4 +1458,669 @@ fn retrying_a_login_expiry_stop_resumes_from_the_kept_work() {
             .exists()
     );
     assert!(athena.check_history().unwrap().violations.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// A retry typed by hand is refused when a retry of the job is already open or its failure review is pending,
+// unless `--force` is given, which records an intervention. Automatic retries keep their rules.
+
+/// How many request jobs the records at HEAD hold.
+fn request_jobs(fx: &Fixture) -> usize {
+    Records::load(&fx.git, &fx.head())
+        .unwrap()
+        .request_jobs()
+        .len()
+}
+
+fn interventions_of(fx: &Fixture) -> Vec<Intervention> {
+    Records::load(&fx.git, &fx.head()).unwrap().interventions
+}
+
+/// The introspection event `defer` keeps while the kill switch is on, for a rejected `job`.
+fn pending_event(job: &str) -> athena_core::introspect::Event {
+    athena_core::introspect::Event {
+        trigger: IntrospectionTrigger::Rejection,
+        job: Some(JobId::parse(job).unwrap()),
+        intervention: None,
+        class_of_work: "other".into(),
+        category: "rejected".into(),
+        what: "The job was rejected.".into(),
+        why: "A check failed.".into(),
+        at: jiff::Timestamp::UNIX_EPOCH,
+        planning_stopped: false,
+    }
+}
+
+/// Puts `job`'s event in the pending queue, as the code that defers an introspection does.
+fn write_pending_event(athena: &Athena, job: &str) {
+    let dir = athena.state.introspect_pending_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("job-{job}.json")),
+        serde_json::to_vec_pretty(&pending_event(job)).unwrap(),
+    )
+    .unwrap();
+}
+
+fn assert_refused_naming(error: &str, job: &str, retry: &str) {
+    assert!(error.contains(retry), "{error}");
+    assert!(error.contains(job), "{error}");
+    assert!(error.contains("Nothing was started"), "{error}");
+    assert!(error.contains("--force"), "{error}");
+}
+
+#[test]
+fn hand_retry_refuses_a_second_retry_of_a_failed_job_naming_the_first() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    let (first, _, _) = athena
+        .queue_retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+    let first = first.to_string();
+    let (head, jobs, interventions) = (fx.head(), request_jobs(&fx), interventions_of(&fx).len());
+
+    let queued = athena
+        .queue_retry_by_hand(&job, false, &Lines::default())
+        .unwrap_err()
+        .to_string();
+    let read = athena
+        .retry_by_hand(&job, false, &Lines::default())
+        .unwrap_err()
+        .to_string();
+
+    assert_refused_naming(&queued, &job, &first);
+    assert_refused_naming(&read, &job, &first);
+    assert!(
+        queued.contains("athena go"),
+        "names the next step: {queued}"
+    );
+    assert_eq!(fx.head(), head, "nothing was recorded");
+    assert_eq!(request_jobs(&fx), jobs, "no new job was created");
+    assert_eq!(interventions_of(&fx).len(), interventions);
+    // The rule is for a hand retry: the automatic path still queues a second one.
+    let (again, _, _) = athena.queue_retry(&job, &Lines::default()).unwrap();
+    assert_ne!(again.to_string(), first);
+}
+
+#[test]
+fn hand_retry_refuses_a_retry_of_a_retry_against_the_original() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    // The first retry runs and is rejected: it is finished work, so retrying it is allowed.
+    let (first, _) = athena.retry(&job, &Lines::default()).unwrap();
+    let first = first.job.to_string();
+    assert_eq!(
+        run_retry(&athena, &first).state,
+        OutcomeState::Rejected,
+        "the retry is rejected too"
+    );
+    let (second, _) = athena
+        .retry_by_hand(&first, false, &Lines::default())
+        .unwrap();
+    let second = second.job.to_string();
+    let head = fx.head();
+
+    for target in [&job, &first] {
+        let error = athena
+            .queue_retry_by_hand(target, false, &Lines::default())
+            .unwrap_err()
+            .to_string();
+        assert_refused_naming(&error, target, &second);
+    }
+    assert_eq!(fx.head(), head, "nothing was recorded");
+
+    // Closing the open retry lifts the refusal.
+    athena
+        .close(&second, "not wanted", &Lines::default())
+        .unwrap();
+    athena
+        .retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+}
+
+#[test]
+fn hand_retry_of_an_interrupted_job_with_a_standing_retry_needs_force() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = interrupted(&fx, &athena, "remove the readme");
+    let (first, _, _) = athena
+        .queue_retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+    let first = first.to_string();
+    let head = fx.head();
+
+    let error = athena
+        .retry_by_hand(&job, false, &Lines::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already retried"), "{error}");
+    assert_refused_naming(&error, &job, &first);
+    assert_eq!(fx.head(), head);
+
+    let (second, _, _) = athena
+        .queue_retry_by_hand(&job, true, &Lines::default())
+        .unwrap();
+    assert_ne!(second.to_string(), first);
+    assert_eq!(interventions_of(&fx).len(), 1);
+}
+
+#[test]
+fn hand_retry_refuses_while_the_failure_review_is_pending() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    // The kill switch defers the introspection, as it does in production.
+    athena.stop().unwrap();
+    assert!(
+        athena
+            .introspect_job(&JobId::parse(&job).unwrap(), &Lines::default())
+            .is_none()
+    );
+    assert_eq!(athena.pending_introspections().len(), 1);
+    let head = fx.head();
+
+    // With the switch on, the user is told about the switch first, and `--force` does not get past it.
+    for force in [false, true] {
+        let error = athena
+            .retry_by_hand(&job, force, &Lines::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kill switch"), "{error}");
+    }
+    std::fs::remove_file(athena.state.registry().stop_file()).unwrap();
+
+    for error in [
+        athena
+            .retry_by_hand(&job, false, &Lines::default())
+            .unwrap_err()
+            .to_string(),
+        athena
+            .queue_retry_by_hand(&job, false, &Lines::default())
+            .unwrap_err()
+            .to_string(),
+        athena
+            .ask_by_hand(&format!("try again on {job}"), false, &Lines::default())
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(error.contains("failure review"), "{error}");
+        assert!(error.contains("pending"), "{error}");
+        assert!(error.contains(&job), "{error}");
+        assert!(error.contains("Nothing was started"), "{error}");
+    }
+    assert_eq!(fx.head(), head, "nothing was queued");
+    let view = athena.status().unwrap();
+    assert!(
+        view.next
+            .iter()
+            .any(|l| l.contains(&job) && l.contains("failure review pending")),
+        "{:?}",
+        view.next
+    );
+
+    // The review runs and records; the same call then succeeds, so the refusal came from the guard.
+    model.say_with(|p| answer(p, "The job removed README.md.", "Nothing stops a deletion."));
+    assert_eq!(athena.run_pending_introspections(&Lines::default()), 1);
+    assert!(athena.pending_introspections().is_empty());
+    let (proposal, seeded) = athena
+        .retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+    assert!(seeded, "the recorded review seeds the retry");
+    assert_ne!(proposal.job.as_str(), job);
+    assert!(
+        !athena
+            .status()
+            .unwrap()
+            .next
+            .iter()
+            .any(|l| l.contains("failure review pending")),
+    );
+}
+
+#[test]
+fn hand_retry_refuses_during_the_running_failure_review() {
+    use std::os::unix::process::CommandExt;
+    type Seen = (Vec<Result<(), String>>, String, String);
+    let model = Model::default();
+    let fx = Fixture::new();
+    let scenario = || Scenario {
+        edits: vec![("README.md".into(), None)],
+        ..Scenario::default()
+    };
+    let other = Arc::new(fx.athena(model.script(scenario().script())));
+    // While the first handle's introspection model call runs, the real driver registers the call's process
+    // group under the failed job and the introspection role. The fake driver does not, so the script
+    // registers a live group from the spec the production code built, and asks the second handle for a
+    // retry meanwhile.
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let base = model.script(scenario().script());
+    let (observer, handle) = (seen.clone(), other.clone());
+    let script: Script = Box::new(move |spec| {
+        if spec.system_prompt.starts_with(MARKER) {
+            let mut sleeper = Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = sleeper.id() as i32;
+            let registry = handle.state.registry();
+            registry
+                .register(pgid, &spec.job, spec.role.as_str())
+                .unwrap();
+            let before = handle.head().unwrap();
+            let ui = Lines::default();
+            let results = vec![
+                handle
+                    .retry_by_hand(&spec.job, false, &ui)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                handle
+                    .queue_retry_by_hand(&spec.job, false, &ui)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            ];
+            let after = handle.head().unwrap();
+            observer.lock().unwrap().push((results, before, after));
+            registry.unregister(pgid);
+            sleeper.kill().unwrap();
+            sleeper.wait().unwrap();
+        }
+        base(spec)
+    });
+    let athena = fx.athena(script);
+    let job = athena
+        .ask("remove the readme", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    model.say_with(|p| answer(p, "The job removed README.md.", "Nothing stops a deletion."));
+    match athena
+        .go(&job, AcceptedBy::User, &Lines::default())
+        .unwrap()
+    {
+        GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Rejected),
+        other => panic!("expected a finished job, got {other:?}"),
+    }
+
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the introspection call ran");
+    for (results, before, after) in seen.iter() {
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let error = result
+                .as_ref()
+                .expect_err("a retry during the review is refused");
+            assert!(error.contains("failure review"), "{error}");
+            assert!(error.contains("pending"), "{error}");
+            assert!(error.contains(&job), "{error}");
+        }
+        assert_eq!(before, after, "nothing was recorded");
+    }
+    // The review is recorded now and nothing is registered: the same call succeeds.
+    assert!(!other.running(&job));
+    other.retry_by_hand(&job, false, &Lines::default()).unwrap();
+}
+
+#[test]
+fn hand_retry_with_nothing_linked_queues_as_before() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let by_hand = reject(&model, &athena, "remove the readme", None, false);
+    let automatic = reject(&model, &athena, "remove the readme again", None, false);
+
+    let (a, seeded_a) = athena
+        .retry_by_hand(&by_hand, false, &Lines::default())
+        .unwrap();
+    let (b, seeded_b) = athena.retry(&automatic, &Lines::default()).unwrap();
+
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(seeded_a, seeded_b);
+    for (proposal, of) in [(&a, &by_hand), (&b, &automatic)] {
+        let job = &records.jobs[proposal.job.as_str()];
+        assert_eq!(job.state(), JobState::Proposed);
+        assert_eq!(
+            job.request.as_ref().unwrap().text,
+            format!("try again on {of}")
+        );
+        assert!(proposal.reading.is_some());
+    }
+    assert!(records.interventions.is_empty(), "no intervention");
+    // A forced call with nothing to override records nothing either.
+    let third = reject(&model, &athena, "remove the readme once more", None, false);
+    athena
+        .queue_retry_by_hand(&third, true, &Lines::default())
+        .unwrap();
+    assert!(interventions_of(&fx).is_empty());
+}
+
+#[test]
+fn hand_retry_with_force_queues_a_second_retry_and_records_an_intervention() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    let (first, _, _) = athena
+        .queue_retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+    let first = first.to_string();
+    assert!(interventions_of(&fx).is_empty());
+
+    let ui = Lines::default();
+    let (second, _, _) = athena.queue_retry_by_hand(&job, true, &ui).unwrap();
+    let second = second.to_string();
+    assert_ne!(second, first);
+    let request = format!("try again on {job}");
+    let third = athena
+        .ask_by_hand(&request, true, &ui)
+        .unwrap()
+        .job
+        .to_string();
+    let (fourth, _) = athena.queue_by_hand(&request, true, &ui).unwrap();
+    let fourth = fourth.to_string();
+
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let retries = records
+        .request_jobs()
+        .into_iter()
+        .filter(|j| j.request.as_ref().map(|r| r.text.as_str()) == Some(request.as_str()))
+        .count();
+    assert_eq!(retries, 4, "the first and three forced ones");
+    assert_eq!(records.interventions.len(), 3, "one per forced call");
+    for (intervention, new_job) in records.interventions.iter().zip([&second, &third, &fourth]) {
+        assert_eq!(
+            intervention.category,
+            InterventionCategory::OverrodeDecision
+        );
+        assert_eq!(intervention.source, InterventionSource::Observed);
+        assert_eq!(
+            intervention.job.as_ref().map(JobId::as_str),
+            Some(new_job.as_str())
+        );
+        assert!(intervention.what.contains(&job), "{}", intervention.what);
+        assert!(intervention.what.contains(&first), "{}", intervention.what);
+    }
+    assert!(
+        ui.0.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("intervention")),
+        "{:?}",
+        ui.0.lock().unwrap()
+    );
+    // It is no open work: status lists no follow-up for it.
+    assert!(
+        !next_lines(&athena)
+            .iter()
+            .any(|l| l.contains("follow up intervention")),
+        "{:?}",
+        next_lines(&athena)
+    );
+
+    // A pending review is overridden the same way, and the intervention says so.
+    let other = reject(&model, &athena, "remove the readme again", None, false);
+    write_pending_event(&athena, &other);
+    assert!(athena.retry_by_hand(&other, false, &ui).is_err());
+    let count = interventions_of(&fx).len();
+    athena.retry_by_hand(&other, true, &ui).unwrap();
+    let after = interventions_of(&fx);
+    assert_eq!(after.len(), count + 1);
+    assert!(
+        after
+            .last()
+            .unwrap()
+            .what
+            .contains("failure review was pending"),
+        "{}",
+        after.last().unwrap().what
+    );
+}
+
+#[test]
+fn hand_re_ask_refuses_in_any_letter_case_with_trailing_punctuation() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    let (first, _, _) = athena
+        .queue_retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+    let first = first.to_string();
+    let head = fx.head();
+
+    for text in [
+        format!("Try Again On {job}."),
+        format!("TRY AGAIN ON {job}, please"),
+        format!("try again on {job}!"),
+    ] {
+        for error in [
+            athena
+                .ask_by_hand(&text, false, &Lines::default())
+                .unwrap_err()
+                .to_string(),
+            athena
+                .queue_by_hand(&text, false, &Lines::default())
+                .unwrap_err()
+                .to_string(),
+            athena
+                .queue_to_run_by_hand(&text, false, &Lines::default())
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert_refused_naming(&error, &job, &first);
+        }
+    }
+    assert_eq!(fx.head(), head, "nothing was recorded");
+}
+
+#[test]
+fn hand_re_ask_with_no_job_keeps_the_existing_error() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let head = fx.head();
+    let error = athena
+        .ask_by_hand("try again on", false, &Lines::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("say which job to try again on"), "{error}");
+    assert_eq!(fx.head(), head);
+}
+
+#[test]
+fn hand_re_ask_of_a_job_that_is_not_failed_keeps_the_existing_error() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let proposed = athena
+        .ask("remove the readme", &Lines::default())
+        .unwrap()
+        .job
+        .to_string();
+    let head = fx.head();
+    let error = athena
+        .ask_by_hand(&format!("try again on {proposed}"), true, &Lines::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("only a rejected or failed job"), "{error}");
+    assert_eq!(fx.head(), head);
+    assert!(interventions_of(&fx).is_empty());
+    // A request that is not a retry is untouched by the flag.
+    athena
+        .ask_by_hand("add a greeting", true, &Lines::default())
+        .unwrap();
+    assert!(interventions_of(&fx).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The commands a person types: the built binary under the nested marker, with a scratch directory.
+
+const CITED_JOB: &str = "20261010-153012-k7q2";
+
+fn nested(
+    root: &std::path::Path,
+    scratch: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_athena"))
+        .current_dir(root)
+        .env("ATHENA_NESTED", CITED_JOB)
+        .env("ATHENA_SCRATCH_DIR", scratch)
+        .env_remove("CI")
+        .env_remove("ATHENA_JOB_WORKER")
+        .env_remove("ATHENA_DRAIN_WORKER")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn scratch_records(scratch: &std::path::Path) -> Records {
+    let git = athena_git::Git::at(scratch.join("repo"));
+    let head = git.head().unwrap().unwrap();
+    Records::load(&git, &head).unwrap()
+}
+
+/// Commits what the in-process setup left, so a nested copy of the tree holds the records.
+fn keep_the_records(fx: &Fixture) {
+    fx.git.run(["add", "-A"]).unwrap();
+    let _ = fx.git.run(["commit", "-q", "-m", "keep the records"]);
+}
+
+/// A repository holding a rejected job and a queued retry of it, committed so a nested copy holds them.
+fn failed_job_with_a_queued_retry() -> (Fixture, String, String) {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    let (first, _, _) = athena
+        .queue_retry_by_hand(&job, false, &Lines::default())
+        .unwrap();
+    drop(athena);
+    keep_the_records(&fx);
+    (fx, job, first.to_string())
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn cli_retry_refuses_a_second_retry_of_a_failed_job_naming_the_first() {
+    let (fx, job, first) = failed_job_with_a_queued_retry();
+    let jobs = request_jobs(&fx);
+    let scratch = tempfile::tempdir().unwrap();
+
+    let out = nested(fx.root(), scratch.path(), &["retry", &job]);
+
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    assert_refused_naming(&text(&out.stderr), &job, &first);
+    assert_eq!(scratch_records(scratch.path()).request_jobs().len(), jobs);
+}
+
+#[test]
+fn cli_ask_refuses_a_second_retry_by_a_re_ask_naming_the_first() {
+    let (fx, job, first) = failed_job_with_a_queued_retry();
+    let jobs = request_jobs(&fx);
+    let scratch = tempfile::tempdir().unwrap();
+
+    for args in [
+        vec!["ask".to_string(), format!("Try Again On {job}.")],
+        vec![
+            "ask".into(),
+            "--later".into(),
+            format!("try again on {job}"),
+        ],
+    ] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = nested(fx.root(), scratch.path(), &args);
+        assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+        assert_refused_naming(&text(&out.stderr), &job, &first);
+    }
+    assert_eq!(scratch_records(scratch.path()).request_jobs().len(), jobs);
+}
+
+#[test]
+fn cli_retry_refuses_while_the_failure_review_is_pending() {
+    let model = Model::default();
+    let (fx, athena) = setup(&model);
+    let job = reject(&model, &athena, "remove the readme", None, false);
+    drop(athena);
+    keep_the_records(&fx);
+    let jobs = request_jobs(&fx);
+    let scratch = tempfile::tempdir().unwrap();
+    let pending = scratch.path().join("state/introspect-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(
+        pending.join(format!("job-{job}.json")),
+        serde_json::to_vec_pretty(&pending_event(&job)).unwrap(),
+    )
+    .unwrap();
+
+    let out = nested(fx.root(), scratch.path(), &["retry", &job]);
+
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    let error = text(&out.stderr);
+    assert!(error.contains("failure review"), "{error}");
+    assert!(error.contains("pending"), "{error}");
+    assert!(error.contains(&job), "{error}");
+    assert_eq!(scratch_records(scratch.path()).request_jobs().len(), jobs);
+}
+
+#[test]
+fn cli_retry_with_force_queues_a_second_retry_and_records_an_intervention() {
+    let (fx, job, first) = failed_job_with_a_queued_retry();
+    let jobs = request_jobs(&fx);
+    let scratch = tempfile::tempdir().unwrap();
+    let refused = nested(fx.root(), scratch.path(), &["retry", &job, "--json"]);
+    assert_ne!(refused.status.code(), Some(0));
+
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &["retry", &job, "--force", "--json"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let records = scratch_records(scratch.path());
+    assert_eq!(records.request_jobs().len(), jobs + 1);
+    let [intervention] = records.interventions.as_slice() else {
+        panic!("one intervention, got {:?}", records.interventions)
+    };
+    assert_eq!(
+        intervention.category,
+        InterventionCategory::OverrodeDecision
+    );
+    assert_eq!(intervention.source, InterventionSource::Observed);
+    assert!(intervention.what.contains(&first), "{}", intervention.what);
+    let new_job = intervention.job.as_ref().unwrap().as_str();
+    assert_ne!(new_job, first);
+    assert_eq!(
+        records.jobs[new_job].request.as_ref().unwrap().text,
+        format!("try again on {job}")
+    );
+}
+
+#[test]
+fn cli_ask_with_force_queues_a_second_retry_and_records_an_intervention() {
+    let (fx, job, first) = failed_job_with_a_queued_retry();
+    let jobs = request_jobs(&fx);
+    let scratch = tempfile::tempdir().unwrap();
+    let request = format!("try again on {job}");
+    let refused = nested(fx.root(), scratch.path(), &["ask", "--later", &request]);
+    assert_ne!(refused.status.code(), Some(0));
+
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &["ask", "--later", "--force", &request],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let records = scratch_records(scratch.path());
+    assert_eq!(records.request_jobs().len(), jobs + 1);
+    let [intervention] = records.interventions.as_slice() else {
+        panic!("one intervention, got {:?}", records.interventions)
+    };
+    assert_eq!(
+        intervention.category,
+        InterventionCategory::OverrodeDecision
+    );
+    assert!(intervention.what.contains(&first), "{}", intervention.what);
 }

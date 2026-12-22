@@ -292,6 +292,287 @@ pub fn retry_follow_up(records: &Records, retry: &str, running: bool) -> String 
     }
 }
 
+/// The refusal of a second retry of an interrupted job `id`, naming the retry `again` that stands for it.
+pub(super) fn interrupted_refusal(
+    records: &Records,
+    id: &JobId,
+    again: &str,
+    again_running: bool,
+) -> String {
+    format!(
+        "job {id} was interrupted and was already retried as job {again} ({}); {}. Nothing was started.",
+        records
+            .jobs
+            .get(again)
+            .map_or("unknown", |j| j.state().name()),
+        retry_follow_up(records, again, again_running)
+    )
+}
+
+/// The retries of `target` that are still open work, newest first: every request job other than `target`
+/// that is not closed and whose "try again on" chain ([`earlier_jobs`]) reaches `target`, so a retry of a
+/// retry counts as a retry of the original. A queued, proposed, declined, blocked or dispatched (running or
+/// interrupted) retry is open; a retry that is closed (landed, rejected, failed, dropped, ...) is finished
+/// work and does not count.
+pub fn open_retries_of(records: &Records, target: &str) -> Vec<String> {
+    let mut open: Vec<String> = records
+        .request_jobs()
+        .into_iter()
+        .filter(|j| j.id().as_str() != target)
+        .filter(|j| !matches!(j.state(), JobState::Closed(_)))
+        .filter(|j| {
+            earlier_jobs(records, j)
+                .iter()
+                .any(|e| e.id().as_str() == target)
+        })
+        .map(|j| j.id().as_str().to_string())
+        .collect();
+    // Job ids begin with their creation time, so the larger id is the newer job.
+    open.sort_by(|a, b| b.cmp(a));
+    open
+}
+
+/// What a forced hand retry overrode: the open retries that stood for the job, and whether its failure
+/// review was pending. [`Athena::record_override`] turns it into one intervention record.
+#[derive(Debug, Clone)]
+pub struct HandOverride {
+    target: JobId,
+    standing: Vec<String>,
+    review_pending: bool,
+    class: String,
+}
+
+impl Athena {
+    /// The one guard of a retry made by hand (`athena retry`, `athena ask "try again on <job>"`). A hand
+    /// retry is refused, with nothing recorded, when an interrupted job `id` was already retried (the rule
+    /// automatic retries keep), when a retry linked to `target` is open work ([`open_retries_of`]), or when
+    /// the failure review of `target` is pending ([`Athena::failure_review_pending`]): the same work would
+    /// otherwise be started twice, or started before the review that explains the failure has a result.
+    /// With `force` the refusal is skipped and what it would have refused is returned, to be recorded with
+    /// [`Athena::record_override`] once the retry exists. `None` when nothing was linked or pending.
+    ///
+    /// Applies to a `target` that is rejected, failed, timed out or stale, or dispatched with no process
+    /// working on it; any other state is left to `ask`, which refuses it with its own message. The caller
+    /// has already dropped the registry entries of dead processes.
+    pub(super) fn hand_retry_override(
+        &self,
+        records: &Records,
+        id: &JobId,
+        target: &JobId,
+        force: bool,
+    ) -> Result<Option<HandOverride>> {
+        let interrupted = |job: &JobId| {
+            records
+                .jobs
+                .get(job.as_str())
+                .is_some_and(|j| j.state() == JobState::Dispatched)
+                && !self.running(job.as_str())
+        };
+        let again_interrupted = if interrupted(id) {
+            retries_by_job(records).get(id.as_str()).cloned()
+        } else {
+            None
+        };
+        let applies = interrupted(target)
+            || matches!(
+                records.jobs.get(target.as_str()).map(JobRecords::state),
+                Some(JobState::Closed(
+                    OutcomeState::Rejected
+                        | OutcomeState::Failed
+                        | OutcomeState::TimedOut
+                        | OutcomeState::Stale
+                ))
+            );
+        let open = if applies {
+            open_retries_of(records, target.as_str())
+        } else {
+            Vec::new()
+        };
+        let review_pending = applies && self.failure_review_pending(records, target.as_str());
+        if again_interrupted.is_none() && open.is_empty() && !review_pending {
+            return Ok(None);
+        }
+        let hint = "Use --force to retry anyway; an intervention is then recorded.";
+        if !force {
+            if let Some(again) = &again_interrupted {
+                bail!(
+                    "{} {hint}",
+                    interrupted_refusal(records, id, again, self.running(again))
+                );
+            }
+            if let Some(newest) = open.first() {
+                let also = if open.len() > 1 {
+                    format!(" ({} more open retries are linked to it)", open.len() - 1)
+                } else {
+                    String::new()
+                };
+                bail!(
+                    "job {target} already has a retry in progress: job {newest} ({}){also}; {}. Nothing was started. {hint}",
+                    records
+                        .jobs
+                        .get(newest.as_str())
+                        .map_or("unknown", |j| j.state().name()),
+                    retry_follow_up(records, newest, self.running(newest))
+                );
+            }
+            bail!(
+                "the failure review of job {target} is pending: it was asked for and has no result yet, and a retry now would start without what it finds. Wait for it (`athena status` shows when it is done); if the kill switch deferred it, `athena start` runs it. Nothing was started. {hint}"
+            );
+        }
+        let mut standing = open;
+        if let Some(again) = again_interrupted
+            && !standing.contains(&again)
+        {
+            standing.push(again);
+        }
+        let head = self.head()?;
+        let config = JobConfig::at(&self.git, &head)?.config;
+        let class = records
+            .jobs
+            .get(target.as_str())
+            .and_then(JobRecords::class)
+            .filter(|c| config.is_class(c))
+            .or_else(|| config.is_class("other").then_some("other"))
+            .or_else(|| config.classes.list.first().map(String::as_str))
+            .unwrap_or("other")
+            .to_string();
+        Ok(Some(HandOverride {
+            target: target.clone(),
+            standing,
+            review_pending,
+            class,
+        }))
+    }
+
+    /// The guard for a hand request given as text: when `text` is "try again on <job>", runs
+    /// [`Athena::hand_retry_override`] for that job. `stopped_first` makes the kill switch the first refusal
+    /// (a request that is read or run); `ask --later` reads nothing and does not stop for it.
+    fn hand_text_override(
+        &self,
+        text: &str,
+        force: bool,
+        stopped_first: bool,
+    ) -> Result<Option<HandOverride>> {
+        if stopped_first {
+            self.refuse_if_stopped()?;
+        }
+        self.state.registry().reap();
+        let head = self.head()?;
+        let records = Records::load(&self.git, &head)?;
+        let Some(target) = retried_job(&records, text) else {
+            return Ok(None);
+        };
+        self.hand_retry_override(&records, &target, &target, force)
+    }
+
+    /// Writes the one intervention of a forced hand retry: category `overrode-decision`, source `observed`
+    /// (captured from the flag by Athena itself), for the new retry job `new_job`. It makes no model call.
+    /// When the commit fails the error names the job, which exists: the retry is not undone.
+    pub(super) fn record_override(
+        &self,
+        over: &HandOverride,
+        new_job: &JobId,
+        ui: &dyn Ui,
+    ) -> Result<()> {
+        let write = || -> Result<RecordId> {
+            let head = self.head()?;
+            let records = Records::load(&self.git, &head)?;
+            let mut id = RecordId::generate(crate::now());
+            while records.has_record_id(&id) {
+                id = RecordId::generate(crate::now());
+            }
+            let mut reasons = Vec::new();
+            if !over.standing.is_empty() {
+                reasons.push(format!(
+                    "{} already stood for it ({})",
+                    if over.standing.len() == 1 {
+                        "a retry"
+                    } else {
+                        "retries"
+                    },
+                    over.standing.join(", ")
+                ));
+            }
+            if over.review_pending {
+                reasons.push("its failure review was pending".to_string());
+            }
+            let intervention = Intervention {
+                id: id.clone(),
+                at: crate::now(),
+                what: format!(
+                    "Retried job {} again with --force: {}.",
+                    over.target,
+                    reasons.join(" and ")
+                ),
+                why: "The user passed --force, which skips the refusal of a second hand retry."
+                    .into(),
+                class_of_work: over.class.clone(),
+                category: InterventionCategory::OverrodeDecision,
+                job: Some(new_job.clone()),
+                source: InterventionSource::Observed,
+                with_staged_changes: false,
+            };
+            self.commit_records(
+                &[NewFile::record(&AnyRecord::Intervention(intervention))],
+                &message(
+                    &format!("Forced a retry of job {}", over.target),
+                    "The user passed --force to retry a job whose retry was already open or whose failure review was pending. No model was called.",
+                    &[
+                        ("Athena-Job", new_job.as_str().to_string()),
+                        ("Athena-Intervention", id.as_str().to_string()),
+                    ],
+                ),
+            )?;
+            Ok(id)
+        };
+        match write() {
+            Ok(id) => {
+                ui.line(&format!("recorded   intervention {id} (forced retry)"));
+                Ok(())
+            }
+            Err(error) => Err(error.context(format!(
+                "job {new_job} was recorded, but the intervention for --force was not; `athena intervene` can record it"
+            ))),
+        }
+    }
+
+    /// `athena ask` for a request typed by hand: like [`Athena::ask`], with the guard of
+    /// [`Athena::hand_retry_override`] first when the request is "try again on <job>".
+    pub fn ask_by_hand(&self, text: &str, force: bool, ui: &dyn Ui) -> Result<Proposal> {
+        let over = self.hand_text_override(text, force, true)?;
+        let proposal = self.ask(text, ui)?;
+        if let Some(over) = over {
+            self.record_override(&over, &proposal.job, ui)?;
+        }
+        Ok(proposal)
+    }
+
+    /// `athena ask --later` for a request typed by hand: like [`Athena::queue`], with the same guard.
+    pub fn queue_by_hand(&self, text: &str, force: bool, ui: &dyn Ui) -> Result<(JobId, String)> {
+        let over = self.hand_text_override(text, force, false)?;
+        let queued = self.queue(text)?;
+        if let Some(over) = over {
+            self.record_override(&over, &queued.0, ui)?;
+        }
+        Ok(queued)
+    }
+
+    /// `athena ask --yes` for a request typed by hand: like [`Athena::queue_to_run`], with the same guard.
+    pub fn queue_to_run_by_hand(
+        &self,
+        text: &str,
+        force: bool,
+        ui: &dyn Ui,
+    ) -> Result<(JobId, String)> {
+        let over = self.hand_text_override(text, force, true)?;
+        let queued = self.queue_to_run(text)?;
+        if let Some(over) = over {
+            self.record_override(&over, &queued.0, ui)?;
+        }
+        Ok(queued)
+    }
+}
+
 /// The job a request of the form "try again on <job>" may resume from its kept candidate: one that failed for
 /// an environment cause, or was interrupted (dispatched, and `running` says no process works on it; a job
 /// held for low disk space after its candidate was built is one, and the drain retries it by itself). See
@@ -585,7 +866,7 @@ pub(super) const MAX_RETRY_DEPTH: usize = 16;
 /// The jobs `job` is a retry of, nearest first, back to the first request that is not a retry. Empty
 /// when `job` is not a retry; when the chain breaks (unknown job, no request, a cycle, or too deep),
 /// the jobs reached so far are returned.
-pub(super) fn earlier_jobs<'a>(records: &'a Records, job: &'a JobRecords) -> Vec<&'a JobRecords> {
+pub(crate) fn earlier_jobs<'a>(records: &'a Records, job: &'a JobRecords) -> Vec<&'a JobRecords> {
     let mut current = job;
     let mut seen = vec![current.id().as_str().to_string()];
     let mut chain = Vec::new();
