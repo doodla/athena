@@ -203,6 +203,15 @@ impl std::fmt::Display for BudgetShort {
 
 impl std::error::Error for BudgetShort {}
 
+/// Who asks for a retry. An automatic caller (the drain, the steward, a re-read of a misread) keeps the
+/// rules it always had. A hand caller (`athena retry`, `athena ask "try again on <job>"`) also passes the one
+/// guard of `Athena::hand_retry_override`, and may set `force` to skip its refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryBy {
+    Automatic,
+    Hand { force: bool },
+}
+
 /// What `ask` and `correct` leave behind: a proposed (or declined) job, committed.
 #[derive(Debug, Clone)]
 pub struct Proposal {
@@ -1362,8 +1371,25 @@ impl Athena {
     /// has a retry standing for it (see [`retries_by_job`]) is refused, naming that retry; a retry closed
     /// without running does not count.
     pub fn retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(Proposal, bool)> {
-        let (request, seeded) = self.retry_request(job_ref, ui)?;
+        let (request, seeded, _) = self.retry_request(job_ref, RetryBy::Automatic, ui)?;
         let proposal = self.ask(&request, ui)?;
+        Ok((proposal, seeded))
+    }
+
+    /// `athena retry <job>` typed by hand: [`retry`](Athena::retry) with the guard of
+    /// [`Athena::hand_retry_override`] (a retry already open for the job, or its failure review pending, is
+    /// refused unless `force` is set; a forced retry records an intervention).
+    pub fn retry_by_hand(
+        &self,
+        job_ref: &str,
+        force: bool,
+        ui: &dyn Ui,
+    ) -> Result<(Proposal, bool)> {
+        let (request, seeded, over) = self.retry_request(job_ref, RetryBy::Hand { force }, ui)?;
+        let proposal = self.ask(&request, ui)?;
+        if let Some(over) = over {
+            self.record_override(&over, &proposal.job, ui)?;
+        }
         Ok((proposal, seeded))
     }
 
@@ -1372,15 +1398,39 @@ impl Athena {
     /// [`queue_to_run`](Athena::queue_to_run), without calling a model. `athena go <job>` or a drain reads and
     /// runs the queued job. The flag says whether the introspection record would seed the reading.
     pub fn queue_retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(JobId, String, bool)> {
-        let (request, seeded) = self.retry_request(job_ref, ui)?;
+        let (request, seeded, _) = self.retry_request(job_ref, RetryBy::Automatic, ui)?;
         let (job, commit) = self.queue_to_run(&request)?;
+        Ok((job, commit, seeded))
+    }
+
+    /// `athena retry <job> --yes` typed by hand: [`queue_retry`](Athena::queue_retry) with the guard of
+    /// [`retry_by_hand`](Athena::retry_by_hand).
+    pub fn queue_retry_by_hand(
+        &self,
+        job_ref: &str,
+        force: bool,
+        ui: &dyn Ui,
+    ) -> Result<(JobId, String, bool)> {
+        let (request, seeded, over) = self.retry_request(job_ref, RetryBy::Hand { force }, ui)?;
+        let (job, commit) = self.queue_to_run(&request)?;
+        if let Some(over) = over {
+            self.record_override(&over, &job, ui)?;
+        }
         Ok((job, commit, seeded))
     }
 
     /// The guards of a retry, before any reading: a paused line, an interrupted job already retried, the
     /// job the retry really targets and the admission budget. Returns the request to read ("try again on
-    /// <target>") and whether the introspection record seeds it.
-    fn retry_request(&self, job_ref: &str, ui: &dyn Ui) -> Result<(String, bool)> {
+    /// <target>"), whether the introspection record seeds it, and, for a forced hand retry, what it
+    /// overrode. `by` says who asks: an automatic caller (the drain, the steward, a re-read) keeps the
+    /// rule for an interrupted job only; a hand caller also passes the one guard of
+    /// [`Athena::hand_retry_override`] (after the kill switch, so its message is not hidden by "pending").
+    fn retry_request(
+        &self,
+        job_ref: &str,
+        by: RetryBy,
+        ui: &dyn Ui,
+    ) -> Result<(String, bool, Option<retry::HandOverride>)> {
         let head = self.head()?;
         let records = crate::store::Records::load(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
@@ -1392,25 +1442,31 @@ impl Athena {
         // A process that died (for example in a restart) no longer works on its job: drop its entry first, so
         // the job counts as interrupted below and in `ask`.
         self.state.registry().reap();
-        // An interrupted job stays dispatched after it is retried, so a second retry would do the same work
-        // twice. It is refused here, naming the first retry. Other states are left to `ask`.
-        if job.state() == JobState::Dispatched
+        let mut over = None;
+        if let RetryBy::Hand { .. } = by {
+            // The kill switch is read first, so its message is never hidden by "review pending"; `--force`
+            // does not get past it (`ask` and `queue_to_run` refuse as well).
+            self.refuse_if_stopped()?;
+        } else if job.state() == JobState::Dispatched
             && !self.running(id.as_str())
             && let Some(again) = retries_by_job(&records).get(id.as_str())
         {
+            // An interrupted job stays dispatched after it is retried, so a second retry would do the same
+            // work twice. It is refused here, naming the first retry. Other states are left to `ask`.
             bail!(
-                "job {id} was interrupted and was already retried as job {again} ({}); {}. Nothing was started.",
-                records
-                    .jobs
-                    .get(again.as_str())
-                    .map_or("unknown", |j| j.state().name()),
-                retry_follow_up(&records, again, self.running(again))
+                "{}",
+                retry::interrupted_refusal(&records, &id, again, self.running(again))
             );
         }
         // A job the capability preflight stopped did no work. When it was itself a retry, a retry of it retries
         // the job it retried, so the stored request and every reader of that link see the real chain. The
         // pause check and the interrupted-retry guard above keep the job the user named.
         let target = crate::preflight::retry_target(&records, &id);
+        // The one guard of a hand retry: the interrupted-job rule, an open linked retry, a pending failure
+        // review. It runs before anything is printed, so a refusal leaves no output but its error.
+        if let RetryBy::Hand { force } = by {
+            over = self.hand_retry_override(&records, &id, &target, force)?;
+        }
         if target != id {
             ui.line(&format!(
                 "retry      job {id} stopped at the capability preflight without doing work; this retries job {target}, the job it retried"
@@ -1437,7 +1493,7 @@ impl Athena {
                 }
             ));
         }
-        Ok((request, seeded))
+        Ok((request, seeded, over))
     }
 
     /// `athena correct`: records a one-line correction (or an answer), and reads again.

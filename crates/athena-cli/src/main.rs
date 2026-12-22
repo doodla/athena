@@ -50,6 +50,10 @@ enum Command {
         /// Only record the request, to be read and run later with `athena go`; no model is called.
         #[arg(long)]
         later: bool,
+        /// For a request "try again on <job>": retry even when a retry of the job is already open or its
+        /// failure review is pending; records an intervention.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -65,6 +69,10 @@ enum Command {
         /// reads and runs it (the reading is in the worker's log; its acceptance stays unresolved).
         #[arg(long)]
         yes: bool,
+        /// Retry even when a retry of the job is already queued or running, or its failure review is
+        /// pending; records an intervention.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1284,9 +1292,15 @@ fn run(cli: Cli) -> Result<u8> {
             request,
             yes,
             later,
+            force,
             json,
-        } => commands::ask(request, yes, later, json),
-        Command::Retry { job, yes, json } => commands::retry(job, yes, json),
+        } => commands::ask(request, yes, later, force, json),
+        Command::Retry {
+            job,
+            yes,
+            force,
+            json,
+        } => commands::retry(job, yes, force, json),
         Command::Propose { json } => commands::propose(json),
         Command::ScoreJev { cut, derive, json } => commands::score_jev(cut, derive, json),
         Command::Review {

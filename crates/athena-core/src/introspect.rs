@@ -72,6 +72,11 @@ use std::time::Duration;
 /// The most earlier cases passed to the model (an estimate; `defaults-loop.md` section 3.3).
 pub const CASE_CAP: usize = 5;
 
+/// The role an introspection's model call runs under. The agent driver registers the call's process group
+/// under the event's job id and this role's name, so [`Athena::jobs_with_pending_review`] finds a review that
+/// is running now by the same value the call is built with.
+pub const INTROSPECTION_ROLE: Role = Role::Reader;
+
 // ---------------------------------------------------------------------------------------------------------
 // A class kept despite the record's own contradictions (D216).
 // ---------------------------------------------------------------------------------------------------------
@@ -1680,6 +1685,56 @@ impl Athena {
             .collect()
     }
 
+    /// The jobs whose failure review is pending: closed `rejected` or `failed`, with no recorded rejection or
+    /// failure introspection, and either an event in the pending queue ([`Athena::pending_introspections`]) or a
+    /// live process registered for the job with the introspection role (the model call that is running the
+    /// review now). The candidates are the queue files and the registry entries, so the cost does not grow with
+    /// the history. Read-only.
+    pub fn jobs_with_pending_review(&self, records: &GitRecords) -> BTreeSet<String> {
+        let mut candidates: BTreeSet<String> = self
+            .pending_introspections()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.trigger,
+                    IntrospectionTrigger::Rejection | IntrospectionTrigger::Failure
+                )
+            })
+            .filter_map(|e| e.job.map(|j| j.as_str().to_string()))
+            .collect();
+        candidates.extend(
+            self.state
+                .registry()
+                .entries()
+                .into_iter()
+                .filter(|e| e.what == INTROSPECTION_ROLE.as_str())
+                .map(|e| e.job),
+        );
+        candidates.retain(|job| {
+            let closed_unlanded = records.jobs.get(job).is_some_and(|j| {
+                matches!(
+                    j.state(),
+                    crate::store::JobState::Closed(OutcomeState::Rejected | OutcomeState::Failed)
+                )
+            });
+            let reviewed = records.introspections.iter().any(|i| {
+                i.job.as_ref().is_some_and(|j| j.as_str() == job)
+                    && matches!(
+                        i.trigger,
+                        IntrospectionTrigger::Rejection | IntrospectionTrigger::Failure
+                    )
+                    && i.status == IntrospectionStatus::Recorded
+            });
+            closed_unlanded && !reviewed
+        });
+        candidates
+    }
+
+    /// Whether the failure review of `job` is pending (see [`Athena::jobs_with_pending_review`]).
+    pub fn failure_review_pending(&self, records: &GitRecords, job: &str) -> bool {
+        self.jobs_with_pending_review(records).contains(job)
+    }
+
     /// Queues every event whose only introspections failed with the kill switch on: they never reached the
     /// model, and nothing else records a diagnosis for the event. An event that has a recorded introspection,
     /// or a failure for another reason, is left alone, as is one already pending. Returns the number queued.
@@ -2346,7 +2401,7 @@ impl Athena {
                 .map_or(id.as_str(), JobId::as_str)
                 .to_string(),
             seq: 0,
-            role: Role::Reader,
+            role: INTROSPECTION_ROLE,
             model: config.models.reader.clone(),
             effort: config.models.reader_effort.clone(),
             system_prompt: SYSTEM_PROMPT.to_string(),

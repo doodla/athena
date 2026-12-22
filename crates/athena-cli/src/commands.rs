@@ -4,10 +4,18 @@
 use super::*;
 use std::path::Path;
 
-pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> Result<u8> {
+/// `force` is only passed on: the guard that refuses a second hand retry of a job ("try again on <job>")
+/// lives in the library (`Athena::hand_retry_override`), so this command and `retry` share it.
+pub(crate) fn ask(
+    request: Vec<String>,
+    yes: bool,
+    later: bool,
+    force: bool,
+    json: bool,
+) -> Result<u8> {
     let athena = open(true)?;
     if later {
-        let (job, commit) = athena.queue(&request.join(" "))?;
+        let (job, commit) = athena.queue_by_hand(&request.join(" "), force, &Terminal)?;
         if json {
             print_json(&serde_json::json!({
                 "job": job.as_str(),
@@ -23,15 +31,17 @@ pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> R
     // With `--yes` the detach decision is made before anything is read: the request is recorded as a queued
     // job and a detached worker reads and runs it, so the reading is not tied to this process either.
     if let Some(code) = detach_queued(&athena, yes, json, || {
-        athena.queue_to_run(&text).map(|(job, _)| job)
+        athena
+            .queue_to_run_by_hand(&text, force, &Terminal)
+            .map(|(job, _)| job)
     })? {
         return Ok(code);
     }
-    let proposal = athena.ask(&text, &Terminal)?;
+    let proposal = athena.ask_by_hand(&text, force, &Terminal)?;
     show_proposal(&athena, proposal, yes, json)
 }
 
-pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
+pub(crate) fn retry(job: String, yes: bool, force: bool, json: bool) -> Result<u8> {
     let athena = open(true)?;
     let note = |from_introspection: bool| {
         if !from_introspection {
@@ -41,13 +51,13 @@ pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
         }
     };
     if let Some(code) = detach_queued(&athena, yes, json, || {
-        let (queued, _, from_introspection) = athena.queue_retry(&job, &Terminal)?;
+        let (queued, _, from_introspection) = athena.queue_retry_by_hand(&job, force, &Terminal)?;
         note(from_introspection);
         Ok(queued)
     })? {
         return Ok(code);
     }
-    let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;
+    let (proposal, from_introspection) = athena.retry_by_hand(&job, force, &Terminal)?;
     note(from_introspection);
     show_proposal(&athena, proposal, yes, json)
 }
@@ -251,6 +261,9 @@ pub(crate) fn check_proposal(id: String, candidate: PathBuf) -> Result<u8> {
     Ok(if problems.is_empty() { 0 } else { 2 })
 }
 
+// `correct` and `go` take no `--force`: neither queues a retry. `correct` reads an existing proposed or
+// declined job again, and `go` runs an existing job, so the guard of a second hand retry has nothing to
+// refuse there.
 pub(crate) fn correct(job: String, line: Vec<String>, json: bool) -> Result<u8> {
     let athena = open(true)?;
     let proposal = athena.correct(&job, &line.join(" "), &Terminal)?;

@@ -1029,6 +1029,81 @@ struct JobScan {
     first_round: Option<FirstRoundCounts>,
 }
 
+/// The next-step lines about failed jobs that a second hand retry would collide with: one per job in
+/// `pending` (its failure review is pending), and one per failed job (rejected, failed, timed out or
+/// stale) that has an open retry, naming the newest one and what to do with it. A retry that already heads a
+/// `request <id>:` line in `shown` is not shown again. `worked_on` says whether a process works on a job.
+/// Pure over the records: the caller reads the pending set once.
+fn failed_job_lines(
+    records: &Records,
+    pending: &BTreeSet<String>,
+    worked_on: &dyn Fn(&str) -> bool,
+    shown: &[String],
+) -> Vec<String> {
+    let mut lines: Vec<String> = pending
+        .iter()
+        .map(|job| {
+            format!(
+                "job {job}: failure review pending   # its introspection has no result yet; wait for it before a retry · or: athena retry {job} --force"
+            )
+        })
+        .collect();
+    // The open retries of each failed job, found from the open jobs (few) and not from every closed one.
+    let mut open: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for retry in records.request_jobs() {
+        if matches!(retry.state(), JobState::Closed(_)) {
+            continue;
+        }
+        let Some(target) = crate::reading::earlier_jobs(records, retry)
+            .first()
+            .copied()
+        else {
+            continue;
+        };
+        if matches!(
+            target.state(),
+            JobState::Closed(
+                OutcomeState::Rejected
+                    | OutcomeState::Failed
+                    | OutcomeState::TimedOut
+                    | OutcomeState::Stale
+            )
+        ) {
+            open.entry(target.id().as_str().to_string())
+                .or_default()
+                .push(retry.id().as_str().to_string());
+        }
+    }
+    for (job, mut retries) in open {
+        // Job ids begin with their creation time, so the largest is the newest.
+        retries.sort_by(|a, b| b.cmp(a));
+        let newest = &retries[0];
+        if shown
+            .iter()
+            .any(|l| l.starts_with(&format!("request {newest}:")))
+        {
+            continue;
+        }
+        let running = worked_on(newest);
+        let state = match records.jobs.get(newest.as_str()).map(JobRecords::state) {
+            Some(JobState::Dispatched) if running => "running",
+            Some(JobState::Dispatched) => "interrupted",
+            Some(state) => state.name(),
+            None => "unknown",
+        };
+        let more = if retries.len() > 1 {
+            format!(" (+{} more open)", retries.len() - 1)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "job {job}: retry {newest} is {state}{more}   # {} · a second retry needs --force",
+            crate::reading::retry_follow_up(records, newest, running)
+        ));
+    }
+    lines
+}
+
 /// Interventions counted by category and by class of work, in that order.
 fn intervention_counts(records: &Records) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
     let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
@@ -1290,6 +1365,11 @@ impl Athena {
         next.extend(self.open_job_next_lines(&records, &scan.open));
         // Every open request of a line that stopped shows the retry it is owed or why it ends.
         next.extend(self.stopped_lines(&records));
+        // A failed job shows a pending failure review and the retry that stands for it, so a second hand
+        // retry is not started by accident. The pending set is read once.
+        let in_review = self.jobs_with_pending_review(&records);
+        let failed = failed_job_lines(&records, &in_review, &|j| self.worked_on(j), &next);
+        next.extend(failed);
         // Marks that no longer hold under the current attempts are not shown.
         let lines = self.live_marks(&records);
         for l in lines.iter().filter(|l| l.is_pause()) {
@@ -2397,6 +2477,216 @@ pub(crate) mod records_worktree_tests {
         let view = athena.status().unwrap();
         assert_eq!(classes(&view), vec!["class-tree".to_string()]);
         assert_eq!(view.forecasts[0].scored_jobs, 1);
+    }
+}
+
+/// A failed job shows its pending failure review and the retry that stands for it.
+#[cfg(test)]
+mod failed_job_lines_tests {
+    use super::records_worktree_tests::{TREE_JOB, WORKTREE_JOB, commit_in_tree, job_record};
+    use super::*;
+    use athena_data::records::{
+        AnyRecord, IntrospectionRecord, IntrospectionStatus, IntrospectionTrigger, Outcome, Request,
+    };
+    use athena_data::{JobId, RecordId};
+    use std::os::unix::process::CommandExt;
+
+    const FAILED: &str = TREE_JOB;
+    const RETRY: &str = WORKTREE_JOB;
+
+    fn request(job: &str, text: &str) -> AnyRecord {
+        AnyRecord::Request(Request {
+            job: JobId::parse(job).unwrap(),
+            text: text.into(),
+            received_at: jiff::Timestamp::UNIX_EPOCH,
+            channel: "cli".into(),
+        })
+    }
+
+    fn outcome(job: &str, state: OutcomeState) -> AnyRecord {
+        AnyRecord::Outcome(Box::new(Outcome {
+            job: JobId::parse(job).unwrap(),
+            state,
+            reason: "r".into(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            totals: Some(athena_data::records::Totals {
+                cost_all: athena_data::Quantity::reported(0.0, athena_data::Unit::Usd, "sum"),
+                cost_execution: athena_data::Quantity::reported(0.0, athena_data::Unit::Usd, "sum"),
+                wall_time_execution: None,
+                tokens: BTreeMap::new(),
+                invocations: 0,
+            }),
+            branch: None,
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        }))
+    }
+
+    fn recorded_introspection(job: &str) -> AnyRecord {
+        AnyRecord::Introspection(Box::new(IntrospectionRecord {
+            id: RecordId::parse("20261017-120001-1abc").unwrap(),
+            at: "2026-10-17T12:00:00Z".parse().unwrap(),
+            trigger: IntrospectionTrigger::Failure,
+            job: Some(JobId::parse(job).unwrap()),
+            intervention: None,
+            class_of_work: "docs".into(),
+            category: "failed".into(),
+            what_happened: Some("it failed".into()),
+            failure_class: Some(RecordId::parse("20261017-120002-2abc").unwrap()),
+            new_class: false,
+            earlier_cases: Vec::new(),
+            decisions_matched: Vec::new(),
+            cause: Some("a cause".into()),
+            prevention_kind: Some(athena_data::records::PreventionKind::CodeCheck),
+            prevention: Some("a prevention".into()),
+            proposed_request: Some("do it".into()),
+            evidence: None,
+            status: IntrospectionStatus::Recorded,
+            failure: None,
+            flags: Vec::new(),
+            other_causes: Vec::new(),
+            open_hypotheses: Vec::new(),
+            contradictions: Vec::new(),
+            dropped_ids: Vec::new(),
+            planning_stopped: false,
+            from_jev: false,
+            jev: None,
+        }))
+    }
+
+    fn pending_file(athena: &Athena, job: &str) -> std::path::PathBuf {
+        let event = crate::introspect::Event {
+            trigger: IntrospectionTrigger::Failure,
+            job: Some(JobId::parse(job).unwrap()),
+            intervention: None,
+            class_of_work: "docs".into(),
+            category: "failed".into(),
+            what: "w".into(),
+            why: "y".into(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            planning_stopped: false,
+        };
+        let dir = athena.state.introspect_pending_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("job-{job}.json"));
+        std::fs::write(&path, serde_json::to_vec(&event).unwrap()).unwrap();
+        path
+    }
+
+    fn lines_about(athena: &Athena, needle: &str) -> Vec<String> {
+        athena
+            .status()
+            .unwrap()
+            .next
+            .into_iter()
+            .filter(|l| l.starts_with("job ") && l.contains(needle))
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_job_shows_its_pending_review_and_its_queued_retry() {
+        let (_dir, _state, athena) = crate::code_health::tests::set_up();
+        commit_in_tree(
+            &athena,
+            &[
+                request(FAILED, "add a thing"),
+                job_record(FAILED, "c"),
+                outcome(FAILED, OutcomeState::Failed),
+            ],
+        );
+        // Nothing asked for a review, and nothing is retrying the job.
+        assert!(lines_about(&athena, FAILED).is_empty());
+
+        // A live introspection call: a process registered under the job with the introspection role.
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = sleeper.id() as i32;
+        let registry = athena.state.registry();
+        registry
+            .register(pgid, FAILED, crate::introspect::INTROSPECTION_ROLE.as_str())
+            .unwrap();
+        let running = lines_about(&athena, FAILED);
+        registry.unregister(pgid);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert!(running[0].contains("failure review pending"), "{running:?}");
+        assert!(lines_about(&athena, FAILED).is_empty(), "the process ended");
+
+        // An event in the pending queue.
+        let file = pending_file(&athena, FAILED);
+        let queued = lines_about(&athena, FAILED);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert!(queued[0].contains("failure review pending"), "{queued:?}");
+        assert!(queued[0].contains("--force"), "{queued:?}");
+
+        // A recorded introspection ends it, though the file is still there.
+        commit_in_tree(&athena, &[recorded_introspection(FAILED)]);
+        assert!(file.exists());
+        assert!(lines_about(&athena, FAILED).is_empty());
+
+        // A queued retry shows its id and the way to a second one; closing it removes the line.
+        commit_in_tree(
+            &athena,
+            &[request(RETRY, &format!("try again on {FAILED}"))],
+        );
+        let retry = lines_about(&athena, FAILED);
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        assert!(
+            retry[0].contains(&format!("retry {RETRY} is queued")),
+            "{retry:?}"
+        );
+        assert!(retry[0].contains("--force"), "{retry:?}");
+        commit_in_tree(&athena, &[outcome(RETRY, OutcomeState::Failed)]);
+        assert!(lines_about(&athena, FAILED).is_empty());
+    }
+
+    #[test]
+    fn a_retry_that_heads_a_request_line_is_not_shown_twice() {
+        let mut records = Records::default();
+        for (id, text, state) in [
+            (FAILED, "add a thing", Some(OutcomeState::Rejected)),
+            (RETRY, &format!("try again on {FAILED}")[..], None),
+        ] {
+            let job = JobId::parse(id).unwrap();
+            let mut j = JobRecords {
+                id: Some(job.clone()),
+                request: Some(Request {
+                    job: job.clone(),
+                    text: text.into(),
+                    received_at: jiff::Timestamp::UNIX_EPOCH,
+                    channel: "cli".into(),
+                }),
+                ..JobRecords::default()
+            };
+            if let Some(state) = state {
+                let AnyRecord::Outcome(o) = outcome(id, state) else {
+                    unreachable!()
+                };
+                j.outcome = Some(*o);
+            }
+            records.jobs.insert(id.to_string(), j);
+        }
+        let none = BTreeSet::new();
+        let alone = failed_job_lines(&records, &none, &|_| false, &[]);
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert!(
+            alone[0].contains(&format!("retry {RETRY} is queued")),
+            "{alone:?}"
+        );
+        let shown = vec![format!(
+            "request {RETRY}: line 1 has 1 attempts that did not land"
+        )];
+        assert!(failed_job_lines(&records, &none, &|_| false, &shown).is_empty());
+        let pending = BTreeSet::from([FAILED.to_string()]);
+        let both = failed_job_lines(&records, &pending, &|_| false, &shown);
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(both[0].contains("failure review pending"), "{both:?}");
     }
 }
 
