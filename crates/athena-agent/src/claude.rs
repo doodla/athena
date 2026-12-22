@@ -239,6 +239,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The output of an invocation that ended with a result event. Its tokens are the requested model's
 /// `modelUsage` tokens (see [`ResultEvent::requested_usage`]), the quantity the gate reconciles.
+///
+/// A result that did not succeed carries `<subtype>: <closing text>` as its detail. A result that succeeded
+/// but holds no structured output keeps the outcome `Success` (each role judges a missing report in its own
+/// way) and carries `no structured output [after N turns]: <closing text>`, so the agent's own words, which
+/// say why it ended without the output the schema asked for, are not lost. Both texts are cut to 300
+/// characters.
 pub fn output_from_result(
     result: &ResultEvent,
     model: &str,
@@ -248,30 +254,49 @@ pub fn output_from_result(
     commands_run: Vec<String>,
 ) -> AgentOutput {
     let ok = !result.is_error && result.subtype == "success";
+    let closing_text = || -> String {
+        result
+            .text
+            .clone()
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect()
+    };
+    let detail = if !ok {
+        Some(format!(
+            "{}: {}",
+            if result.subtype.is_empty() {
+                "error"
+            } else {
+                &result.subtype
+            },
+            closing_text()
+        ))
+    } else if result.structured.is_none() {
+        let text = closing_text();
+        let after = result
+            .turns
+            .map(|turns| format!(" after {turns} turns"))
+            .unwrap_or_default();
+        Some(format!(
+            "no structured output{after}: {}",
+            if text.trim().is_empty() {
+                "(no closing text)"
+            } else {
+                &text
+            }
+        ))
+    } else {
+        None
+    };
     AgentOutput {
         outcome: if ok {
             InvocationOutcome::Success
         } else {
             InvocationOutcome::Error
         },
-        detail: (!ok).then(|| {
-            let text: String = result
-                .text
-                .clone()
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
-            format!(
-                "{}: {}",
-                if result.subtype.is_empty() {
-                    "error"
-                } else {
-                    &result.subtype
-                },
-                text
-            )
-        }),
+        detail,
         structured: result.structured.clone(),
         started_at,
         ended_at,
@@ -464,6 +489,26 @@ fn retry_spec(
     first: &AgentOutput,
     used: Duration,
 ) -> Option<AgentInvocation> {
+    retry_spec_with(spec, first, used, RETRY_NOTE)
+}
+
+/// The note that starts the one retry of a call that succeeded but ended without its structured output. The
+/// agent had ended its turn with prose (a question, a summary) instead of the output the schema asks for, and
+/// no turn is left to ask it again, so the call is made once more with the instruction in front.
+const NO_OUTPUT_NOTE: &str = "An earlier attempt at this task ended with plain text and without the structured output the schema asks for, so its result was lost. Anything it changed is already in your working directory: check it before redoing work. Finish by returning the structured output as your last step, even if you are unsure; put a question or a doubt inside the output's own fields, not in plain text.";
+
+/// True when a call succeeded but returned none of the structured output it was asked for.
+fn ended_without_output(output: &AgentOutput) -> bool {
+    output.outcome == InvocationOutcome::Success && output.structured.is_none()
+}
+
+/// [`retry_spec`] with the note of the caller's choice in front of the brief.
+fn retry_spec_with(
+    spec: &AgentInvocation,
+    first: &AgentOutput,
+    used: Duration,
+    note: &str,
+) -> Option<AgentInvocation> {
     let timeout = spec.timeout.checked_sub(used)?;
     let budget = spec.max_budget_usd - first.cost_usd.unwrap_or(0.0);
     if timeout < MIN_RETRY_RUN || budget < MIN_RETRY_BUDGET_USD {
@@ -472,7 +517,7 @@ fn retry_spec(
     let mut retry = spec.clone();
     retry.timeout = timeout;
     retry.max_budget_usd = budget;
-    retry.user_prompt = format!("{RETRY_NOTE}\n\n{}", spec.user_prompt);
+    retry.user_prompt = format!("{note}\n\n{}", spec.user_prompt);
     Some(retry)
 }
 
@@ -566,6 +611,9 @@ impl AgentDriver for ClaudeCodeDriver {
     ) -> Result<AgentOutput, DriverError> {
         let began = Instant::now();
         let first = self.invoke_once(spec, sink)?;
+        if ended_without_output(&first) {
+            return self.retry_for_output(spec, sink, first, began);
+        }
         if first.outcome != InvocationOutcome::Error
             || first.detail.as_deref().and_then(api_error_status) != Some(401)
         {
@@ -580,6 +628,34 @@ impl AgentDriver for ClaudeCodeDriver {
 }
 
 impl ClaudeCodeDriver {
+    /// Root cause of a read with no reading: the agent ended its turn with plain text, and the CLI reports
+    /// that as a successful result with no structured output, so nothing in the run repaired it. Runs the call
+    /// again, once, with [`NO_OUTPUT_NOTE`] in front, on what is left of the time and the budget; the two calls
+    /// merge as one invocation ([`merge_outputs`]). If too little is left, or the second call also ends
+    /// without output, the last output is returned with its `no structured output` detail, and the caller
+    /// records the failure. There is no third call.
+    fn retry_for_output(
+        &self,
+        spec: &AgentInvocation,
+        sink: &mut dyn UsageSink,
+        first: AgentOutput,
+        began: Instant,
+    ) -> Result<AgentOutput, DriverError> {
+        let Some(retry) = retry_spec_with(spec, &first, began.elapsed(), NO_OUTPUT_NOTE) else {
+            return Ok(first);
+        };
+        if self.registry.stopped() {
+            return Err(DriverError::Stopped);
+        }
+        let mut offset = OffsetSink {
+            inner: sink,
+            usage: first.usage,
+            commands: first.commands_run.clone(),
+        };
+        let second = self.invoke_once(&retry, &mut offset)?;
+        Ok(merge_outputs(first, second, began.elapsed().as_secs_f64()))
+    }
+
     /// Runs the call again, once, after `first` ended on an expired login (an API error 401). The login
     /// usually refreshes by itself within minutes, so a producer that has worked for half an hour is not
     /// thrown away for it. The two calls are one invocation to the caller: the second gets what is left of the
@@ -952,6 +1028,10 @@ fi
 if [ "$MODE" = "stopped" ]; then echo on > "$STOP_FILE"; exit 143; fi
 if [ "$MODE" = "auth_always" ] || { [ "$MODE" = "auth_once" ] && [ "$n" = "1" ]; }; then printf '%s\n' "$AUTH"; exit 0; fi
 if [ "$MODE" = "auth_stop" ]; then printf '%s\n' "$AUTH"; echo on > "$STOP_FILE"; exit 0; fi
+if [ "$MODE" = "no_output_always" ] || { [ "$MODE" = "no_output_once" ] && [ "$n" = "1" ]; }; then
+  echo '{"type":"result","subtype":"success","is_error":false,"num_turns":2,"duration_api_ms":100,"total_cost_usd":0.01,"result":"Which file do you mean?","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"permission_denials":[]}'
+  exit 0
+fi
 if [ "$MODE" = "limit" ]; then
   echo '{"type":"result","subtype":"success","is_error":true,"num_turns":1,"total_cost_usd":0.01,"result":"API Error: 429 usage limit reached","permission_denials":[]}'
   exit 0
@@ -1210,6 +1290,74 @@ echo '{"type":"result","subtype":"success","is_error":false,"num_turns":2,"durat
     }
 
     #[test]
+    fn a_call_that_ends_without_its_structured_output_is_asked_again_once_no_structured() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let driver = driver(stand_in(dir.path()), Registry::new(state.path()));
+        let (invocation, count, prompt) =
+            counted(dir.path(), "no_output_once", Duration::from_secs(30));
+        let out = driver
+            .invoke(&invocation, &mut Recorder::default())
+            .unwrap();
+        // Two calls, the second told what went wrong; the invocation ends with the second call's output.
+        assert_eq!(calls(&count), 2);
+        assert_eq!(out.outcome, InvocationOutcome::Success);
+        assert_eq!(out.structured.clone().unwrap()["answer"], 42);
+        assert_eq!(out.detail, None);
+        let second_prompt = std::fs::read_to_string(&prompt).unwrap();
+        assert!(second_prompt.starts_with(NO_OUTPUT_NOTE), "{second_prompt}");
+        assert!(second_prompt.ends_with("brief"), "{second_prompt}");
+        // The budget left over from the first call (0.50 less its 0.01) went to the second.
+        let args = std::fs::read_to_string(format!("{}.args", count.display())).unwrap();
+        assert!(
+            args.lines()
+                .nth(1)
+                .unwrap()
+                .contains("--max-budget-usd 0.49"),
+            "{args}"
+        );
+        assert!(
+            (out.cost_usd.unwrap() - 0.012).abs() < 1e-9,
+            "{:?}",
+            out.cost_usd
+        );
+    }
+
+    #[test]
+    fn a_call_that_twice_ends_without_output_is_not_asked_a_third_time_no_structured() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let driver = driver(stand_in(dir.path()), Registry::new(state.path()));
+        let (invocation, count, _) =
+            counted(dir.path(), "no_output_always", Duration::from_secs(30));
+        let out = driver
+            .invoke(&invocation, &mut Recorder::default())
+            .unwrap();
+        assert_eq!(calls(&count), 2);
+        assert_eq!(out.outcome, InvocationOutcome::Success);
+        assert!(out.structured.is_none());
+        let detail = out.detail.unwrap();
+        assert!(
+            detail.starts_with("no structured output after 2 turns: Which file do you mean?"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_call_that_ends_without_output_with_no_time_left_is_not_asked_again_no_structured() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let driver = driver(stand_in(dir.path()), Registry::new(state.path()));
+        let (invocation, count, _) = counted(dir.path(), "no_output_once", Duration::from_secs(5));
+        let out = driver
+            .invoke(&invocation, &mut Recorder::default())
+            .unwrap();
+        assert_eq!(calls(&count), 1, "under the minimum retry time");
+        assert!(out.structured.is_none());
+        assert!(out.detail.unwrap().starts_with("no structured output"));
+    }
+
+    #[test]
     fn a_usage_limit_is_not_retried() {
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -1309,6 +1457,63 @@ echo '{"type":"result","subtype":"success","is_error":false,"num_turns":2,"durat
         ] {
             assert_eq!(usage_limit_hit(prose), None, "{prose}");
         }
+    }
+
+    #[test]
+    fn a_success_result_with_no_structured_output_says_so_and_keeps_the_agents_words() {
+        let at = jiff::Timestamp::UNIX_EPOCH;
+        let convert = |result: &ResultEvent| {
+            output_from_result(result, "claude-haiku-5-5", at, at, 1.0, Vec::new())
+        };
+        let closing = "w".repeat(400);
+        let missing = convert(&ResultEvent {
+            subtype: "success".into(),
+            is_error: false,
+            structured: None,
+            text: Some(closing.clone()),
+            turns: Some(3),
+            ..ResultEvent::default()
+        });
+        assert_eq!(missing.outcome, InvocationOutcome::Success);
+        assert!(missing.structured.is_none());
+        assert_eq!(
+            missing.detail,
+            Some(format!(
+                "no structured output after 3 turns: {}",
+                &closing[..300]
+            ))
+        );
+        // No closing text and no turn count.
+        let bare = convert(&ResultEvent {
+            subtype: "success".into(),
+            ..ResultEvent::default()
+        });
+        assert_eq!(
+            bare.detail.as_deref(),
+            Some("no structured output: (no closing text)")
+        );
+        // The words are never read as an API error or a usage limit.
+        assert_eq!(api_error_status(missing.detail.as_deref().unwrap()), None);
+        assert_eq!(usage_limit_hit(missing.detail.as_deref().unwrap()), None);
+        // Control: a result with its structured output has no detail.
+        let full = convert(&ResultEvent {
+            subtype: "success".into(),
+            structured: Some(serde_json::json!({"verdict": "pass"})),
+            text: Some("ok".into()),
+            ..ResultEvent::default()
+        });
+        assert_eq!(full.detail, None);
+        // Control: an error result keeps its `success: ...` detail, which the 401 reader still reads.
+        let failed = convert(&ResultEvent {
+            is_error: true,
+            subtype: "success".into(),
+            text: Some("Failed to authenticate. API Error: 401".into()),
+            ..ResultEvent::default()
+        });
+        assert_eq!(failed.outcome, InvocationOutcome::Error);
+        let detail = failed.detail.unwrap();
+        assert!(detail.starts_with("success: "), "{detail}");
+        assert_eq!(api_error_status(&detail), Some(401));
     }
 
     #[test]

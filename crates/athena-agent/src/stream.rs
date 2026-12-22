@@ -284,6 +284,18 @@ mod tests {
     }
 
     #[test]
+    fn a_success_result_with_no_structured_output_keeps_its_text() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":3,"result":"Which file do you mean?"}"#;
+        let mut state = StreamState::default();
+        state.on_line(line);
+        let result = state.result.unwrap();
+        assert!(result.structured.is_none());
+        assert!(!result.is_error);
+        assert_eq!(result.turns, Some(3));
+        assert_eq!(result.text.as_deref(), Some("Which file do you mean?"));
+    }
+
+    #[test]
     fn garbage_lines_are_counted_not_fatal() {
         let mut state = StreamState::default();
         state.on_line("not json");

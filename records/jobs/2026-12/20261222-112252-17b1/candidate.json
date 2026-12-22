@@ -1,0 +1,138 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261222-112252-17b1",
+  "base_commit": "5f5efae2df07ea965458e4897d3d20d2f0ba30e8",
+  "base_fingerprint": "sha256:87acd5f62d17fdb6d55775b8faf0193d118c43e6d9cb74e6586c9caddcd19234",
+  "previous_job": "20261222-080628-pyjp",
+  "candidate_commit": "c0217cf6d7893aec329653fe7f7698f29c15b62a",
+  "candidate_tree": "b3e8e2068b8fa574820fcaaa7cb46cf0bd4a46c5",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 635579
+    },
+    {
+      "path": "crates/athena-agent/src/claude.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 78156
+    },
+    {
+      "path": "crates/athena-agent/src/stream.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 12228
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 465172
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 585207
+    }
+  ],
+  "fingerprint": "sha256:2262ceac1b8707470e8f2e4b6efffed609b67d526b2cca9c737564a71de0a526",
+  "violations": [],
+  "producer_report": {
+    "summary": "Failed reads are now recorded as failed invocations, and the cause is fixed at its origin in the driver. In reading.rs, fail_record sets the stored reader record to outcome Error with the error text in detail, at both no-reading exits of read_once. In claude.rs, a successful result with no structured output now carries 'no structured output after N turns: <closing text>'. ClaudeCodeDriver::invoke also calls the agent once more, with a note, when a call succeeds without its structured output. That is the one shape the code leaves open: the agent ends with plain text and the CLI reports success. The retry gets the remaining time and budget, merges as one invocation, and has no third call. I added tests in run/tests.rs, claude.rs and stream.rs, and a CHANGELOG entry. The entry states that no single cause can be named from the stored errors, because they are not in this copy. It says what was checked.",
+    "files": [
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-agent/src/claude.rs",
+      "crates/athena-agent/src/stream.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "CHANGELOG.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-agent",
+        "result": "pass",
+        "note": "97 passed, including the new no_structured tests"
+      },
+      {
+        "command": "cargo test -p athena-core",
+        "result": "pass",
+        "note": "1714 passed in the lib, other targets pass"
+      },
+      {
+        "command": "cargo test -p athena-core no_structured",
+        "result": "pass",
+        "note": "2 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain",
+        "result": "pass",
+        "note": "277 passed"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean"
+      },
+      {
+        "command": "cargo fmt --all",
+        "result": "pass",
+        "note": "applied"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "In crates/athena-core/src/reading.rs, when the reader gives no reading (structured output missing, or a non-success outcome), the diff sets record.outcome to a non-Success value and record.detail to the reader's error text (e.g. 'the reader returned no structured reading') before the record is stored in first_reading's files.",
+        "status": "met",
+        "evidence": "reading.rs: new fail_record() sets outcome Error (when Success) and detail = Some(why); called at both no-reading exits of read_once before the record is returned. Run: grep -n \"fail_record\\|NO_STRUCTURED_READING\" crates/athena-core/src/reading.rs"
+      },
+      {
+        "criterion": "A new test with a fake reader that returns no structured reading, named with 'no_structured', reads the stored invocation record and asserts a failure outcome and the error text in detail. Run `cargo test -p athena-core no_structured`. It fails on the old code, where the outcome is success and detail is null.",
+        "status": "met",
+        "evidence": "cargo test -p athena-core no_structured printed 2 passed (a_reader_with_no_structured_reading_is_recorded_as_a_failed_invocation_with_the_error, ..._keeps_the_agents_own_words_in_detail in run/tests.rs); they read the committed record via Records::load and assert Error outcome and detail text. On the old code the record stays Success with detail None, so the asserts fail."
+      },
+      {
+        "criterion": "CHANGELOG.md has a new entry saying failed reads are recorded as failed invocations with the error in detail. It names the root cause of the missing reading, citing the stored error text, and the fix. If the stored errors show no single cause, it says so and what was checked.",
+        "status": "met",
+        "evidence": "CHANGELOG.md first bullet under Unreleased/Changed (grep -n \"failed invocation\" CHANGELOG.md): cites the stored text 'the reader returned no structured reading', says the stored errors are not in the producer's copy so no single cause is shown, lists what was checked, names the likely cause (agent ends with plain text, CLI reports success with no structured_output) and the fixes (retry_for_output, fail_record, output_from_result detail)."
+      },
+      {
+        "criterion": "The cause is fixed at its origin in the diff (reader schema, prompt, budget or turn limit, or how crates/athena-agent reports a missing structured output), not only recorded as a symptom.",
+        "status": "met",
+        "evidence": "crates/athena-agent/src/claude.rs: ClaudeCodeDriver::invoke now calls retry_for_output when a call succeeded with structured None: one more call with NO_OUTPUT_NOTE in front of the brief on the remaining time and budget, merged as one invocation, no third call; plus output_from_result now reports 'no structured output after N turns: <closing text>'. Tests (cargo test -p athena-agent, 97 passed): a_call_that_ends_without_its_structured_output_is_asked_again_once_no_structured, a_call_that_twice_ends_without_output_is_not_asked_a_third_time_no_structured, a_call_that_ends_without_output_with_no_time_left_is_not_asked_again_no_structured, a_success_result_with_no_structured_output_says_so_and_keeps_the_agents_words."
+      },
+      {
+        "criterion": "The diff touches none of the files changed by jobs 20261102-205332-qv3s or 20261102-171907-ab85 except CHANGELOG.md and tests. It adds no new record types or data files and does not change athena.toml or defaults.toml.",
+        "status": "met",
+        "evidence": "git status --short lists only CHANGELOG.md, claude.rs, stream.rs (test only), reading.rs and run/tests.rs; no untracked files; no README, intro.json, site.rs, site_page.rs, athena.toml or defaults.toml."
+      },
+      {
+        "criterion": "Athena's recorded fmt, clippy and test checks on the final tree pass, including the existing reading tests (`cargo test -p athena-core`).",
+        "status": "met",
+        "evidence": "left to Athena's checks for the recorded run; I ran cargo fmt --all, cargo clippy --all-targets --locked -- -D warnings (clean), cargo test -p athena-core (all ok), cargo test -p athena-agent (97 ok), cargo test -p athena-cli --test drain (277 ok), cargo test -p xtask --test policy (22 ok)."
+      }
+    ],
+    "open_issues": [
+      "The real cause could not be read from stored errors (not in the producer's copy). The retry fixes the one shape the code leaves open (agent ends with plain text); the effect on the reader failure rate is not measured. The next stored failure's detail names its cause.",
+      "The retry in ClaudeCodeDriver::invoke applies to every role whose call succeeds without structured output, not only the reader; it costs one extra call at most, only in that failure case.",
+      "The detail on a merged result carries the second call's turn count, not the sum."
+    ],
+    "mistakes": [
+      "The first pass only recorded the failure and dropped the agent's closing words; it left the origin unfixed, which the send-back caught."
+    ],
+    "learnings": [
+      "The Claude CLI reports a turn that ends in plain text as a successful result with no structured_output, so only the driver can tell the run missed its schema.",
+      "The stand-in claude script in claude.rs stand_in_tests is driven by MODE and COUNT_FILE; new modes are easy to add.",
+      "The reader prompt set is at its token budget, so the fix cannot be a prompt line."
+    ],
+    "desires": [
+      "The stored reader error texts from the records branch, to name the real cause."
+    ]
+  }
+}

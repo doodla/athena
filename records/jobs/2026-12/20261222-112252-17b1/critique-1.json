@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-112252-17b1",
+  "round": 1,
+  "at": "2026-12-22T11:29:00.506546467Z",
+  "invocation_seq": 3,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The stream.rs test is not run by the demonstration's command `cargo test -p athena-agent no_structured`.",
+      "evidence": "The step 6 test is named `a_success_result_without_structured_output_keeps_its_text`, which does not contain `no_structured`. Yet the criterion 4 demonstration says 'Run: cargo test -p athena-agent no_structured. Observes: Both tests pass', and the CHANGELOG step cites the same filter. Fix: Rename the test so it contains `no_structured`, for example `a_success_result_with_no_structured_output_keeps_its_text`, or list its full name in the run command.",
+      "location": "Plan step 6 and Demonstration for criterion 4 (stream.rs test name)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The check covers only the files of job 20261102-171907-ab85. It does not name or check the files changed by job 20261102-205332-qv3s.",
+      "evidence": "Criterion 5 excludes the files of both jobs. The demonstration lists only README.md, intro.json, site.rs, site_page.rs, athena.toml and defaults.toml. The ids qv3s, ab85 and qhhy appear nowhere in the snapshot, HISTORY.txt included (Grep), so qv3s's file list cannot be read here. Its subject, the CI failing-test hand-off to the verifier, suggests it may have touched verifier code or briefs.rs. Fix: Add an open question or a verifier check: compare the diff's paths (reading.rs, claude.rs, stream.rs, run/tests.rs, CHANGELOG.md) with qv3s's landed paths on the records branch before landing.",
+      "location": "Demonstration for criterion 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The new detail keeps the first 300 characters of the closing text. The part that explains why no structured output came back is often at the end of the text.",
+      "evidence": "Step 4 builds `no structured output after {turns} turns: {first 300 chars of result.text}`, copying the not-ok branch's `.chars().take(300)` at claude.rs:258-264. An agent that writes a long answer in prose and never calls the structured-output tool may give its reason in its last sentences, and the cut would drop them. That would weaken the diagnosis this change exists to record. Fix: Keep a short head and the tail of the text (for example the first 100 and last 200 characters, joined by an ellipsis), or the last 300 characters. Make the claude.rs test check that the end of a long text survives.",
+      "location": "Decision 2 / Step 4 (claude.rs detail text)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot using Read and Grep, and I accept it. Its claims hold. In read_once (reading.rs:734-754), when the structured output is missing, the record is returned with outcome Success and no detail. output_from_result (claude.rs:242-288) sets a detail only when the result is not ok, so a successful result with no structured output loses the agent's closing text. invocation_record redacts output.detail (invocation.rs:152-157), so the new detail is redacted before it is stored. api_error_status and usage_limit_hit (claude.rs:300, 415) can never match a detail that starts `no structured output`, and the retry at claude.rs:569 happens only on an Error outcome. The other roles' checks (producer.rs:419, planning.rs:574 and 778, steward.rs:1551, and the rest) look at the outcome before they read structured output, and none of them reads detail on a Success record. The two existing claude.rs tests that expect no detail on success (1099, 1270) use the stand-in's default line, which includes structured_output (claude.rs:964), so they are unaffected. No invariant or reconcile rule in athena-gate looks at a reader's outcome. The test seam is real: athena_with at run/tests.rs:192, base_script at 225, and the FakeTurn.detail and structured fields at fake.rs:20-37. The new run/tests.rs tests would fail on the old code. Fixing the record in read_once, rather than in first_reading, correctly covers the correction and re-read paths. The plan says plainly that the stored errors are not in the snapshot, so it records the cause rather than claiming to have found it. Criterion 4 allows this ('how crates/athena-agent reports a missing structured output'), and the reading allows it as well. What remains are minor points: one test name is not selected by the demonstration's filter, there is no check against the qv3s job's changed files, and the 300-character cut keeps the start of the closing text, not the end."
+}
