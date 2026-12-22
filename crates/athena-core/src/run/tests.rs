@@ -679,6 +679,89 @@ mod produce_and_verify_order_tests {
         );
     }
 
+    /// The agents of `base_script`, except that the reader's turn has no structured reading and carries the
+    /// driver's `detail`.
+    fn script_with_reader_giving_no_reading(
+        detail: Option<&'static str>,
+    ) -> athena_agent::fake::Script {
+        let inner = base_script();
+        Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Reader {
+                turn.structured = None;
+                turn.detail = detail.map(str::to_string);
+            }
+            turn
+        })
+    }
+
+    /// The reader invocation stored for the job in the committed records.
+    fn stored_reader_invocation(athena: &Athena, job: &str) -> athena_data::records::Invocation {
+        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let readers: Vec<_> = records.jobs[job]
+            .invocations
+            .iter()
+            .filter(|i| i.role == Role::Reader)
+            .cloned()
+            .collect();
+        assert_eq!(readers.len(), 1, "one stored reader invocation");
+        readers.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_reader_with_no_structured_reading_is_recorded_as_a_failed_invocation_with_the_error() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script_with_reader_giving_no_reading(None),
+        );
+        let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+        assert!(proposal.reading.is_none());
+        assert_eq!(
+            proposal.reader_error.as_deref(),
+            Some("the reader returned no structured reading")
+        );
+        // The invocation file in the committed records says the read failed and why.
+        let stored = stored_reader_invocation(&athena, proposal.job.as_str());
+        assert_eq!(stored.outcome, InvocationOutcome::Error);
+        assert_eq!(
+            stored.detail.as_deref(),
+            Some("the reader returned no structured reading")
+        );
+    }
+
+    #[test]
+    fn a_reader_with_no_structured_reading_keeps_the_agents_own_words_in_detail() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script_with_reader_giving_no_reading(Some(
+                "no structured output after 3 turns: Which file do you mean?",
+            )),
+        );
+        let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+        let stored = stored_reader_invocation(&athena, proposal.job.as_str());
+        assert_eq!(stored.outcome, InvocationOutcome::Error);
+        let detail = stored.detail.expect("the stored read has a detail");
+        assert!(
+            detail.starts_with("the reader returned no structured reading: "),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("no structured output after 3 turns: Which file do you mean?"),
+            "{detail}"
+        );
+        assert_eq!(proposal.reader_error.as_deref(), Some(detail.as_str()));
+    }
+
     #[test]
     fn a_job_stopped_during_the_producer_turn_closes_at_the_format_step_and_runs_no_check_or_verifier()
      {
