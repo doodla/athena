@@ -1623,4 +1623,163 @@ mod tests {
             vec!["Bash(cargo test:*)".to_string(), "Bash(ls:*)".to_string()]
         );
     }
+
+    const FILTERS: [&str; 4] = ["head", "tail", "wc", "grep"];
+
+    /// `policy()` plus the four read-only filters, as the shipped lists grant them.
+    fn with_filters(role: Role, root: &Path) -> Policy {
+        let mut p = policy(role, root);
+        for f in FILTERS {
+            p.commands.insert(f.to_string(), vec!["*".into()]);
+        }
+        p
+    }
+
+    /// A policy built from the real athena.toml lists of one capability and role.
+    fn shipped(capability: &str, producer: bool, root: &Path) -> Policy {
+        let config = athena_data::Config::parse(include_str!("../../../athena.toml")).unwrap();
+        let section = config.capability(capability).unwrap();
+        let commands = if producer {
+            section.producer_commands.clone()
+        } else {
+            section.verifier_commands.clone()
+        };
+        Policy {
+            role: if producer {
+                Role::Producer
+            } else {
+                Role::Verifier
+            },
+            root: root.to_path_buf(),
+            commands,
+            writes: producer,
+            evidence: None,
+        }
+    }
+
+    const PIPES: [&str; 5] = [
+        "cargo test | tail -n 5",
+        "cargo test 2>&1 | head -20",
+        "cargo test | wc -l",
+        "git log --oneline | grep fix",
+        "grep -rn foo src",
+    ];
+
+    #[test]
+    fn read_only_filters_are_allowed_after_a_pipe_for_both_roles() {
+        let dir = snapshot();
+        for role in [Role::Producer, Role::Verifier] {
+            let p = with_filters(role, dir.path());
+            for command in PIPES {
+                assert_eq!(
+                    bash(&p, command),
+                    Decision::NoObjection,
+                    "{role:?}: {command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_filters_on_a_path_outside_the_snapshot_are_denied() {
+        let dir = snapshot();
+        for role in [Role::Producer, Role::Verifier] {
+            let p = with_filters(role, dir.path());
+            for command in [
+                "grep foo /etc/passwd",
+                "grep -r foo ..",
+                "tail -n 3 /etc/hostname",
+                "head ~/x",
+                "cargo test | grep foo /etc/passwd",
+                "grep foo .git/config",
+            ] {
+                match bash(&p, command) {
+                    Decision::Deny(why) => assert!(
+                        why.contains("resolves outside your working directory")
+                            || why
+                                .contains("paths outside your working directory are not available")
+                            || why.contains("git directory"),
+                        "{command}: {why}"
+                    ),
+                    Decision::NoObjection => panic!("{role:?}: {command} must be denied"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_filters_cannot_redirect_output_for_the_verifier() {
+        let dir = snapshot();
+        let p = with_filters(Role::Verifier, dir.path());
+        match bash(&p, "grep foo src > out") {
+            Decision::Deny(why) => assert!(why.contains("does not write files"), "{why}"),
+            Decision::NoObjection => panic!("a verifier redirect must be denied"),
+        }
+    }
+
+    #[test]
+    fn sed_stays_denied_for_both_roles_and_both_capabilities() {
+        let dir = snapshot();
+        for capability in ["change", "study"] {
+            for producer in [true, false] {
+                let p = shipped(capability, producer, dir.path());
+                for command in [
+                    "sed -i s/a/b/ src/lib.rs",
+                    "sed -n 1p src/lib.rs",
+                    "cargo test | sed -i x src/lib.rs",
+                ] {
+                    match bash(&p, command) {
+                        Decision::Deny(why) => {
+                            assert!(why.contains("sed"), "{capability} {producer}: {why}")
+                        }
+                        Decision::NoObjection => {
+                            panic!("{capability} producer={producer}: {command} must be denied")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shipped_lists_allow_read_only_filters_and_no_sed() {
+        let dir = snapshot();
+        for capability in ["change", "study"] {
+            for producer in [true, false] {
+                let label = format!("{capability} producer={producer}");
+                let p = shipped(capability, producer, dir.path());
+                for f in FILTERS {
+                    assert_eq!(
+                        p.commands.get(f),
+                        Some(&vec!["*".to_string()]),
+                        "{label}: {f}"
+                    );
+                }
+                assert!(
+                    !p.commands.contains_key("sed"),
+                    "{label}: sed must not be listed"
+                );
+                for command in PIPES {
+                    assert_eq!(
+                        bash(&p, command),
+                        Decision::NoObjection,
+                        "{label}: {command}"
+                    );
+                }
+                assert!(
+                    matches!(bash(&p, "grep foo /etc/passwd"), Decision::Deny(_)),
+                    "{label}: a path outside the snapshot must be denied"
+                );
+                let lines = describe_commands(&p.commands);
+                for f in FILTERS {
+                    let line = format!("{f} (paths inside your working directory)");
+                    assert!(
+                        lines.contains(&line),
+                        "{label}: {line} missing from {lines:?}"
+                    );
+                }
+                assert!(allowed_tool_rules(&p.commands).contains(&"Bash(tail:*)".to_string()));
+            }
+        }
+    }
 }
