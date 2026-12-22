@@ -1,0 +1,145 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261109-200532-sans",
+  "n": 1,
+  "at": "2026-12-22T06:28:56.858372467Z",
+  "invocation_seq": 1,
+  "base_commit": "f84ed4f0ead2d751e49f5e61acd90b44c1baeb2a",
+  "config_sha256": "990630bc38840ea4ecd2c389267d7d81a35d57a94b08e612272f5d85c9b743c2",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Allow head, tail, wc and grep filters for producers and verifiers",
+  "summary": "Add head, tail, wc and grep (each \"*\") to producer_commands and verifier_commands under both [capabilities.change] and [capabilities.study] in athena.toml, so piped filters stop being denied. Add policy tests: `cargo test | tail` allowed, `grep` on a path outside the snapshot denied. The brief's \"Commands Bash may run\" section is generated from the config, so it follows. Audience: producer and verifier agents, and the maintainer reviewing the policy.",
+  "class_of_work": "config",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Policy tests added; fmt, clippy and test must pass."
+    },
+    {
+      "id": "mechanism",
+      "how": "The allow-list is enforced by the policy hook, and the tests check it."
+    },
+    {
+      "id": "outcome-check",
+      "how": "Criteria check that the piped filter is allowed and the outside path is denied."
+    },
+    {
+      "id": "small",
+      "how": "One focused config change plus tests."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-agent/src/policy.rs. check_bash splits on pipe and separator tokens, and check_segment checks each segment against policy.commands. Programs other than cargo, git and gh take the generic branch. There, \"*\" allows any arguments and every non-dash argument is confined to the snapshot via confine(). describe_commands renders the brief line, so a \"*\" entry prints as `head (paths inside your working directory)`. crates/athena-core/src/run/planning.rs passes those lines into the brief. No Rust logic change is needed for the allow-list. The existing tests build their own policy() helper, which needs head, tail, wc and grep added.",
+    "Consumers: crates/athena-cap-change/src/lib.rs and crates/athena-cap-study/src/lib.rs read producer_commands and verifier_commands from athena.toml; crates/athena-core/src/run/planning.rs and crates/athena-agent/src/policy.rs use them for the brief and the hook. The records validation allow-list is not affected (no record or data file is added).",
+    "The brief section is generated from config by describe_commands (crates/athena-context/src/briefs.rs lines 767 and 1667 only render the passed lines), so no brief source edit is expected. The new entries show up in the brief on their own.",
+    "The read-only filters take no write flags, so the segment check with writes false is enough. The grep pattern argument is also path-confined by the generic branch, so a pattern with `..` that escapes may be denied. This is accepted.",
+    "sed is deliberately not added, as the request says.",
+    "This loosens the allow-list and refuses nothing new, so the refusal-rate rule does not apply.",
+    "Term ladder: no structural terms are used in the request."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "In athena.toml, producer_commands and verifier_commands under both [capabilities.change] and [capabilities.study] each contain head, tail, wc and grep with [\"*\"]. No sed entry exists anywhere in athena.toml. Check with git diff and Grep for `sed` in athena.toml.",
+      "kind": "content"
+    },
+    {
+      "text": "Policy unit tests in crates/athena-agent/src/policy.rs (the tests module, with head, tail, wc and grep added to its policy() helper) include one where `cargo test | tail -n 5` is allowed for both producer and verifier roles. They also include one where `grep foo /etc/passwd` or a `..` path is denied.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test` and check that the new policy tests pass. They fail if the filters are missing from the policy or if path confinement is not applied to grep.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The brief's 'Commands Bash may run' section lists head, tail, wc and grep for producer and verifier. This comes from describe_commands applied to the new athena.toml entries. Any test asserting the rendered list is updated, and CHANGELOG.md gets an Unreleased entry.",
+      "kind": "content"
+    },
+    {
+      "text": "A test shows `sed -i` stays denied for the verifier and producer, because sed is not on either list. This makes the outcome of the exclusion checkable.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo fmt --check`, `cargo clippy` and `cargo test` (or the passing Athena checks recorded on the same tree). All pass, and no existing test is changed to weaken it.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "crates/athena-agent/src/policy.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.12
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "action": "modify",
+      "p": 0.1
+    }
+  ],
+  "out_of_scope": [
+    "Adding sed or any command that writes.",
+    "Changing path confinement logic in policy.rs.",
+    "Other commands such as cat, find or sort.",
+    "Records and owner files."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.75,
+      "p_verification_passes": 0.7,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.2,
+        "p90": 3.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 1700.0,
+        "p90": 4000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7333333333333334,
+      "p_verification_passes": 0.6041666666666666,
+      "p_user_intervenes": 0.11372549019607843,
+      "cost_usd": {
+        "p10": 0.018761459443240567,
+        "p50": 0.5218176,
+        "p90": 2.3065804744179066
+      },
+      "wall_time_s": {
+        "p10": 331.20273781002635,
+        "p50": 1182.8023469949999,
+        "p90": 3706.14110718063
+      }
+    }
+  },
+  "departures": "The change is small and mechanical, so cost and time are below the reference. Its governance risk is slightly higher, since it touches the command policy.",
+  "urgent_reason": "It cuts denied filter pipes that waste calls in most producer and verifier invocations.",
+  "hard_reason": "It widens the Bash command allow-list that gates what producer and verifier agents may run, so a mistake could let agents write or escape the snapshot.",
+  "producer_effort": "high"
+}
