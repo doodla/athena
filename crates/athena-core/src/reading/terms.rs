@@ -87,6 +87,23 @@ pub(super) const ROOT_CAUSE_ANCHOR: &str =
 /// Its rung line, proposal line and copied sections are skipped only when this sentence is present.
 pub(super) const APPROVAL_ANCHOR: &str = "A person approved this proposal from the steward role.";
 
+/// The request's own words: in an approved-work request ([`APPROVAL_ANCHOR`]), the text before the exact
+/// `## Source` line, and so not the sections the steward request builder copies in (`## Source`, `## Evidence`
+/// and the quoted records); any other request, whole.
+pub(super) fn own_request_text(request: &str) -> &str {
+    if !request.contains(APPROVAL_ANCHOR) {
+        return request;
+    }
+    let mut offset = 0;
+    for line in request.split_inclusive('\n') {
+        if line.trim_end() == "## Source" {
+            return &request[..offset];
+        }
+        offset += line.len();
+    }
+    request
+}
+
 /// Whether a line of a request is text Athena's own generators wrote or copied, not the request's own use of a
 /// word. Each shape is exact, and the lines that carry free text from earlier records need the generator's
 /// anchor sentence as well, so a hand-written line that starts the same way still counts.

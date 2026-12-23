@@ -644,7 +644,9 @@ pub(super) fn governance_is_covered(reading: &Reading, path: &str) -> bool {
 /// - a deliverable is a governance file that no criterion names;
 /// - a deliverable in `GOVERNANCE_BY_DELIVERABLE` is listed without its governance file; or
 /// - the request names a path of `GOVERNANCE_BY_NAMED_PATH` (the file itself, or a file under the directory)
-///   and the reading neither lists and names that governance file nor names it in `out_of_scope`.
+///   and the reading neither lists and names that governance file nor names it in `out_of_scope`. Only the
+///   request's own words count: in an approved-work request the copied `## Source` and `## Evidence` sections
+///   are left out (`own_request_text`), so a file name that appears only in quoted evidence does not refuse.
 ///
 /// A request word that only suggests a governance file (deploy, config, CI, gate) requires nothing: the
 /// earlier word table refused ordinary requests that merely used a common word, and the reader was not told
@@ -676,7 +678,8 @@ pub fn check_governance_coverage(reading: &Reading, request: &str) -> Result<()>
         }
     }
     // An underscore joins a word (`athena_gate` is one identifier), so it is not a boundary.
-    let words = request.to_lowercase().replace('_', "x");
+    // Only the request's own words are matched, not the sections an approved-work request copies in.
+    let words = own_request_text(request).to_lowercase().replace('_', "x");
     for (path, phrase) in GOVERNANCE_BY_NAMED_PATH {
         if has_phrase(&words, phrase) && !governance_is_covered(reading, path) {
             need(
