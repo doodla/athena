@@ -867,7 +867,7 @@ pub trait Steps {
     fn priority_caps(&self) -> athena_core::plan::TierCaps {
         athena_core::plan::TierCaps::UNLIMITED
     }
-    /// The queued jobs whose priority a person set with a priority record. A plan never demotes them. The
+    /// The jobs whose priority a person set with a priority record. A plan never demotes them. The
     /// default is none.
     fn person_set(&self) -> Vec<String> {
         Vec::new()

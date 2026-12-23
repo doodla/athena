@@ -1,0 +1,164 @@
+{
+  "schema": "athena.invocation/1",
+  "job": "20261223-074351-4dzw",
+  "seq": 8,
+  "role": "producer",
+  "driver": {
+    "name": "claude-code",
+    "version": "2.1.302"
+  },
+  "athena": {
+    "version": "0.1.0",
+    "source_commit": "430930f2182fd097d03ae49857844128db9e9e12",
+    "dirty": false
+  },
+  "model": "claude-sonnet-5-5",
+  "effort": "high",
+  "context": {
+    "components": [
+      {
+        "id": "contract",
+        "version": 1,
+        "sha256": "ed0c8650b7c02faf87a3a8405df594ccb0ffa0f37c61899e9c5af34e4bd3b2b7",
+        "tokens": {
+          "value": 310.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "frame.producer",
+        "version": 1,
+        "sha256": "832c260ef20bf3ba745b44e9f3b4e3e00179c81bac63794e3a0b7c66e2feeb72",
+        "tokens": {
+          "value": 368.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      },
+      {
+        "id": "capability.change.producer",
+        "version": 1,
+        "sha256": "4a12bfe886af9dd934e360f76ba67a205fc05957a6ba7b427f297a82bc981486",
+        "tokens": {
+          "value": 366.0,
+          "unit": "tokens",
+          "provenance": "estimated",
+          "basis": "ceil(bytes/3.0), prose tripwire"
+        }
+      }
+    ],
+    "prompt_sha256": "0d3756c5e87a982c841cb493432d77a726840588252b879a64580db7c81c3860",
+    "prompt_tokens": {
+      "value": 1043.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "ceil(bytes/3.0), prose tripwire"
+    },
+    "host_baseline": {
+      "value": 1070.0,
+      "unit": "tokens",
+      "provenance": "estimated",
+      "basis": "measured once with the pinned host and a role's structured-output tool (athena.toml [agents]); not measured per invocation"
+    },
+    "tools": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Edit",
+      "Write",
+      "Bash"
+    ]
+  },
+  "caps": {
+    "max_budget_usd": 10.0,
+    "timeout_s": 86400
+  },
+  "started_at": "2026-12-23T13:04:48.283707887Z",
+  "ended_at": "2026-12-23T13:26:56.234159412Z",
+  "wall_time": {
+    "value": 1327.950451983,
+    "unit": "seconds",
+    "provenance": "measured",
+    "basis": "athena monotonic clock"
+  },
+  "tokens": {
+    "input": {
+      "value": 70.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "output": {
+      "value": 29562.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_read": {
+      "value": 2437259.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    },
+    "cache_write": {
+      "value": 110668.0,
+      "unit": "tokens",
+      "provenance": "measured",
+      "basis": "Claude Code result.modelUsage for the requested model"
+    }
+  },
+  "models_used": {
+    "claude-sonnet-5-5": {
+      "input": 70,
+      "output": 29562,
+      "cache_read": 2437259,
+      "cache_write": 110668,
+      "cost_usd": 0.9821579000000004
+    }
+  },
+  "cost": {
+    "value": 0.9821579000000004,
+    "unit": "usd",
+    "provenance": "reported",
+    "basis": "Claude Code total_cost_usd, at list price"
+  },
+  "outcome": "success",
+  "detail": "self-check passed; redacted report: {\"summary\":\"`athena priority` now accepts any open request that is not running (queued, read or interrupted). An urgent read request therefore runs ahead of older high ones in `drain::plan`. The new tests and fmt, clippy and the targeted suites pass. I did not run the whole-workspace `cargo test --locked` to completion; Athena's checks cover it.\\n\\n**The fix.** The guard in `Athena::set_priority` (`reading.rs`) was the root cause, together with text that repeated it. It now mirrors `set_hold`, with one addition:\\n- A job must be Queued, Proposed or Dispatched. A declined, blocked or closed job (landed included) is refused with 'only an open request can be given a priority'.\\n- Before the running check it calls `registry().reap()`. Without that, a job interrupted by a container restart keeps a dead registry entry and would be refused as running.\\n- A job a live process still works on is refused with 'job … is running now'.\\n- Nothing is committed on a refusal.\\n\\n**Wording fixed.**\\n- The `priority` help text.\\n- The `docs/records.md` rows.\\n- The priority record's doc comment.\\n- The Hestia message.\\n- A comment in `drain.rs`.\\n\\n**Decision.** D221 is appended after D220. It says 'Amends D122' once and names D122 in its Provenance bullet. The diff of `docs/decisions.md` is 48 added lines and 0 deleted. It gives the root cause: D122's reason that a read job is already planned does not hold, because plan and drain rebuild the order from the records on every pass. The change adds no refusal and refuses fewer requests than before; the effect is not measured.\\n\\n**Added deliverable.** `docs/decision-links.toml` gets one `[[link]]` for D122 and D221. That file is not on the deliverables list, but the amend rule needs the link: the backtest test fails without it and the decision gate holds the change.\\n\\n**Changelog.** There is a new first bullet under Unreleased/Changed.\\n\\n**Tests added or changed.**\\n- `drain.rs`:\\n  - `a_priority_record_on_a_read_request_puts_it_ahead_of_older_high_ones` uses three older high requests and a newer read one. The order goes from [older×3, read] to [read, older×3].\\n  - The interrupted-job test covers a job with no entry, a job with a dead entry (accepted after the reap) and a job with a live `sleep` (refused with HEAD unchanged).\\n  - The test for rejected and landed jobs checks both are refused.\\n  - The unknown-level/unknown-job/closed-job test covers the closed job through the library and through the binary.\\n  - The first block of the existing override test now sets the record on a read job.\\n- `reading.rs` has two new core tests: one for a priority record on a read job in status and plan order, and one for declined and running refusals.\",\"files\":[\"crates/athena-core/src/reading.rs\",\"crates/athena-cli/tests/drain.rs\",\"crates/athena-cli/src/main.rs\",\"crates/athena-cli/src/drain.rs\",\"crates/athena-data/src/records.rs\",\"crates/athena-core/src/hestia.rs\",\"docs/records.md\",\"docs/decisions.md\",\"docs/decision-links.toml\",\"CHANGELOG.md\"],\"checks_run\":[{\"command\":\"cargo test -p athena-cli --test drain\",\"result\":\"pass\",\"note\":\"280 passed, 0 failed (includes the new and rewritten priority tests)\"},{\"command\":\"cargo test -p athena-core --lib a_priority\",\"result\":\"pass\",\"note\":\"3 passed: the two new tests and the existing priority-line test\"},{\"command\":\"cargo test --locked -p athena-core -p athena-data\",\"result\":\"pass\",\"note\":\"core 1726 passed, 1 ignored; data 259 passed; all other result lines ok\"},{\"command\":\"cargo test --locked -p athena-cli --lib\",\"result\":\"pass\",\"note\":\"188 passed\"},{\"command\":\"cargo test -p athena-cli --test backtest\",\"result\":\"pass\",\"note\":\"22 passed (D221 link pairs with the log)\"},{\"command\":\"cargo test -p athena-cli --test focus\",\"result\":\"pass\",\"note\":\"5 passed\"},{\"command\":\"cargo test -p athena-cli --test mirrors\",\"result\":\"pass\",\"note\":\"4 passed\"},{\"command\":\"cargo test -p xtask --test policy\",\"result\":\"pass\",\"note\":\"22 passed; boundary scan clean\"},{\"command\":\"cargo fmt --all --check\",\"result\":\"pass\",\"note\":\"no output\"},{\"command\":\"cargo clippy --all-targets --locked -- -D warnings\",\"result\":\"pass\",\"note\":\"finished with no warnings\"},{\"command\":\"grep -rn \\\"only a queued request can be given a priority\\\" crates docs\",\"result\":\"pass\",\"note\":\"no output\"},{\"command\":\"git diff --numstat -- docs/decisions.md\",\"result\":\"pass\",\"note\":\"48 added, 0 deleted\"}],\"criteria_check\":[{\"criterion\":\"A test in crates/athena-cli/tests/drain.rs creates at least two older high-priority queued items and one read (proposed) request, sets the read request to urgent, and asserts drain::plan orders it ahead of every older high item. Run `cargo test -p athena-cli --test drain`; it passes.\",\"status\":\"met\",\"evidence\":\"New test a_priority_record_on_a_read_request_puts_it_ahead_of_older_high_ones queues three older `Priority: high` requests, asks a fourth (Proposed), asserts all entries share one rung and the plan order is [older1, older2, older3, read], calls set_priority(read, \\\"urgent\\\"), and asserts the plan order is [read, older1, older2, older3]. `cargo test -p athena-cli --test drain` printed `test result: ok. 280 passed; 0 failed`; `... drain a_priority` printed 7 passed including this test.\"},{\"criterion\":\"A test asserts set_priority on a running job is refused with a message saying it is running, and on a landed or closed job is still refused, with HEAD unchanged. Run `cargo test -p athena-cli --test drain`.\",\"status\":\"met\",\"evidence\":\"resume_order::a_priority_is_set_on_an_interrupted_job_and_refused_while_a_process_works_on_it asserts 'is running now' with a live sleep registered, HEAD unchanged; also the failed closed job and the dead-entry case accepted after reap. resume_order::a_priority_is_refused_for_a_rejected_and_for_a_landed_job asserts 'rejected' and 'landed' refusals with HEAD unchanged. setting_a_priority_rejects_..._and_a_closed_job asserts the closed job is refused through the library and the binary with HEAD unchanged. All pass in `cargo test -p athena-cli --test drain` (280 passed).\"},{\"criterion\":\"A test shows a priority record on a read job appears in status().open priority and in plan order, with the request record unchanged. Run `cargo test -p athena-core`.\",\"status\":\"met\",\"evidence\":\"reading::tests::a_priority_record_on_a_read_job_shows_in_status_and_plan_order: reading committed (Proposed), plan order [older, read] before; after set_priority(read,\\\"urgent\\\") status().open shows Urgent for it and High for the other, Plan::build order is [read, older], request record equal, one priority record. `cargo test -p athena-core --lib a_priority` 3 passed; `cargo test --locked -p athena-core -p athena-data` core 1726 passed, 0 failed.\"},{\"criterion\":\"grep finds no 'only a queued request can be given a priority' in crates/ or docs/. set_priority in crates/athena-core/src/reading.rs accepts Queued, Proposed and Dispatched, checks self.running, and its doc comment says so.\",\"status\":\"met\",\"evidence\":\"`grep -rn \\\"only a queued request can be given a priority\\\" crates docs` printed nothing. reading.rs set_priority has matches!(job.state(), Queued | Proposed | Dispatched), then self.state.registry().reap() and `if self.running(job_id.as_str())` bail 'is running now'; its doc comment names queued, read and interrupted, the reap and the refusals.\"},{\"criterion\":\"docs/decisions.md has a new appended decision that amends D122 and names D122 in a Provenance bullet. No existing entry is edited. The diff of docs/decisions.md contains only added lines.\",\"status\":\"met\",\"evidence\":\"D221 appended after D220 with 'Amends D122' once in the Status bullet and D122 named in the Provenance bullet; `git diff --numstat -- docs/decisions.md` printed `48 0 docs/decisions.md`. docs/decision-links.toml gains one [[link]] older D122 newer D221 (required by backtest.rs); `cargo test -p athena-cli --test backtest` 22 passed, `--lib` 188 passed (decision-log test), `--test mirrors` 4 passed.\"},{\"criterion\":\"docs/records.md priority rows, the `priority` help text in crates/athena-cli/src/main.rs, the doc comment at crates/athena-data/src/records.rs:520 and the message at crates/athena-core/src/hestia.rs:2985 no longer say priority applies only to a queued request.\",\"status\":\"met\",\"evidence\":\"docs/records.md layout row and athena.priority/1 row now say 'an open request that is not running' (queued, read or interrupted); main.rs Priority help and argument doc say open request, queued, read or interrupted, not running; records.rs PriorityRecord doc says 'an open request that is not running (queued, read or interrupted)'; hestia.rs message is 'request {job} already covers the cause; its priority is now {to}'; drain.rs person_set doc says 'The jobs'. hestia tests pass within the athena-core run (1726 passed).\"},{\"criterion\":\"CHANGELOG.md has a new entry under Unreleased/Changed for the change.\",\"status\":\"met\",\"evidence\":\"A new first bullet under `## [Unreleased]` / `### Changed` in CHANGELOG.md names job 20261223-074351-4dzw, D221, root cause, fix, limits, tests, and 'Adds no refusal; it refuses fewer requests than before'. `cargo test -p xtask --test policy` passed (22).\"},{\"criterion\":\"`cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree, as recorded by Athena's checks.\",\"status\":\"met\",\"evidence\":\"left to Athena's checks. I also ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (no warnings) and crate-wide tests for athena-core, athena-data, athena-cli (lib, drain, backtest, focus, mirrors) and xtask policy, all passing; I did not run the whole-workspace `cargo test --locked` to completion.\"}],\"open_issues\":[\"I did not run the whole-workspace `cargo test --locked` to completion; it is left to Athena's checks. I ran the touched crates and test files instead.\",\"docs/decision-links.toml is outside the listed deliverables. I changed it because the amend rule requires a [[link]] for D221 (backtest.rs and the decision gate); it is a data list, not governance.\",\"`athena hold` still has the same stale-registry gap that set_priority now closes, and records.rs:560 still says 'a queued request' for the hold record. Left unchanged as out of scope; a later job should add the same reap to set_hold.\",\"The Hestia backfill (apply_step, via `set_priority(...)?`) can now fail with 'running now' on a queued job a live reader is working on; the backfill is idempotent and runs again at each drain start and sweep.\"],\"mistakes\":[\"First compile of the new drain test used `JobState::Closed` without its OutcomeState argument; fixed before any run.\"],\"learnings\":[\"The working copy held the base commit only: none of the earlier candidate's files were present, so every deliverable was rebuilt.\",\"A new `Amends D<n>` phrase needs a matching [[link]] in docs/decision-links.toml, or the backtest test fails.\",\"JobState::Closed carries an OutcomeState, so closed-job tests assert JobState::Closed(OutcomeState::...).\",\"The Bash hook refuses heredocs, sed, echo and paths outside the working directory; use Edit and Read.\"],\"desires\":[]}",
+  "turns": 65,
+  "commands_run": [
+    "git status --short | head; grep -rn \"queued request\" docs/records.md crates/athena-cli/src/main.rs crates/athena-data/src/records.rs crates/athena-core/src/hestia.rs | head -30; grep -n \"The queued jobs\" crates/athena-cli/src/drain.rs",
+    "wc -l docs/decisions.md && tail -n 2 docs/decisions.md | wc -c",
+    "wc -l crates/athena-core/src/reading.rs && tail -n 25 crates/athena-core/src/reading.rs",
+    "cargo fmt --all && cargo test -p athena-core --lib a_priority 2>&1 | tail -40",
+    "cargo test -p athena-cli --test drain 2>&1 | tail -40",
+    "cargo test -p athena-cli --test drain 2>&1 | tail -40",
+    "cargo fmt --all && cargo test -p athena-cli --test drain a_priority 2>&1 | grep -E \"^test |result\"; cargo test -p athena-cli --test drain setting_a_priority 2>&1 | grep -E \"^test |result\"; cargo test -p xtask --test policy 2>&1 | tail -5; cargo test -p athena-cli --test mirrors 2>&1 | tail -4; cargo test -p athena-cli --test backtest 2>&1 | tail -4; cargo test -p athena-cli --test focus 2>&1 | tail -3",
+    "cargo fmt --all --check; cargo clippy --all-targets --locked -- -D warnings 2>&1 | tail -15; grep -rn \"only a queued request can be given a priority\" crates docs; git diff --numstat -- docs/decisions.md; git status --short",
+    "cargo test --locked -p athena-core -p athena-data -p athena-cli --lib --tests --exclude-from-nothing 2>&1 | tail -3; cargo test --locked -p athena-core -p athena-data 2>&1 | grep -E \"^test result|FAILED|panicked|failed\"; cargo test --locked -p athena-cli --lib 2>&1 | grep -E \"^test result|FAILED|panicked|failed\""
+  ],
+  "policy_denials": [
+    {
+      "tool": "Bash",
+      "detail": "python3 - <<'EOF'\np='crates/athena-core/src/reading.rs'\ns=open(p).read()\nold=s[s.index(\"    /// `athena priority <job> <level>`: appends a priority record for a queued request.\"):s.index(\"        let n = job.priorities.iter().map(|p| p.n).max().unwrap_or(0) + 1;\")]\nnew='''    /// `athena priority <job> <level>`: appends a priority record for an open request: one that is queued,\n    /// read (proposed) or interrupted. The request record is not touched; plan, drain and status prefer the\n    /// latest priority record over the request's words. The registry is cleaned first, so a job whose process\n    /// is gone counts as interrupted. A request that is running now, and one that is declined, blocked or\n    /// closed (landed included), is refused. The level, the state and the running check all happen before\n    /// anything is committed.\n    pub fn set_priority(&self, job_ref: &str, level: &str) -> Result<(JobId, Priority)> {\n        let Some(priority) = Priority::parse(level) else {\n            bail!(\n                \"unknown priority {level:?}; use one of {}\",\n                athena_data::records::PRIORITY_LEVELS.join(\", \")\n            );\n        };\n        let head = self.head()?;\n        let records = crate::store::Records::load(&self.git, &head)?;\n        let job_id = records.resolve(job_ref)?;\n        let job = records.jobs.get(job_id.as_str()).expect(\"resolved\");\n        if !matches!(\n            job.state(),\n            JobState::Queued | JobState::Proposed | JobState::Dispatched\n        ) {\n            bail!(\n                \"job {job_id} is {}; only an open request can be given a priority\",\n                job.state().name()\n            );\n        }\n        self.state.registry().reap();\n        if self.running(job_id.as_str()) {\n            bail!(\"job {job_id} is running now; its priority can be set once it stops\");\n        }\n'''\ns=s.replace(old,new)\ns=s.replace('\"A priority record for a queued request. The request is unchanged; plan and status use the latest priority record.\"','\"A priority record for an open request. The request is unchanged; plan and status use the latest priority record.\"')\nopen(p,'w').write(s)\nEOF\ngrep -n \"fn reap\" crates/athena-core/src/*.rs; sed -n 395,415p crates/athena-core/src/procs.rs; grep -n \"registry()\" crates/athena-core/src/manage.rs | head -3"
+    },
+    {
+      "tool": "Bash",
+      "detail": "grep -n \"fn reap\" crates/athena-core/src/*.rs; sed -n 395,415p crates/athena-core/src/procs.rs; grep -n \"registry()\" crates/athena-core/src/manage.rs crates/athena-core/src/reading.rs | head"
+    },
+    {
+      "tool": "Bash",
+      "detail": "wc -l docs/decisions.md docs/decision-links.toml && tail -c 300 docs/decisions.md | od -c | tail -3"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo clippy --all-targets --locked -- -D warnings 2>&1 | tail -15; cargo fmt --all --check && echo fmt-ok; grep -rn \"only a queued request can be given a priority\" crates docs; git diff --numstat -- docs/decisions.md; git status --short"
+    },
+    {
+      "tool": "Bash",
+      "detail": "cargo test --locked > /tmp/full-test.log 2>&1; grep -E \"^test result|FAILED|failed|panicked\" /tmp/full-test.log | sort | uniq -c | head -30"
+    }
+  ]
+}

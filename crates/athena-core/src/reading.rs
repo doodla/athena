@@ -1090,9 +1090,12 @@ impl Athena {
         Ok((request, redactor))
     }
 
-    /// `athena priority <job> <level>`: appends a priority record for a queued request. The request record
-    /// is not touched; plan and status prefer the latest priority record over the request's words. The level
-    /// is checked and the job must be queued before anything is committed.
+    /// `athena priority <job> <level>`: appends a priority record for an open request: one that is queued,
+    /// read (proposed) or interrupted. The request record is not touched; plan, drain and status prefer the
+    /// latest priority record over the request's words. The registry is cleaned first, so a job whose process
+    /// is gone counts as interrupted. A request that is running now, and one that is declined, blocked or
+    /// closed (landed included), is refused. The level, the state and the running check all happen before
+    /// anything is committed.
     pub fn set_priority(&self, job_ref: &str, level: &str) -> Result<(JobId, Priority)> {
         let Some(priority) = Priority::parse(level) else {
             bail!(
@@ -1104,11 +1107,18 @@ impl Athena {
         let records = crate::store::Records::load(&self.git, &head)?;
         let job_id = records.resolve(job_ref)?;
         let job = records.jobs.get(job_id.as_str()).expect("resolved");
-        if job.state() != JobState::Queued {
+        if !matches!(
+            job.state(),
+            JobState::Queued | JobState::Proposed | JobState::Dispatched
+        ) {
             bail!(
-                "job {job_id} is {}; only a queued request can be given a priority",
+                "job {job_id} is {}; only an open request can be given a priority",
                 job.state().name()
             );
+        }
+        self.state.registry().reap();
+        if self.running(job_id.as_str()) {
+            bail!("job {job_id} is running now; its priority can be set once it stops");
         }
         let n = job.priorities.iter().map(|p| p.n).max().unwrap_or(0) + 1;
         self.commit_records(
@@ -1120,7 +1130,7 @@ impl Athena {
             }))],
             &message(
                 &format!("Set priority {}: {job_id}", priority.as_str()),
-                "A priority record for a queued request. The request is unchanged; plan and status use the latest priority record.",
+                "A priority record for an open request. The request is unchanged; plan and status use the latest priority record.",
                 &[("Athena-Job", job_id.as_str().to_string())],
             ),
         )?;
@@ -3415,6 +3425,165 @@ mod tests {
         // Oldest first in the input: without the brief the old item would lead.
         let plan = crate::plan::Plan::build(&[old_typo, new_speed]);
         assert_eq!(plan.order, ["new", "old"], "{plan:?}");
+    }
+
+    /// Commits a reading for `job` (queued), so the job is proposed. `decline` makes it a declined reading.
+    fn commit_reading(athena: &Athena, job: &str, decline: bool) {
+        let records = crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let mut reading = final_reading(&records.jobs[job]);
+        if decline {
+            reading.capability = None;
+            reading.decline_reason = Some("it does not say what to improve".into());
+            reading.acceptance_criteria.clear();
+            reading.deliverables.clear();
+        }
+        athena
+            .commit_records(
+                &[NewFile::record(&AnyRecord::Reading(Box::new(reading)))],
+                &message("A reading", "", &[]),
+            )
+            .unwrap();
+    }
+
+    /// The plan entries of `jobs`, oldest first, as `athena plan` builds them from the records at `HEAD`.
+    fn entries_of(athena: &Athena, jobs: &[&str]) -> Vec<crate::plan::PlanEntry> {
+        let records = crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        jobs.iter()
+            .map(|job| {
+                let mut entry = plan_entry(
+                    &records.jobs[*job],
+                    Some(athena_data::roles::Ladder::Implementation),
+                    &nothing_known(),
+                );
+                entry.id = (*job).to_string();
+                entry
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_priority_record_on_a_read_job_shows_in_status_and_plan_order() {
+        use crate::plan::{Plan, Priority};
+        let (_dir, _state, athena) = crate::code_health::tests::set_up();
+        let older = athena
+            .queue("Tidy the notes in docs.\nPriority: high\n- it is done")
+            .unwrap()
+            .0
+            .as_str()
+            .to_string();
+        let read = athena
+            .queue("Tidy the pages in docs.\nPriority: high\n- it is done")
+            .unwrap()
+            .0
+            .as_str()
+            .to_string();
+        commit_reading(&athena, &read, false);
+        let load = || crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        assert_eq!(load().jobs[&read].state(), JobState::Proposed);
+        let request_before = load().jobs[&read].request.clone();
+        let jobs = [older.as_str(), read.as_str()];
+        assert_eq!(
+            Plan::build(&entries_of(&athena, &jobs)).order,
+            [older.as_str(), read.as_str()],
+            "equal priority: age orders them"
+        );
+
+        athena.set_priority(&read, "urgent").unwrap();
+
+        let open = athena.status().unwrap().open;
+        let level = |job: &str| open.iter().find(|l| l.id == job).unwrap().priority;
+        assert_eq!(level(&read), Priority::Urgent);
+        assert_eq!(level(&older), Priority::High);
+        assert_eq!(
+            Plan::build(&entries_of(&athena, &jobs)).order,
+            [read.as_str(), older.as_str()]
+        );
+        assert_eq!(load().jobs[&read].request, request_before);
+        assert_eq!(load().jobs[&read].priorities.len(), 1);
+        assert!(load().jobs[&older].priorities.is_empty());
+    }
+
+    /// A child that sleeps in its own process group, killed and waited for when it is dropped.
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn start() -> Sleeper {
+            use std::os::unix::process::CommandExt;
+            Sleeper(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_priority_is_refused_for_a_declined_job_and_for_a_job_a_process_works_on() {
+        use crate::status::records_worktree_tests::{TREE_JOB, commit_in_tree, job_record};
+        use std::os::unix::process::CommandExt;
+        let (_dir, _state, athena) = crate::code_health::tests::set_up();
+
+        // A declined job is closed to a priority, and nothing is committed.
+        let declined = athena
+            .queue("Make it better.")
+            .unwrap()
+            .0
+            .as_str()
+            .to_string();
+        commit_reading(&athena, &declined, true);
+        let head = athena.head().unwrap();
+        let error = athena.set_priority(&declined, "urgent").unwrap_err();
+        assert!(error.to_string().contains("declined"), "{error}");
+        assert!(
+            error.to_string().contains("only an open request"),
+            "{error}"
+        );
+        assert_eq!(athena.head().unwrap(), head);
+
+        // A dispatched job with no process takes a record.
+        commit_in_tree(&athena, &[job_record(TREE_JOB, "change")]);
+        athena.set_priority(TREE_JOB, "high").unwrap();
+
+        // A registry entry whose process has gone is cleaned first, so the record is accepted.
+        let mut gone = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        gone.wait().unwrap();
+        athena
+            .state
+            .registry()
+            .register(gone.id() as i32, TREE_JOB, "producer")
+            .unwrap();
+        assert!(athena.running(TREE_JOB), "the dead entry is present");
+        athena.set_priority(TREE_JOB, "low").unwrap();
+        assert!(!athena.running(TREE_JOB), "the dead entry was dropped");
+
+        // A process that works on it now: refused, and nothing is committed.
+        let sleeper = Sleeper::start();
+        athena
+            .state
+            .registry()
+            .register(sleeper.0.id() as i32, TREE_JOB, "producer")
+            .unwrap();
+        let head = athena.head().unwrap();
+        let result = athena.set_priority(TREE_JOB, "urgent");
+        drop(sleeper);
+        athena.state.registry().reap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("running now"), "{error}");
+        assert_eq!(athena.head().unwrap(), head);
+        let records = crate::store::Records::load(&athena.git, &head).unwrap();
+        assert_eq!(records.jobs[TREE_JOB].priorities.len(), 2);
     }
 
     #[test]

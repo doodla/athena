@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-074351-4dzw",
+  "round": 1,
+  "at": "2026-12-23T12:30:31.42459273Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "docs/decision-links.toml is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/decision-links.toml",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The `running` guard refuses an interrupted job that still has a registry entry for a process that died in a restart. Nothing reaps the registry first, so `athena priority` would say the job is running.",
+      "evidence": "`Athena::running` reads `registry().entries()`, and `entries()` (athena-agent/src/procs.rs:389-397) returns every entry file, including ones whose process is gone. Only `reap()` (procs.rs:401-413) removes those. The test at crates/athena-cli/tests/drain.rs:7013-7019 builds 'what a container restart leaves: a registry entry whose process is gone' and asserts `athena.running(&cli)` is true. `status()` (status.rs:1274), `close` (manage.rs:92) and drain (drain.rs:4795, 5627) call `reap()` before reading the registry. `set_priority` would not, under the plan or today (`set_hold` has the same gap). So `athena priority <interrupted> urgent` right after a container reclaim is refused with 'running now' although nothing runs, against the reading's 'accepts ... interrupted'. The planned interrupted test uses the `Cut` fixture with no registry entry, so this case is never tested. Fix: In `set_priority`, call `self.state.registry().reap()` before the `self.running(..)` check, as `close` and `status` do. In the interrupted-job test, add the case from drain.rs:7014-7019: register `exited_pid()` for the interrupted job and assert `set_priority` succeeds. Keep the live `sleep` child case, which must still be refused. Note in the risks whether `set_hold` should get the same fix in a follow-up, since hold is out of scope.",
+      "location": "Plan decision 1 / step 1; crates/athena-core/src/reading.rs:1096 (set_priority); crates/athena-core/src/status.rs:1136-1138",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The `rejected` helper is a private function inside `mod resume_order`, so the rewritten top-level refusal test cannot call it.",
+      "evidence": "`fn rejected(athena: &Athena, words: &str)` is declared without `pub` inside `mod resume_order` (drain.rs:12026). The test it would be used from is the top-level test at drain.rs:9077-9111, which is outside that module, so the call would not compile. Fix: Put the rejected-job case in the new test inside `mod resume_order`, or make the helper `pub(super)`, or inline its four lines (ask, then go, then assert Rejected).",
+      "location": "Demonstration for criterion 2; crates/athena-cli/tests/drain.rs:12026, 12094",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The Hestia backfill aborts when a queued job has a stale registry entry, not only during a live reader call.",
+      "evidence": "The plan says the new refusal can reach the backfill only while a detached reader is working on the queued job. Without a reap, a registry entry left by a dead process also makes `running` true (drain.rs:7013-7019), and `apply_step(...)?` then aborts the whole backfill run. Drain reaps before it starts (drain.rs:4795), which limits this, but other callers of the backfill may not. Fix: Adding the reap from the major finding closes this. Update the risk text to match.",
+      "location": "Risks, Hestia bullet; crates/athena-core/src/hestia.rs:2929, 2979-2987",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The CHANGELOG line '0% of past accepted readings are newly refused' reads like a measured figure.",
+      "evidence": "No replay or measurement is planned. The number is true only because the change refuses fewer requests, not because anything was measured. Fix: Write 'adds no refusal; it refuses fewer requests than before' and drop the percentage, or label it as following from the design rather than measured.",
+      "location": "Step 6; demonstration for criterion 7",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot to check this plan. It changes the right place: the Queued-only guard in `Athena::set_priority` (reading.rs:1107-1112). The claim that nothing downstream needs code holds. `person_set` (drain.rs:5717-5728) and `JobRecords::priority()` work for a job in any state, and `queued_work` (steward.rs:409-421) already lists proposed jobs on the cli channel. The plan adds a link in docs/decision-links.toml, which is outside the listed deliverables, but that is justified: backtest.rs:114-148 asserts that the amend phrases in the log and the links in that file match exactly, and the reading allows the file if the amend rule requires it. The stale-wording sweep matches my grep: reading.rs, main.rs:212/215, records.rs:520, hestia.rs:2985, records.md:34/92, the two drain.rs test asserts and the drain.rs:870 comment. One design flaw needs fixing. The plan copies `set_hold`'s `self.running()` check, but `running` reads registry files without reaping them first (status.rs:1136-1138). After a container restart, an interrupted job keeps a registry entry for a process that no longer exists, and `running()` still reports it as running (tests/drain.rs:7013-7019). So `athena priority` would refuse a realistic interrupted job with \"running now\" until something else reaps the registry. That breaks the reading's promise that interrupted requests are accepted, and the planned interrupted-job test does not cover this case. One smaller point: the `rejected` helper is private to `mod resume_order`. The fixes are local, so the verdict is revise."
+}

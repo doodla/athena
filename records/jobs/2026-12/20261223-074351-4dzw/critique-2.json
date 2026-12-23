@@ -1,0 +1,27 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-074351-4dzw",
+  "round": 2,
+  "at": "2026-12-23T12:40:41.89546239Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "docs/decision-links.toml is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, docs/decision-links.toml",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "Each Hestia Reprioritise step now runs a registry reap, which can stop orphan process groups during a backfill run outside drain.",
+      "evidence": "`apply_step` calls `self.set_priority(...)?` once per Reprioritise step. With the plan, each call runs `reap()`, which calls `kill_group(entry.pgid, GRACE)` for every group whose owner is dead. `athena hestia review --backfill` (commands.rs:205) does not otherwise reap. The behavior matches `status` and `close`, but this new side effect of the backfill path is not named in the Hestia dependent's reason. Fix: Add one sentence to the Hestia dependent or risk: a backfill outside drain now reaps orphan groups the way `status` does, bounded by GRACE per orphan. No code change is needed.",
+      "location": "Decision 1 / Dependents 'set_priority refusal and reprioritise message'; crates/athena-core/src/hestia.rs:2979-2981; crates/athena-agent/src/procs.rs:401-413",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves the round-1 major. `set_priority` now calls `registry().reap()` after the state check and before `self.running`. I read procs.rs:401-413: `reap` unregisters an entry whose group is gone and leaves an entry whose group and owner are both alive. So an interrupted job whose only entry is from a dead process is accepted, and a job with a live process is still refused. The planned `exited_pid()` and live `sleep` cases test both paths. The round-1 minors are answered too: the `rejected` case moves into `mod resume_order` (drain.rs:12026, 12094), the Hestia risk text is updated, and the percentage is gone. I checked the plan's claims against the code. The current guard is at reading.rs:1107-1111 and `set_hold`'s guard, which the plan mirrors, is at 1140-1151. `JobState::name()` returns the outcome name for a closed job (store.rs:72-81), so the 'rejected' and 'landed' asserts can match. The `Cut` fixtures, `exited_pid` and `set_up` exist as described; `job_record` and `commit_in_tree` exist and are pub(crate). backtest.rs:131-141 compares the phrase pairs in the log with the link pairs, and the decision gate (checks.rs:102-112) checks the same thing, so the D122→D221 `[[link]]` is required. That justifies the decision-links.toml edit Athena flagged, which the reading allows 'only if the amend rule requires it'. D122 has no link today. Every caller of `set_priority` and every reader of the 'only a queued request' text found by grep is in the dependents list (commands.rs:273, hestia.rs:2981 and 5695, drain.rs tests, focus.rs). The queued-only wording found by grep is all in the planned edits (records.md:34 and 92, main.rs:212 and 215, reading.rs:1093 and 1123, drain.rs:870); records.rs:520 and hestia.rs:2985 are listed too but were not reached by this search. Criterion 1's test runs the real `drain::plan` over three older high requests and makes the before-order premise explicit. I found no blocker or major. One minor note follows."
+}
