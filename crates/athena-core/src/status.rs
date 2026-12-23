@@ -488,6 +488,10 @@ pub struct StatusView {
     /// a job.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gate_counts: Vec<crate::gate_counts::GateCount>,
+    /// The tests that checks excused most often across jobs, because they also fail on the base commit (D222).
+    /// Absent when no job excused a test.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excused_tests: Vec<ExcusedTestCount>,
     /// Per reading rule: the first readings it refused and the second readings it refused, over the last
     /// [`READING_WINDOW`] first readings. Absent when no reader invocation has recorded a reading attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1404,6 +1408,7 @@ impl Athena {
             specialization: specialization(&records),
             check_durations,
             gate_counts: crate::gate_counts::gate_counts(&records),
+            excused_tests: excused_test_counts(&records),
             reading_rules: ReadingRuleStats::compute(&records),
             duties,
             throughput: Throughput::compute(&records),
@@ -1536,6 +1541,77 @@ impl Athena {
 /// Whether a state is terminal.
 pub fn is_terminal(state: OutcomeState) -> bool {
     !matches!(state, OutcomeState::Blocked)
+}
+
+/// The most rows [`excused_test_counts`] returns.
+pub const EXCUSED_TEST_ROWS: usize = 10;
+
+/// One test that checks excused, across jobs (D222).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExcusedTestCount {
+    /// The check the test failed in.
+    pub check: String,
+    /// The test name, as recorded in the check's `failed_tests`.
+    pub test: String,
+    /// The number of distinct request jobs whose verification excused it.
+    pub jobs: u32,
+    /// Why the newest of those jobs excused it.
+    pub reason: String,
+}
+
+/// The tests that checks excused most often across request jobs, by distinct job: a test excused in many jobs
+/// is a problem of its own (it fails on the base, or fails at random), and this is where it shows. Most jobs
+/// first, then by check and test name, at most [`EXCUSED_TEST_ROWS`] rows. The reason is the newest job's.
+pub fn excused_test_counts(records: &Records) -> Vec<ExcusedTestCount> {
+    // `request_jobs` is newest first, so the first reason seen for a test is the newest.
+    let mut counts: BTreeMap<(String, String), ExcusedTestCount> = BTreeMap::new();
+    for job in records.request_jobs() {
+        let Some(verification) = &job.verification else {
+            continue;
+        };
+        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for check in &verification.checks {
+            for excused in &check.excused_tests {
+                if !seen.insert((check.name.as_str(), excused.test.as_str())) {
+                    continue;
+                }
+                counts
+                    .entry((check.name.clone(), excused.test.clone()))
+                    .and_modify(|row| row.jobs += 1)
+                    .or_insert_with(|| ExcusedTestCount {
+                        check: check.name.clone(),
+                        test: excused.test.clone(),
+                        jobs: 1,
+                        reason: excused.reason.clone(),
+                    });
+            }
+        }
+    }
+    let mut rows: Vec<ExcusedTestCount> = counts.into_values().collect();
+    rows.sort_by(|a, b| {
+        b.jobs
+            .cmp(&a.jobs)
+            .then_with(|| (&a.check, &a.test).cmp(&(&b.check, &b.test)))
+    });
+    rows.truncate(EXCUSED_TEST_ROWS);
+    rows
+}
+
+/// The `athena status` lines for [`excused_test_counts`]: a header, then one line per test. Empty for none.
+pub fn excused_tests_text(rows: &[ExcusedTestCount]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "excused     failing tests that did not count against a job, by jobs (a test excused in many jobs is a problem of its own)\n",
+    );
+    for row in rows {
+        out.push_str(&format!(
+            "            {} {}: {} job(s), latest reason: {}\n",
+            row.check, row.test, row.jobs, row.reason
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3016,6 +3092,7 @@ pub(crate) mod planning_cost_tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -3535,6 +3612,89 @@ pub(crate) mod planning_cost_tests {
         let basis = text.lines().skip_while(|l| l != &line).nth(1).unwrap();
         assert!(basis.contains("athena monotonic clock"), "{basis}");
         assert!(basis.trim_start().starts_with("basis:"), "{basis}");
+    }
+
+    /// A landed job whose `test` check carries these excused tests, each with its reason; none for an empty
+    /// list. The job id is `20261029-<hour>-aaa<n>`, so a higher `n` is a newer job.
+    fn job_excusing(n: u32, tests: &[(&str, &str)]) -> Vec<AnyRecord> {
+        let mut records = timed_job(
+            &format!("20261029-{n:02}0000-aaa{}", n % 10),
+            format!("2026-10-29T{n:02}:00:00Z").parse().unwrap(),
+            minutes(1.0, 0.0, 5.0, 2.0, 3.0, 1.0),
+            OutcomeState::Landed,
+        );
+        for record in &mut records {
+            if let AnyRecord::Verification(v) = record {
+                v.checks[0].passed = false;
+                v.checks[0].excused_tests = tests
+                    .iter()
+                    .map(|(test, reason)| athena_data::records::ExcusedTest {
+                        test: test.to_string(),
+                        reason: reason.to_string(),
+                    })
+                    .collect();
+            }
+        }
+        records
+    }
+
+    #[test]
+    fn excused_test_counts_list_the_most_often_excused_test_first_with_the_newest_reason() {
+        let mut all = Vec::new();
+        all.extend(job_excusing(
+            1,
+            &[("lib a::flaky", "old reason"), ("lib b::once", "once")],
+        ));
+        all.extend(job_excusing(2, &[("lib a::flaky", "middle reason")]));
+        all.extend(job_excusing(3, &[("lib a::flaky", "newest reason")]));
+        all.extend(job_excusing(4, &[]));
+        let rows = excused_test_counts(&loaded(all));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].test, "lib a::flaky");
+        assert_eq!(rows[0].check, "test");
+        assert_eq!(rows[0].jobs, 3);
+        assert_eq!(rows[0].reason, "newest reason");
+        assert_eq!(rows[1].test, "lib b::once");
+        assert_eq!(rows[1].jobs, 1);
+    }
+
+    #[test]
+    fn excused_test_counts_count_a_job_once_and_keep_ten_rows() {
+        // Twelve distinct tests in one job; the same test twice in a check is still one job.
+        let names: Vec<String> = (0..12).map(|n| format!("lib t::n{n:02}")).collect();
+        let mut tests: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "why")).collect();
+        tests.push(("lib t::n00", "again"));
+        let rows = excused_test_counts(&loaded(job_excusing(1, &tests)));
+        assert_eq!(rows.len(), EXCUSED_TEST_ROWS);
+        assert!(rows.iter().all(|r| r.jobs == 1));
+        // Ties keep name order.
+        assert_eq!(rows[0].test, "lib t::n00");
+        assert_eq!(rows[9].test, "lib t::n09");
+    }
+
+    #[test]
+    fn excused_tests_text_prints_a_header_and_a_line_per_row_and_nothing_for_none() {
+        assert_eq!(excused_tests_text(&[]), "");
+        let rows = vec![ExcusedTestCount {
+            check: "test".into(),
+            test: "lib a::flaky".into(),
+            jobs: 3,
+            reason: "failed when re-run on the base commit (re-run 1 of 2)".into(),
+        }];
+        let text = excused_tests_text(&rows);
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().contains("a problem of its own"));
+        assert_eq!(
+            lines.next().unwrap().trim(),
+            "test lib a::flaky: 3 job(s), latest reason: failed when re-run on the base commit (re-run 1 of 2)"
+        );
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn excused_test_counts_without_any_excused_test_are_empty() {
+        let all = job_excusing(1, &[]);
+        assert!(excused_test_counts(&loaded(all)).is_empty());
     }
 
     #[test]

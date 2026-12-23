@@ -316,8 +316,9 @@ pub fn resumable_job(
 /// True only when all of these hold, read from the job's records and never from prose:
 /// - the job was rejected (not failed, interrupted, blocked, landed or dropped);
 /// - it has a candidate with a commit and a tree and no admission violations;
-/// - its verification recorded at least one check, every check passed, and the verifier found no mismatch
-///   between the request and the reading;
+/// - its verification recorded at least one check, every check passed (or failed only in tests the verdict
+///   excused, see [`is_excused_failure`](crate::verify::is_excused_failure)), and the verifier found no
+///   mismatch between the request and the reading;
 /// - no behavior criterion is unmet or cites a command that was not seen running; and
 /// - either at least one criterion is unmet and every unmet criterion is of kind content, or no criterion is
 ///   unmet, at least one finding is a blocker or major, and every such blocking finding cites only non-code
@@ -345,7 +346,10 @@ pub fn qualifies_for_tree_retry(
         return false;
     }
     if verification.checks.is_empty()
-        || !verification.checks.iter().all(|c| c.passed)
+        || !verification
+            .checks
+            .iter()
+            .all(|c| c.passed || crate::verify::is_excused_failure(c))
         || verification.request_reading_mismatch.is_some()
     {
         return false;
@@ -761,7 +765,11 @@ pub(super) fn carry(job: &JobRecords, redactor: &Redactor) -> Result<Option<Earl
     if let Some(verification) = &job.verification {
         texts.extend(verification.findings.iter().map(finding_text));
         texts.extend(verification.reasons.iter().map(|r| format!("reason: {r}")));
-        texts.extend(verification.checks.iter().filter(|c| !c.passed).map(|c| {
+        // A failed check the verdict excused (D222) is not carried: it did not count against the job.
+        let counted = |c: &&athena_data::records::CheckRun| {
+            !c.passed && !crate::verify::is_excused_failure(c)
+        };
+        texts.extend(verification.checks.iter().filter(counted).map(|c| {
             let exit = c.exit_code.map_or("no exit code".to_string(), |code| {
                 format!("exit code {code}")
             });

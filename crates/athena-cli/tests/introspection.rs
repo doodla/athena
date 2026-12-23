@@ -1201,6 +1201,7 @@ fn gate_chain(gate: &str, first: u32, ends: u32, overruled: u32) -> Vec<AnyRecor
             reused: false,
             revert_for: vec![],
             queued_s: None,
+            excused_tests: Vec::new(),
         };
         records.push(chain_request(&rejected, "Add a thing", first + 2 * i));
         records.push(chain_candidate(&rejected, 'b', &file, 7));
