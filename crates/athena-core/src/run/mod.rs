@@ -2377,6 +2377,7 @@ impl Athena {
                     reused: false,
                     revert_for: Vec::new(),
                     queued_s: None,
+                    excused_tests: Vec::new(),
                 });
             }
         }
@@ -2391,6 +2392,11 @@ impl Athena {
                 checks_line.join(" · "),
                 check_started.elapsed().as_secs_f64()
             ));
+            // A failing test that also fails on the base does not count against the job (D222): the ones the
+            // baseline run failed are recorded, and the rest are run again on the base, a bounded number of
+            // times, so a test that fails there only sometimes is excused too.
+            self.base_rerun(ctx, &job_dir, p.as_str(), &mut check_runs, usable_baseline)?;
+            crate::verify::record_excused(&mut check_runs, usable_baseline);
             mark_pre_existing(&mut check_runs, usable_baseline);
             // A check killed at its deadline, with no new failure of any other kind, says nothing about the
             // work: a loaded machine does the same. The job closes as an environment stop that `athena

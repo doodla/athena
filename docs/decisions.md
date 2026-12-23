@@ -7273,3 +7273,76 @@ should replace those estimates with its figures.
   entry changes. Read: `reading.rs`, `status.rs`, `store.rs`, `drain.rs`, `plan.rs`, `steward.rs`, `hestia.rs`,
   `docs/records.md`. Ran: `cargo test -p athena-cli --test drain`, `cargo test -p athena-core --lib a_priority`,
   `cargo test -p athena-cli --test backtest`. Not measured: the effect on plan order for real requests.
+
+## D222 · A failing test that also fails on the base commit does not count against the job: the baseline run and a bounded re-run on the base excuse it, and each excusal is recorded
+
+- **Status:** Accepted and built. Files: `crates/athena-data/src/records.rs` (`CheckRun::excused_tests`,
+  `ExcusedTest`), `crates/athena-core/src/verify.rs` (`is_pre_existing`, `failure_split`, `record_excused`,
+  `is_excused_failure`, the excusal finding), `crates/athena-core/src/checks.rs` (`rerun_plan`, `rerun_spec`,
+  `excuse_by_base_reruns`), `crates/athena-core/src/run/checks.rs` (`Athena::base_rerun`),
+  `crates/athena-core/src/run/mod.rs` (the one call), `crates/athena-core/src/reading/retry.rs` (tree retry),
+  `crates/athena-core/src/status.rs` and `crates/athena-cli/src/display.rs` (the cross-job view),
+  `docs/records.md` and `CHANGELOG.md`.
+- **Case:** In the week to 21 December about five otherwise sound jobs were rejected because one test failed
+  that also fails on the base commit, an intermittent build-folder test among them. Their verifiers said the
+  failure was unrelated to the change. Sri on 21 December: "build all five", and, about checks that stop work
+  landing, "I can't believe we have arbitrary checks which prevent work from landing". The baseline run and the
+  per-test comparison already recorded that a test also fails on the base, and one run logged "baseline: test
+  FAILED" on the base itself, but only a test in the single baseline run's list was excused.
+- **Root cause:** `is_pre_existing` excused a failed check only when every failing test was also in the
+  baseline's list for that check. One baseline run is one sample: a test that fails now and then on the base
+  passed that run, so it was blamed on the change. Nothing measured the base again, and nothing recorded which
+  tests were excused, so a test excused again and again could not be seen.
+- **Decision:** (1) `CheckRun` gets an optional list `excused_tests` of `ExcusedTest { test, reason }`, written
+  only when not empty and read as empty from an older record, so no record file, schema tag or `AnyRecord` case
+  changes. (2) `is_pre_existing` also returns true when the check failed, names failing tests, and each one is in
+  the baseline's list for the check or in `excused_tests`. The check-name rule for a check that names no test is
+  unchanged. `failure_split` lists an excused name with the ones already failing on the base. (3) After the
+  candidate's checks and before the verdict, `Athena::base_rerun` runs only the newly failing, named tests of a
+  failed plain `cargo test` check again on a fresh snapshot of the base commit, at most 2 runs (`BASE_RERUNS`), for
+  at most 20 names (`MAX_RERUN_TESTS`), each run capped at 3600 s (`RERUN_TIMEOUT_S`). A test that fails in a
+  re-run is excused with the reason `failed when re-run on the base commit (re-run <i> of 2)`; one that passes in
+  every re-run still blocks. A red check reused from CI is re-run the same way. The baseline's own failures are
+  recorded by `record_excused` with the reason `also failed in the baseline run on the base commit`. (4) `judge`
+  adds one Minor finding per check naming each excused test and its reason. Minor never blocks. (5) A fully
+  excused check keeps the `PRE_EXISTING_NOTE` prefix, so the gate counts, the scope guard and the introspection
+  still read it as not a cause. (6) `athena status` lists the tests excused in the most jobs (`excused_test_counts`,
+  at most 10 rows), so a test that is always excused shows up as a problem of its own. (7) A rejected job whose
+  only failed check is fully excused may retry from its candidate, and the retry brief does not carry that
+  check's output (`qualifies_for_tree_retry`, `carry`): D117 and D128 read "every check passed" with an excused
+  check counted as passed. The new candidate is still verified in full.
+- **Limits:** The re-run is skipped, with a log line, when a failing name cannot be selected by name (a crashed
+  binary's marker, a doc test, a CI marker such as `(log not read)`), when more than 20 tests newly fail, when the
+  check is not a plain `cargo test`, and when it timed out or names no test; such a check blocks as before. Low
+  disk, a wait for a build slot, a failed snapshot and a timed-out re-run are log lines, never a hold and never a
+  failure, so the verdict is then what it was. A test missing on the base runs zero tests and is not excused. A
+  test the change broke that also fails on the base for another reason in a re-run is excused; the reason names the
+  re-run and the status view counts the jobs. The cost of a genuine failure is up to 2 extra builds of the base,
+  not measured (an estimate is a few minutes to a quarter hour each). A required `ci` check on the job's pull
+  request that is red still keeps the pull request from merging, and nothing in Athena re-runs CI; this entry
+  leaves landing and CI as they are. The reading replay is still skipped when any check failed, an excused one
+  included, as for a baseline-excused check before, because running it would add refusals. The in-loop run of
+  the checks before the verifier does not re-run on the base.
+- **Alternatives:** Infer flakiness from the baseline run alone: rejected, the intermittent case passes it.
+  Re-run on the candidate tree: rejected, it shows a test is flaky and not that it fails on the base, and a test
+  the change made flaky would be excused. Re-run the whole check: rejected, the filtered run avoids the test run
+  of every other test. A third re-run: rejected, every genuine failure would pay a third base build. A sidecar
+  record or a Verification-level list: rejected, the excusal belongs to the check and the verdict reads the check.
+  A config key for the repeats: rejected, the governance files are out of scope and nothing reads such a key.
+  A render function in `display.rs`: rejected, the text lives in `status.rs` with a test.
+- **Tradeoff:** A job whose only failures are excused passes verification, so a flaky test no longer costs a
+  rejection, while a genuine failure that passes on the base in every re-run costs up to two extra base builds
+  and then blocks as before. A test excused only because it failed on the base is judged by one or two samples,
+  so a rare flake can still block a job.
+- **Reversal cost:** Remove the call in `check_and_verify`, `Athena::base_rerun` and the functions in `checks.rs`,
+  the extended clause and the finding in `verify.rs`, the two lines in `retry.rs`, the status view and its print
+  call, the field and its docs. Records already written with `excused_tests` need a build that reads the field.
+  The change refuses fewer jobs, never more; the effect on real jobs is not measured.
+- **Provenance:** Request 20261221-162257-84y5 ("Excuse tests that also fail on the base; record why"). Rule: a
+  failing test that also fails on the base commit, or fails again in a bounded re-run there, does not count against
+  the job, and each excused test is recorded with its reason. Read: `verify.rs` (`is_pre_existing`, `judge`),
+  `checks.rs`, `run/checks.rs` (`baseline_checks`, `SnapExec`), `run/mod.rs` (`check_and_verify`), `records.rs`
+  (`CheckRun`), `reading/retry.rs`, `status.rs`, `gate_counts.rs`. Ran: `cargo test -p athena-core --lib
+  excused_test`, `cargo test -p athena-data --lib excused`, `cargo test -p athena-core --test refusal_corpus`.
+  Not measured: the added build time of a genuine failure, how many past rejections this would have prevented,
+  and the share of jobs whose pull request CI stays red after an excusal.

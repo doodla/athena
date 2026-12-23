@@ -553,6 +553,7 @@ mod tests {
                 reused: false,
                 revert_for: Vec::new(),
                 queued_s: None,
+                excused_tests: Vec::new(),
             })
         }
 

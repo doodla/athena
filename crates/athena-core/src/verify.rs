@@ -14,8 +14,8 @@
 use crate::reading::REPLAY_HOLD_PERCENT;
 use athena_context::outputs::{SeverityOutput, VerdictOutput, VerdictValue, misread_explanation};
 use athena_data::records::{
-    Baseline, CheckRun, Criterion, CriterionKind, CriterionResult, Demonstration, Finding,
-    FindingSource, PRE_EXISTING_NOTE, Replay, Severity, Verdict, Verification,
+    Baseline, CheckRun, Criterion, CriterionKind, CriterionResult, Demonstration, ExcusedTest,
+    Finding, FindingSource, PRE_EXISTING_NOTE, Replay, Severity, Verdict, Verification,
 };
 
 /// A candidate that passed verification: the only input landing accepts.
@@ -201,8 +201,27 @@ pub struct VerdictInputs<'a> {
 /// never excused by the tests that were listed. A failure that is not in the baseline is the job's own
 /// to answer for; [`failure_path_finding`] only shows which tracked files its output cites and whether the job
 /// changed them.
+///
+/// A check is also excused when every one of its failing tests is in the baseline's failing list for the
+/// check or in the check's own [`CheckRun::excused_tests`] (D222). The second source is what a bounded re-run
+/// of the newly failing tests on the base commit found failing there, so a test that fails intermittently on
+/// the base does not count against the job even when the one baseline run passed it. This clause needs named
+/// failing tests, so it never excuses a check by its name alone, and it only adds excusals.
 pub fn is_pre_existing(check: &CheckRun, baseline: Option<&Baseline>) -> bool {
-    let Some(base) = baseline.filter(|b| !check.passed && b.failed_before(&check.name)) else {
+    if check.passed {
+        return false;
+    }
+    if !check.failed_tests.is_empty() {
+        let before = baseline.map_or(&[][..], |b| b.failed_tests_before(&check.name));
+        if check
+            .failed_tests
+            .iter()
+            .all(|t| before.contains(t) || is_excused(check, t))
+        {
+            return true;
+        }
+    }
+    let Some(base) = baseline.filter(|b| b.failed_before(&check.name)) else {
         return false;
     };
     let before = base.failed_tests_before(&check.name);
@@ -211,15 +230,56 @@ pub fn is_pre_existing(check: &CheckRun, baseline: Option<&Baseline>) -> bool {
         || check.failed_tests.iter().all(|t| before.contains(t))
 }
 
+/// True when `test` is among the check's excused tests.
+fn is_excused(check: &CheckRun, test: &str) -> bool {
+    check.excused_tests.iter().any(|e| e.test == test)
+}
+
 /// The failing tests of `check` split into those the base did not fail (newly failing) and those it also
-/// failed (already failing on the base). Each list keeps the order of `check.failed_tests`.
+/// failed or that the check excuses (already failing on the base). Each list keeps the order of
+/// `check.failed_tests`.
 pub fn failure_split(check: &CheckRun, baseline: Option<&Baseline>) -> (Vec<String>, Vec<String>) {
     let before = baseline.map_or(&[][..], |b| b.failed_tests_before(&check.name));
     check
         .failed_tests
         .iter()
         .cloned()
-        .partition(|t| !before.contains(t))
+        .partition(|t| !before.contains(t) && !is_excused(check, t))
+}
+
+/// Why a test is excused when the baseline run on the base commit also failed it.
+pub const EXCUSED_BY_BASELINE: &str = "also failed in the baseline run on the base commit";
+
+/// Records, on each failed check, the failing tests the baseline also failed, each as an excused test with
+/// [`EXCUSED_BY_BASELINE`]. A test already excused keeps its reason, so this is safe to call twice and never
+/// replaces a re-run reason. A check that passed is left alone.
+pub fn record_excused(checks: &mut [CheckRun], baseline: Option<&Baseline>) {
+    let Some(base) = baseline else {
+        return;
+    };
+    for check in checks.iter_mut().filter(|c| !c.passed) {
+        let before = base.failed_tests_before(&check.name);
+        let add: Vec<ExcusedTest> = check
+            .failed_tests
+            .iter()
+            .filter(|t| before.contains(t) && !is_excused(check, t))
+            .map(|t| ExcusedTest {
+                test: t.clone(),
+                reason: EXCUSED_BY_BASELINE.to_string(),
+            })
+            .collect();
+        check.excused_tests.extend(add);
+    }
+}
+
+/// True when `check` failed but was marked as not counting against the job (see [`mark_pre_existing`]): its
+/// note starts with [`PRE_EXISTING_NOTE`]. A retry reads this to treat such a check as not failed.
+pub fn is_excused_failure(check: &CheckRun) -> bool {
+    !check.passed
+        && check
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(PRE_EXISTING_NOTE))
 }
 
 /// Prefixes the note of each pre-existing failed check with [`PRE_EXISTING_NOTE`], so the record shows
@@ -470,6 +530,25 @@ pub fn judge(inputs: &VerdictInputs<'_>) -> Judgment {
                 parts.join("; "),
             ));
         }
+    }
+    // A test a check does not count against the job (D222) is named with its reason. Minor: it never blocks,
+    // and it shows a reader which failures the verdict ignored, so an always-excused test is noticed.
+    for check in inputs.checks.iter().filter(|c| !c.excused_tests.is_empty()) {
+        let evidence = check
+            .excused_tests
+            .iter()
+            .map(|e| format!("{}: {}", e.test, e.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        findings.push(athena_finding(
+            Severity::Minor,
+            format!(
+                "Check {}: {} failing test(s) excused, not counted against the job",
+                check.name,
+                check.excused_tests.len()
+            ),
+            evidence,
+        ));
     }
     match &inputs.verifier_failure {
         Some(VerifierFailure::Incomplete(failure)) => {
@@ -2004,6 +2083,7 @@ mod tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -2963,6 +3043,138 @@ mod tests {
             judge_against(Some(&base), &[failing(&["lib X"])])
                 .findings
                 .is_empty()
+        );
+    }
+
+    fn excused(test: &str, reason: &str) -> ExcusedTest {
+        ExcusedTest {
+            test: test.into(),
+            reason: reason.into(),
+        }
+    }
+
+    const RERUN_REASON: &str = "failed when re-run on the base commit (re-run 1 of 2)";
+
+    #[test]
+    fn excused_tests_verdict_a_test_that_also_failed_in_the_baseline_does_not_block() {
+        // Case A: the baseline run failed `lib a`, and so does the candidate's `test` check.
+        let base = baseline_with(vec![failing(&["lib a"])], None);
+        let mut now = vec![failing(&["lib a"])];
+        record_excused(&mut now, Some(&base));
+        mark_pre_existing(&mut now, Some(&base));
+        assert_eq!(
+            now[0].excused_tests,
+            vec![excused("lib a", EXCUSED_BY_BASELINE)]
+        );
+        let j = judge_against(Some(&base), &now);
+        assert_eq!(j.final_verdict, Verdict::Pass, "{:?}", j.reasons);
+        // Calling it again changes nothing.
+        record_excused(&mut now, Some(&base));
+        assert_eq!(now[0].excused_tests.len(), 1);
+    }
+
+    #[test]
+    fn excused_tests_verdict_a_test_excused_by_a_base_rerun_does_not_block() {
+        // Case B: the baseline passed the check, so only the re-run can excuse `lib b`.
+        let base = baseline_with(vec![check(true)], None);
+        let mut run = failing(&["lib b"]);
+        assert!(!is_pre_existing(&run, Some(&base)));
+        assert_eq!(
+            judge_against(Some(&base), std::slice::from_ref(&run)).final_verdict,
+            Verdict::Fail
+        );
+        run.excused_tests = vec![excused("lib b", RERUN_REASON)];
+        assert!(is_pre_existing(&run, Some(&base)));
+        let mut now = vec![run];
+        record_excused(&mut now, Some(&base));
+        mark_pre_existing(&mut now, Some(&base));
+        assert!(is_excused_failure(&now[0]));
+        let j = judge_against(Some(&base), &now);
+        assert_eq!(j.final_verdict, Verdict::Pass, "{:?}", j.reasons);
+        // No baseline at all: the same record still excuses.
+        assert_eq!(judge_against(None, &now).final_verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn excused_tests_verdict_one_test_that_is_neither_in_the_baseline_nor_excused_still_blocks() {
+        // Case C: `lib a` was in the baseline, `lib c` is in neither list.
+        let base = baseline_with(vec![failing(&["lib a"])], None);
+        let mut now = vec![failing(&["lib a", "lib c"])];
+        record_excused(&mut now, Some(&base));
+        mark_pre_existing(&mut now, Some(&base));
+        assert!(!is_pre_existing(&now[0], Some(&base)));
+        assert!(!is_excused_failure(&now[0]));
+        let j = judge_against(Some(&base), &now);
+        assert_eq!(j.final_verdict, Verdict::Fail);
+        assert!(j.reasons.iter().any(|r| r == "check test failed"));
+        let finding = j
+            .findings
+            .iter()
+            .find(|f| f.summary.starts_with("Check test: 1 test(s) newly failing"))
+            .expect("the newly failing finding");
+        assert!(finding.evidence.contains("newly failing: lib c"));
+        assert!(
+            finding
+                .evidence
+                .contains("already failing on the base: lib a")
+        );
+        // A re-run excusal for the other test leaves `lib c` blocking.
+        let mut flaky = failing(&["lib b", "lib c"]);
+        flaky.excused_tests = vec![excused("lib b", RERUN_REASON)];
+        assert_eq!(judge_against(None, &[flaky]).final_verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn excused_tests_verdict_a_name_less_check_keeps_the_check_name_rule() {
+        // Excused tests never excuse a check that names no failing test.
+        let mut run = check(false);
+        run.excused_tests = vec![excused("lib a", RERUN_REASON)];
+        assert!(!is_pre_existing(&run, None));
+        assert_eq!(judge_against(None, &[run]).final_verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn excused_tests_finding_names_each_test_and_its_reason() {
+        let mut run = failing(&["lib a", "lib b"]);
+        run.excused_tests = vec![
+            excused("lib a", EXCUSED_BY_BASELINE),
+            excused("lib b", RERUN_REASON),
+        ];
+        let mut now = vec![run];
+        mark_pre_existing(&mut now, None);
+        let j = judge_against(None, &now);
+        assert_eq!(j.final_verdict, Verdict::Pass, "{:?}", j.reasons);
+        let found: Vec<_> = j
+            .findings
+            .iter()
+            .filter(|f| f.summary.contains("excused"))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].summary,
+            "Check test: 2 failing test(s) excused, not counted against the job"
+        );
+        assert_eq!(found[0].severity, Severity::Minor);
+        assert_eq!(found[0].source, FindingSource::Athena);
+        assert_eq!(
+            found[0].evidence,
+            "lib a: also failed in the baseline run on the base commit; lib b: failed when re-run on the base commit (re-run 1 of 2)"
+        );
+        // Another test still blocks: the excused ones are listed as already failing, and the excusal
+        // finding stays.
+        let mut mixed = failing(&["lib a", "lib c"]);
+        mixed.excused_tests = vec![excused("lib a", EXCUSED_BY_BASELINE)];
+        let j = judge_against(None, &[mixed]);
+        assert_eq!(j.final_verdict, Verdict::Fail);
+        assert!(
+            j.findings.iter().any(|f| {
+                f.evidence == "newly failing: lib c; already failing on the base: lib a"
+            })
+        );
+        assert!(
+            j.findings
+                .iter()
+                .any(|f| f.summary.contains("1 failing test(s) excused"))
         );
     }
 
