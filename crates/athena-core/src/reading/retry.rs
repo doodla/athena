@@ -292,6 +292,102 @@ pub fn retry_follow_up(records: &Records, retry: &str, running: bool) -> String 
     }
 }
 
+/// How the line of work of one job stands: what is open in it and which of its jobs ended without landing.
+/// The guard of a hand retry and `athena status` both read it, so they agree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineStanding {
+    /// The newest member of the line that is queued, proposed, blocked or dispatched, other than the job
+    /// asked about and other than an interrupted retry ancestor of it: an attempt at the same work that is
+    /// still open.
+    pub open: Option<String>,
+    /// The members closed rejected, failed, timed out or stale, newest first, the job itself included.
+    pub failed: Vec<(String, OutcomeState)>,
+}
+
+/// The standing of the line (see [`crate::scope_guard::group_lines`]: retries and re-asks of the same
+/// words) that `job_id` belongs to. `requests` is [`crate::scope_guard::request_records`] of `records`;
+/// `running` says whether a process works on a job.
+///
+/// The only members left out of `open` are the retry ancestors of `job_id` (found by following the
+/// "try again on" link upward, at most [`MAX_RETRY_DEPTH`] links) that were interrupted: a rejected retry of
+/// an interrupted job must not be blocked by that job. Any other open member counts, including a same-words
+/// ancestor. A dropped, declined, abandoned or closed member never counts as open.
+pub fn line_standing(
+    records: &Records,
+    requests: &[crate::scope_guard::RequestRecord],
+    job_id: &str,
+    running: &dyn Fn(&str) -> bool,
+) -> LineStanding {
+    let Some(at) = requests.iter().position(|r| r.id == job_id) else {
+        return LineStanding::default();
+    };
+    let lines = crate::scope_guard::group_lines(requests);
+    let Some(line) = lines.iter().find(|l| l.contains(&at)) else {
+        return LineStanding::default();
+    };
+    let mut ancestors: Vec<&str> = Vec::new();
+    let mut here = job_id;
+    for _ in 0..MAX_RETRY_DEPTH {
+        let parent = requests
+            .iter()
+            .find(|r| r.id == here)
+            .and_then(|r| r.retry_of.as_deref());
+        let Some(parent) = parent else { break };
+        if parent == job_id || ancestors.contains(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+        here = parent;
+    }
+    let interrupted_ancestor = |id: &str| {
+        ancestors.contains(&id)
+            && records
+                .jobs
+                .get(id)
+                .is_some_and(|j| j.state() == JobState::Dispatched)
+            && !running(id)
+    };
+    let mut standing = LineStanding::default();
+    // The line is in request order, oldest first: walk it newest first.
+    for &i in line.iter().rev() {
+        let id = requests[i].id.as_str();
+        let Some(job) = records.jobs.get(id) else {
+            continue;
+        };
+        match job.state() {
+            JobState::Queued | JobState::Proposed | JobState::Blocked | JobState::Dispatched => {
+                if id != job_id && standing.open.is_none() && !interrupted_ancestor(id) {
+                    standing.open = Some(id.to_string());
+                }
+            }
+            JobState::Closed(
+                state @ (OutcomeState::Rejected
+                | OutcomeState::Failed
+                | OutcomeState::TimedOut
+                | OutcomeState::Stale),
+            ) => standing.failed.push((id.to_string(), state)),
+            JobState::Declined | JobState::Closed(_) => {}
+        }
+    }
+    standing
+}
+
+/// `records` with one more request that no job has recorded yet: a queued job whose request is `request`.
+/// The guard of a re-ask adds the request it is about to make, to read the line it would join. Nothing is
+/// written; the caller drops the copy.
+pub fn with_probe(mut records: Records, request: Request) -> Records {
+    let id = request.job.clone();
+    records.jobs.insert(
+        id.as_str().to_string(),
+        JobRecords {
+            id: Some(id),
+            request: Some(request),
+            ..JobRecords::default()
+        },
+    );
+    records
+}
+
 /// The job a request of the form "try again on <job>" may resume from its kept candidate: one that failed for
 /// an environment cause, or was interrupted (dispatched, and `running` says no process works on it; a job
 /// held for low disk space after its candidate was built is one, and the drain retries it by itself). See

@@ -4,10 +4,22 @@
 use super::*;
 use std::path::Path;
 
-pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> Result<u8> {
+pub(crate) fn ask(
+    request: Vec<String>,
+    yes: bool,
+    later: bool,
+    force: bool,
+    json: bool,
+) -> Result<u8> {
     let athena = open(true)?;
+    // The hand guard reads the line the request would join before anything is queued or read. `--force` goes
+    // past it and the override is recorded once the job exists.
+    let overridden = athena.guard_hand_ask(&request.join(" "), force)?;
     if later {
         let (job, commit) = athena.queue(&request.join(" "))?;
+        if let Some(o) = &overridden {
+            athena.record_override(o, &job, &Terminal);
+        }
         if json {
             print_json(&serde_json::json!({
                 "job": job.as_str(),
@@ -23,15 +35,22 @@ pub(crate) fn ask(request: Vec<String>, yes: bool, later: bool, json: bool) -> R
     // With `--yes` the detach decision is made before anything is read: the request is recorded as a queued
     // job and a detached worker reads and runs it, so the reading is not tied to this process either.
     if let Some(code) = detach_queued(&athena, yes, json, || {
-        athena.queue_to_run(&text).map(|(job, _)| job)
+        let (job, _) = athena.queue_to_run(&text)?;
+        if let Some(o) = &overridden {
+            athena.record_override(o, &job, &Terminal);
+        }
+        Ok(job)
     })? {
         return Ok(code);
     }
     let proposal = athena.ask(&text, &Terminal)?;
+    if let Some(o) = &overridden {
+        athena.record_override(o, &proposal.job, &Terminal);
+    }
     show_proposal(&athena, proposal, yes, json)
 }
 
-pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
+pub(crate) fn retry(job: String, yes: bool, force: bool, json: bool) -> Result<u8> {
     let athena = open(true)?;
     let note = |from_introspection: bool| {
         if !from_introspection {
@@ -41,13 +60,21 @@ pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
         }
     };
     if let Some(code) = detach_queued(&athena, yes, json, || {
-        let (queued, _, from_introspection) = athena.queue_retry(&job, &Terminal)?;
+        let (queued, _, from_introspection, overridden) =
+            athena.queue_retry_by_hand(&job, force, &Terminal)?;
+        if let Some(o) = &overridden {
+            athena.record_override(o, &queued, &Terminal);
+        }
         note(from_introspection);
         Ok(queued)
     })? {
         return Ok(code);
     }
-    let (proposal, from_introspection) = athena.retry(&job, &Terminal)?;
+    let (proposal, from_introspection, overridden) =
+        athena.retry_by_hand(&job, force, &Terminal)?;
+    if let Some(o) = &overridden {
+        athena.record_override(o, &proposal.job, &Terminal);
+    }
     note(from_introspection);
     show_proposal(&athena, proposal, yes, json)
 }

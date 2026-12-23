@@ -1601,10 +1601,68 @@ pub fn ask_jev(jev: &dyn Evaluate, state: &str, classes: &[ClassRow]) -> Introsp
     stored
 }
 
+/// The in-flight marker of one job's failure review: a file that holds the pid of the process that runs the
+/// review, kept while [`Athena::introspect_job`] runs and removed when it ends, on every path including a
+/// panic. A write error is ignored: an introspection never blocks a job, and the window is then unprotected.
+struct ReviewMark {
+    path: PathBuf,
+}
+
+impl ReviewMark {
+    fn write(path: PathBuf) -> ReviewMark {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, std::process::id().to_string());
+        ReviewMark { path }
+    }
+}
+
+impl Drop for ReviewMark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl Athena {
+    /// The in-flight marker of the failure review of `job`: `<state root>/introspect-running/job-<id>`. It
+    /// holds the pid of the process that runs the review while [`Athena::introspect_job`] runs.
+    pub fn review_running_path(&self, job: &JobId) -> PathBuf {
+        self.state
+            .root()
+            .join("introspect-running")
+            .join(format!("job-{job}"))
+    }
+
+    /// Whether the failure review of `job` is pending: its event waits in the deferred queue for `athena
+    /// start`, or a live process runs it now (the in-flight marker holds the pid of a process that is alive).
+    /// This only reads. Limits: the few milliseconds between the closing commit and the marker are not
+    /// covered; a pid that another process now uses keeps a dead owner's marker pending; a deferred review
+    /// that failed to run stays pending until `athena start` records it.
+    pub fn failure_review_pending(&self, job: &JobId) -> bool {
+        let Some(key) = event_key(IntrospectionTrigger::Rejection, &Some(job.clone()), &None)
+        else {
+            return false;
+        };
+        if self
+            .state
+            .introspect_pending_dir()
+            .join(format!("{key}.json"))
+            .exists()
+        {
+            return true;
+        }
+        std::fs::read_to_string(self.review_running_path(job))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .is_some_and(athena_agent::procs::process_alive)
+    }
+
     /// Introspects a job that ended `rejected` or `failed`. A job in any other state is not an event. Never
     /// returns an error: a problem is a line to the user, since an introspection never blocks a job.
     pub fn introspect_job(&self, job: &JobId, ui: &dyn Ui) -> Option<IntrospectionRecord> {
+        // First, before anything is read: the marker says the review is in flight until this call ends.
+        let _mark = ReviewMark::write(self.review_running_path(job));
         let result = self.event_of_job(job).and_then(|event| match event {
             Some(event) => self.run_or_defer(event, ui),
             None => Ok(None),
