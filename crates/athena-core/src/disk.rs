@@ -1437,36 +1437,128 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_second_job_waits_for_the_build_folder_until_the_first_guard_drops() {
+    /// Polls `ready` every few milliseconds and panics with `gave up waiting for <what>` at `limit`. The
+    /// limit only bounds a failure; a passing wait ends as soon as the event is seen.
+    fn wait_until(limit: Duration, what: &str, ready: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < limit, "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A second job queued behind a first job's build-folder guard. `look` runs inside the waiter's `stop`
+    /// hook (which `acquire` calls before every try) with the number of earlier calls. `body` gets the
+    /// queue, the count of looks, the flag that says the waiter got the folder, and the first guard.
+    /// Returns whether the waiter had to wait.
+    fn second_job_behind_the_first(
+        look: impl Fn(usize) + Sync,
+        body: impl FnOnce(
+            &SlotQueue,
+            &std::sync::atomic::AtomicUsize,
+            &std::sync::atomic::AtomicBool,
+            BuildFolder,
+        ),
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let temp = tempfile::tempdir().unwrap();
         let state = StateDir::new(temp.path().to_path_buf());
-        let queue = build_folder_queue(&state).with_poll(std::time::Duration::from_millis(10));
+        let queue = build_folder_queue(&state).with_poll(Duration::from_millis(10));
         let first = hold_the_folder(&state, &id(1));
         assert!(
             queue.try_acquire().unwrap().is_none(),
             "the one slot is held"
         );
-        let got = std::sync::atomic::AtomicBool::new(false);
+        let looks = AtomicUsize::new(0);
+        let got = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
-                let slot = queue.acquire(Class::Producer, &|| Ok(())).unwrap();
-                got.store(true, std::sync::atomic::Ordering::SeqCst);
+                let slot = queue
+                    .acquire(Class::Producer, &|| {
+                        look(looks.fetch_add(1, Ordering::SeqCst));
+                        Ok(())
+                    })
+                    .unwrap();
+                got.store(true, Ordering::SeqCst);
                 slot.waited()
             });
-            let start = std::time::Instant::now();
-            while queue.waiting() < 1 {
-                assert!(start.elapsed() < Duration::from_secs(10), "never queued");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(
-                !got.load(std::sync::atomic::Ordering::SeqCst),
-                "the second job got the folder while the first held it"
-            );
-            drop(first);
-            assert!(waiter.join().unwrap(), "the second job waited its turn");
-        });
+            body(&queue, &looks, &got, first);
+            waiter.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_second_job_waits_for_the_build_folder_until_the_first_guard_drops() {
+        use std::sync::atomic::Ordering;
+        let waited = second_job_behind_the_first(
+            |_| {},
+            |queue, looks, got, first| {
+                // Two looks mean one failed try; three mean two, with the slot still held.
+                wait_until(Duration::from_secs(30), "three looks of the waiter", || {
+                    looks.load(Ordering::SeqCst) >= 3
+                });
+                assert!(
+                    !got.load(Ordering::SeqCst),
+                    "the second job got the folder while the first held it"
+                );
+                assert_eq!(queue.waiting(), 1);
+                drop(first);
+            },
+        );
+        assert!(waited, "the second job waited its turn");
+    }
+
+    #[test]
+    fn a_waiter_whose_first_look_is_slow_still_waits_for_the_guard() {
+        use std::sync::atomic::Ordering;
+        let waited = second_job_behind_the_first(
+            |n| {
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            },
+            |queue, looks, got, first| {
+                wait_until(Duration::from_secs(30), "three looks of the waiter", || {
+                    looks.load(Ordering::SeqCst) >= 3
+                });
+                assert!(!got.load(Ordering::SeqCst));
+                assert_eq!(queue.waiting(), 1);
+                drop(first);
+            },
+        );
+        assert!(waited, "the second job waited its turn");
+    }
+
+    #[test]
+    fn a_guard_dropped_before_the_waiters_first_look_leaves_it_with_no_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The waiter's first look blocks until the guard is gone: the case the old fixed sleep assumed
+        // could not happen. The waiter then takes the slot at its first try and `waited` is false.
+        let released = AtomicBool::new(false);
+        let waited = second_job_behind_the_first(
+            |n| {
+                if n == 0 {
+                    wait_until(Duration::from_secs(30), "the guard to drop", || {
+                        released.load(Ordering::SeqCst)
+                    });
+                }
+            },
+            |_, looks, got, first| {
+                wait_until(Duration::from_secs(30), "the first look", || {
+                    looks.load(Ordering::SeqCst) >= 1
+                });
+                assert!(!got.load(Ordering::SeqCst));
+                drop(first);
+                released.store(true, Ordering::SeqCst);
+            },
+        );
+        assert!(!waited, "a free slot at the first try is no wait");
+    }
+
+    #[test]
+    #[should_panic(expected = "gave up waiting for never")]
+    fn wait_until_panics_at_its_deadline() {
+        wait_until(Duration::from_millis(50), "never", || false);
     }
 
     #[test]
