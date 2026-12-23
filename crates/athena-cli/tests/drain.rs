@@ -9024,9 +9024,14 @@ fn a_priority_record_overrides_the_priority_in_the_request_text() {
     // By its words the low request comes after the unmarked one.
     let before = drain::plan(&steps, 4.0, &Quiet).unwrap();
     assert_eq!(before.plan.order, [other.as_str(), slow.as_str()]);
-    // Read, so no longer queued: a priority cannot be set now.
-    let late = athena.set_priority(slow.as_str(), "urgent").unwrap_err();
-    assert!(late.to_string().contains("only a queued request"), "{late}");
+    // Read, so no longer queued: the record is still accepted, and the next plan puts it first.
+    let read_state = Records::load(&fx.git, &fx.head()).unwrap().jobs[slow.as_str()].state();
+    assert_ne!(read_state, JobState::Queued, "the plan read the request");
+    athena.set_priority(slow.as_str(), "urgent").unwrap();
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    let moved = drain::plan(&steps, 4.0, &Quiet).unwrap();
+    assert_eq!(moved.plan.order, [slow.as_str(), other.as_str()]);
 
     // A second pair, left queued: the record changes plan order and status, not the request.
     let fx = Fixture::new();
@@ -9075,7 +9080,7 @@ fn a_priority_record_overrides_the_priority_in_the_request_text() {
 }
 
 #[test]
-fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_not_queued() {
+fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_closed_job() {
     let fx = Fixture::new();
     let athena = fx.athena(deterministic());
     let (job, _) = athena.queue("Tidy the notes in docs.").unwrap();
@@ -9090,7 +9095,7 @@ fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_
     assert!(!error.to_string().is_empty());
     assert_eq!(fx.head(), head, "a refused priority commits nothing");
 
-    // Once read the request is proposed, not queued.
+    // Once read the request is proposed, not queued, and still takes a priority.
     athena.ask("Tidy the other notes in docs.", &Quiet).unwrap();
     let records = Records::load(&fx.git, &fx.head()).unwrap();
     let read = records
@@ -9101,13 +9106,103 @@ fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_
         .id()
         .as_str()
         .to_string();
+    assert_eq!(
+        Records::load(&fx.git, &fx.head()).unwrap().jobs[&read].state(),
+        JobState::Proposed
+    );
+    athena.set_priority(&read, "high").unwrap();
+
+    // A closed job is refused, through the library and through the binary, and nothing is committed.
+    athena.close(&read, "no longer wanted", &Quiet).unwrap();
     let head = fx.head();
     let error = athena.set_priority(&read, "urgent").unwrap_err();
     assert!(
-        error.to_string().contains("only a queued request"),
+        error.to_string().contains("only an open request"),
         "{error}"
     );
+    assert!(!error.to_string().contains("only a queued request"));
     assert_eq!(fx.head(), head);
+    let (ok, _, stderr) = athena_cli_run(&fx, &["priority", &read, "urgent"]);
+    assert!(!ok, "a closed job is refused");
+    assert!(stderr.contains("only an open request"), "{stderr}");
+    assert_eq!(fx.head(), head, "the binary committed nothing either");
+}
+
+#[test]
+fn a_priority_record_on_a_read_request_puts_it_ahead_of_older_high_ones() {
+    let fx = Fixture::new();
+    let athena = fx.athena(deterministic());
+    // Three older high-priority requests, queued, and a newer one of the same shape that is read at once.
+    let older: Vec<String> = ["notes", "pages", "guides"]
+        .iter()
+        .map(|noun| {
+            athena
+                .queue(&format!("Tidy the {noun} in docs.\nPriority: high"))
+                .unwrap()
+                .0
+                .as_str()
+                .to_string()
+        })
+        .collect();
+    let read = athena
+        .ask("Tidy the newest notes in docs.\nPriority: high", &Quiet)
+        .unwrap()
+        .job
+        .as_str()
+        .to_string();
+    let state_of = |job: &str| Records::load(&fx.git, &fx.head()).unwrap().jobs[job].state();
+    assert_eq!(state_of(&read), JobState::Proposed);
+    for job in &older {
+        assert_eq!(state_of(job), JobState::Queued);
+    }
+
+    // By their words all four are high and of one rung, so age orders them: the read request is last.
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    let before = drain::plan(&steps, 10.0, &Quiet).unwrap();
+    assert_eq!(before.entries.len(), 4);
+    assert!(
+        before
+            .entries
+            .iter()
+            .all(|e| e.rung == before.entries[0].rung),
+        "the order depends on age alone: {:?}",
+        before.entries.iter().map(|e| e.rung).collect::<Vec<_>>()
+    );
+    let mut expected: Vec<&str> = older.iter().map(String::as_str).collect();
+    expected.push(&read);
+    assert_eq!(before.plan.order, expected);
+
+    let request_before = Records::load(&fx.git, &fx.head()).unwrap().jobs[&read]
+        .request
+        .clone();
+    athena.set_priority(&read, "urgent").unwrap();
+
+    // The record moves it ahead of every older high request; the others keep their order.
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    let after = drain::plan(&steps, 10.0, &Quiet).unwrap();
+    let mut expected: Vec<&str> = vec![&read];
+    expected.extend(older.iter().map(String::as_str));
+    assert_eq!(after.plan.order, expected);
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&read].request, request_before);
+    assert_eq!(records.request_jobs().len(), 4);
+    assert_eq!(
+        records
+            .jobs
+            .values()
+            .map(|j| j.priorities.len())
+            .sum::<usize>(),
+        1,
+        "one priority record in all"
+    );
+    let open = athena.status().unwrap().open;
+    let level = |job: &str| open.iter().find(|l| l.id == job).unwrap().priority;
+    assert_eq!(level(&read), Priority::Urgent);
+    for job in &older {
+        assert_eq!(level(job), Priority::High);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -12413,6 +12508,108 @@ mod resume_order {
         // Once the process is gone the job is listed first again.
         cut.athena.state.registry().reap();
         assert_eq!(listed(&steps)[0], (cut.interrupted.clone(), true));
+    }
+
+    /// The number of priority records the job has at `HEAD`.
+    fn priority_records(fx: &Fixture, job: &str) -> usize {
+        records(fx).jobs[job].priorities.len()
+    }
+
+    #[test]
+    fn a_priority_is_set_on_an_interrupted_job_and_refused_while_a_process_works_on_it() {
+        use std::os::unix::process::CommandExt;
+        let cut = merge_sweep_retry_cut_by_a_restart();
+        let job = cut.interrupted.as_str();
+        assert_eq!(records(&cut.fx).jobs[job].state(), JobState::Dispatched);
+        assert!(!cut.athena.running(job));
+
+        // The failed job it retries is closed: refused, nothing committed.
+        let head = cut.fx.head();
+        let error = cut.athena.set_priority(&cut.retried, "high").unwrap_err();
+        assert!(
+            error.to_string().contains("only an open request"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("failed"), "{error}");
+        assert_eq!(cut.fx.head(), head);
+
+        // Interrupted, no process: accepted, and the plan entry shows it.
+        cut.athena.set_priority(job, "urgent").unwrap();
+        assert_eq!(records(&cut.fx).jobs[job].state(), JobState::Dispatched);
+        assert_eq!(priority_records(&cut.fx, job), 1);
+        let lander = RecordingLander::default();
+        let steps = real_steps(&cut.athena, &lander);
+        assert_eq!(steps.plan_entry(job).unwrap().priority, Priority::Urgent);
+
+        // What a container restart leaves: a registry entry whose process is gone. It is cleaned first.
+        cut.athena
+            .state
+            .registry()
+            .register(exited_pid(), job, "producer")
+            .unwrap();
+        assert!(cut.athena.running(job), "the dead entry is present");
+        cut.athena.set_priority(job, "low").unwrap();
+        assert!(!cut.athena.running(job), "the dead entry was dropped");
+        assert_eq!(priority_records(&cut.fx, job), 2);
+        assert_eq!(steps.plan_entry(job).unwrap().priority, Priority::Low);
+
+        // A process that is working on it now: refused, nothing committed.
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        cut.athena
+            .state
+            .registry()
+            .register(child.id() as i32, job, "producer")
+            .unwrap();
+        let head = cut.fx.head();
+        let result = cut.athena.set_priority(job, "high");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        cut.athena.state.registry().reap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("is running now"), "{error}");
+        assert_eq!(cut.fx.head(), head);
+        assert_eq!(priority_records(&cut.fx, job), 2);
+
+        // Once it has stopped, the record is accepted again.
+        cut.athena.set_priority(job, "high").unwrap();
+        assert_eq!(priority_records(&cut.fx, job), 3);
+    }
+
+    #[test]
+    fn a_priority_is_refused_for_a_rejected_and_for_a_landed_job() {
+        let cut = later_similar_task_retry_cut_by_a_restart();
+        assert_eq!(
+            records(&cut.fx).jobs[&cut.retried].state(),
+            JobState::Closed(OutcomeState::Rejected)
+        );
+        let head = cut.fx.head();
+        let error = cut.athena.set_priority(&cut.retried, "urgent").unwrap_err();
+        assert!(
+            error.to_string().contains("only an open request"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("rejected"), "{error}");
+        assert_eq!(cut.fx.head(), head);
+
+        let fx = Fixture::new();
+        let athena = fx.athena(Scenario::default().script());
+        let job = athena.ask(WORDS, &Quiet).unwrap().job;
+        match athena.go(job.as_str(), AcceptedBy::User, &Quiet).unwrap() {
+            GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Landed, "{}", f.reason),
+            GoResult::Reread(_) => panic!("the job was read again"),
+        }
+        let head = fx.head();
+        let error = athena.set_priority(job.as_str(), "urgent").unwrap_err();
+        assert!(
+            error.to_string().contains("only an open request"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("landed"), "{error}");
+        assert_eq!(fx.head(), head);
     }
 }
 

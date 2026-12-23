@@ -517,7 +517,8 @@ pub struct Correction {
 /// The levels a priority record may name, best first.
 pub const PRIORITY_LEVELS: [&str; 4] = ["urgent", "high", "normal", "low"];
 
-/// `athena.priority/1`: the user's choice of how soon a queued request is worked, at `<job>/priority-<n>.json`.
+/// `athena.priority/1`: the user's choice of how soon an open request that is not running (queued, read or
+/// interrupted) is worked, at `<job>/priority-<n>.json`.
 /// The request record is never rewritten; the latest priority record (highest `n`) wins over any
 /// `Priority:` line in the request's words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

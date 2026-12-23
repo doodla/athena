@@ -209,10 +209,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Set how soon a queued request is worked: urgent, high, normal or low. Appends a priority record; the
-    /// request is not changed, and plan and status prefer the latest record over a `Priority:` line in its words.
+    /// Set how soon an open request is worked: urgent, high, normal or low. The request may be queued, read or
+    /// interrupted, but not running. Appends a priority record; the request is not changed, and plan, drain and
+    /// status prefer the latest record over a `Priority:` line in its words.
     Priority {
-        /// The queued request (a job id, or a unique prefix or suffix of it).
+        /// The open request (a job id, or a unique prefix or suffix of it): queued, read or interrupted, not running.
         job: String,
         /// One of: urgent, high, normal, low.
         level: String,
