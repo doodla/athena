@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-191158-c2t3",
+  "round": 2,
+  "at": "2026-12-22T19:36:10.095818331Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Round-1 finding 3 is only half fixed. A same-words re-ask is guarded as a request, but an open re-ask is never counted as an open retry, and an open twin hides the failed job from `reask_target`. Duplicate re-asks and a retry after a re-ask both pass the guard.",
+      "evidence": "The family in `open_retry_in_chain` comes from `job_history`, which links jobs only by `retried_job` ('try again on <job>'), reading/retry.rs:226-231. `request_records_with` sets `same_text_as` to the latest request with the same normalised text whose line is not accepted, scope_guard.rs:936-939. Decision 2 applies the guard only when that target is closed Rejected/Failed/TimedOut/Stale, and says 'A target that is still queued or proposed is a plain duplicate ask ... left alone.' Trace: A (text T) is rejected and its review is recorded. `athena ask --yes T` queues B; it passes because nothing is open. `athena ask T` again: the probe's same_text_as is B, which is Queued, so None and unguarded. `athena retry A`: open_retry_in_chain(A) does not see B, since B is not retry_of A, so it passes. Each path starts a second attempt at the same failed work. The reading says re-asks must refuse 'when a linked retry is open'. Fix: Define the family once on scope_guard's line relation (retry_of plus same_text_as) and not on retry_of alone. For example, have `open_retry_in_chain` read `request_records` and treat a re-ask of any job in the failed job's line as a member. Then an open same-words twin counts as an open retry for `athena retry <job>`, `try again on <job>` and further re-asks, and status uses the same rule. In `reask_target`, when the probe's twin is open, follow its line back to the closed failed job and refuse naming the twin. Add retry.rs cases: (i) re-ask queued, then `retry_by_hand(A)` is refused naming it; (ii) re-ask queued, then a second same-words `guard_hand_ask` is refused naming it; (iii) status names the open re-ask.",
+      "location": "Decision 2 (`reask_target`) and Decision 3 (`open_retry_in_chain`); earlier round-1 finding 3",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The in-flight test's last step cannot pass as written. After the forced call has queued a retry, a plain `retry_by_hand` is refused for that open retry, not accepted.",
+      "evidence": "In case (a), `force = true` queues a retry while the marker is held. 'The closure is then released, the thread joins, and `retry_by_hand` succeeds, which proves the marker is removed.' Under Decision 3 the forced retry is Queued, so `open_retry_in_chain` returns it and the guard refuses. `retry_by_hand` also runs the reader (`ask`, reading.rs:1366), so it needs a scripted reply the case does not list. Fix: Prove marker removal directly: after join, assert `review_running_path(&job)` does not exist and `failure_review_pending(&job)` is false. Or close the forced retry with `athena.close` before the final call and use `queue_retry_by_hand`, which calls no model.",
+      "location": "Demonstration for criterion 2, case (a)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The reading's 'follow-up' form is never defined or mapped to a guarded input.",
+      "evidence": "The reading says 'hand retry, re-ask and follow-up refuse when a linked retry is open', and criterion 6 names commands that queue a 'follow-up'. The plan covers 'try again on <job>' and the same-words re-ask only. Decision 10 lists no follow-up form. No CLI command queues an introspection's `proposed_request` (only display.rs:1645 shows it), so a follow-up can only be an ordinary `ask`. Fix: State what a follow-up is here, for example asking the failed job's introspection 'next request' text by hand. Either guard it through the same line relation or say in the plan, help and CHANGELOG that it is not guarded and why.",
+      "location": "Approach / Decision 2 (scope of hand commands)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The pending-review check reads the job the user named, not the job actually retried when the named job is a preflight-stopped retry.",
+      "evidence": "reading.rs:1413-1419 replaces the named id with `preflight::retry_target` when the named job stopped at the capability preflight. The plan runs `hand_guard` on `id` before that line. A pending review of the real target is therefore not checked. The open-retry check is unaffected because it walks ancestors. Fix: Run the pending check (and, for consistency, the chain check) on both the named job and `retry_target`. Or move the guard after line 1413 and keep the named id in the message.",
+      "location": "Decision 5 exit (4) / Step 3 (placement of `hand_guard` before `retry_target`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A deferred pending file can outlive a failed rerun, which would keep the job 'failure review pending' until the user forces past it.",
+      "evidence": "`run_pending_introspections` removes the file only on Ok (introspect.rs:1763-1768). On Err the file stays and the loop only prints a line. `failure_review_pending` treats any existing file as pending. Fix: Say this limit in the refusal text and the CHANGELOG, next to the other stated limits. Or treat the file as pending only while no introspection record for the job exists.",
+      "location": "Decision 4 (a) and Decision 5 exit (13)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-2 plan fixes round-1 finding 1. A pid-carrying in-flight marker is written first in `introspect_job` (introspect.rs:1607) and checked with `athena_agent::procs::process_alive` (procs.rs:53/85), so the window between the job closing and its review finishing in `go` (run/mod.rs:454-460) is now detected. It fixes finding 2: the flaky test is measured first, and the final assertion is strict and tied to the skip line, with explicit branches S/P/N. Findings 4 and 5 are also answered. Finding 3 is only half fixed. `guard_hand_ask` now resolves a same-words re-ask of a closed failed job through scope_guard's `same_text_as`. But the open-retry check, `open_retry_in_chain`, follows only `retry_of` links (`job_history`, reading/retry.rs:210-239). The probe's `same_text_as` also points at the latest open twin (scope_guard.rs:936-939), and the plan leaves that twin alone when it is queued. So the duplicate the guard exists to stop gets through in both directions. Example: a re-ask of the failed job's words is queued, then a second re-ask or `athena retry <job>` queues another attempt. That is a major finding and leads to revise. I verified the rest against the code: the files and functions named exist; `retry` and `queue_retry` stay unguarded for drain.rs:5769, scope_guard.rs:1575 and run/pin.rs:188; `commands::ask` and `commands::retry` are reached only from main.rs:1288-1289; `event_key` gives `job-<id>` for both triggers; the Intervention fields and the Observed source exist (athena-data records.rs:152, 229-233, 1076). The minor findings are a self-contradicting step in the criterion-2 test, an undefined 'follow-up' form, the pending check reading the named job rather than the preflight retry target, and a pending file that can outlive a failed rerun."
+}

@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-191158-c2t3",
+  "round": 4,
+  "at": "2026-12-22T19:53:04.789774422Z",
+  "invocation_seq": 11,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "A failed job whose open attempt is an interrupted retry gets two status lines for one job: the existing interrupted line and the new 'already stands for the same work' line.",
+      "evidence": "`open_job_next_lines` already prints `athena retry <id>   # interrupted at ...` for every interrupted open job (status.rs:1255-1262). `line_standing` counts a Dispatched member as open whether or not it is running, so A rejected plus B (try again on A, interrupted) also gives 'job A: job B (dispatched) already stands ... # athena retry B' from the new function. For lines with at least HOLD_ATTEMPTS attempts, `stopped_lines` (scope_guard.rs:1643-1683) can add a third line for the same open request. Fix: In `failed_job_next_lines`, skip an open attempt that is in `scan.open` as interrupted or queued/proposed, since it already has a next line. Or print the new line only when that open attempt has no next line of its own. Add a status unit case for an interrupted retry.",
+      "location": "Decision 9 (`failed_job_next_lines`) and Decision 2 (Dispatched members count as open)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The test starts from `reject(.., true)`, which records a review, and then defers a second introspection. The pending file then sits beside a review that is already recorded, a state real use does not produce.",
+      "evidence": "`reject` with `introspect = true` queues an introspection reply and `go` records the review (retry.rs:128-143). The plan then runs `athena.stop()` and `introspect_job`, which defers a second event. So the refusal is tested on a job whose review exists. Fix: Use `reject(.., false)`, or a setup with no recorded review, before stopping and deferring. The pending file is then the only review state, and the test shows the case the guard exists for.",
+      "location": "Demonstration for criterion 2, case (b) (deferred, kill switch on)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Keep the probe's id generation and its sort position consistent.",
+      "evidence": "`request_records_with` sorts by (received_at, id) (scope_guard.rs:910-913). `new_request` takes `crate::now()` for both the id and `received_at`. The plan raises only `received_at` to the newest request's time plus one second. That is enough for the sort, but a reader of the probe id would see a time earlier than its `received_at`. Fix: No behaviour change needed. Add a comment in `with_probe` saying that only `received_at` decides the order and that the probe is never committed.",
+      "location": "Decision 3 step (3) (probe `received_at`)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I recommend accepting this round-4 plan. The one major finding from round 3 is resolved. A same-words re-ask is now judged on the whole line containing a probe request, not on the state of the nearest earlier request with the same words. I traced this against scope_guard.rs:935-950. The `open_by_text` entry is replaced for every request whatever its state, and is removed only when an attempt is accepted. So in the declined or dropped case, the earlier same-words request B links to the failed job A, the queued retry C links to A, and the probe links to B. All four are in one line: A is the failed member and C is open, so the ask is refused naming C. The round-3 minor findings are also answered. The left-out ancestors are now only interrupted ones reached through the retry link. Status prints one line per open attempt. The probe is built with `new_request` (reading.rs:1072-1091), which applies the same redaction as a stored request; I confirmed the `<state>` replacement at lib.rs:293, which the redacted-request test relies on. Other claims also hold: `retry_target` follows the retry link (preflight.rs:319), so the target is always in the named job's line, and `introspect_job` has only the callers the plan lists. I found no new blocker or major problem in the changed parts. I raise three minor or nit points below: overlapping status lines, a pending-file test whose setup could not happen in real use, and a probe timing detail."
+}
