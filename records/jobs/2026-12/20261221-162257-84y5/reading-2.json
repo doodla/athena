@@ -1,0 +1,173 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261221-162257-84y5",
+  "n": 2,
+  "at": "2026-12-23T17:14:05.159820772Z",
+  "invocation_seq": 3,
+  "base_commit": "1a4e53b60e0897faac459480ed85c13ab2d940e4",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Excuse tests that also fail on the base; record why",
+  "summary": "A failing test that also fails on the base commit, or fails intermittently there (shown by re-running the newly failing tests on the base), stops blocking the verdict; the job is judged on tests its change made worse. Each excused test is recorded with its reason on the check record and listed in the verdict, with a cross-job count so an always-excused test shows up. Audience: Sri and the verdict logic.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check a failing-on-base test no longer blocking, not that fields exist."
+    },
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test criterion."
+    },
+    {
+      "id": "mechanism",
+      "how": "Excusal is enforced in verdict code, with a test that fails without it."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri (who said 'build all five') and the verdict logic; the goal is that a job is judged only on tests its change made worse.",
+    "Code survey: read crates/athena-core/src/verify.rs: `is_pre_existing` (excuses a failed check only when every failing test also failed in the baseline, via `Baseline::failed_tests_before`), `failure_split` (new vs already failing), `mark_pre_existing`, and the blocking filter near line 448 (`blocking_checks`) that the verdict uses. Entry point is the verdict build from `VerifyInputs` (baseline: Option<&Baseline>). Baseline is measured by the checks stage (crates/athena-core/src/run/checks.rs, crates/athena-core/src/checks.rs); the change adds a base re-run of only the newly failing tests, run after the candidate checks and before the verdict, so flakiness on base is measured directly, not inferred from the one baseline run. Records validation: crates/athena-data/src/records.rs `check_record_file(path, bytes)` accepts only known paths/schemas via the `AnyRecord` enum; CheckRun (records.rs ~line 870) already has defaulted optional fields (`failed_tests`, `reused`) with serde default and skip_serializing_if. The change adds one more optional defaulted field on CheckRun, so no new record file or schema is added and `check_record_file`/`AnyRecord` accept it unchanged; the existing round-trip test `records_round_trip_through_the_envelope` in records.rs is extended to cover the field and an old record without it.",
+    "Field meaning: new field `excused_tests` (name, reason) on CheckRun, next to `failed_tests`; it is new, not a reuse. Config: a new bound on the base re-run is only added to athena.toml if needed; none expected, so no governance file is listed.",
+    "The re-run is bounded (a small number of repeats and only for newly failing tests of plain cargo test checks); a check that times out or names no tests keeps the existing check-name rule.",
+    "Consumers: none found for any new config key; none added.",
+    "The change narrows refusals (fewer jobs rejected); it adds no reading rule and no refusal rule."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new unit test in crates/athena-core/src/verify.rs tests, run by `cargo test`, shows a check whose only failing tests also failed in the baseline does not block the verdict, and a check with one extra test that fails neither in the baseline nor on the base re-run still blocks; the new-failure case fails if the excusal logic is removed.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A new test run by `cargo test` shows a test absent from the baseline failure list but failing on the base re-run (flaky on base) is excused with a reason naming the re-run, while a test that passes on the base re-run still blocks the verdict.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Each excused test is recorded with test name and reason in an optional field of CheckRun in crates/athena-data/src/records.rs, with `#[serde(default, skip_serializing_if ...)]` so old records load; the test `records_round_trip_through_the_envelope` (or a new sibling round-trip test) in that file covers the field and an old record without it, and `check_record_file` accepts the record.",
+      "kind": "content"
+    },
+    {
+      "text": "The verdict's findings or check note name each excused test and its reason; a test in crates/athena-core exercised by `cargo test` asserts the rendered text.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A cross-job view (status or introspection output in crates/athena-core, or a documented query in docs/records.md) lists the tests excused most often across jobs, so an always-excused test becomes visible; the diff shows the code and a test covering it.",
+      "kind": "content"
+    },
+    {
+      "text": "The change refuses fewer jobs, not more; no reading rule is added. CHANGELOG.md has an Unreleased entry and docs/records.md documents the new field.",
+      "kind": "content"
+    },
+    {
+      "text": "A new appended entry in docs/decisions.md records the call (base re-run, bounded) with a Provenance bullet; no existing entry is edited.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass, as recorded by Athena on the final tree.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/verify.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/checks.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "docs/records.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    }
+  ],
+  "out_of_scope": [
+    "Fixing the intermittent build-folder test itself",
+    "Changing athena.toml, defaults.toml or CI workflows",
+    "Editing existing decisions or anything under records/",
+    "Adding or changing reading rules"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.8,
+        "p50": 2.2,
+        "p90": 8.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2800.0,
+        "p90": 6500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6804123711340206,
+      "p_user_intervenes": 0.08968253968253968,
+      "cost_usd": {
+        "p10": 0.5623139354736411,
+        "p50": 1.7272413,
+        "p90": 7.976934070480317
+      },
+      "wall_time_s": {
+        "p10": 635.0060323716677,
+        "p50": 2397.025866992328,
+        "p90": 5732.494300642453
+      }
+    }
+  },
+  "departures": "Larger than the reference: it touches verdict logic, the check stage, a record field and a cross-job view.",
+  "urgent_reason": "It cuts failed and rejected attempts: about five sound jobs a week were rejected for failures that also occur on the base.",
+  "hard_reason": "It changes a rule that can refuse or hold work: the verdict's blocking-check logic in verify.rs and the check-stage baseline re-run.",
+  "producer_effort": "high"
+}

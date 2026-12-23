@@ -1264,6 +1264,55 @@ fn producer_report_block<R: FnOnce() -> Result<athena_gate::redact::Redactor>>(
     Ok(out)
 }
 
+/// The policy denials of the job's producer and verifier invocations, each beside the invocation it stopped:
+/// a denied command is often the reason a job ended with no change, and the invocation's own report says so
+/// only in the model's words. Tool and detail are redacted in one pass (with the redactor `make_redactor`
+/// builds, only when some invocation has a denial), then clipped at [`TEXT_CAP`], as in
+/// [`producer_report_block`]. Denials are capped at [`DETAIL_CAP`] per invocation. An empty string when no
+/// producer or verifier invocation has a denial.
+fn policy_denials_block<R: FnOnce() -> Result<athena_gate::redact::Redactor>>(
+    invocations: &[athena_data::records::Invocation],
+    make_redactor: R,
+) -> Result<String> {
+    let denied: Vec<&athena_data::records::Invocation> = invocations
+        .iter()
+        .filter(|i| {
+            matches!(i.role, Role::Producer | Role::Verifier) && !i.policy_denials.is_empty()
+        })
+        .collect();
+    if denied.is_empty() {
+        return Ok(String::new());
+    }
+    let mut texts: Vec<String> = Vec::new();
+    for i in &denied {
+        for d in i.policy_denials.iter().take(DETAIL_CAP) {
+            texts.push(d.tool.clone());
+            texts.push(d.detail.clone());
+        }
+    }
+    make_redactor()?.redact_all(&mut texts)?;
+    let mut texts = texts.into_iter().map(|t| clip(&t, TEXT_CAP));
+    let mut out =
+        "\n\nPolicy denials (commands or tools the policy hook refused during an invocation; \
+                   the refusal can be why the work stopped):\n"
+            .to_string();
+    for i in denied {
+        out.push_str(&format!(
+            "{} invocation {} ({} denied):\n",
+            i.role.as_str(),
+            i.seq,
+            i.policy_denials.len()
+        ));
+        for _ in i.policy_denials.iter().take(DETAIL_CAP) {
+            let tool = texts.next().unwrap_or_default();
+            let detail = texts.next().unwrap_or_default();
+            out.push_str(&format!("- {tool}: {detail}\n"));
+        }
+        out.push_str(&more(i.policy_denials.len()));
+    }
+    Ok(out)
+}
+
 fn more(total: usize) -> String {
     if total > DETAIL_CAP {
         format!("- ({} more not shown)\n", total - DETAIL_CAP)
@@ -1828,6 +1877,10 @@ impl Athena {
                 self.redactor(&config, Some(job))
             })?);
         }
+        what.push_str(&policy_denials_block(&job_records.invocations, || {
+            let config = JobConfig::at(&self.git, &head)?.config;
+            self.redactor(&config, Some(job))
+        })?);
         Ok(Some(Event {
             trigger,
             job: Some(job.clone()),
@@ -2605,6 +2658,25 @@ mod tests {
         candidate: Option<Candidate>,
         with_config: bool,
     ) -> (tempfile::TempDir, tempfile::TempDir, Athena) {
+        athena_with_invocations(
+            state_of_outcome,
+            reason,
+            verification,
+            candidate,
+            with_config,
+            Vec::new(),
+        )
+    }
+
+    /// As [`athena_with_outcome`], with the job's model invocations committed as stored records too.
+    fn athena_with_invocations(
+        state_of_outcome: OutcomeState,
+        reason: &str,
+        verification: Option<Verification>,
+        candidate: Option<Candidate>,
+        with_config: bool,
+        invocations: Vec<athena_data::records::Invocation>,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Athena) {
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let git = Git::at(dir.path());
@@ -2651,6 +2723,9 @@ mod tests {
         }
         if let Some(c) = candidate {
             files.push(NewFile::record(&AnyRecord::Candidate(Box::new(c))));
+        }
+        for i in invocations {
+            files.push(NewFile::record(&AnyRecord::Invocation(Box::new(i))));
         }
         for file in &files {
             let path = dir.path().join(&file.path);
@@ -3354,6 +3429,89 @@ mod tests {
                 .into(),
         });
         report
+    }
+
+    fn denied_invocation(
+        seq: u32,
+        role: Role,
+        denials: &[(&str, &str)],
+    ) -> athena_data::records::Invocation {
+        let mut i = crate::status::planning_cost_tests::invocation(
+            &JobId::parse(JOB).unwrap(),
+            seq,
+            role,
+            1.0,
+        );
+        i.policy_denials = denials
+            .iter()
+            .map(|(tool, detail)| athena_data::records::Denial {
+                tool: (*tool).into(),
+                detail: (*detail).into(),
+            })
+            .collect();
+        i
+    }
+
+    fn what_with_invocations(
+        state: OutcomeState,
+        invocations: Vec<athena_data::records::Invocation>,
+    ) -> String {
+        let (_dir, _state, athena) = athena_with_invocations(
+            state,
+            "the producer made no change",
+            None,
+            Some(candidate_with(Some(no_change_report("Stopped")))),
+            true,
+            invocations,
+        );
+        athena
+            .event_of_job(&JobId::parse(JOB).unwrap())
+            .unwrap()
+            .unwrap()
+            .what
+    }
+
+    #[test]
+    fn an_event_carries_the_policy_denials_of_producer_and_verifier_invocations() {
+        let token = format!(
+            "{}Zq8rT2vK9mW4xN7bP3cH6jL1sD5fG0aYuE2i",
+            ["gh", "p_"].concat()
+        );
+        for state in [OutcomeState::Failed, OutcomeState::Rejected] {
+            let what = what_with_invocations(
+                state,
+                vec![
+                    denied_invocation(
+                        1,
+                        Role::Producer,
+                        &[
+                            ("Write", "output file /tmp/out.json blocked by the hook"),
+                            ("Bash", &format!("export KEY={token}")),
+                            ("Bash", &"z".repeat(3 * TEXT_CAP)),
+                        ],
+                    ),
+                    denied_invocation(2, Role::Verifier, &[("Bash", "rm -rf target")]),
+                    denied_invocation(3, Role::Reader, &[("Bash", "reader-only denial")]),
+                    denied_invocation(4, Role::Producer, &[]),
+                ],
+            );
+            assert!(what.contains("Policy denials"), "{what}");
+            assert!(
+                what.contains("- Write: output file /tmp/out.json blocked by the hook"),
+                "{what}"
+            );
+            assert!(what.contains("- Bash: rm -rf target"), "{what}");
+            assert!(what.contains("producer invocation 1 (3 denied)"), "{what}");
+            assert!(!what.contains("reader-only denial"), "{what}");
+            assert!(!what.contains(&token), "{what}");
+            assert!(!what.contains(&"z".repeat(TEXT_CAP + 1)), "{what}");
+            assert!(!what.contains("invocation 4"), "{what}");
+        }
+        let none = what_with_invocations(
+            OutcomeState::Failed,
+            vec![denied_invocation(1, Role::Producer, &[])],
+        );
+        assert!(!none.contains("Policy denials"), "{none}");
     }
 
     #[test]
