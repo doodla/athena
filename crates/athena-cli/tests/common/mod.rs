@@ -220,6 +220,74 @@ impl Fixture {
     pub fn file(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(self.root().join(path)).ok()
     }
+
+    /// Where [`Fixture::athena`]'s state keeps the build-check slot locks.
+    pub fn slots_dir(&self) -> PathBuf {
+        StateDir::new(self.state.path().join("repo")).slots_dir()
+    }
+}
+
+/// `config` with a `[drain.pipeline]` table that sets only `build_wait_s`. For a config without that table,
+/// as [`test_config`] is.
+pub fn with_build_wait_s(config: &str, seconds: u64) -> String {
+    format!("{config}\n[drain.pipeline]\nbuild_wait_s = {seconds}\n")
+}
+
+/// A [`Ui`] that keeps its lines and holds every build slot from the producer's "commands run" line until
+/// the in-loop check run is skipped, a send-back or incomplete-report line comes, a line from outside the
+/// producer comes, or the Ui is dropped. It forces the case where the producer's advisory in-loop check
+/// finds no free slot. It takes the slots with the real `SlotQueue::try_acquire`, over the ceiling of slots,
+/// so the fixture's own slot count does not matter.
+pub struct SlotHoldingUi {
+    dir: PathBuf,
+    lines: Mutex<Vec<String>>,
+    held: Mutex<Vec<athena_core::slots::Slot>>,
+}
+
+impl SlotHoldingUi {
+    pub fn new(slots_dir: PathBuf) -> SlotHoldingUi {
+        SlotHoldingUi {
+            dir: slots_dir,
+            lines: Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    fn take_every_slot(&self) {
+        let queue = athena_core::slots::SlotQueue::new(
+            self.dir.clone(),
+            athena_data::config::MAX_CHECK_SLOTS_CEILING as usize,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        );
+        let mut held = self.held.lock().unwrap();
+        while let Ok(Some(slot)) = queue.try_acquire() {
+            held.push(slot);
+        }
+    }
+}
+
+impl Ui for SlotHoldingUi {
+    fn line(&self, text: &str) {
+        self.lines.lock().unwrap().push(text.to_string());
+        if text.starts_with("producer   ") && text.contains(" commands run") {
+            self.take_every_slot();
+        } else if [
+            "producer   checks not run before the verifier",
+            "producer   sent back",
+            "producer   report still incomplete",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
+            || !text.starts_with("producer")
+        {
+            self.held.lock().unwrap().clear();
+        }
+    }
 }
 
 /// The files of a demo repository's bootstrap commit under `config`: the same tree [`Fixture::with_config`]

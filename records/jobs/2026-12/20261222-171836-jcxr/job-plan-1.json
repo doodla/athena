@@ -1,0 +1,356 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-171836-jcxr",
+  "round": 1,
+  "at": "2026-12-23T01:52:26.176613566Z",
+  "invocation_seq": 4,
+  "approach": "Root cause (read in the code, not run): the only \"held\" signal for the user's working copy is the repository lock, `StateDir::lock_repository` (crates/athena-core/src/state.rs:157-161), a blocking flock on an open file handle. A flock belongs to the open file description, so a forked child that inherits the handle keeps the lock after the owner drops it. A probe then reads a released marker as held, and parallel tests that fork children share that state (docs/decisions.md D163, line 4545, records the same inherited-handle cause for ETXTBSY). Fix at the marker, in `StateDir`: add a working-copy marker that is a small file `working-copy.holder` under the state directory it is given. The file records the holder's pid, the pid's Linux start time (`/proc/<pid>/stat` field 22, the rule of `linux_marker`, crates/athena-cli/src/drain.rs:4692) and a one-line description. A probe calls the holder alive only if `athena_agent::procs::process_alive` (re-exported at crates/athena-agent/src/procs.rs:85) is true and the start time still matches. No lock handle is involved, so a released, killed or pid-reused marker reads free. `land_or_block` and `retry_landing` (close.rs:280, :580) and both lock sections of `rebuild` (land.rs:536, :593, the one body behind `resync_onto_merge` and `rebuild_after_merge`) hold the marker right after `lock_repository`. The hand commands `close`, `intervene` and `restart` in main.rs `run` (main.rs:1341-1390) refuse first when it is held. Criterion 4's \"claim renewal\" names no command: a grep for `renew` over crates finds only comments about login renewal (drain.rs:376, :5765, run/mod.rs:554), so the demonstration uses `close`, `intervene` and `restart`, the commands a person types that commit onto the checked-out branch. Revision: the earlier plan's change to crates/athena-data/src/paths.rs is dropped (finding 3). The lifecycle test finds the binary's state directory the way crates/athena-cli/tests/binary.rs:286-293 already does, taking only the last component of `repo_state_dir` and setting no environment variable. The plan now touches exactly the nine listed deliverables. Criterion 7 now has a seam and a fails-without (findings 1 and 2). No reading rule is added.",
+  "decisions": [
+    {
+      "choice": "The marker is a pid-and-start-time file in the state directory, judged by a recorded pid that is alive, and never by a flock probe. API on `StateDir`: `hold_working_copy(what) -> Result<WorkingCopyHold>` (the guard removes the file on drop, only when the file still carries the guard's own token), `working_copy_holder() -> Option<WorkingCopyHolder>` (read-only, creates nothing; `WorkingCopyHolder` is pub with `pid` and `what`) and `refuse_if_working_copy_held(command) -> Result<()>`. A missing, empty, unparsable, dead-pid, zombie or start-time-mismatch file reads as free. The file is written to `<root>/working-copy.holder.<token>.tmp` and renamed into place.",
+      "reason": "A flock is held by the open file description, which forked children inherit (state.rs:157-171; the `job_lock_held` probe at state.rs:178-189 has the same property). A pid plus start time depends on no descriptor, so a sibling test's child cannot make a released marker look held, and a killed holder (SIGKILL, container reclaim) leaves a file that reads free. `process_alive` is public and core already depends on agent (state.rs:9 imports `athena_agent::procs::Registry`), so no new unsafe code and no new dependency. The Linux start-time parse (about 10 lines) is repeated in state.rs because `linux_marker` is private to the cli crate and core cannot reach cli.",
+      "rejected": [
+        {
+          "option": "A flock or `try_lock` on a marker file, as job zryy did",
+          "why": "It is the cause: the lock survives release while any forked child holds the descriptor."
+        },
+        {
+          "option": "`serial_test` or a global Mutex around the marker tests",
+          "why": "It hides the shared state in the tests and leaves the production marker wrong for any caller that forks; the request asks for the cause to be fixed."
+        },
+        {
+          "option": "Probing `repository.lock` with `try_lock_shared`, like `job_lock_held`",
+          "why": "Same inheritance problem, and a landing in another process would block or fail with would-block instead of a refusal that names the landing."
+        },
+        {
+          "option": "A machine-wide path (under /tmp or the home directory) or an environment variable for the holder",
+          "why": "That is the process-wide or machine-wide state the failure class names. The marker lives under `StateDir::root()` and nothing outside it is read or written."
+        }
+      ]
+    },
+    {
+      "choice": "The marker is keyed to the `StateDir` it is called on: hold, probe and refusal touch only `<root>/working-copy.holder` and its token-named temp file. Every unit test builds its state directory from `tempfile::tempdir()`. The lifecycle test gets the binary's state directory with `athena_data::paths::repo_state_dir(&fx.root().join(\".git\"))`, takes only `file_name()` and joins it to `fx.state.path()` (the pattern at crates/athena-cli/tests/binary.rs:286-293), then sets the in-process Athena's `state` to it. No change to crates/athena-data/src/paths.rs.",
+      "reason": "Answers finding 3. `repo_state_dir` (paths.rs:43-55) returns `state_root().join(\"{name}-{key}\")`; name and key come only from the git directory, so its last component is the same whatever `ATHENA_STATE_DIR` is, and the binary is given `ATHENA_STATE_DIR=fx.state.path()` on the child only (lifecycle.rs:2911-2916 pattern). A test that called `set_var` would be process-wide state shared with parallel tests, which is the failure class. The existing pattern needs no new function, so the scope stays at the listed deliverables. Per-directory keying removes the need for a serial marker in tests (criterion 6).",
+      "rejected": [
+        {
+          "option": "Add `repo_state_dir_under(root, common_git_dir)` to crates/athena-data/src/paths.rs",
+          "why": "It is not a listed deliverable and the existing last-component pattern in binary.rs does the same job."
+        },
+        {
+          "option": "Set `ATHENA_STATE_DIR` with `std::env::set_var` in the test",
+          "why": "Process-wide state shared with parallel tests."
+        }
+      ]
+    },
+    {
+      "choice": "The hold is taken inside the repository-lock section, on the line after `lock_repository()`: `land_or_block` (close.rs:280) with `the landing of job <id>`, `retry_landing` (close.rs:580) with `the retry of the landing of job <id>`, and both lock sections of `rebuild` (land.rs:536 in its own block, land.rs:593 at function scope) with `the rebuild after the merge of job <job>`, or `the rebuild after a merge` when `job` is empty (`resync_onto_merge` passes \"\" at land.rs:484). The guard is declared after the lock, so it drops first and the file is gone while the lock is still held. `tip_after_rebuild` (run/mod.rs:432-435) takes no hold; run/mod.rs gets a doc-only line saying so.",
+      "reason": "The marker is true exactly while Athena writes the user's working copy under the repository lock. Under `[parallel] max_concurrency` several jobs land in one process one after another under that lock (a flock taken through separate open file descriptions conflicts even inside one process), so holds never overlap. The `ui.line` calls of `land_or_block` (close.rs:443-453) and `retry_landing` (close.rs:591) run while the hold is taken, so a probe `Ui` sees it. `tip_after_rebuild` takes the lock for one read and drops it (run/mod.rs:428-431), and a hold there would claim the working copy for a read.",
+      "rejected": [
+        {
+          "option": "Hold the marker for the whole `go` run",
+          "why": "The producer and verifier stages do not write the working copy, so hand commands would be refused for hours."
+        },
+        {
+          "option": "Pass a `&Lock` witness to `hold_working_copy`",
+          "why": "Tests would then need the real lock, and a lifecycle test that holds the repository lock would hang the binary if the guard were missing instead of failing."
+        }
+      ]
+    },
+    {
+      "choice": "Refusal for the hand commands lives in main.rs `run`: the `Close`, `Intervene` and `Restart` arms call a new `refuse_while_copy_held(command)` before `commands::close`, `intervene` and `restart` (commands.rs:572, :620, :635). The helper returns Ok at once when `athena_agent::nested_marker()` is set (wiring.rs:251-272: a nested run works in a scratch copy and never writes the user's working copy). Otherwise it does `open(false)` (main.rs:829) and `athena.state.refuse_if_working_copy_held(command)`. Message: `athena <command> is refused: <what> holds the working copy (process <pid>); nothing was changed. Wait for it to finish, then run the command again.`",
+      "reason": "These three commit onto the checked-out branch: close at manage.rs:129 and :192, intervene at manage.rs:390-392 including `--with-staged`, restart at manage.rs:486. A refusal inside core `close_with` would also refuse Athena's own callers (`retire_clean_structural_pass` calls it from `go_job`, manage.rs:138), so the refusal belongs at the entry point a person types. `open(false)` is used because `open(true)` under the nested marker prepares a second scratch copy (wiring.rs:254). Unguarded and named in the CHANGELOG: (1) queue and reading commands (`ask`, `retry`, `correct`, `priority`, `hold`, `release`, `focus`, proposals) also call `commit_records`, but the drain runs them itself, so refusing them would stall a drain; they still wait on the repository lock. (2) The setup.sh rebuilds: `Steps::rebuild` calling `run_setup` (drain.rs:5245, :6021, trait at :5059) and `rebuild_current` (drain.rs:3406); they run the checkout's setup script and change no tracked file. (3) `rebase_job_branch` (gh/landing.rs:804), which resets a `--pr` branch under the repository lock and is not a listed deliverable.",
+      "rejected": [
+        {
+          "option": "Guard every `commit_records` caller",
+          "why": "About 40 callers; many run inside the landing or the drain and would refuse themselves."
+        },
+        {
+          "option": "Block (wait) instead of refusing",
+          "why": "The base already blocks on `lock_repository`. The point of the marker is an immediate message naming what is running."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for each changed stage; every exit releases by Drop, or after a kill by the pid check, so none leaves a marker that blocks hand commands. The next reader of the marker is always `working_copy_holder` in state.rs, called from `refuse_while_copy_held` in main.rs (and from the tests' probe).",
+      "reason": "land_or_block (close.rs:267-481), guard `_copy` declared after `_lock` at :280. SUCCESS Landed: close.rs:391-399 then the return at :466; guard dropped, file removed, state left is the landed records, next reader sees free. SUCCESS Stale: :338-342, same return. SUCCESS Blocked by local edits: :402-428, the `blocked` line at :449 is printed while held, same return; the job stays blocked and the marker is free. FAIL (the gate refused the landing commit): :356-389 commits a Failed outcome and returns at :466 the same way. ERROR: every `?` and `bail!` unwinds the guard; the bail sites are :291 (detached HEAD), :311 (no records of the job), :345, :386 and :431 (could not record an outcome) and :440 (branch kept moving). HOLD: cannot happen in this function; the disk, slot and login holds are committed earlier by `hold_for_disk`, `hold_for_slot_wait` and `hold_for_login` (close.rs:177-260) before the landing and never under the marker. INTERRUPT: panic unwinds and drops; SIGKILL, SIGTERM or a container reclaim leaves the file with a dead pid, `working_copy_holder` reads it as free, and the next `hold_working_copy` overwrites it under the lock. retry_landing (close.rs:484-625), guard declared after `_lock` at :580. SUCCESS returns at :598 after the `landed` line at :591. ERROR bails at :584 (cannot land any more, stays blocked), :616 (local edits, still blocked) and :624 (branch kept moving), plus `?` at :582-589. HOLD cannot happen. INTERRUPT as above. rebuild (land.rs:521-604), guard in each lock section. First section (:535-559): bail :539; `?` at :545-551; return Ok at :554 when nothing is to move; return of `move_branch` at :556 (Ok after the `rebuilt` line, or Err from `reset_keep`); block end at :559 drops guard then lock. The push loop (:564-592) holds neither lock nor marker, so hand commands are not refused during a slow push; its errors at :582 and :585 leave no marker. Second section (:593-603): bail :596 (branch moved during the push); return of `move_branch` at :603. FAIL and HOLD cannot happen in rebuild. INTERRUPT as above. The refusal (new `refuse_while_copy_held`): held gives a non-zero exit with the message and no repository write; free runs the command as before; a nested run is skipped.",
+      "rejected": []
+    },
+    {
+      "choice": "a_failed_check_retries_from_the_base (crates/athena-cli/tests/retry.rs:988-1011) is examined as a possible instance and is not guessed at. Reading shows no shared state: the fixture builds a tempdir repository and a tempdir state directory per test (tests/common/mod.rs:149-198), the check is `sh -c \"test -f README.md ...\"` (common/mod.rs:80), and `two_phases` (retry.rs:617-642) keeps its counters in per-test `Arc<Mutex<..>>`. It picks the second script by counting `Role::Reader` calls (retry.rs:635). The producer reproduces first: `cargo test -p athena-cli --test retry a_failed_check_retries_from_the_base` repeated while `cargo test --locked` runs in the foreground. If a shared handle, fixed path or timing dependence shows, it is isolated at its origin in retry.rs. If it does not reproduce, retry.rs changes only the assertions to bind the discarded `roles` of `two_phases` (line 999 binds `_`) and print the roles, the producer briefs and the files seen when the count at :1006 or the brief at :1007 fails, and the CHANGELOG says the cause was not shown.",
+      "reason": "The reading says to isolate it if it shares state and to report it if its cause is unrelated. Guessing a cause would repeat the pattern of the four earlier jobs that each guarded one symptom (D163). The brief lists retry.rs as a deliverable, so a diagnostic-only change is the minimum that stays in scope. The marker tests do not depend on this test.",
+      "rejected": [
+        {
+          "option": "Retry or sleep around the assertions",
+          "why": "Hides the cause and weakens the test."
+        }
+      ]
+    },
+    {
+      "choice": "The CHANGELOG entry is three short bullets under Unreleased/Changed: (1) root cause (process-wide lock handle that forked children inherit, tests sharing it without a per-test state directory); (2) fix at the marker and its tests; (3) limits (unguarded setup.sh rebuilds, `rebase_job_branch`, queue commands, the retry flake finding, no pid-reuse guard off Linux, a holder in another pid namespace reads free) and `0% of past accepted readings are newly refused`.",
+      "reason": "Job zryy was rejected for one long bullet. The request requires a refusal rule to state its share of past accepted readings; the only refusal is the hand-command refusal on a state file, and no reading rule is added, so the share is 0%. The first bullet starts with the words `The working-copy marker is now keyed to the state directory` so the verifier can grep it (CHANGELOG.md:17 already holds the older text `working-copy marker guard`).",
+      "rejected": []
+    },
+    {
+      "choice": "Criterion 7 (the three checks pass) is demonstrated by running the three Athena checks on the final tree. What fails without the behavior: with the marker or its tests missing or wrong, `cargo test --locked` fails in the new marker tests; an unformatted file or a clippy warning (unused result, unwrap outside tests) fails the other two. The seam is the three commands themselves, which exist (the checks list of the brief), over the whole workspace; the tests they run use per-test tempdirs.",
+      "reason": "Answers findings 1 and 2: the demonstration now carries a fails-without and a seam. The parallel full-suite run is the one that exercises the cause, since sibling tests spawn children while the marker tests run.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "purpose": "Add the working-copy marker: `WORKING_COPY_HOLDER_FILE`, a serde holder record (pid, start time, what, token), pub `WorkingCopyHolder`, `WorkingCopyHold` (Drop removes the file only when its token matches), `StateDir::hold_working_copy`, `working_copy_holder`, `refuse_if_working_copy_held`, a private Linux start-time reader, and the unit tests: inherited handle, two directories, names this process, dead pid, reused pid, garbage or empty file, old guard.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "purpose": "Hold the marker after `lock_repository` in `land_or_block` (:280) and `retry_landing` (:580), with the text naming the job and whether it is a retry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "Hold the marker after `lock_repository` in both lock sections of `rebuild` (:536, :593); update the doc comment of `rebuild` to say the marker is held in each locked section and not during the pushes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Doc-only: the comment of `tip_after_rebuild` (:421-431) says it takes no marker, because the marker is held only by sections that write the working copy. No behavior change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add `working_copy_is_held_while_a_landing_runs_and_free_after` and `working_copy_is_held_while_a_rebuild_moves_the_branch_and_free_after`, each with a probe `Ui` that calls the production probe, on per-test tempfile directories.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Add `refuse_while_copy_held(command)` (skip under the nested marker, `open(false)`, then the state refusal) and call it first in the Close, Intervene and Restart arms of `run`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/lifecycle.rs",
+      "action": "modify",
+      "purpose": "Add a `hand_bin` helper, the binary refusal test (held refusal for close, intervene and restart, tree and HEAD unchanged, success after release) and the landing-and-retry probe test with a test-local `ProbeUi`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Examine a_failed_check_retries_from_the_base: reproduce under load; isolate any shared state at its origin in the test or `two_phases`; otherwise bind `roles` and print roles, briefs and files in the failing assertions.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Three short bullets under Unreleased/Changed: root cause, fix at the marker with its tests, limits (unguarded setup.sh rebuilds, `rebase_job_branch`, queue commands, the retry flake result, Linux-only start time) and 0% of readings newly refused.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read state.rs 70-200 and its tests module (from :690), close.rs 262-300 and 576-626, land.rs 477-604, main.rs 829-833 and 1341-1390, lifecycle.rs 1857-1901 and 2911-2922, and tests/binary.rs 283-310 once more before editing.",
+    "state.rs: add `WORKING_COPY_HOLDER_FILE = \"working-copy.holder\"`, a serde holder record (pid i32, start Option<String>, what, token), pub `WorkingCopyHolder { pid, what }` and `WorkingCopyHold` with a Drop that removes the file only when its token matches. Implement `hold_working_copy(what)` (create_dir_all the root, write a token-named temp file in the root, rename it over the holder file), `working_copy_holder()` (read and parse; alive means `athena_agent::procs::process_alive` and, when a start time was recorded, a match with the current start time, a zombie being dead; any failure gives None; creates nothing) and `refuse_if_working_copy_held(command)` with the message of decision 4. The start time is read from `/proc/<pid>/stat` field 22 under `cfg(target_os = \"linux\")` and is None elsewhere.",
+    "state.rs tests, each on `tempfile::tempdir()` with `StateDir::new`: the inherited-handle test (with a kill-on-drop child guard), the two-directory test, `working_copy_held_names_this_process_and_what`, the dead-pid test (pid 4194305), the reused-pid test, the garbage and empty file test, the old-guard-does-not-remove-newer test, and a small test of the start-time parser with a zombie and a command name holding parentheses. Run `cargo test -p athena-core working_copy` three times.",
+    "close.rs: after `let _lock = self.state.lock_repository()?;` in `land_or_block` add `let _copy = self.state.hold_working_copy(&format!(\"the landing of job {id}\"))?;` and in `retry_landing` the same with `the retry of the landing of job {id}`. land.rs: bind the guard after the lock in both sections of `rebuild` with `the rebuild after the merge of job {job}` (or `the rebuild after a merge` when `job` is empty); update the doc comment. run/mod.rs: the doc line on `tip_after_rebuild`.",
+    "run/tests.rs: add the landing probe test and the rebuild probe test (a probe `Ui` holding a cloned `StateDir` and a `Mutex<Vec<(String, Option<WorkingCopyHolder>)>>`; the rebuild test builds its scenario as `rebuilt_on_the_starting_tree` does and calls `athena.resync_onto_merge`). Assert the holder at the probed line has this pid and the expected text, and that `working_copy_holder()` is None after the call.",
+    "main.rs: add `refuse_while_copy_held(command)` (return Ok under `athena_agent::nested_marker()`, else `open(false)` then `athena.state.refuse_if_working_copy_held(command)`) and call it first in the Close, Intervene and Restart arms of `run`.",
+    "lifecycle.rs: add a `hand_bin(fx, args)` helper (binary, env removals and `ATHENA_STATE_DIR` as in `status_bin`, current_dir the fixture), the refusal test (state directory from the binary.rs:286-293 pattern) and the landing-and-retry probe test with `ProbeUi`. Run `cargo test -p athena-cli --test lifecycle working_copy`.",
+    "retry.rs: run `cargo test -p athena-cli --test retry a_failed_check_retries_from_the_base` repeatedly while `cargo test --locked` runs in the foreground, and read the output. Fix any shared state found at its origin; otherwise bind `roles` and add roles, briefs and files to the failing assertions, and record in the CHANGELOG that no cause was shown.",
+    "CHANGELOG.md: add the three short bullets under Unreleased/Changed (root cause, fix at the marker and tests, limits and the retry flake result) and state that 0% of past accepted readings are newly refused. The first bullet starts `The working-copy marker is now keyed to the state directory`. Write no email-like text.",
+    "Run `cargo fmt --all`, then in the foreground `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, and read the output before reporting any criterion met."
+  ],
+  "risks": [
+    {
+      "risk": "The lifecycle test runs the real binary's `close`, `intervene` and `restart`. The binary builds a deferred agent driver, so an agent call (such as an introspection after `intervene`) would try the real agent and fail or be slow.",
+      "mitigation": "The held case exits in `refuse_while_copy_held` before any agent call. The success-after-release control uses `close` of a Proposed job, which commits a Dropped outcome with no agent (manage.rs:103-109), as the library test at lifecycle.rs:1239 does. If the binary `close` fails for an unrelated environment reason, the control falls back to the library `Athena::close` and the held refusal assertions stay."
+    },
+    {
+      "risk": "Pid reuse could make a dead holder look alive off Linux, where no start time is recorded; a holder in another pid namespace reads free.",
+      "mitigation": "On Linux the start time (`/proc/<pid>/stat` field 22) is recorded and compared, and a zombie reads as dead. The pid-only fallback and the namespace case are named in the CHANGELOG limits. A false free reading only restores the base behavior, where hand commands wait on the repository lock."
+    },
+    {
+      "risk": "A process killed between `hold_working_copy` and the guard drop leaves a file; the next hand command could read it as held if the pid was reused.",
+      "mitigation": "The start-time check covers reuse on Linux, and `hold_working_copy` overwrites any file under the repository lock, so the next landing replaces a stale one."
+    },
+    {
+      "risk": "The cause of the a_failed_check_retries_from_the_base flake is not shown by reading, so the retry.rs change may be diagnostic only.",
+      "mitigation": "The plan gives the producer a reproduction procedure and states the outcomes; the CHANGELOG says what was found. The marker tests do not depend on that test."
+    },
+    {
+      "risk": "The start-time parse duplicates `linux_marker` (drain.rs:4692) because core cannot reach cli.",
+      "mitigation": "About 10 lines with their own unit test (zombie and parenthesised command name); moving it to `athena_agent::procs` is a later cleanup, not part of this change."
+    },
+    {
+      "risk": "The inherited-handle test spawns `sleep 30` and could leave a process if the test binary is killed mid-test.",
+      "mitigation": "A drop guard kills and waits for the child; the child holds only a clone of the test's own tempdir lock handle, so it affects no other test."
+    },
+    {
+      "risk": "The nested-run skip in `refuse_while_copy_held` is an extra branch that the plan tests only lightly.",
+      "mitigation": "The lifecycle test runs the binary once with `ATHENA_NESTED` set while the marker is held and asserts only that stderr lacks the refusal text and the real repository HEAD is unchanged."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "repository lock behavior (out of scope, unchanged): `lock_repository`, `lock_file`, `try_lock_job`, `job_lock_held`",
+      "dependent": "crates/athena-core/src/state.rs:144-189 and its callers: commits.rs:261, land.rs:536/593, run/mod.rs:433, run/close.rs:280/580, steward.rs:62, gh/landing.rs:804, manage.rs:410, run/tests.rs:9475/9501; docs/design/parallel-jobs.md:89 describes the lock",
+      "kind": "code",
+      "test": "cargo test -p athena-core tip_after_rebuild_waits_for_the_repository_lock (run/tests.rs:9468 area) and go_waits_for_the_repository_lock_and_reads_the_tip_after_the_rebuild (:9493 area)",
+      "reason": "The plan adds a second file beside `repository.lock` and does not touch these functions, so the lock design doc stays true."
+    },
+    {
+      "name": "land_or_block now takes the working-copy marker",
+      "dependent": "crates/athena-core/src/run/close.rs `close_dispatched` (:118 calls it); `dispatch` and `go` callers in crates/athena-cli/src/drain.rs `run_job` and `run_parallel` (the `[parallel] max_concurrency` path); tests at gh/landing.rs:1562 and pr_check.rs:353",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test lifecycle working_copy_is_held_while_a_landing_and_its_retry_run, cargo test -p athena-core working_copy_is_held_while_a_landing_runs_and_free_after, and the existing landing tests in lifecycle.rs and run/tests.rs",
+      "reason": "Under `max_concurrency > 1` jobs land one after another under the same repository lock, so marker holds never overlap in time. The landing outcome, records and commits are unchanged. Reads of the marker are only the new probe in main.rs."
+    },
+    {
+      "name": "retry_landing now takes the marker",
+      "dependent": "crates/athena-core/src/run/mod.rs:501 `go_job` (Blocked arm)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test lifecycle working_copy_is_held_while_a_landing_and_its_retry_run; local_edits_block_the_landing_and_go_retries_it (lifecycle.rs:1857) still passes",
+      "reason": "`go_job` holds only the job lock (run/mod.rs:489) when it calls `retry_landing`, not the repository lock, so the marker is taken in the retry's own lock section (close.rs:580) and released on every exit."
+    },
+    {
+      "name": "rebuild takes the marker in both lock sections",
+      "dependent": "crates/athena-core/src/land.rs `rebuild` via `resync_onto_merge` (callers: test_support.rs:562, cli tests/trailer_stop.rs:134) and `rebuild_after_merge` (gh/landing.rs:985 `after_merge`, from `land_pr` at :959, reached from commands.rs:327 `land` and drain.rs:4375; tests gh/landing.rs:1815 and gh/after_merge_tests.rs:88,155)",
+      "kind": "code",
+      "test": "cargo test -p athena-core working_copy_is_held_while_a_rebuild_moves_the_branch_and_free_after; cargo test -p athena-core after_merge; cargo test -p athena-cli --test trailer_stop",
+      "reason": "The marker is held only inside each lock section and released before the pushes (land.rs:564-592), so a slow push does not hold hand commands off. No return value, branch move or message of `rebuild` changes."
+    },
+    {
+      "name": "hand commands `close`, `intervene` and `restart` refuse while the marker is held",
+      "dependent": "crates/athena-cli/src/main.rs `run` arms Close (:1341), Intervene (:1353), Restart (:1372); commands.rs:572, :620, :635; any script or test that runs these subcommands through the binary",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test lifecycle working_copy_a_hand_command_is_refused_while_a_landing_holds_it",
+      "reason": "With no marker the command runs as before. The library `Athena::close`, `intervene` and `restart` are not changed, so tests that call them in process (lifecycle.rs:1247, :2896) are unaffected. A nested run (`ATHENA_NESTED` set) works in a scratch copy (wiring.rs:251-272) and is skipped by the helper."
+    },
+    {
+      "name": "new file `working-copy.holder` in the state directory root",
+      "dependent": "Readers of the state root: status.rs:1278 (records worktree), pr.rs:171 (early-pr), disk.rs sweeps of `jobs/<id>` and `build-folder`, run/tests.rs:12328 and :12372 (read `jobs/`)",
+      "kind": "code",
+      "test": null,
+      "reason": "Each reader opens a named subdirectory; a grep for `read_dir` over `state.root()` or `self.root` in crates finds no reader that lists the root's files. The file is removed on release and a stale one reads as free."
+    },
+    {
+      "name": "rebase writer left without the marker: `rebase_job_branch`",
+      "dependent": "crates/athena-core/src/gh/landing.rs:804, which resets a `--pr` branch under the repository lock",
+      "kind": "code",
+      "test": null,
+      "reason": "Outside the listed deliverables. It still takes the repository lock, so it stays ordered with the guarded sections; hand commands wait for it and are not refused. The CHANGELOG limits bullet names it."
+    },
+    {
+      "name": "setup.sh rebuilds left without the marker",
+      "dependent": "crates/athena-cli/src/drain.rs `rebuild_current` (:3406) and `Steps::rebuild` calling `run_setup` (:5245, :6021, trait :5059, impl :842)",
+      "kind": "code",
+      "test": null,
+      "reason": "They run the checkout's own setup script and write build output and the installed binary, not tracked files on the branch. Not a deliverable, and the CHANGELOG limits bullet names them."
+    },
+    {
+      "name": "queue and reading commands that call `commit_records`",
+      "dependent": "`ask`, `retry`, `correct`, `priority`, `hold`, `release`, `focus` and the proposal commands in crates/athena-cli/src/commands.rs; `commit_records_in` at crates/athena-core/src/commits.rs:261",
+      "kind": "code",
+      "test": null,
+      "reason": "Unguarded on purpose: the drain runs them itself, so refusing them would stall a drain. They keep waiting on the repository lock, as on the base. Named in the CHANGELOG."
+    },
+    {
+      "name": "refusal and matching rules over readings",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the reading gate `refusing_check`",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan adds no reading rule, stem list or parser; the corpus covers the reading gate only. The marker file's input forms (absent, live pid with matching start, live pid with another start, dead pid, garbage, empty) map to the state.rs unit tests above, not to corpus cases, so `cargo test -p athena-core --test refusal_corpus` is not a demonstration here. No share of past accepted readings is newly refused: 0%."
+    },
+    {
+      "name": "producer brief guidance on shared-state tests",
+      "dependent": "`shared_state_tests_section` in crates/athena-context/src/briefs.rs (CHANGELOG.md:17, D218)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Unchanged. That guidance is information given to producers and stays; this change fixes the marker where the shared state starts."
+    },
+    {
+      "name": "system facts and host settings",
+      "dependent": "docs/system-facts.md (searched: no entry on the repository lock, a working-copy marker or the state directory's files); host merge rules and CI",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The change adds a file to the machine-local state directory and a refusal in the local binary. It reads no host setting, pushes nothing and changes no workflow or CI."
+    },
+    {
+      "name": "retry flake candidate a_failed_check_retries_from_the_base",
+      "dependent": "crates/athena-cli/tests/retry.rs:988-1011 and `two_phases` (:617-642)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry a_failed_check_retries_from_the_base, repeated while cargo test --locked runs",
+      "reason": "Only assertion messages, or a per-test isolation if shared state is shown, change in retry.rs. No production code reads this test, and the other tests of the file use `two_phases` and keep their behavior."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the Unreleased entry in CHANGELOG.md for three short bullets: the root cause, the fix at the marker with its tests, and the limits. Check it states 0% of readings newly refused and avoids email-like text.",
+      "command": "grep -n \"keyed to the state directory\" CHANGELOG.md",
+      "observes": "The first bullet names the root cause as process-wide state, a lock handle that forked children inherit, shared by tests without a per-test state directory. The second names the marker in `StateDir` keyed to the state directory and its tests. The third lists the unguarded setup.sh rebuilds (drain.rs `run_setup` callers), `rebase_job_branch`, the queue commands, the retry flake result and the Linux-only start-time check.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff of state.rs. It defines `hold_working_copy`, `working_copy_holder` and `refuse_if_working_copy_held` on `StateDir`, a holder record (pid, start time, description, token), and a liveness test of `process_alive` plus the start-time match. Then confirm no added line reads the process environment or a fixed absolute path.",
+      "command": "git diff -- crates/athena-core/src/state.rs",
+      "observes": "Every path in the added non-test code is `self.root.join(...)`; no added line uses `std::env`, `temp_dir`, `/tmp`, `current_dir` or the home directory. The behavioral check is the criterion 6 test, which lists the parent directory after a hold and finds nothing beyond the given root.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff. `hold_working_copy` appears once in `land_or_block`, once in `retry_landing` and twice in `rebuild`, each on the line after `lock_repository`. `refuse_while_copy_held` appears as a helper and in the Close, Intervene and Restart arms. run/mod.rs changes only the `tip_after_rebuild` doc comment.",
+      "command": "git diff -- crates/athena-core/src/run/close.rs crates/athena-core/src/land.rs crates/athena-core/src/run/mod.rs crates/athena-cli/src/main.rs",
+      "observes": "The calls sit where the criterion says. The CHANGELOG limits bullet names the unguarded setup.sh rebuilds, the queue commands and `rebase_job_branch`. Companion check: `grep -n \"hold_working_copy\" crates/athena-core/src/run/close.rs crates/athena-core/src/land.rs` shows four hits and `grep -n \"refuse_while_copy_held\" crates/athena-cli/src/main.rs` shows four.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Two new tests in crates/athena-cli/tests/lifecycle.rs. (1) `working_copy_a_hand_command_is_refused_while_a_landing_holds_it`. The Fixture gets one proposed job through the library `ask`. The in-process Athena's `state` is set to the binary's directory (`fx.state.path().join(repo_state_dir(&fx.root().join(\".git\")).file_name())`, the binary.rs:286-293 pattern). The test records HEAD, then calls the production `StateDir::hold_working_copy(\"the landing of job <id>\")` and runs the real binary (`CARGO_BIN_EXE_athena`, `ATHENA_STATE_DIR` set on the child only, env removals as in `status_bin`, lifecycle.rs:2911-2921) for `close <id> --why x`, `intervene ... --class ... --category mistake` and `restart --cost x`. Each must exit non-zero with stderr naming the command and `the landing of job <id>`. HEAD is unchanged and `git status --porcelain` is empty, the clean tree a rebuild would find. A run with `ATHENA_NESTED` set is not refused with that text. Then the guard is dropped and `close <id>` exits 0 and moves HEAD (behaves as before). (2) `working_copy_is_held_while_a_landing_and_its_retry_run` reuses the local-edits scenario of `local_edits_block_the_landing_and_go_retries_it` (lifecycle.rs:1857-1901) with a test-local `ProbeUi` whose `line()` calls `athena.state.working_copy_holder()` and records it with the line. The first `go` ends Blocked and the `blocked` line shows this process holding `the landing of job <id>`. After `git checkout -- README.md` the second `go` takes `retry_landing`, and the `landed` line shows `the retry of the landing of job <id>`. After each `go` the holder is None.",
+      "command": "cargo test -p athena-cli --test lifecycle working_copy",
+      "observes": "Each of the three hand commands is refused while the marker is held, with a message that names the landing; the tree and HEAD are untouched; after release `close` succeeds. The marker is held inside the real `land_or_block` and `retry_landing` and is free again after each `go` returns.",
+      "fails_without": "Without the main.rs refusal the held `close` runs, exits 0 and moves HEAD, so the non-zero-and-message assertion and the HEAD assertion fail. Without the hold in `land_or_block` or `retry_landing` the probe sees None at the `blocked` or `landed` line. On the base the test file does not compile (no marker API).",
+      "seam": "Production entry points: the real `athena` binary (main.rs `run` and the new `refuse_while_copy_held`) for the refusal, and `Athena::go` for the landing and its retry. The hold in test (1) is the production `StateDir::hold_working_copy`, so the test double holds no logic. Fixtures `Fixture`, `Scenario`, `Lines` (tests/common/mod.rs:138-332) and `status_bin`'s command pattern exist. The binary's state directory is computed with the existing `repo_state_dir` last-component pattern (binary.rs:286-293), so no env var is set in the test process. The `ProbeUi` is a test-local `Ui` (trait at crates/athena-core/src/lib.rs:184) that only calls the production probe. Added by plan steps: `hold_working_copy`, `working_copy_holder` (step 2), the hold calls (step 4), `refuse_while_copy_held` (step 7), the tests and `ProbeUi` (step 8)."
+    },
+    {
+      "criterion": 5,
+      "method": "New tests named with the prefix `working_copy`, run with the default parallel threads, then the whole suite. In state.rs, each on its own `tempfile::tempdir()` with `StateDir::new`: `working_copy_is_free_right_after_release_when_a_child_inherited_the_repository_lock` takes `lock_repository()` and the marker, clones the lock handle (`lock._file.try_clone()`, visible to the child test module) and spawns `sleep 30` with the clone as its stdin, so the child holds the flock. A drop guard kills and waits for the child even on a failed assertion. The test drops the marker and the lock, asserts a fresh `try_lock_shared` on `repository.lock` still reads WouldBlock (the cause is present: the flock reading stays held), then asserts `working_copy_holder()` is None and `refuse_if_working_copy_held(\"close\")` is Ok. More tests: `working_copy_held_names_this_process_and_what`, `working_copy_of_a_dead_pid_is_free` (pid 4194305, above the kernel maximum of 4194304), `working_copy_with_a_reused_pid_is_free` (own pid, wrong start time), `working_copy_garbage_or_empty_file_is_free`, `working_copy_old_guard_does_not_remove_a_newer_hold`. In run/tests.rs: `working_copy_is_held_while_a_landing_runs_and_free_after` (`ask` and `go` with a probe `Ui` at the `landed` line) and `working_copy_is_held_while_a_rebuild_moves_the_branch_and_free_after` (the scenario of `rebuilt_on_the_starting_tree`, run/tests.rs:9291-9308, but calling `athena.resync_onto_merge(&start, &merged, &probe)`, probed at the `the branch was rebuilt on the merged commit` line).",
+      "command": "cargo test -p athena-core working_copy",
+      "observes": "Every marker test passes on each run, including the probe right after release while a child process still holds the inherited handle; the test's own flock assertion shows the handle is inherited, so it exercises the cause. Run the filter three times, then `cargo test --locked`, which runs it alongside every test that spawns children.",
+      "fails_without": "On the base state.rs the tests do not compile (no marker API). With the old mechanism, a flock-based marker, the inherited-handle test fails: the child's descriptor keeps the lock after release, which the test's own `try_lock_shared` assertion shows. Athena's fails-without run keeps the inline test module and reverts the rest of state.rs (verify.rs:1154-1239), so the tests then fail to compile against the base.",
+      "seam": "Production entry points: `StateDir::hold_working_copy`, `working_copy_holder` and `refuse_if_working_copy_held` (state.rs, added in step 2) and, for the landing and rebuild, `Athena::go` and `Athena::resync_onto_merge` (land.rs:483, exists). Fixtures: `tempfile::tempdir()` per test injected through `StateDir::new` (state.rs:85, exists); in run/tests.rs the `athena(&repo, &state)`, `repo()`, `stale_records` helpers and a `Lines`-style `Ui` (run/tests.rs:170-221 and :9291, exist). The child is a real `sleep` process, so the inherited handle is real. The probe `Ui` calls the production probe and holds no marker logic. Added by steps 2, 3 and 5."
+    },
+    {
+      "criterion": 6,
+      "method": "A state.rs unit test `working_copy_in_one_state_directory_is_not_held_in_another`: one `tempfile::tempdir()` named `base`, with roots `base/a` and `base/b` wrapped in `StateDir::new`. Hold the marker in `a`. Assert `a.working_copy_holder()` is Some with this pid, `b.working_copy_holder()` is None and `b.refuse_if_working_copy_held(\"close\")` is Ok. Assert `base/b` was never created (the probe creates nothing) and `base` holds only `a`. Drop the guard, assert both are free and the file is gone from `a`. No serial attribute or global lock is used.",
+      "command": "cargo test -p athena-core working_copy_in_one_state_directory",
+      "observes": "A hold in one state directory is invisible in the other and nothing is written outside the given root, so parallel tests need no serial marker.",
+      "fails_without": "A marker keyed to a fixed or machine-wide path, such as a constant file or the temp directory, would read held in `b` and fail the assertion. On the base the test does not compile.",
+      "seam": "Production entry points `StateDir::new` (state.rs:85, exists), `hold_working_copy` and `working_copy_holder` (added in step 2). Fixture: `tempfile::tempdir()` with two roots injected by `StateDir::new(path)`; no double."
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three checks Athena records on the final tree, each in the foreground, and read the output: format, clippy with warnings denied, and the whole test suite, which runs the new marker tests, the lifecycle tests and the retry test in parallel.",
+      "command": "cargo fmt --all --check",
+      "observes": "All three exit 0 on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`. Clippy points to watch: no unused `Result`, no `unwrap` outside tests, the `Drop` guard and serde types derive what they use.",
+      "fails_without": "Without the marker, or with a wrong one, `cargo test --locked` fails in the new `working_copy` tests (a flock-based marker fails the inherited-handle test only in the parallel full run, where sibling tests spawn children). An unformatted file fails `cargo fmt --all --check`, and a warning in the new code fails clippy under `-D warnings`.",
+      "seam": "The three Athena checks as whole commands over the workspace; the tree under test is the producer's final tree. Fixtures are the per-test tempdirs of the tests above, injected by `StateDir::new` and `Fixture::new`. The commands exist today (the checks list of the brief); no plan step adds them."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "d2ed734eee3bb71886bf3c2eb69afbe8a10265ce7f172366983701f076ad2d2b"
+}

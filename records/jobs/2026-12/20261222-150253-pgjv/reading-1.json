@@ -1,0 +1,176 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261222-150253-pgjv",
+  "n": 1,
+  "at": "2026-12-22T15:03:25.130208275Z",
+  "invocation_seq": 1,
+  "base_commit": "94122cd1d5d4f547597fc2fde59ff9650e0aa22f",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Refuse duplicate hand retries of a failed job unless --force",
+  "summary": "Retry of job 20261103-134819-0e5f, which was dispatched but never verified and left no findings or candidate. Redo it from the base: hand retry, re-ask and follow-up commands refuse when a linked retry is queued or running or the failure review is pending. `--force` allows a second retry and records an intervention, and `athena status` shows the state. The audience is the person running Athena by hand.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Each of the four acceptance cases gets a test, and fmt, clippy and test must pass."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check the refusal, the unchanged queue and the written intervention, not that flags or types exist."
+    },
+    {
+      "id": "mechanism",
+      "how": "The rule is enforced in the shared path in code, not in prose."
+    },
+    {
+      "id": "root-cause",
+      "how": "A single guard in `retry_request`, not a per-command copy."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous job 20261103-134819-0e5f: it was dispatched and never verified. It recorded no findings and no candidate files, so there is nothing to keep or drop. All 8 of its deliverables are re-listed here, and its out_of_scope items are kept: automatic retry behaviour (drain, steward) does not change, and nothing under records/ changes, including the named introspection file.",
+    "Code survey: crates/athena-core/src/reading.rs (`retry`, `queue_retry` and `retry_request` at about lines 1364-1441, which hold the shared guards: line pause, `retries_by_job`, `retry_target`, preflight); crates/athena-core/src/reading/retry.rs (`retries_by_job` at line 246); crates/athena-cli/src/main.rs (`Command::Retry { job, yes, json }` at about line 1289); crates/athena-cli/src/commands.rs (`ask` at line 7, `retry` at line 34, `correct` at line 254); crates/athena-data/src/records/core.rs (a `RecordKind::Intervention` kind at about line 197). The guard goes in `retry_request`, which both the interactive and the `--yes` queued path call. Today `retry_request` refuses a repeat retry only for an interrupted (dispatched) job. The new rule widens that to failed jobs and adds the pending-review case.",
+    "Existing code: the guard extends `retry_request` and reuses `retries_by_job` in crates/athena-core/src/reading/retry.rs. Status display extends crates/athena-core/src/status.rs. The intervention record reuses the existing Intervention record kind in crates/athena-data/src/records/core.rs. The producer must find how a pending failure review is represented (steward or introspection records in crates/athena-core/src/steward.rs) and reuse that, not add a parallel check.",
+    "Hand commands in scope: `athena retry`, plus any other hand command that calls the shared retry or follow-up path in reading.rs. The producer checks `correct`, `ask` and the `go` family. Each such command gets `--force` and routes through the one guard.",
+    "A `retry` of a retry of a failed job counts as linked to the original through `retries_by_job` and `retry_target`.",
+    "Refusals: this change refuses more hand retries by design. Expected 10% of newly refused readings, since these are mostly duplicates of an already-queued retry.",
+    "Term failure review pending: Athena's own post-failure review of the job (steward or introspection) has been requested and has no result recorded yet. The producer takes the exact definition from the existing record flow."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A test in crates/athena-cli/tests/retry.rs has a retry for a failed job already queued. The hand retry is refused, the error names the existing retry id, and the job and record set is unchanged. `cargo test` runs it.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test where the failure review of the failed job is pending shows the hand retry refused with a message saying the review is pending, and nothing queued. `cargo test` runs it.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test with no linked retry and no pending review shows the hand retry queuing a proposal exactly as before. `cargo test` runs it, and the existing tests in crates/athena-cli/tests/retry.rs still pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test where `--force` is given with a retry already queued shows a second retry queued and an intervention record written. `cargo test` runs it.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test in crates/athena-core/src/status.rs shows `athena status` for a failed job printing 'failure review pending' when the review is pending, and the queued retry id when one is queued. `cargo test` runs it.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff adds `--force` to Command::Retry in crates/athena-cli/src/main.rs and to every other hand command that queues a retry, re-ask or follow-up. The guard sits once in `retry_request` or its shared path in crates/athena-core/src/reading.rs, not copied per command.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff touches no automatic retry path. The drain and steward retry behaviour in crates/athena-core/src/steward.rs is unchanged, except for any read-only helper the guard needs. CHANGELOG.md records the change. Nothing under records/ changes.",
+      "kind": "content"
+    },
+    {
+      "text": "This change refuses more hand retries by design: expected 10% of newly refused readings. Past readings are refused because a retry was already queued or running, or because the failure review was pending.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass, or a recorded Athena check on the final tree passed.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-data/src/records/core.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "p": 0.35
+    }
+  ],
+  "out_of_scope": [
+    "Automatic retry behaviour (drain, steward) does not change.",
+    "Edits to anything under records/, including records/introspections/2026-11/20261101-102346-0dyj.json.",
+    "Changes to athena.toml, defaults.toml or the CI workflows."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.9,
+        "p50": 2.4,
+        "p90": 8.0
+      },
+      "wall_time_s": {
+        "p10": 900.0,
+        "p50": 2800.0,
+        "p90": 6500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6820208023774146,
+      "p_user_intervenes": 0.09052069425901202,
+      "cost_usd": {
+        "p10": 0.5613595564666337,
+        "p50": 1.709882871905851,
+        "p90": 7.908961804963425
+      },
+      "wall_time_s": {
+        "p10": 633.7957597590001,
+        "p50": 2376.6521727690006,
+        "p90": 5630.8002254289995
+      }
+    }
+  },
+  "departures": "Cost and time are above the reference. The change spans the CLI, the shared retry guard, status and an intervention record, with four or more new tests. The previous attempt was never verified.",
+  "urgent_reason": "Retries that duplicate work already queued or running are closed as duplicates. The guard cuts that wasted work.",
+  "hard_reason": "It adds a refusal rule that holds work in the shared retry path, and it records an intervention on override.",
+  "producer_effort": "high"
+}

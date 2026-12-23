@@ -709,11 +709,17 @@ fn second_attempt() -> Scenario {
 
 /// Runs the first attempt to a rejection, then asks to try again on it. Returns the retry's job.
 fn reject_then_ask_again(athena: &Athena, text: &str) -> (String, String) {
+    reject_then_ask_again_with(athena, text, &Lines::default())
+}
+
+/// [`reject_then_ask_again`] with `ui` for the first attempt's run.
+fn reject_then_ask_again_with(
+    athena: &Athena,
+    text: &str,
+    ui: &dyn athena_core::Ui,
+) -> (String, String) {
     let first = athena.ask(text, &Lines::default()).unwrap().job.to_string();
-    match athena
-        .go(&first, AcceptedBy::User, &Lines::default())
-        .unwrap()
-    {
+    match athena.go(&first, AcceptedBy::User, ui).unwrap() {
         GoResult::Finished(f) => assert_eq!(f.state, OutcomeState::Rejected, "{}", f.reason),
         other => panic!("expected a finished job, got {other:?}"),
     }
@@ -726,7 +732,16 @@ fn reject_then_ask_again(athena: &Athena, text: &str) -> (String, String) {
 }
 
 fn run_retry(athena: &Athena, job: &str) -> athena_core::run::Finished {
-    match athena.go(job, AcceptedBy::User, &Lines::default()).unwrap() {
+    run_retry_with(athena, job, &Lines::default())
+}
+
+/// [`run_retry`] with `ui` for the retry's run.
+fn run_retry_with(
+    athena: &Athena,
+    job: &str,
+    ui: &dyn athena_core::Ui,
+) -> athena_core::run::Finished {
+    match athena.go(job, AcceptedBy::User, ui).unwrap() {
         GoResult::Finished(f) => *f,
         other => panic!("expected a finished job, got {other:?}"),
     }
@@ -986,8 +1001,77 @@ fn an_unmet_behavior_criterion_retries_from_the_base() {
 
 #[test]
 fn a_failed_check_retries_from_the_base() {
-    // The test check fails when README.md is gone: the first attempt deletes it and adds a file.
+    // The test check fails when README.md is gone: the first attempt deletes it and adds a file. The
+    // send-back before the verifier comes from the producer's own report (an unmet criterion), not from the
+    // advisory in-loop check run, which a busy slot, an error or a timeout skips; so the count is 3 either
+    // way: the first run, its send-back, and the retry.
     let fx = Fixture::new();
+    let (script, seen, _) = two_phases(failing_check_first_attempt(), second_attempt());
+    let athena = fx.athena(script);
+    let (_, again) = reject_then_ask_again(&athena, "add a greeting");
+    run_retry(&athena, &again);
+    let seen = seen.lock().unwrap().clone();
+    assert_retried_from_the_base(&seen);
+}
+
+/// The first attempt deletes `README.md` (the `test` check needs it) and adds a file. Its report leaves
+/// criterion 2 unmet, so the producer is sent back from its own report and not from the advisory in-loop
+/// check run, which is skipped for a busy slot, an error or a timeout (checks.rs, `try_acquire`,
+/// `settle_loop_checks`, the timed-out run dropped). The send-back answers with an all-met report.
+fn failing_check_first_attempt() -> Scenario {
+    let texts = criteria_texts(&default_reading());
+    let mut report = producer_report("First try.", &["cargo test --locked"]);
+    report["criteria_check"] = json!([
+        criterion_check(&texts[0], "met"),
+        criterion_check(&texts[1], "unmet"),
+    ]);
+    Scenario {
+        edits: vec![
+            ("README.md".into(), None),
+            ("greeting.txt".into(), Some("hi\n".into())),
+        ],
+        verdict: verdict_unmet(&[1]),
+        report,
+        report_when_sent_back: Some(producer_report("Second try.", &["cargo test --locked"])),
+        ..Scenario::default()
+    }
+}
+
+/// The retry-from-the-base facts of a failed check, with the send-back in `seen[1]`.
+fn assert_retried_from_the_base(seen: &[Seen]) {
+    assert_eq!(seen.len(), 3, "first run, its send-back, and the retry");
+    assert!(seen[1].brief.contains("## Sent back"), "{}", seen[1].brief);
+    assert!(!seen[2].files.contains(&"greeting.txt".to_string()));
+    assert_eq!(seen[2].readme, "# Demo\n", "the base's README.md");
+    assert!(!seen[2].brief.contains("rejected candidate"));
+}
+
+const NO_SLOT: &str = "no build slot is free";
+
+#[test]
+fn a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped() {
+    // Every build slot is held while the in-loop check would run, so it is skipped.
+    let fx = Fixture::with_config(&with_build_wait_s(&test_config(), 20));
+    let (script, seen, _) = two_phases(failing_check_first_attempt(), second_attempt());
+    let athena = fx.athena(script);
+    let hold = SlotHoldingUi::new(fx.slots_dir());
+    let (_, again) = reject_then_ask_again_with(&athena, "add a greeting", &hold);
+    run_retry_with(&athena, &again, &SlotHoldingUi::new(fx.slots_dir()));
+    let seen = seen.lock().unwrap().clone();
+    assert_retried_from_the_base(&seen);
+    let skips: Vec<String> = hold
+        .lines()
+        .into_iter()
+        .filter(|l| l.starts_with("producer   checks not run before the verifier"))
+        .collect();
+    assert!(!skips.is_empty(), "{:?}", hold.lines());
+    assert!(skips.iter().all(|l| l.ends_with(NO_SLOT)), "{skips:?}");
+}
+
+#[test]
+fn an_in_loop_check_send_back_is_lost_when_no_slot_is_free() {
+    // The shape this test file used to rely on: only the in-loop check fails, the report is all met.
+    let fx = Fixture::with_config(&with_build_wait_s(&test_config(), 20));
     let first = Scenario {
         edits: vec![
             ("README.md".into(), None),
@@ -998,16 +1082,23 @@ fn a_failed_check_retries_from_the_base() {
     };
     let (script, seen, _) = two_phases(first, second_attempt());
     let athena = fx.athena(script);
-    let (_, again) = reject_then_ask_again(&athena, "add a greeting");
+    let hold = SlotHoldingUi::new(fx.slots_dir());
+    let (_, again) = reject_then_ask_again_with(&athena, "add a greeting", &hold);
     run_retry(&athena, &again);
     let seen = seen.lock().unwrap().clone();
-    // The failed check is sent back once, before the verifier (the first attempt's second producer run), so
-    // the retry's producer run is the third.
-    assert_eq!(seen.len(), 3, "first run, its send-back, and the retry");
-    assert!(seen[1].brief.contains("## Sent back"), "{}", seen[1].brief);
-    assert!(!seen[2].files.contains(&"greeting.txt".to_string()));
-    assert_eq!(seen[2].readme, "# Demo\n", "the base's README.md");
-    assert!(!seen[2].brief.contains("rejected candidate"));
+    assert_eq!(seen.len(), 2, "the first run and the retry: no send-back");
+    let lines = hold.lines();
+    assert!(
+        lines.iter().any(
+            |l| l.starts_with("producer   checks not run before the verifier")
+                && l.ends_with(NO_SLOT)
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("producer   sent back")),
+        "{lines:?}"
+    );
 }
 
 #[test]

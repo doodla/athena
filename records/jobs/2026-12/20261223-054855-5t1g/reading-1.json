@@ -1,0 +1,147 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261223-054855-5t1g",
+  "n": 1,
+  "at": "2026-12-23T05:49:18.247676877Z",
+  "invocation_seq": 1,
+  "base_commit": "8be6c2862d27d7e661d22ede68badda60e1005f7",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Fix the order-dependent flakes in the disk.rs slot-wait and retry tests",
+  "summary": "Retry of job 20261223-015442-ce9j (dispatched, never verified, no findings, no candidate), which retried 20261222-171836-jcxr. Find why the disk.rs build-folder wait test and a_failed_check_retries_from_the_base fail only in the full parallel run, fix each at its cause, and add tests that fail on the base for that cause. The audience is the verifier and later producers who run cargo test --locked.",
+  "class_of_work": "tests",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check that the flaky tests pass under the full parallel run and fail on the base when the cause is forced."
+    },
+    {
+      "id": "root-cause",
+      "how": "Each fix is at the test's cause, and the changelog names it."
+    },
+    {
+      "id": "tested",
+      "how": "cargo test --locked, clippy and fmt must pass."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Job 20261223-015442-ce9j has no candidate and no findings, so nothing is kept or dropped from it. Its scope is reused unchanged: the six deliverables below, with the working-copy marker files (state.rs, close.rs, land.rs, run/mod.rs, main.rs, lifecycle.rs, run/tests.rs) left as on the base because D218 rejected the marker.",
+    "Code survey: read crates/athena-core/src/disk.rs:1441-1470 (the build-folder wait test: spin-poll queue.waiting(), then a fixed 100 ms sleep, then assert the second job has not got the folder) and crates/athena-cli/tests/retry.rs:987-1011 (a_failed_check_retries_from_the_base asserts seen.len()==3 and the send-back brief, a count that depends on how many producer runs happen before the verifier). The cause is probably timing: fixed sleeps, a poll interval and a check timeout under load, and shared global state. The producer must confirm it by reading crates/athena-core/src/slots.rs, crates/athena-core/src/run/checks.rs and crates/athena-cli/tests/common/mod.rs. No record or data file is added, so no records allow-list check applies.",
+    "Goal: no test fails only under the full parallel run. Every test uses its own tempdir or state directory and does not depend on wall-clock sleeps. The test fails on the base when the cause is forced, for example with a delayed poll, a tiny timeout or a shared state directory.",
+    "Neither disk.rs nor retry.rs is a refusal rule, so no refusal-rate figure applies. Landing and retry behavior is not gated differently by this change.",
+    "Prompt files are not edited, because their budgets are full."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "CHANGELOG.md has a short entry that names each root cause with a file:line (the disk.rs slot-wait test and the retry test). It says where each is fixed and why that covers the class. It says the working-copy marker is not rebuilt because D218 rejected it.",
+      "kind": "content"
+    },
+    {
+      "text": "git diff shows the disk.rs build-folder wait test (around crates/athena-core/src/disk.rs:1441) no longer asserts after a fixed sleep. It observes the waiter by a bounded poll or an explicit signal, and uses a per-test state directory.",
+      "kind": "content"
+    },
+    {
+      "text": "git diff shows crates/athena-cli/tests/retry.rs a_failed_check_retries_from_the_base no longer depends on timing or on a count that varies under load. It still asserts the retry runs from the base: README.md is the base's, greeting.txt is absent, and the send-back brief is present.",
+      "kind": "content"
+    },
+    {
+      "text": "git diff shows no new refusal in crates/athena-cli/src/main.rs, close.rs or land.rs, no marker in state.rs, and no edit to records/, docs/decisions.md, athena.toml, defaults.toml or any prompt file.",
+      "kind": "content"
+    },
+    {
+      "text": "Run `cargo test -p athena-core disk` and `cargo test -p athena-cli --test retry`. The new tests force the cause and fail on the base code, and pass with the fix. The two named tests pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test --locked` with default parallel threads. The whole suite passes, including the two named tests.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Athena's recorded cargo fmt --check, cargo clippy and cargo test --locked checks on the final tree passed.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/slots.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "p": 0.25
+    }
+  ],
+  "out_of_scope": [
+    "Rebuilding the working-copy marker (state.rs, close.rs, land.rs, run/mod.rs, main.rs, lifecycle.rs, run/tests.rs): D218 rejected it, so those files stay as on the base",
+    "New refusals in close, intervene, restart or the pipeline",
+    "Edits to records/, docs/decisions.md, athena.toml, defaults.toml, workflows",
+    "Prompt edits",
+    "Candidates of jobs 6dka and h7a4 beyond test-stability work: decision_links.rs, briefs.rs, docs/decision-links.toml and docs/enforcement.md are not kept"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.7,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2300.0,
+        "p90": 5400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7375,
+      "p_verification_passes": 0.4594594594594595,
+      "p_user_intervenes": 0.07368421052631578,
+      "cost_usd": {
+        "p10": 0.451098971809018,
+        "p50": 1.0882284601020598,
+        "p90": 2.621353779200079
+      },
+      "wall_time_s": {
+        "p10": 937.038984737259,
+        "p50": 1700.1251248469996,
+        "p90": 4493.32606253459
+      }
+    }
+  },
+  "departures": "Slightly lower verification pass rate than the reference: the job asks for tests that fail on the base for a timing cause, which is hard to reproduce.",
+  "urgent_reason": "Cuts repeated failed and rejected attempts: the same flaky tests failed four jobs."
+}

@@ -1,0 +1,292 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261223-054855-5t1g",
+  "round": 1,
+  "at": "2026-12-23T05:58:41.935795509Z",
+  "invocation_seq": 3,
+  "approach": "No refusal or matching rule is added or changed, so no refusal_corpus case applies. Only tests and CHANGELOG.md change. slots.rs and checks.rs are read and stay as on the base, and the producer's report says so in `unchanged_planned_files`. Both flakes are tests that assert on something timing-dependent that the code under test treats as advisory. (1) disk.rs:1441-1470 `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops` spins on `queue.waiting()` (disk.rs:1458), sleeps a fixed 100 ms (disk.rs:1462) and asserts `!got`. Nothing shows the waiter looked at the queue again in that time, so a delayed waiter passes the assertion without having checked anything. Fix: `SlotQueue::acquire` runs its `stop` closure before every attempt (slots.rs:195), so the test counts calls in the waiter's own `stop` closure and polls under a deadline until at least 3 calls are seen while `got` is false, and only then asserts `!got` and drops the first guard. The test keeps its own `tempfile::tempdir()` state (disk.rs:1442). (2) retry.rs:987-1011 `a_failed_check_retries_from_the_base` asserts `seen.len() == 3` and a `## Sent back` brief at `seen[1]`. That send-back comes only from the producer loop's in-loop check run, which is advisory. It is skipped with a skip line, and no failure, when `try_acquire` finds no free slot (checks.rs:179-183) or on any error (checks.rs:432-442; doc at checks.rs:411-418). A skipped run gives 2 producer runs and no send-back. The likely trigger in the parallel run (a hypothesis from reading, not reproduced) is a slot lock still held by a sibling test thread's forked child, which keeps an inherited copy of the descriptor until its exec (D218 names inherited descriptors for this class). Fix at the test's cause: the first attempt's send-back is made certain by the producer's own report, with criterion 2 `unmet` and `report_when_sent_back` all met (pattern: lifecycle.rs:1633-1649 and 1647-1649). `unmet_criteria` (send_back.rs:20-35) depends on the report alone, and an unmet criterion always spends the one send-back (PRODUCER_SEND_BACKS = 1, run/mod.rs:1839; producer.rs:687-693). The failed check still fails at verification, so the rejection and the retry from the base are unchanged, and all the retry-from-base asserts stay. The cause is forced by a test `Ui` (`SlotHoldingUi`, common/mod.rs) that holds the fixture's build slot from the producer's own progress line until the in-loop skip line, which makes the in-loop check skip every time. A control test shows that the old check-based send-back is lost under the same hold. CHANGELOG.md gets one entry. This revision answers the two findings on criterion 7: its demonstration is now one whole command with `fails_without` and `seam` set, and the two other check commands are named as separate whole commands.",
+  "decisions": [
+    {
+      "choice": "Disk test: replace the fixed sleep with a counter in the waiter's `stop` closure, polled by the main thread against a deadline; assert `!got` only after at least 3 `stop` calls are seen. Add a small `wait_until(deadline, what, cond)` helper in the test module that panics with a message at the deadline.",
+      "reason": "`SlotQueue::acquire` calls `stop` before every attempt (slots.rs:195), and `got` is set only after `acquire` returns. So '3 calls seen and `got` still false' means the waiter has made two failed looks and begun a third, with the slot held each time. No wall-clock length is assumed: a stalled waiter makes the main thread wait longer, not pass early. The 30 s deadline only bounds a failure, so it cannot hang.",
+      "rejected": [
+        {
+          "option": "A longer fixed sleep",
+          "why": "Still a wall-clock guess; it only moves the failure point."
+        },
+        {
+          "option": "Add a public attempt counter or signal to SlotQueue in slots.rs",
+          "why": "The `stop` closure is already a per-attempt hook, so a production change would serve one test only."
+        },
+        {
+          "option": "A shared lock or `--test-threads=1`",
+          "why": "The test already has its own tempdir state (disk.rs:1442), so there is no shared state to serialise, and serial runs would hide the cause."
+        }
+      ]
+    },
+    {
+      "choice": "Retry test: make the first attempt's send-back come from an unmet criterion in the producer's report (criterion 2 `unmet`; `report_when_sent_back` all met), not from the in-loop check run. Keep `seen.len() == 3`, the `## Sent back` assert at seen[1], and every retry-from-base assert.",
+      "reason": "The in-loop run is advisory and may be skipped (checks.rs:179-183, 432-442), so a count that needs its send-back varies with slot availability. `unmet_criteria` (send_back.rs:20-35) reads only the report, and producer.rs:687-693 always spends the one send-back on it. The count is then exactly 3 whether the in-loop check ran or not. The failed check still fails at verification (the first attempt deletes README.md), so 'a failed check retries from the base' is still what the test covers.",
+      "rejected": [
+        {
+          "option": "Make the in-loop check wait for a slot (change checks.rs or slots.rs)",
+          "why": "The advisory skip is documented design (checks.rs:411-418). Waiting would change job behavior for one test, and the exact trigger is not proven."
+        },
+        {
+          "option": "Assert `seen.len() >= 2` and drop the send-back assert",
+          "why": "It drops the send-back assertion criterion 3 requires and hides the dependence instead of removing it."
+        },
+        {
+          "option": "Index the retry's run by the second Reader call in `two_phases`",
+          "why": "More machinery than needed; with the report-driven send-back the count is exactly 3 either way."
+        }
+      ]
+    },
+    {
+      "choice": "Force the retry cause with `SlotHoldingUi` (common/mod.rs), injected as the `ui` argument of `Athena::go` (run/mod.rs:441). It wraps a `Lines`-style line list and a `Mutex<Vec<Slot>>`. On a line that starts `producer   ` and contains ` commands run` (printed at producer.rs:400-405, before `loop_check_failures` at producer.rs:527) it takes every free slot through the real `athena_core::slots::SlotQueue::try_acquire` over the fixture's slots directory. It releases them on a line that starts `producer   checks not run before the verifier` (checks.rs:401, 439), on one that starts `producer   sent back` (producer.rs:692-693), on any `verifier` or `checks` line, and on drop. The slot count is 1 because `without_drain_pipeline` strips the live table (common/mod.rs:37-49) so `max_check_slots` takes the default 1 (config.rs:165). Add `Fixture::slots_dir()` returning `StateDir::new(self.state.path().join(\"repo\")).slots_dir()`, so the layout is not copied (common/mod.rs:198; state.rs:425).",
+      "reason": "The hold covers exactly the in-loop moment and frees the slot before the verification checks, which wait with Class::Check (checks.rs:184). The producer-to-in-loop path takes no slot in this fixture: `format_stage` returns early with no Cargo.toml (producer.rs:187) and uses no slot, and `loop_replay` returns early unless the change touches reading rules (run/mod.rs:2566). The Ui calls the production `try_acquire`; the logic under test stays in production code. Exits of the hold, one per line: producer line, hold taken; in-loop skip line (checks.rs:439), released; send-back line (producer.rs:693), released; any verifier or checks line, released; test ends or panics, `Drop` releases. A producer run that prints no skip line (nothing routed) is released by the next send-back or verifier line, and the wait is bounded by `build_wait_s` (1800 s, config.rs:148) in any case.",
+      "rejected": [
+        {
+          "option": "Hold the slot from inside the fake agent script",
+          "why": "The script would have to know when to release; the Ui sees the progress lines that mark both ends."
+        },
+        {
+          "option": "Spawn real forked children to reproduce descriptor inheritance",
+          "why": "Not repeatable and not needed: holding the slot has the same effect on `try_acquire`."
+        }
+      ]
+    },
+    {
+      "choice": "Add a control test `an_in_loop_check_send_back_is_lost_when_no_slot_is_free`: the old check-based first attempt (README.md deleted, report all met) run under `SlotHoldingUi` yields exactly 2 producer runs, no `## Sent back` brief, the skip line printed, and a job that still ends rejected.",
+      "reason": "It records the cause in a test, so the advisory skip is a stated fact. It fails if the in-loop check ever becomes non-skippable, and then a person decides whether the main test still needs the report-driven send-back. It is the test that fails for the old shape when the cause is forced.",
+      "rejected": [
+        {
+          "option": "No control test",
+          "why": "Criterion 5 asks for tests that fail when the cause is forced; only the control observes the old shape under the forced cause."
+        }
+      ]
+    },
+    {
+      "choice": "Leave slots.rs and checks.rs unchanged. The report names both in `unchanged_planned_files` with the reason: no production fault was found, because the queue (slots.rs:190-218) and the in-loop run (checks.rs:179-199, 411-418) behave as documented.",
+      "reason": "The root-cause default says to fix where the fault starts; the faults are the tests' assumptions. A production edit with no fault would be a workaround, and a slot wait inside the in-loop check would change job behavior for every job.",
+      "rejected": [
+        {
+          "option": "Edit them to match the deliverables list",
+          "why": "A change with no fault to fix; the producer report can explain an unchanged listed file (outputs.rs:135-139)."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 7 is demonstrated by whole simple commands run one at a time: `cargo clippy --all-targets --locked -- -D warnings` as the demonstration command, with `cargo fmt --all --check` and `cargo test --locked` (the criterion 6 command) named as the other two. They are the argv of the change capability's three checks (athena.toml:93-109).",
+      "reason": "The verifier may run only whole simple commands, so a `&&` chain is not allowed. Clippy with `--all-targets` is the one that lints the added test code in every test binary that declares `mod common;` (26 files under crates/athena-cli/tests), where `#![allow(dead_code)]` at common/mod.rs:4 covers dead code only.",
+      "rejected": [
+        {
+          "option": "One `cargo fmt --all --check && cargo clippy ... && cargo test --locked` command",
+          "why": "A compound command is not a whole simple command the verifier may run, and one that fails does not say which check failed."
+        },
+        {
+          "option": "Read Athena's recorded check results",
+          "why": "The verifier's allowed commands do not read the records, and a recorded result is not a run on the final tree by the verifier."
+        }
+      ]
+    },
+    {
+      "choice": "Do not touch the shared retry helpers' signatures: `reject_then_ask_again` and `run_retry` (retry.rs:711, 728; 18 uses) keep their signatures and delegate to new `_with` variants that take `&dyn athena_core::Ui`; the `Lines::default()` they pass today stays.",
+      "reason": "The new tests need to pass the slot-holding Ui through the first attempt and the retry, and the 17 other uses must stay as they are.",
+      "rejected": [
+        {
+          "option": "Change the helpers to take a Ui argument",
+          "why": "It edits every caller for the sake of three tests."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "purpose": "In the test module only. Rewrite `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops` (disk.rs:1441): an `AtomicUsize` counted in the waiter's `stop` closure, a bounded `wait_until` helper, and the `!got` assertion only after at least 3 calls. Add one test with a slowed `stop` (sleeps 20 ms) and `wait_until_panics_at_its_deadline`. No production code changes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Rewrite `a_failed_check_retries_from_the_base` (retry.rs:987-1011) so the first attempt's send-back comes from an unmet criterion in the report. Add `_with` variants of `reject_then_ask_again` and `run_retry` that take a Ui. Add `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped` and the control `an_in_loop_check_send_back_is_lost_when_no_slot_is_free`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "purpose": "Add `SlotHoldingUi` (a `Ui` that records lines and holds the fixture's build slots from the producer's invocation line until the in-loop skip line, the send-back line, a verifier or checks line, or drop) and `Fixture::slots_dir()`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One [Unreleased] ### Changed entry naming both root causes with file:line, where each is fixed, why that covers the class, that slots.rs and checks.rs are unchanged, and that the working-copy marker is not rebuilt because D218 rejected it.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read disk.rs:1423-1470, slots.rs:166-218, checks.rs:170-231 and 404-527, producer.rs:387-405, 527 and 687-693, send_back.rs:20-35, retry.rs:575-733 and 987-1011, common/mod.rs:37-49, 144-218 and 324-332, lifecycle.rs:1632-1649 and run/mod.rs:1839. Do not edit slots.rs or checks.rs; the final report lists both in `unchanged_planned_files` with the reason.",
+    "Try to observe the disk flake before changing anything: run `cargo test -p athena-core disk` several times and the whole `cargo test -p athena-core` crate in parallel at least twice, and note whether `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops` ever failed and with what message. Keep the output for the report. Then, in crates/athena-cli/tests/common/mod.rs, add `Fixture::slots_dir()` (`StateDir::new(self.state.path().join(\"repo\")).slots_dir()`) and `pub struct SlotHoldingUi` with a `Mutex<Vec<String>>` of lines, a `Mutex<Vec<athena_core::slots::Slot>>` of held slots and the slots directory and slot count. In `line`: push the text; if it starts `producer   ` and contains ` commands run`, take every free slot with `SlotQueue::new(dir, count, ..).try_acquire()` in a loop; release the held slots when it starts `producer   checks not run before the verifier`, `producer   sent back`, `verifier` or `checks`. Add `Drop` that releases and a `lines()` accessor.",
+    "In crates/athena-cli/tests/retry.rs add `reject_then_ask_again_with(athena, text, ui: &dyn athena_core::Ui)` and `run_retry_with(athena, job, ui)`; make `reject_then_ask_again` and `run_retry` call them with `&Lines::default()` so their 17 other uses are unchanged.",
+    "Confirm the retry cause by forcing it before changing the test: run the unmodified body of `a_failed_check_retries_from_the_base` once under `SlotHoldingUi` (a scratch copy named `the_old_body_under_a_slot_hold`, removed or turned into the control in step 6) with `cargo test -p athena-cli --test retry`, and read the failure (`seen.len()` is 2 and no `## Sent back`). Keep that output for the report. If it does not fail this way, stop and report what was seen; do not guess a cause.",
+    "Rewrite `a_failed_check_retries_from_the_base`: the first Scenario keeps its edits (delete README.md, add greeting.txt) and `verdict_unmet(&[1])`, and sets `report` with `criteria_check` of `[criterion_check(&texts[0], \"met\"), criterion_check(&texts[1], \"unmet\")]` from `criteria_texts(&default_reading())`, and `report_when_sent_back = Some(producer_report(\"Second try.\", &[\"cargo test\"]))` (all met). Keep every assert of the original, with a comment that the send-back comes from the report and not from the advisory in-loop check (checks.rs:179-183).",
+    "In retry.rs add `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped`: the same flow through `reject_then_ask_again_with` and `run_retry_with` with one `SlotHoldingUi` for the first attempt and one for the retry, asserting the same retry-from-base facts and that the line `producer   checks not run before the verifier` was printed. Add the control `an_in_loop_check_send_back_is_lost_when_no_slot_is_free` from the old first attempt (report all met), asserting exactly 2 producer runs, no `## Sent back`, the skip line, and an ending state of `Rejected`. Remove the scratch test of step 4.",
+    "In disk.rs rewrite the body of `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops`: an `AtomicUsize` `looks` incremented in the waiter's `stop` closure (which returns `Ok(())`); `wait_until(deadline, what, || cond)` using `Instant` and a 5 ms sleep that panics with `gave up waiting for <what>` at the deadline; wait for `waiting() >= 1` and then for `looks >= 3`; assert `!got`; drop the first guard; join and assert `waited`. Keep `tempfile::tempdir()` and `with_poll(10 ms)`. Add `a_slow_waiter_is_still_seen_looking_before_the_guard_drops` (a `stop` that sleeps 20 ms and counts, the same asserts) and `#[should_panic(expected = \"gave up waiting\")] wait_until_panics_at_its_deadline` (a 50 ms deadline, a never-true condition).",
+    "Run `cargo test -p athena-core disk`, `cargo test -p athena-cli --test retry` and `cargo test --locked` (default threads) and read every `test result:` line. Run the retry binary at least three times, then the full suite twice. Then run `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings`. If a run fails, report the output; do not claim a fix.",
+    "Add one entry to CHANGELOG.md under [Unreleased] ### Changed (the style of CHANGELOG.md:12-20): job 20261223-054855-5t1g, a retry of 20261223-015442-ce9j, which retried 20261222-171836-jcxr. Name each root cause with file:line as at the base: disk.rs:1441-1470 (assertion after a fixed sleep with no sign that the waiter looked; say whether step 2 saw the old test fail) and retry.rs:987-1011 (a count that needs the advisory in-loop check, which is skipped when no slot is free: checks.rs:179-183 and 432-442). Say where each is fixed, why that covers the class, that the retry trigger is the most likely one and was forced and not observed, that slots.rs and checks.rs are unchanged because they behave as documented, and that the working-copy marker (state.rs, close.rs, land.rs, run/mod.rs, main.rs, lifecycle.rs, run/tests.rs) is not rebuilt because D218 rejected it. Add the new tests' names and the commands. Include no email-like text and make no edit to records or decisions."
+  ],
+  "risks": [
+    {
+      "risk": "The retry flake's exact trigger (a slot lock still held by a sibling test thread's forked child, which keeps an inherited copy of the descriptor until its exec) is a hypothesis from reading; it was not reproduced, because the planner cannot run tests.",
+      "mitigation": "The retry fix does not depend on which cause fires: the send-back and the count come from the producer's report, and the forced and control tests show the in-loop skip is the one varying input. The producer must keep the output of the unmodified body run under `SlotHoldingUi` (step 4), and if it does not fail that way, stop and report what was seen. If a repeated parallel run of the retry binary still fails, report the output and do not claim a fix. The CHANGELOG entry must say 'most likely cause' for the descriptor trigger and must not claim it as shown."
+    },
+    {
+      "risk": "The disk test's flake mechanism was not found by reading: the old test can pass vacuously for a delayed waiter, but nothing in slots.rs:190-218 or disk.rs:1441-1470 shows how it fails early.",
+      "mitigation": "Step 1 has the producer loop the old test under load (several runs of `cargo test -p athena-core disk` and of the whole crate) and report whether it ever failed and with which message. If no failure is seen, the CHANGELOG entry says so ('not observed') and claims only that the test now observes the waiter before asserting. The plan makes no claim past what is shown."
+    },
+    {
+      "risk": "`SlotHoldingUi` could keep the slot too long and block the verification checks, which wait with Class::Check (checks.rs:184), if no release line appears.",
+      "mitigation": "It releases on four triggers (skip line, send-back line, any verifier or checks line, drop). The path from the producer line to the in-loop check takes no slot in this fixture (producer.rs:187, run/mod.rs:2566). A mistake ends as a held job after `build_wait_s` (config.rs:148, 1800 s) and an assertion failure, not as an unbounded hang, and the producer runs the new tests to see them end in seconds."
+    },
+    {
+      "risk": "The disk test still has a wall-clock bound (the polling deadline), and a very loaded machine could reach it.",
+      "mitigation": "The deadline is 30 s and bounds a failure only: three calls at a 10 ms poll arrive in about 30 ms under normal load (an estimate), and a stalled waiter only delays the assertion, never passes it early. `wait_until_panics_at_its_deadline` shows the helper is bounded."
+    },
+    {
+      "risk": "A test-design fault cannot be shown by reverting production code, since none is changed, so criterion 5's 'fail on the base' is shown only through the control test and the producer's recorded run of the old body.",
+      "mitigation": "The demonstration says what each test fails on (fails_without) and the plan does not claim more. The verifier's allowed commands cannot restore the old body, so it relies on the control test and the producer's report."
+    },
+    {
+      "risk": "The reading lists slots.rs and checks.rs as expected deliverables and the plan leaves them unchanged, so the run could be sent back for a listed file left unchanged (producer.rs:484).",
+      "mitigation": "The producer lists both in `unchanged_planned_files` with the reason (no production fault found; behavior documented at slots.rs:185-189 and checks.rs:411-418), which the report schema allows (outputs.rs:135-139)."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "retry-test helpers and Seen indexes",
+      "dependent": "crates/athena-cli/tests/retry.rs: `two_phases` (retry.rs:617), `Seen` (retry.rs:581), `first_attempt`, `second_attempt`, `retry_reading`, `reject_then_ask_again` (retry.rs:711), `run_retry` (retry.rs:728; 18 uses together), and the other tests that index `seen[1]` and `seen[2]` (`an_unmet_behavior_criterion_retries_from_the_base` at retry.rs:970, `a_changed_base_retries_from_the_base` at retry.rs:1014)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry: every test in the binary. The helpers keep their signatures (they delegate to `_with` variants), `two_phases` and `Seen` are not edited, and only the body of `a_failed_check_retries_from_the_base` changes plus tests are added, so the other tests' indexes are unchanged.",
+      "reason": null
+    },
+    {
+      "name": "additions to common/mod.rs (`SlotHoldingUi`, `Fixture::slots_dir`)",
+      "dependent": "every crates/athena-cli/tests/*.rs that declares `mod common;` (26 files, among them retry, lifecycle, drain, detach, binary, job_plan, introspection) reads crates/athena-cli/tests/common/mod.rs",
+      "kind": "code",
+      "test": null,
+      "reason": "The additions are a new type with its `Ui` and `Drop` impls and one new method; no existing item is renamed or changed. `#![allow(dead_code)]` at common/mod.rs:4 means a test binary that does not use them compiles without a warning. `athena_core::slots` is public (lib.rs:161) and athena-cli's tests already reach `athena_core` (common/mod.rs:8-9), so no Cargo.toml change is needed."
+    },
+    {
+      "name": "the advisory in-loop check skip",
+      "dependent": "crates/athena-core/src/run/producer.rs:527 (`loop_check_failures`), crates/athena-core/src/run/checks.rs:179-183 (in-loop `try_acquire`) and checks.rs:432-442 (`settle_loop_checks`); the existing core test run/tests.rs:7303 `an_error_in_the_in_loop_run_is_a_skip_line_and_only_the_kill_switch_leaves`; tests in lifecycle.rs and drain.rs that read a send-back from a failing in-loop check",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib an_error_in_the_in_loop_run. The behavior is not changed: the plan only relies on it, and slots.rs and checks.rs are not edited, so the other tests that read an in-loop send-back are untouched.",
+      "reason": null
+    },
+    {
+      "name": "disk.rs test helper `hold_the_folder` and the build-folder tests",
+      "dependent": "crates/athena-core/src/disk.rs tests that call `hold_the_folder` (disk.rs:1424): `dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free` (disk.rs:1473) and the credit tests; crates/athena-core/src/run/tests.rs:13068 `a_stale_holder_file_naming_the_waiting_job_is_removed_before_it_queues`; `take_build_folder` (disk.rs:795) and `build_folder_queue` (disk.rs:738)",
+      "kind": "code",
+      "test": "cargo test -p athena-core disk. The helper is not edited, only the body of one test and new tests are added in the test module, and the production code of disk.rs is unchanged.",
+      "reason": null
+    },
+    {
+      "name": "SlotQueue::acquire stop-closure semantics (slots.rs:190-218), used as the signal",
+      "dependent": "crates/athena-cli/tests/slot_exec.rs:71 (`with_poll` user), crates/athena-core/src/run/tests.rs:7838 (`with_poll` user), the tests in crates/athena-core/src/slots.rs, crates/athena-cli/src/drain.rs:4960 and 5662 (queue users), and crates/athena-core/src/run/checks.rs:184 (the verification-time `acquire`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core slots and cargo test -p athena-cli --test slot_exec. slots.rs is not edited, so the queue's behavior is unchanged; the new test only counts calls of the existing `stop` closure.",
+      "reason": null
+    },
+    {
+      "name": "the fixture's `max_check_slots` value of 1, which `SlotHoldingUi` relies on",
+      "dependent": "crates/athena-core/src/run/checks.rs:510 (`SlotQueue::from_config` in the in-loop run), crates/athena-data/src/config.rs:161-173 (`PipelineConfig::default`, `max_check_slots` 1) and crates/athena-cli/tests/common/mod.rs:37-49 (`without_drain_pipeline`, which strips the live `[drain.pipeline]` table)",
+      "kind": "code",
+      "test": "The forced-cause test `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped` asserts the skip line `producer   checks not run before the verifier` was printed; if the fixture's slot count changed, the Ui would not hold every slot and that assertion would fail. config.rs:1482-1484 tests the live and default values.",
+      "reason": null
+    },
+    {
+      "name": "CHANGELOG.md [Unreleased] entry",
+      "dependent": "CHANGELOG.md entry text: xtask/tests/policy.rs boundary scan and the `[personal_data]` allow-list in athena.toml, which read every tracked file including CHANGELOG.md; the admission rule `changelog_required` (crates/athena-core/src/admission.rs:873) and the producer send-back for a missing changelog (producer.rs:474-480)",
+      "kind": "rule",
+      "test": "cargo test -p xtask --test policy. The entry names no machine or operator words and no email-like text, and keeps the one-bullet-per-change shape under [Unreleased] ### Changed (CHANGELOG.md:8-12); `changelog_required` is satisfied because the entry is added.",
+      "reason": null
+    },
+    {
+      "name": "decision text that names the retry test",
+      "dependent": "docs/decisions.md D218 (line 7099), D212 and the other entries that name `a_failed_check_retries_from_the_base` (docs/decisions.md:2809, 6745, 6787)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Decisions are read-only here. They name the test and call it unrelated or flaky; this plan changes its body but not its name or its meaning, so the statements stay true."
+    },
+    {
+      "name": "the three recorded checks on the final tree (criterion 7)",
+      "dependent": "athena.toml:93-109 and 125-135 (the change and study capabilities' fmt, clippy and test checks) and the CI workflow that runs the same argv",
+      "kind": "host_setting",
+      "test": "cargo fmt --all --check; cargo clippy --all-targets --locked -- -D warnings; cargo test --locked. The plan edits no check configuration; the checks only read the changed tests.",
+      "reason": null
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the new entry under [Unreleased] ### Changed and compare each cited location with the files.",
+      "command": "grep -n \"20261223-054855-5t1g\" CHANGELOG.md",
+      "observes": "One new bullet names job 20261223-054855-5t1g (a retry of 20261223-015442-ce9j, which retried 20261222-171836-jcxr). It names each root cause with file:line as at the base: disk.rs:1441-1470 (assertion after a fixed 100 ms sleep with no sign the waiter looked) and retry.rs:987-1011 (a count that depends on the advisory in-loop check, skipped when no slot is free: checks.rs:179-183, 432-442). It says where each is fixed (the disk test counts the waiter's own `stop` calls under a deadline; the retry test takes its send-back from the report) and why that covers the class (an assertion waits for an observed event; a count comes from the report, not from an advisory step). It says the retry trigger is the most likely one and was forced and not observed, says whether the old disk test was seen to fail, says slots.rs and checks.rs are unchanged because they behave as documented, and says the working-copy marker is not rebuilt because D218 rejected it. It lists the new test names and the commands.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff of `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops` (disk.rs:1441) and its new helper and tests.",
+      "command": "git diff -- crates/athena-core/src/disk.rs",
+      "observes": "`std::thread::sleep(Duration::from_millis(100))` before the `!got` assertion is gone. The waiter's `stop` closure increments an `AtomicUsize`; `wait_until` polls under a deadline until `waiting() >= 1` and then until the counter is at least 3; only then is `!got` asserted and `drop(first)` run. The state is still `tempfile::tempdir()` with `StateDir::new`. New tests are present: the slowed-waiter test and `wait_until_panics_at_its_deadline`. No change outside the `tests` module of disk.rs.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff of `a_failed_check_retries_from_the_base` (retry.rs:987-1011), the `_with` helper variants, the two new tests, and `SlotHoldingUi` and `Fixture::slots_dir` in common/mod.rs.",
+      "command": "git diff -- crates/athena-cli/tests/retry.rs crates/athena-cli/tests/common/mod.rs",
+      "observes": "The first attempt's report lists `criterion_check` entries (criterion 1 met, criterion 2 unmet, text from `criteria_texts`) and `report_when_sent_back` is `producer_report(.., &[\"cargo test\"])` with an empty `criteria_check` (all met). The asserts remain: `seen.len() == 3`, `seen[1].brief` contains `## Sent back`, `seen[2].files` has no `greeting.txt`, `seen[2].readme == \"# Demo\\n\"` (the base's README.md) and `seen[2].brief` has no `rejected candidate`. There is no sleep and no step whose presence depends on a free slot. The new tests `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped` and `an_in_loop_check_send_back_is_lost_when_no_slot_is_free` exist.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "List the changed files (`git status`, then `git diff --stat`) and compare them with the forbidden list.",
+      "command": "git status",
+      "observes": "Only CHANGELOG.md, crates/athena-core/src/disk.rs, crates/athena-cli/tests/retry.rs and crates/athena-cli/tests/common/mod.rs are modified. Nothing under records/ and no edit to docs/decisions.md, athena.toml, defaults.toml, any prompt file, main.rs, close.rs, land.rs, state.rs, run/mod.rs, lifecycle.rs, run/tests.rs, slots.rs or checks.rs.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "Run the retry test binary, then run `cargo test -p athena-core disk` as a second whole command and read both summaries. The forced-cause tests are in the two commands' output: in the retry binary `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped` and the control `an_in_loop_check_send_back_is_lost_when_no_slot_is_free`; in the disk filter `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops`, the slowed-waiter test and `wait_until_panics_at_its_deadline`.",
+      "command": "cargo test -p athena-cli --test retry",
+      "observes": "Retry: `a_failed_check_retries_from_the_base`, the skipped-in-loop variant and the control all pass, and the control's own asserts show the old shape under the hold (2 producer runs, no `## Sent back`, skip line printed, job rejected). Disk: the rewritten wait test passes after seeing at least 3 waiter `stop` calls with the slot held; the slowed-waiter test passes with a `stop` that sleeps 20 ms; `wait_until_panics_at_its_deadline` passes by panicking at a 50 ms deadline.",
+      "fails_without": "Retry: the control `an_in_loop_check_send_back_is_lost_when_no_slot_is_free` fails if the in-loop check stops being skippable under the hold (it would then show 3 runs and a `## Sent back` brief). `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped` fails with `seen.len() == 2` and no `## Sent back` if the first attempt's send-back is put back on the check (the old test body; plan step 4 runs it under the hold on the unmodified code and keeps that output). Disk: the rewritten test fails with the deadline panic if `acquire` stops calling `stop` before each attempt, and with 'the second job got the folder while the first held it' if `acquire` returned a held slot. It can not fail the old production code, because the production code is right and the old assertion passes vacuously for a delayed waiter; this plan does not claim more than that.",
+      "seam": "Entry points: `Athena::go(job, AcceptedBy::User, &ui)` (run/mod.rs:441; the `ui: &dyn Ui` parameter is the injection point, `Ui` at lib.rs:184) for the retry tests, and `SlotQueue::acquire(class, &stop)` (slots.rs:190; the `stop` closure is the injection point) for the disk tests, both existing. Fixtures: `Fixture::athena(script)` with its own two tempdirs (common/mod.rs:197-199, exists) and `two_phases` (retry.rs:617, exists); the disk test's own `tempfile::tempdir()` with `hold_the_folder` (disk.rs:1424, exists). The forcing double `SlotHoldingUi` and `Fixture::slots_dir()` are added by plan step 2; it calls the real `SlotQueue::try_acquire` (slots.rs:172) over the fixture's `slots_dir()`, so the in-loop skip is the production path (checks.rs:179-183, 432-442) and none of that logic is in the double. Guards: the in-loop run only happens for a non-nested, unpinned job with a non-empty change and routed checks (checks.rs:450-477), which the fixture meets (its change is README.md/greeting.txt; routed checks fmt and test, common/mod.rs:73-81). The `_with` helper variants that take the Ui are added by plan step 3."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the whole suite with the default parallel threads, then read each `test result:` line. Run it more than once (the report says how often), because the flakes were order- and load-dependent.",
+      "command": "cargo test --locked",
+      "observes": "Every test binary ends `test result: ok`, including `a_second_job_waits_for_the_build_folder_until_the_first_guard_drops` (athena-core lib) and `a_failed_check_retries_from_the_base` (athena-cli retry binary). The new tests share the process with the slot-using tests, so the parallel conditions are present.",
+      "fails_without": "The two named tests are the ones that failed only in the full parallel run. Without the fix the retry test fails whenever its in-loop check is skipped (2 runs, no send-back), and the disk test passes or fails by the wall clock. With the fix neither reads the clock or a free slot, so the run stays green; a regression of either fix shows as a red `test result: FAILED` line naming it.",
+      "seam": "Entry point: the cargo test harness over the workspace (the `test` check, athena.toml:106-109), with default threads. No new injection: each test brings its own tempdirs (`Fixture::athena`, common/mod.rs:197-199; `tempfile::tempdir()`, disk.rs:1442) and its own `SlotQueue` directories, so the harness itself is the load. The seams of criterion 5 are the same and exist after plan steps 2 and 3."
+    },
+    {
+      "criterion": 7,
+      "method": "Run the three check argv of the change capability (athena.toml:93-109) as three whole commands on the final tree: this one, `cargo fmt --all --check`, and `cargo test --locked` (the criterion 6 run). Read the exit status of each: clippy and fmt print nothing when they pass.",
+      "command": "cargo clippy --all-targets --locked -- -D warnings",
+      "observes": "Clippy with `-D warnings` over all targets exits 0, with no warning for the new test code in disk.rs, retry.rs or common/mod.rs. `cargo fmt --all --check` exits 0 with no diff. `cargo test --locked` ends every binary `test result: ok`.",
+      "fails_without": "If a new or rewritten test is not rustfmt-formatted, `cargo fmt --all --check` exits 1 with a diff. If `SlotHoldingUi`, the `_with` helpers or the disk helper carry a clippy lint (an unused import or variable, a needless borrow or clone, a lock guard held across a call), `cargo clippy --all-targets --locked -- -D warnings` exits non-zero, naming the file and line. If a new test is order-dependent or hangs, `cargo test --locked` fails. Any of the three failing means the criterion is not met.",
+      "seam": "Entry points: the three checks Athena itself runs on the final tree, `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` (the `[[capabilities.change.checks]]` of athena.toml:93-109, exists); the verifier runs the same argv directly. The fixture is the final working tree; there is no double and nothing to inject. Guards: `--all-targets` compiles every test target, including each of the 26 files under crates/athena-cli/tests that declare `mod common;`, so `SlotHoldingUi` and `Fixture::slots_dir` are linted in every one. `#![allow(dead_code)]` at common/mod.rs:4 covers an unused item only, so any other lint in the new type still fails. The seam exists."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "4a040a3aa3a80115805146edf765b4ef9fed288d4706298a3a3e69aac9ae0016"
+}

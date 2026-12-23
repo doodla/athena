@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-054855-5t1g",
+  "round": 2,
+  "at": "2026-12-23T06:10:18.005449262Z",
+  "invocation_seq": 6,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The plan does not say that the waiter's `stop` must count the call before it blocks on the flag. If the count comes after the block, the main thread waits for a call that never arrives.",
+      "evidence": "In Step 3 the main thread 'waits for 1 look' and only then sets the flag. The waiter's first `stop` call blocks on that flag inside a bounded `wait_until`. If the `AtomicUsize` is incremented after the blocking wait, both sides time out: the main thread panics at 30 s, and the waiter panics at its own limit. For the shared helper the order of count and sleep is not stated either (Step 3: 'increments an AtomicUsize and sleeps first_look_delay on call 0'). Fix: State that the `stop` closure increments the counter as its first action, before any sleep or flag wait, in both `second_job_behind_the_first` and the gated control.",
+      "location": "Decision 2(b) / Step 3 (gated control `a_guard_dropped_before_the_waiters_first_look_leaves_it_with_no_wait`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The assert that each skip line ends with `no build slot is free` relies on the error carrying no context, because `settle_loop_checks` formats it with `{error:#}`.",
+      "evidence": "checks.rs:182 creates the bare message `no build slot is free`, and checks.rs:437-439 prints `format!(\"{error:#}\")`. In run_loop_checks the error passes through `?` with no context today (checks.rs:517), so the line ends with that text. If a context layer is added later, the ending moves and the variant fails on wording rather than on behavior. Fix: Assert `contains(\"no build slot is free\")` rather than `ends_with`, or add a comment naming checks.rs:182 and 439 as the only source of the text.",
+      "location": "Decision 5 / Step 7 (skip-line asserts 'each one ending `no build slot is free`')",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Releasing the hold on any line that does not start with `producer` could free the slots before the in-loop run if a new line is ever printed between the two. The forced variant's skip-line assert would catch that, so it fails loudly rather than silently.",
+      "evidence": "Between the producer line (producer.rs:400) and `loop_check_failures` (producer.rs:527) come `format_stage` (producer.rs:461) and `loop_replay` (producer.rs:515). The plan says both return early in this fixture. Fix: No change needed. Optionally add a comment in `SlotHoldingUi` that the forced variant's skip-line assert is what guards this.",
+      "location": "Decision 4 (release on 'any line that does not start with `producer`')",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 fixes the round 1 major. The plan now names the disk test's real failure path, and I confirmed it in the code. At disk.rs:1462 the old test sleeps a fixed 100 ms, then drops the guard (1467) and asserts `waited` (1468). In slots.rs, `stop` runs before every try (line 195) and `waited` is set only after a failed try (line 207). So a waiter that is late past the sleep finds the slot free, and the last assert fails. The 20 ms test is replaced by one whose first `stop` call takes 300 ms, plus a gated control and a scratch run of the old body with that slow first call. The three round 1 minors are answered: the slot holder takes slots up to the ceiling (config.rs:91), the CHANGELOG lists the busy-slot, error and timeout outcomes (checks.rs:179-183, 432-440, 518-523), and the dependents entry is corrected. I checked these against the code: the report-driven send-back (producer.rs:465 and 545-693; the fake's `report_when_sent_back` at common/mod.rs:606-609; the same pattern at lifecycle.rs:1633-1649), the separate directories for build-folder and check slots (disk.rs:736-745, state.rs:425-434), the `Ui` trait with its single method (lib.rs:184-186), the exact text of the producer and skip lines (producer.rs:400-405, checks.rs:400-401), and the 26 test files that declare `mod common;`. Under the hold, the report-driven first attempt prints the in-loop skip line on both producer runs, so the hold is released before verification each time. The 20 s `build_wait_s` turns any mistake in the hold into a quick failure instead of a hang. The plan also leaves slots.rs and checks.rs unchanged, which the reading lists as deliverables; it records both with a reason in `unchanged_planned_files`, and since both work as documented, editing them would be a workaround, so that is sound. The remaining findings are minor: the order of the counter inside the gated control, and a skip line that could carry error context. Neither stops a criterion from being shown."
+}

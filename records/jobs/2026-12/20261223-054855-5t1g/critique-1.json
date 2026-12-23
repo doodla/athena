@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-054855-5t1g",
+  "round": 1,
+  "at": "2026-12-23T06:02:06.432036824Z",
+  "invocation_seq": 4,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The disk test's real failure path is not found, so no new disk test fails on the old test body when the cause is forced, and the CHANGELOG would name the wrong cause.",
+      "evidence": "slots.rs:193-207: `waited` becomes true only after the first try for the slot fails (line 207), and `stop` runs before every try (line 195). disk.rs:1458-1468: the main thread waits for the ticket to appear, sleeps a fixed 100 ms, drops `first`, then asserts `waiter.join().unwrap()` ('the second job waited its turn'). If the waiter thread is paused for more than 100 ms between enqueue (slots.rs:192) and its first `is_head && try_slots`, the guard is already gone. The first try succeeds and `waited` is false, so the test fails under full parallel load. The `!got` assertion cannot fail this way. The plan says 'nothing ... shows how it fails early'. Its slowed-waiter test sleeps 20 ms per stop call, under the 100 ms sleep, so it passes on the old body as well. Fix: Name the cause: a fixed 100 ms sleep that assumes the waiter has made its first try. When it has not, the guard drops first and `waited()` is false (disk.rs:1462, 1468; slots.rs:207). Replace the 20 ms test with one whose `stop` sleeps about 300 ms on its first call only. It passes with the new wait for 3 or more `stop` calls and fails on the old fixed-sleep body. Add a control, like the retry control, that runs the old shape (fixed 100 ms sleep, then drop) with that slow first call and asserts the slot was taken without a wait. Update the risk and the CHANGELOG text to match, and drop the 'passes vacuously / not observed' claim as the root cause.",
+      "location": "Plan Risks (disk flake mechanism), Decision 1, Files: disk.rs, Demonstration criterion 5 ('It can not fail the old production code')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "SlotHoldingUi only grabs as many slots as the count it is given, so it relies on the fixture's default of 1.",
+      "evidence": "SlotQueue::new(dir, slots, ..) only tries slot-0..slots-1 (slots.rs:224). The live athena.toml:216 sets max_check_slots = 2, and only without_drain_pipeline (common/mod.rs:37-49) brings the fixture down to 1. Fix: Build the helper's queue with a high count (e.g. the config ceiling) and call try_acquire until it returns None. That takes every slot file whatever the fixture's value.",
+      "location": "Decision 3 / Step 2 (SlotHoldingUi slot count)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A second trigger in the same class is not named: a timed-out in-loop check is dropped silently, so the send-back is lost with no skip line.",
+      "evidence": "checks.rs:518-523 only records a failure when `!crate::checks::timed_out(&run)`. Under load the in-loop check can hit check_timeout_s and give no failure, so the old test would see 2 producer runs. The fix covers this too, but the plan names only the slot-busy and error skips. Fix: In the CHANGELOG entry, list the in-loop step's outcomes that lose a check-based send-back (busy slot, error, timeout). The report-based send-back makes the count independent of all three.",
+      "location": "Step 9 / CHANGELOG entry ('why that covers the class')",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The entry says tests in lifecycle.rs and drain.rs read a send-back from a failing in-loop check, but none does.",
+      "evidence": "Grep for 'Sent back' in crates/athena-cli/tests finds only lifecycle.rs:1674-1698 and job_plan.rs:244, and both use an unmet criterion in the report (lifecycle.rs:1649, job_plan.rs:224-229). Fix: Correct the entry or drop it: retry.rs:987 is the only CLI test that takes its send-back from the in-loop check.",
+      "location": "Dependents: 'the advisory in-loop check skip' entry",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The retry half is sound. Read in the snapshot: the in-loop check gives up when no slot is free (checks.rs:179-183), turns any error into a skip line (checks.rs:432-442) and drops a timed-out run as a failure (checks.rs:519). Any of these removes the send-back. Making the send-back come from an unmet criterion in the report fixes the count at 3 (producer.rs:465, 545-693; common/mod.rs:599-609). SlotHoldingUi's trigger lines exist and come in the right order (producer.rs:400 before 527; checks.rs:401; producer.rs:693). The in-loop check runs on every producer run, so the hold is released each time. The build-folder queue has its own directory (state.rs:432). Other send-back tests (lifecycle.rs:1674, job_plan.rs:244) take the send-back from the report, so no other test shares this cause. The disk half has the wrong cause. The old test fails when the waiter thread is paused for more than the fixed 100 ms between queueing and its first try for the slot. The guard is then dropped first, the first try succeeds, `waited()` is false and the join assertion \"the second job waited its turn\" fails (slots.rs:190-207, disk.rs:1462-1468). The plan's fix covers this, but its forced-cause test (a 20 ms stop) is shorter than the 100 ms sleep. It cannot fail the old body, so criterion 5 goes unshown for disk and the CHANGELOG would name the wrong cause. Revise the disk part; the rest can stay."
+}
