@@ -1090,9 +1090,10 @@ impl Athena {
         Ok((request, redactor))
     }
 
-    /// `athena priority <job> <level>`: appends a priority record for a queued request. The request record
-    /// is not touched; plan and status prefer the latest priority record over the request's words. The level
-    /// is checked and the job must be queued before anything is committed.
+    /// `athena priority <job> <level>`: appends a priority record for an open request: queued, read
+    /// (proposed) or interrupted (dispatched). The request record is not touched; plan and status prefer
+    /// the latest priority record over the request's words. The level is checked, and the job must be open
+    /// and not running (as for [`Athena::set_hold`]), before anything is committed.
     pub fn set_priority(&self, job_ref: &str, level: &str) -> Result<(JobId, Priority)> {
         let Some(priority) = Priority::parse(level) else {
             bail!(
@@ -1104,11 +1105,17 @@ impl Athena {
         let records = crate::store::Records::load(&self.git, &head)?;
         let job_id = records.resolve(job_ref)?;
         let job = records.jobs.get(job_id.as_str()).expect("resolved");
-        if job.state() != JobState::Queued {
+        if !matches!(
+            job.state(),
+            JobState::Queued | JobState::Proposed | JobState::Dispatched
+        ) {
             bail!(
-                "job {job_id} is {}; only a queued request can be given a priority",
+                "job {job_id} is {}; only an open request can be given a priority",
                 job.state().name()
             );
+        }
+        if self.running(job_id.as_str()) {
+            bail!("job {job_id} is running now; it can be given a priority once it stops");
         }
         let n = job.priorities.iter().map(|p| p.n).max().unwrap_or(0) + 1;
         self.commit_records(
@@ -1120,7 +1127,7 @@ impl Athena {
             }))],
             &message(
                 &format!("Set priority {}: {job_id}", priority.as_str()),
-                "A priority record for a queued request. The request is unchanged; plan and status use the latest priority record.",
+                "A priority record for an open request. The request is unchanged; plan and status use the latest priority record.",
                 &[("Athena-Job", job_id.as_str().to_string())],
             ),
         )?;
