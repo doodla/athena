@@ -7225,3 +7225,51 @@ should replace those estimates with its figures.
   `cargo test -p athena-agent login_status`, `cargo test -p athena-core login_` and
   `cargo test -p athena-cli --lib login_`. Not measured: how often a stored login lacks a refresh token, and the
   effect on drains.
+
+## D221 · A priority record is accepted for any open request that is not running: queued, read or interrupted
+
+- **Status:** Accepted and built. Amends D122. Files: `crates/athena-core/src/reading.rs` (`set_priority`),
+  `crates/athena-cli/src/main.rs`, `crates/athena-data/src/records.rs`, `crates/athena-core/src/hestia.rs`,
+  `crates/athena-cli/src/drain.rs` (a comment), `docs/records.md`, `CHANGELOG.md` and
+  `crates/athena-cli/tests/drain.rs`.
+- **Case:** Job 20261222-194513-16t4 asked that `athena priority` move a request that was already read ahead of
+  older high requests. Five design requests had been read and were each behind 72 older high ones. The command
+  refused them: it took a priority record for a queued request only. This entry comes from the retry, job
+  20261223-074351-4dzw.
+- **Root cause:** D122 limited the record to a queued request and, in its alternative (f), rejected allowing it on
+  any open job because "a read job is already planned and may be running, so only the queue is reordered". That
+  reason does not hold. Plan and drain rebuild the order from the records on every pass (`Plan::build_improving`
+  with `RealSteps::person_set` in `crates/athena-cli/src/drain.rs`), the drain queue lists read requests
+  (`crates/athena-core/src/steward.rs`), and `JobRecords::priority()` already reads the latest priority record of a
+  job in any state. A running job is separately protected by the registry check. Only the guard in `set_priority`
+  and the text that repeated it kept a read request from being moved.
+- **Decision:** `Athena::set_priority` accepts a job that is queued, read (proposed) or interrupted (dispatched).
+  It refuses a declined, blocked or closed job, landed included, naming its state. It then cleans the process
+  registry (`registry().reap()`, as `status`, `close`, `ask`, `retry` and drain do) and refuses a job that
+  `Athena::running` still reports, with "running now". The reap makes an interrupted job whose process died count as
+  not running. Nothing is committed on a refusal. The tier caps and the order within a tier (rung, then age) are
+  unchanged, and a job given a priority by a person is never demoted. The help text of `athena priority`, the
+  doc comment of the priority record, `docs/records.md` and the Hestia message now say "open request".
+- **Limits:** A record on a read request takes effect on the next plan or drain pass. A read request whose stored
+  reading fails the text checks stays out of the queue until `athena go`, whatever its priority. The Hestia
+  backfill still reprioritises only queued requests. `athena hold` has the same registry gap as `set_priority`
+  had and is left as it is. A job between two agent calls holds the job lock but has no registry entry, so it is
+  accepted, as `athena hold` accepts it; the record changes no state.
+- **Alternatives:** Accept any state: rejected, a closed or landed job is never worked, so a record would have no
+  effect. Check `running` without a reap: rejected, a job interrupted by a container reclaim keeps a dead entry
+  and would be refused as running when nothing runs. Also refuse a job that holds the job lock: rejected, `hold`
+  checks the registry only and two guards would make the two commands disagree. A second command for read
+  requests: rejected, it doubles the surface while the record already works in any state. Edit D122: rejected,
+  the log is append-only.
+- **Tradeoff:** `set_priority` may stop an orphaned process group and wait for it, which `status` and `close` already
+  do. A Hestia backfill step on a queued job that a live reader is working on now fails with "running now"; the
+  backfill runs again at each drain start and sweep.
+- **Reversal cost:** Restore the queued-only guard in `set_priority`, the reworded texts, the tests and the
+  changelog bullet, and drop this entry and its link. Adds no refusal; it refuses fewer requests than before. The
+  effect is not measured.
+- **Provenance:** Request 20261223-074351-4dzw, a retry of 20261222-194513-16t4, whose candidate was rejected for
+  appending no decision about D122 and for a plan test with no older high requests. Rule: a priority record is set
+  on an open request that is not running. D122 is the entry whose queued-only sentence and alternative (f) this
+  entry changes. Read: `reading.rs`, `status.rs`, `store.rs`, `drain.rs`, `plan.rs`, `steward.rs`, `hestia.rs`,
+  `docs/records.md`. Ran: `cargo test -p athena-cli --test drain`, `cargo test -p athena-core --lib a_priority`,
+  `cargo test -p athena-cli --test backtest`. Not measured: the effect on plan order for real requests.

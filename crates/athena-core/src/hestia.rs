@@ -2981,9 +2981,8 @@ impl Athena {
                 self.set_priority(job.as_str(), to)?;
                 line.action = BackfillAction::Reprioritised;
                 line.job = Some(job.as_str().to_string());
-                line.reason = format!(
-                    "queued request {job} already covers the cause; its priority is now {to}"
-                );
+                line.reason =
+                    format!("request {job} already covers the cause; its priority is now {to}");
             }
         }
         Ok(line)
