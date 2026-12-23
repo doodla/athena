@@ -1581,6 +1581,24 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_build_folder_frees_the_slot_while_a_copy_lives() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let job = id(1);
+        let folder = hold_the_folder(&state, &job);
+        // A child forked by another thread holds a copy of the slot's descriptor until it execs.
+        let copy = crate::slots::tests::inherited_copy(&folder._slot);
+        drop(folder);
+        assert!(!state.job_dir(&job).join("target").exists());
+        assert!(!state.build_folder_holder_file().exists());
+        assert!(
+            build_folder_queue(&state).try_acquire().unwrap().is_some(),
+            "the build-folder slot still reads as held after the drop, because a copy lives"
+        );
+        drop(copy);
+    }
+
+    #[test]
     fn the_credit_counts_only_the_slot_holder() {
         let temp = tempfile::tempdir().unwrap();
         let state = StateDir::new(temp.path().to_path_buf());

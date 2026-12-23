@@ -1,0 +1,55 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-032154-ewhm",
+  "round": 1,
+  "at": "2026-12-23T09:14:10.94812654Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Athena's fails-without run cannot compile the new tests, so criterion 4 is never shown failing for the cause.",
+      "evidence": "run/checks.rs:923-924 says the reverted copy puts changed non-test files back to their base versions and keeps the tests. verify.rs:1091 `revert_keeping_tests` keeps only the ranges from `test_module_ranges` (code_health.rs:177-198), which are only top-level `#[cfg(test)] mod` items. `#[cfg(test)] pub(crate) fn inherited_copy` inside `impl Slot` / `impl Lock`, and the new production fn `probe_shared`, are outside those ranges, so the revert removes them. The kept tests in slots::tests, state::tests and disk::tests still call them, so `cargo test -p athena-core --lib released` fails to build the crate. That is a failure, but not 'for the cause' as criterion 4 requires. The disk.rs call to `slot.inherited_copy()` breaks the build of every athena-core lib test, not just its own. Fix: Keep every helper the new tests use inside the `#[cfg(test)] mod tests` blocks. In slots::tests and state::tests, clone the private field directly (`slot._file.try_clone()` / `lock._file.try_clone()`; a child module can read its parent's private fields). For disk.rs, add a `pub(crate) fn inherited_copy(slot: &Slot) -> File` inside slots.rs's test module (make that module `pub(crate)` if needed) and call it from disk::tests. For the shared-probe case, either test it through `job_lock_held` with no new production helper, or drop it from the fails-without set and say it is shown only on the fixed tree. Then confirm that the reverted copy compiles and that the tests fail on the 'lock still held' assert.",
+      "location": "Plan step 2, step 3 and step 4, and the criterion 4 demonstration (Test seam: test-only `inherited_copy` accessors, `probe_shared`)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The list leaves out the readers of the repository lock, which is the same `Lock` type and also gets the new `Drop`.",
+      "evidence": "state.rs:157-161 `lock_repository` returns `Lock`. Its callers are commits.rs:261, land.rs:536 and :593, run/mod.rs:433, run/close.rs:280 and :580, gh/landing.rs:804, steward.rs:62 and manage.rs:410, and the tests at run/tests.rs:9475 and :9501. The dependents entry names only the `try_lock_job` sites. It also leaves out status.rs:2344 (a test that holds a job lock) and main.rs:1061 (a `job_lock_held` reader, named only in Decision 1). The plan also cites scope_guard.rs:1222 and :1310 as `job_lock_held` users, but those lines call `worked_on`, which reaches it only indirectly. Fix: Add a dependents entry for the repository lock that names these call sites, with a test that covers them (for example the run/tests.rs:9475/9501 tests, by name, plus `cargo test -p athena-core --lib`). Add main.rs:1061 and status.rs:2344 to the existing entries, and correct the scope_guard citation to 'through `worked_on`'.",
+      "location": "Dependents: the 'state::Lock release (`Drop for Lock` unlocks)' entry",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The filter runs only three of the five tests the demonstration says will fail.",
+      "evidence": "`a_shared_probe_leaves_no_lock_behind_while_a_copy_lives` and `dropping_the_build_folder_frees_the_slot_while_a_copy_of_its_slot_file_lives` do not contain 'released', but the Observes text says 'the five core tests fail'. Fix: Use a shared name fragment (for example `while_a_copy`) for all five tests, or list several filters, so that the fails-without run covers each test it claims.",
+      "location": "Criterion 4 demonstration, Run: `cargo test -p athena-core --lib released`",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The producer brief is rendered for every job, but the new sentence names a test helper that exists only in this repository's cli tests.",
+      "evidence": "`shared_state_tests_section` (briefs.rs:864) is generic: it already talks of `cargo test -p <crate>` and names no repository-specific helper. `Fixture` is in crates/athena-cli/tests/common/mod.rs. Fix: State the general fact: a flock is held by the open file description, so release it explicitly with `unlock` and do not rely on close. Then give the helper only as an example ('in this repository, `Fixture::slot_queue`'), or leave the helper out of the brief.",
+      "location": "Plan step 6 (brief text naming `Fixture::slot_queue`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The fixed-path grep leaves out changed test code in disk.rs, slots.rs and state.rs.",
+      "evidence": "The Run greps only retry.rs and common/mod.rs, but criterion 2 says 'no test in the changed files', and the plan also adds tests in disk.rs, slots.rs and state.rs. Also, `git diff ... && grep` exits 1 when the grep finds nothing, which is the passing case. Fix: Grep every changed file, and write the command so that 'no match' reads as success, for example `! grep -n ...`.",
+      "location": "Criterion 2 demonstration (grep)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan does not say how many runs or how much load the stress measurement uses, so criterion 1's 'found by a stress run' may end as 'not observed'.",
+      "evidence": "The plan runs the churn retry test 'about ten times' and expects it to fail on the base 'with high probability'. That is not measured, and the fork-to-exec window is microseconds. The base CHANGELOG entry for 5t1g already says this mechanism was 'forced, not observed'. Fix: Make the measurement a fixed, larger loop that exercises the window directly: take and drop a slot N thousand times under `ForkChurn`, and record failures out of N on the base and on the fix. Report those counts in the changelog.",
+      "location": "Step 1 and Risks (measurement of the root cause for criterion 1)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The diagnosis holds up against the code, and so does the fix. Only slots.rs (try_slots, enqueue, live_tickets) and state.rs (lock_repository, try_lock_job, job_lock_held) take flocks. No code passes a lock to a child on purpose: the only try_clone calls are for stdout and stderr, and the only pre_exec is in procs.rs. So an explicit File::unlock in the guards' Drop impls is a sound fix at the origin, it covers all three instances in the failure class, and BuildFolder still drops in the right order. The reading is not misread.\n\nThe plan has one defect that leaves criterion 4 unshown. Athena's fails-without run (`revert_keeping_tests`, verify.rs:1091, which uses `test_module_ranges` in code_health.rs:177) keeps only the top-level `#[cfg(test)] mod` blocks of a changed source file. It puts everything else back to the base version. The new `#[cfg(test)]` accessors `Slot::inherited_copy` and `Lock::inherited_copy`, and the new `probe_shared`, sit in production impls, so the revert removes them. The kept tests then fail to compile, so the run never shows a test failing for the cause. That includes the disk.rs test, which breaks the whole athena-core lib test target.\n\nThe dependents list also leaves out the `lock_repository` callers, which share `Lock` and so also get the new `Drop`. The Run filter `released` matches only three of the five named tests. The other findings are minor."
+}

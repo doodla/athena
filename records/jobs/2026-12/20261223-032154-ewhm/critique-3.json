@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-032154-ewhm",
+  "round": 3,
+  "at": "2026-12-23T09:29:24.860019754Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The fork-churn helpers affect every test in the same test binary, not only the test that starts them. The risks do not name this effect on other tests.",
+      "evidence": "`fork_churn` (in the athena-core lib binary) and `ForkChurn` (in the retry binary) fork the whole test process in a loop. Every other test running at that time gets its descriptors copied, not only the test that started the churn. The repository already guards one such effect: a write handle copied into a forked child causes `ETXTBSY` (athena-agent/src/procs.rs:99-107, `athena_testkit::write_executable`). Athena's own flocks are safe after the fix. But any test that writes a file and executes it without `write_executable` would fail more often while churn runs. That is the cross-test interference this job is meant to end. The plan cites `procs.rs:103-107` without its crate; the file is crates/athena-agent/src/procs.rs. Fix: Add a risk line that churn affects the other tests in the binary, and keep the churn short: bounded N, and stopped as soon as the loop ends. In step 5, run the whole `cargo test -p athena-core` and `cargo test -p athena-cli --test retry` several times on the fixed tree and report any new failure. Correct the procs.rs citation to crates/athena-agent/src/procs.rs.",
+      "location": "Decision 4, Decision 8; Risks ('The permanent tests could be slow or flaky')",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The brief says a released lock can look held 'for a few milliseconds'. The plan's own reasoning says the window is microseconds, up to the fork-to-exec time.",
+      "evidence": "Decision 4 calls the window 'microseconds'. The brief text says 'a few milliseconds'. Fix: Use one description in both places, for example 'until the child execs, usually microseconds'. Or drop the duration from the brief.",
+      "location": "Decision 5 (brief text)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "`inherited_copy` creates the shared state on purpose, to reproduce it. It is not an isolation helper, so the criterion 2 reading rests on `Fixture::slot_queue` and the production unlock.",
+      "evidence": "Criterion 2 asks for a helper that 'gives each test its own state directory and slot directory, or closes the inherited lock descriptor on spawn', used by the retry.rs and disk.rs tests. In the plan, the disk.rs test uses `inherited_copy`, which duplicates the descriptor to reproduce the copy a forked child holds. Fix: In the criterion 2 Observes text, state that the disk.rs test is isolated by its own tempdir `StateDir`, and that `inherited_copy` reproduces the copied descriptor rather than isolating state. That way the verifier does not read the helper as the isolation itself.",
+      "location": "Criterion 2 demonstration",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 resolves the one round-2 major. Decision 8 now has the retry churn test assert only that no skip line ends in `no build slot is free`, plus 200 free takes. The Files entry, the steps, criterion 5 and the risks all say the same. The three round-2 minors are also answered: briefs.rs is added to the grep and its `/tmp/ev` labels are replaced, the CHANGELOG has a title and four bullets everywhere, and the Approach sentence about disk.rs is corrected. I checked the approach against the snapshot. The only flock sites are the six the plan names (slots.rs:232, 263, 290; state.rs:159, 166, 186), and there is no other flock or fcntl call in crates/. `Slot` and `Lock` have no Drop today (slots.rs:72-79, state.rs:78-82), and `Ticket::drop` only removes the file (slots.rs:107-111). `job_lock_held` leaves a shared lock on the descriptor until close (state.rs:185-188). No code hands a lock descriptor to a child: `spawn_job_worker`, main.rs:1055-1081, does not, so an unlock in Drop cannot release a lock a child is meant to keep. The in-loop path takes and drops a slot once per routed check, one after another (checks.rs:516-517 with :179-183). The fixture routes two checks (common/mod.rs:73-80), so the fork window between them is real, and the new retry test exercises it. `test_module_ranges` (code_health.rs:177-198) starts each range at the first attribute and ignores visibility, so `#[cfg(test)] pub(crate) mod tests` is kept by the revert. `BuildFolder._slot` (disk.rs:756) is readable from disk::tests. So the fails-without layout holds. An explicit `unlock` fixes the origin of the window, not one test, and it is not a crude heuristic. I found only minor and nit issues."
+}

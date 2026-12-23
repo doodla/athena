@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-032154-ewhm",
+  "round": 2,
+  "at": "2026-12-23T09:23:27.245261883Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The new retry churn test asserts 3 producer runs and a `sent back` line. The in-loop check can be skipped for reasons other than a busy slot, so this test can itself become an order-dependent flake. The Risk section says the opposite.",
+      "evidence": "`settle_loop_checks` (run/checks.rs:432-440) turns any error from the in-loop run into a skip line. Timed-out runs are dropped (checks.rs:519). The disk gate can also return early (checks.rs:173-177). On any of these the first attempt is not sent back, and the run count is 2, not 3. This in-loop-only shape (retry.rs:1072-1082) is exactly the one whose count-2 failure was never explained. ff4e46d37 moved a_failed_check_retries_from_the_base off this shape instead of explaining it (retry.rs:1004-1007). Risk 1 of the plan admits the base may show no failure, so the descriptor copy is not shown to be the only cause of count 2. Yet the Risk mitigation says 'The retry churn test asserts only the busy-slot skip line, so a timeout or other skip does not fail it'. The Files entry and Criterion 5 say it asserts 3 runs and a `producer   sent back` line. These cannot both be true. If another skip cause exists, the plan adds a permanent flaky test to the suite, which is the class this job is meant to end, and puts criteria 5 and 6 at risk. Fix: Choose one assertion and state it the same way everywhere. Option (a): assert only that no `producer   checks not run before the verifier` line ends in `no build slot is free`, and that `fx.slot_queue()` takes 200 times in a row afterwards. Print every skip line in the failure message. Option (b): keep the 3-run assertion only after step 3 has measured the retry binary under churn on the fixed tree and seen no non-slot skip. Make the test assert that the skip lines are empty, so that a different cause shows up as a named failure rather than as count 2. Then update the Risk text to match.",
+      "location": "Files: crates/athena-cli/tests/retry.rs (`an_in_loop_check_send_back_survives_fork_churn_and_leaves_no_slot_held`); Criterion 5 demonstration; Risk 'The permanent churn tests could be slow or flaky'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 2 grep still leaves out briefs.rs, a changed file with a test, and that test contains a fixed `/tmp` path.",
+      "evidence": "Criterion 2 says 'no test in the changed files' uses a fixed machine-wide path. briefs.rs is changed and its tests are extended. briefs.rs:4922 (in the test the plan extends) and :4891 both call `producer_brief_with_evidence(.., Some(\"/tmp/ev\"))`. The grep lists only the five other Rust files, so round 1's finding 5 is only partly answered. Fix: Add briefs.rs to the grep. Either state that `/tmp/ev` is an unused label string rather than a path the test opens, and exclude that line with a reason, or change the extended test to take its path from a tempdir.",
+      "location": "Criterion 2 demonstration, Run; Step 7",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The CHANGELOG bullet budget does not match the list of contents.",
+      "evidence": "Step 8 allows 'at most four short bullets' and then lists five topics: root cause with counts, fix at the origin, the brief change, the new tests and their commands, and 0% newly refused. The Files entry lists a different five. Criterion 7 asks for a short entry. Fix: Merge topics to fit four bullets. For example, put the brief change and the new tests in one bullet, and put 0% newly refused and 'run/checks.rs and run/tests.rs unchanged' in the fix bullet. Use the same list in Step 8, Files and the Criterion 1 demonstration.",
+      "location": "Step 8; Files: CHANGELOG.md; Criterion 1 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The Approach says the base already 'polled in disk.rs', but the disk.rs drop test the plan targets has no poll.",
+      "evidence": "disk.rs:1580 asserts `build_folder_queue(&state).try_acquire().unwrap().is_some()` straight after `drop(folder)`, with no poll. The ff4e46d37 change to disk.rs (HISTORY.txt:4-8) was to the slot-wait test (`wait_until`, disk.rs:1442), not this one. The plan's own Decision 1 relies on line 1580 having no poll. Fix: Correct the sentence: the base polled in the disk.rs slot-wait test, and the build-folder drop test at disk.rs:1565-1581 still has the window this change closes. The CHANGELOG entry should not repeat the wrong claim.",
+      "location": "Approach, first sentence",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the snapshot by reading the code. All findings from round 1 are resolved. (1) The revert keeps every top-level `#[cfg(test)] mod`, whatever its visibility. It appends the candidate's test modules to the base text (verify.rs:1091-1135, code_health.rs:177-198). So `#[cfg(test)] pub(crate) mod tests` in slots.rs, with `inherited_copy` and `fork_churn` inside it, survives the revert. The tests touch only items the base already has: `Slot::_file` (slots.rs:75), `Lock::_file` (state.rs:81), `BuildFolder::_slot` (disk.rs:756) and the private `enqueue` (slots.rs:246). Each of the five `while_a_copy` tests should fail on the base at its free-lock assert, which is the cause. (2) The repository-lock and job-lock callers are now listed. (3) There is one shared name fragment. (4) The brief now states the general fact first. (6) A fixed loop of 3000 takes replaces the ad-hoc runs. The lock sites match the plan: the six flock sites it names are the only `File` locks in crates/ (grep). The design is sound: releasing with an explicit `unlock` at the guard drops the lock for every duplicated or forked copy of the descriptor, which fixes the problem where it starts, not in one test. One new problem is major. The new retry churn test brings back the exact in-loop-only shape that flaked with a count of 2. It asserts 3 producer runs and a \"sent back\" line. But the in-loop check turns any error into a skip and drops timed-out runs. The plan's own Risk section says the test asserts only the busy-slot skip line, which contradicts this. Fixing that test, plus three small consistency fixes, would make the plan acceptable."
+}

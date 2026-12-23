@@ -872,7 +872,14 @@ fn shared_state_tests_section() -> String {
      cargo runs it and not with `--test-threads=1`, in the foreground or as a tracked run, and read the output. \
      Report a criterion that a test shows as met only from output you have seen; a test that fails in that run is \
      not met, even if it passes alone. A criterion that only Athena's recorded checks can show stays left to them, \
-     as the `criteria_check` section says.\n"
+     as the `criteria_check` section says.\n\n\
+     A new test must not share a lock file, a slot directory, an environment variable or a working-copy marker \
+     with another test: give it its own temporary directory (in this repository `Fixture` in the cli tests gives \
+     each test its own state and slot directories, and `Fixture::slot_queue` a queue over them). A lock taken \
+     with `flock` belongs to the open file description, not to the handle you close: a child that another test \
+     thread forks holds a copy of every open descriptor until it execs, so a lock you released can look held for \
+     a few milliseconds. Release a lock you add with an explicit unlock (`File::unlock` in Rust), and probe right \
+     after a release only through such a guard or a bounded poll.\n"
         .to_string()
 }
 
@@ -4888,7 +4895,8 @@ mod tests {
         let mut retry = producer_inputs(None);
         retry.retry_from = Some(seed());
         let retried = producer_brief(&retry);
-        let with_evidence = producer_brief_with_evidence(&producer_inputs(None), Some("/tmp/ev"));
+        let with_evidence =
+            producer_brief_with_evidence(&producer_inputs(None), Some("evidence-snapshot"));
         for brief in [plain, retried, with_evidence] {
             let at = brief
                 .find("## Run the existing tests that read what you change")
@@ -4919,7 +4927,8 @@ mod tests {
         let mut retry = producer_inputs(None);
         retry.retry_from = Some(seed());
         let retried = producer_brief(&retry);
-        let with_evidence = producer_brief_with_evidence(&producer_inputs(None), Some("/tmp/ev"));
+        let with_evidence =
+            producer_brief_with_evidence(&producer_inputs(None), Some("evidence-snapshot"));
         for brief in [plain, retried, with_evidence] {
             let at = brief
                 .find("## Tests that touch shared process or machine state")
@@ -4939,6 +4948,10 @@ mod tests {
                 "in parallel",
                 "read the output",
                 "criteria_check",
+                "must not share",
+                "open file description",
+                "File::unlock",
+                "Fixture::slot_queue",
             ] {
                 assert!(
                     section.contains(text),

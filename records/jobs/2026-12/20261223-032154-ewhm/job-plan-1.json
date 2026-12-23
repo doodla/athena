@@ -1,0 +1,283 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261223-032154-ewhm",
+  "round": 1,
+  "at": "2026-12-23T09:11:18.870941828Z",
+  "invocation_seq": 2,
+  "approach": "Root cause, read in the code and not yet measured under load: Athena's advisory file locks (`flock` through `File::lock`, `try_lock`, `try_lock_shared`) are released only by closing the descriptor. A lock belongs to the open file description, and a child that another test thread forks keeps a copy of every open descriptor until it execs (the close-on-exec flag acts only at exec). So in one multi-threaded test process, whose descriptor table every test shares, a lock a test has just released can look held for milliseconds. The code already knows this. `slots.rs:455-467` (`take_soon`) and `tests/slot_exec.rs:126` poll for it, and the base CHANGELOG entry of job 5t1g says an inherited descriptor is the most likely trigger of the busy slot, forced and not observed. Each past fix worked around one instance: a poll, a sleep, a changed assert. Fix at the origin, with a small change. (1) Release each lock explicitly with `File::unlock()` (std, stable; the code already uses `try_lock`; `rust-version` is 1.97 at Cargo.toml:22). It drops the lock for the whole open file description, whatever copies exist. Apply it in `Drop for Slot` (new), `Drop for Ticket`, `Drop for state::Lock` (new), and after the shared probes in `job_lock_held` (`state.rs:178-188`) and `live_tickets` (`slots.rs:290`). A shared probe that lingers in a forking child also blocks the next exclusive `try_lock_job`. `BuildFolder` stays correct: its `Drop` body removes the target and holder file first, then its `_slot` field drops and unlocks. (2) Tests. Core tests make the same state a forked child makes, deterministically and with no unsafe code: a test-only `Slot::inherited_copy` and `Lock::inherited_copy` return `File::try_clone()` (dup(2)), the same open file description. The test drops the holder and asserts the lock is free. They fail on the base and pass with the fix. In cli tests, `common/mod.rs` gets `Fixture::slot_queue` (a queue over the fixture's own slots directory, short poll) and `ForkChurn` (threads that spawn short children while a test runs). A new retry test runs the failed-check retry under churn and asserts a slot is free at once and the in-loop check is not skipped. (3) Brief: extend the existing `shared_state_tests_section` (`briefs.rs:864`) with the flock-release fact and the per-test helper. Do not add a second section. The existing section already tells producers to isolate state, and the failures continued, so the missing fact is this mechanism. No refusal rule, gate or check is added, so no refused-readings share applies. (4) A short CHANGELOG entry names the root cause. Step 1 measures first and the entry says only what was observed. `run/checks.rs` and `run/tests.rs` are not changed: the in-loop `try_acquire` at `checks.rs:179-183` behaves as documented and is fixed by the release.",
+  "decisions": [
+    {
+      "choice": "Release every Athena file lock with an explicit `File::unlock()` in the guard's `Drop` (Slot, Ticket, Lock), and unlock after the shared probes in `job_lock_held` and `live_tickets`.",
+      "reason": "A flock is held by the open file description. A copy of the descriptor in a child between fork and exec keeps the lock after the owner closes its handle. `unlock` releases it for every copy, so a released lock is free at once in all tests and in a real drain. This is the origin shared by the zryy finding, the disk.rs drop test, and the `take_soon` workarounds. No production code wants a child to keep a lock after exec: files are opened close-on-exec by std, and a worker takes its own job lock (main.rs:1061 only probes).",
+      "rejected": [
+        {
+          "option": "Poll in each test for the lock to free, as `take_soon` does",
+          "why": "It works around one instance, and every new test that probes right after a release must remember it. It leaves production code with the same window: the in-loop check skips on a busy slot at `checks.rs:179-183`."
+        },
+        {
+          "option": "Serialize tests with a global mutex or `--test-threads=1`",
+          "why": "It hides the window in tests only, slows the suite, and is not available to the production drain. The checks run `cargo test --locked` as it is."
+        },
+        {
+          "option": "Set close-on-exec or avoid inheriting the descriptor",
+          "why": "std already opens files close-on-exec. The copy exists between fork and exec, before the flag acts, and Athena does not control how other threads spawn."
+        },
+        {
+          "option": "A refusal rule or check that runs added tests shuffled and repeated",
+          "why": "The request prefers information over refusal, and giving the missing fact plus an origin fix prevents the failure, so a rule is not allowed. No new rule means no refused-readings share to state."
+        }
+      ]
+    },
+    {
+      "choice": "Model the forked child's copy deterministically with `File::try_clone()` behind test-only `inherited_copy` helpers, and add a cli-level `ForkChurn` stress helper.",
+      "reason": "A dup(2) shares the open file description, which is exactly the state a forked child holds. The test fails on the base every time and needs no `unsafe` (`unsafe_code = \"deny\"`, Cargo.toml:59). `ForkChurn` gives the retry test the real window, for the stress measurement and the regression check. Its failure on the base is probable and not certain, so the fails-without proof is the dup tests.",
+      "rejected": [
+        {
+          "option": "A `pre_exec` hook that sleeps in the child",
+          "why": "It needs `unsafe` (allowed only locally with `#[allow(unsafe_code)]`, as in procs.rs:38), and the child's timing is not deterministic."
+        },
+        {
+          "option": "Only per-test state directories",
+          "why": "`Fixture` already gives each test its own state and slots directory (`common/mod.rs:149-198`). The shared thing is the process's descriptor table, which a directory cannot isolate."
+        }
+      ]
+    },
+    {
+      "choice": "Change the existing producer-brief section and its test, not a new section.",
+      "reason": "`shared_state_tests_section` exists (briefs.rs:864) and is asserted by `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` (briefs.rs:4917). It already says to isolate state, and the failure class continued, so the added fact is the release mechanism and the helper: `unlock` for a lock a producer adds, and `Fixture::slot_queue` for a probe. One section keeps the brief short and avoids two statements of one rule.",
+      "rejected": [
+        {
+          "option": "A new brief section",
+          "why": "It duplicates the existing one and has to be kept in step with it."
+        },
+        {
+          "option": "A change to the producer prompt file",
+          "why": "Prompt files are out of scope, and the producer prompt has 157 tokens of room."
+        }
+      ]
+    },
+    {
+      "choice": "No stage or core flow is added; each lock's exits are unchanged except that release is immediate. Exits: success (guard dropped, lock freed at once; slots.rs Drop, checked by the new slots test), fail (open or lock error; unchanged, no guard), error (unlock error ignored with `let _`, the close still frees it as before), hold (a busy lock returns None or waits as before; `SlotWait` at slots.rs:210), interrupt (process death frees it as before).",
+      "reason": "The plan changes only when a held lock becomes free after its guard drops. The readers of that state are the queue's `try_slots` and `live_tickets`, and `state.rs` `try_lock_job` and `job_lock_held`. They see a lock that frees sooner, never later.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/slots.rs",
+      "action": "modify",
+      "purpose": "Add `Drop for Slot` that calls `File::unlock`, unlock in `Ticket::drop` and after the shared probe in `live_tickets`, update the module doc, add the test-only `Slot::inherited_copy`, and add the tickets and slot release tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "purpose": "Add `Drop for Lock` that unlocks, unlock after the shared probe in `job_lock_held` (via a small `probe_shared` helper), the test-only `Lock::inherited_copy`, and the job-lock and probe tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "purpose": "Test module only: `hold_the_folder` returns a copy of the slot descriptor through a variant; add `dropping_the_build_folder_frees_the_slot_while_a_copy_of_its_slot_file_lives` and keep the existing drop test. No production line.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "purpose": "Add `Fixture::slot_queue` (own slots directory, short poll) and `ForkChurn` (threads that spawn short children until dropped).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Add the churn test: the failed-check retry under `ForkChurn` finishes with 3 producer runs, a slot is free at once, and no `checks not run before the verifier ... no build slot is free` line. Existing tests unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Extend `shared_state_tests_section` with the release fact and the per-test helper, and extend its unit test to assert the new phrases in the rendered producer briefs.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add one short entry at the top of `### Changed` under Unreleased naming the root cause, the origin fix, what was measured, and the tests.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Measure first (no source change). Add the `ForkChurn` helper and `Fixture::slot_queue` in `crates/athena-cli/tests/common/mod.rs`, and the new churn test in retry.rs. Run `cargo test -p athena-cli --test retry` about ten times and `cargo test -p athena-core --lib disk::tests::dropping_the_build_folder` under `cargo test -p athena-core --lib` a few times. Keep the failing output and the counts for the changelog. Report only what was seen.",
+    "In `crates/athena-core/src/slots.rs`: add `impl Drop for Slot` that does `let _ = self._file.unlock();`. In `Ticket::drop` call `unlock` after `remove_file`. In `live_tickets` call `unlock` on the probe before removing the dead ticket. Add `#[cfg(test)] pub(crate) fn inherited_copy(&self) -> File` (`self._file.try_clone()`) on `Slot`, and update the module doc to say release is an explicit unlock. Add tests `a_released_slot_is_free_while_a_copy_of_its_descriptor_lives` and `a_released_ticket_is_gone_while_a_copy_lives` in the existing `tests` module. Confirm both fail on the base.",
+    "In `crates/athena-core/src/state.rs`: add `impl Drop for Lock` that unlocks; extract `fn probe_shared(file: &File) -> bool` that takes the shared lock and unlocks it explicitly, and use it in `job_lock_held`; add a `#[cfg(test)]` `Lock::inherited_copy`; add tests `a_released_job_lock_is_free_while_a_copy_lives` and `a_shared_probe_leaves_no_lock_behind_while_a_copy_lives` next to the job-lock tests at state.rs:1170-1208.",
+    "In `crates/athena-core/src/disk.rs` tests: change `hold_the_folder` to a variant that also returns `slot.inherited_copy()`, keep the old name for existing callers, and add `dropping_the_build_folder_frees_the_slot_while_a_copy_of_its_slot_file_lives` (drop the folder, assert the target and holder file are gone and `build_folder_queue(&state).try_acquire()` is `Some` while the copy is alive). Leave the other disk tests as they are.",
+    "Finish the `retry.rs` churn test: under `ForkChurn::start(4)`, run `a_failed_check_retries_from_the_base`'s flow with a `Lines` Ui for the first run; assert `assert_retried_from_the_base`, that `fx.slot_queue(..)` yields a slot 200 times in a row, and that no line starts with `producer   checks not run before the verifier`. Use `Fixture::slot_queue` in the new test only.",
+    "In `crates/athena-context/src/briefs.rs` extend `shared_state_tests_section`: one or two sentences. A new test must not share a lock file, slot directory, environment variable or working-copy marker with another test, and must use per-test state (`Fixture`, `Fixture::slot_queue`, or a `tempfile` directory). A `flock` is held until the last copy of its descriptor closes, and a child forked by another test keeps a copy until exec, so a lock a producer adds must be released with `File::unlock` and a probe made right after a release must go through the helper or a bounded poll. Extend the unit test at briefs.rs:4917 with `must not share`, `unlock` and `Fixture::slot_queue`.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core`, `cargo test -p athena-cli --test retry --test slot_exec --test lifecycle`, `cargo test -p athena-context producer_brief`, and the whole `cargo test --locked` in the foreground. Read the output. Run the retry binary several times again to compare with step 1.",
+    "Add the CHANGELOG entry at the top of `### Changed`. The title line says what changed and cites this job. Then at most four short bullets. Root cause: a released flock looks held while a forked child keeps a copy of the descriptor, and the shared state is the process's descriptor table, with the measured result from step 1 (failures and runs, or 'not observed'). Fix at the origin: `unlock` in `Slot`, `Ticket`, `Lock` and the probes, and not in one test. Brief change and new test names with their commands. No refusal rule is added, so 0% of past accepted readings are newly refused. Do not touch docs/decisions.md or records/."
+  ],
+  "risks": [
+    {
+      "risk": "The count-2 failure of `a_failed_check_retries_from_the_base` was not reproduced by reading. The lock-copy cause is the only one the code and the 5t1g entry support, and that entry says 'forced, not observed'.",
+      "mitigation": "Step 1 measures before the fix. Run the churn retry test, and the disk drop test, on the base and on the fix several times and record the counts. If the base shows no failure, the changelog says the mechanism is shown by the dup tests and not observed under churn, as the 5t1g entry says. If a measured failure points elsewhere (not a lock held by a copy), the producer names that cause, fixes it in its own crate, and says so in the changelog; none of the dependents above would change."
+    },
+    {
+      "risk": "`ForkChurn` could itself be flaky or slow under load.",
+      "mitigation": "The churn test is a regression and stress check only; criterion 4's fails-without proof rests on the dup tests. The churn test has a bounded loop and asserts only the fixed behavior, so it can be flaky on the base but not on the fix."
+    },
+    {
+      "risk": "`File::unlock` on a platform where it errors, or a double unlock.",
+      "mitigation": "Ignore the unlock error with `let _` (the descriptor's close still frees the lock, as before). `File::unlock` is available at the pinned toolchain, since `try_lock` is already used (slots.rs:232, state.rs:166)."
+    },
+    {
+      "risk": "Adding `Drop` to `Slot` or `Lock` stops code that moves a field out of them.",
+      "mitigation": "`Slot` and `Lock` are built only at the sites found by search (slots.rs:177, 200; state.rs:160, 167) and are never destructured; the build tells at once if a site was missed."
+    },
+    {
+      "risk": "Files listed in the brief's deliverables but not planned.",
+      "mitigation": "The deliverable list names `run/checks.rs` and `run/tests.rs`, which this plan does not touch; the reason is in the approach. If the producer needs one of them, it names the line in its report. No governance file is touched."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Slot release (`Drop for Slot` unlocks)",
+      "dependent": "crates/athena-core/src/run/checks.rs:179-183 (in-loop `SlotQueue::try_acquire`) and :184 (`acquire(Class::Check)`)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test retry; cargo test -p athena-core --lib run::tests::a_check_that_waits_past_build_wait_s_holds_the_job",
+      "reason": "They only observe a slot that becomes free as soon as the guard drops, never later. The skip line `no build slot is free` stays for a truly busy slot, and the test `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped` (retry.rs:1052) still holds the slots with real locks."
+    },
+    {
+      "name": "Slot release order for the build folder",
+      "dependent": "crates/athena-core/src/disk.rs:795-820 (`take_build_folder`), `BuildFolder::drop` (disk.rs:766), `build_folder_queue` (disk.rs:738)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib disk::tests::dropping_the_build_folder_removes_the_jobs_target_and_the_holder_file_before_the_slot_is_free and the new copy variant",
+      "reason": "`Drop for BuildFolder` removes the job's target and the holder file in its body. Its `_slot` field drops after the body, and that drop now unlocks. The order 'folder gone before the next job may take the slot' is kept."
+    },
+    {
+      "name": "SlotQueue::acquire / Slot release",
+      "dependent": "crates/athena-cli/src/slot_exec.rs:69 and crates/athena-cli/src/drain.rs:4960 (`acquire` callers: the cargo wrapper and the drain's guard)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test slot_exec; cargo test -p athena-cli --lib drain::",
+      "reason": "They hold a Slot until the process or the command ends, then drop it. Release becomes immediate; a process that dies is freed by the OS as before. No caller wants a child to keep a lock: std opens the files close-on-exec."
+    },
+    {
+      "name": "state::Lock release (`Drop for Lock` unlocks)",
+      "dependent": "crates/athena-core/src/manage.rs:96, gh/landing.rs:853, run/mod.rs:489 (`go_job`), disk.rs:204 and :249 (`try_lock_job`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib state::tests (job lock tests at state.rs:1170-1208); the new `a_released_job_lock_is_free_while_a_copy_lives`",
+      "reason": "A lock guard dropped at the end of a command now frees at once. A second command that tried while a stray copy lived was refused as running; it is not refused now. Process death still frees it."
+    },
+    {
+      "name": "`job_lock_held` probe (unlocks the shared lock it took)",
+      "dependent": "crates/athena-core/src/status.rs:1145-1163 (`worked_on`), state.rs:267, disk.rs:784 (`other_jobs_build_bytes`), scope_guard.rs:1222 and :1310 (use `job_lock_held` to tell running from interrupted)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib state::tests; cargo test -p athena-core --lib scope_guard; the new `a_shared_probe_leaves_no_lock_behind_while_a_copy_lives`",
+      "reason": "The probe returns the same answer: held exactly while an exclusive lock is held. It now releases its own shared lock explicitly, so a probe cannot make a later `try_lock_job` fail."
+    },
+    {
+      "name": "Ticket release and ticket probe",
+      "dependent": "crates/athena-core/src/slots.rs:274-299 (`live_tickets`, `waiting`, `is_head`), `Ticket::drop` (slots.rs:107)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib slots; the new ticket test",
+      "reason": "The probe takes a shared lock to see whether the owner is dead and now unlocks it before removing the dead ticket. A live ticket (exclusively locked by its owner) still reads as live. Removal of a dead ticket is unchanged."
+    },
+    {
+      "name": "The poll helpers that work around the window",
+      "dependent": "crates/athena-core/src/slots.rs:458 `take_soon` and crates/athena-cli/tests/slot_exec.rs:126 `take_soon` (test-side polls for the release window)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test slot_exec; cargo test -p athena-core --lib slots",
+      "reason": "They stay valid (a poll that succeeds first time) and are not edited; the polls are no longer needed for releases by Athena's own guards. Removing them is a separate cleanup."
+    },
+    {
+      "name": "Fixture and SlotHoldingUi helpers",
+      "dependent": "crates/athena-cli/tests/common/mod.rs:260-271 (`SlotHoldingUi::take_every_slot`) and `Fixture::slots_dir` (:225); users in retry.rs:1052 and :1072",
+      "kind": "code",
+      "test": "cargo test -p athena-cli (all test binaries compile and pass)",
+      "reason": "They are kept as they are; `Fixture::slot_queue` and `ForkChurn` are added beside them and no existing signature changes. Other test files that include `common/mod.rs` compile unchanged: the new items are `pub` under the module's `#![allow(dead_code)]`."
+    },
+    {
+      "name": "Producer-brief text of `shared_state_tests_section`",
+      "dependent": "crates/athena-context/src/briefs.rs:766 (`producer_brief` prints the section), the test at briefs.rs:4917, and any test that compares whole producer briefs (crates/athena-core/src/run/mod.rs `dispatch`, cli `lifecycle` `recorded_shape` test)",
+      "kind": "code",
+      "test": "cargo test -p athena-context producer_brief; cargo test -p athena-cli --test budgets",
+      "reason": "Only added sentences; the existing asserted words stay (`lock files`, `flock`, `environment variables`, `current directory`, `file descriptors`, `per test`, `serialize`, `poll`, `cargo test -p <crate>`, `in parallel`, `read the output`, `criteria_check`) and the section still avoids `cargo test --locked`. The briefs sit outside the prompt-set token budgets (system facts, 'Prompt sets and budgets'), so `system_facts_budgets_match_computed` is not affected."
+    },
+    {
+      "name": "Decision log and records",
+      "dependent": "docs/decisions.md and records/",
+      "kind": "rule",
+      "test": null,
+      "reason": "The change adds no rule, gate or admission check, so no decision is appended and no existing entry is edited. The refusal corpus (`crates/athena-core/tests/refusal_corpus.rs`) is untouched: no reading rule or matching rule is added, so no input forms or corpus cases apply."
+    },
+    {
+      "name": "Check commands and CI",
+      "dependent": "athena.toml, defaults.toml, workflows and the checks' environment (fmt, clippy, test as listed)",
+      "kind": "host_setting",
+      "test": "cargo test --locked",
+      "reason": "No config or workflow changes. The new tests spawn only `true` or `sh -c :` (`ForkChurn`) from tempdir-based fixtures and read nothing machine-wide. `unsafe_code` stays denied: no unsafe code is added."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the new top entry under `## [Unreleased]` / `### Changed` after the producer's step-1 measurement.",
+      "command": "git diff -- CHANGELOG.md",
+      "observes": "A few bullets. They name the shared state: the lock's open file description, which a forked child copies until exec, so a released lock looks held. They say it is fixed in the lock guards (slots.rs, state.rs) and not in one test. They give the measured result of the churn runs (counts of failures and runs on the base and on the fix, or say that none was observed and only the dup test shows the mechanism). They name the new tests.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Read the diff. The helpers are `Fixture::slot_queue` and `ForkChurn` in `tests/common/mod.rs`, used by `retry.rs`. `Slot::inherited_copy` in slots.rs is used by the disk.rs drop test (a plan step adds it). The grep looks for a fixed machine-wide path in the changed test files.",
+      "command": "git diff -- crates/athena-cli/tests/common/mod.rs crates/athena-cli/tests/retry.rs crates/athena-core/src/disk.rs && grep -n \"/tmp\\|/var/\\|/run/\" crates/athena-cli/tests/retry.rs crates/athena-cli/tests/common/mod.rs",
+      "observes": "retry.rs and disk.rs tests use the helpers, and every directory comes from `tempfile` or `Fixture`. The grep finds no fixed `/tmp`, `/var` or `/run` path. A match, if any, is only inside a comment or a test-config string that is not a lock or slot location.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Grep for the new sentences in `shared_state_tests_section`, then run the briefs tests. `producer_brief_tells_the_producer_to_isolate_or_serialize_tests_that_touch_shared_state` is extended to assert the new phrases in the rendered plain, retried and with-evidence producer briefs.",
+      "command": "grep -n \"must not share\\|File::unlock\\|Fixture::slot_queue\" crates/athena-context/src/briefs.rs && cargo test -p athena-context producer_brief",
+      "observes": "The grep finds the sentence. The test passes and asserts `unlock`, `Fixture::slot_queue` and `must not share` inside the rendered section, still before `## Commands Bash may run`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Unit tests in `slots.rs`, `state.rs` and `disk.rs`: `a_released_slot_is_free_while_a_copy_of_its_descriptor_lives`, `a_released_ticket_is_gone_while_a_copy_lives`, `a_released_job_lock_is_free_while_a_copy_lives`, `a_shared_probe_leaves_no_lock_behind_while_a_copy_lives`, and `dropping_the_build_folder_frees_the_slot_while_a_copy_of_its_slot_file_lives`. Each takes the lock, clones its descriptor (the state a forked child holds), drops the holder, and asserts the lock is free. Also run `cargo test -p athena-cli --test retry` for the churn test, which fails on the base with high probability but whose pass is not the fails-without proof.",
+      "command": "cargo test -p athena-core --lib released",
+      "observes": "On the fixed tree all pass. On the reverted source (guards without unlock) the five core tests fail on the first assert every time, because a duplicated descriptor keeps the lock.",
+      "fails_without": "Without the `Drop` unlocks, each new test fails for the cause. A released Slot, Ticket or Lock leaves the lock held while the cloned descriptor lives: `try_acquire` returns None, `try_lock_job` returns None, a probe leaves a shared lock. The assert names the lock still held.",
+      "seam": "Production entry points: `SlotQueue::try_acquire` / `acquire` (slots.rs:172, 190) and the `Drop` of `Slot`/`Ticket`; `StateDir::try_lock_job` and `job_lock_held` (state.rs:164, 178) and the `Drop` of `Lock`; `Drop for BuildFolder` (disk.rs:766). Guards: a tempdir state directory per test, so no machine-wide path is used. Fixture: `File::try_clone()` of the guard's own file, through test-only `inherited_copy` accessors on `Slot` and `Lock` (`#[cfg(test)]`, same crate). Step 2 adds them. The logic under test (the release in `Drop`) is not in the double; the double is only the extra open handle."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the whole retry test binary in parallel, as cargo runs it, and the disk drop test; cite Athena's recorded `test` check on the final tree (D115) as the whole-suite evidence. The two named retry tests are `a_failed_check_retries_from_the_base` and `a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped`. The producer repeats the retry binary several times and the core lib once under load, and reports counts.",
+      "command": "cargo test -p athena-cli --test retry && cargo test -p athena-core --lib dropping_the_build_folder",
+      "observes": "All tests in the retry binary pass, including both named tests and the new churn test. The disk.rs drop test passes with the other disk tests.",
+      "fails_without": "If locks were not released at once, the disk.rs drop test (its last assert, `try_acquire().is_some()`, disk.rs:1580) and the new churn test in retry.rs could fail in the parallel run. The recorded test check on the final tree is the evidence.",
+      "seam": "Entry points: `Athena::go` and `Athena::retry` through the existing `Fixture::athena`, which gives each test its own state directory and fake driver (exists, `common/mod.rs:197`). `ForkChurn` is added in step 3."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three commands, each its own command, or cite Athena's recorded fmt, clippy and test checks on the same final tree.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three exit 0. Clippy is clean for the `Drop` impls, the `#[cfg(test)]` accessors and `ForkChurn` (no unused code outside tests: the accessors are test-only).",
+      "fails_without": "Any formatting, lint or test regression in the changed crates.",
+      "seam": "Athena's checks as listed (`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`)."
+    },
+    {
+      "criterion": 7,
+      "method": "Read the diff stat and the CHANGELOG hunk, and check that `docs/decisions.md` and `records/` are unchanged.",
+      "command": "git diff --stat && git diff -- CHANGELOG.md docs/decisions.md",
+      "observes": "The CHANGELOG hunk is one list item of at most four short bullets. `docs/decisions.md` shows no diff, and no `records/` path appears. No new decision is appended because no rule is added.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "15a7e1e1f0fd45bced87fab369165c5ea32c654ad53a3e7c52c8e5131c09d6ef"
+}

@@ -1069,6 +1069,45 @@ fn a_failed_check_retries_from_the_base_when_the_in_loop_check_is_skipped() {
 }
 
 #[test]
+fn an_in_loop_check_is_not_skipped_for_a_busy_slot_under_fork_churn() {
+    // No test holds a slot here. Children forked by other threads copy the descriptors of a slot just
+    // released; the release is an explicit unlock, so no copy can make the slot look busy. A check skipped
+    // for another cause (an error, a timeout, the disk gate) is not this test's concern.
+    let _churn = ForkChurn::start(4);
+    let fx = Fixture::with_config(&with_build_wait_s(&test_config(), 20));
+    let first = Scenario {
+        edits: vec![
+            ("README.md".into(), None),
+            ("greeting.txt".into(), Some("hi\n".into())),
+        ],
+        verdict: verdict_unmet(&[1]),
+        ..Scenario::default()
+    };
+    let (script, _seen, _) = two_phases(first, second_attempt());
+    let athena = fx.athena(script);
+    let run_one = Lines::default();
+    let (_, again) = reject_then_ask_again_with(&athena, "add a greeting", &run_one);
+    let run_two = Lines::default();
+    run_retry_with(&athena, &again, &run_two);
+    let mut lines = run_one.0.lock().unwrap().clone();
+    lines.extend(run_two.0.lock().unwrap().clone());
+    assert!(
+        !lines.iter().any(
+            |l| l.starts_with("producer   checks not run before the verifier")
+                && l.ends_with(NO_SLOT)
+        ),
+        "{lines:#?}"
+    );
+    let queue = fx.slot_queue();
+    for take in 0..200 {
+        assert!(
+            queue.try_acquire().unwrap().is_some(),
+            "take {take} found the released slot busy"
+        );
+    }
+}
+
+#[test]
 fn an_in_loop_check_send_back_is_lost_when_no_slot_is_free() {
     // The shape this test file used to rely on: only the in-loop check fails, the report is all met.
     let fx = Fixture::with_config(&with_build_wait_s(&test_config(), 20));
