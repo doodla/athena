@@ -225,6 +225,53 @@ impl Fixture {
     pub fn slots_dir(&self) -> PathBuf {
         StateDir::new(self.state.path().join("repo")).slots_dir()
     }
+
+    /// A one-slot queue over this fixture's own slots directory, so a test that takes slots shares them with
+    /// no other test. It matches the fixture's default of one check slot.
+    pub fn slot_queue(&self) -> athena_core::slots::SlotQueue {
+        athena_core::slots::SlotQueue::new(
+            self.slots_dir(),
+            1,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(600),
+        )
+        .with_poll(std::time::Duration::from_millis(10))
+    }
+}
+
+/// Threads that start short child processes (`sh -c :`) in a loop until the value is dropped. A child that
+/// another thread forks holds a copy of every open descriptor until it execs, so the churn puts forks beside
+/// a test's own lock takes and releases.
+#[derive(Debug)]
+pub struct ForkChurn {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ForkChurn {
+    pub fn start(threads: usize) -> ForkChurn {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..threads)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new("sh").args(["-c", ":"]).status();
+                    }
+                })
+            })
+            .collect();
+        ForkChurn { stop, threads }
+    }
+}
+
+impl Drop for ForkChurn {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// `config` with a `[drain.pipeline]` table that sets only `build_wait_s`. For a config without that table,

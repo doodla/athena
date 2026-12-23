@@ -81,6 +81,14 @@ pub struct Lock {
     _file: File,
 }
 
+impl Drop for Lock {
+    /// Unlocks explicitly. A flock belongs to the open file description, so a child forked by another thread
+    /// keeps it through its copy of the descriptor until it execs; `unlock` frees it for every copy at once.
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl StateDir {
     pub fn new(root: PathBuf) -> StateDir {
         StateDir {
@@ -172,7 +180,7 @@ impl StateDir {
 
     /// Whether another handle holds the job lock of `job` right now. It is a probe, not a lock: it opens an
     /// existing `job.lock` (never creating one, so a job with no lock file reads as not held and nothing is
-    /// created in its directory), takes a shared lock and lets it go at once. A shared lock conflicts only
+    /// created in its directory), takes a shared lock and unlocks it at once, explicitly, so a copy of the descriptor in a forked child cannot keep it. A shared lock conflicts only
     /// with the exclusive lock [`try_lock_job`](StateDir::try_lock_job) takes. For the microseconds the probe
     /// holds it, a command that tries to lock that same job can be refused as already running.
     pub fn job_lock_held(&self, job: &JobId) -> bool {
@@ -182,10 +190,14 @@ impl StateDir {
         else {
             return false;
         };
-        matches!(
-            file.try_lock_shared(),
-            Err(std::fs::TryLockError::WouldBlock)
-        )
+        match file.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// The log of the detached worker that runs `job`: `<root>/workers/<job>.log`. The command that starts the
@@ -1185,6 +1197,57 @@ mod tests {
             state.try_lock_job(&job()).unwrap().is_some(),
             "a probe leaves the lock free"
         );
+    }
+
+    #[test]
+    fn a_released_job_lock_is_free_while_a_copy_lives() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let lock = state.try_lock_job(&job()).unwrap().unwrap();
+        let copy = lock._file.try_clone().unwrap();
+        drop(lock);
+        assert!(
+            state.try_lock_job(&job()).unwrap().is_some(),
+            "the job lock still reads as held after its guard dropped, because a copy lives"
+        );
+        drop(copy);
+    }
+
+    #[test]
+    fn a_released_repository_lock_is_free_while_a_copy_lives() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let lock = state.lock_repository().unwrap();
+        let copy = lock._file.try_clone().unwrap();
+        drop(lock);
+        // A non-blocking probe: the blocking lock would hang here while a copy keeps the lock.
+        let probe = File::options()
+            .write(true)
+            .open(temp.path().join("repository.lock"))
+            .unwrap();
+        assert!(
+            probe.try_lock().is_ok(),
+            "the repository lock still reads as held after its guard dropped, because a copy lives"
+        );
+        drop(copy);
+    }
+
+    #[test]
+    fn a_released_job_lock_and_a_probe_leave_the_lock_free_under_fork_churn() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = StateDir::new(temp.path().to_path_buf());
+        let busy = crate::slots::tests::fork_churn(4, || {
+            let mut busy = 0;
+            for _ in 0..3000 {
+                match state.try_lock_job(&job()).unwrap() {
+                    Some(lock) => drop(lock),
+                    None => busy += 1,
+                }
+                state.job_lock_held(&job());
+            }
+            busy
+        });
+        assert_eq!(busy, 0, "{busy} of 3000 takes found a released lock busy");
     }
 
     #[test]
