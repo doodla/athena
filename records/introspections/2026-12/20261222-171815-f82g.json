@@ -1,0 +1,46 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261222-171815-f82g",
+  "at": "2026-12-22T17:18:15.264091195Z",
+  "trigger": "rejection",
+  "job": "20261222-150253-pgjv",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "The job was meant to refuse duplicate hand retries of a failed job unless --force is given. It was rejected at the final verdict. One of 9 acceptance criteria was unmet: fmt, clippy and test must pass, or a recorded Athena check on the final tree must have passed. The producer marked it met. It had run fmt and clippy, and the athena-core and athena-cli test targets one crate at a time. It did not run `cargo test --locked` over the whole workspace. The verifier gave two major findings and no blockers. First, behavior criterion 9 cites no command that ran (D43). Second, the recorded cargo test check failed on this tree. The failed check is a test, not a criterion: `a_failed_check_retries_from_the_base` at crates/athena-cli/tests/retry.rs:1010 expected 3 and got 2. The `xtask test-shard 0 6` run also did not finish. The verifier called the failing test a known flake that the change does not touch.",
+  "failure_class": "20261215-163839-r3hz",
+  "new_class": false,
+  "earlier_cases": [
+    "20261221-214233-10b3",
+    "20261221-190557-z8f1"
+  ],
+  "decisions_matched": [],
+  "cause": "The same test, `a_failed_check_retries_from_the_base`, already failed in 20261221-214233-10b3 with the same 2-versus-3 count. It is a known flaky test that fails under the full parallel run, probably because it shares state or depends on timing. Athena has no fix for it and no baseline from main that tells a job apart from it. The producer is also not required to run the full workspace `cargo test --locked` and read the result before it marks the test-pass criterion met. It runs per-crate suites, which pass. Only the final verdict runs the whole suite. The job touches retry code, so the flake lands inside its area. Because the flake was already known and no one fixed it, it now fails unrelated jobs again and again.",
+  "other_causes": [
+    "The criterion allows 'or a recorded Athena check passed', and the producer used that to defer to Athena's checks without evidence, which D43 does not accept.",
+    "The earlier case 20261221-214233-10b3 hit the same failing test, but no fix or tracked item for the flake is recorded in the input."
+  ],
+  "open_hypotheses": [
+    "The exact reason the test counts 2 instead of 3 is unknown. It could be shared state, timing under load, or a real interaction with the new duplicate-retry refusal.",
+    "The producer's own change might make the flake more likely, since it edits retry behavior. The fields cannot rule this out.",
+    "Whether the test fails on main under the same full parallel run is not shown."
+  ],
+  "contradictions": [
+    "The producer's crate-level run reports every athena-cli test target passed, yet the recorded full run failed the retry test, so the flake depends on how the suite is run.",
+    "The verifier calls the failing test a known flake the change does not touch, but the change concerns retries and the failing test is a retry test."
+  ],
+  "prevention_kind": "design-change",
+  "prevention": "Find the root cause of the order-dependent flake in `a_failed_check_retries_from_the_base` and make the test isolated, so it passes under the full parallel run. This would end the whole class. In addition, require the producer to run the full workspace `cargo test --locked`, read the result and compare any failure with a main baseline before it marks the test criterion met. A failure that also fails on main should be recorded as pre-existing and not counted against the job.",
+  "proposed_request": "Fix the flaky test `a_failed_check_retries_from_the_base` in crates/athena-cli/tests/retry.rs, which sometimes asserts 3 and gets 2 under the full parallel `cargo test --locked` run. First find the cause: shared state such as a build-folder slot, state directory or marker, or timing. Show the cause by running the test alone and within the full suite, on main and on this branch. Then make the test isolated, so it uses its own state and does not depend on test order or timing. Do not change production retry behavior unless the cause is there. Acceptance: the full `cargo test --locked` passes three times in a row. The job states the root cause and cites the commands that ran with their output (D43). fmt and clippy pass. Add the CHANGELOG entry. After this lands, re-queue the job that refuses duplicate hand retries of a failed job unless --force.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.162968,
+    "input_tokens": 2,
+    "output_tokens": 1654
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}

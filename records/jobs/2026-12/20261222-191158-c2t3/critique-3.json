@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-191158-c2t3",
+  "round": 3,
+  "at": "2026-12-22T19:45:09.801876215Z",
+  "invocation_seq": 9,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "A same-words re-ask is not guarded when its nearest twin is Declined, Dropped or Abandoned, even though a retry of the failed job is open in the same line.",
+      "evidence": "In `request_records_with` (scope_guard.rs:935-939), `open_by_text.insert(key, id)` runs for every request whatever its state. Only a landed line removes entries (941-950). So the probe's `same_text_as` is simply the latest request with the same words. Decision 3 says: 'if S is Declined, Dropped or Abandoned, return None.' Trace: A (text T) is rejected. B is a re-ask `ask T` that the user declines, or a `--later` ask of T that the user closes, so it is Dropped. C = 'try again on A' is queued. Then `athena ask T`: the probe's twin S is B, which is Declined or Dropped, so the result is None and the request is read and queued. A second attempt at A's failed work now starts while C is open. The reading says re-asks must refuse 'when a linked retry is open'. The same path also misses a pending review of A. The criterion 1 cases (4)(i)-(ii) and (5) never put a closed, non-failed twin between the failed job and the probe, so this goes untested. Fix: Decide form (b) from the line, not from S's state. With the probe added to the cloned records, take the probe's line from `group_lines`. If that line holds a closed Rejected, Failed, TimedOut or Stale member, run the same open-attempt and pending checks on it, counting S when S is open. Return None only when the line holds no failed member (a plain duplicate) or when its last twin landed. Add a retry.rs case: A rejected, a same-words ask declined or closed, a retry of A queued, then `guard_hand_ask(T)` is refused and names the retry.",
+      "location": "Decision 3 (b) (`reask_twin` rules) and Step 4 (`guard_hand_ask`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Leaving out the job's whole history also hides an open same-words ancestor.",
+      "evidence": "History is the closure of `retry_of` and `same_text_as` upward. Example: A (text T) is queued with `--later` and never run. B, a second `ask T` that was read and run, links to A by `same_text_as` (A's line is not accepted) and is rejected. A third `ask T` gets twin B, which is closed failed, so it runs `open_attempt_in_line(B)`. A is in B's history and is left out, although A is Queued and still open. The exclusion exists only to stop an interrupted parent of a retry from counting (retry.rs:1226). Fix: Narrow the exclusion: drop ancestors only when they are Dispatched with no process (interrupted) and are reached by `retry_of`. Count an open same-words ancestor like any other member. Add a unit case to failed_job_next_lines_tests.",
+      "location": "Decision 2 (`open_attempt_in_line` history exclusion)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Status prints the same 'already stands for the same work' line once for every recent failed job in a line.",
+      "evidence": "A chain A rejected, B (a retry of A) rejected, C queued puts A and B in the recent ten. Each calls `open_attempt_in_line` and names C, so status shows two next lines for one open attempt. Fix: Remove duplicates by open attempt: print one line per open attempt and name the newest failed job of the line, or skip a failed job whose line already produced a line.",
+      "location": "Decision 9 (`failed_job_next_lines`)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The probe request uses the raw text, but stored requests hold redacted text.",
+      "evidence": "`ask` and `queue_request` store `redactor.redact(text.trim())` (reading.rs:1014, 1051). `reask_twin` builds the probe from the user's text as typed. A request that contains something the redactor changes would normalise differently from its stored twin, and the re-ask would be missed. Fix: Redact the probe text with the same redactor that `new_request` uses before calling `request_records`.",
+      "location": "Decision 3 (b) / Step 2 (`reask_twin`)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-3 plan answers the earlier rounds. Round 1's majors (the exact in-flight review marker, measuring the flake before fixing it, guarding re-asks) were resolved in round 2. This round resolves round 2's major: open attempts are now read from scope_guard's line relation, which I checked: `group_lines` joins on `retry_of` and `same_text_as`, and `request_records_with` sets them, at scope_guard.rs:260-296 and 904-959. Round 2's minors are answered too. The guard now runs on both the named job and `retry_target`. The in-flight test checks directly that the marker is gone. The follow-up is defined and stated as a limit. The limit of a failed deferred review is stated. The command surface is correct: the only queuing calls in the CLI are the five in commands.rs (10, 26, 30, 44, 50) and the automatic one at drain.rs:5769. `event_key` gives `job-<id>` for both triggers. `close`, `stop`, `worked_on` and `StateDir::root` exist as cited. One real gap remains in the changed Decision 3. `same_text_as` points to the latest earlier request with the same words, whatever its state. So when that twin is Declined, Dropped or Abandoned, the plan returns None, and a same-words re-ask passes the guard even while a retry of the failed job is queued in the same line. That is the case the reading says must be refused. The fix is small: decide on the line, not on the twin's state. There are also smaller points: excluding the job's own history also hides an open same-words ancestor, status repeats the same line for every failed member of a line, and the probe uses unredacted text."
+}

@@ -1,0 +1,381 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-191158-c2t3",
+  "round": 1,
+  "at": "2026-12-22T19:22:10.114709048Z",
+  "invocation_seq": 4,
+  "approach": "Guard hand retries once, in `retry_request` (crates/athena-core/src/reading.rs:1383), with a mode argument (Off, On, Force). `retry` (1364) and `queue_retry` (1374) keep their signatures and pass Off, so drain.rs:5769, scope_guard.rs:1575 and run/pin.rs:188 are unchanged. New `retry_by_hand`, `queue_retry_by_hand` and `guard_hand_ask` pass On or Force. They are the only entry points `commands::retry` and `commands::ask` use (commands.rs:10, 26, 30, 44, 50 are the only command-side callers). The check refuses in two cases. (1) A standing retry is open anywhere in the job's retry chain, found by one new helper `open_retry_in_chain` in reading/retry.rs that the guard and `status` both call. (2) The failure review is pending: the deferred queue file `job-<id>.json` written only by `defer` (introspect.rs:1639-1655) exists, read through `event_key` (introspect.rs:963) and `introspect_pending_dir` (state.rs:108). `--force` passes the guard and commits one `overrode-decision` Intervention for the new job; no new record type. The existing interrupted-job refusal (reading.rs:1397-1409) stays unconditional. Status gets new next lines from a pure function over Records. The flaky `a_failed_check_retries_from_the_base` (retry.rs:988-1011) is fixed in the test. Step 1 first measures the cause. Evidence so far: Fixture gives each test its own state and repo tempdirs (tests/common/mod.rs:139-151), so the state dir is not shared. The `seen.len()==3` count (retry.rs:1006) depends on the advisory in-loop check, which skips on a busy slot, low disk or error (run/checks.rs:432-441) and never counts a timeout as a failure (checks.rs:518-520). That points at timing or machine load. The test is changed to assert the failed check from the first job's Verification record (a deterministic precondition) and the retry-from-base property on the retry's own run (`seen.last()`), and to allow the send-back count of 2 or 3. Send-back is already tested in core (run/tests.rs:6584-6650). Revision answer to findings 1 and 2: criteria 8 and 10 now each name their seam, the production entry point, the fixture and how it is injected, and whether it exists or which step adds it.",
+  "decisions": [
+    {
+      "choice": "Add separate hand entry points (`retry_by_hand`, `queue_retry_by_hand`, `guard_hand_ask`) and leave `retry` and `queue_retry` unguarded. The guard body is written once, in `retry_request` and one shared check function.",
+      "reason": "`retry_request` is called only inside reading.rs, from `retry` and `queue_retry`. Those two are reached by automatic paths (drain.rs:5769, scope_guard.rs:1575, run/pin.rs:188), and criterion 7 forbids changing them. Many tests call `athena.retry` or `queue_retry` repeatedly on one job (retry.rs:266, 283, 292, run/tests.rs). A guard inside them would break those tests and change drain and steward behavior.",
+      "rejected": [
+        {
+          "option": "Put the guard in `retry` and `queue_retry` for all callers",
+          "why": "It changes the drain and steward retry path, which is out of scope, and breaks existing tests that retry one job repeatedly."
+        },
+        {
+          "option": "Copy the check into each command in commands.rs",
+          "why": "Criterion 6 requires one guard in reading.rs."
+        }
+      ]
+    },
+    {
+      "choice": "`--force` is added to `Command::Retry` and `Command::Ask` only. `ask` applies the guard only when the text is 'try again on <job>' (via `retried_job`, reading/retry.rs:201, which returns None for other text).",
+      "reason": "The only commands.rs functions that reach `queue`, `queue_to_run`, `ask`, `queue_retry` or `retry` are `ask` (commands.rs:10, 26, 30) and `retry` (commands.rs:44, 50), from the callers list in the brief. A hand follow-up or re-ask is an `ask` of 'try again on <job>'. `correct` re-reads the same proposed or declined job (reading.rs:1453-1460), so it makes no retry of a failed job. `go` runs an existing job.",
+      "rejected": [
+        {
+          "option": "Guard `queue_request` or `ask` in the core for every caller",
+          "why": "Tests call `athena.ask('try again on ...')` directly (retry.rs:721, 1029) and the automatic paths reach `ask` through `retry`; the hand/automatic split would be lost."
+        }
+      ]
+    },
+    {
+      "choice": "'Open retry' is a retry-chain relation computed by `open_retry_in_chain(records, job_id) -> Option<String>` in reading/retry.rs. It uses `job_history` (retry.rs:210) to walk `retry_of` upward (with a cycle guard) and collect the job and its ancestors. A standing job is any descendant of the job or of an ancestor, excluding the job and its ancestors. It counts when its state is Queued, Proposed, Blocked or Dispatched; the newest id is returned. Declined and closed jobs do not count.",
+      "reason": "This covers the 'retry of an ancestor' case (a sibling retry), and the guard and status call the same function, which answers the earlier nit that status looked only at the immediate parent while the guard scanned the chain. Excluding ancestors stops a rejected retry from being refused because its own interrupted parent is open; status_names_the_follow_up_of_a_rejected_retry (retry.rs:1226) depends on that. Declined matches `retries_by_job` (retry.rs:253-262), which treats a declined retry as not standing.",
+      "rejected": [
+        {
+          "option": "Reuse `retries_by_job` (immediate parent only, any state)",
+          "why": "It misses ancestor retries, and it counts closed retries, which would block every second retry of a failed job."
+        }
+      ]
+    },
+    {
+      "choice": "'Failure review pending' means exactly that the job's file `introspect-pending/job-<id>.json` exists, for a job in state Rejected or Failed. New `Athena::failure_review_pending(&self, job: &JobId) -> bool` in introspect.rs builds the name with `event_key(IntrospectionTrigger::Rejection, &Some(job), &None)` (introspect.rs:963-976; Rejection and Failure give the same key) and checks the path under `introspect_pending_dir()`. It only reads.",
+      "reason": "The file is written only by `defer` (introspect.rs:1639-1655), which `run_or_defer` calls only when the kill switch is on (introspect.rs:1630-1634), and it is removed when `athena start` runs the queue. That is an exact record of a deferred review, and it does not count a running Reader process under the job id (the earlier finding d). Stated limit, in the help text and CHANGELOG: a review whose model call is in flight in another terminal, or one that failed because the kill switch came on mid-run (see `requeue_kill_switch_failures`, introspect.rs:1686), is not detected until it is queued.",
+      "rejected": [
+        {
+          "option": "Treat a closed job with no introspection record as pending",
+          "why": "Older failed jobs and nested runs have none, so their hand retries would be refused for ever."
+        },
+        {
+          "option": "Count any live Reader process under the job id (the earlier candidate)",
+          "why": "A real reader of an unrelated retry would count. This was the earlier finding (d)."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of the changed `retry_request`, one line per exit. (1) Nothing open, nothing pending: passes, `ask` (reading.rs:1366) or `queue_to_run` (1376) runs as today; reads the same records. (2) Open retry, mode On: `bail!` at the new check after the interrupted-job guard (reading.rs:1409) and before the preflight (1423); the message names the retry id and `retry_follow_up(...)` and says `--force` queues another; nothing is written; the next reader is the CLI error printer. (3) Review pending, mode On, job Rejected or Failed: `bail!` at the same place; the message says the failure review is pending and `athena start` runs it; nothing written. (4) Open or pending with Force: returns `Some(Overridden)`; the request is queued or read as normal; `record_override` then commits one Intervention (category overrode-decision, source User, job = the new retry); if that commit fails a line is printed and the command still succeeds because the retry already exists; the new Intervention is read by status `intervention_counts` and by `Records::load`. (5) The interrupted-job guard (reading.rs:1397-1409) runs first and stays unconditional for every caller; `--force` does not override it. (6) Paused line (1389) and kill switch: the pause check stays first; the new check runs before `queue_to_run`'s `refuse_if_stopped`, so a job with a pending review (kill switch on) reports the pending review; nothing is written, so no state is corrupted. (7) Interrupt of the process: the check only reads records and a file, so an interrupt leaves no state; after the retry is queued an interrupt before `record_override` leaves an unrecorded override (accepted, see risks). (8) Load or resolve error: propagated by `?` as today (reading.rs:1385-1386).",
+      "reason": "The brief requires an exit table for a changed core flow; each exit above names the file:line, the state left and the next reader.",
+      "rejected": []
+    },
+    {
+      "choice": "Record `--force` as an existing `Intervention` (category OverrodeDecision, source User) committed through `commit_records` as `correct` does (reading.rs:1480-1519), after the retry exists. Class is taken from the retried job's latest reading, else the first of `config.classes.list`. It does not call `introspect_intervention`.",
+      "reason": "No new record or data file is added, so `check_record_file` and `AnyRecord` are unaffected and crates/athena-data/src/records/core.rs needs no change. An introspection of the override would make a model call in every test, and nothing in the repository requires every intervention to be introspected.",
+      "rejected": [
+        {
+          "option": "Use `Athena::intervene` (manage.rs:400)",
+          "why": "It needs a user-chosen class and category, rescoring is wrong for an override, and it introspects."
+        }
+      ]
+    },
+    {
+      "choice": "Status output goes through `StatusView.next` using a pure function `failed_job_next_lines(records, recent, pending)` in status.rs, called from `status` next to `open_job_next_lines` (status.rs:1248, 1290 area). No field is added to `JobLine`. For each of the ten most recent closed rejected, failed, timed-out or stale jobs it prints 'retry <id> is <state> ...' with the `retry_follow_up` text, or, for rejected and failed jobs, 'failure review pending ...'.",
+      "reason": "`JobLine` is built as a struct literal in display.rs:2951 and 3040; display.rs is not a deliverable, so a new field would not compile there. `retried_as` is documented for an interrupted job (status.rs:102-105); reusing it for closed jobs would change display and JSON. Limit: only the ten most recent non-queued lines are checked (status.rs:1219).",
+      "rejected": [
+        {
+          "option": "Set `JobLine.retried_as` for closed jobs",
+          "why": "Its documented meaning is 'for an interrupted job'; changing it alters display and JSON output."
+        }
+      ]
+    },
+    {
+      "choice": "Fix the flaky `a_failed_check_retries_from_the_base` in the test only. The first `go` gets a retained `Lines` (tests/common/mod.rs:326, Default + Ui) through a local variant of `reject_then_ask_again` (retry.rs:711; the shared helper has 4 callers and stays as is). Assertions: (a) the first job's Verification record has a failed `test` check, read through `Records::load`, so the 'failed check' shape is proven from the authoritative verification, not from the advisory step; (b) the retry's producer run is `seen.last()`, with no greeting.txt, README equal to the base's and no 'rejected candidate' in the brief; (c) `seen.len()` is 2 or 3 (retry plus the first run with or without the advisory send-back), and when it is 3, `seen[1].brief` holds '## Sent back'; (d) the first run's lines are printed in every failure message. Step 1 measures first: the test alone at least 20 times, then the whole suite, keeping the first run's lines and the producer-run count. If it shows shared state (an environment variable read at run/checks.rs:487, or the working directory), isolate that state in the test.",
+      "reason": "The count in retry.rs:1006 ties the test to the advisory in-loop check, which is allowed to skip (checks.rs:415-418, 432-441) and never fails on a timeout (checks.rs:518-520). A timeout prints no skip line, so keying on the skip line would not remove the flake; asserting on the retry's own run and the verification record does. Send-back itself is covered by core tests (run/tests.rs:6584-6650). Root-cause default: the cause is measured in step 1 and named in the CHANGELOG with the commands that ran (D43).",
+      "rejected": [
+        {
+          "option": "Delete or `#[ignore]` the test",
+          "why": "The retry-from-base property would go untested."
+        },
+        {
+          "option": "Add sleeps or retries",
+          "why": "It hides timing instead of removing the dependency."
+        },
+        {
+          "option": "Key the send-back assertion on the 'checks not run before the verifier' line",
+          "why": "A check timeout prints no such line, so the test would still flake."
+        }
+      ]
+    },
+    {
+      "choice": "No refusal_corpus case is added. Input forms the guard handles: (a) `athena retry <job>`; (b) `athena ask 'try again on <job>'`; (c) either with `--yes` or `--later`; (d) a job whose chain has an open ancestor retry; (e) a bare 'try again on', which `retried_job` turns into None so the normal error follows.",
+      "reason": "The guard is not a reading check or parser: it runs before any reader is called and reuses `retried_job` / `retry_reference` (retry.rs:201, 559) for the request-text match. Forms (a) to (d) map to the retry.rs tests (criteria 1-4) and status tests (criterion 5), and (e) to the existing a_bare_try_again_on_is_refused_and_a_named_job_is_found (reading.rs:2554). The corpus cases that mention retries (`retry-link-to-d103`, `retry-complaint-reading-names-the-job`, `retry-complaint-reading-omits-the-job`) test reading checks this change does not touch; the producer runs `cargo test --locked -p athena-core --test refusal_corpus` as a regression run, and I cite no result.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add the guard mode to `retry_request` (the one guard), the `retry_by_hand`, `queue_retry_by_hand`, `guard_hand_ask` and `record_override` entry points, and the `Overridden` value. `retry` and `queue_retry` pass Off.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "purpose": "Add `open_retry_in_chain`, the shared helper used by the guard and by status.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "Add `Athena::failure_review_pending(job)`: true when the job's deferred-queue file exists, using `event_key` and `introspect_pending_dir`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Add `failed_job_next_lines` (pure), call it from `status`, and add the `failed_job_next_lines_tests` module.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "Add `force` to `Command::Retry` and `Command::Ask` with help that states the limits, and pass it to the commands in `run`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "purpose": "`retry` and `ask` take `force`, call the hand entry points, and record the override once the request is queued or read.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Add the guard tests (criteria 1-4 and a status test) and fix the flaky `a_failed_check_retries_from_the_base`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "[Unreleased]: an Added entry for the guard, `--force`, status lines, the stated limit and the expected 10% of newly refused readings (estimate); a Fixed entry for the flaky test with its measured root cause and the commands run.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "1. Measure the flake before changing anything. Run `cargo test --locked -p athena-cli --test retry a_failed_check_retries_from_the_base` alone at least 20 times, then `cargo test --locked`. Temporarily print the first `go`'s lines and the producer-run count (a retained `Lines`). Look for the 'producer   checks not run before the verifier' line and for any timed-out check. Write down the commands and what they showed, for the CHANGELOG root-cause sentence.",
+    "2. reading/retry.rs: add `pub fn open_retry_in_chain(records: &Records, job_id: &str) -> Option<String>` built on `job_history` (ancestors by `retry_of` with a cycle guard; standing descendants of ancestors and of the job, excluding the job and its ancestors; open states Queued, Proposed, Blocked, Dispatched; newest id). introspect.rs: add `Athena::failure_review_pending(&self, job: &JobId) -> bool` using `event_key` and `introspect_pending_dir`. Re-export from reading.rs as needed.",
+    "3. reading.rs: add `enum RetryGuard { Off, On, Force }` and `pub struct Overridden { job, why }`. Change `retry_request` to take the mode and return `(String, bool, Option<Overridden>)`, with the new check after the interrupted-job guard (reading.rs:1409) and before the preflight (1423). Order inside it: open retry first (the message names the retry id and `retry_follow_up` and mentions `--force`), then pending review for a Rejected or Failed job (the message says `athena start` runs it and mentions `--force`). Keep `retry` and `queue_retry` signatures, passing Off and dropping the extra value. Add `retry_by_hand`, `queue_retry_by_hand`, `guard_hand_ask(text, force)` (through `retried_job`, None for non-retry text) and `record_override(&Overridden, &JobId, ui)`, which commits one Intervention (OverrodeDecision, User, class from the retried job's latest reading else the first class) through `commit_records` with Athena-Intervention and Athena-Job trailers, and prints a line instead of failing on error.",
+    "4. main.rs and commands.rs: add `#[arg(long)] force: bool` to `Command::Retry` and `Command::Ask` with help (what it overrides, that it records an intervention, the limit of the pending check, and that the interrupted-job refusal is not overridden); pass it through `run`. `commands::retry` uses the hand entry points. `commands::ask` calls `guard_hand_ask` first, then records the override after `queue`, `queue_to_run` or `ask` returns the job, including inside the `detach_queued` closure.",
+    "5. status.rs: add `failed_job_next_lines(records, recent, pending)` and call it from `status` next to `open_job_next_lines` with `|j| self.failure_review_pending(..)`. Add `mod failed_job_next_lines_tests` with its own small job builder and the five cases (a) to (e).",
+    "6. retry.rs tests: add the guard tests for criteria 1-4 and a status test (using `setup`, `reject`, `queue_retry` and the new hand entry points). Fix `a_failed_check_retries_from_the_base` as decided: retained `Lines` for the first `go` through a local variant of `reject_then_ask_again`, an assertion on the first job's failed `test` check from `Records::load`, retry assertions on `seen.last()`, `seen.len()` of 2 or 3 with the '## Sent back' check only when it is 3, and the lines in every failure message. If step 1 found shared state, isolate it in the test.",
+    "7. CHANGELOG.md [Unreleased]: add the Added entry (guard, `--force`, intervention, status lines, the stated limit, and the estimate of about 10% of newly refused readings by design) and the Fixed entry with the measured root cause and the commands run in step 1.",
+    "8. Run and read `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (whole workspace) and `cargo test --locked -p athena-cli --test retry`; fix until all pass. Do not report done before the whole-workspace run has been read."
+  ],
+  "risks": [
+    {
+      "risk": "The flake's cause is argued from code (checks.rs:415-418, 432-441, 518-520; per-test tempdirs at tests/common/mod.rs:139-151), not measured. The only failure seen was in the full run, with left 2 and right 3. The cause may be something else, for example an environment variable or the working directory.",
+      "mitigation": "Step 1 reproduces it and keeps the first run's lines and producer-run count, so the cause is shown. The fix does not depend on the answer: it asserts the failed check from the first job's Verification record and the retry-from-base property on the retry's own run. If a shared-state cause shows up, that state is isolated in the test. Production code changes only if the cause is there."
+    },
+    {
+      "risk": "The pending check may refuse a retry the user wants while the kill switch is on, and does not see a review whose model call is in flight or one that failed because of the kill switch.",
+      "mitigation": "`--force` overrides the refusal. The help text, error text and CHANGELOG state the limit."
+    },
+    {
+      "risk": "A forced second retry of an interrupted job is still refused by the old guard (reading.rs:1397), which may confuse a user.",
+      "mitigation": "That guard is unchanged and unconditional; its message stays and the `--force` help says it does not override it. The new guard runs after it."
+    },
+    {
+      "risk": "The override record is written after the retry is queued, so a crash between the two leaves an unrecorded override.",
+      "mitigation": "If the commit fails a line says so and the command succeeds, because the retry already exists. The criterion 4 test reads the record back."
+    },
+    {
+      "risk": "The producer again does not run the full workspace suite (the earlier rejection's cause).",
+      "mitigation": "Step 8 runs the whole-workspace `cargo test --locked`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo fmt --all --check` and reads their output (D43); the criteria name those commands."
+    },
+    {
+      "risk": "The ten-line status limit (status.rs:1219) and the Dispatched-state test of 'open' use the registry (`self.running`), so status may show a retry as open that a restart has since killed.",
+      "mitigation": "The `retry_follow_up` text already says how to resume; the guard and status share `open_retry_in_chain`, so they agree."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "retry_request / queue_retry behavior",
+      "dependent": "crates/athena-core/src/scope_guard.rs:1575 (`settle_line` calls `queue_retry`)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core scope_guard (existing tests at scope_guard.rs:2634 and 2909-3076) and the drain tests pass unchanged: `queue_retry` passes mode Off, so its code path is the same as today.",
+      "reason": null
+    },
+    {
+      "name": "Athena::retry signature and behavior",
+      "dependent": "crates/athena-cli/src/drain.rs:5769 (`read` calls `athena.retry`) and crates/athena-core/src/run/pin.rs:188 (`read_again_after_misread` calls `self.retry`)",
+      "kind": "code",
+      "test": "cargo test --locked (tests/drain.rs and run/tests.rs call `athena.retry`): signature and Off-mode behavior are unchanged; the only new code on their path is the extra return value of `retry_request`, which `retry` drops.",
+      "reason": null
+    },
+    {
+      "name": "repeated unguarded retries of one job in tests",
+      "dependent": "crates/athena-cli/tests/retry.rs:266-292, 1111, 1138 and crates/athena-core/src/run/tests.rs (about 20 calls of `athena.retry`)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test retry: they call the unguarded `retry`/`queue_retry`, which keep their behavior including the existing interrupted-job refusal (reading.rs:1397-1409).",
+      "reason": null
+    },
+    {
+      "name": "`athena retry <job> --yes` now goes through the guard",
+      "dependent": "crates/athena-cli/tests/detach.rs:365, 645, 797 and crates/athena-cli/tests/run_notice.rs:164 (real binary, `retry <failed> --yes`)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test detach --test run_notice: each runs in a scratch state dir with no queued retry and no pending-review file; the kill-switch case at detach.rs:782-800 has no pending file, so it still gets the kill-switch message.",
+      "reason": null
+    },
+    {
+      "name": "hand `ask` of a retry request",
+      "dependent": "crates/athena-cli/tests/lifecycle.rs:613-971, job_plan.rs:749, 780 and introspection.rs:1231 (`athena.ask('try again on ...')`)",
+      "kind": "code",
+      "test": null,
+      "reason": "They call the core `Athena::ask` directly. The guard is only in `commands::ask` through `guard_hand_ask`, so these tests do not reach it."
+    },
+    {
+      "name": "StatusView.next lines",
+      "dependent": "crates/athena-core/src/status.rs `open_job_next_lines` (1233-1248), `StatusView.next`, and the retry.rs next-line tests (1185, 1226, 1264, `a_dropped_retry_does_not_block_a_new_retry`)",
+      "kind": "code",
+      "test": "The (d) and (e) unit cases in status.rs and the unchanged retry.rs tests at 1185, 1226 and 1264: new lines are added only for recent closed rejected, failed, timed-out or stale jobs; interrupted jobs get none, and the ancestor exclusion keeps a rejected retry of an interrupted job free of them.",
+      "reason": null
+    },
+    {
+      "name": "JobLine.retried_as",
+      "dependent": "crates/athena-cli/src/display.rs:1150 `plan_suffix`, display.rs:2951 and 3040 (JobLine literals) and the JSON status output",
+      "kind": "code",
+      "test": null,
+      "reason": "No field is added to `JobLine` and `retried_as` is not set for closed jobs, so display, its tests and the JSON are unchanged."
+    },
+    {
+      "name": "the new overrode-decision Intervention records",
+      "dependent": "crates/athena-core/src/status.rs `intervention_counts` and `mistakes`, and athena-gate record checks of Intervention files (rule)",
+      "kind": "rule",
+      "test": "The criterion 4 test loads the records through `Records::load`; `cargo test --locked -p athena-gate` covers the record checks. The record uses the existing Intervention kind with a class from the closed list and a job that exists, so `check_record_file` and `AnyRecord` accept it (athena-data is not modified). Counts rise by one per forced retry, which is intended.",
+      "reason": null
+    },
+    {
+      "name": "the pending introspection queue file `introspect-pending/job-<id>.json`",
+      "dependent": "crates/athena-core/src/introspect.rs `defer`, `pending_files`, `requeue_kill_switch_failures`, `run_pending_introspections`",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli --test introspection (a_pending_introspection_runs_once_when_start_turns_the_switch_off and the kill-switch tests): the new `failure_review_pending` only reads the path built by `event_key`, never writes or removes it.",
+      "reason": null
+    },
+    {
+      "name": "retry-chain helpers",
+      "dependent": "crates/athena-core/src/reading/retry.rs `retries_by_job`, `job_history`, `retry_follow_up` (callers: reading.rs:1399, 1407, status.rs:1185, 1248, steward.rs, evidence_labels.rs:173, gate_counts.rs:126, preflight.rs:319, run/mod.rs:643)",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-core (existing retry.rs and reading.rs tests): they are not modified; `open_retry_in_chain` is a new function in the same file that only reads `job_history`.",
+      "reason": null
+    },
+    {
+      "name": "reading refusal rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs",
+      "kind": "rule",
+      "test": "cargo test --locked -p athena-core --test refusal_corpus (regression run; no new case).",
+      "reason": "The guard refuses before any reader is called and changes no reading check, so no corpus case is affected."
+    },
+    {
+      "name": "CLI flags `ask --force` and `retry --force`",
+      "dependent": "crates/athena-cli/src/main.rs:1283-1289 (`run` destructures Ask and Retry), the help test at main.rs:1703, and the `--help` text",
+      "kind": "code",
+      "test": "cargo test --locked -p athena-cli (main.rs unit tests) and `cargo run -- retry --help`. `run` is the only caller of `commands::ask` and `commands::retry`; the help test checks the retry help text, which only gains a sentence. The `[parallel] max_concurrency` drain path reaches `athena.retry`, not the CLI commands, so it is unaffected.",
+      "reason": null
+    },
+    {
+      "name": "status output for such jobs",
+      "dependent": "crates/athena-cli/tests/drain.rs and crates/athena-core/tests/ that call `status()` on records holding a failed job with a queued retry (steward-queued retries)",
+      "kind": "code",
+      "test": "cargo test --locked (full run): they gain one next line, and a search found no test that asserts `next` is empty or equal to a list (only land.rs:991, an unrelated assert_eq).",
+      "reason": null
+    },
+    {
+      "name": "test helpers used by the flaky-test fix",
+      "dependent": "crates/athena-cli/tests/retry.rs:728 `run_retry`, `reject_then_ask_again` (retry.rs:711, four callers) and `Lines` in crates/athena-cli/tests/common/mod.rs:326",
+      "kind": "code",
+      "test": null,
+      "reason": "The shared helpers are not changed; the flaky test uses a local variant of `reject_then_ask_again` and the existing `Lines` type, so the other callers and tests that use `Lines` are unaffected."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New test in crates/athena-cli/tests/retry.rs. `setup(&model)` and `reject(&model, &athena, 'remove the readme', None, true)` close a rejected job with its introspection recorded. The existing unguarded `athena.queue_retry(&job, ..)` queues the first retry. The test records `fx.head()` and the number of request jobs from `Records::load`, then calls `queue_retry_by_hand(&job, false, ..)`, `retry_by_hand(&job, false, ..)` and `guard_hand_ask('try again on <job>', false)`.",
+      "command": "cargo test --locked -p athena-cli --test retry a_hand_retry_of_a_failed_job_with_a_retry_queued_is_refused_naming_it",
+      "observes": "Each call returns Err whose text holds the queued retry's id and 'Nothing was started'. The head and the request-job count are unchanged. `cargo test --locked` runs it with the rest of the suite.",
+      "fails_without": "Without the guard `queue_retry_by_hand` queues a second retry: the call returns Ok, the head moves and the job count rises, so the test fails on all three assertions.",
+      "seam": "Production entry points: `Athena::queue_retry_by_hand`, `Athena::retry_by_hand` and `Athena::guard_hand_ask` in reading.rs, all passing through `retry_request`. Fixture: `Fixture`, `setup` and `reject` (retry.rs:103-137) with the scripted `Model`, injected through `fx.athena(model.script(..))` (retry.rs:109), no fake of the guard. Fixture exists; the three hand methods are added by plan steps 2-4."
+    },
+    {
+      "criterion": 2,
+      "method": "New test in retry.rs. `reject(.., true)` closes a rejected job; then `athena.stop()` and `athena.introspect_job(&JobId::parse(&job).unwrap(), &Lines::default())` run as tests/introspection.rs:1543-1548 does, which makes `run_or_defer` write the deferred event (introspect.rs:1630-1634). Then `queue_retry_by_hand(&job, false, ..)` and `retry_by_hand` are called. A twin test without `stop()` has the review recorded, so the pending check alone separates the cases.",
+      "command": "cargo test --locked -p athena-cli --test retry a_hand_retry_while_the_failure_review_is_pending_is_refused",
+      "observes": "Err whose text says the failure review of the job is pending. The head and request-job count are unchanged, and `athena.pending_introspections()` still holds the one event.",
+      "fails_without": "Without the pending check the call is refused by the kill switch with a different message ('the kill switch is on'), or queues the retry; the assertion on the 'failure review ... pending' text fails either way.",
+      "seam": "Production entry points: `retry_by_hand` and `queue_retry_by_hand`, using the new `Athena::failure_review_pending` in introspect.rs (added by step 2). Fixture: the existing `Fixture`/`setup`/`reject`. The pending file is produced by the existing `stop()` and `introspect_job`, so no file is written by hand and no logic sits in a double."
+    },
+    {
+      "criterion": 3,
+      "method": "New test `a_hand_retry_with_nothing_open_or_pending_queues_as_before`: after `reject(.., true)`, `queue_retry_by_hand(&job, false, ..)` succeeds. The new retry is then closed (or dropped) and a second `retry_by_hand` succeeds again. All existing tests in retry.rs run unchanged in the same binary, including the repeated unguarded retries at retry.rs:266-292, 1111 and 1138.",
+      "command": "cargo test --locked -p athena-cli --test retry",
+      "observes": "The request is queued as 'try again on <job>' exactly as `queue_retry` records it, and the whole retry.rs binary passes. Core callers are covered by `cargo test --locked -p athena-core` and the drain tests inside `cargo test --locked`.",
+      "fails_without": "If the guard refused a job with no open retry and no pending review, the new test fails; if the guard leaked into the unguarded `retry`/`queue_retry`, the existing multiple-retry tests fail.",
+      "seam": "Same hand entry points and fixture as criterion 1 (`queue_retry_by_hand`, `retry_by_hand`; `Fixture` injection through `fx.athena(..)`). Hand methods added by steps 3-4; fixture exists."
+    },
+    {
+      "criterion": 4,
+      "method": "New test in retry.rs. After `queue_retry` has queued one retry, `queue_retry_by_hand(&job, true, ..)` is called and returns the second retry; the result's `Overridden` is passed to `record_override`. A variant goes through `guard_hand_ask(text, true)`. A third case passes `force = true` on a job with nothing open or pending.",
+      "command": "cargo test --locked -p athena-cli --test retry a_forced_hand_retry_queues_a_second_retry_and_records_an_intervention",
+      "observes": "Ok; a second retry job with request 'try again on <job>' exists (request-job count rises by one). `Records::load(..).interventions` holds one Intervention with category OverrodeDecision, source User and job equal to the new retry, whose text names the retry it went past. In the third case no Intervention is written.",
+      "fails_without": "Without `force` handling the second call is refused, or no Intervention is written; the test asserts both the job count and the record.",
+      "seam": "Production entry points: `Athena::queue_retry_by_hand(job, force = true, ui)` and `Athena::record_override` in reading.rs, which commits through the existing `commit_records` (as `correct` does, reading.rs:1480-1519). Fixture: the existing `Fixture`; the Intervention is read back through `Records::load`, no double of the logic. Added by steps 3-4."
+    },
+    {
+      "criterion": 5,
+      "method": "New `#[cfg(test)] mod failed_job_next_lines_tests` in status.rs (name chosen so the filter matches it). It builds `Records::default()` and fills `records.jobs` entries directly with `Request`, `Outcome` and a `JobRecords` state, as `loaded` and `timed_job` do (status.rs:3365-3468; those helpers are private to another test module, so the new module has its own small `job(id, text, state)` builder). Cases: (a) failed job with `pending = true` gives a line containing 'failure review pending'; (b) failed job with a queued retry gives a line with that retry's id and its follow-up text; (c) B retries A and C, a second retry of A, is queued, so B's line names C; (d) a rejected retry of an interrupted job gives no line (the retry.rs:1226 case); (e) a declined or closed retry gives no line. A retry.rs test also reads `athena.status().unwrap().next` after `queue_retry`.",
+      "command": "cargo test --locked -p athena-core --lib failed_job_next_lines",
+      "observes": "The returned lines, and `StatusView.next` in the retry.rs test, contain the texts and ids above and nothing for (d) and (e).",
+      "fails_without": "Without the helper the lines are absent, so each assertion on 'failure review pending', the queued retry id and the ancestor retry id fails.",
+      "seam": "Production entry points: `failed_job_next_lines` (called from `Athena::status`) and `open_retry_in_chain` (reading/retry.rs). The `pending` argument is `&dyn Fn(&str) -> bool`: the unit test passes a closure, production passes `Athena::failure_review_pending`, whose own logic is covered by criterion 2, so no logic under test sits in the double. Records are built in memory with public fields, so no store is needed. Added by step 5."
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff. `force: bool` is on `Command::Retry` and `Command::Ask` (main.rs) and passed by `run` (main.rs:1283-1289) into `commands::retry` and `commands::ask`. The brief's caller lists show these are the only hand commands that reach `queue`, `queue_to_run`, `ask`, `queue_retry` or `retry`. In reading.rs a single guard is in `retry_request`, used by `retry_by_hand`, `queue_retry_by_hand` and `guard_hand_ask`. `grep -n \"open_retry_in_chain\" crates` shows reading.rs and status.rs as the only two readers besides its definition.",
+      "command": "grep -n \"force\" crates/athena-cli/src/main.rs crates/athena-cli/src/commands.rs crates/athena-core/src/reading.rs",
+      "observes": "`--force` appears in main.rs and commands.rs; the guard's refusal text appears once in reading.rs. The main.rs help test for retry (main.rs:1703) still passes in `cargo test --locked`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Check that the diff lists no change to crates/athena-core/src/steward.rs, scope_guard.rs, run/ or crates/athena-cli/src/drain.rs, and nothing under records/. `grep -n \"queue_retry(\\|\\.retry(\" crates/athena-core/src/scope_guard.rs crates/athena-cli/src/drain.rs crates/athena-core/src/run/pin.rs` still shows the unguarded calls. The CHANGELOG [Unreleased] diff holds an Added entry for the guard and `--force` and a Fixed entry for the flaky test.",
+      "command": "git diff --stat",
+      "observes": "The diff touches only the 8 listed files; the existing drain, scope_guard and steward tests still pass in `cargo test --locked`.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "The producer first runs this command alone in a shell loop (at least 20 runs), then `cargo test --locked`, keeping the first run's lines and the producer-run count, and writes the commands and what they showed into the CHANGELOG Fixed entry as the root cause (D43). It then changes the test as decided. The verifier runs the command above, `cargo test --locked -p athena-cli --test retry` and `cargo test --locked`, each as a whole command.",
+      "command": "cargo test --locked -p athena-cli --test retry a_failed_check_retries_from_the_base",
+      "observes": "All three pass. The test passes whether the advisory in-loop check sends the failed check back (3 producer runs) or skips, times out or is busy (2 runs), because it asserts the failed check from the first job's Verification record and the retry-from-base property on `seen.last()`. The CHANGELOG entry states the measured root cause and cites the commands that ran.",
+      "fails_without": "The unmodified test failed in the full run with left 2, right 3 at retry.rs:1006 when the advisory check sent nothing back. After the change that shape passes, but the test still fails if the retry does not start from the base (it would carry greeting.txt or the first attempt's README) or if the first job's `test` check did not fail.",
+      "seam": "Production entry points: `Athena::ask` and `Athena::go` through `reject_then_ask_again` (retry.rs:711) and `run_retry` (retry.rs:728). Fixture: `Fixture::new` with its own tempdirs for repo and state (tests/common/mod.rs:139-151), so no state is shared between tests. The scripted agent comes from `two_phases(first, second)` (retry.rs:617), injected through `fx.athena(script)` (common/mod.rs:197); the first `go` gets a retained `Lines` (common/mod.rs:326, Default + Ui). Everything exists today except the retained-Lines variant of the first step, which plan step 6 adds inside the test."
+    },
+    {
+      "criterion": 9,
+      "method": "Read the CHANGELOG [Unreleased] entry. It says the change refuses more hand retries by design, names the three reasons (a retry already queued or running, an open retry of an ancestor, a pending failure review), gives the share as an estimate (expected 10% of newly refused readings, not measured), and names `--force` as the override that records an intervention, plus the stated limit of the pending check.",
+      "command": "grep -n \"10%\" CHANGELOG.md",
+      "observes": "The sentence is present and labelled as an estimate.",
+      "fails_without": null
+    },
+    {
+      "criterion": 10,
+      "method": "The producer runs the three Athena checks and reads their output (D43): `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` over the whole workspace, each as a whole command. The verifier runs the same three. Run alone, `cargo test --locked -p athena-cli --test retry` and `cargo test --locked -p athena-core` give a faster signal first.",
+      "command": "cargo test --locked",
+      "observes": "All three exit 0. The `cargo test --locked` output shows the new retry.rs tests, the new status.rs tests and the fixed flaky test passing.",
+      "fails_without": "A formatting, lint or test failure anywhere in the workspace fails it, for example a caller of the changed `retry_request` return shape, an unused `Overridden` field flagged by clippy, or a test left red. The earlier rejected job failed exactly here, because the producer never ran the whole workspace.",
+      "seam": "Production entry points: the workspace gates themselves, `cargo fmt`, `cargo clippy --all-targets` and `cargo test --locked`, as run by Athena's checks. Fixtures: every test builds its own `Fixture`, `Records::default()` or temp state, injected as it is today; no fake is added by this criterion. It exists today; the producer's step 8 runs it on the final tree."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "1ad93799e98f7e41af169400a1b729c64f35326ac797429b0f7fb8cd13c41a9e"
+}

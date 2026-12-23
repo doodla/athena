@@ -9024,9 +9024,13 @@ fn a_priority_record_overrides_the_priority_in_the_request_text() {
     // By its words the low request comes after the unmarked one.
     let before = drain::plan(&steps, 4.0, &Quiet).unwrap();
     assert_eq!(before.plan.order, [other.as_str(), slow.as_str()]);
-    // Read, so no longer queued: a priority cannot be set now.
-    let late = athena.set_priority(slow.as_str(), "urgent").unwrap_err();
-    assert!(late.to_string().contains("only a queued request"), "{late}");
+    // Read, so no longer queued: a priority can still be set, and the plan honours it.
+    let read = Records::load(&fx.git, &fx.head()).unwrap().jobs[slow.as_str()].state();
+    assert_eq!(read, JobState::Proposed);
+    athena.set_priority(slow.as_str(), "urgent").unwrap();
+    let steps = real_steps(&athena, &lander);
+    let moved = drain::plan(&steps, 4.0, &Quiet).unwrap();
+    assert_eq!(moved.plan.order, [slow.as_str(), other.as_str()]);
 
     // A second pair, left queued: the record changes plan order and status, not the request.
     let fx = Fixture::new();
@@ -9075,7 +9079,7 @@ fn a_priority_record_overrides_the_priority_in_the_request_text() {
 }
 
 #[test]
-fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_not_queued() {
+fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_not_open() {
     let fx = Fixture::new();
     let athena = fx.athena(deterministic());
     let (job, _) = athena.queue("Tidy the notes in docs.").unwrap();
@@ -9090,7 +9094,7 @@ fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_
     assert!(!error.to_string().is_empty());
     assert_eq!(fx.head(), head, "a refused priority commits nothing");
 
-    // Once read the request is proposed, not queued.
+    // Once read the request is proposed, and still accepts a priority.
     athena.ask("Tidy the other notes in docs.", &Quiet).unwrap();
     let records = Records::load(&fx.git, &fx.head()).unwrap();
     let read = records
@@ -9101,10 +9105,38 @@ fn setting_a_priority_rejects_an_unknown_level_an_unknown_job_and_a_job_that_is_
         .id()
         .as_str()
         .to_string();
+    let request_before = records.jobs[&read].request.clone();
+    athena.set_priority(&read, "urgent").unwrap();
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&read].request, request_before);
+    assert_eq!(records.jobs[&read].priorities.len(), 1);
+    let listed = athena
+        .status()
+        .unwrap()
+        .open
+        .into_iter()
+        .find(|l| l.id == read)
+        .unwrap();
+    assert_eq!(listed.priority, Priority::Urgent);
+
+    // A running job is refused, and nothing is committed.
     let head = fx.head();
-    let error = athena.set_priority(&read, "urgent").unwrap_err();
+    athena
+        .state
+        .registry()
+        .register(std::process::id() as i32, &read, "producer")
+        .unwrap();
+    let error = athena.set_priority(&read, "low").unwrap_err();
+    assert!(error.to_string().contains("is running"), "{error}");
+    assert_eq!(fx.head(), head);
+    athena.state.registry().reap();
+
+    // A closed job stays refused.
+    athena.close(&read, "no longer wanted", &Quiet).unwrap();
+    let head = fx.head();
+    let error = athena.set_priority(&read, "low").unwrap_err();
     assert!(
-        error.to_string().contains("only a queued request"),
+        error.to_string().contains("only an open request"),
         "{error}"
     );
     assert_eq!(fx.head(), head);

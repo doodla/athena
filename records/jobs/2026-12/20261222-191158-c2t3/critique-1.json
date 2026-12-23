@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-191158-c2t3",
+  "round": 1,
+  "at": "2026-12-22T19:24:12.75108683Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The pending-review check only fires while the kill switch is on, when retries are already refused. The real pending window, a review in flight after the job closes, is not detected.",
+      "evidence": "`run_or_defer` writes `introspect-pending/job-<id>.json` only when `registry().stopped()` (introspect.rs:1630-1634). `start_with` turns the switch off and at once runs the queue, removing each file on success (manage.rs:511-514; introspect.rs:1759-1767). So the file outlives the switch only after a failed rerun. While the switch is on, `ask` and `queue_to_run` already refuse (reading.rs:997, 1258, 1273). The plan's own criterion-2 'fails without' note says that without the check the call is still refused by the kill switch, so the check changes only the message. `--force` cannot get past it either. The case the guard exists for is the job already closed Rejected or Failed while `introspect_job` still runs in the `go` process (run/mod.rs:457-460). A hand retry in that window loses the introspection seed (`has_retry_introspection`, reading.rs:1420), and the plan leaves this case undetected by design. Fix: Make 'pending' exact for the in-flight case as well. In `introspect_job`, write a state marker such as `introspect-running/job-<id>` holding the owner pid before the model call, and remove it afterwards. `failure_review_pending` then returns true when the deferred file exists, or when that marker exists and its owner is alive (use the registry or a pid check, so a crash does not block forever). Demonstrate this with the kill switch off: a scripted Introspector call calls `queue_retry_by_hand` from inside the fake script and sees the refusal. A forced call in the same window must queue and record the intervention.",
+      "location": "Decision 4 / Step 2 (`Athena::failure_review_pending`), Demonstration for criterion 2",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The flake fix is fixed before step 1 measures anything. It tolerates both outcomes, so it can hide the real cause. Its timeout hypothesis is impossible here.",
+      "evidence": "The fixture's test check is `sh -c \"test -f README.md && ...\"` (tests/common/mod.rs:80). check_timeout_s is 14400 (athena.toml:53), so a timeout cannot happen. Check slots are per state directory (state.rs:425; slots.rs:143-152), and each Fixture has its own state tempdir (common/mod.rs:149-151). Disk is stubbed with `plenty_of_space` (common/mod.rs:199). What remains is an error that `settle_loop_checks` turns into a skip line naming that error (checks.rs:434-439), for example `env::build` reading process env (checks.rs:487) or a slot waiter. The plan's reason for rejecting a test keyed on the skip line ('a timeout prints no line') therefore fails. Accepting `seen.len()` of 2 or 3 whatever the cause would pass even if a production fault makes the advisory step error out. The root-cause default forbids that. The plan also gives no path for the case where 20 isolated runs do not reproduce the failure, which leaves the D43 root-cause sentence with nothing to cite. Fix: Choose the fix from what step 1 shows. Keep the first run's lines (already planned). Assert `seen.len() == 3` unless those lines hold the 'checks not run before the verifier' line, and print that line on failure. If the line names shared process state or a production error, isolate the state or fix the production cause. Add an explicit branch for 'not reproduced': run the full suite several times with the lines kept, then name the cause from the recorded skip reason. State in the CHANGELOG exactly what was and was not observed.",
+      "location": "Decision 8 / Step 6 / Demonstration for criterion 8 (flaky test a_failed_check_retries_from_the_base)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The plan treats a re-ask as only 'try again on <job>'. A same-text re-ask of a failed job is not guarded, though the reading lists re-asks and the code has a re-ask relation.",
+      "evidence": "The reading says 'hand retry, re-ask and follow-up refuse when a linked retry is open'. scope_guard.rs:248-251 defines `same_text_as`: 'The nearest earlier request with the same request text that had not been accepted: this one is a re-ask of it.' The plan's `guard_hand_ask` returns None for any text that `retried_job` does not match (reading/retry.rs:201-204). So `athena ask '<the failed job's request text>'` while a retry of that job is queued is never refused. Criterion 6 asks for `--force` on every hand command that queues a re-ask, and the plan adds the flag to `ask` without guarding this form. Fix: Either extend `guard_hand_ask` to resolve a same-text re-ask of a closed failed or rejected job, reusing the scope_guard relation rather than a new text match, and run the chain check on that job with a test; or state in the plan, help text and CHANGELOG why same-text re-asks are excluded, and get that scope confirmed.",
+      "location": "Decision 2 / Decision 9 (scope of 're-ask')",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A Proposed retry that was read but never accepted or declined counts as open with no time limit, so it blocks later hand retries until the user declines it or uses `--force`.",
+      "evidence": "`athena retry <job>` without `--yes` leaves a Proposed job (commands.rs:50-52 show_proposal). The plan counts Proposed as open, and only Declined or closed jobs stop counting (Decision 3). Fix: Make the refusal message say how to clear a Proposed retry (decline it, or `go` it), and add a case for a Proposed retry to the criterion 1 or criterion 5 tests.",
+      "location": "Decision 3 (`open_retry_in_chain` open states)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The deliverables list marks steward.rs and athena-data records/core.rs as 'modify', but the plan leaves them unchanged and does not say so in its Files list.",
+      "evidence": "The Expected deliverables list both files as modify. The reading's assumptions put them out of scope unless a read-only helper is needed. The plan's criterion 7 demonstration says the diff touches 'only the 8 listed files'. Fix: Add a line to the Files list saying that steward.rs and records/core.rs are intentionally unchanged, citing criterion 7 and the reading's assumption.",
+      "location": "Files list vs Expected deliverables",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan puts one guard in `retry_request` (reading.rs:1383) behind hand-only entry points. That keeps the automatic callers unchanged: drain.rs:5769, scope_guard.rs:1575 and run/pin.rs:188. I confirmed that commands.rs:10, 26, 30, 44 and 50 are the only command-side paths that queue or read. The chain helper is shared by the guard and status, and `--force` reuses the existing Intervention kind. Its dependents list matches what I found by searching. Three parts are unsound. (1) The 'failure review pending' signal is the deferred queue file. That file exists only while the kill switch is on (introspect.rs:1630-1655; `start` at manage.rs:505-514 runs and removes the queue). While the switch is on, `ask` and `queue_to_run` already refuse (reading.rs:997, 1258, 1273). So the new check mostly changes only the error message, and the plan's own criterion-2 demonstration admits this. The real window goes undetected: the job is closed and `introspect_job` is still running (run/mod.rs:460). (2) The flaky-test fix is chosen before any measurement. It loosens the count to 2 or 3, so the test passes whatever the cause. Its timeout hypothesis cannot hold, because check_timeout_s is 14400 (athena.toml:53) and the check is `sh -c test -f`. That works against the root-cause default, and the plan says nothing about what happens if 20 runs do not reproduce the failure. (3) The plan reads 're-ask' as only 'try again on'. The code has its own re-ask relation, `same_text_as` (scope_guard.rs:249-251), and a same-text re-ask of a failed job is never guarded. All three can be fixed by the planner, so the verdict is revise."
+}
