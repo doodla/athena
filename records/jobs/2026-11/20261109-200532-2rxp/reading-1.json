@@ -1,0 +1,124 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261109-200532-2rxp",
+  "n": 1,
+  "at": "2026-12-23T17:17:20.51225387Z",
+  "invocation_seq": 2,
+  "base_commit": "2dfa1903cf9395b8798c7874f13188b85feb5f93",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Show policy denials to the error review for failed or rejected jobs",
+  "summary": "When the error review's event is built for a failed or rejected job (event_of_job in introspect.rs), add each producer and verifier invocation's policy_denials (tool and detail, redacted then clipped) beside its report, plus a test. Retry of job 20261031-043143-vbee's evidence: that job's own request is not redone; only the review input change is made.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "tested",
+      "how": "Adds a unit test and requires fmt, clippy and test to pass."
+    },
+    {
+      "id": "root-cause",
+      "how": "Fixes the review input at the point it is built, not for the one job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "The criterion runs a test that fails without the change."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/introspect.rs (event_of_job builds `what` from failure_details and producer_report_block; producer_report_block redacts all strings in one pass via make_redactor, then clips with clip/TEXT_CAP; the file never mentions invocations or policy_denials) and crates/athena-data/src/records.rs (Denial {tool, detail}; InvocationRecord.policy_denials: Vec<Denial>). No new record or data file is added, so no record allow-list or AnyRecord change is needed. No refusal rule is added.",
+    "Existing code: the change extends event_of_job and reuses clip, TEXT_CAP, DETAIL_CAP, more() and the redactor path used by producer_report_block in crates/athena-core/src/introspect.rs; job records already hold invocations (JobRecords::invocations in crates/athena-core/src/store.rs).",
+    "Goal and audience: the error review (a model given the event text) should see denied commands so it names them as the cause; the maintainer judges this by reading the review input and the test.",
+    "Job 20261031-043143-vbee is cited only as evidence. Its candidate changed no files (its four recorded deliverables CHANGELOG.md, crates/athena-cli/tests/drain.rs, crates/athena-cli/tests/status_durations.rs and crates/athena-core/src/run/tests.rs were never changed), so no work is kept; those files are dropped and out of scope here, and its findings (no CHANGELOG entry or timings) do not apply to this request.",
+    "Denials are added for both Failed and Rejected jobs, for producer and verifier invocations, only when an invocation has at least one denial; the count shown is capped by DETAIL_CAP with a more-line.",
+    "Denial text is passed through the same redactor pass and clip as the producer report block in the same file, so a secret in a denial detail does not reach the review.",
+    "CHANGELOG.md gets an entry as the default-written deliverable."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-core/src/introspect.rs builds a job with a producer invocation holding a policy_denials entry (tool and detail) and a failed or rejected outcome, and asserts the denial tool and detail text appear in the event's `what`; run `cargo test -p athena-core introspect` and see it pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Grep of crates/athena-core/src/introspect.rs for `policy_denials` shows the non-test code reads it for producer and verifier invocations, and the diff shows the tool and detail passed through the redactor and then clip(…, TEXT_CAP), the same order as producer_report_block.",
+      "kind": "content"
+    },
+    {
+      "text": "The new test fails if the denial code is removed: the assertion on the denial text is on the output of event_of_job (or the helper it calls), not on a constant; verifier checks by reading the diff and running `cargo test -p athena-core introspect`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff touches only crates/athena-core/src/introspect.rs and CHANGELOG.md; no other behavior changes, and `git diff` shows no edits to athena.toml, defaults.toml or records/.",
+      "kind": "content"
+    },
+    {
+      "text": "Recorded Athena checks for `cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree, and existing tests still pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry under Unreleased describing that the error review now receives policy denials.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.9
+    }
+  ],
+  "out_of_scope": [
+    "Any work from job 20261031-043143-vbee: CHANGELOG timings entry, crates/athena-cli/tests/drain.rs, crates/athena-cli/tests/status_durations.rs, crates/athena-core/src/run/tests.rs (dropped)",
+    "Changing how denials are recorded or the Denial record type",
+    "Changing the introspection prompt, schema or prompt files",
+    "Changing athena.toml or defaults.toml",
+    "Adding denials to other roles' invocations or to non-job events"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.75,
+      "p_verification_passes": 0.7,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.5,
+        "p50": 1.3,
+        "p90": 4.5
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2000.0,
+        "p90": 4800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6804123711340206,
+      "p_user_intervenes": 0.08968253968253968,
+      "cost_usd": {
+        "p10": 0.5623139354736411,
+        "p50": 1.7272413,
+        "p90": 7.976934070480317
+      },
+      "wall_time_s": {
+        "p10": 635.0060323716677,
+        "p50": 2397.025866992328,
+        "p90": 5732.494300642453
+      }
+    }
+  },
+  "departures": null
+}
