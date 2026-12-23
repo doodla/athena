@@ -1,0 +1,167 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261223-074351-4dzw",
+  "n": 1,
+  "at": "2026-12-23T09:04:28.685665821Z",
+  "invocation_seq": 2,
+  "base_commit": "c828a12c739b759d50f60235990293b93ea5042f",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Let athena priority change any open, non-running request",
+  "summary": "Retry of job 20261222-194513-16t4: `athena priority <job> <level>` accepts any open request that is not running (queued, read/proposed, interrupted), so an urgent read request runs ahead of older high ones in plan and drain. Fixes the earlier findings: a new appended decision amending D122, a plan test with older high-priority items, and the stale 'queued request' wording in records.rs and hestia.rs.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Criteria check an urgent read request ordering ahead of older high items in drain::plan, not the existence of code."
+    },
+    {
+      "id": "tested",
+      "how": "fmt, clippy and test criteria on the final tree."
+    },
+    {
+      "id": "root-cause",
+      "how": "The guard, help text, docs, the hestia message and the D122 decision are all updated, not only one instance."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the person running Athena (Sri) needs to move five already-read high-priority design requests ahead of 72 older high ones; plan and drain order by the latest priority record, then age.",
+    "Previous result, job 20261222-194513-16t4 (rejected, verdict fail): its candidate changed CHANGELOG.md, crates/athena-cli/src/main.rs, crates/athena-cli/tests/drain.rs, crates/athena-core/src/reading.rs and docs/records.md. All five are kept as deliverables and built on. Each finding is addressed: (1) major, no decision appended: append a new decision amending D122 with a Provenance bullet; (2) major, plan test lacked older high items: the test is rewritten; (3) minor, stale doc comment at crates/athena-data/src/records.rs:520: fixed; (4) nit, hestia.rs:2985 message: reworded. crates/athena-cli/src/drain.rs and docs/decisions.md were listed but not changed by the candidate; drain.rs stays a low-probability deliverable, decisions.md is now needed.",
+    "Code survey: read crates/athena-core/src/reading.rs (set_priority, set_hold), crates/athena-core/src/store.rs (priority records, latest by n wins), crates/athena-core/src/hestia.rs:2985 (reprioritise message), crates/athena-data/src/records.rs (priority record doc at line 520). The entry point is `athena priority` in crates/athena-cli/src/main.rs, which calls set_priority. Plan and drain rank through drain::plan in crates/athena-cli/src/drain.rs by the latest priority record, then age. The records validation accepts `athena.priority/1` through `AnyRecord::Priority` and `check_record_file` in crates/athena-data/src/records.rs:1455. The change edits only a doc comment there, adds no record type or file, and the existing round-trip tests cover it. Priority is measured directly through the order drain::plan returns, not through a stand-in.",
+    "Existing change: the guard in set_priority should mirror set_hold: accept Queued, Proposed and Dispatched/interrupted, refuse a running job (self.running) and closed or landed jobs.",
+    "D122 in docs/decisions.md (about lines 3020-3041) says priority is accepted only for a queued request and rejects alternative (f). The new decision amends it; docs/decision-links.toml gets a link only if the amend rule requires it.",
+    "The change refuses fewer readings, not more, so no refusal-rate criterion applies."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A test in crates/athena-cli/tests/drain.rs creates at least two older high-priority queued items and one read (proposed) request, sets the read request to urgent, and asserts drain::plan orders it ahead of every older high item. Run `cargo test -p athena-cli --test drain`; it passes.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test asserts set_priority on a running job is refused with a message saying it is running, and on a landed or closed job is still refused, with HEAD unchanged. Run `cargo test -p athena-cli --test drain`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test shows a priority record on a read job appears in status().open priority and in plan order, with the request record unchanged. Run `cargo test -p athena-core`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "grep finds no 'only a queued request can be given a priority' in crates/ or docs/. set_priority in crates/athena-core/src/reading.rs accepts Queued, Proposed and Dispatched, checks self.running, and its doc comment says so.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/decisions.md has a new appended decision that amends D122 and names D122 in a Provenance bullet. No existing entry is edited. The diff of docs/decisions.md contains only added lines.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/records.md priority rows, the `priority` help text in crates/athena-cli/src/main.rs, the doc comment at crates/athena-data/src/records.rs:520 and the message at crates/athena-core/src/hestia.rs:2985 no longer say priority applies only to a queued request.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has a new entry under Unreleased/Changed for the change.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass on the final tree, as recorded by Athena's checks.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/records.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.1
+    }
+  ],
+  "out_of_scope": [
+    "Changing how equal priorities are ordered (age) or the urgent/high tier caps.",
+    "Changing hold or release behavior.",
+    "Reordering Sri's five requests themselves; that is an operator action after the change lands.",
+    "Editing records/ or existing docs/decisions.md entries."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.75,
+      "p_verification_passes": 0.7,
+      "p_user_intervenes": 0.08,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2200.0,
+        "p90": 5200.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.7009950248756219,
+      "p_verification_passes": 0.6789940828402367,
+      "p_user_intervenes": 0.0900398406374502,
+      "cost_usd": {
+        "p10": 0.5619556535960392,
+        "p50": 1.7252369870848179,
+        "p90": 7.966504858702782
+      },
+      "wall_time_s": {
+        "p10": 634.487061375368,
+        "p50": 2389.4557119240003,
+        "p90": 5674.706522741725
+      }
+    }
+  },
+  "departures": "Slightly higher pass odds than the reference because the earlier findings are known and specific.",
+  "hard_reason": "It changes a rule that can refuse work (the guard in set_priority) and how requests are ordered in plan and drain.",
+  "producer_effort": "high"
+}
