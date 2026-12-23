@@ -50,6 +50,17 @@ enum Command {
         /// Only record the request, to be read and run later with `athena go`; no model is called.
         #[arg(long)]
         later: bool,
+        /// Ask even though the request is a retry ("try again on <job>") or the words of a failed job, and
+        /// that work already has an open attempt in its line (a retry or re-ask that is queued, proposed,
+        /// blocked or running) or its failure review is pending. Without it that ask is refused and nothing
+        /// is recorded. With it the ask goes on and records an intervention (overrode-decision). Limits: a
+        /// typed follow-up that carries the introspection's proposed request links to no job and is not
+        /// guarded; a review is seen as pending only while its deferred file exists or the process that
+        /// runs it is alive (not in the few milliseconds before it starts, and a reused process id keeps a
+        /// dead owner's review pending); a deferred review that failed to run stays pending until `athena
+        /// start` records it.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -65,6 +76,15 @@ enum Command {
         /// reads and runs it (the reading is in the worker's log; its acceptance stays unresolved).
         #[arg(long)]
         yes: bool,
+        /// Retry even though the line of work already has an open attempt (a retry or re-ask that is queued,
+        /// proposed, blocked or running) or the failure review of one of its failed jobs is pending. Without
+        /// it the retry is refused and nothing is recorded. With it the retry goes on and records an
+        /// intervention (overrode-decision). It does not override the refusal of an interrupted job that
+        /// was already retried. A review is seen as pending only while its deferred file exists or the
+        /// process that runs it is alive; a deferred review that failed to run stays pending until `athena
+        /// start` records it.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1284,9 +1304,15 @@ fn run(cli: Cli) -> Result<u8> {
             request,
             yes,
             later,
+            force,
             json,
-        } => commands::ask(request, yes, later, json),
-        Command::Retry { job, yes, json } => commands::retry(job, yes, json),
+        } => commands::ask(request, yes, later, force, json),
+        Command::Retry {
+            job,
+            yes,
+            force,
+            json,
+        } => commands::retry(job, yes, force, json),
         Command::Propose { json } => commands::propose(json),
         Command::ScoreJev { cut, derive, json } => commands::score_jev(cut, derive, json),
         Command::Review {

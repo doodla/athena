@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-150253-pgjv",
+  "round": 1,
+  "at": "2026-12-22T15:10:25.193236629Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The plan's definition of 'failure review pending' (a file in the introspection pending queue) misses the real pending window. In practice the refusal almost never fires, and when it does it hides the kill-switch refusal.",
+      "evidence": "`defer` writes the queue file only when the kill switch is on (introspect.rs:1631-1632). While the switch is on, `ask` and `queue_to_run` already refuse every retry through `refuse_if_stopped` (reading.rs:997, 1041). `athena start` turns the switch off and then runs the queue straight away (manage.rs:511-513). So the new refusal mostly replaces the kill-switch message with 'review pending'. A user who then runs `--force` still hits the switch. In the one case where the switch is off, the file can outlive the review: `run_pending_introspections` keeps the file when `introspect` returns Err (introspect.rs:1768). That leaves the stuck block that Decision 2 says its definition avoids. Meanwhile the live case is not detected. `go_with_stages` commits the Rejected/Failed close and then runs `introspect_job` synchronously, which is a model call (run/mod.rs:454-460). During that time the review has been requested and has no result, which is the brief's definition, but no queue file exists. Fix: Define pending as either of two cases. (1) The job is closed rejected or failed, has no Rejection/Failure introspection record dated at or after its outcome, and a live process still works on the job's close, e.g. via `worked_on` or the registry entry of the introspection run. The producer must confirm what marks that and cite it. (2) The queued event file. Put the kill-switch refusal before the pending-review check, so a user with the switch on is told about the switch. In the criterion-2 test, cover the in-progress case, not only a hand-written queue file.",
+      "location": "Approach (b) / Decision 2 / Criterion 2; crates/athena-core/src/introspect.rs:1630-1634, 1763-1768; crates/athena-core/src/run/mod.rs:454-460; crates/athena-core/src/reading.rs:997, 1041",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The hand re-ask path (`athena ask \"try again on <id>\"`, through `guard_hand_request` and `record_override` in commands::ask) has no demonstration. Decision 8 claims forms c and d are covered, but no demonstration uses them.",
+      "evidence": "Every demonstration calls only `retry_by_hand` or `queue_retry_by_hand`. None calls `guard_hand_request`, uses 'try again on' text through ask, or retries a retry (form d via `retry_target` and `retried_job`). Decision 8 nonetheless says 'Forms a, b, c and d are covered by the new tests'. The reading puts re-ask commands in scope. Criterion 6 requires `--force` on them, and the reading requires the intervention on force. Fix: Add tests that call the same entry point `commands::ask` uses (ideally one core function, see the minor finding on placement). Cover: refusal of 'try again on <id>' in mixed case with trailing punctuation while a retry is queued, nothing recorded; a forced re-ask that writes one intervention; and a retry of a retry (form d) being refused against the original target.",
+      "location": "Decision 6 / Decision 8 / Demonstrations (criteria 1-4); Step 6 (commands::ask)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "No test runs the command a person actually types. Every test calls library methods, so if `commands::retry` kept calling `athena.retry`/`queue_retry`, or passed `force` wrongly, all criterion tests would still pass.",
+      "evidence": "`commands` lives in the binary only. lib.rs exports backtest, decisions, display, drain, hooks, pushback, slot_exec, strategy and wiring, not commands. The only binary test planned is the `--help` check. The reading's audience is the person running `athena retry` by hand, and the behavior-evidence default asks for the behavior in the real component. Fix: Add binary tests with `CARGO_BIN_EXE_athena` in the fixture repo. (a) `athena retry <job>` with a retry already queued exits non-zero, names the retry id on stderr, and leaves the head unchanged. (b) `athena ask \"try again on <job>\"` does the same. Neither needs a model, because the guard runs before any reading. Optionally add (c) `athena retry <job> --force --yes`, asserting that the queued job and the intervention exist, as detach.rs tests do for `--yes`.",
+      "location": "Demonstrations criteria 1-4 'Test seam'; crates/athena-cli/src/commands.rs:34-53; crates/athena-cli/src/lib.rs (no `commands` module)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Checking only the newest standing retry lets a queued retry be duplicated, and the `--force` flow this change adds creates exactly that case.",
+      "evidence": "`retries_by_job` keeps the first (newest) retry per job (retry.rs:249-264). After `--force` there are two retries. If the newer one runs and fails, it hides the older one that is still queued, and an unforced hand retry passes the guard. Fix: In the guard, scan `job_history(records)` for every retry of the target whose state is not Closed, instead of only the newest entry of `retries_by_job`. That entry is still read-only and unchanged for the drain.",
+      "location": "Decision 3 / Risks ('retries_by_job keeps only the newest retry'); crates/athena-core/src/reading/retry.rs:246-268",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The ask path calls the guard and `record_override` from three places in commands.rs rather than through one shared core path.",
+      "evidence": "Step 6 calls `guard_hand_request` before `queue`, `queue_to_run` and `ask`, and `record_override` after each, all inside the binary's commands.rs. Criterion 6 and the root-cause default want the guard once, in the shared path in reading.rs. Fix: Add one core function, such as `ask_by_hand(text, mode, force, ui)`, or have `queue_retry_by_hand`/`retry_by_hand` take the text. It runs the guard, the queue or ask step, and the override record, so commands.rs only passes `force`.",
+      "location": "Step 6 / Criterion 6 (commands::ask)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The new status lines repeat what open work already shows, may overlap `stopped_lines`, and read the pending directory once per failed job.",
+      "evidence": "A queued or proposed retry already gets an `athena go <id>` next line (status.rs:1238-1240). `stopped_lines` (status.rs:1292) already lists the retry owed for stopped lines. `failure_review_pending` reads the directory once for each closed failed job in the history. Fix: Read the pending events once per `status()` call. Skip a failed job whose retry line `stopped_lines` already prints. Check that `stopped_lines` tests and the scope_guard status tests (scope_guard.rs:2797) still pass.",
+      "location": "Step 5 (failed_job_retry_lines); crates/athena-core/src/status.rs:1232-1292",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Two listed deliverables, records/core.rs and steward.rs, are deliberately left unedited.",
+      "evidence": "The plan justifies this: OverrodeDecision exists at records.rs:152, and the steward holds no per-job pending state. It matches the reading's 'reuse' assumption. A verifier that compares against the deliverables list may still flag it. Fix: Say this explicitly in the CHANGELOG or change description so the verifier sees it was intended.",
+      "location": "Approach, last sentences; Expected deliverables",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read reading.rs, reading/retry.rs, introspect.rs, run/mod.rs, status.rs, commands.rs and tests/retry.rs; I ran nothing. The plan matches the reading and the code in most places. It names the right files and functions, which all exist at the cited lines: `retry_request` at reading.rs:1383, `retries_by_job` at retry.rs:246, `pending_introspections` at introspect.rs:1676, and `Command::Retry` at main.rs:1289. It also correctly keeps the guard off the automatic callers (drain.rs:5769, run/pin.rs:188, scope_guard.rs:1575), so `a_rejected_job_can_be_retried_twice` still passes. Three major problems remain. (1) The plan defines 'failure review pending' as the deferred-introspection queue file. That file exists only while the kill switch is on, and then retries are already refused, so the new refusal almost never fires and can mask the switch message. It also misses the real window: a job closed rejected or failed while `introspect_job` is still running (run/mod.rs:454-460). (2) The hand re-ask path, `ask \\\"try again on <id>\\\"` with `--force`, has no demonstration, despite Decision 8's claim. (3) No test runs the `athena retry` or `ask` command a person types: all tests call library methods, so whether the CLI is actually wired to the guard goes unshown. All three can be fixed without changing the overall design, so the verdict is revise."
+}

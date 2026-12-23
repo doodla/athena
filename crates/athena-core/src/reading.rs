@@ -73,6 +73,76 @@ pub use surveys::*;
 pub use terms::*;
 pub use topics::*;
 
+/// How a retry request treats an open attempt or a pending failure review in the line of the job it retries.
+/// The automatic paths (drain, steward) pass `Off`; the hand commands pass `On`, or `Force` with `--force`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryGuard {
+    Off,
+    On,
+    Force,
+}
+
+impl RetryGuard {
+    fn from_force(force: bool) -> RetryGuard {
+        if force {
+            RetryGuard::Force
+        } else {
+            RetryGuard::On
+        }
+    }
+}
+
+/// What `--force` went past: the job the hand command retries (or whose words it asked again) and the
+/// refusals that would have stopped it. [`Athena::record_override`] writes it down once the new job exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overridden {
+    /// The job whose line held the open attempt or the pending review.
+    pub subject: String,
+    /// The refusals passed, each as the refusal text says them.
+    pub reasons: Vec<String>,
+}
+
+/// What stands in the way when the line of `subject` already holds the open attempt `open`: the fact, and
+/// what to do about it. The refusal text is `{fact}; {remedy}`.
+fn open_attempt_text(
+    records: &Records,
+    open: &str,
+    subject: &str,
+    running: bool,
+) -> (String, String) {
+    let state = records
+        .jobs
+        .get(open)
+        .map_or("unknown", |j| j.state().name());
+    let close = if running {
+        String::new()
+    } else {
+        format!(" or close it with `athena close {open} --why \"...\"`")
+    };
+    (
+        format!("job {open} ({state}) already stands for the same work as job {subject}"),
+        format!("{}{close}", retry_follow_up(records, open, running)),
+    )
+}
+
+/// What stands in the way when the failure review of `job` is pending: the fact, and what to do about it.
+fn review_pending_text(job: &str) -> (String, String) {
+    (
+        format!(
+            "the failure review of job {job} is pending: its introspection is running, or it waits for `athena start`"
+        ),
+        "wait for it to be recorded (a deferred review that failed to run stays pending until `athena start` records it)"
+            .into(),
+    )
+}
+
+/// The refusal of a hand command: `fact; remedy`, that nothing was started and what `--force` does.
+fn hand_refusal((fact, remedy): &(String, String)) -> String {
+    format!(
+        "{fact}; {remedy}. Nothing was started. To go on anyway, pass --force: it goes on and records an intervention."
+    )
+}
+
 /// Whether two readings promise the same work: the same capability, the same class of work, and the same
 /// deliverables (path and action). Probabilities, wording, criteria and forecasts may differ. A reading
 /// with no capability (a decline) is never the same scope as anything.
@@ -1362,9 +1432,216 @@ impl Athena {
     /// has a retry standing for it (see [`retries_by_job`]) is refused, naming that retry; a retry closed
     /// without running does not count.
     pub fn retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(Proposal, bool)> {
-        let (request, seeded) = self.retry_request(job_ref, ui)?;
+        let (request, seeded, _) = self.retry_request(job_ref, ui, RetryGuard::Off)?;
         let proposal = self.ask(&request, ui)?;
         Ok((proposal, seeded))
+    }
+
+    /// `athena retry <job>` typed by hand: [`retry`](Athena::retry) after the hand guard. The retry is refused,
+    /// with nothing recorded, when the line of work already holds an open attempt (a retry or a re-ask that is
+    /// queued, proposed, blocked or running) or when the failure review of one of its failed jobs is pending.
+    /// With `force` the retry goes on and the third value says what was passed; the caller records it with
+    /// [`record_override`](Athena::record_override) once the new job exists. The automatic paths (drain,
+    /// steward) call `retry` and are not guarded.
+    pub fn retry_by_hand(
+        &self,
+        job_ref: &str,
+        force: bool,
+        ui: &dyn Ui,
+    ) -> Result<(Proposal, bool, Option<Overridden>)> {
+        let (request, seeded, overridden) =
+            self.retry_request(job_ref, ui, RetryGuard::from_force(force))?;
+        let proposal = self.ask(&request, ui)?;
+        Ok((proposal, seeded, overridden))
+    }
+
+    /// [`queue_retry`](Athena::queue_retry) after the hand guard of [`retry_by_hand`](Athena::retry_by_hand).
+    pub fn queue_retry_by_hand(
+        &self,
+        job_ref: &str,
+        force: bool,
+        ui: &dyn Ui,
+    ) -> Result<(JobId, String, bool, Option<Overridden>)> {
+        let (request, seeded, overridden) =
+            self.retry_request(job_ref, ui, RetryGuard::from_force(force))?;
+        let (job, commit) = self.queue_to_run(&request)?;
+        Ok((job, commit, seeded, overridden))
+    }
+
+    /// The hand guard of `athena ask`, made before anything is recorded or read. When `text` is a retry
+    /// ("try again on <job>") of a rejected, failed, timed out, stale or interrupted job, or the words of a
+    /// request whose line has such a job, it reads the line the new request would join (a probe request, built
+    /// as the stored one is, added to a copy of the records) and refuses like [`retry_by_hand`](Athena::retry_by_hand)
+    /// when that line holds an open attempt or a pending failure review. Any other text is not guarded
+    /// (`Ok(None)`), and core `ask` gives its own errors. Limit: a typed follow-up that carries the
+    /// introspection's proposed request links to no job in the records, so it is not guarded.
+    pub fn guard_hand_ask(&self, text: &str, force: bool) -> Result<Option<Overridden>> {
+        self.state.registry().reap();
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let head = self.head()?;
+        let records = crate::store::Records::load(&self.git, &head)?;
+        let jc = JobConfig::at(&self.git, &head)?;
+        let named = retried_job(&records, text);
+        if let Some(job) = &named {
+            let state = records.jobs.get(job.as_str()).map(JobRecords::state);
+            let retryable = match state {
+                Some(JobState::Dispatched) => !self.running(job.as_str()),
+                Some(JobState::Closed(
+                    OutcomeState::Rejected
+                    | OutcomeState::Failed
+                    | OutcomeState::TimedOut
+                    | OutcomeState::Stale,
+                )) => true,
+                _ => false,
+            };
+            if !retryable {
+                return Ok(None);
+            }
+        }
+        let probe_text = match &named {
+            Some(job) => format!("{RETRY_PREFIX}{job}"),
+            None => text.to_string(),
+        };
+        let (mut request, _) = self.new_request(&probe_text, &jc, &records)?;
+        // The probe sorts after every request, so the oldest-first order reads it last.
+        let newest = records
+            .request_jobs()
+            .iter()
+            .filter_map(|j| j.request.as_ref().map(|r| r.received_at))
+            .max();
+        if let Some(newest) = newest
+            && let Some(after) = newest.checked_add(jiff::SignedDuration::from_secs(1)).ok()
+            && after > request.received_at
+        {
+            request.received_at = after;
+        }
+        let probe = request.job.as_str().to_string();
+        let probe_records = with_probe(records, request);
+        let requests = crate::scope_guard::request_records(&probe_records);
+        let standing = line_standing(&probe_records, &requests, &probe, &|j| self.worked_on(j));
+        if named.is_none() && standing.failed.is_empty() {
+            return Ok(None);
+        }
+        let subject = named
+            .as_ref()
+            .map(|j| j.as_str().to_string())
+            .or_else(|| standing.failed.first().map(|(id, _)| id.clone()))
+            .unwrap_or_default();
+        self.hand_guard(
+            &probe_records,
+            &standing,
+            &subject,
+            RetryGuard::from_force(force),
+        )
+    }
+
+    /// The one guard of the hand commands, for [`retry_by_hand`](Athena::retry_by_hand) and
+    /// [`guard_hand_ask`](Athena::guard_hand_ask). It refuses (naming the open attempt first, then the pending
+    /// failure review of any rejected or failed job of the line) unless `mode` is `Off` or `Force`. With `Force`
+    /// it returns what was passed, for [`record_override`](Athena::record_override). Nothing is written.
+    fn hand_guard(
+        &self,
+        records: &Records,
+        standing: &crate::reading::LineStanding,
+        subject: &str,
+        mode: RetryGuard,
+    ) -> Result<Option<Overridden>> {
+        if mode == RetryGuard::Off {
+            return Ok(None);
+        }
+        let mut reasons = Vec::new();
+        if let Some(open) = &standing.open {
+            reasons.push(open_attempt_text(
+                records,
+                open,
+                subject,
+                self.worked_on(open),
+            ));
+        }
+        let pending = standing.failed.iter().find(|(id, state)| {
+            matches!(state, OutcomeState::Rejected | OutcomeState::Failed)
+                && JobId::parse(id).is_ok_and(|job| self.failure_review_pending(&job))
+        });
+        if let Some((id, _)) = pending {
+            reasons.push(review_pending_text(id));
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        if mode == RetryGuard::On {
+            bail!("{}", hand_refusal(&reasons[0]));
+        }
+        Ok(Some(Overridden {
+            subject: subject.to_string(),
+            reasons: reasons.into_iter().map(|(fact, _)| fact).collect(),
+        }))
+    }
+
+    /// Records that `--force` went past the hand guard: one intervention (category overrode-decision, source
+    /// observed, so status lists no follow-up for it), committed after the new `job` exists. A commit error is
+    /// a line to the user and not a failure: the retry already exists.
+    pub fn record_override(&self, overridden: &Overridden, job: &JobId, ui: &dyn Ui) {
+        if let Err(error) = self.commit_override(overridden, job, ui) {
+            ui.line(&format!(
+                "could not record that --force was used: {error:#}"
+            ));
+        }
+    }
+
+    fn commit_override(&self, overridden: &Overridden, job: &JobId, ui: &dyn Ui) -> Result<()> {
+        let head = self.head()?;
+        let records = crate::store::Records::load(&self.git, &head)?;
+        let jc = JobConfig::at(&self.git, &head)?;
+        let class = records
+            .jobs
+            .get(overridden.subject.as_str())
+            .and_then(|j| j.class())
+            .map(str::to_string)
+            .or_else(|| jc.config.classes.list.first().cloned())
+            .ok_or_else(|| anyhow::anyhow!("the configuration lists no class of work"))?;
+        let id = RecordId::generate(crate::now());
+        let what = format!(
+            "Started job {job} with --force although {}",
+            overridden.reasons.join(" and ")
+        );
+        let intervention = Intervention {
+            id: id.clone(),
+            at: crate::now(),
+            what: what.clone(),
+            why: "The user asked to start another attempt at work that already had one open or a failure review pending."
+                .into(),
+            class_of_work: class,
+            category: InterventionCategory::OverrodeDecision,
+            job: Some(job.clone()),
+            source: InterventionSource::Observed,
+            with_staged_changes: false,
+        };
+        let subject = crate::truncate_at_word(
+            &format!(
+                "Record an intervention: {}",
+                what.lines().next().unwrap_or("")
+            ),
+            crate::SUBJECT_MAX,
+        );
+        let commit = self.commit_records(
+            &[NewFile::record(&AnyRecord::Intervention(intervention))],
+            &message(
+                &subject,
+                "Why: the guard of the hand retry was passed with --force.\nCategory: overrode-decision.",
+                &[
+                    ("Athena-Intervention", id.as_str().to_string()),
+                    ("Athena-Job", job.as_str().to_string()),
+                ],
+            ),
+        )?;
+        ui.line(&format!(
+            "recorded   intervention {id} (--force) · {}",
+            &commit[..commit.len().min(12)]
+        ));
+        Ok(())
     }
 
     /// `athena retry <job> --yes` for a launcher that hands the work to a detached worker: makes the guards
@@ -1372,15 +1649,21 @@ impl Athena {
     /// [`queue_to_run`](Athena::queue_to_run), without calling a model. `athena go <job>` or a drain reads and
     /// runs the queued job. The flag says whether the introspection record would seed the reading.
     pub fn queue_retry(&self, job_ref: &str, ui: &dyn Ui) -> Result<(JobId, String, bool)> {
-        let (request, seeded) = self.retry_request(job_ref, ui)?;
+        let (request, seeded, _) = self.retry_request(job_ref, ui, RetryGuard::Off)?;
         let (job, commit) = self.queue_to_run(&request)?;
         Ok((job, commit, seeded))
     }
 
-    /// The guards of a retry, before any reading: a paused line, an interrupted job already retried, the
+    /// The guards of a retry, before any reading: a paused line, an interrupted job already retried, (for a
+    /// hand retry, `mode` On or Force) an open attempt or a pending failure review in the line of the job, the
     /// job the retry really targets and the admission budget. Returns the request to read ("try again on
-    /// <target>") and whether the introspection record seeds it.
-    fn retry_request(&self, job_ref: &str, ui: &dyn Ui) -> Result<(String, bool)> {
+    /// <target>"), whether the introspection record seeds it, and what `--force` passed (mode Force only).
+    fn retry_request(
+        &self,
+        job_ref: &str,
+        ui: &dyn Ui,
+        mode: RetryGuard,
+    ) -> Result<(String, bool, Option<Overridden>)> {
         let head = self.head()?;
         let records = crate::store::Records::load(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
@@ -1411,6 +1694,26 @@ impl Athena {
         // the job it retried, so the stored request and every reader of that link see the real chain. The
         // pause check and the interrupted-retry guard above keep the job the user named.
         let target = crate::preflight::retry_target(&records, &id);
+        // The hand guard reads the line of the named job (the target is in it): an open attempt or a pending
+        // failure review. It runs only for a job `ask` accepts for a retry, and before anything is printed.
+        let interrupted = job.state() == JobState::Dispatched && !self.running(id.as_str());
+        let retryable = interrupted
+            || matches!(
+                job.state(),
+                JobState::Closed(
+                    OutcomeState::Rejected
+                        | OutcomeState::Failed
+                        | OutcomeState::TimedOut
+                        | OutcomeState::Stale
+                )
+            );
+        let overridden = if mode != RetryGuard::Off && retryable {
+            let requests = crate::scope_guard::request_records(&records);
+            let standing = line_standing(&records, &requests, id.as_str(), &|j| self.worked_on(j));
+            self.hand_guard(&records, &standing, id.as_str(), mode)?
+        } else {
+            None
+        };
         if target != id {
             ui.line(&format!(
                 "retry      job {id} stopped at the capability preflight without doing work; this retries job {target}, the job it retried"
@@ -1437,7 +1740,7 @@ impl Athena {
                 }
             ));
         }
-        Ok((request, seeded))
+        Ok((request, seeded, overridden))
     }
 
     /// `athena correct`: records a one-line correction (or an answer), and reads again.

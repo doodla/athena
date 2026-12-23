@@ -1131,6 +1131,62 @@ fn proposal_next_lines(
     next
 }
 
+/// The next-step lines for the recent jobs that ended without landing (`recent`, newest first): the open
+/// attempt in the job's line, once per attempt and for the newest failed job that reaches it, and a pending
+/// failure review, once per job. It reads the same [`crate::reading::line_standing`] as the guard of a hand
+/// retry, so status and the refusal agree for a retry, a retry of an ancestor and a re-ask. `pending` says
+/// whether a job's failure review is pending, `running` whether a process works on a job.
+fn failed_job_next_lines(
+    records: &Records,
+    requests: &[crate::scope_guard::RequestRecord],
+    recent: &[JobLine],
+    pending: &dyn Fn(&str) -> bool,
+    running: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut next = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
+    for line in recent {
+        let id = line.id.as_str();
+        let Some(job) = records.jobs.get(id) else {
+            continue;
+        };
+        let state = job.state();
+        let JobState::Closed(
+            OutcomeState::Rejected
+            | OutcomeState::Failed
+            | OutcomeState::TimedOut
+            | OutcomeState::Stale,
+        ) = state
+        else {
+            continue;
+        };
+        let standing = crate::reading::line_standing(records, requests, id, running);
+        if let Some(open) = standing.open
+            && !shown.contains(&open)
+        {
+            let open_state = records
+                .jobs
+                .get(open.as_str())
+                .map_or("unknown", |j| j.state().name());
+            let follow_up = crate::reading::retry_follow_up(records, &open, running(&open));
+            next.push(format!(
+                "job {id}: job {open} ({open_state}) already stands for the same work   # {follow_up} · or: athena close {open} --why \"...\" · a new retry needs --force"
+            ));
+            shown.push(open);
+        }
+        if matches!(
+            state,
+            JobState::Closed(OutcomeState::Rejected | OutcomeState::Failed)
+        ) && pending(id)
+        {
+            next.push(format!(
+                "job {id}: failure review pending   # its introspection is running or waits for `athena start`; a retry made now misses it · or: athena retry {id} --force"
+            ));
+        }
+    }
+    next
+}
+
 impl Athena {
     /// Whether a process of the registry still works on `job`.
     pub fn running(&self, job: &str) -> bool {
@@ -1288,6 +1344,15 @@ impl Athena {
             next.push("athena start   # the kill switch is on; new work is blocked".into());
         }
         next.extend(self.open_job_next_lines(&records, &scan.open));
+        // A recent job that did not land shows the attempt that stands for it, or the review it waits for.
+        let requests = crate::scope_guard::request_records(&records);
+        next.extend(failed_job_next_lines(
+            &records,
+            &requests,
+            &scan.recent,
+            &|id| athena_data::JobId::parse(id).is_ok_and(|job| self.failure_review_pending(&job)),
+            &|job| self.worked_on(job),
+        ));
         // Every open request of a line that stopped shows the retry it is owed or why it ends.
         next.extend(self.stopped_lines(&records));
         // Marks that no longer hold under the current attempts are not shown.
@@ -4855,6 +4920,188 @@ pub(crate) mod reading_rule_tests {
         assert_eq!(listed[0]["overdue"], false);
         assert_eq!(listed[3]["id"], "design-review");
         assert_eq!(listed[3]["overdue"], true);
+    }
+}
+
+#[cfg(test)]
+mod failed_job_next_lines_tests {
+    use super::*;
+    use athena_data::JobId;
+    use athena_data::records::{Outcome, Request};
+
+    /// How a built job stands.
+    #[derive(Clone, Copy)]
+    enum Is {
+        Queued,
+        Running,
+        Ended(OutcomeState),
+    }
+
+    fn jid(n: u32) -> JobId {
+        JobId::parse(&format!("20261101-2000{:02}-{:04x}", n % 60, n)).unwrap()
+    }
+
+    fn id(n: u32) -> String {
+        jid(n).as_str().to_string()
+    }
+
+    fn job(n: u32, text: &str, is: Is) -> JobRecords {
+        let mut j = JobRecords {
+            id: Some(jid(n)),
+            request: Some(Request {
+                job: jid(n),
+                text: text.into(),
+                received_at: jiff::Timestamp::from_second(1_000_000 + i64::from(n)).unwrap(),
+                channel: "cli".into(),
+            }),
+            ..JobRecords::default()
+        };
+        if matches!(is, Is::Running) {
+            let stub: athena_data::records::Job = serde_json::from_value(serde_json::json!({
+                "id": jid(n).as_str(), "kind": "request", "title": "t", "class_of_work": "docs",
+                "capability": null, "accepted_reading": null, "accepted_by": null,
+                "owner": { "role": "producer", "capability": null, "model": null, "note": null },
+                "verifier_model": null, "caps": null, "base_commit": null, "config_sha256": null,
+                "defaults_sha256": null, "athena": null, "driver": null, "brief_sha256": null,
+                "dispatched_at": null, "request_path": null, "request_sha256": null, "cost": null,
+                "tokens": null, "note": null, "pin": null
+            }))
+            .unwrap();
+            j.job = Some(stub);
+        }
+        if let Is::Ended(state) = is {
+            j.outcome = Some(Outcome {
+                job: jid(n),
+                state,
+                reason: "r".into(),
+                at: jiff::Timestamp::UNIX_EPOCH,
+                totals: None,
+                branch: None,
+                base_commit: None,
+                candidate_commit: None,
+                after_blocked: false,
+                through_commit: None,
+            });
+        }
+        j
+    }
+
+    fn retry_of(n: u32) -> String {
+        format!("try again on {}", jid(n))
+    }
+
+    /// The lines for the jobs `recent` (newest first), where `pending` jobs have a review pending and the
+    /// jobs `alive` have a process.
+    fn lines(
+        jobs: &[(u32, String, Is)],
+        recent: &[u32],
+        pending: &[u32],
+        alive: &[u32],
+    ) -> Vec<String> {
+        let mut records = Records::default();
+        for (n, text, is) in jobs {
+            records.jobs.insert(id(*n), job(*n, text, *is));
+        }
+        let requests = crate::scope_guard::request_records(&records);
+        let recent: Vec<JobLine> = recent
+            .iter()
+            .map(|n| job_line(&records.jobs[&id(*n)], "rejected"))
+            .collect();
+        let pending: Vec<String> = pending.iter().map(|n| id(*n)).collect();
+        let alive: Vec<String> = alive.iter().map(|n| id(*n)).collect();
+        failed_job_next_lines(
+            &records,
+            &requests,
+            &recent,
+            &|j| pending.iter().any(|p| p == j),
+            &|j| alive.iter().any(|p| p == j),
+        )
+    }
+
+    const REJECTED: Is = Is::Ended(OutcomeState::Rejected);
+
+    #[test]
+    fn a_failed_job_whose_review_is_pending_says_so() {
+        let jobs = [(1, "remove it".to_string(), REJECTED)];
+        let said = lines(&jobs, &[1], &[1], &[]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("failure review pending"), "{said:?}");
+        assert!(lines(&jobs, &[1], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_failed_job_with_a_queued_retry_names_the_retry() {
+        let jobs = [
+            (1, "remove it".to_string(), REJECTED),
+            (2, retry_of(1), Is::Queued),
+        ];
+        let said = lines(&jobs, &[1], &[], &[]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&id(2)), "{said:?}");
+        assert!(said[0].contains("athena go"), "{said:?}");
+    }
+
+    #[test]
+    fn a_retry_of_an_ancestor_is_one_line_for_the_newest_failed_job() {
+        // A is rejected, B (a retry of A) is rejected, C is a queued retry of A.
+        let jobs = [
+            (1, "remove it".to_string(), REJECTED),
+            (2, retry_of(1), REJECTED),
+            (3, retry_of(1), Is::Queued),
+        ];
+        let both = lines(&jobs, &[2, 1], &[], &[]);
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(both[0].starts_with(&format!("job {}", id(2))), "{both:?}");
+        assert!(both[0].contains(&id(3)), "{both:?}");
+        let only_b = lines(&jobs, &[2], &[], &[]);
+        assert_eq!(only_b.len(), 1, "{only_b:?}");
+        assert!(only_b[0].contains(&id(3)), "{only_b:?}");
+    }
+
+    #[test]
+    fn a_rejected_retry_of_an_interrupted_parent_is_not_blocked_by_the_parent() {
+        let jobs = [
+            (1, "remove it".to_string(), Is::Running),
+            (2, retry_of(1), REJECTED),
+        ];
+        assert!(lines(&jobs, &[2], &[], &[]).is_empty());
+        let said = lines(&jobs, &[2], &[], &[1]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&id(1)), "{said:?}");
+    }
+
+    #[test]
+    fn a_dropped_or_closed_retry_gives_no_line() {
+        for state in [OutcomeState::Dropped, OutcomeState::Closed] {
+            let jobs = [
+                (1, "remove it".to_string(), REJECTED),
+                (2, retry_of(1), Is::Ended(state)),
+            ];
+            assert!(lines(&jobs, &[1], &[], &[]).is_empty(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_queued_re_ask_of_the_same_words_gives_a_line() {
+        let jobs = [
+            (1, "Remove the README".to_string(), REJECTED),
+            (2, "remove the readme!".to_string(), Is::Queued),
+        ];
+        let said = lines(&jobs, &[1], &[], &[]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&id(2)), "{said:?}");
+    }
+
+    #[test]
+    fn an_open_same_words_ancestor_is_named_by_a_rejected_re_ask() {
+        // A (queued, never run) and B (the same words, rejected): B's line holds A, which is still open.
+        let jobs = [
+            (1, "remove it".to_string(), Is::Queued),
+            (2, "remove it".to_string(), REJECTED),
+        ];
+        let said = lines(&jobs, &[2], &[], &[]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&id(1)), "{said:?}");
     }
 }
 

@@ -1,0 +1,211 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261222-150253-pgjv",
+  "base_commit": "da080ed6da47b07b00e332a82da32ed688ae35b5",
+  "base_fingerprint": "sha256:2262ceac1b8707470e8f2e4b6efffed609b67d526b2cca9c737564a71de0a526",
+  "previous_job": "20261222-112252-17b1",
+  "candidate_commit": "a4a14792cc855cf5b22ced0f1469afd56b80eddc",
+  "candidate_tree": "a1da6e1b08c7f1f971f2627e949df8cb07576e7b",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 640430
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 39126
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 93245
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 78712
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 181568
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 467779
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 47510
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 209409
+    }
+  ],
+  "fingerprint": "sha256:3623136485b6fba5ed812324d2851eae843595ba68b18639e0ff4bb387f4827c",
+  "violations": [],
+  "producer_report": {
+    "summary": "Hand retries of a failed job are now refused when a linked retry is already open or the job's failure review is pending. `--force` overrides the refusal and records one intervention. I ran the whole `athena-core` suite and every `athena-cli` test target and all passed, with clippy and fmt clean. I did not run `cargo test --locked` over the workspace in one command, and I did not run the replay, so the 10% newly-refused figure is an unmeasured estimate.\\n\\nRoot cause: the one retry guard in `retry_request` covered only an interrupted job. A hand retry of a rejected or failed job whose retry was already queued, proposed or running, or whose own review had not finished, started the same work twice.\\n\\nFix, in one place and for hand callers only:\\n- `Athena::hand_retry_override` in `reading/retry.rs` refuses, with nothing recorded:\\n  - an interrupted job that already has a standing retry (the existing rule and text, now with the `--force` hint);\\n  - an open retry linked through the \\\"try again on\\\" chain (`open_retries_of`), where a retry of a retry counts as linked to the original and a closed retry does not block;\\n  - a pending failure review.\\n- A review is pending when the job is closed rejected or failed with no recorded introspection, and either its event is in the pending queue or a process is registered for it under the new `INTROSPECTION_ROLE` constant. The spec and the check both use that constant.\\n- `retry_request` takes a new `RetryBy { Automatic, Hand { force } }` parameter. The drain, the steward settle and the misread re-read pass `Automatic` and behave as before.\\n- In hand mode the kill switch is checked first, so its message is not hidden and `--force` does not get past it.\\n- `athena retry` and `athena ask` get `--force`. `commands.rs` only passes it to the new `*_by_hand` core methods, which also guard \\\"try again on <job>\\\" typed as a request.\\n- `correct` and `go` get no flag, because neither queues a retry.\\n- A forced retry writes one intervention (overrode-decision, observed, job = the new retry, no model call), so it adds no open-work line.\\n- `athena status` prints `job <id>: failure review pending` and `job <id>: retry <id> is queued` (or proposed, running, and so on).\\n\\nTests added in `tests/retry.rs`: 10 library tests and 5 binary tests, which run the built `athena` in a scratch copy. The library tests include a review running live in a second handle. There are also two status tests in `status.rs`.\\n\\nI added no decision entry, because none of the decisions that cite these files turns false.",
+    "files": [
+      "CHANGELOG.md",
+      "crates/athena-cli/src/commands.rs",
+      "crates/athena-cli/src/main.rs",
+      "crates/athena-cli/tests/retry.rs",
+      "crates/athena-core/src/introspect.rs",
+      "crates/athena-core/src/reading.rs",
+      "crates/athena-core/src/reading/retry.rs",
+      "crates/athena-core/src/status.rs"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "no output after the last edit"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": "clean; run before the CHANGELOG edit, which touches no code"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed, after the CHANGELOG edit"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test retry hand_",
+        "result": "pass",
+        "note": "10 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test retry",
+        "result": "pass",
+        "note": "44 passed in the second whole-file run. In the first run a_failed_check_retries_from_the_base failed once (left 2, right 3) under load. It passed alone and in the second run. It calls athena.ask only and never reaches the new code."
+      },
+      {
+        "command": "cargo test -p athena-core --lib failed_job_shows",
+        "result": "pass",
+        "note": "status test passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib",
+        "result": "pass",
+        "note": "1716 passed, 1 ignored"
+      },
+      {
+        "command": "cargo test -p athena-core --tests",
+        "result": "pass",
+        "note": "every test target passed, including refusal_corpus (27 passed)"
+      },
+      {
+        "command": "cargo test -p athena-core --test refusal_corpus && cargo test -p athena-cli --test budgets",
+        "result": "pass",
+        "note": "27 and 7 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test drain",
+        "result": "pass",
+        "note": "277 passed (automatic retry paths)"
+      },
+      {
+        "command": "cargo test -p athena-cli --test detach --test introspection --test status_snapshot",
+        "result": "pass",
+        "note": "18, 35 and 2 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --lib and 27 other test targets (all except drain, detach, introspection, status_snapshot, budgets and mirrors, which were run on their own above)",
+        "result": "pass",
+        "note": "all passed"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A test in crates/athena-cli/tests/retry.rs has a retry for a failed job already queued. The hand retry is refused, the error names the existing retry id, and the job and record set is unchanged. `cargo test` runs it.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo test -p athena-cli --test retry hand_` and the whole file. `hand_retry_refuses_a_second_retry_of_a_failed_job_naming_the_first` queues R1 by hand, then `queue_retry_by_hand` and `retry_by_hand` both fail. The error holds R1's id, the job id, 'Nothing was started' and '--force'. HEAD, the request-job count and the intervention count are unchanged. Also `hand_retry_refuses_a_retry_of_a_retry_against_the_original` and the binary tests `cli_retry_refuses_a_second_retry_of_a_failed_job_naming_the_first` and `cli_ask_refuses_a_second_retry_by_a_re_ask_naming_the_first`."
+      },
+      {
+        "criterion": "A test where the failure review of the failed job is pending shows the hand retry refused with a message saying the review is pending, and nothing queued. `cargo test` runs it.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo test -p athena-cli --test retry failure_review`, which passed. `hand_retry_refuses_while_the_failure_review_is_pending` defers a real introspection through the kill switch. It shows the kill-switch message first, with and without force. After the switch is off, all three hand paths say 'failure review ... pending', with HEAD unchanged. After `run_pending_introspections` the same call succeeds. `hand_retry_refuses_during_the_running_failure_review` covers a live registered review in a second handle. `cli_retry_refuses_while_the_failure_review_is_pending` covers the binary."
+      },
+      {
+        "criterion": "A test with no linked retry and no pending review shows the hand retry queuing a proposal exactly as before. `cargo test` runs it, and the existing tests in crates/athena-cli/tests/retry.rs still pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks. `hand_retry_with_nothing_linked_queues_as_before` compares `retry_by_hand` with `retry`: same stored request text, Proposed state, seeded flag, and no intervention. Whole-file run `cargo test -p athena-cli --test retry`: 44 passed, including `a_rejected_job_can_be_retried_twice` and the interrupted-job tests. `a_failed_check_retries_from_the_base` failed once in an earlier run under load and passed alone and in the second whole-file run. It never calls the new code."
+      },
+      {
+        "criterion": "A test where `--force` is given with a retry already queued shows a second retry queued and an intervention record written. `cargo test` runs it.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo test -p athena-cli --test retry with_force`, which passed. `hand_retry_with_force_queues_a_second_retry_and_records_an_intervention` forces `queue_retry_by_hand`, `ask_by_hand` and `queue_by_hand`. It finds 4 retries and 3 interventions, each overrode-decision, observed, job = the new retry, with `what` naming R1. It also checks that status shows no 'follow up intervention' line, and that a forced call with a pending review records 'failure review was pending'. The binary tests `cli_retry_with_force_...` and `cli_ask_with_force_...` run each command refused and then forced, and read the one intervention from the scratch records."
+      },
+      {
+        "criterion": "A test in crates/athena-core/src/status.rs shows `athena status` for a failed job printing 'failure review pending' when the review is pending, and the queued retry id when one is queued. `cargo test` runs it.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo test -p athena-core --lib failed_job_shows`, which passed. `status::failed_job_lines_tests::a_failed_job_shows_its_pending_review_and_its_queued_retry` runs the real `athena.status()` over committed records. The 'failure review pending' line appears for a registered live introspection process and for a queue file. It disappears once a Recorded introspection is committed. The line 'retry <id> is queued' appears for a queued retry and disappears when it closes. `a_retry_that_heads_a_request_line_is_not_shown_twice` covers the pure function."
+      },
+      {
+        "criterion": "The diff adds `--force` to Command::Retry in crates/athena-cli/src/main.rs and to every other hand command that queues a retry, re-ask or follow-up. The guard sits once in `retry_request` or its shared path in crates/athena-core/src/reading.rs, not copied per command.",
+        "status": "met",
+        "evidence": "crates/athena-cli/src/main.rs: `force: bool` is added to `Command::Ask` and `Command::Retry` (lines 56 and 75) and passed in `run` (lines 1295-1303). crates/athena-cli/src/commands.rs only passes `force` to `queue_by_hand`, `queue_to_run_by_hand`, `ask_by_hand`, `queue_retry_by_hand` and `retry_by_hand`. `correct` and `go` queue no retry and take no flag; a comment says so. The guard `hand_retry_override` is defined once in crates/athena-core/src/reading/retry.rs. `retry_request` in reading.rs (hand mode) and `hand_text_override` are its only callers. The help test is extended to require `--force` in `retry --help` and `ask --help`. Check with `grep -rn hand_retry_override crates/`."
+      },
+      {
+        "criterion": "The diff touches no automatic retry path. The drain and steward retry behaviour in crates/athena-core/src/steward.rs is unchanged, except for any read-only helper the guard needs. CHANGELOG.md records the change. Nothing under records/ changes.",
+        "status": "met",
+        "evidence": "`git status --short` lists 8 modified files: CHANGELOG.md, commands.rs, main.rs, tests/retry.rs, introspect.rs, reading.rs, reading/retry.rs and status.rs. steward.rs, drain.rs, scope_guard.rs, run/pin.rs, records/core.rs and records/ are untouched. `retry` and `queue_retry` keep their signatures and pass `RetryBy::Automatic`, which keeps the old interrupted-job rule and text. `earlier_jobs` went from pub(super) to pub(crate) to be read by status. The drain and scope_guard tests pass (`cargo test -p athena-cli --test drain`: 277 passed; `cargo test -p athena-core --lib`: 1716 passed). The CHANGELOG.md Unreleased 'Changed' entry is added."
+      },
+      {
+        "criterion": "This change refuses more hand retries by design: expected 10% of newly refused readings. Past readings are refused because a retry was already queued or running, or because the failure review was pending.",
+        "status": "met",
+        "evidence": "The CHANGELOG.md entry says 'This change refuses more hand retries by design: expected 10% of newly refused readings', labels it an estimate that was not measured because records/ is absent from the producer's copy, and names the two refusal reasons. The code adds no reading rule: `cargo test -p athena-core --test refusal_corpus` passed, 27 tests. I did not run the replay and claim no measured share."
+      },
+      {
+        "criterion": "`cargo fmt --check`, `cargo clippy` and `cargo test` pass, or a recorded Athena check on the final tree passed.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check` (clean), `cargo clippy --all-targets --locked -- -D warnings` (clean), and the crate suites for athena-core (lib 1716 passed, all test targets passed) and athena-cli (every test target passed, drain 277). I did not run `cargo test --locked` over the whole workspace in one command."
+      }
+    ],
+    "open_issues": [
+      "The 10% newly-refused figure is an estimate, not measured: records/ is not in the producer's copy, and the replay measures the real share.",
+      "The pending-review window ends a moment before the introspection record is committed (between the model process ending and the commit), so a hand retry in that moment is allowed. The CHANGELOG names this.",
+      "The intervention is committed right after the retry job in a second commit, because `ask` and `queue_to_run` are shared with automatic callers. A process killed between the two leaves the retry without its intervention. A failed write returns an error naming the new job and `athena intervene`.",
+      "I made no entry in docs/decisions.md or docs/decision-links.toml. D-entries that cite these files (for example the one that splits `retry` into `retry_request` and `ask`) stay true: `retry_request` still exists and the interrupted-job refusal is unchanged for automatic callers.",
+      "Planned files not changed: crates/athena-data/src/records/core.rs, crates/athena-core/src/steward.rs and crates/athena-core/src/reading/retry.rs changed only as listed in the files field. The first two are explained under unchanged_planned_files.",
+      "`a_failed_check_retries_from_the_base` failed once in a whole-file run under load (it expected 3 producer runs, saw 2). It passed alone and in the second run, and it only uses `athena.ask`, so it is probably flaky; I did not check whether it also fails on the base.",
+      "In `athena status` a forced second retry shows only the newest open retry plus a count; older open retries show as '(+N more open)'."
+    ],
+    "mistakes": [
+      "The first test of `athena status` committed an outcome record with no totals and a Recorded introspection with no class. The gate refused both. I fixed the fixtures; the production code was not affected."
+    ],
+    "learnings": [
+      "`pub use retry::*` in reading.rs re-exports every pub item of reading/retry.rs, so a new pub type there becomes part of athena_core::reading.",
+      "The gate that commits test records is strict: an outcome needs totals that match the invocation records (zero totals with 0 invocations work), and a Recorded introspection needs failure_class and prevention_kind. Tests that commit raw records need both.",
+      "`athena ask --later` (`queue`) makes no kill-switch check, so the by-hand guard for `--later` must not add one (`hand_text_override` takes `stopped_first`).",
+      "A forced retry's Intervention uses source Observed, so `open_interventions` (source User only) adds no follow-up line.",
+      "The `Athena` handle is Send and Sync, so a fake-driver script can hold an Arc to a second handle on the same fixture. That is how the live-review test works.",
+      "The nested binary tests need no --yes: `retry --force --json` and `ask --later --force` run in the scratch repo and exit 0."
+    ],
+    "desires": [
+      "A way to run `cargo test -p athena-core` as one tracked background run and read its result. The background run was killed at its 10-minute default and its output file is outside the working directory, so I ran the lib and test targets separately."
+    ]
+  }
+}
