@@ -6809,6 +6809,67 @@ mod tests {
         }
     }
 
+    /// A request in the shape of `work_decisions::approve_request`: the title and the anchor sentence, the
+    /// proposal and rung lines, then the copied `## Source` and `## Evidence` sections.
+    fn steward_request(title: &str, anchor: bool, source: &str, evidence: &str) -> String {
+        let anchor_line = if anchor {
+            "A person approved this proposal from the steward role. Carry the work out as an ordinary change.\n"
+        } else {
+            "Carry the work out as an ordinary change.\n"
+        };
+        format!(
+            "{title}\n\n\
+             {anchor_line}\
+             Everything the proposal cites is copied below; nothing here points at a file you cannot open.\n\n\
+             Proposal: p1 (key k1), queued at 2026-12-20T17:14:05Z by the steward role.\n\
+             Rung of the requirements ladder: 2.\n\n\
+             ## Source\n\n{source}\n\n## Evidence\n\n### 1. {evidence}\n"
+        )
+    }
+
+    #[test]
+    fn a_steward_built_request_whose_evidence_quotes_setup_sh_passes_the_governance_check() {
+        let reading = governed_reading(&["src/site.rs"], &["the site builds"], &["the logo"]);
+        let quoted = "audience rating: run ./setup.sh first, then open the page";
+        let request = steward_request(
+            "Show the homepage evidence",
+            true,
+            "a rating copied from the site",
+            quoted,
+        );
+        check_governance_coverage(&reading, &request).unwrap_or_else(|e| panic!("{e}"));
+        let in_source = steward_request("Show the homepage evidence", true, quoted, "a record");
+        check_governance_coverage(&reading, &in_source).unwrap_or_else(|e| panic!("{e}"));
+        // Control: the same text without the anchor sentence is a hand-written request, matched whole.
+        let hand_written = steward_request(
+            "Show the homepage evidence",
+            false,
+            "a rating copied from the site",
+            quoted,
+        );
+        let error = check_governance_coverage(&reading, &hand_written)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("setup.sh"), "{error}");
+    }
+
+    #[test]
+    fn a_steward_built_request_whose_own_text_names_setup_sh_is_still_refused() {
+        let reading = governed_reading(&["src/site.rs"], &["the site builds"], &["the logo"]);
+        let request = steward_request(
+            "Make setup.sh install jq",
+            true,
+            "a rating copied from the site",
+            "run ./setup.sh first",
+        );
+        let error = check_governance_coverage(&reading, &request)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("setup.sh"), "{error}");
+        let covered = governed_reading(&["src/site.rs"], &["the site builds"], &["setup.sh"]);
+        check_governance_coverage(&covered, &request).unwrap_or_else(|e| panic!("{e}"));
+    }
+
     #[test]
     fn a_deliverable_that_is_a_governance_file_is_still_refused_without_a_criterion_naming_it() {
         // Whatever the request says, and for the deliverable table too: these two refusals remain.

@@ -1,0 +1,197 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261223-114608-cxpx",
+  "round": 1,
+  "at": "2026-12-23T15:33:30.857212659Z",
+  "invocation_seq": 2,
+  "approach": "Add a small helper `own_request_text(request) -> &str` in reading/terms.rs. It returns the text before the exact `## Source` line when the request holds APPROVAL_ANCHOR, and the whole request otherwise. This is the same boundary `plain_request_prose` already uses (terms.rs:226). In check_governance_coverage (checks.rs:679) lowercase and match `own_request_text(request)` instead of `request`. The deliverable-based checks (checks.rs:665-677) stay as they are. Add two unit tests to reading.rs beside the existing governance tests (near 5517 and 6800). One builds a request in the shape of work_decisions::approve_request (work_decisions.rs:299-320) with `./setup.sh` only in Source or Evidence, and expects Ok. The other has the title or own text name setup.sh and expects a refusal that names setup.sh. Update the check's doc comment and add a CHANGELOG entry under Unreleased. setup.sh, xtask and the other readers are not touched. Job 20261220-171405-hdva stays queued and the drain reads it after this lands.",
+  "decisions": [
+    {
+      "choice": "Cut the request at the `## Source` line only for requests that hold APPROVAL_ANCHOR, using a helper next to APPROVAL_ANCHOR in terms.rs; leave `plain_request_prose` untouched.",
+      "reason": "approve_request (work_decisions.rs:299-320) puts title, anchor, Proposal and Rung lines before `## Source` and all copied text after it, so the cut leaves exactly the request's own words. A hand-written request has no anchor and is matched whole as before (criterion 1). Leaving `plain_request_prose` alone keeps check_defined_terms unchanged, which is out of scope.",
+      "rejected": [
+        {
+          "option": "Reuse `plain_request_prose` for the governance match",
+          "why": "It drops quoted spans, example lists and every token holding `/`, `_` or `::` (terms.rs:208-215), so `athena.toml` in backticks or `.github/workflows/pages.yml` in a request would stop matching. That would also change the existing test a_request_naming_a_governance_path_is_refused_until_it_is_covered (reading.rs:5517, requests with backticks and paths)."
+        },
+        {
+          "option": "Also drop fenced or quoted text in every request",
+          "why": "It would reduce refusals beyond the evidence fault and change the whole-text rule for hand-written requests. The request asks only for the copied sections to be left out."
+        },
+        {
+          "option": "Remove `setup.sh` from GOVERNANCE_BY_NAMED_PATH or make the queued job list it as out_of_scope",
+          "why": "That treats the one request, not the matched text; a request that really names setup.sh must still be refused (criterion 3)."
+        }
+      ]
+    },
+    {
+      "choice": "Add no refusal_corpus case and do not edit crates/athena-core/tests/refusal_corpus.rs.",
+      "reason": "Criterion 5 limits the diff to checks.rs, terms.rs, reading.rs tests and CHANGELOG.md. The corpus has no approval-shaped request, so its governance cases are plain requests that are still matched whole and are unaffected. The new unit tests cover the approval form.",
+      "rejected": [
+        {
+          "option": "Add an approval-shaped corpus case",
+          "why": "It would touch a file outside the deliverables and the brief's diff limit."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading/terms.rs",
+      "action": "modify",
+      "purpose": "Add `pub(super) fn own_request_text(request: &str) -> &str`: with APPROVAL_ANCHOR present, return the text before the line that is exactly `## Source` (trim_end, as at terms.rs:226); otherwise the whole request. No change to plain_request_prose.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/checks.rs",
+      "action": "modify",
+      "purpose": "At line 679 use `own_request_text(request).to_lowercase().replace('_', \"x\")` for the GOVERNANCE_BY_NAMED_PATH loop; update the doc comment (the 'request names a path' bullet) to say own words only, not copied Source or Evidence.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "In the tests module, add a small builder for an approve_request-shaped text and two tests: evidence-only `./setup.sh` passes (with an anchorless control that is refused), and own-text `setup.sh` is still refused with the path named. Do not edit existing tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New first entry under `## [Unreleased]` / `### Changed`: governance file names matched only in the request's own words, not in copied Source or Evidence; root cause, fix, limits, the tests, and job 20261220-171405-hdva as the blocked job (queued, not retried here).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read terms.rs:86-90 and 217-239, then add `own_request_text` after APPROVAL_ANCHOR's doc block. Walk `request.split_inclusive('\\n')` tracking a byte offset; return `&request[..offset]` at the first line whose `trim_end()` is `## Source` when `request.contains(APPROVAL_ANCHOR)`; else return `request`. Give it a doc comment saying it is the request's own words, and keep plain_request_prose as it is.",
+    "In checks.rs:679 replace `request.to_lowercase()` with `own_request_text(request).to_lowercase()` (the `use super::*` at line 3 brings in the terms helpers through `pub use terms::*` at reading.rs:73). Update the doc comment bullet at checks.rs:646-647.",
+    "In reading.rs tests, near `a_governance_path_that_only_looks_like_a_name_is_not_named` (line 6800), add `steward_request(title, source, evidence)` that builds the text with the same literals as work_decisions.rs:299-320, and the two tests named in the demonstrations. Test 1: `./setup.sh` only in Source/Evidence gives Ok; the same text without the anchor sentence gives Err naming setup.sh. Test 2: a title naming setup.sh gives Err naming setup.sh; a reading with out_of_scope naming setup.sh gives Ok.",
+    "Add the CHANGELOG.md entry as the first bullet under `### Changed` in `## [Unreleased]`, in the style of the entries at lines 12-16: root cause (the phrase loop matched the whole request, including copied evidence), fix and file, limits (own words means text before `## Source` for an approved-work request; no other request changes; fewer refusals, effect not measured), tests, and job 20261220-171405-hdva.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core`, `cargo test -p athena-core --test refusal_corpus` and `cargo test --locked`. Confirm git diff touches only the four files and not setup.sh, xtask/ or tests/refusal_corpus.rs."
+  ],
+  "risks": [
+    {
+      "risk": "A steward request whose real instruction sits after `## Source` would stop being checked for governance names.",
+      "mitigation": "The cut applies only when APPROVAL_ANCHOR is present, and it stops at the exact `## Source` line, the same rule as plain_request_prose. A hand-written request holding the anchor sentence verbatim is the only way to hide a name, and the existing defined-terms check has the same exposure. The control test shows an anchorless request is matched whole."
+    },
+    {
+      "risk": "Own text that names a governance file only in the Proposal or Rung line would be missed.",
+      "mitigation": "The proposal title is above the anchor, so a title naming setup.sh is still matched. The new own-text test pins that."
+    },
+    {
+      "risk": "The homepage job may still be refused by another reading check once this check passes.",
+      "mitigation": "The change only narrows the matched text, so it refuses fewer readings and adds no new refusal; the effect on real requests is not measured. The run of job 20261220-171405-hdva is outside this diff and happens in Athena's drain after the change lands."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "check_governance_coverage matched text",
+      "dependent": "crates/athena-core/src/reading/checks.rs `check_reading_acceptance` (line 494) and `refusing_check` (line 548), step at line 573, which are called from reading.rs read_once (780), replay.rs:55 check_reading_text, steward.rs:428 queued_work and cli main.rs:783",
+      "kind": "code",
+      "test": null,
+      "reason": "They only receive its Result. The change returns Ok for a request that held a governance name only in copied sections, so they accept more and refuse nothing new. Non-steward requests are matched whole as before. The steward-built path is covered by the new tests, and the plain path by reading.rs:5517 and 5560."
+    },
+    {
+      "name": "check_governance_coverage refusal for a named path",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs cases `request-names-a-governance-file-the-reading-ignores` (line 2776), `request-names-a-governance-file-the-reading-excludes` (2784), `delivery-request-naming-a-workflow-fails-governance-first` (1482) and the invariant test at 3480-3492",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus. Each request is plain text with no APPROVAL_ANCHOR, so own_request_text returns it whole and the outcome is the same. I read the case ids and did not run them. No corpus case has an approval-shaped request, and none is added because of the diff limit (see the decision).",
+      "reason": null
+    },
+    {
+      "name": "the `## Source` cut in terms.rs",
+      "dependent": "crates/athena-core/src/reading/terms.rs `plain_request_prose` (line 220) and `check_defined_terms` (line 319)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib defined_terms",
+      "reason": "The helper is added beside it and plain_request_prose is not edited, so check_defined_terms behaves as before; the defined-terms tests at reading.rs:8366-8437 are unchanged."
+    },
+    {
+      "name": "check name and rule text `check_governance_coverage`",
+      "dependent": "crates/athena-context/src/briefs/reader.rs:308 and briefs.rs:5328 and 5498 (the reader rule line that names `check_governance_coverage`)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The check name, its place in the step list (reading.rs:5888 order test) and the reader rule text stay as they are. The reader set is at 1998 of 2000 tokens (system-facts), so the brief is not edited."
+    },
+    {
+      "name": "check name used as a rule label in status and a doc reference",
+      "dependent": "crates/athena-core/src/status.rs:4425 (`RULE_A` = \"check_governance_coverage\") and admission.rs:167 (comment on the shared governance definition)",
+      "kind": "code",
+      "test": null,
+      "reason": "The name and the error text format are unchanged; only fewer requests reach the refusal."
+    },
+    {
+      "name": "refused reading of the queued homepage fix",
+      "dependent": "job 20261220-171405-hdva (queued) and the drain reading step (steward.rs queued_work)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "The queued job's request is a steward-built text with `./setup.sh` only in copied evidence. After this lands, its next read is no longer refused for that cause. The read and run itself is done by Athena's drain and is not part of this diff."
+    },
+    {
+      "name": "layout of the steward request: anchor sentence and exact `## Source` heading",
+      "dependent": "crates/athena-core/src/work_decisions.rs `approve_request` (line 293) which builds the request layout",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib a_steward_built_request",
+      "reason": "The helper depends on the anchor text (terms.rs:88) and the heading `## Source` at work_decisions.rs:305, the same two that plain_request_prose already depends on. The new test builds the text in that layout; neither source line is changed."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Read the diff of the phrase loop and the helper.",
+      "command": "git diff -- crates/athena-core/src/reading/checks.rs crates/athena-core/src/reading/terms.rs",
+      "observes": "checks.rs:679 lowercases `own_request_text(request)` and not `request` for the GOVERNANCE_BY_NAMED_PATH loop. The helper in terms.rs returns the text before the `## Source` line only when APPROVAL_ANCHOR is present, and the whole request otherwise.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "New unit test in reading.rs, in the tests module next to a_governance_path_that_only_looks_like_a_name_is_not_named. It builds the request text with the same layout as approve_request (title, the anchor sentence, Proposal and Rung lines, then `## Source`, source text, `## Evidence` and `### 1. ... ./setup.sh ...`) and calls check_governance_coverage with `governed_reading(&[\"src/site.rs\"], &[\"the site builds\"], &[\"the logo\"])`. A control asserts that the same text with the anchor sentence removed (a hand-written request) is still refused, so the cut, not the reading, makes it pass.",
+      "command": "cargo test -p athena-core --lib a_steward_built_request_whose_evidence_quotes_setup_sh_passes_the_governance_check",
+      "observes": "Ok for the steward-shaped request; Err naming setup.sh for the anchorless control.",
+      "fails_without": "With the old `request.to_lowercase()` match, the Evidence line `./setup.sh` makes has_phrase true (the `.` and `/` are non-alphanumeric boundaries), governance_is_covered is false for a reading that lists and names no setup.sh, and check_governance_coverage returns Err, so the test fails.",
+      "seam": "Production entry point `check_governance_coverage(&Reading, &str)` (checks.rs:654, pub, called directly in tests at reading.rs:5565 and 6808). Fixture `governed_reading` exists (reading.rs:5451). The request is a plain string built in the test from the same literal layout as work_decisions.rs:299-305; no double is used, and the cut logic is not in the test."
+    },
+    {
+      "criterion": 3,
+      "method": "New unit test. It uses the same builder with the title or the text before `## Source` naming setup.sh (e.g. \"Make setup.sh install jq\") and `./setup.sh` again in the Evidence. It calls check_governance_coverage on an uncovered reading, then on a reading with `out_of_scope` naming setup.sh, which passes. The existing test a_request_naming_a_governance_path_is_refused_until_it_is_covered (reading.rs:5517) is not edited and is run with it.",
+      "command": "cargo test -p athena-core --lib a_steward_built_request_whose_own_text_names_setup_sh_is_still_refused",
+      "observes": "Err whose text contains `setup.sh`; Ok once out_of_scope names it; the existing test still passes.",
+      "fails_without": "If the helper cut the text before the anchor or everywhere, the title naming setup.sh would be dropped and the call would return Ok; the assertion that the error contains `setup.sh` would fail.",
+      "seam": "Same as criterion 2: `check_governance_coverage` and `governed_reading` both exist today."
+    },
+    {
+      "criterion": 4,
+      "method": "Read the new first entry under `## [Unreleased]` / `### Changed`.",
+      "command": "grep -n \"setup.sh\" CHANGELOG.md | head -n 5",
+      "observes": "An entry that says governance file names are matched only in the request's own words and not in copied Source or Evidence, cites job 20261220-171405-hdva and this job, and names the tests.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "List the files in the diff.",
+      "command": "git diff --stat",
+      "observes": "Only crates/athena-core/src/reading/checks.rs, crates/athena-core/src/reading/terms.rs, crates/athena-core/src/reading.rs and CHANGELOG.md appear. setup.sh, xtask/ and tests/refusal_corpus.rs are absent. The checks.rs diff touches only the doc comment and the match line.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Run the whole athena-core suite, which includes the lib tests and tests/refusal_corpus.rs.",
+      "command": "cargo test -p athena-core",
+      "observes": "All pass. Also run `cargo test -p athena-core --test refusal_corpus`. The corpus cases `request-names-a-governance-file-the-reading-ignores` (refuse), `request-names-a-governance-file-the-reading-excludes` (accept) and `delivery-request-naming-a-workflow-fails-governance-first` (refuse) use plain requests that are matched whole, so they are expected unchanged. I read these cases but did not run them.",
+      "fails_without": "Without the helper the two new tests fail (criterion 2 test returns Err; criterion 3 test is unaffected by removal but would fail if the cut were too wide). The existing governance tests (a_request_naming_a_governance_path_is_refused_until_it_is_covered, a_request_with_only_common_words_and_no_governance_path_is_accepted, a_governance_path_that_only_looks_like_a_name_is_not_named, the defined-terms tests at reading.rs:8360-8450) must stay green.",
+      "seam": "Entry points `check_governance_coverage` and `check_reading_acceptance` exist (checks.rs:494, 654). The new tests use the existing `governed_reading` fixture; the step that adds the tests adds no other seam."
+    },
+    {
+      "criterion": 7,
+      "method": "Run Athena's three recorded checks (fmt, clippy, test) on the tree.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three exit 0. The helper is used by checks.rs (no dead_code warning), and the callers of check_reading_acceptance in other crates (cli drain tests, steward.rs:428) are only affected by accepting more.",
+      "fails_without": "A formatting slip, an unused helper or a failing test in any crate would fail the matching command.",
+      "seam": "The existing check commands; no seam added."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "09baa137f807c7f5284aa14d4a32d0f8967c5a5dd459679c6904386f2b6fe40d"
+}
