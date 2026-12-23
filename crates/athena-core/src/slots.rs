@@ -5,7 +5,8 @@
 //! A slot is an exclusive file lock on one of `slots` files, `slot-0.lock` to `slot-{N-1}.lock`, in the
 //! directory [`crate::state::StateDir::slots_dir`] names. The operating system drops a file lock when its
 //! holder's last handle closes, whether by [`Drop`], a panic or the death of the process. So a crashed job
-//! frees its slot with no sweeper and no pid file.
+//! frees its slot with no sweeper and no pid file. A guard also unlocks explicitly on drop: a lock belongs to
+//! the open file description, and a child forked by another thread holds a copy until it execs.
 //!
 //! Order. A request that cannot be served at once waits as a ticket: a file under `queue/` whose name holds the
 //! wall-clock time it was queued and its [`Class`], and which its owner keeps locked. Only the head ticket tries
@@ -69,13 +70,23 @@ pub struct SlotQueue {
     poll: Duration,
 }
 
-/// A held build slot. The slot is free again when this value is dropped, or when the process dies.
+/// A held build slot. The slot is free again when this value is dropped (an explicit unlock, which frees the
+/// lock for every copy of the descriptor), or when the process dies.
 #[derive(Debug)]
 pub struct Slot {
     _file: File,
     index: usize,
     queued: Duration,
     waited: bool,
+}
+
+impl Drop for Slot {
+    /// Releases the lock explicitly. A flock belongs to the open file description, so a child forked by
+    /// another thread holds it through its copy of the descriptor until it execs; `unlock` frees it for
+    /// every copy at once.
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 impl Slot {
@@ -107,6 +118,7 @@ struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = self._file.unlock();
     }
 }
 
@@ -416,7 +428,7 @@ pub fn clean_workspace_output(workspace: &Path, target: &Path) -> Result<Vec<Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::BufRead;
     use std::path::Path;
@@ -464,6 +476,82 @@ mod tests {
             assert!(start.elapsed() < BOUND, "no slot became free");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A copy of a slot's descriptor, as a child process holds one between its fork and its exec: the same
+    /// open file description, so it keeps the flock until it is closed.
+    pub(crate) fn inherited_copy(slot: &Slot) -> File {
+        slot._file.try_clone().unwrap()
+    }
+
+    /// Runs `body` while `threads` threads start short child processes in a loop, so forks land beside it.
+    pub(crate) fn fork_churn<R>(threads: usize, body: impl FnOnce() -> R) -> R {
+        use std::sync::atomic::AtomicBool;
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("sh").args(["-c", ":"]).status();
+                    }
+                });
+            }
+            let _guard = Stop(&stop);
+            body()
+        })
+    }
+
+    #[test]
+    fn a_released_slot_is_free_while_a_copy_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path(), 1);
+        let slot = q.try_acquire().unwrap().unwrap();
+        let copy = inherited_copy(&slot);
+        drop(slot);
+        assert!(
+            q.try_acquire().unwrap().is_some(),
+            "the slot still reads as held after its guard dropped, because a copy of its descriptor lives"
+        );
+        drop(copy);
+    }
+
+    #[test]
+    fn a_released_ticket_is_not_live_while_a_copy_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path(), 1);
+        let ticket = q.enqueue(Class::Check).unwrap();
+        let probe = File::open(&ticket.path).unwrap();
+        let copy = ticket._file.try_clone().unwrap();
+        drop(ticket);
+        assert!(
+            probe.try_lock_shared().is_ok(),
+            "the ticket's lock still reads as held after the ticket dropped, because a copy lives"
+        );
+        drop(copy);
+    }
+
+    #[test]
+    fn a_released_slot_is_free_at_once_under_fork_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path(), 1);
+        let busy = fork_churn(4, || {
+            (0..3000)
+                .filter(|_| match q.try_acquire().unwrap() {
+                    Some(slot) => {
+                        drop(slot);
+                        false
+                    }
+                    None => true,
+                })
+                .count()
+        });
+        assert_eq!(busy, 0, "{busy} of 3000 takes found a released slot busy");
     }
 
     /// Waits until `q` shows `n` waiting requests.
