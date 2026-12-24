@@ -517,15 +517,23 @@ impl Athena {
                     .saturating_mul(PLANNER_ESCALATED_TIMEOUT_FACTOR);
             }
         }
-        let planner_brief_text = planner_brief(&PlannerInputs {
-            job: id.as_str().to_string(),
-            request: request.clone(),
-            reading: accepted.clone(),
-            checks: checks.to_vec(),
-            verifier_commands: athena_agent::policy::describe_commands(&verifier_commands),
-            deliverable_facts: facts,
-            revision,
-        });
+        // The brief names the snapshot through the same function that gives it to the policy file, so the
+        // brief never names a directory the policy refuses.
+        let evidence = self
+            .evidence_for(&id, Role::Planner)
+            .map(|dir| dir.display().to_string());
+        let planner_brief_text = planner_brief_with_evidence(
+            &PlannerInputs {
+                job: id.as_str().to_string(),
+                request: request.clone(),
+                reading: accepted.clone(),
+                checks: checks.to_vec(),
+                verifier_commands: athena_agent::policy::describe_commands(&verifier_commands),
+                deliverable_facts: facts,
+                revision,
+            },
+            evidence.as_deref(),
+        );
         let composed = compose(&[CONTRACT.into(), PLANNER_FRAME.into()]);
         crate::pin::remove_tree(&snap_dir)?;
         Snapshot::create(&self.git, &p, &p, &snap_dir, SnapshotRepo::PlainWithHistory)?;
@@ -723,14 +731,20 @@ impl Athena {
             closing.plans.push(plan);
             return Ok(RoundEnd::Stopped);
         }
-        let critic_brief_text = critic_brief(&CriticInputs {
-            job: id.as_str().to_string(),
-            request,
-            reading: accepted.clone(),
-            plan: plan.clone(),
-            athena_findings: athena_findings.clone(),
-            earlier_rounds: earlier_rounds(&closing.plans, &closing.critiques, round),
-        });
+        let evidence = self
+            .evidence_for(&id, Role::Critic)
+            .map(|dir| dir.display().to_string());
+        let critic_brief_text = critic_brief_with_evidence(
+            &CriticInputs {
+                job: id.as_str().to_string(),
+                request,
+                reading: accepted.clone(),
+                plan: plan.clone(),
+                athena_findings: athena_findings.clone(),
+                earlier_rounds: earlier_rounds(&closing.plans, &closing.critiques, round),
+            },
+            evidence.as_deref(),
+        );
         let composed = compose(&[CONTRACT.into(), CRITIC_FRAME.into()]);
         Snapshot::create(&self.git, &p, &p, &snap_dir, SnapshotRepo::PlainWithHistory)?;
         let model = ctx.reading.verifier_model.clone();
