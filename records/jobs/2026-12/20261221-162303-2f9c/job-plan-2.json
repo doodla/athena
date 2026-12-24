@@ -1,0 +1,436 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-162303-2f9c",
+  "round": 2,
+  "at": "2026-12-23T22:54:30.144151914Z",
+  "invocation_seq": 6,
+  "approach": "In crates/athena-core/src/hestia.rs, give each repeated cause a recorded fix and count only the sightings recorded after it. The fix is the latest closed request that cites an introspection id of the cause (the `text.contains(id)` test of `addressing_request`, hestia.rs:849-852) and ended in one of two ways. (a) Landed. (b) Found the problem already handled: it failed with its candidate's `producer_report.no_change.kind == \"already_done\"` (written at run/candidate.rs:172-180), or its planning stopped with a critic reject of a plan whose approach begins `No change:` (planning.rs:388, 880; marker defined at briefs/planner.rs:170-177). Shape (b) answers finding 3. Today a request that was rejected or failed as already handled leaves the cause unaddressed (hestia.rs:856), and `error_review_backfill`, which runs at every drain and sweep (hestia.rs:2918-2921), files the cause again. That loop is the likely source of the 9 and 6 filings in the brief. The fix's close time (`outcome.at`) is the cut-off. A sighting counts only when its time is strictly later (the same `n <= at` rule as hestia.rs:873). `RepeatedCause` gets `fix: Option<FixingChange>` and `after_fix: Vec<String>`. `introspections` stays the full list. `count()`, `jobs` and the new `is_repeat()` (jobs >= `REPEAT_JOBS`) use only the counted sightings, which is all of them when no fix exists. `repeated_causes` keeps every group that ever spanned two jobs. A fixed group stays listed even with fewer than two later jobs (finding 4). Each reader then decides. `athena status` shows a fixed cause with later sightings as 'the fix did not work' with its fix job, and its next-step line no longer promises a filing the review will not make. The backfill and `error_review` queue only when `is_repeat()` holds on later sightings. `error_review` prints one line for a fixed cause below the bar: 'already fixed ... no sighting since', or 'the fix did not work ... a second job queues a new request'. When two later jobs make a recurrence, the queued request carries a 'The fix did not work' paragraph that names the fix job as a plain reference and lists only the later sightings. The display separates the introspections since the fix from those before it (finding 5). The two non-deliverable test literals (learning.rs, refusal_corpus.rs) stay as compile-only edits (findings 1 and 2), and status.rs gets one small edit that finding 4 asks for. Docs, a changelog entry and one appended decision (D223, with its link) are added.",
+  "decisions": [
+    {
+      "choice": "Add `fix: Option<FixingChange { job, kind, at }>` (kind `Landed` or `FoundHandled`) and `after_fix: Vec<String>` to `RepeatedCause`. `introspections` keeps its meaning and stays the full list. `count()` is `sightings().len()`, where `sightings()` is `after_fix` when a fix exists and `introspections` otherwise. `jobs` becomes the distinct jobs of the counted sightings. New methods: `is_repeat()` (`jobs.len() >= REPEAT_JOBS`), `fix_failed()` (fix set and `after_fix` not empty) and `fixed_and_quiet()` (fix set and `after_fix` empty). `is_open()` becomes: with a request, the request has not landed; with none, the cause is not `fixed_and_quiet()`.",
+      "reason": "Documented meanings I reuse, quoted. `introspections` (hestia.rs:765): 'The introspections of the group, oldest first.' It is unchanged, and `latest_at` (1667), `mentions` (1696), `rebuild_request` (1815) and the display read it in full. `jobs` (767): 'The distinct jobs they were about, in order of first occurrence.' Without a fix it is identical. With a fix it covers the counted sightings only, because criterion 3 requires `jobs` to use only the later sightings. Every reader of `jobs.len()` wants the current count: `improvement_of` (989), status.rs:1341, display.rs:1223 and 1259, `apply_step` (2970). The doc comment is reworded to say so. `count()` (774): 'How many introspections record this cause.' It becomes the count of sightings that count. `is_open` (779): 'Whether the cause still needs work: no request addresses it, or the request has not landed.' A landed fix with no sighting since keeps its landed request, so it is closed as today. A quiet cause fixed by a request that found the problem already handled has no addressing request, so `is_open()` must be false for it. An open request still keeps the cause open. `learning::join` reads only `class` and `request` (learning.rs:23-33).",
+      "rejected": [
+        {
+          "option": "Shrink `introspections` to the later sightings",
+          "why": "It breaks `latest_at`, `mentions`, `rebuild_request` and the display, and changes a documented field."
+        },
+        {
+          "option": "Keep `jobs` over all sightings and add `current_jobs`",
+          "why": "Criterion 3 says `jobs` uses only later sightings. Two job lists invite reading the wrong one."
+        }
+      ]
+    },
+    {
+      "choice": "The fixing change is the closed request job with the latest `outcome.at` that cites any introspection id of the group and is either `Closed(Landed)`, or `Closed(Failed)` and `found_handled`. `found_handled` is true when (i) the job's candidate record has `producer_report.no_change.kind == \"already_done\"` and no candidate commit, or (ii) the job's outcome reason starts with `PLANNING_STOPPED_PREFIX`, its last critique has `final_verdict == Reject`, and the plan of that round has an approach starting `No change:`. A sighting counts only when `i.at > fix.at`. `addressing_request` is left as it is, except that the cite test becomes a shared helper `cites(job, ids)`. Input forms: (a) a landed request citing all ids; (b) citing some ids; (c) citing none, so no fix; (d) a request that is open, rejected after a verifier verdict, failed for another reason, timed out, or closed by a person (`closed_by_person`, hestia.rs:894), which is no fix; (e) failed with `already_done`; (f) failed with `blocked` or `gave_up`, which is no fix; (g) a plan rejected with a `No change:` approach; (h) a plan rejected with another approach, which is no fix; (i) two fixes, where the later wins; (j) a sighting before, at, or after the cut-off.",
+      "reason": "The brief fixes the link as the request that cites one of the cause's introspections. The critic's finding 3 shows that a landed citing request alone cannot stop the filings in the brief, because addressing_request (871-876) already treats such a cause as addressed. The filings come from the other shape: a citing request that ended as already handled is closed and not landed, so `addressing_request` skips it (856) and the backfill queues again. Both shapes are structured records, not free text. The producer's no-change report is stored as `Candidate.producer_report.no_change.kind` (records.rs:827-840; `no_change_reason`, candidate.rs:24-46, called at 173 with the candidate stored at 178). The critic's reject of a `No change:` plan stops planning with the critic's summary as the reason (briefs/planner.rs:175-177; planning.rs:880, 388), and the plan and critique records are kept (planning.rs:859-860). Close time is the cut-off, so sightings recorded before it do not count and a later recurrence is reported as 'the fix did not work'. The latest `at` wins, so after a failed first fix the old sightings are not counted again. The matching rule adds no reading-time refusal, so no refusal_corpus case maps to forms (a) to (j); each form has a hestia test (see demonstrations). The generated request text does change, and that text is scanned by reading rules, so the corpus gets one new case (see the corpus decision).",
+      "rejected": [
+        {
+          "option": "Link a fix by cause text or class name (`mentions`, hestia.rs:1696)",
+          "why": "A landed request on a related topic could hide a real recurrence. The accepted reading fixes the link as citing an introspection."
+        },
+        {
+          "option": "Treat a verifier rejection as 'already handled' by reading the text 'passed without the fix' (verify.rs:1337)",
+          "why": "It is free text in a check's result, not a structured record, so a rewording would silently stop the rule."
+        },
+        {
+          "option": "Use the earliest landed request",
+          "why": "After a failed first fix the cut-off would sit before the recurrence and the old sightings would count again."
+        }
+      ]
+    },
+    {
+      "choice": "`repeated_causes` returns every group whose sightings span two or more distinct jobs over all history, with `fix` and `after_fix` set. It does not drop a fixed group with fewer than two later jobs. No private `cause_groups` function is added. Consumers filter: status.rs and the display list a cause when `is_open()`, `improvement_of` and `plan_backfill` act on a cause only when `is_repeat()`, and `try_error_review` queues only when `is_repeat()`.",
+      "reason": "Answers finding 4. The request calls a sighting after a fix 'the useful signal', and the audience includes `athena status` readers. With this list a cause seen once after its fix stays in the status section (status.rs:1322-1325 keeps it because `is_open()` is true), keeps its `learning:` line (learning.rs:38-40 prints 'no request yet' for a cause with no request), and shows 'the fix did not work: request F ... seen again in 1 job; a second job queues a new request'. Without a fix, every kept group has `is_repeat()` true, so nothing changes for causes with no fix. The existing test at hestia.rs:4919 (one sighting after a landed fix: `causes.len() == 1` and `request.is_none()`) keeps passing unchanged, which supports this shape. A fixed-and-quiet cause stays in the list closed, as a landed one does today (it feeds `learning::join`).",
+      "rejected": [
+        {
+          "option": "Drop a fixed cause with fewer than two later jobs from `repeated_causes`",
+          "why": "It removes the one-sighting signal from `athena status` and from the learning line, which is finding 4."
+        },
+        {
+          "option": "A separate list or field for one-later-job causes",
+          "why": "It adds a second path through status.rs, the learning join and the JSON view for the same facts. The one list with methods is smaller."
+        }
+      ]
+    },
+    {
+      "choice": "A recurrence needs `REPEAT_JOBS` (2) distinct later jobs before a new request is queued. One later job queues nothing, and the review prints a line starting 'the fix did not work'. Status lists the cause at once, with a next-step line from a new `RepeatedCause::next_line()`. `next_line()` returns the existing 'has no root-cause request ... Athena queues it' text when the request is none and `is_repeat()` holds, a 'the fix did not work: request F ... a second job queues a new request; none is queued yet' text when `fix_failed()` and not `is_repeat()`, and none otherwise. status.rs:1338-1344 calls it.",
+      "reason": "Criterion 3 says the REPEAT_JOBS test uses only later sightings, and criterion 2 uses two later jobs. Today one later sighting re-queues, because the landed request stops addressing the cause (hestia.rs:873) while history already holds two jobs; that is the repeat-filing problem. status.rs is not a listed deliverable, but finding 4 asks to 'suppress the Athena queues it next-step line' for this cause, and without the edit status would promise a filing the review and backfill do not make. The edit replaces one loop body with a call. No test asserts the old line's text except the status test at hestia.rs:5231-5237 (`no root-cause request` and the cause text), which the unchanged branch still satisfies.",
+      "rejected": [
+        {
+          "option": "Re-queue on one later sighting, as today",
+          "why": "It is not REPEAT_JOBS over later sightings, and one noisy job would file a request every time."
+        },
+        {
+          "option": "Leave status.rs alone",
+          "why": "Status would say 'Athena queues it at the next drain' for a cause the backfill skips."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow `error_review` (hestia.rs:2995) and `try_error_review` (3077); the private result becomes `Queued(JobId, RepeatedCause) | AlreadyFixed(RepeatedCause) | Nothing`. Exits of `plan_backfill` (1896) are listed after them.",
+      "reason": "(1) Gate proposal (`prevention_kind.loosens`, 2998-3019): goes to `gate_review`, unchanged; it leaves a gate request or nothing, which `open_gate_request` (1143) reads next. (2) `Err` (3030-3034): the existing 'could not run' line, no record, unchanged. (3) `Nothing`: not a case, not in a group, a repeat that an open request or a request a person closed already addresses (`cause.request.is_some()`), or a cause below the bar with an open request: silent as before; nothing is written. (4) Repeat with no request (`is_repeat()`, `request` none): `queue` (3097) leaves a new request job; the line starts 'the fix did not work: request F ...' when `fix_failed()` and is the old line otherwise; `addressing_request` finds the job next through the later introspection ids it cites, then `improvement_of` and status. (5) NEW `AlreadyFixed`: a cause with a fix, below the bar and no open request: nothing is queued or written; the line is 'already fixed by request F ... no sighting since' when `after_fix` is empty, else 'the fix did not work: request F ... seen again in N job(s); a second job queues a new request'; the next review or backfill re-reads the same records and gives the same answer until a later sighting is recorded in a new job. (6) Interrupt or hold: cannot happen. The review is synchronous, holds no job state, writes only in exit 4, and introspect.rs:2126-2129 calls it and ignores the result. `plan_backfill`, per cause: (a) dormant stage: skip, unchanged. (b) landed request: skip, reason 'request F has landed' plus ' and the cause has not been seen since' when quiet; the existing test asserts 'has landed'. (c) NEW fixed and quiet with no landed request (found handled, or another open request): skip with the fix text and 'not been seen since'. (d) NEW fixed, below the bar: skip with 'the fix did not work ... a second job queues a request'. (e) Otherwise it ranks and queues, requeues or reprioritises as today. Each skip is a `BackfillLine` printed by the backfill report (commands.rs:205 and the drain's backfill line, drain.rs test at 6002-6030) and writes no record.",
+      "rejected": [
+        {
+          "option": "Return a new public result type from `error_review`",
+          "why": "Its caller (introspect.rs:2128) and the tests use `Option<JobId>`. Only the private `try_error_review` needs the three-way enum."
+        }
+      ]
+    },
+    {
+      "choice": "The root-cause request of a failed fix (`root_cause_request_at`, hestia.rs:1020) gets, only when `fix_failed()`, a paragraph placed after the existing opening paragraphs and before `Failure class:`: 'The fix did not work: request F <landed on DATE | found the problem already handled on DATE>, and the same cause was recorded again in M job(s) after that. Find out why that change did not prevent the failure, then fix the cause where it originates.' The count line reads 'Seen N time(s) in M jobs since that change. The introspections that record it:' and lists only `sightings()`. The text has no 'Depends on' line, no follow-up phrase, no 'try again on', no speed, delay or duration word, no structural term, and no line that starts like a bullet. The date is the day only. A request with no fix is unchanged character for character.",
+      "reason": "The new request must cite the fix job (criterion 2). Reading treats an id as a dependency only on a `Depends on` line or a retry link (`dependency_ids_in`, reading/topics.rs:25) and as a followed-up job only after a follow-up phrase (`followed_up_ids`, topics.rs:479); any other id is a reference (`referenced_jobs`, topics.rs:534, capped at `MAX_REFERENCED_JOBS` 3). Placing the paragraph before the introspection lines puts the fix job first, inside the cap, so the producer receives the fix job's deliverables. The generated text is scanned by reading rules: the timing-claim rule (surveys.rs:727 onward) fires on speed or delay words with a duration figure or a stage noun, the defined-terms rule (terms.rs:336) on structural words, and both skip only lines that carry the earlier introspections' words, found by the anchor sentence at terms.rs:83-84, which stays first. The new paragraph is generated, not copied, so its words must avoid those lists. A test asserts `dependency_ids_in` and `followed_up_ids` of the text are empty and `job_ids_in` holds the fix job. `StewardRequest::new` refuses a bullet-like body line (hestia.rs:1013-1014).",
+      "rejected": [
+        {
+          "option": "Cite every old introspection id in the new request",
+          "why": "It adds noise; the request exists to explain why the earlier fix did not work."
+        },
+        {
+          "option": "Write 'follows up on <job>' to link the fix",
+          "why": "`continued_jobs` (topics.rs:512) would make the reading account for the whole fix job, which is not the ask."
+        }
+      ]
+    },
+    {
+      "choice": "Add one corpus case to crates/athena-core/tests/refusal_corpus.rs, `timing-claim-generated-failed-fix-root-cause`: a root-cause request built by `hestia::root_cause_request` for a `RepeatedCause` with `fix` and `after_fix` set (built like `generated_speed_root_cause_request`, lines 696-719), expected Accept, form tags reused (`dash-bullet`, `cites-job-without-relying`, `timing-claim-generated-root-cause-lines`), with `referenced` holding the fix job and the two cause jobs, copied from the case at lines 899-915. Add `fix: None, after_fix: Vec::new()` to the two existing literals at 703 and 1807. Pin the new paragraph's shape in `generated_request_has_the_generators_shapes` (1868).",
+      "reason": "The plan changes generated text that reading rules scan and adds a matching rule on records. Input forms of the new text: the fix paragraph, a fix job id as a plain reference, and a count line with 'since that change'. The only corpus case that covers a generated request (900) builds it with no fix, so a new case is needed to show the new text is still accepted. Forms of the records rule (a) to (j) are hestia unit tests, because the corpus holds reading refusals and the rule refuses no reading. The producer and verifier run `cargo test -p athena-core --test refusal_corpus`; I cite only case ids I read (timing-claim-generated-root-cause-quotes-only at 900, timing-claim-generated-root-cause-lines at 167 and 905, and the generated-request cases using `generated_root_cause_request` at 1870, 1996 and 2022) and saw no result.",
+      "rejected": [
+        {
+          "option": "Add no corpus case and rely on the hestia tests",
+          "why": "Those tests do not run the reading checks over the new text."
+        }
+      ]
+    },
+    {
+      "choice": "learning.rs and refusal_corpus.rs are edited though the brief does not list them; status.rs is edited for the next-step line. learning.rs: add `fix: None, after_fix: Vec::new()` to the test literal (line 86) and one small branch in `join`: when a class has no request but a `fixed_and_quiet()` cause, the line reads 'learning: CLASS · request F <landed|found it already handled> on DATE · not seen since · no outcome to measure' instead of 'no request yet'. refusal_corpus.rs: the two literals and the new case. status.rs: one loop body replaced by `next_line()`.",
+      "reason": "Answers findings 1 and 2: each is a compile necessity. Rust requires every field in a struct literal, and these three literals (learning.rs:86-97, refusal_corpus.rs:703-713 and 1807-1817) name all six fields with no `..` base. Criterion 3 requires the new fields on `RepeatedCause`, so without the edit `cargo test --locked` and `cargo clippy --all-targets` fail to compile (criterion 8). The `join` branch is needed because a cause found already handled has no request, so the learning line would say 'no request yet', which wrongly suggests one is owed (learning.rs:38-40). Finding 4 asks for the learning-line change to be listed under Dependents, and it is.",
+      "rejected": [
+        {
+          "option": "Leave the three literals alone",
+          "why": "The tree does not compile, so no test runs."
+        },
+        {
+          "option": "Mark `RepeatedCause` `#[non_exhaustive]`",
+          "why": "The integration test refusal_corpus.rs is outside the crate and could no longer build the struct."
+        },
+        {
+          "option": "Derive `Default` and use `..Default::default()` in production code",
+          "why": "The same three files are edited anyway, and a default fix invites half-built values."
+        },
+        {
+          "option": "Hide fixed-and-quiet causes from `learning::join` in status.rs",
+          "why": "The cause would vanish from status with no word; one tested branch is as small."
+        }
+      ]
+    },
+    {
+      "choice": "The display (`repeated_causes_section`, display.rs:1211) prints, for a cause with a fix: the first line as 'N time(s) in M jobs since the fix'; a line 'the fix did not work: request F <landed on DATE | found the problem already handled on DATE>, seen again in M job(s) since' when `fix_failed()` (followed, when the cause is below the bar, by 'a second job queues a new request'); and the introspections as 'introspections since the fix: ...' and 'before the fix: ...'. A cause with no fix prints exactly the lines it prints today. `dormant_causes_section` (1252) keeps its format and now shows later counts.",
+      "reason": "Answers finding 5: the first line shows the later count, and the id list would otherwise show every id, so a reader would see '2 time(s) in 2 jobs' beside four ids. The existing display test at 2645 asserts `starts_with(\"repeated    2 time(s) in 2 jobs\")` for a cause with no fix, which still holds.",
+      "rejected": [
+        {
+          "option": "Print the later count next to the full id list",
+          "why": "It is the mismatch finding 5 names."
+        }
+      ]
+    },
+    {
+      "choice": "plan.rs gets doc-comment edits only (lines 469-472 on `REPEAT_URGENT_JOBS` and 481-483 on `Improvement.cause_jobs`): the distinct-job count is of the sightings since the cause's latest fix, and of all sightings when it has none.",
+      "reason": "`improvement_of` feeds `cause.jobs.len()` into `cause_jobs` (hestia.rs:989) and `build_improving` reads it at plan.rs:909-910 to raise a request to urgent at `REPEAT_URGENT_JOBS`. The number now means later jobs. No code in plan.rs changes.",
+      "rejected": [
+        {
+          "option": "Leave the comments as they are",
+          "why": "They would say 'recorded in' for a count that no longer covers old sightings."
+        }
+      ]
+    },
+    {
+      "choice": "Record the change as D223, appended to docs/decisions.md with the line 'Amends D216 in prose only' and a `[[link]]` older=D216 newer=D223 status=amended with a comment, placed after the D221 link (decision-links.toml:266-271) and before the D08 `[[governs]]` table (273-281). The entry avoids a 'superseded' phrase without an id and states the limits: a fix is linked only through introspection ids the request cites, a verifier rejection is not read as 'already handled', and a second later job is needed to queue.",
+      "reason": "D216 (decisions.md:6984) defines what the repeat counts leave out; D223 refines what is counted and D216 still holds. The decision gate (run/checks.rs:63-66, 31-50) holds a decisions.md edit whose 'Amends' phrase has no link, and a link no phrase names; `NoTarget` holds a supersession phrase with no id. No [[governs]] table covers hestia.rs, display.rs, status.rs, learning.rs or plan.rs (only D08, at 276-281). D222 is the last entry (decisions.md:7277), so D223 is next.",
+      "rejected": [
+        {
+          "option": "Write no 'Amends' phrase and leave decision-links.toml out",
+          "why": "The brief lists decision-links.toml as a deliverable and D216 is the entry that defines repeat counting."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "purpose": "Add `FixKind`, `FixingChange` (with `describe`), `fixing_change`, `found_handled`, the `cites` helper, the fields `fix` and `after_fix`, the methods `sightings`, `is_repeat`, `fix_failed`, `fixed_and_quiet` and `next_line`, and the new `is_open`; `repeated_causes` sets them; the three-way `try_error_review` and its lines in `error_review`; the fix paragraph and count line in `root_cause_request_at`; the backfill skips; new tests with the prefix `fix_link_`; the literals at 5242, 5265 and 6162; the comment of the test at 4919.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "`repeated_causes_section` prints the later count, the fix job and 'the fix did not work', and the introspections since and before the fix; new display test; new literal fields in the tests at 2645 and 2687.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/plan.rs",
+      "action": "modify",
+      "purpose": "Doc comments only (lines 469-472 and 481-483): the distinct-job count is of the sightings since the cause's latest fix.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/hestia.md",
+      "action": "modify",
+      "purpose": "Section 11: edit the Repeat, Request and dedupe and Status paragraphs; add the fix link (both shapes), post-fix counting, the 'the fix did not work' report, the pre-filing check, and the limits.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under `## [Unreleased]`, written for a stranger, citing job 20261221-162303-2f9c and D223.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D223 with 'Amends D216 in prose only' and a Provenance bullet citing Sri's 21 December request. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add the `[[link]]` older D216, newer D223, status amended, with a comment, after the D221 link.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable; asked for by finding 4: the next-step loop at 1338-1344 calls `RepeatedCause::next_line()`, so the 'Athena queues it' line is kept for a cause the review will queue and a 'the fix did not work' line is shown for one below the bar. No other change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/learning.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable: add `fix: None, after_fix: Vec::new()` to the test literal at line 86 (compile necessity) and the small `join` branch for a quiet fixed cause with no request, with a test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/refusal_corpus.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable: add `fix: None, after_fix: Vec::new()` to the literals at 703 and 1807 (compile necessity), one new case for the generated failed-fix request, and a pin of its paragraph in `generated_request_has_the_generators_shapes`.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "In hestia.rs add `pub enum FixKind { Landed, FoundHandled }` and `pub struct FixingChange { pub job: String, pub kind: FixKind, pub at: Timestamp }` (Debug, Clone, PartialEq, Eq, Serialize) with `describe()` ('request F landed on DATE' or 'request F found the problem already handled on DATE'). Add named constants for the `No change:` marker and the `already_done` kind, each with a comment pointing at briefs/planner.rs:170-177, prompts/planner.md:13 and outputs.rs:151-161. Add a helper `cites(job, ids)` (the `text.contains(id)` test of lines 849-852), used by `addressing_request` and the new code. Add `found_handled(job)` for the two shapes and `fixing_change(records, ids)`: over `records.request_jobs()` that cite an id and are `Closed(Landed)`, or `Closed(Failed)` and `found_handled`, take the latest `outcome.at`.",
+    "Add `fix: Option<FixingChange>` and `after_fix: Vec<String>` to `RepeatedCause`, with doc comments: `introspections` stays the full list; `jobs` is the distinct jobs of the counted sightings (reword the comment at 767); `after_fix` is empty when there is no fix. Add `sightings()`, `count()` (now `sightings().len()`), `is_repeat()`, `fix_failed()`, `fixed_and_quiet()`, the new `is_open()` and `next_line()` (the old status text when the request is none and `is_repeat()`; the 'the fix did not work ... a second job queues a new request; none is queued yet' text when `fix_failed()` and not `is_repeat()`; none otherwise).",
+    "In `repeated_causes` (908-950) keep a group when its sightings over all history span `REPEAT_JOBS` or more distinct jobs; compute `fix`, then `after_fix` (members with `at > fix.at`), then `jobs` from the counted sightings. Update the doc comments of `repeated_causes` (906-907) and `improvement_of` (964-966). Leave the `addressing_request` logic as it is.",
+    "Change `try_error_review` to return `Queued(JobId, RepeatedCause) | AlreadyFixed(RepeatedCause) | Nothing` as in the exits decision. Update `error_review` to print the queued line (starting 'the fix did not work: request F ...' when `fix_failed()`) and the 'already fixed ... no sighting since' or 'the fix did not work ... a second job queues a new request' line. In `root_cause_request_at` add, for `fix_failed()`, the paragraph before `Failure class:` and the 'since that change' count line over `sightings()`; no other change for a cause with no fix. In `plan_backfill` (1896) add the three skips: the landed reason gains ' and the cause has not been seen since' when quiet; fixed and quiet with no landed request; fixed and below the bar.",
+    "In status.rs replace the loop body at 1338-1344 with `next.extend(repeated_causes.iter().filter_map(crate::hestia::RepeatedCause::next_line))`. In learning.rs add the literal fields, the `join` branch for a class with no request and a `fixed_and_quiet()` cause, and a test.",
+    "In display.rs extend `repeated_causes_section`: with a fix, the first line reads '... in M jobs since the fix'; add the 'the fix did not work: ...' line when `fix_failed()` (plus 'a second job queues a new request' when the cause is below the bar); print 'introspections since the fix: ...' and 'before the fix: ...'. A cause with no fix prints as today. Add the new literal fields to the display tests at 2647 and 2691 and add the test `a_cause_seen_after_its_fix_says_the_fix_did_not_work`.",
+    "Add the hestia tests and helpers: `records_with_five_sightings_and_request(dir, athena)`, `records_with_fixed_cause(dir, athena, before)` (built like `records_with_request_citing_a_cause`, 4887), `landed_at(job, secs)`, and builders for a closed-`Failed` outcome with a candidate record holding `producer_report.no_change`, and for a `Failed` outcome with a `JobPlan`, a `Critique` (Reject) and a reason starting `PLANNING_STOPPED_PREFIX`. Tests (all prefixed `fix_link_`): five sightings before a landed fix count none and queue nothing; sightings in two jobs after the fix say the fix did not work; a later fix replaces an earlier one; only a landed or handled request that cites the cause is a fix (forms (a) to (j)); error_review says a fixed cause is already fixed and queues nothing; a request that found the problem handled is a fix and the backfill does not file again; a plan that found no change and was rejected is a fix; one sighting after the fix stays in status and queues nothing. Add `fix: None, after_fix: Vec::new()` to the literals at 5242, 5265 and 6162 and update the comment of the test at 4919-4945 (its assertions stay).",
+    "In refusal_corpus.rs add the two literal fields, the helper `generated_failed_fix_root_cause_request`, the case `timing-claim-generated-failed-fix-root-cause` (copy the case at 899-915; `referenced` holds the two cause jobs and the fix job) and a pin of the new paragraph in `generated_request_has_the_generators_shapes` (1868).",
+    "Edit the doc comments in plan.rs at 469-472 and 481-483 for the new meaning of the count.",
+    "Write docs/design/hestia.md section 11 (edit the Repeat, Request and dedupe and Status paragraphs; add the fix link, post-fix counting, the 'the fix did not work' report, the pre-filing check and the limits). Add the CHANGELOG.md bullet under `## [Unreleased]` (job 20261221-162303-2f9c, D223). Append D223 to docs/decisions.md with 'Amends D216 in prose only' and the Provenance bullet. Add the `[[link]]` with a comment to docs/decision-links.toml after the D221 link.",
+    "Run `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli --lib display`, `cargo test -p athena-core --lib learning` and `cargo test -p athena-data decision_links`. Fix what fails."
+  ],
+  "risks": [
+    {
+      "risk": "A cause fixed by a change whose request cited no introspection id, or whose rejection is a verifier verdict, still gets no fix link, so a repeat filing for it is still possible.",
+      "mitigation": "Both shapes of a request that ended as already handled are covered, and they are the loop the brief describes (a rejected citing request is not addressing, so the backfill files again at every drain). A fix that landed from a request citing no introspection id, and a verifier rejection read only from free text ('passed without the fix', verify.rs:1337), are not linked. D223 and the design doc state both limits. The link stays at 'cites an introspection', as the accepted reading says. A text-match link is rejected in the decisions because it could hide a real recurrence. Real records are not in the snapshot, so the 21 December shape is shown by a fixture and not on real records."
+    },
+    {
+      "risk": "One sighting in one job after a fix no longer queues a request at once, as it does today (hestia.rs:873). A second later job is needed, so a slow-to-repeat failure is queued later.",
+      "mitigation": "The review prints a line starting 'the fix did not work' for one later job, and `athena status` lists the cause with its fix job and a next-step line that says a second job queues a request. Criterion 3 requires `REPEAT_JOBS` to count only later sightings. D223 states the tradeoff."
+    },
+    {
+      "risk": "A planner or critic that writes 'No change:' wrongly, or a producer that reports `already_done` for work that is not done, would hide a cause until two later jobs show it again.",
+      "mitigation": "`found_handled` reads the marker and the kind from named constants whose comments point at briefs/planner.rs:170-177, prompts/planner.md:13 and `NoChangeKindOutput` (outputs.rs:151-161), and the tests use the real `PLANNING_STOPPED_PREFIX`. A reworded marker would still go unseen, which the limits section of D223 notes."
+    },
+    {
+      "risk": "The new paragraph in the generated request could trip a reading rule (timing claims, defined terms) or read as a dependency, so the filed request would be held or refused.",
+      "mitigation": "The wording rule and a test of `dependency_ids_in`, `followed_up_ids` and `job_ids_in` on the generated text; the new corpus case runs the reading checks over it, and the paragraph avoids speed, delay and duration words and structural terms."
+    },
+    {
+      "risk": "Existing struct literals break when the fields are added: hestia.rs 5242, 5265 and 6162; learning.rs:86; display.rs 2647 and 2691; refusal_corpus.rs 703 and 1807. Three of these files are not listed deliverables.",
+      "mitigation": "Step 7 edits all of them with the same two values and no logic change; a miss shows as a compile error in `cargo test --locked` or `cargo clippy --all-targets`. learning.rs, refusal_corpus.rs and status.rs are named in the plan with their reasons (findings 1, 2 and 4)."
+    },
+    {
+      "risk": "Two closed requests may cite one cause, or a later request may cite old ids again; picking the earliest would re-count old sightings.",
+      "mitigation": "The latest `outcome.at` among fix-shaped citing requests wins, and a test covers a second fix after a failed first fix."
+    },
+    {
+      "risk": "Landing time is `outcome.at` and sighting time is `introspection.at`; equal timestamps count as before the fix, consistent with `addressing_request`'s `n <= at` test.",
+      "mitigation": "The comparison is written once, in `repeated_causes`; a test uses a sighting whose `at` equals the landing and expects it not to count."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "the `repeated_causes` list, `RepeatedCause.jobs`/`count()` and `is_open()`",
+      "dependent": "crates/athena-core/src/status.rs:1307-1344 (`repeated_causes`, the `is_open` filter at 1322-1325, the next-step loop at 1338-1344)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib hestia::tests (the status test at 5160-5238 and fix_link_one_sighting_after_the_fix_stays_in_status_and_queues_nothing)",
+      "reason": null
+    },
+    {
+      "name": "`RepeatedCause` fields `class`, `request`, `fix` and the learning line for a class",
+      "dependent": "crates/athena-core/src/learning.rs:15-52 (`join`) and its test literal at line 86",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib learning (the two existing tests, plus a new one for a cause found already handled and one for a failed fix)",
+      "reason": null
+    },
+    {
+      "name": "`cause.jobs.len()` as the distinct-job count that raises a request to urgent",
+      "dependent": "crates/athena-core/src/hestia.rs:976-1010 (`improvement_of`), plan.rs:880-915 (`build_improving`, urgent at `REPEAT_URGENT_JOBS`) and crates/athena-cli/src/drain.rs:5713",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib hestia::tests::improvement_of (existing tests at about 7597-7731) and the criterion 2 test, which asserts `cause_jobs == 2`",
+      "reason": null
+    },
+    {
+      "name": "the cause list the backfill ranks and its skip reasons",
+      "dependent": "crates/athena-core/src/hestia.rs:1896-1941 (`plan_backfill`, rank key `count()` at 1921), `backfill_step`, `existing_request` (1726), `apply_step` (2935) and crates/athena-cli/src/commands.rs:205",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib hestia::tests (the backfill tests around 5340-5420, 5954 and 6009-6033, and the fix_link_ tests)",
+      "reason": null
+    },
+    {
+      "name": "the backfill report line a drain prints",
+      "dependent": "crates/athena-cli/tests/drain.rs:6002-6030 (`a_drain_runs_the_backfill...`, the 'backfill: 1 repeated cause(s) · queued 1' line)",
+      "kind": "code",
+      "test": null,
+      "reason": "The seeded cause has no fix, so `fix` is None and it counts, ranks and queues exactly as before. Only skip reasons for fixed causes change."
+    },
+    {
+      "name": "`error_review` result and Ui lines",
+      "dependent": "`Athena::error_review` (hestia.rs:2995) and its `Option<JobId>` result: crates/athena-core/src/introspect.rs:2126-2129 and the tests at hestia.rs:4745, 4758, 5182, 5196",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test introspection and cargo test -p athena-core --lib hestia::tests. The signature and result are unchanged. The test at 4687 still holds: its fourth sighting is at 40 seconds, before the 500-second landing, so the cause is quiet and fixed and nothing is queued.",
+      "reason": null
+    },
+    {
+      "name": "the cite test `text.contains(id)` (now the shared helper `cites`) and `addressing_request` results",
+      "dependent": "`addressing_request` callers: hestia.rs `repeated_causes`, `gate_review` (3065) and the tests at 4926, 4942, 4964",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib hestia::tests (4687, 4919 and 4949 keep their results; `addressing_request` logic is unchanged and only reads the helper)",
+      "reason": null
+    },
+    {
+      "name": "`RepeatedCause` fields shown in `athena status` and the JSON view",
+      "dependent": "crates/athena-cli/src/display.rs:1211-1272 (`repeated_causes_section`, `dormant_causes_section`), `StatusView.repeated_causes` (status.rs:337, 561) and its JSON view",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --lib display (the two existing tests at 2645 and 2687 get the new literal fields; one new test). The serialized view gains `fix` and `after_fix`; I searched crates/ and docs for readers of those JSON keys and found none. `split_dormant` and `Stage::of` (hestia.rs:1528, 1548) read only `class` and `cause`.",
+      "reason": null
+    },
+    {
+      "name": "the text of the root-cause request and the `RepeatedCause` literal",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:703 and 1807 (struct literals), the generated-request cases at 900, 1870, 1996 and 2022, and the reading rules that scan the generated text: reading/terms.rs:83-84 (anchor), terms.rs:336 (`check_defined_terms`), reading/surveys.rs:727 onward (timing claims) and surveys.rs:678-701 (cited jobs)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus. The literals get `fix: None, after_fix: Vec::new()`, so the existing generated text is the same and the cases keep their expected outcomes. The new case `timing-claim-generated-failed-fix-root-cause` covers the new paragraph.",
+      "reason": null
+    },
+    {
+      "name": "the fix job id written in the text of the new root-cause request",
+      "dependent": "crates/athena-core/src/reading/topics.rs:25 (`dependency_ids_in`), 479 (`followed_up_ids`), 512 (`continued_jobs`), 534 (`referenced_jobs`); crates/athena-core/src/plan.rs:405-407 (`unmet_dependency`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib hestia::tests::fix_link_sightings_in_two_jobs_after_the_fix_say_the_fix_did_not_work, which asserts the two id lists are empty and `job_ids_in` holds the fix job. The id is a plain reference, so the plan does not hold the request and the reading is not asked to restate the fix job; a landed job is never an unmet dependency (plan.rs:407).",
+      "reason": null
+    },
+    {
+      "name": "the shapes `found_handled` matches: producer `already_done` and critic-rejected `No change:` plan",
+      "dependent": "The records the new rule reads: crates/athena-core/src/run/candidate.rs:172-180 (the failed empty-change job stores its candidate with `producer_report.no_change`), run/planning.rs:388 and 859-880 (the planning stop, plan and critique records), briefs/planner.rs:170-177 and crates/athena-context/prompts/planner.md:13 (the `No change:` marker), athena-data records.rs:827-840 (`NoChange`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib hestia::tests::fix_link_a_request_that_found_the_problem_handled_is_a_fix_and_the_backfill_does_not_file_again and fix_link_a_plan_that_found_no_change_and_was_rejected_is_a_fix. A reworded marker or reason prefix would stop matching with no test failing; hestia.rs holds the marker and the kind in named constants whose comments point at those two places.",
+      "reason": null
+    },
+    {
+      "name": "the append-only decision log, the 'Amends D216' phrase and its `[[link]]`",
+      "dependent": "docs/decision-links.toml and the decision-log gate (crates/athena-core/src/run/checks.rs:28-77; crates/athena-data/src/decision_links.rs)",
+      "kind": "rule",
+      "test": "cargo test -p athena-data decision_links. D223 is appended with 'Amends D216 in prose only' and a matching `amended` link, so the gate passes. No existing entry is edited. No [[governs]] table lists the changed code paths (only D08, decision-links.toml:276-281), so no reconcile gate fires.",
+      "reason": null
+    },
+    {
+      "name": "mechanism and design text about the repeated-cause review",
+      "dependent": "docs/spec.toml (mechanism text naming `repeated_causes` and `error_review`) and docs/design/hades.md:233",
+      "kind": "rule",
+      "test": null,
+      "reason": "The functions keep their names and jobs: they still group by cause, dedupe against a citing request, and queue a high-priority root-cause request on a repeat. Only the counting window and the fix link are added. The spec file is not edited and no spec test reads the counting rule."
+    },
+    {
+      "name": "configuration keys and record formats",
+      "dependent": "athena.toml and defaults.toml (`[job_plan]` read by `Stage::disabled`), the records files and the records validation allow-list (`check_record_file`, `AnyRecord`)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No config key is read or added. The change adds fields to an in-memory, serialized status view and writes no record, so record validation is unaffected. Hestia reads the candidate, plan, critique and outcome records already written."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Real committed records in a temp git repository, with no fake. Five introspections of one class at 10-14 seconds, in jobs a to e, are written; one request citing all five ids is queued; `landed(&job)` (at 500 seconds) is committed. Then `repeated_causes` and `error_review` are called.",
+      "command": "cargo test -p athena-core --lib hestia::tests::fix_link_five_sightings_before_a_landed_fix_count_none_and_queue_nothing",
+      "observes": "The cause is listed with `fix.job` equal to the request, `fix.kind == Landed`, `after_fix` empty, `count() == 0`, `jobs` empty, `is_repeat()` false, `fixed_and_quiet()` true and `is_open()` false. `introspections.len()` is still 5. `error_review` on the fifth returns None and `request_jobs().len()` stays 1. The fixture is the 21 December shape, not real records, which are not in the snapshot.",
+      "fails_without": "Without post-fix counting `count()` is 5 and `jobs.len()` is 5, so the `count() == 0` and `is_repeat() == false` assertions fail. Without the new fields the test does not compile.",
+      "seam": "Production entry points: `repeated_causes` (hestia.rs:908) and `Athena::error_review` (2995); guards: `cause_key` needs a Recorded introspection with a job and a cause, and the gate path is skipped for a non-loosening one. Fixtures that exist in the hestia test module: `athena_in` (real temp repository), `put`, `put_introspection`, `introspection(n, ch, class, text)`, `landed` (4671, at 500 seconds), `records`, `Lines` and `crate::Quiet`, injected as arguments. Step 7 adds the helper `records_with_five_sightings_and_request` (built like `records_with_request_citing_a_cause`, 4887) and `landed_at(job, secs)`. Nothing under test is faked."
+    },
+    {
+      "criterion": 2,
+      "method": "The same fixture as criterion 1, with two sightings before the landing (jobs a, b) and a request citing both, landed at 500 seconds. A sighting at 600 seconds in job c is committed and `error_review` is called. A second one at 610 seconds in job d is committed and `error_review` is called again. Then `repeated_causes`, `improvement_of` and the queued job's request text are read. A third later sighting (620 seconds, job e) is committed and reviewed. Companion tests in the same module: a second fix after a failed first (`fix_link_a_later_fix_replaces_an_earlier_one_and_old_sightings_do_not_count_again`) and the form test (`fix_link_only_a_landed_or_handled_request_that_cites_the_cause_is_a_fix`: a request citing one id of two, citing none, a rejected request, a request closed by a person, a failed request with `blocked` or `gave_up`, and a sighting at exactly 500 seconds).",
+      "command": "cargo test -p athena-core --lib hestia::tests::fix_link_sightings_in_two_jobs_after_the_fix_say_the_fix_did_not_work",
+      "observes": "Step c: returns None and prints a line starting 'hestia     the fix did not work' with 'in 1 job' and the fix job. Step d: returns Some(new job); the printed line contains 'the fix did not work' and the fix job id. The request text contains the fix job id and 'The fix did not work' and 'Seen 2 time(s) in 2 jobs', and not 'Seen 4' or 'Seen 3'. It passes `plain_boundary_text`. `dependency_ids_in` and `followed_up_ids` of it are empty and `job_ids_in` holds the fix job. `repeated_causes()[0]` has `fix.job` equal to the fix, `after_fix.len() == 2`, `count() == 2`, `introspections.len() == 4`, `fix_failed()` true, and `request` open and equal to the new job. `improvement_of().cause_jobs[new] == 2`. The third later sighting queues nothing. In the second-fix test the latest landing is the fix and the old sightings do not count again.",
+      "fails_without": "If post-fix counting is removed, `count()` and 'Seen N time(s)' read 4 (not 2), `improvement_of` reads 4, and the one-later-job step queues a request because history already holds two jobs. If the 'The fix did not work' paragraph or the fix job id is removed from the request text, the text assertions fail.",
+      "seam": "Production entry points: `Athena::error_review`, `repeated_causes`, `root_cause_request_at` (hestia.rs:1020, reached through `try_error_review`, 3077), `improvement_of` (976) and `crate::reading::{dependency_ids_in, followed_up_ids, job_ids_in}` (re-exported by `pub use topics::*`, reading.rs:74). The fixtures listed for criterion 1 exist. Step 7 adds `records_with_fixed_cause` and `landed_at`. Records are real committed files; the agent driver is never called."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the grep output and the lines around `repeated_causes`, `FixingChange` and `RepeatedCause`. The behavior is run by the tests of criteria 1, 2 and 5.",
+      "command": "grep -n \"pub fix:\\|pub after_fix\\|pub struct FixingChange\\|pub enum FixKind\\|fn sightings\\|fn count\\|fn is_repeat\\|fn fix_failed\\|fn fixed_and_quiet\\|fn found_handled\\|after_fix\" crates/athena-core/src/hestia.rs",
+      "observes": "`RepeatedCause` has `fix` and `after_fix`. `repeated_causes` sets `fix` through `fixing_change` and `after_fix` from sightings whose `at` is strictly later than `fix.at`. `count()` returns `sightings().len()`. `jobs` is built from the sightings that count. `is_repeat()` tests `jobs.len() >= REPEAT_JOBS` on those jobs. `try_error_review`, `plan_backfill` and `improvement_of` act only when `is_repeat()` holds.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "A display test builds three `RepeatedCause` values and prints `repeated_causes_section` for each. One has `fix: Some(FixingChange { job: \"20261027-090030-cccc\", kind: Landed, at })` with two ids in `after_fix` and two before it. One has no fix. One has a fix and one later job. The existing tests at display.rs:2645 and 2687 get the new literal fields.",
+      "command": "cargo test -p athena-cli --lib display::tests::a_cause_seen_after_its_fix_says_the_fix_did_not_work",
+      "observes": "The recurring cause's text contains 'the fix did not work', the fix job id, the landing date, '2 time(s) in 2 jobs since the fix', 'introspections since the fix: c, d' and 'before the fix: a, b'. The one-later-job cause also contains 'a second job queues a new request'. The cause with no fix prints no such line and still starts with 'repeated    2 time(s) in 2 jobs' (the existing assertion).",
+      "fails_without": "If the 'the fix did not work' wording or the fix job id is removed from `repeated_causes_section`, the contains assertions fail. If the 'since the fix' and 'before the fix' id lists are removed, the id-list assertions fail.",
+      "seam": "Production entry point: `repeated_causes_section` (display.rs:1211), a private function called from the in-file test module. The `RepeatedCause` and `FixingChange` values are built in the test; `jiff::Timestamp` is already used in display.rs tests. The seam exists today; step 5 adds the test and the literal fields."
+    },
+    {
+      "criterion": 5,
+      "method": "Tests with the prefix `fix_link_` (the filter runs them all): (1) `fix_link_error_review_says_a_fixed_cause_is_already_fixed_and_queues_nothing`: the criterion 1 fixture; `error_review(&fifth, &lines)` is called with `Lines`, then `plan_backfill` on the same records; a second case adds one later sighting and checks the 'seen again' line. (2) `fix_link_a_request_that_found_the_problem_handled_is_a_fix_and_the_backfill_does_not_file_again`: five old sightings and a citing request closed `Failed` with a candidate whose `producer_report.no_change` is `already_done`; the backfill and `error_review_backfill` queue nothing; a request failed with `blocked` is no fix and the backfill still queues. (3) `fix_link_a_plan_that_found_no_change_and_was_rejected_is_a_fix`: the same with a plan whose approach starts `No change:`, a critique `Reject` and an outcome reason starting `PLANNING_STOPPED_PREFIX`; a plan rejected with another approach is no fix. (4) `fix_link_one_sighting_after_the_fix_stays_in_status_and_queues_nothing`: `athena.status()` lists the cause, its next line says 'the fix did not work' and not 'Athena queues it', its learning line is present, the backfill skips it, and a second later job then queues one request.",
+      "command": "cargo test -p athena-core --lib hestia::tests::fix_link_",
+      "observes": "(1) `error_review` returns None; the lines hold one containing 'already fixed by request', the fix job id and 'no sighting since'; `request_jobs().len()` is 1; the backfill step is a Skip whose reason contains 'has landed' (the existing assertion at hestia.rs:5408) and 'not been seen since'; in the second case the line starts 'the fix did not work' and says a second job queues a new request. (2) and (3) `fix.kind == FoundHandled`, `after_fix` empty, `is_open()` false, the Skip reason contains 'already handled' and 'not been seen since', nothing is queued, and the not-handled variants still queue. (4) `view.repeated_causes` holds the cause with `count() == 1`; `view.next` has the 'the fix did not work' line; and `error_review_backfill` reports Skipped.",
+      "fails_without": "Without the pre-filing branch the 'already fixed' and 'the fix did not work' lines are never printed, so the line assertions fail. Without the found-handled link the backfill queues the cause again and the Skipped assertion fails. A test that only checked that nothing was queued would pass today, because today's `addressing_request` already finds the landed request in the criterion 1 fixture; so these tests assert the line and the skip reason.",
+      "seam": "Production entry points: `Athena::error_review` (hestia.rs:2995), `plan_backfill` (1896), `Athena::error_review_backfill` (2922), `Athena::status` (status.rs:1307-1344) and `fixing_change`/`found_handled`. The `Lines` UI (hestia.rs test module, about 5779) and the fixtures listed for criterion 1 exist. The Candidate, JobPlan and Critique records are built as struct literals from `athena_data::records` (`NoChange` at records.rs:837, `JobPlan` at records/plan.rs:97, `Critique` at 159) and committed with `put`; the real `PLANNING_STOPPED_PREFIX` is used in the plan test. Step 3 adds the `AlreadyFixed` branch and the backfill skips; step 7 adds the helpers."
+    },
+    {
+      "criterion": 6,
+      "method": "Read section 11 of docs/design/hestia.md and the Unreleased section of CHANGELOG.md. The design doc edits the Repeat, Request and dedupe and Status paragraphs and adds paragraphs on the fix link (both shapes), post-fix counting, the 'the fix did not work' report, the pre-filing check, and the limits: a fix is linked only through introspection ids its request cites, and a verifier rejection is not read as 'already handled'.",
+      "command": "grep -n \"fix did not work\\|only the sightings\\|after the fix\\|Fix link\\|already handled\" docs/design/hestia.md CHANGELOG.md",
+      "observes": "The grep finds those points in hestia.md (section 11, starting at line 212) and the changelog entry under `## [Unreleased]` (CHANGELOG.md:8), written for a stranger and citing job 20261221-162303-2f9c and D223.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Append `## D223 · ...` after D222's last line in the existing entry format (Status, Case, Root cause, Decision, Limits, Alternatives, Tradeoff, Reversal cost, Provenance). The Provenance bullet cites Sri's 21 December request ('build all five' and 'What's the underlying issue there. If something was fixed, why is it getting pointed to again'). The Status line says 'Amends D216 in prose only'. Add one `[[link]]` with a comment to decision-links.toml. The verifier also runs `grep -n \"^## D223\\|Amends D216\\|Provenance\" docs/decisions.md` and `cargo test -p athena-data decision_links`.",
+      "command": "git diff --numstat docs/decisions.md docs/decision-links.toml",
+      "observes": "decisions.md shows added lines and 0 deleted; decision-links.toml shows only added lines. The D223 heading, the 'Amends D216' phrase and its Provenance bullet appear at the end of decisions.md, and the data crate's decision-link tests pass.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "Run the whole-tree checks on the final tree: `cargo test --locked`, `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core --test refusal_corpus` (the new case and the two literals) and `cargo test -p athena-core --lib learning`. Then `git diff -U0 crates/athena-core/src/hestia.rs` to see that the only existing hestia test lines changed are the comment at 4919-4945 and the literals at 5242, 5265 and 6162. Recorded Athena checks on the same tree count as evidence.",
+      "command": "cargo test --locked",
+      "observes": "All tests pass, including the existing ones that stay as they were: the repeat-review test at 4687 (the fourth sighting is at 40 seconds, before the 500-second landing, so it is a quiet fixed cause), the test at 4919 (its assertions `causes.len() == 1` and `request.is_none()` still hold because a fixed cause stays listed), the status test at 5160-5238 (the landed `done` cause stays closed and unlisted; the waiting cause stays `(2, 2, None)`), the backfill tests around 5340-5420, the `improvement_of` tests at about 7597-7731 and the drain test at drain.rs:6002.",
+      "fails_without": "If a new field is missing from any `RepeatedCause` literal (hestia.rs 5242, 5265 and 6162; learning.rs:86; display.rs 2647 and 2691; refusal_corpus.rs 703 and 1807), the tree does not compile. If post-fix counting is not applied, the criterion 1 and 2 tests fail. An unused new helper fails clippy under `-D warnings`.",
+      "seam": "Whole-tree commands run in the repository's own environment. The entry points are the tests themselves; the fixtures are the existing hestia, display, learning and refusal_corpus fixtures, which exist today. The new tests come from steps 4, 5, 7 and 8."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "7b66f9825e2239e9afa651506d4bfce79c17b7ef6f2b6baf7ab0acdbce0b1b1e"
+}
