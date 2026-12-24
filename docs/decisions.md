@@ -7597,3 +7597,82 @@ should replace those estimates with its figures.
   20261221-021242-9tde, and a person's close against the existing close tests. Ran: `cargo test -p athena-core --lib hestia`,
   `cargo test -p athena-core --lib scope_guard`, `cargo test -p athena-core --test refusal_corpus` and
   `cargo test -p athena-cli display`. Not measured: how many filings the rule avoids in future.
+
+## D227 · The steward runs a weekly design review: at most three design-level requests, queued as its own, with evidence; D08 and D169 stand
+
+- **Status:** Accepted and built. Files: `crates/athena-data/src/roles.rs`, `crates/athena-data/src/records.rs`,
+  `crates/athena-core/src/steward.rs`, `crates/athena-git/src/lib.rs`, `crates/athena-git/src/snapshot.rs`,
+  `crates/athena-cli/tests/steward.rs`, `docs/design/roles-and-ladder.md`, `docs/decision-links.toml` and
+  `CHANGELOG.md`.
+- **Case:** As stated by Sri in the request (figures not re-measured here): from 14 to 21 December, 51 jobs ran; 21
+  failed or were rejected, $149 of $430; the person running Athena stepped in by hand about 90 times, 35 of them to
+  merge job records back after a landing; restart recovery got seven separate patches; flaky tests sank about five
+  jobs; one failure cause was filed 9 times. Design notes for several of these existed and were never built. Athena's
+  own code-health review saw none of it: it counts landings by a commit tag that squash merges drop (`code_health.rs`
+  greps `Athena-Job:`) and found 0 commits on main since 14 December. The pattern was found by reading the week's
+  history by hand.
+- **Root cause:** Nothing in Athena reads the week as a whole. The steward read job records and the subjects of the
+  last commits, never the files a commit changed, so it could not see that one area was patched again and again; and
+  each failure got its own fix request, so the design fact under a pattern was never asked for.
+- **Decision:** (1) **No new role.** The review is a pass of the steward: the role moves to version 4, with the review
+  in `STEWARD_PROMPT` (one sentence, and some older wording shortened to pay for it, since the steward's prompt set is
+  held to 600 estimated tokens) and in the brief (`crates/athena-core/src/steward.rs`, `brief`, where the detail
+  lives); no record type, prompt file or config key is added. Sri asked that it be part of a named agent, and that it feed into Athena and not to him.
+  (2) **Its requests are the steward's own, on the Implementation rung.** A review request is kind `repeated-failure`
+  with a key starting `review:`, at a rung the role may change, with no brief; it is queued on the `steward` channel
+  and built as any other job under the checks and the verifier. Nobody is asked. Kind is enforced in code: any other
+  kind would be recorded as a proposal, and a proposal with no brief inside the limit is also approved by the drain
+  (`open_proposals`, `in_limit`), which would build one finding twice. (3) **At most three per review**
+  (`MAX_REVIEW_REQUESTS`), counted over the items that could queue: a key already recorded or repeated in the report
+  takes no slot and is rejected with a reason; the fourth is rejected with a reason naming its key and "at most 3". A
+  request cites at least two jobs (the existing floor); Athena writes them into the request as an `Evidence:` line
+  before the 4000-character check, so a finished request is within the limit. A request that says "follow up" or
+  "depends on" a job is refused with a reason, as the reading would refuse it. (4) **Two triggers**, in code constants.
+  Weekly: 7 days since the last review. Area: one area is in at least 8 commits since the last review (at most 7 days),
+  the log holds at least 40 earlier commits, and the area's share of the window's commits is at least 2 times its share
+  of the earlier ones. An area is a production Rust file under `crates/*/src/` or `xtask/src/` (not a test file) or
+  the module directory below `src/` that holds it. The last review's time is a file in the state directory
+  (`steward-last-review`), written when the review is claimed, before the model runs. The first look only writes it.
+  (5) **The source is the log of main with changed files.** `GIT-LOG.txt` lists the last 200 commits on the
+  first-parent chain with commit time, subject and changed paths, from `athena_git::snapshot::visible_history`, the
+  function that now also writes `HISTORY.txt`, so paths hidden from agents (`records/`, `athena-exclude`) stay hidden.
+  The count is of changed files, not of a commit tag. (6) **How it is judged.** Whether repeat patching in the named
+  areas falls afterwards. Each review lists the earlier review requests and asks for the patch count since each, and
+  whether it fell, as a recorded `review-outcome:<area>:<request-date>:<review-date>` item above the limit with no
+  brief, so it queues nothing and is listed nowhere.
+  Exits: the first look on a state directory seeds the time and starts a normal run; a time in the future starts
+  nothing; an unreadable log leaves only the weekly trigger; a failed model call keeps the claimed time, so the review
+  window is lost and `steward-error.txt` says why; a review item whose key is already recorded is rejected; a
+  `review:` key in a run that is not a review is rejected.
+  Amends D08 in prose only: D08 was checked for the `crates/athena-git/src/snapshot.rs` change and stands. The change
+  moves the commit list of `history_text` into `visible_history`, which `history_text` prints as before; the snapshots,
+  their throwaway repositories and the candidate build are untouched, and `HISTORY.txt` is unchanged.
+  Amends D169 in prose only: the steward is now version 4. The brief routing D169 describes (a brief decides first,
+  then the ladder) is unchanged, and a review item takes the no-brief path.
+- **Limits:** The area trigger is a proxy: a pattern that spans files and crates (restart recovery) may never rise in
+  one file or module directory, so the weekly trigger is the backstop and the model groups areas from the file lists. A
+  flat count was rejected because it would fire on the busiest files: on 18 to 24 December `drain.rs` was in 11 of 33
+  commits against 29 of 167 before (read from `HISTORY.txt`), 1.9 times its usual share, so it does not fire. The
+  first review on a state directory comes 7 days after the first finished job there. **Prose-only:** that the model
+  names the right area and design fact, that it counts the patches since an earlier request without error, and that
+  it does not restate a cause the error review already files (the brief lists those causes; no code compares a cause
+  with a design fact). The code-health review's landing count is not fixed here; it is a likely first request the
+  steward queues.
+- **Alternatives:** A new role: rejected, Sri asked for a named agent. A new queue channel: rejected, the drain and
+  the improvement turn read `steward`. A rung above the limit with a brief for Sri: rejected, he asked not to be
+  sent them. A flat count of commits to one file: rejected, above. Counting by commit subject words or the
+  `Athena-Job:` trailer: rejected, squash merges drop it. A time rate against the older log: rejected, the log has a
+  gap between 16 November and 14 December. A prompt-only cap: rejected, prose is not enforced. Config keys for the
+  numbers: rejected, `athena.toml` and `defaults.toml` stay as they are. The raw `git log --name-only`: rejected, it
+  would show hidden path names to the steward.
+- **Reversal cost:** Low. Remove the review section of `brief`, `claim_review`, `validate_items_for`'s review rules
+  and the `visible_history` call for `GIT-LOG.txt`, return the role to version 3 and drop this entry. Requests already
+  queued stay ordinary jobs. Expected share of past accepted readings newly refused by the reading rules: 0% (no
+  reading rule changed).
+- **Provenance:** Sri, 21 December: "build all five"; about this pass, "Can this be part of one of the named agents?";
+  and then "Don't send it to me. It should feed into Athena". The figures in the case are the request's, stated and
+  not re-measured. Read: `crates/athena-core/src/steward.rs`, `crates/athena-data/src/roles.rs`,
+  `crates/athena-git/src/snapshot.rs`, `crates/athena-core/src/reading/topics.rs`, `crates/athena-core/src/hestia.rs`,
+  D08, D169. Ran: `cargo test -p athena-core --lib steward`, `cargo test -p athena-git`,
+  `cargo test -p athena-data` and `cargo test -p athena-cli --test steward`. Not measured: whether repeat patching
+  falls after the requests are built.

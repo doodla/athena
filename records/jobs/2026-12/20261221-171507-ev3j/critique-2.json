@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-171507-ev3j",
+  "round": 2,
+  "at": "2026-12-24T18:33:20.159784481Z",
+  "invocation_seq": 11,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The new GIT-LOG.txt runs a raw `git log --name-only` with no path filter. This would put the names of private paths into the Steward's workspace, against the documented rule that private paths stay hidden. It also duplicates a filtered history function that already exists.",
+      "evidence": "GitView::workspace's doc says 'The full object history is not given: private paths stay hidden' (steward.rs:252). docs/design/roles-and-ladder.md:210-211 says the Steward 'does not get the full object history, because private paths must stay hidden'. The repository already builds a filtered history. `Git::log_history` (crates/athena-git/src/lib.rs:1059-1077) uses --first-parent -m --no-renames --name-only -z with robust parsing. `history_text` (crates/athena-git/src/snapshot.rs:291-330) drops paths hidden from agents (`records/`, `athena-exclude`) using `athena_git::attrs::classify` (attrs.rs:46), and HISTORY.txt is produced that way. Step 3 instead runs `git log -n 200 --date=iso-strict --format=%h %ad %s --name-only <head>`. That has no visibility filter and no --first-parent, so merged-branch commits are counted on their own (HISTORY.txt:28 shows merge commits on this history). It also uses the author date (%ad), not the committer time, for the window. Steward commit subjects already reach the model, but a path list is new exposure. The plan's dependents and risks do not mention it. Fix: Build both GIT-LOG.txt and `GitView::history()` from `Git::log_history` and filter with `attrs::classify`, as `history_text` does. Either make `history_text` (or a variant that carries committer time, %cI) public in athena-git, or reproduce the filter in steward.rs on the result of `log_history`. Use the committer time for the window. Add a test showing that an `athena-exclude` path committed in the scratch repository does not appear in GIT-LOG.txt or in `history()`. Add athena-git to the files and dependents if it changes. Reuse athena_git's `HistoryCommit` rather than adding a second type with the same name.",
+      "location": "Decision 8 / Step 3 (`git_history`, `parse_history`, `HistoryCommit`); crates/athena-core/src/steward.rs:250-252, :280-287",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "An outcome report's key includes the earlier request's date, so after the first report every later outcome for that area is silently dropped as a known key.",
+      "evidence": "`run` seeds `seen` with every existing work-item key and skips a change whose key is already recorded (steward.rs:1643). The plan keys the outcome by the area and the date of the earlier request. The first weekly report, which may come before the design change is even built, is therefore the only one ever recorded. Criterion 8 asks whether patching fell after the change. Fix: Include the review date in the outcome key (for example `review-outcome:<area>:<request-date>:<review-date>`). Alternatively, list earlier outcome reports in the brief and ask again only once the request's job has landed.",
+      "location": "Decision 6 (`review-outcome:<area>:<date>`); crates/athena-core/src/steward.rs:1605, :1641-1645",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Athena appends the `Evidence:` line after the MAX_REQUEST check, so an accepted request can exceed 4000 characters.",
+      "evidence": "validate_item checks `request.chars().count() > MAX_REQUEST` (steward.rs:1286). validate_items_for then appends up to five job ids after that check. Fix: Append the line before the length check, or re-check the length after appending and reject the item with a reason.",
+      "location": "Decision 2 / Step 5 (appended Evidence line); crates/athena-core/src/steward.rs:1089, :1286-1290",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "When a known-key duplicate is dropped after the cap is counted, fewer than three review requests queue while a fourth was still rejected.",
+      "evidence": "The cap is counted in validate_items_for before `run` dedups on `seen`. A `review:` item whose key is already recorded takes a cap slot and is then silently skipped. Fix: Pass the known keys into validate_items_for and skip known `review:` keys before counting against MAX_REVIEW_REQUESTS.",
+      "location": "Step 5 cap counting; steward.rs:1641-1645",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 fixes the round-1 findings. Finding 1: validate_items_for now refuses a `review:` item whose kind is not repeated-failure. validate_item maps other kinds to Proposal (steward.rs:1291-1295), so this check is what stops a second job. The existing floor of two distinct jobs (:1251-1271) is reused. Finding 2: the area trigger now compares the window's share with the earlier share and has a floor of 8. I checked the plan's real-data claim with Grep on HISTORY.txt lines 4-291: drain.rs is in 11 window commits, and run/mod.rs and the run/ module directory are each in 7, so none fires. Finding 3: the brief now lists Hestia's `repeated_causes`, whose fields are public (hestia.rs:765-781, :1142). The seam for criterion 3 is real: `athena_in` is pub(crate) in code_health tests (:1247), and `run` goes through the real GitView, decide and commit (steward.rs:1587-1709). The appended Evidence line cites jobs without making them dependencies, because `dependency_ids_in` keys only on 'depends on' and retry references (topics.rs:25-50). One new major finding is in a changed part, Decision 8. The plan writes GIT-LOG.txt and the history it parses with a raw `git log --name-only`. That has no visibility filter, so private path names would reach the Steward's workspace, which steward.rs:252 and roles-and-ladder.md:210-211 say must stay hidden. A filtered history already exists: `Git::log_history` plus `history_text` and `classify` in athena-git. The raw log also drops --first-parent and windows by author date. The other findings are minor. Verdict: revise."
+}
