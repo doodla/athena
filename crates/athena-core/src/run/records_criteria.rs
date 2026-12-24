@@ -938,6 +938,7 @@ mod tests {
             deliverables: Vec::new(),
             out_of_scope: Vec::new(),
             defaults: Vec::new(),
+            revisions: Vec::new(),
         }
     }
 

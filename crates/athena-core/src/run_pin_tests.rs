@@ -1057,6 +1057,7 @@ fn accepted(criteria: &[&str]) -> athena_context::briefs::AcceptedReading {
         deliverables: vec![],
         out_of_scope: vec![],
         defaults: vec![],
+        revisions: vec![],
     }
 }
 
@@ -1307,6 +1308,91 @@ fn outside_allowed_paths_returns_a_path_outside_the_list_by_name() {
         crate::run::outside_allowed_paths(&allowed, &paths(&["OLD.md"])),
         paths(&["OLD.md"])
     );
+}
+
+fn revision_for(reason: &str, covered: &[&str]) -> athena_data::records::Revision {
+    athena_data::records::Revision {
+        what: "the change also needs these files".into(),
+        reason: reason.into(),
+        evidence: "the failing test names them".into(),
+        agent: Role::Producer,
+        paths: paths(covered),
+    }
+}
+
+#[test]
+fn a_path_outside_the_deliverables_passes_with_a_covering_revision() {
+    let allowed = paths(&["crates/a.rs"]);
+    let changed = paths(&["crates/a.rs", "src/extra.rs"]);
+    let revisions = [revision_for("the helper lives there", &["src/extra.rs"])];
+    assert!(crate::reading::scope_outside(&revisions, &allowed, &changed).is_empty());
+}
+
+#[test]
+fn a_path_outside_the_deliverables_fails_without_a_revision() {
+    let allowed = paths(&["crates/a.rs"]);
+    let changed = paths(&["crates/a.rs", "src/extra.rs"]);
+    assert_eq!(
+        crate::reading::scope_outside(&[], &allowed, &changed),
+        paths(&["src/extra.rs"])
+    );
+    // A revision for another path leaves this one outside, and the covered one passes.
+    let revisions = [revision_for("the helper lives there", &["src/other.rs"])];
+    assert_eq!(
+        crate::reading::scope_outside(&revisions, &allowed, &changed),
+        paths(&["src/extra.rs"])
+    );
+}
+
+#[test]
+fn a_revision_with_a_blank_reason_covers_nothing() {
+    let allowed = paths(&["crates/a.rs"]);
+    let changed = paths(&["src/extra.rs"]);
+    for reason in ["", "   ", "\t\n"] {
+        let revisions = [revision_for(reason, &["src/extra.rs"])];
+        assert_eq!(
+            crate::reading::scope_outside(&revisions, &allowed, &changed),
+            paths(&["src/extra.rs"]),
+            "reason {reason:?}"
+        );
+    }
+}
+
+#[test]
+fn a_revision_covers_a_directory_and_a_dot_slash_path() {
+    let allowed = paths(&["crates/a.rs"]);
+    let revisions = [revision_for("both are generated", &["docs/", "./NOTES.md"])];
+    let changed = paths(&["docs/deep/x.md", "NOTES.md", "OLD.md", "docsx/y.md"]);
+    // A directory covers its tree only; ./ is compared without the prefix; a deletion is a path like any other.
+    assert_eq!(
+        crate::reading::scope_outside(&revisions, &allowed, &changed),
+        paths(&["OLD.md", "docsx/y.md"])
+    );
+    // A revision with no paths covers nothing.
+    assert_eq!(
+        crate::reading::scope_outside(&[revision_for("text only", &[])], &allowed, &changed).len(),
+        4
+    );
+}
+
+#[test]
+fn a_revision_with_a_blank_reason_is_refused_at_intake() {
+    let taken = crate::reading::take_in_revisions(vec![
+        revision_for("", &["a.rs"]),
+        revision_for("  ", &["b.rs"]),
+        revision_for("\t\n", &["c.rs"]),
+        revision_for("the build needs it", &["d.rs"]),
+    ]);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].paths, paths(&["d.rs"]));
+    let lines = crate::reading::revision_lines(&taken);
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("Reason: the build needs it."),
+        "{lines:?}"
+    );
+    assert!(lines[0].starts_with("producer: "), "{lines:?}");
+    assert!(lines[0].contains("Paths: d.rs."), "{lines:?}");
 }
 
 #[test]

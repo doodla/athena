@@ -3386,6 +3386,7 @@ mod tests {
             learnings: Vec::new(),
             desires: Vec::new(),
             no_change: None,
+            revisions: Vec::new(),
         }
     }
 

@@ -141,6 +141,26 @@ pub struct ProducerOutput {
     /// with the blocker, or gave_up with the reason. Null when you changed files.
     #[serde(default)]
     pub no_change: Option<NoChangeOutput>,
+    /// Revisions you made to the reading, which is a draft: each file you changed that the reading does not
+    /// list, or other change to its scope or criteria, with a reason and your evidence. A revision with no
+    /// reason counts for nothing. Use an empty list when you revised nothing.
+    #[serde(default)]
+    pub revisions: Vec<RevisionOutput>,
+}
+
+/// One revision the producer made to the reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionOutput {
+    /// What changed in the reading: the scope, a file list, a criterion or a check.
+    pub what: String,
+    /// Why it changed. A revision with no reason counts for nothing.
+    pub reason: String,
+    /// What you saw that shows the reading was wrong.
+    pub evidence: String,
+    /// The changed files outside the reading's deliverables that this revision covers. A path ending in `/`
+    /// covers the directory. Empty for a revision that names no file.
+    pub paths: Vec<String>,
 }
 
 /// Why the producer left the tree unchanged.
@@ -1122,6 +1142,29 @@ mod tests {
         for word in ["already_done", "blocked", "gave_up"] {
             assert!(kind.contains(word), "{word} in {kind}");
         }
+    }
+
+    #[test]
+    fn the_producer_schema_asks_for_revisions() {
+        let schema = producer_schema();
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "revisions")
+        );
+        let items = schema.to_string();
+        for field in ["what", "reason", "evidence", "paths"] {
+            assert!(items.contains(&format!("\"{field}\"")), "{field}");
+        }
+        let parsed: ProducerOutput = serde_json::from_value(producer_json(json!({
+            "revisions": [{"what": "w", "reason": "r", "evidence": "e", "paths": ["a.rs"]}]
+        })))
+        .unwrap();
+        assert_eq!(parsed.revisions.len(), 1);
+        let none: ProducerOutput = serde_json::from_value(producer_json(json!({}))).unwrap();
+        assert!(none.revisions.is_empty());
     }
 
     #[test]

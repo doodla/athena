@@ -1689,10 +1689,6 @@ pub(crate) mod tests {
     fn roles_without_sonnet_are_refused() {
         let text = edited(&[
             (
-                "reader = \"claude-sonnet-5-5\"",
-                "reader = \"claude-haiku-5-5\"",
-            ),
-            (
                 "producer_default = \"claude-sonnet-5-5\"",
                 "producer_default = \"claude-haiku-5-5\"",
             ),

@@ -3983,6 +3983,19 @@ mod tests {
     }
 
     #[test]
+    fn the_verifier_prompts_say_the_reading_is_a_draft_judged_with_its_revisions() {
+        // The reading is a draft: the change verifier judges the user's words and the final revised reading,
+        // and the frame counts a recorded revision as part of the scope. Neither wording trips the screen.
+        assert!(CHANGE_FRAGMENT.contains("The reading is a draft"));
+        assert!(CHANGE_FRAGMENT.contains("the user's words and the final revised reading"));
+        assert!(frame().contains("(and its recorded revisions) is the scope finding"));
+        check_verifier_prompt(CHANGE_FRAGMENT, PromptScope::Fragment)
+            .expect("the draft-reading sentence is accepted");
+        check_verifier_prompt(frame(), PromptScope::Frame)
+            .expect("the scope line with revisions is accepted");
+    }
+
+    #[test]
     fn contradicting_edits_are_refused_with_the_rule_id() {
         check_verifier_prompt(frame(), PromptScope::Frame)
             .expect("the shipped frame is consistent");

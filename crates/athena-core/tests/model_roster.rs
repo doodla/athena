@@ -32,6 +32,20 @@ fn the_repository_roles_cover_opus_sonnet_and_haiku() {
     }
 }
 
+/// The reader runs on the newest model at medium effort; the producer list is a separate setting.
+#[test]
+fn the_reader_runs_claude_fable_5_2_at_medium_effort() {
+    let config = Config::parse(&repo_file("athena.toml")).expect("athena.toml loads");
+    let m = &config.models;
+    assert_eq!(m.reader, "claude-fable-5-2");
+    assert_eq!(m.reader_effort, "medium");
+    assert_eq!(
+        m.producer_allowed,
+        ["claude-haiku-5-5", "claude-sonnet-5-5"],
+        "the reader's model is not a producer model"
+    );
+}
+
 #[test]
 fn a_copy_without_haiku_is_refused_by_the_loader() {
     let text = repo_file("athena.toml");

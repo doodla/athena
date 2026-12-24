@@ -506,6 +506,7 @@ mod left_to_athena_tests {
             deliverables: vec![],
             out_of_scope: vec![],
             defaults: vec![],
+            revisions: vec![],
         }
     }
 

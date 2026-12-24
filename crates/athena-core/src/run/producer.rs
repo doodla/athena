@@ -488,11 +488,6 @@ impl Athena {
                 }
                 unchanged
             };
-            // Changed files, deleted ones included, outside the job's allowed paths. Empty for a job with no
-            // limit, so every branch below that reads it behaves as before.
-            let outside = scope
-                .map(|(allowed, _)| outside_allowed_paths(allowed, &changed))
-                .unwrap_or_default();
             // The decision gate's finding on the work tree as it stands: the same message the gate at the
             // candidate would close the job with. A nested run is judged by the outer job.
             let gate = if self.nested.is_none() && !changes.is_empty() {
@@ -509,7 +504,22 @@ impl Athena {
                 Vec::new()
             };
             left_criteria = left_to_athena(&raw, accepted);
+            let asked = raw.revisions.len();
             let report = self.redact_report(raw, ctx.redactor)?;
+            if report.revisions.len() < asked {
+                ctx.ui.line(&format!(
+                    "producer   {} revision(s) dropped: no reason given",
+                    asked - report.revisions.len()
+                ));
+            }
+            // Changed files, deleted ones included, outside the job's allowed paths, after the reading's
+            // recorded revisions that have a reason. The reading is a draft: a revision covers the paths it
+            // names. Empty for a job with no limit, so every branch below that reads it behaves as before.
+            let outside = scope
+                .map(|(allowed, _)| {
+                    crate::reading::scope_outside(&report.revisions, allowed, &changed)
+                })
+                .unwrap_or_default();
             // The replay of accepted readings through the base and the work as it stands. A measured share
             // over the limit is a problem like an unmet criterion; a replay that did not run is not.
             loop_replay = self.loop_replay(ctx, &snapshot)?;
