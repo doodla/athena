@@ -5817,6 +5817,117 @@ mod produce_and_verify_order_tests {
         assert_eq!(findings, vec![done.reason.clone()]);
     }
 
+    /// `script` with `revisions` added to every producer report, recording the verifier's prompts.
+    fn revising(
+        script: athena_agent::fake::Script,
+        revisions: serde_json::Value,
+        verifier_prompts: Arc<Mutex<Vec<String>>>,
+    ) -> athena_agent::fake::Script {
+        Box::new(move |spec: &AgentInvocation| {
+            let mut turn = script(spec);
+            match spec.role {
+                Role::Producer => {
+                    if let Some(out) = turn.structured.as_mut() {
+                        out["revisions"] = revisions.clone();
+                    }
+                }
+                Role::Verifier => verifier_prompts
+                    .lock()
+                    .unwrap()
+                    .push(spec.user_prompt.clone()),
+                _ => {}
+            }
+            turn
+        })
+    }
+
+    fn notes_revision(reason: &str) -> serde_json::Value {
+        json!([{
+            "what": "NOTES.md joins the files that change",
+            "reason": reason,
+            "evidence": "the change needs a note beside the code",
+            "paths": [NOTES]
+        }])
+    }
+
+    #[test]
+    fn scope_revision_a_covered_path_lands_and_the_verifier_brief_lists_it() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let counts = Arc::new(Counts::default());
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let verifier_prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let script = revising(
+            scoped(counts.clone(), prompts.clone(), 0, |_| vec![add(NOTES)]),
+            notes_revision("the note explains the new rule"),
+            verifier_prompts.clone(),
+        );
+        let (athena, done, said) = run_job(&repo, &state, script);
+        assert_eq!(
+            done.state,
+            OutcomeState::Landed,
+            "{}\n{said:#?}",
+            done.reason
+        );
+        let (_, producer, _, verifier) = counts.all();
+        assert_eq!((producer, verifier), (1, 1), "{said:#?}");
+        let prompts = prompts.lock().unwrap().clone();
+        assert!(!prompts[0].contains("## Sent back"), "{}", prompts[0]);
+        let verifier_prompts = verifier_prompts.lock().unwrap().clone();
+        let brief = &verifier_prompts[0];
+        assert!(
+            brief.contains("## Revisions to the reading (each recorded with its reason)"),
+            "{brief}"
+        );
+        assert!(brief.contains("the note explains the new rule"), "{brief}");
+        assert!(brief.contains("Paths: NOTES.md."), "{brief}");
+        assert!(
+            brief.contains("the revisions above are the one statement of scope"),
+            "{brief}"
+        );
+        // The revision is stored with the candidate, agent set by Athena.
+        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let candidate = records.jobs[done.job.as_str()]
+            .candidate
+            .clone()
+            .expect("a candidate");
+        let revisions = candidate.producer_report.expect("a report").revisions;
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].agent, Role::Producer);
+        assert_eq!(revisions[0].paths, vec![NOTES.to_string()]);
+    }
+
+    #[test]
+    fn scope_revision_without_a_reason_is_dropped_and_the_path_is_sent_back() {
+        let repo = repo();
+        let state = tempfile::tempdir().unwrap();
+        let counts = Arc::new(Counts::default());
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let verifier_prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let script = revising(
+            scoped(counts.clone(), prompts.clone(), 0, |_| vec![add(NOTES)]),
+            notes_revision("  "),
+            verifier_prompts.clone(),
+        );
+        let (_athena, done, said) = run_job(&repo, &state, script);
+        assert_eq!(done.state, OutcomeState::Failed, "{}", done.reason);
+        assert!(
+            done.reason.starts_with(SCOPE_REASON_PREFIX),
+            "{}",
+            done.reason
+        );
+        assert!(done.reason.contains(NOTES), "{}", done.reason);
+        assert!(
+            said.iter()
+                .any(|l| l == "producer   1 revision(s) dropped: no reason given"),
+            "{said:#?}"
+        );
+        let prompts = prompts.lock().unwrap().clone();
+        let (_, sent_back) = prompts[1].split_once("## Sent back").expect("a send-back");
+        assert!(sent_back.contains("\n- NOTES.md\n"), "{sent_back}");
+        assert!(verifier_prompts.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn scope_send_back_inside_the_allowed_paths_reaches_the_verifier_with_deletions() {
         // Deleting the allowed README.md stays inside the list.
@@ -13778,6 +13889,7 @@ mod no_change_reason_tests {
                 kind: kind.into(),
                 detail: detail.into(),
             }),
+            revisions: Vec::new(),
         }
     }
 

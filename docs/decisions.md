@@ -7398,3 +7398,67 @@ should replace those estimates with its figures.
   `briefs.rs`, `docs/decision-links.toml`, D122 and D163. Ran: `cargo test -p athena-data decision_links`,
   `cargo test -p athena-context governing_decisions`, `cargo test -p athena-core --lib the_producer_prompt_names` and
   `cargo test -p athena-cli decisions`. Not measured: the effect on producers.
+
+## D224 · The reading is a draft: the producer may revise its file scope with a recorded reason, the verifier judges against the user's words and the final revised reading, and the reader runs on claude-fable-5-2 at medium effort with a tuned prompt
+
+- **Status:** Accepted and built; refuses more in one case (a revision without a reason) and fewer in another (a
+  changed path outside the deliverables that a revision with a reason covers). Files: `athena.toml`,
+  `crates/athena-context/prompts/reader.md`, `crates/athena-cap-change/prompts/producer.md`,
+  `crates/athena-cap-change/prompts/verifier.md`, `crates/athena-context/prompts/verifier.md`,
+  `crates/athena-data/src/records.rs`, `crates/athena-context/src/outputs.rs`,
+  `crates/athena-context/src/briefs.rs`, `crates/athena-core/src/reading.rs`, `crates/athena-core/src/run/mod.rs`,
+  `crates/athena-core/src/run/producer.rs`, `crates/athena-core/src/run/verification.rs`,
+  `docs/design/draft-reading.md`, `docs/system-facts.md` and `CHANGELOG.md`.
+- **Case:** Request 20261221-162315-mpdr. The user, on 21 December: "build all five"; earlier, on roles and the model,
+  "always keep the bitter lesson in mind. Models will only get better. Don't let out harness hobble Athena. The roles
+  are kinda just there to make sure we're thinking of stuff" and "Too many questions should be tunable. It is just a
+  prompt after all." On 21 December a fix was rejected because "the reading misread the request". The request cites a
+  replay of 30 past requests in which the newest model at medium effort with a tuned reader prompt kept the user's
+  goal on all 30 and avoided all 5 recorded misreads; that replay is the request's figure and was not rerun here.
+- **Root cause:** The reader wrote the job's contract in one pass, including a guess at which files would change, and
+  every later agent had to keep to it even when evidence showed a guess was wrong; jobs then failed on the guess. The
+  contract was designed when a person approved each reading; unattended runs removed that person but kept the
+  contract binding.
+- **Decision:** (1) The reading is a draft. `Revision` (`what`, `reason`, `evidence`, `agent`, `paths`) in
+  `crates/athena-data/src/records.rs` is stored on the candidate's `producer_report.revisions`, which is not written
+  when empty, so every existing record reads and writes as before. The producer reports revisions in its structured
+  output (`revisions`, `RevisionOutput`); Athena sets `agent` to producer. (2) A revision with a blank reason is
+  refused where it is taken in (`take_in_revisions`, called by `redact_report`; the run prints "revision(s) dropped:
+  no reason given"), and `AnyRecord::parse` refuses a stored candidate that holds one. (3) `scope_outside` widens the
+  allowed paths with the paths of the revisions that have a reason and calls `outside_allowed_paths`; the producer
+  loop and the close-time check both call it, still only for a reading with a limiting criterion. (4) The verifier's
+  brief lists the revisions under the reading and, only when there are some, says the deliverables list and the
+  revisions are the statement of scope; with none, every brief is as before. The change producer and verifier prompts
+  and the generic verifier frame say the reading is a draft. (5) `models.reader` is `claude-fable-5-2`; `reader_effort`
+  stays medium and `producer_allowed` is unchanged. The reader prompt is rewritten in place: split work only on
+  evidence, a file list is a guess later agents may revise, record exceptions in assumptions, and send a follow-up
+  question to the user in `question`.
+- **Limits:** Only the producer has a channel to record a revision today; the planner and the verifier have none, and
+  a verifier's remark goes in its findings. Only `paths` is checked by machine; a revision to a criterion or a check
+  is text that the verifier reads. Revisions live on the candidate's report and not on the reading record, because a
+  reading is written before any later agent runs; "readings later revised" counts jobs whose candidate report holds a
+  revision. The introspection agent also runs on `models.reader` and its effort, so error reviews move to
+  `claude-fable-5-2` too, and the `reader_usd` cap was set for the old model; a separate key is not built. The model was
+  not run by the producer of this change: whether the installed Claude Code accepts `claude-fable-5-2` is unknown here,
+  and the first reader run after landing is the check; the old model was not kept as a fallback. This job ran under
+  the base Athena, which has no `revisions` channel, so the 12 paths it changed beyond the brief's deliverable list
+  (the type, the output field, the check wiring, the brief and the compile-only literals) are recorded in its report
+  and plan and not as revisions, and criterion 10 ("the deliverables are the only changed paths") was revised by the
+  plan's file list. The misread-rejection and later-revised figures are zero until a producer reports a revision and
+  were not measured on real records.
+- **Alternatives:** A `revisions` field on the `Reading` record: rejected, nothing writes it after the reading, so
+  the check could never fire. A new reading record written mid-job: rejected, the latest reading drives job state in
+  status, drain and retry. A new record kind next to the correction: rejected, more arms for the same result. Adding
+  `claude-fable-5-2` to `producer_allowed`: out of scope, the key limits producers only. Refusing every unlisted
+  path: rejected, an unlisted path costs only forecast score today and most jobs would be newly refused.
+- **Tradeoff:** The reader costs more per call on the newer model, not measured here; the first runs show the cost in
+  the invocation records. The reader set has 13 tokens of headroom after the rewrite, the change verifier set 3.
+- **Reversal cost:** Remove `Revision`, the field, `RevisionOutput`, the three functions in `reading.rs` and the
+  calls, restore the prompts and `models.reader`, and drop this entry. Expected share of past accepted readings newly
+  refused, 0%: no existing candidate carries a revision.
+- **Provenance:** Request 20261221-162315-mpdr. Read: `athena.toml`, `reading.rs`, `verify.rs`, `records.rs`,
+  `outputs.rs`, `briefs.rs`, `run/mod.rs`, `run/producer.rs`, `run/verification.rs`, `introspect.rs`,
+  `tests/model_roster.rs`, `tests/budgets.rs` and `docs/decisions.md`. Ran: `cargo test -p athena-data --lib revision`,
+  `cargo test -p athena-core --lib revision`, `cargo test -p athena-core --test model_roster`,
+  `cargo test -p athena-cli --test budgets`. Not run: the model `claude-fable-5-2`. Not measured: misread rejections
+  or revised readings on real records, and the reader's cost on the new model.

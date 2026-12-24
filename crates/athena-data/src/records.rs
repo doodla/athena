@@ -828,6 +828,40 @@ pub struct ProducerReport {
     /// and when the producer changed files; it is not written when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChange>,
+    /// Changes the producer made to the reading it was given, each with its reason. Absent in records made
+    /// before the reading became a draft, and when the producer revised nothing; not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<Revision>,
+}
+
+/// A recorded change to the accepted reading's scope, deliverables or criteria by a later agent. The reading
+/// is a draft: a later agent may revise it when it has evidence, and the revision keeps its reason. `paths`
+/// are the changed files outside the reading's deliverables that the revision covers; a revision to a
+/// criterion or a check carries text only. A revision with no reason counts for nothing (see [`Revision::validate`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revision {
+    /// What changed in the reading.
+    pub what: String,
+    /// Why it changed. Never blank.
+    pub reason: String,
+    /// What the agent saw that shows the reading was wrong.
+    pub evidence: String,
+    /// The agent that made the revision.
+    pub agent: Role,
+    /// The paths, outside the deliverables, that the revision adds to the scope. A path ending in `/` is a directory.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+impl Revision {
+    /// A revision with a blank reason is refused: the reason is what makes a revision a record.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reason.trim().is_empty() {
+            return Err("a revision to the reading needs a reason".into());
+        }
+        Ok(())
+    }
 }
 
 /// The producer's own account of an empty change: `kind` is `already_done`, `blocked` or `gave_up`, and
@@ -1230,6 +1264,14 @@ pub enum RecordError {
     UnknownFile { path: String },
 }
 
+/// A stored candidate never holds a revision without a reason: Athena drops one when it takes the report in,
+/// so one found here was written by hand.
+fn revisions_valid(report: Option<&ProducerReport>) -> Result<(), String> {
+    report.map_or(Ok(()), |r| {
+        r.revisions.iter().try_for_each(Revision::validate)
+    })
+}
+
 impl AnyRecord {
     /// Parses a record and checks its internal consistency.
     pub fn parse(path: &str, bytes: &[u8]) -> Result<AnyRecord, RecordError> {
@@ -1256,6 +1298,12 @@ impl AnyRecord {
                 return Err(invalid(
                     "athena.candidate/2 records the base_fingerprint".into(),
                 ));
+            }
+            AnyRecord::Candidate(c) => {
+                revisions_valid(c.producer_report.as_ref()).map_err(invalid)?
+            }
+            AnyRecord::Candidate2(c) => {
+                revisions_valid(c.producer_report.as_ref()).map_err(invalid)?
             }
             AnyRecord::Intervention(i) if i.what.trim().is_empty() || i.why.trim().is_empty() => {
                 return Err(invalid("an intervention needs what and why".into()));
@@ -2017,7 +2065,63 @@ mod tests {
             learnings: vec![],
             desires: vec![],
             no_change,
+            revisions: vec![],
         }
+    }
+
+    fn sample_revision(reason: &str) -> Revision {
+        Revision {
+            what: "added NOTES.md to the files that change".into(),
+            reason: reason.into(),
+            evidence: "the change needs a note beside the code, shown by the failing test".into(),
+            agent: Role::Producer,
+            paths: vec!["NOTES.md".into()],
+        }
+    }
+
+    fn candidate_with_revision(reason: &str) -> AnyRecord {
+        let mut c = sample_candidate();
+        c.base_fingerprint = Some("f".repeat(64));
+        let mut report = sample_report(None);
+        report.revisions = vec![sample_revision(reason)];
+        c.producer_report = Some(report);
+        AnyRecord::Candidate2(Box::new(c))
+    }
+
+    #[test]
+    fn a_revision_round_trips_inside_the_candidate_report() {
+        let record = candidate_with_revision("the test needs a note");
+        let text = record.to_json();
+        assert!(text.contains("\"revisions\""), "{text}");
+        let checked = check_record_file(&record.canonical_path(), text.as_bytes())
+            .expect("the records allow-list accepts a revision")
+            .expect("a candidate is a record");
+        assert_eq!(checked, record);
+    }
+
+    #[test]
+    fn a_candidate_with_a_revision_without_a_reason_is_refused() {
+        for reason in ["", "  ", "\t\n"] {
+            let text = candidate_with_revision(reason).to_json();
+            assert!(
+                matches!(
+                    AnyRecord::parse("x", text.as_bytes()),
+                    Err(RecordError::Invalid { .. })
+                ),
+                "reason {reason:?} must be refused"
+            );
+        }
+        assert!(sample_revision("").validate().is_err());
+        assert!(sample_revision("because").validate().is_ok());
+    }
+
+    #[test]
+    fn a_report_without_revisions_is_written_without_the_key() {
+        let old = r#"{"summary":"s","files":[],"checks_run":[],"open_issues":[],"mistakes":[],"learnings":[],"desires":[]}"#;
+        let report: ProducerReport = serde_json::from_str(old).unwrap();
+        assert!(report.revisions.is_empty());
+        let written = serde_json::to_string(&report).unwrap();
+        assert!(!written.contains("revisions"), "{written}");
     }
 
     #[test]

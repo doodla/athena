@@ -46,7 +46,7 @@ use athena_data::records::{
     Finding, FindingSource, Invocation, InvocationOutcome, Job, JobKind, JobPlan, NoChange,
     Outcome, OutcomeState, Owner, PinnedRepo, PlanDecision, PlanDependent, PlanFile, PlanRisk,
     PolicyViolation, ProducerReport, Reading, RejectedOption, Replay, ReportedCheck,
-    ReportedCriterion, Role, Score, Severity, Totals, Verdict, Verification,
+    ReportedCriterion, Revision, Role, Score, Severity, Totals, Verdict, Verification,
 };
 use athena_data::{JobId, sha256_hex};
 use athena_gate::redact::Redactor;
@@ -2153,7 +2153,12 @@ impl Athena {
                 .as_ref()
                 .map(|c| c.changes.iter().map(|e| e.path.clone()).collect())
                 .unwrap_or_default();
-            let outside = outside_allowed_paths(allowed, &changed);
+            let revisions = closing
+                .candidate
+                .as_ref()
+                .and_then(|c| c.producer_report.as_ref())
+                .map_or(&[][..], |r| r.revisions.as_slice());
+            let outside = crate::reading::scope_outside(revisions, allowed, &changed);
             if !outside.is_empty() {
                 let changed_paths = std::mem::take(&mut closing.happened.changed_paths);
                 closing.happened = self.failure(ctx, &scope_reason(&outside, criterion));
@@ -2793,6 +2798,11 @@ impl Athena {
         if let Some(no_change) = &report.no_change {
             text.push(no_change.detail.clone());
         }
+        for revision in &report.revisions {
+            text.push(revision.what.clone());
+            text.push(revision.reason.clone());
+            text.push(revision.evidence.clone());
+        }
         redactor.redact_all(&mut text)?;
         let mut it = text.into_iter();
         let summary = it.next().unwrap_or_default();
@@ -2825,6 +2835,22 @@ impl Athena {
             kind: n.kind.as_str().into(),
             detail: take(1).pop().unwrap_or_default(),
         });
+        // The reading is a draft: the producer's revisions are kept with their reason. Athena sets the agent;
+        // one with a blank reason is dropped here, before anything is stored.
+        let mut revisions = Vec::new();
+        for revision in &report.revisions {
+            let what = take(1).pop().unwrap_or_default();
+            let reason = take(1).pop().unwrap_or_default();
+            let evidence = take(1).pop().unwrap_or_default();
+            revisions.push(Revision {
+                what,
+                reason,
+                evidence,
+                agent: Role::Producer,
+                paths: revision.paths.clone(),
+            });
+        }
+        let revisions = crate::reading::take_in_revisions(revisions);
         Ok(ProducerReport {
             summary,
             files: report.files,
@@ -2835,6 +2861,7 @@ impl Athena {
             learnings,
             desires,
             no_change,
+            revisions,
         })
     }
 }

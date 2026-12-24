@@ -69,6 +69,16 @@ impl Athena {
             .map(|cand| cand.changes.iter().map(|e| e.path.clone()).collect())
             .unwrap_or_default();
         let tree_paths = tracked_paths(&vsnap);
+        // The reading is a draft: the verifier judges against the user's words and the reading as the later
+        // agents revised it, so each recorded revision goes into its view of the reading with its reason.
+        let mut final_reading = accepted.clone();
+        if let Some(report) = closing
+            .candidate
+            .as_ref()
+            .and_then(|cand| cand.producer_report.as_ref())
+        {
+            final_reading.revisions = crate::reading::revision_lines(&report.revisions);
+        }
         let mut inputs = VerifierInputs {
             job: id.as_str().to_string(),
             request: ctx
@@ -77,7 +87,7 @@ impl Athena {
                 .as_ref()
                 .map(|r| r.text.clone())
                 .unwrap_or_default(),
-            reading: accepted.clone(),
+            reading: final_reading,
             candidate: candidate_view,
             checks: verifier_check_views(&check_runs, &changed_paths, &tree_paths, usable_baseline),
             commands: athena_agent::policy::describe_commands(&verifier_grant.commands),
