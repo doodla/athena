@@ -387,6 +387,7 @@ mod check_failure_tests {
             reused: true,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -588,6 +589,7 @@ mod left_to_athena_tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         };
         let output = VerdictOutput {
             verdict: VerdictValue::Pass,

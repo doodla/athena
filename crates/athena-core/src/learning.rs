@@ -18,25 +18,41 @@ pub fn join(
     specialization: &[ClassSpecialization],
     trend: Option<&ClassTrend>,
 ) -> Vec<String> {
-    let mut classes: Vec<(&str, Option<&crate::hestia::AddressingRequest>)> = Vec::new();
+    type Entry<'a> = (
+        &'a str,
+        Option<&'a crate::hestia::AddressingRequest>,
+        Option<&'a crate::hestia::FixingChange>,
+    );
+    let mut classes: Vec<Entry> = Vec::new();
     for cause in causes {
         let Some(class) = cause.class.as_deref() else {
             continue;
         };
-        match classes.iter_mut().find(|(c, _)| *c == class) {
-            Some((_, request)) => {
+        let quiet_fix = cause.fix.as_ref().filter(|_| cause.fixed_and_quiet());
+        match classes.iter_mut().find(|(c, _, _)| *c == class) {
+            Some((_, request, fixed)) => {
                 if request.is_none() {
                     *request = cause.request.as_ref();
                 }
+                if fixed.is_none() {
+                    *fixed = quiet_fix;
+                }
             }
-            None => classes.push((class, cause.request.as_ref())),
+            None => classes.push((class, cause.request.as_ref(), quiet_fix)),
         }
     }
     classes
         .into_iter()
-        .map(|(class, request)| {
+        .map(|(class, request, fixed)| {
             let Some(request) = request else {
-                return format!("learning: {class} · no request yet · no outcome to measure");
+                // A cause that was fixed and has not been seen since owes no request: say so.
+                return match fixed {
+                    Some(fix) => format!(
+                        "learning: {class} · {} · not seen since · no outcome to measure",
+                        fix.describe()
+                    ),
+                    None => format!("learning: {class} · no request yet · no outcome to measure"),
+                };
             };
             let state = if request.landed { "landed" } else { "open" };
             let outcome = match work_class(&request.job) {
@@ -94,6 +110,8 @@ mod tests {
                 state: if landed { "landed" } else { "queued" }.into(),
                 landed,
             }),
+            fix: None,
+            after_fix: Vec::new(),
         }
     }
 
@@ -153,5 +171,30 @@ mod tests {
             ["learning: x (FC-3) · no request yet · no outcome to measure"]
         );
         assert!(join(&[], &|_| None, &[], None).is_empty());
+    }
+
+    #[test]
+    fn learning_says_a_cause_fixed_with_no_sighting_since_owes_no_request() {
+        let fix = crate::hestia::FixingChange {
+            job: "job-7".into(),
+            kind: crate::hestia::FixKind::FoundHandled,
+            at: "2026-10-27T09:08:20Z".parse().unwrap(),
+        };
+        let mut quiet = cause(Some("x (FC-3)"), None);
+        quiet.fix = Some(fix.clone());
+        let lines = join(&[quiet.clone()], &|_| None, &[], None);
+        assert_eq!(
+            lines,
+            [
+                "learning: x (FC-3) · request job-7 found the problem already handled on 2026-10-27 · not seen since · no outcome to measure"
+            ]
+        );
+        // Seen again after the fix: the fix did not work, so a request is still owed.
+        quiet.after_fix = vec!["i3".into()];
+        let lines = join(&[quiet], &|_| None, &[], None);
+        assert_eq!(
+            lines,
+            ["learning: x (FC-3) · no request yet · no outcome to measure"]
+        );
     }
 }

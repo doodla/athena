@@ -762,23 +762,112 @@ pub struct RepeatedCause {
     pub class: Option<String>,
     /// The cause as the earliest introspection of the group words it, on one line.
     pub cause: String,
-    /// The introspections of the group, oldest first.
+    /// Every introspection of the group, oldest first, those before a fix included.
     pub introspections: Vec<String>,
-    /// The distinct jobs they were about, in order of first occurrence.
+    /// The distinct jobs of the sightings that count ([`RepeatedCause::sightings`]), in order of first
+    /// occurrence: all of the group's jobs when the cause has no fix, else only the jobs seen after the fix.
     pub jobs: Vec<String>,
     /// An open or landed request that cites one of the introspections; none when no request addresses it yet.
     pub request: Option<AddressingRequest>,
+    /// The change that fixed this cause, if one did: the latest request that cites an introspection of the
+    /// group and either landed or found the problem already handled ([`fixing_change`]).
+    pub fix: Option<FixingChange>,
+    /// The introspections recorded after the fix, oldest first: the sightings that count. Empty when there is no
+    /// fix, and then [`RepeatedCause::introspections`] is what counts.
+    pub after_fix: Vec<String>,
+}
+
+/// How a request fixed a cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum FixKind {
+    /// The request landed.
+    Landed,
+    /// The request ended without a change because the problem was already handled: the producer reported
+    /// `already_done`, or the critic rejected a plan that said `No change:`.
+    FoundHandled,
+}
+
+/// The change that fixed a cause: a request job that cites an introspection of the cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FixingChange {
+    /// The request job.
+    pub job: String,
+    pub kind: FixKind,
+    /// When the request closed. A sighting counts only when it was recorded strictly after this time.
+    pub at: Timestamp,
+}
+
+impl FixingChange {
+    /// The fix in words: `request J landed on DATE` or `request J found the problem already handled on DATE`.
+    pub fn describe(&self) -> String {
+        let what = match self.kind {
+            FixKind::Landed => "landed",
+            FixKind::FoundHandled => "found the problem already handled",
+        };
+        let day: String = self.at.to_string().chars().take(10).collect();
+        format!("request {} {what} on {day}", self.job)
+    }
 }
 
 impl RepeatedCause {
-    /// How many introspections record this cause.
-    pub fn count(&self) -> usize {
-        self.introspections.len()
+    /// The introspections that count: those after the fix, or all of them when there is no fix.
+    pub fn sightings(&self) -> &[String] {
+        if self.fix.is_some() {
+            &self.after_fix
+        } else {
+            &self.introspections
+        }
     }
 
-    /// Whether the cause still needs work: no request addresses it, or the request has not landed.
+    /// How many sightings count: introspections recorded after the fix, or all when the cause has no fix.
+    pub fn count(&self) -> usize {
+        self.sightings().len()
+    }
+
+    /// Whether the counted sightings span [`REPEAT_JOBS`] or more distinct jobs: the bar for a new request.
+    pub fn is_repeat(&self) -> bool {
+        self.jobs.len() >= REPEAT_JOBS
+    }
+
+    /// A fix exists and the cause was recorded again after it: the fix did not work.
+    pub fn fix_failed(&self) -> bool {
+        self.fix.is_some() && !self.after_fix.is_empty()
+    }
+
+    /// A fix exists and the cause has not been recorded since.
+    pub fn fixed_and_quiet(&self) -> bool {
+        self.fix.is_some() && self.after_fix.is_empty()
+    }
+
+    /// Whether the cause still needs work: a request addresses it and has not landed, or no request addresses
+    /// it and it has not been fixed with no sighting since.
     pub fn is_open(&self) -> bool {
-        !self.request.as_ref().is_some_and(|r| r.landed)
+        match &self.request {
+            Some(r) => !r.landed,
+            None => !self.fixed_and_quiet(),
+        }
+    }
+
+    /// The `athena status` next step for this cause, if it has one: Athena queues a request for a repeat that no
+    /// request addresses; for a fix that did not work and has been seen in too few jobs, a second job queues one.
+    pub fn next_line(&self) -> Option<String> {
+        if self.request.is_some() {
+            return None;
+        }
+        if self.is_repeat() {
+            return Some(format!(
+                "repeated cause in {} jobs has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
+                self.jobs.len(),
+                self.cause
+            ));
+        }
+        let fix = self.fix.as_ref().filter(|_| self.fix_failed())?;
+        Some(format!(
+            "the fix did not work: {}, seen again in {} job(s)   # {} · a second job queues a new request; none is queued yet",
+            fix.describe(),
+            self.jobs.len(),
+            self.cause
+        ))
     }
 }
 
@@ -826,6 +915,112 @@ pub fn cause_key(records: &Records, i: &IntrospectionRecord) -> Option<String> {
     (!text.is_empty()).then(|| format!("cause:{text}"))
 }
 
+/// Whether the request text of `job` cites one of the introspection ids.
+fn cites(job: &JobRecords, ids: &[String]) -> bool {
+    job.request
+        .as_ref()
+        .is_some_and(|r| ids.iter().any(|id| r.text.contains(id.as_str())))
+}
+
+/// What the planner writes at the start of a plan's approach to say the request's problem no longer exists
+/// (`NO_CHANGE_PLAN_RULE` in `athena-context/src/briefs/planner.rs`, and `prompts/planner.md`).
+const NO_CHANGE_APPROACH: &str = "No change:";
+
+/// The `kind` a producer's `no_change` report holds when the work was already in the tree (`NoChangeKindOutput`
+/// in `athena-context/src/outputs.rs`; the record is `athena_data::records::NoChange`).
+const ALREADY_DONE_KIND: &str = "already_done";
+
+/// Whether a request job ended because the problem it names was already handled: it failed with an empty
+/// change that its producer reported as `already_done`, or planning stopped on a critic's reject of a plan whose
+/// approach starts `No change:`. Both are structured records; a verifier's rejection is not read as this.
+fn found_handled(job: &JobRecords) -> bool {
+    let Some(outcome) = job.outcome.as_ref() else {
+        return false;
+    };
+    if outcome.state != OutcomeState::Failed {
+        return false;
+    }
+    let producer_found_it = job.candidate.as_ref().is_some_and(|c| {
+        c.candidate_commit.is_none()
+            && c.producer_report
+                .as_ref()
+                .and_then(|r| r.no_change.as_ref())
+                .is_some_and(|n| n.kind == ALREADY_DONE_KIND)
+    });
+    if producer_found_it {
+        return true;
+    }
+    if !outcome
+        .reason
+        .starts_with(athena_data::records::PLANNING_STOPPED_PREFIX)
+    {
+        return false;
+    }
+    let Some(last) = job.critiques.iter().max_by_key(|c| c.round) else {
+        return false;
+    };
+    last.final_verdict == athena_data::records::CritiqueVerdict::Reject
+        && job
+            .plans
+            .iter()
+            .find(|p| p.round == last.round)
+            .is_some_and(|p| p.approach.trim_start().starts_with(NO_CHANGE_APPROACH))
+}
+
+/// The change that fixed a group of introspections: of the closed request jobs that cite one of their ids and
+/// either landed or found the problem already handled ([`found_handled`]), the one that closed last. A request
+/// that is still open, was rejected after a verdict, failed for another reason or was closed by a person is not a
+/// fix, and a request that cites none of the ids is not linked.
+fn fixing_change(records: &Records, ids: &[String]) -> Option<FixingChange> {
+    records
+        .request_jobs()
+        .into_iter()
+        .filter(|job| cites(job, ids))
+        .filter_map(|job| {
+            let outcome = job.outcome.as_ref()?;
+            let kind = match job.state() {
+                JobState::Closed(OutcomeState::Landed) => FixKind::Landed,
+                JobState::Closed(OutcomeState::Failed) if found_handled(job) => {
+                    FixKind::FoundHandled
+                }
+                _ => return None,
+            };
+            Some(FixingChange {
+                job: job.id().as_str().to_string(),
+                kind,
+                at: outcome.at,
+            })
+        })
+        .max_by(|a, b| a.at.cmp(&b.at).then_with(|| a.job.cmp(&b.job)))
+}
+
+/// What the error review did for one new introspection.
+enum Review {
+    /// A root-cause request was queued for the cause.
+    Queued(JobId, RepeatedCause),
+    /// The cause has a fix and too few sightings since it for a new request: nothing was queued.
+    AlreadyFixed(RepeatedCause),
+    /// Not a case, not a repeat, or a request already addresses it.
+    Nothing,
+}
+
+/// The line the error review prints for a fixed cause it does not file: `already fixed` when the cause has not
+/// been seen since the fix, else the fix did not work and a second job is needed.
+fn already_fixed_line(cause: &RepeatedCause, fix: &FixingChange) -> String {
+    if cause.fix_failed() {
+        format!(
+            "the fix did not work: {}, seen again in {} job(s); a second job queues a new request",
+            fix.describe(),
+            cause.jobs.len()
+        )
+    } else {
+        format!(
+            "already fixed by {}; no sighting since, so no request is queued",
+            fix.describe()
+        )
+    }
+}
+
 /// The request that addresses a group of introspections: an open or landed request job whose text cites one of
 /// their ids. An open one is preferred to a landed one. A request that was rejected, failed or closed does not
 /// address the cause, so the review may queue another. A landed request stops addressing the cause once an
@@ -846,11 +1041,7 @@ fn addressing_request(records: &Records, introspections: &[String]) -> Option<Ad
     for job in records.request_jobs() {
         let state = job.state();
         let landed = state == JobState::Closed(OutcomeState::Landed);
-        let cites = job
-            .request
-            .as_ref()
-            .is_some_and(|r| introspections.iter().any(|id| r.text.contains(id.as_str())));
-        if !cites {
+        if !cites(job, introspections) {
             continue;
         }
         if matches!(state, JobState::Closed(_)) && !landed {
@@ -903,8 +1094,12 @@ fn closed_by_person(job: &JobRecords) -> bool {
     })
 }
 
-/// The causes that occurred in [`REPEAT_JOBS`] or more distinct jobs, with their introspections and the
-/// request that addresses each. Ordered by the time of the earliest introspection of each cause.
+/// The causes that occurred in [`REPEAT_JOBS`] or more distinct jobs over all the records, with their
+/// introspections, the request that addresses each, and the change that fixed it ([`fixing_change`]). Only the
+/// sightings recorded after a fix count: `count`, `jobs` and [`RepeatedCause::is_repeat`] read those, so a cause
+/// whose sightings all precede its fix is not a repeat, and one seen after it is a fix that did not work. A fixed
+/// cause stays in the list with fewer than [`REPEAT_JOBS`] jobs since the fix; readers decide with `is_repeat`.
+/// Ordered by the time of the earliest introspection of each cause.
 pub fn repeated_causes(records: &Records) -> Vec<RepeatedCause> {
     let mut groups: Vec<(String, Vec<&IntrospectionRecord>)> = Vec::new();
     for i in &records.introspections {
@@ -919,16 +1114,31 @@ pub fn repeated_causes(records: &Records) -> Vec<RepeatedCause> {
     groups
         .into_iter()
         .filter_map(|(key, members)| {
-            let mut jobs: Vec<String> = Vec::new();
-            for job in members.iter().filter_map(|i| i.job.as_ref()) {
-                if !jobs.iter().any(|j| j == job.as_str()) {
-                    jobs.push(job.as_str().to_string());
+            let distinct_jobs = |of: &[&IntrospectionRecord]| -> Vec<String> {
+                let mut jobs: Vec<String> = Vec::new();
+                for job in of.iter().filter_map(|i| i.job.as_ref()) {
+                    if !jobs.iter().any(|j| j == job.as_str()) {
+                        jobs.push(job.as_str().to_string());
+                    }
                 }
-            }
-            if jobs.len() < REPEAT_JOBS {
+                jobs
+            };
+            // A group is listed when it ever spanned two jobs, so a fixed cause seen in one job since stays
+            // visible; the readers decide with `is_repeat` whether the sightings that count are a repeat.
+            if distinct_jobs(&members).len() < REPEAT_JOBS {
                 return None;
             }
             let introspections: Vec<String> = members.iter().map(|i| i.id.to_string()).collect();
+            let fix = fixing_change(records, &introspections);
+            let counted: Vec<&IntrospectionRecord> = match &fix {
+                Some(fix) => members.iter().copied().filter(|i| i.at > fix.at).collect(),
+                None => members.clone(),
+            };
+            let after_fix: Vec<String> = match &fix {
+                Some(_) => counted.iter().map(|i| i.id.to_string()).collect(),
+                None => Vec::new(),
+            };
+            let jobs = distinct_jobs(&counted);
             let class = class_of(records, members[0]).map(|id| {
                 let name = records
                     .classes
@@ -944,6 +1154,8 @@ pub fn repeated_causes(records: &Records) -> Vec<RepeatedCause> {
                 class,
                 introspections,
                 jobs,
+                fix,
+                after_fix,
             })
         })
         .collect()
@@ -963,7 +1175,8 @@ fn is_waiting_request(records: &Records, id: &str) -> bool {
 /// - open requests the Steward queued (channel `steward`);
 /// - the open request that addresses a repeated cause, filed by the error review ([`repeated_causes`] links it
 ///   by the introspection ids its text cites). Its entry in `cause_jobs` is the number of distinct jobs the
-///   cause is recorded in; with several causes the largest count counts;
+///   cause is recorded in since its latest fix, or in all when it has none; with several causes the largest
+///   count counts;
 /// - the design request of a throughput review: the `request_job` of a recorded proposal;
 /// - the open request that holds the line `Spec requirement: <id>`, filed by the spec review.
 ///
@@ -1035,16 +1248,30 @@ fn root_cause_request_at(
          A request that adds one must state the expected share of past accepted readings the rule would \
          refuse.\n\n",
     );
+    let fix = cause.fix.as_ref().filter(|_| cause.fix_failed());
+    if let Some(fix) = fix {
+        body.push_str(&format!(
+            "The fix did not work: {}, and the same cause was recorded again in {} job(s) after that. Find out \
+             why that change did not prevent the failure, then fix the cause where it originates.\n\n",
+            fix.describe(),
+            cause.jobs.len()
+        ));
+    }
     if let Some(class) = &cause.class {
         body.push_str(&format!("Failure class: {}\n", plain_boundary_text(class)?));
     }
     body.push_str(&format!("Cause: {cause_text}\n"));
     body.push_str(&format!(
-        "Seen {} time(s) in {} jobs. The introspections that record it:\n",
+        "Seen {} time(s) in {} jobs{}. The introspections that record it:\n",
         cause.count(),
-        cause.jobs.len()
+        cause.jobs.len(),
+        if fix.is_some() {
+            " since that change"
+        } else {
+            ""
+        }
     ));
-    for id in &cause.introspections {
+    for id in cause.sightings() {
         let i = records.introspections.iter().find(|i| i.id.as_str() == id);
         let job = i.and_then(|i| i.job.as_ref()).map_or("?", JobId::as_str);
         let prevention = i
@@ -1903,7 +2130,31 @@ fn plan_backfill(records: &Records, disabled: &[Stage]) -> Vec<Planned> {
                 stage.name()
             )
         } else if let Some(r) = cause.request.as_ref().filter(|r| r.landed) {
-            format!("request {} has landed", r.job)
+            let quiet = if cause.fixed_and_quiet() {
+                " and the cause has not been seen since"
+            } else {
+                ""
+            };
+            format!("request {} has landed{quiet}", r.job)
+        } else if let Some(fix) = cause
+            .fix
+            .as_ref()
+            .filter(|_| cause.request.is_none() && cause.fixed_and_quiet())
+        {
+            format!(
+                "{}; the cause has not been seen since, so no request is queued",
+                fix.describe()
+            )
+        } else if let Some(fix) = cause
+            .fix
+            .as_ref()
+            .filter(|_| cause.request.is_none() && !cause.is_repeat())
+        {
+            format!(
+                "the fix did not work: {}, seen again in {} job(s); a second job queues a new request",
+                fix.describe(),
+                cause.jobs.len()
+            )
         } else {
             ranked.push((latest_at(records, &cause), cause));
             continue;
@@ -3018,15 +3269,27 @@ impl Athena {
             };
         }
         match self.try_error_review(recorded) {
-            Ok(Some((job, cause))) => {
+            Ok(Review::Queued(job, cause)) => {
+                let failed = cause
+                    .fix
+                    .as_ref()
+                    .filter(|_| cause.fix_failed())
+                    .map(|fix| format!("the fix did not work: {}; ", fix.describe()))
+                    .unwrap_or_default();
                 ui.line(&format!(
-                    "hestia     repeated cause in {} jobs ({} introspections); root-cause request {job} queued at high priority",
+                    "hestia     {failed}repeated cause in {} jobs ({} introspections); root-cause request {job} queued at high priority",
                     cause.jobs.len(),
                     cause.count()
                 ));
                 Some(job)
             }
-            Ok(None) => None,
+            Ok(Review::AlreadyFixed(cause)) => {
+                if let Some(fix) = &cause.fix {
+                    ui.line(&format!("hestia     {}", already_fixed_line(&cause, fix)));
+                }
+                None
+            }
+            Ok(Review::Nothing) => None,
             Err(error) => {
                 ui.line(&format!(
                     "hestia     the error review could not run: {error:#}"
@@ -3074,28 +3337,34 @@ impl Athena {
         Ok(Some((job, count)))
     }
 
-    fn try_error_review(
-        &self,
-        recorded: &IntrospectionRecord,
-    ) -> Result<Option<(JobId, RepeatedCause)>> {
+    fn try_error_review(&self, recorded: &IntrospectionRecord) -> Result<Review> {
         let records = Records::load(&self.git, &self.head()?)?;
         let Some(key) = cause_key(&records, recorded) else {
-            return Ok(None);
+            return Ok(Review::Nothing);
         };
         let Some(cause) = repeated_causes(&records)
             .into_iter()
             .find(|c| c.key == key && c.introspections.contains(&recorded.id.to_string()))
         else {
-            return Ok(None);
+            return Ok(Review::Nothing);
         };
+        // An open request, or one a person closed, already addresses the cause.
+        if cause.request.as_ref().is_some_and(|r| !r.landed) {
+            return Ok(Review::Nothing);
+        }
+        // The pre-filing check: a cause that was fixed and has not been seen in `REPEAT_JOBS` jobs since is not
+        // filed again, and the user is told why. The records are the evidence; nothing is run.
+        if cause.fix.is_some() && !cause.is_repeat() {
+            return Ok(Review::AlreadyFixed(cause));
+        }
         if cause.request.is_some() {
-            return Ok(None);
+            return Ok(Review::Nothing);
         }
         let text = root_cause_request(&cause, &records)
             .and_then(|text| plain_boundary_text(&text))
             .map_err(|e| anyhow::anyhow!("the root-cause request: {e}"))?;
         let (job, _) = self.queue(&text)?;
-        Ok(Some((job, cause)))
+        Ok(Review::Queued(job, cause))
     }
 
     /// The records as `athena status` reads them: the `athena/records` worktree when it exists, else `records/`
@@ -4945,6 +5214,600 @@ mod tests {
         assert!(causes[0].request.is_none(), "the review may queue it again");
     }
 
+    // -----------------------------------------------------------------------------------------------------
+    // The fix link: a cause records the change that fixed it, and only later sightings count.
+
+    /// `count` introspections of one class (jobs a, b, c, ... at 10, 11, ... seconds) and one request citing
+    /// them all, in one set of records.
+    fn records_with_sightings_and_request(
+        dir: &std::path::Path,
+        athena: &Athena,
+        count: u32,
+    ) -> (JobId, Vec<IntrospectionRecord>) {
+        let c = class(1, "Reading cites past jobs by id but resolves none");
+        let sightings: Vec<IntrospectionRecord> = (0..count)
+            .map(|n| {
+                introspection(
+                    10 + n,
+                    (b'a' + n as u8) as char,
+                    Some(&c.id),
+                    "The reading cited past jobs by id but nothing resolved them.",
+                )
+            })
+            .collect();
+        let mut records = vec![AnyRecord::FailureClass(c)];
+        records.extend(
+            sightings
+                .iter()
+                .map(|i| AnyRecord::Introspection(Box::new(i.clone()))),
+        );
+        put(dir, athena, records);
+        let ids = sightings
+            .iter()
+            .map(|i| i.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = StewardRequest::new(
+            Some(Priority::High),
+            "Resolve the jobs a reading cites",
+            &format!("See introspections {ids}."),
+            &["Cited jobs resolve".to_string()],
+            &["crates/".to_string()],
+        )
+        .unwrap()
+        .render();
+        let (job, _) = athena.queue(&text).unwrap();
+        (job, sightings)
+    }
+
+    /// A request's closing outcome in `state`, `secs` seconds into the fixture's clock.
+    fn closed_at(job: &JobId, state: OutcomeState, secs: u32, reason: &str) -> AnyRecord {
+        let AnyRecord::Outcome(mut outcome) = landed(job) else {
+            unreachable!()
+        };
+        outcome.state = state;
+        outcome.at = at(secs);
+        outcome.reason = reason.into();
+        AnyRecord::Outcome(outcome)
+    }
+
+    fn landed_at(job: &JobId, secs: u32) -> AnyRecord {
+        closed_at(job, OutcomeState::Landed, secs, "landed")
+    }
+
+    /// The candidate of a job whose producer left the tree unchanged and reported `kind`.
+    fn no_change_candidate(job: &JobId, kind: &str) -> AnyRecord {
+        use athena_data::records::{Candidate, NoChange, ProducerReport};
+        AnyRecord::Candidate2(Box::new(Candidate {
+            job: job.clone(),
+            base_commit: "0".repeat(40),
+            base_fingerprint: Some("f".repeat(64)),
+            previous_job: None,
+            candidate_commit: None,
+            candidate_tree: None,
+            changes: Vec::new(),
+            fingerprint: None,
+            violations: Vec::new(),
+            producer_report: Some(ProducerReport {
+                summary: "nothing to change".into(),
+                files: Vec::new(),
+                checks_run: Vec::new(),
+                criteria_check: Vec::new(),
+                open_issues: Vec::new(),
+                mistakes: Vec::new(),
+                learnings: Vec::new(),
+                desires: Vec::new(),
+                no_change: Some(NoChange {
+                    kind: kind.into(),
+                    detail: "the evidence".into(),
+                }),
+            }),
+        }))
+    }
+
+    /// A plan whose approach is `approach` and the critic's reject of it, for round 1 of `job`.
+    fn rejected_plan(job: &JobId, approach: &str) -> Vec<AnyRecord> {
+        use athena_data::records::{Critique, CritiqueVerdict, JobPlan};
+        vec![
+            AnyRecord::JobPlan(Box::new(JobPlan {
+                job: job.clone(),
+                round: 1,
+                at: at(400),
+                invocation_seq: 1,
+                approach: approach.into(),
+                decisions: Vec::new(),
+                files: Vec::new(),
+                steps: Vec::new(),
+                risks: Vec::new(),
+                dependents: Vec::new(),
+                demonstrations: Vec::new(),
+                open_questions: Vec::new(),
+                producer_section_sha256: "d".repeat(64),
+                resumed_from: None,
+            })),
+            AnyRecord::Critique(Box::new(Critique {
+                job: job.clone(),
+                round: 1,
+                at: at(410),
+                invocation_seq: Some(2),
+                agent_verdict: Some(CritiqueVerdict::Reject),
+                final_verdict: CritiqueVerdict::Reject,
+                findings: Vec::new(),
+                request_reading_mismatch: None,
+                summary: Some("the problem is already handled".into()),
+            })),
+        ]
+    }
+
+    fn stopped_reason() -> String {
+        format!(
+            "{} the critic rejected the plan",
+            athena_data::records::PLANNING_STOPPED_PREFIX
+        )
+    }
+
+    /// The introspection `id` as loaded from the records.
+    fn loaded(athena: &Athena, id: &str) -> IntrospectionRecord {
+        records(athena)
+            .introspections
+            .iter()
+            .find(|i| i.id.as_str() == id)
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn fix_link_five_sightings_before_a_landed_fix_count_none_and_queue_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 5);
+        put(dir.path(), &athena, vec![landed_at(&request, 500)]);
+
+        let causes = repeated_causes(&records(&athena));
+        assert_eq!(causes.len(), 1);
+        let cause = &causes[0];
+        let fix = cause.fix.as_ref().expect("the landed request is the fix");
+        assert_eq!(fix.job, request.as_str());
+        assert_eq!(fix.kind, FixKind::Landed);
+        assert_eq!(cause.introspections.len(), 5, "the full list is kept");
+        assert!(cause.after_fix.is_empty());
+        assert_eq!(cause.count(), 0);
+        assert!(cause.jobs.is_empty());
+        assert!(!cause.is_repeat());
+        assert!(cause.fixed_and_quiet() && !cause.fix_failed());
+        assert!(!cause.is_open());
+
+        let lines = Lines::default();
+        let fifth = loaded(&athena, sightings[4].id.as_str());
+        assert_eq!(athena.error_review(&fifth, &lines), None);
+        assert_eq!(records(&athena).request_jobs().len(), 1, "nothing queued");
+        let lines = lines.0.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("already fixed by request") && l.contains(request.as_str())),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn fix_link_sightings_in_two_jobs_after_the_fix_say_the_fix_did_not_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (fix_job, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+        put(dir.path(), &athena, vec![landed_at(&fix_job, 500)]);
+        let class_id = sightings[0].failure_class.clone();
+        let cause_text = "The reading cited past jobs by id but nothing resolved them.";
+
+        // One sighting after the fix, in one job: the fix did not work, but one job is no repeat.
+        let third = introspection(600, 'c', class_id.as_ref(), cause_text);
+        put_introspection(dir.path(), &athena, &third);
+        let lines = Lines::default();
+        assert_eq!(athena.error_review(&third, &lines), None);
+        {
+            let lines = lines.0.lock().unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("hestia     the fix did not work")
+                        && l.contains(fix_job.as_str())
+                        && l.contains("1 job(s)")),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(records(&athena).request_jobs().len(), 1);
+
+        // A second job after the fix: a repeat of the fixed cause. One new request is queued.
+        let fourth = introspection(610, 'd', class_id.as_ref(), cause_text);
+        put_introspection(dir.path(), &athena, &fourth);
+        let lines = Lines::default();
+        let queued = athena
+            .error_review(&fourth, &lines)
+            .expect("two later jobs queue a new request");
+        {
+            let lines = lines.0.lock().unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("the fix did not work") && l.contains(fix_job.as_str())),
+                "{lines:?}"
+            );
+        }
+        let known = records(&athena);
+        assert_eq!(known.request_jobs().len(), 2);
+        let cause = &repeated_causes(&known)[0];
+        assert_eq!(cause.fix.as_ref().unwrap().job, fix_job.as_str());
+        assert_eq!(cause.after_fix.len(), 2);
+        assert_eq!(cause.count(), 2);
+        assert_eq!(cause.jobs.len(), 2);
+        assert_eq!(cause.introspections.len(), 4);
+        assert!(cause.fix_failed() && cause.is_repeat());
+        let request = cause.request.as_ref().unwrap();
+        assert_eq!(request.job, queued.as_str());
+        assert!(!request.landed);
+        assert_eq!(
+            improvement_of(&known).cause_jobs[queued.as_str()],
+            2,
+            "the urgency count is the jobs since the fix"
+        );
+
+        let text = &known.jobs[queued.as_str()].request.as_ref().unwrap().text;
+        assert!(text.contains("The fix did not work"), "{text}");
+        assert!(text.contains(fix_job.as_str()), "{text}");
+        assert!(
+            text.contains("Seen 2 time(s) in 2 jobs since that change"),
+            "{text}"
+        );
+        assert!(text.contains(third.id.as_str()) && text.contains(fourth.id.as_str()));
+        assert!(!text.contains(sightings[0].id.as_str()), "{text}");
+        assert!(plain_boundary_text(text).is_ok());
+        // The fix job is a plain reference: not a dependency, and not a job the request follows up.
+        assert!(crate::reading::dependency_ids_in(text).is_empty(), "{text}");
+        assert!(crate::reading::followed_up_ids(text).is_empty(), "{text}");
+        assert!(
+            crate::reading::job_ids_in(text)
+                .iter()
+                .any(|id| id.as_str() == fix_job.as_str()),
+            "{text}"
+        );
+
+        // A third later job, while that request is open, queues nothing.
+        let fifth = introspection(620, 'e', class_id.as_ref(), cause_text);
+        put_introspection(dir.path(), &athena, &fifth);
+        assert_eq!(athena.error_review(&fifth, &crate::Quiet), None);
+        assert_eq!(records(&athena).request_jobs().len(), 2);
+    }
+
+    #[test]
+    fn fix_link_a_later_fix_replaces_an_earlier_one_and_old_sightings_do_not_count_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (first_fix, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+        put(dir.path(), &athena, vec![landed_at(&first_fix, 500)]);
+        let class_id = sightings[0].failure_class.clone();
+        let again = introspection(600, 'c', class_id.as_ref(), "Still no resolution of ids.");
+        put_introspection(dir.path(), &athena, &again);
+        // A second request cites the sighting after the first fix and lands at 700.
+        let text = StewardRequest::new(
+            None,
+            "Resolve the ids",
+            &format!("See introspection {}.", again.id),
+            &["Ids resolve".to_string()],
+            &["crates/".to_string()],
+        )
+        .unwrap()
+        .render();
+        let (second_fix, _) = athena.queue(&text).unwrap();
+        put(dir.path(), &athena, vec![landed_at(&second_fix, 700)]);
+
+        let cause = &repeated_causes(&records(&athena))[0];
+        assert_eq!(cause.fix.as_ref().unwrap().job, second_fix.as_str());
+        assert!(
+            cause.after_fix.is_empty(),
+            "the sighting at 600 precedes the later fix"
+        );
+        assert_eq!(cause.count(), 0);
+
+        // A sighting after the second fix counts alone.
+        let later = introspection(800, 'd', class_id.as_ref(), "Ids unresolved again.");
+        put_introspection(dir.path(), &athena, &later);
+        let cause = &repeated_causes(&records(&athena))[0];
+        assert_eq!(cause.after_fix, vec![later.id.to_string()]);
+        assert_eq!(cause.count(), 1);
+    }
+
+    #[test]
+    fn fix_link_only_a_landed_or_handled_request_that_cites_the_cause_is_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+        let ids: Vec<String> = sightings.iter().map(|i| i.id.to_string()).collect();
+        let fix_of = |athena: &Athena| fixing_change(&records(athena), &ids);
+
+        // Open: no fix.
+        assert_eq!(fix_of(&athena), None);
+        // Rejected after a verdict, failed for another reason, timed out, dropped by a person: no fix.
+        for (state, reason) in [
+            (OutcomeState::Rejected, "the verifier rejected it"),
+            (OutcomeState::Failed, "a check failed"),
+            (OutcomeState::TimedOut, "deadline"),
+            (OutcomeState::Dropped, "closed: no longer wanted"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
+            let athena = athena_in(dir.path(), state_dir.path());
+            let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+            let ids: Vec<String> = sightings.iter().map(|i| i.id.to_string()).collect();
+            put(
+                dir.path(),
+                &athena,
+                vec![closed_at(&request, state, 500, reason)],
+            );
+            assert_eq!(fixing_change(&records(&athena), &ids), None, "{state:?}");
+        }
+        // Failed with an empty change that the producer could not do (blocked, gave up): no fix.
+        for kind in ["blocked", "gave_up"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
+            let athena = athena_in(dir.path(), state_dir.path());
+            let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+            let ids: Vec<String> = sightings.iter().map(|i| i.id.to_string()).collect();
+            put(
+                dir.path(),
+                &athena,
+                vec![
+                    no_change_candidate(&request, kind),
+                    closed_at(
+                        &request,
+                        OutcomeState::Failed,
+                        500,
+                        "the producer changed nothing",
+                    ),
+                ],
+            );
+            assert_eq!(fixing_change(&records(&athena), &ids), None, "{kind}");
+        }
+        // A plan rejected with an approach that is not `No change:` is no fix.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
+            let athena = athena_in(dir.path(), state_dir.path());
+            let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+            let ids: Vec<String> = sightings.iter().map(|i| i.id.to_string()).collect();
+            let mut records_to_put = rejected_plan(&request, "Change the reader.");
+            records_to_put.push(closed_at(
+                &request,
+                OutcomeState::Failed,
+                500,
+                &stopped_reason(),
+            ));
+            put(dir.path(), &athena, records_to_put);
+            assert_eq!(fixing_change(&records(&athena), &ids), None);
+        }
+        // A request that cites none of the ids, even when it lands, is not linked.
+        let other = StewardRequest::new(
+            None,
+            "Something else",
+            "Nothing about the cause.",
+            &["It is done".to_string()],
+            &["crates/".to_string()],
+        )
+        .unwrap()
+        .render();
+        let (unrelated, _) = athena.queue(&other).unwrap();
+        put(dir.path(), &athena, vec![landed_at(&unrelated, 450)]);
+        assert_eq!(fix_of(&athena), None);
+
+        // A landed request that cites one id of the two is the fix; a sighting at exactly its landing time
+        // is not after it, and one a second later is.
+        let text = StewardRequest::new(
+            None,
+            "Resolve ids",
+            &format!("See introspection {}.", sightings[0].id),
+            &["Ids resolve".to_string()],
+            &["crates/".to_string()],
+        )
+        .unwrap()
+        .render();
+        let (partial, _) = athena.queue(&text).unwrap();
+        let _ = request;
+        put(dir.path(), &athena, vec![landed_at(&partial, 500)]);
+        let class_id = sightings[0].failure_class.clone();
+        let at_landing = introspection(500, 'c', class_id.as_ref(), "At the landing.");
+        put_introspection(dir.path(), &athena, &at_landing);
+        let cause = &repeated_causes(&records(&athena))[0];
+        assert_eq!(cause.fix.as_ref().unwrap().job, partial.as_str());
+        assert!(cause.after_fix.is_empty(), "equal times count as before");
+        let after = introspection(501, 'd', class_id.as_ref(), "After the landing.");
+        put_introspection(dir.path(), &athena, &after);
+        let cause = &repeated_causes(&records(&athena))[0];
+        assert_eq!(cause.after_fix, vec![after.id.to_string()]);
+    }
+
+    #[test]
+    fn fix_link_error_review_says_a_fixed_cause_is_already_fixed_and_queues_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 5);
+        put(dir.path(), &athena, vec![landed_at(&request, 500)]);
+
+        let lines = Lines::default();
+        let last = loaded(&athena, sightings[4].id.as_str());
+        assert_eq!(athena.error_review(&last, &lines), None);
+        {
+            let lines = lines.0.lock().unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("already fixed by request"), "{lines:?}");
+            assert!(lines[0].contains(request.as_str()), "{lines:?}");
+            assert!(lines[0].contains("no sighting since"), "{lines:?}");
+        }
+        // The backfill skips it too, and says the cause has not been seen since.
+        let step = plan_backfill(&records(&athena), &[]);
+        assert_eq!(step.len(), 1);
+        let Step::Skip { reason, .. } = &step[0].step else {
+            panic!("expected a skip: {:?}", step[0].step);
+        };
+        assert!(reason.contains("has landed"), "{reason}");
+        assert!(reason.contains("not been seen since"), "{reason}");
+        let report = athena.error_review_backfill(&crate::Quiet).unwrap();
+        assert_eq!(report.count(BackfillAction::Queued), 0, "{report:?}");
+        assert_eq!(records(&athena).request_jobs().len(), 1);
+    }
+
+    #[test]
+    fn fix_link_a_request_that_found_the_problem_handled_is_a_fix_and_the_backfill_does_not_file_again()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 5);
+        // Control: the request failed for another reason, so it is no fix and the backfill files again.
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                no_change_candidate(&request, "blocked"),
+                closed_at(
+                    &request,
+                    OutcomeState::Failed,
+                    500,
+                    "the producer was blocked",
+                ),
+            ],
+        );
+        let before = athena.error_review_backfill(&crate::Quiet).unwrap();
+        assert_eq!(before.count(BackfillAction::Queued), 1, "{before:?}");
+
+        // The same shape with `already_done`: the problem was handled, so it is a fix.
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, sightings_again) = records_with_sightings_and_request(dir.path(), &athena, 5);
+        assert_eq!(sightings.len(), sightings_again.len());
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                no_change_candidate(&request, "already_done"),
+                closed_at(
+                    &request,
+                    OutcomeState::Failed,
+                    500,
+                    "the producer found it done",
+                ),
+            ],
+        );
+        let cause = &repeated_causes(&records(&athena))[0];
+        let fix = cause.fix.as_ref().unwrap();
+        assert_eq!(fix.kind, FixKind::FoundHandled);
+        assert_eq!(fix.job, request.as_str());
+        assert!(cause.after_fix.is_empty());
+        assert!(!cause.is_open());
+        let planned = plan_backfill(&records(&athena), &[]);
+        let Step::Skip { reason, .. } = &planned[0].step else {
+            panic!("expected a skip: {:?}", planned[0].step);
+        };
+        assert!(reason.contains("already handled"), "{reason}");
+        assert!(reason.contains("not been seen since"), "{reason}");
+        let report = athena.error_review_backfill(&crate::Quiet).unwrap();
+        assert_eq!(report.count(BackfillAction::Queued), 0, "{report:?}");
+        assert_eq!(records(&athena).request_jobs().len(), 1);
+        let last = loaded(&athena, sightings_again[4].id.as_str());
+        let lines = Lines::default();
+        assert_eq!(athena.error_review(&last, &lines), None);
+        let lines = lines.0.lock().unwrap();
+        assert!(lines[0].contains("already fixed by request"), "{lines:?}");
+        assert!(lines[0].contains("already handled"), "{lines:?}");
+    }
+
+    #[test]
+    fn fix_link_a_plan_that_found_no_change_and_was_rejected_is_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, _) = records_with_sightings_and_request(dir.path(), &athena, 5);
+        let mut put_records = rejected_plan(
+            &request,
+            "No change: the ids already resolve in resolve.rs:10.",
+        );
+        put_records.push(closed_at(
+            &request,
+            OutcomeState::Failed,
+            500,
+            &stopped_reason(),
+        ));
+        put(dir.path(), &athena, put_records);
+        let cause = &repeated_causes(&records(&athena))[0];
+        let fix = cause
+            .fix
+            .as_ref()
+            .expect("the rejected no-change plan is a fix");
+        assert_eq!(fix.kind, FixKind::FoundHandled);
+        assert_eq!(cause.count(), 0);
+        let report = athena.error_review_backfill(&crate::Quiet).unwrap();
+        assert_eq!(report.count(BackfillAction::Queued), 0, "{report:?}");
+        assert_eq!(records(&athena).request_jobs().len(), 1);
+    }
+
+    #[test]
+    fn fix_link_one_sighting_after_the_fix_stays_in_status_and_queues_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (request, sightings) = records_with_sightings_and_request(dir.path(), &athena, 2);
+        put(dir.path(), &athena, vec![landed_at(&request, 500)]);
+        let class_id = sightings[0].failure_class.clone();
+        let third = introspection(
+            600,
+            'c',
+            class_id.as_ref(),
+            "The ids are still not resolved.",
+        );
+        put_introspection(dir.path(), &athena, &third);
+
+        let view = athena.status().unwrap();
+        assert_eq!(view.repeated_causes.len(), 1);
+        assert_eq!(view.repeated_causes[0].count(), 1);
+        assert!(
+            view.next
+                .iter()
+                .any(|n| n.starts_with("the fix did not work") && n.contains(request.as_str())),
+            "{:?}",
+            view.next
+        );
+        assert!(
+            !view.next.iter().any(|n| n.contains("Athena queues it")),
+            "{:?}",
+            view.next
+        );
+        let report = athena.error_review_backfill(&crate::Quiet).unwrap();
+        assert_eq!(report.count(BackfillAction::Queued), 0, "{report:?}");
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.reason.contains("the fix did not work")),
+            "{report:?}"
+        );
+        assert_eq!(records(&athena).request_jobs().len(), 1);
+
+        // A second later job makes a recurrence: the backfill queues one request.
+        let fourth = introspection(
+            610,
+            'd',
+            class_id.as_ref(),
+            "The ids are not resolved, again.",
+        );
+        put_introspection(dir.path(), &athena, &fourth);
+        let report = athena.error_review_backfill(&crate::Quiet).unwrap();
+        assert_eq!(report.count(BackfillAction::Queued), 1, "{report:?}");
+    }
+
     #[test]
     fn an_open_request_still_addresses_a_cause_with_newer_introspections() {
         let dir = tempfile::tempdir().unwrap();
@@ -5246,6 +6109,8 @@ mod tests {
             introspections: vec![rec_id(10).to_string(), rec_id(20).to_string()],
             jobs: vec![job('a').as_str().to_string(), job('b').as_str().to_string()],
             request: None,
+            fix: None,
+            after_fix: Vec::new(),
         };
         // A cause with line breaks and a leading dash is flattened to one line and prefixed, so the builder
         // does not read it as an acceptance bullet.
@@ -5269,6 +6134,8 @@ mod tests {
             introspections: vec![rec_id(10).to_string(), rec_id(20).to_string()],
             jobs: vec![job('a').as_str().to_string(), job('b').as_str().to_string()],
             request: None,
+            fix: None,
+            after_fix: Vec::new(),
         };
         let records = Records {
             introspections: Vec::new(),
@@ -6166,6 +7033,8 @@ mod tests {
             introspections: Vec::new(),
             jobs: Vec::new(),
             request: None,
+            fix: None,
+            after_fix: Vec::new(),
         };
         assert_eq!(
             Stage::of(&cause(None, "The critic approves a plan.")),
