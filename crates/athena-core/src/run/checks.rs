@@ -812,7 +812,10 @@ impl Athena {
 
     /// The decisions for the producer's brief about the `planned` paths: the base's `[[governs]]` entries that
     /// cover them, then the decisions whose entries in the base's log cite them in backticks, each decision
-    /// once (`decisions_for`). Both are read from the base commit. A base with no list gives none and prints
+    /// once (`decisions_for_in`). Both are read from the base commit. An entry cites a path in full, or by a
+    /// file name or trailing part (`reading.rs`, `run/checks.rs`); the base's file tree decides which names
+    /// only one file bears, so a name shared with another file (`mod.rs`) is matched only in full. A tree
+    /// that cannot be read leaves exact-path matching. A base with no list gives none and prints
     /// nothing; an unreadable list gives the log-derived decisions alone, and the gate at the candidate is
     /// where an unreadable list is reported. Only the `[[governs]]` entries are gated.
     pub(super) fn governing_decisions(
@@ -820,10 +823,19 @@ impl Athena {
         base: &str,
         planned: &[String],
     ) -> Vec<athena_data::decision_links::Governing> {
-        athena_data::decision_links::decisions_for(
+        let tree: Vec<String> = self
+            .git
+            .ls_tree(base)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.kind == "blob")
+            .map(|e| e.path)
+            .collect();
+        athena_data::decision_links::decisions_for_in(
             &self.committed_text(base, DECISION_LINKS),
             &self.committed_text(base, DECISION_LOG),
             planned,
+            &tree,
         )
     }
 

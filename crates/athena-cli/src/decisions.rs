@@ -635,4 +635,64 @@ mod tests {
             .expect("an Unreleased section");
         assert!(unreleased.contains("D187"));
     }
+
+    /// The root-cause sentence of D223, in the log entry and in the changelog bullet.
+    const D223_ROOT_CAUSE: &str = "The producer's list of decisions about its files read only entries that cite a file by its full path, so a decision that names the file by its file name or a trailing part of its path was not shown, and a change that reverses it was found only at the final verdict.";
+
+    #[test]
+    fn d223_names_the_root_cause_has_a_provenance_and_one_phrase_and_the_changelog_names_it() {
+        use athena_data::decision_links::{LinkProblem, link_problems};
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let log = repo_file("docs/decisions.md");
+        let entry = log
+            .split("\n## ")
+            .find(|e| e.starts_with("D223 · "))
+            .expect("D223 records the file-name match");
+        assert!(entry.contains("- **Provenance:**"));
+        assert!(
+            words(entry).contains(D223_ROOT_CAUSE),
+            "D223 lacks the root cause"
+        );
+        assert!(entry.contains(
+            "behavior-change-leaves-contradicting-decision-record-caught-only-at-final-verdict"
+        ));
+        for introspection in ["esay", "ay9k", "h268", "tvy1", "1v8s", "dqwx", "bpj8"] {
+            assert!(entry.contains(introspection), "{introspection}");
+        }
+        let parsed = parse_supersessions(&log);
+        let mine: Vec<&Hit> = parsed.hits.iter().filter(|h| h.entry == "D223").collect();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert_eq!(
+            (mine[0].older.as_str(), mine[0].newer.as_str()),
+            ("D219", "D223")
+        );
+        assert!(parsed.lacking_target.is_empty());
+        let changelog = repo_file("CHANGELOG.md");
+        let unreleased = changelog
+            .split("\n## [")
+            .find(|s| s.starts_with("Unreleased]"))
+            .expect("an Unreleased section");
+        assert!(unreleased.contains("D223"));
+        assert!(
+            words(unreleased).contains(D223_ROOT_CAUSE),
+            "the Unreleased changelog lacks the root cause"
+        );
+        // The link resolves: with it the change is clean, and without it the phrase is held.
+        let list = repo_file(LINKS_PATH);
+        let base_log = &log[..log.find("\n## D223 · ").expect("D223 is in the log")];
+        let link = "# D219 listed only the decisions";
+        let base_list = &list[..list.find(link).expect("the D219 to D223 link")];
+        let found = link_problems(base_list, &list, base_log, &log);
+        assert!(found.is_empty(), "{found:?}");
+        let end = log.find("\n## D224 · ").unwrap_or(log.len());
+        let found = link_problems(base_list, base_list, base_log, &log[..end]);
+        assert_eq!(
+            found,
+            [LinkProblem::NoLink {
+                older: "D219".into(),
+                newer: "D223".into(),
+                kind: crate::backtest::HitKind::Amends
+            }]
+        );
+    }
 }

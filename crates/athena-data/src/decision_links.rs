@@ -23,7 +23,10 @@
 //! The `[[governs]]` list is kept by hand and names few decisions, so it cannot be the producer's only view of
 //! the decisions about the files it will change. The log itself cites files in backticks, so
 //! [`citing_decisions`] derives that second link from the log, and [`decisions_for`] merges both for the
-//! producer's brief. The derived link is advice only: [`unreconciled`] and the gate never read it.
+//! producer's brief. The derived link is advice only: [`unreconciled`] and the gate never read it. An entry
+//! cites a file by its full path, a directory prefix, or, more often, its file name or a trailing part of its
+//! path (`ontology.rs`, `run/checks.rs`): [`citing_decisions_in`] and [`decisions_for_in`] take the
+//! repository's file tree and match those too, except a name another file bears (`mod.rs`, `lib.rs`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -203,7 +206,8 @@ pub struct Governing {
     /// The planned paths the decision governs or cites, in the order given.
     pub paths: Vec<String>,
     /// False for a `[[governs]]` entry, which the gate enforces; true for a decision whose log entry cites the
-    /// paths in backticks, which is advice only.
+    /// paths in backticks (in full, or by a file name or trailing part that only one file bears), which is
+    /// advice only. `paths` then holds the planned full path.
     pub from_log: bool,
 }
 
@@ -306,9 +310,51 @@ fn token_cites(token: &str, path: &str) -> bool {
         && path.starts_with(token)
 }
 
+/// Whether `path` is `token`, or ends with it after a `/`: `token` is the whole path or a trailing part of it
+/// that starts at a segment boundary.
+fn ends_with_segments(path: &str, token: &str) -> bool {
+    path == token
+        || path
+            .strip_suffix(token)
+            .is_some_and(|head| head.ends_with('/'))
+}
+
+/// Whether `token` names `path` by its file name or a trailing part of its path (`reading.rs`,
+/// `run/checks.rs`). All of these must hold:
+///
+/// - `tree` is not empty: an empty tree means the repository's files are not known, so only [`token_cites`]
+///   matches;
+/// - the token neither starts nor ends with `/` and its last segment holds a `.` (a file name, not a
+///   directory or a word);
+/// - `path` ends with the token after a `/`;
+/// - no other file of `tree`, and no other planned path, ends with the token the same way. The tree decides
+///   what is ambiguous (`mod.rs`, `lib.rs`, `main.rs`, `checks.rs`), so no list of names is kept by hand. A
+///   top-level file equal to the token counts as another file, so `README.md` does not name `docs/README.md`.
+///
+/// A token equal to the whole path is [`token_cites`]'s case and gives false here.
+fn token_names(token: &str, path: &str, tree: &[String], planned: &[String]) -> bool {
+    if tree.is_empty()
+        || token == path
+        || token.starts_with('/')
+        || token.ends_with('/')
+        || !token
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.contains('.'))
+        || !ends_with_segments(path, token)
+    {
+        return false;
+    }
+    !tree
+        .iter()
+        .chain(planned)
+        .any(|other| other != path && ends_with_segments(other, token))
+}
+
 /// Every entry of the log that cites a planned path in backticks, once, in log order, with the planned paths it
-/// cites in the order given. Superseded entries are not removed here.
-fn scan(log: &str, planned: &[String]) -> Vec<Governing> {
+/// cites in the order given. A path is cited by [`token_cites`] or, when `tree` is given, by [`token_names`].
+/// Superseded entries are not removed here.
+fn scan(log: &str, planned: &[String], tree: &[String]) -> Vec<Governing> {
     let mut cited: Vec<(String, Vec<String>)> = Vec::new();
     let mut current: Option<usize> = None;
     for line in log.lines() {
@@ -320,7 +366,7 @@ fn scan(log: &str, planned: &[String]) -> Vec<Governing> {
         for token in path_tokens(line) {
             for path in planned {
                 if ALWAYS_CITED.contains(&path.as_str())
-                    || !token_cites(&token, path)
+                    || !(token_cites(&token, path) || token_names(&token, path, tree, planned))
                     || cited[at].1.contains(path)
                 {
                     continue;
@@ -362,9 +408,24 @@ fn phrase_superseded(log: &str) -> BTreeSet<String> {
 /// `docs/decisions.md` and `docs/decision-links.toml` are never matched: nearly every change touches them.
 /// An entry that a "Superseded by" or "Supersedes" phrase marks superseded is skipped; an "Amends" phrase does
 /// not skip its older entry. The result is advice for the producer: nothing here is a gate.
+///
+/// This form knows no file tree, so it matches exact paths and directory prefixes only; a file name or a
+/// trailing part of a path needs [`citing_decisions_in`].
 pub fn citing_decisions(log: &str, planned: &[String]) -> Vec<Governing> {
+    citing_decisions_in(log, planned, &[])
+}
+
+/// [`citing_decisions`] that also matches a file name or a trailing part of a path, given `tree`, the paths of
+/// the repository's files. An entry usually names a file by its file name (`ontology.rs`) or a trailing part
+/// (`run/checks.rs`), not by its full path, so the full-path form alone leaves those decisions unseen. A token
+/// names a planned path when it is a trailing part of the path, cut at a `/`, whose last segment holds a `.`,
+/// and no other file of `tree` and no other planned path ends the same way ([`token_names`]). A name that two
+/// or more files bear (`mod.rs`, `lib.rs`, `main.rs`) is matched only when an entry gives the full path. An
+/// empty `tree` switches the file-name form off. The planned full path is what the result lists, with
+/// `from_log` true: the match is advice, never a gate.
+pub fn citing_decisions_in(log: &str, planned: &[String], tree: &[String]) -> Vec<Governing> {
     let superseded = phrase_superseded(log);
-    scan(log, planned)
+    scan(log, planned, tree)
         .into_iter()
         .filter(|g| !superseded.contains(&g.decision))
         .collect()
@@ -375,14 +436,28 @@ pub fn citing_decisions(log: &str, planned: &[String]) -> Vec<Governing> {
 /// there, each decision once. The list decides what is superseded: a log-derived decision is dropped when a
 /// `[[link]]` with status `superseded` names it as `older`, and only when the list does not parse does the
 /// phrase of the log decide. An empty list text gives nothing, so a repository without the list gets no
-/// section; a list that does not parse gives the log-derived decisions alone. It never fails.
+/// section; a list that does not parse gives the log-derived decisions alone. It never fails. It knows no file
+/// tree, so a file name or trailing part is not matched; see [`decisions_for_in`].
 pub fn decisions_for(base_links: &str, log: &str, planned: &[String]) -> Vec<Governing> {
+    decisions_for_in(base_links, log, planned, &[])
+}
+
+/// [`decisions_for`] with the file name and trailing-part matching of [`citing_decisions_in`], given `tree`,
+/// the paths of the repository's files at the base commit. The tree decides which file names are ambiguous
+/// (borne by another file or planned path) and so not matched; the three always-cited files and a token with
+/// no `.` in its last segment are never matched by name. An empty `tree` gives exactly [`decisions_for`].
+pub fn decisions_for_in(
+    base_links: &str,
+    log: &str,
+    planned: &[String],
+    tree: &[String],
+) -> Vec<Governing> {
     if base_links.trim().is_empty() {
         return Vec::new();
     }
     let mut out = governing(base_links, planned).unwrap_or_default();
     let superseded = superseded_ids(base_links).unwrap_or_else(|_| phrase_superseded(log));
-    for found in scan(log, planned) {
+    for found in scan(log, planned, tree) {
         if superseded.contains(&found.decision) || out.iter().any(|g| g.decision == found.decision)
         {
             continue;
@@ -1526,6 +1601,282 @@ status = \"amended\"
         let changed = planned(&[ONTOLOGY]);
         assert!(!citing_decisions(CITING_LOG, &changed).is_empty());
         let found = unreconciled(D08_ONLY, D08_ONLY, CITING_LOG, CITING_LOG, &changed).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    // -- the link derived from the log, by file name or trailing part --------------------------------------
+
+    fn tree(paths: &[&str]) -> Vec<String> {
+        planned(paths)
+    }
+
+    /// The repository's own files, by a walk from the workspace root: the tree the producer's section is
+    /// built against, without git. `.git`, `target` and `records` are skipped.
+    fn real_tree() -> Vec<String> {
+        fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    if ![".git", "target", "records"].contains(&name.as_str()) {
+                        walk(&entry.path(), &path, out);
+                    }
+                } else if kind.is_file() {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut out = Vec::new();
+        walk(&root, "", &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_decision_naming_a_planned_file_by_its_file_name_is_found() {
+        let log = [
+            log_entry("D10", "- The test `ontology.rs` checks the terms."),
+            log_entry("D11", "- The item `ontology.rs::claim_problems` is cited."),
+            log_entry("D12", "- At `ontology.rs:12` and nowhere else."),
+            log_entry("D13", "- A trailing part `tests/ontology.rs` is cited."),
+            log_entry(
+                "D14",
+                "- Cites `ontology.rs`. Superseded by D90 for all of it.",
+            ),
+            log_entry("D90", "- No path here.\n- Supersedes D14"),
+        ]
+        .concat();
+        let files = tree(&[
+            ONTOLOGY,
+            "crates/athena-cli/src/lib.rs",
+            "docs/decisions.md",
+        ]);
+        let want: Vec<Governing> = ["D10", "D11", "D12", "D13"]
+            .iter()
+            .map(|id| Governing {
+                decision: id.to_string(),
+                paths: planned(&[ONTOLOGY]),
+                from_log: true,
+            })
+            .collect();
+        assert_eq!(
+            citing_decisions_in(&log, &planned(&[ONTOLOGY]), &files),
+            want
+        );
+        // The list decides what is superseded, so it names the superseded entry as the log does.
+        let list = format!(
+            "{D08_ONLY}\n[[link]]\nolder = \"D14\"\nnewer = \"D90\"\nstatus = \"superseded\"\n"
+        );
+        assert_eq!(
+            decisions_for_in(&list, &log, &planned(&[ONTOLOGY]), &files),
+            want
+        );
+        // The form that knows no tree matches exact paths only: the base behaviour.
+        assert!(citing_decisions(&log, &planned(&[ONTOLOGY])).is_empty());
+        assert!(decisions_for(D08_ONLY, &log, &planned(&[ONTOLOGY])).is_empty());
+    }
+
+    #[test]
+    fn file_names_the_tree_shares_are_not_matched() {
+        let log = [
+            log_entry("D10", "- Cites `mod.rs`, `lib.rs`, `main.rs`, `tests.rs`."),
+            log_entry("D11", "- Cites `checks.rs`."),
+        ]
+        .concat();
+        let names = [
+            "crates/a/src/mod.rs",
+            "crates/a/src/lib.rs",
+            "crates/a/src/main.rs",
+            "crates/a/tests.rs",
+            "crates/a/src/checks.rs",
+        ];
+        let mut files = tree(&names);
+        files.extend(
+            ["mod.rs", "lib.rs", "main.rs", "tests.rs", "checks.rs"]
+                .iter()
+                .map(|n| format!("crates/b/src/{n}")),
+        );
+        for name in names {
+            assert!(
+                citing_decisions_in(&log, &planned(&[name]), &files).is_empty(),
+                "{name}"
+            );
+        }
+        // The control: a name borne once is found, so the tree decides and no list of names does.
+        let alone = tree(&names);
+        let found = citing_decisions_in(&log, &planned(&["crates/a/src/mod.rs"]), &alone);
+        assert_eq!(ids_of(&found), ["D10"]);
+        let found = citing_decisions_in(&log, &planned(&["crates/a/src/checks.rs"]), &alone);
+        assert_eq!(ids_of(&found), ["D11"]);
+    }
+
+    #[test]
+    fn a_file_name_shared_by_two_planned_paths_or_a_planned_new_file_is_not_matched() {
+        let log = log_entry("D10", "- Cites `checks.rs`.");
+        let files = tree(&["crates/a/checks.rs"]);
+        let both = planned(&["crates/a/checks.rs", "crates/b/checks.rs"]);
+        assert!(citing_decisions_in(&log, &both, &files).is_empty());
+        let one = planned(&["crates/a/checks.rs"]);
+        assert_eq!(ids_of(&citing_decisions_in(&log, &one, &files)), ["D10"]);
+        // A planned new file next to an existing one of the same name makes both ambiguous.
+        let new_next_to_old = planned(&["crates/a/checks.rs", "crates/c/checks.rs"]);
+        assert!(citing_decisions_in(&log, &new_next_to_old, &files).is_empty());
+        let new_only = planned(&["crates/c/checks.rs"]);
+        assert!(citing_decisions_in(&log, &new_only, &files).is_empty());
+    }
+
+    #[test]
+    fn the_always_cited_files_are_not_matched_by_file_name() {
+        let log = log_entry(
+            "D10",
+            "- Always `CHANGELOG.md`, `decisions.md`, `decision-links.toml`.",
+        );
+        let all = [
+            "CHANGELOG.md",
+            "docs/decisions.md",
+            "docs/decision-links.toml",
+        ];
+        assert!(citing_decisions_in(&log, &planned(&all), &tree(&all)).is_empty());
+    }
+
+    #[test]
+    fn a_file_name_trailing_part_matches_only_when_one_file_of_the_tree_ends_with_it() {
+        let log = [
+            log_entry("D10", "- Cites `run/checks.rs`."),
+            log_entry("D11", "- Cites `src/lib.rs`."),
+            log_entry("D12", "- Cites `rs/checks.rs` and `/checks.rs`."),
+        ]
+        .concat();
+        let files = tree(&[
+            "crates/a/src/run/checks.rs",
+            "crates/a/src/checks.rs",
+            "crates/a/src/lib.rs",
+            "crates/b/src/lib.rs",
+            "crates/a/hdrs/checks.rs",
+        ]);
+        let found = citing_decisions_in(&log, &planned(&["crates/a/src/run/checks.rs"]), &files);
+        assert_eq!(ids_of(&found), ["D10"]);
+        let found = citing_decisions_in(&log, &planned(&["crates/a/src/lib.rs"]), &files);
+        assert!(found.is_empty(), "{found:?}");
+        // The token is cut at a `/` only: `rs/checks.rs` is no trailing part of `hdrs/checks.rs`, and a
+        // token with a leading `/` names nothing.
+        let found = citing_decisions_in(&log, &planned(&["crates/a/hdrs/checks.rs"]), &files);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_top_level_file_name_names_the_top_level_file() {
+        let log = log_entry("D10", "- Cites `README.md`.");
+        let files = tree(&["README.md", "docs/README.md"]);
+        assert!(citing_decisions_in(&log, &planned(&["docs/README.md"]), &files).is_empty());
+        let found = citing_decisions_in(&log, &planned(&["README.md"]), &files);
+        assert_eq!(ids_of(&found), ["D10"]);
+    }
+
+    #[test]
+    fn an_empty_tree_and_non_file_tokens_match_no_file_name() {
+        let log = log_entry("D10", "- Cites `ontology.rs`.");
+        assert!(citing_decisions_in(&log, &planned(&[ONTOLOGY]), &[]).is_empty());
+        let files = tree(&[ONTOLOGY, "crates/a/reading"]);
+        let log = [
+            log_entry("D10", "- A word `reading` and a directory `crates/`."),
+            log_entry("D11", "- A spaced `ontology.rs ` and a glob `*.rs`."),
+            log_entry(
+                "D12",
+                "- A directory `athena-cli/tests/` and a name `/ontology.rs`.",
+            ),
+        ]
+        .concat();
+        let found = citing_decisions_in(&log, &planned(&[ONTOLOGY, "crates/a/reading"]), &files);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn the_real_tree_leaves_mod_lib_main_and_reconcile_file_names_ambiguous() {
+        let files = real_tree();
+        let log = log_entry(
+            "D10",
+            "- Cites `mod.rs`, `lib.rs`, `main.rs`, `reconcile.rs`.",
+        );
+        for path in [
+            "crates/athena-core/src/run/mod.rs",
+            "crates/athena-data/src/lib.rs",
+            "crates/athena-cli/src/main.rs",
+            "crates/athena-core/src/reconcile.rs",
+        ] {
+            assert!(files.iter().any(|f| f == path), "{path} is in the tree");
+            let found = citing_decisions_in(&log, &planned(&[path]), &files);
+            assert!(found.is_empty(), "{path}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_decision_found_by_file_name_is_never_unreconciled() {
+        let log = log_entry("D152", "- The test `ontology.rs` checks the terms.");
+        let changed = planned(&[ONTOLOGY]);
+        let files = tree(&[ONTOLOGY]);
+        let found = citing_decisions_in(&log, &changed, &files);
+        assert_eq!(ids_of(&found), ["D152"]);
+        assert!(found.iter().all(|g| g.from_log));
+        let gate = unreconciled(D08_ONLY, D08_ONLY, &log, &log, &changed).unwrap();
+        assert!(gate.is_empty(), "{gate:?}");
+    }
+
+    #[test]
+    fn the_real_log_lists_d122_by_file_name_and_d152_for_the_planned_files() {
+        let log = include_str!("../../../docs/decisions.md");
+        let files = real_tree();
+        let reading = "crates/athena-core/src/reading.rs";
+        let ends_reading = files.iter().filter(|f| f.ends_with("/reading.rs")).count();
+        assert_eq!(
+            ends_reading, 1,
+            "one file must end `/reading.rs` for the name to be unique: {files:?}"
+        );
+        let superseded = phrase_superseded(log);
+        assert!(!superseded.contains("D122"));
+        let by_name = citing_decisions_in(log, &planned(&[reading]), &files);
+        assert!(ids_of(&by_name).contains(&"D122"), "{:?}", ids_of(&by_name));
+        let by_path = citing_decisions(log, &planned(&[reading]));
+        assert!(
+            !ids_of(&by_path).contains(&"D122"),
+            "{:?}",
+            ids_of(&by_path)
+        );
+        assert!(
+            by_name
+                .iter()
+                .all(|g| g.from_log && g.paths == [reading.to_string()])
+        );
+        for found in &by_path {
+            assert!(by_name.contains(found), "{found:?}");
+        }
+        // The ontology test: D152 cites it in full and is listed with the tree too.
+        let found = citing_decisions_in(log, &planned(&[ONTOLOGY]), &files);
+        assert!(ids_of(&found).contains(&"D152"), "{:?}", ids_of(&found));
+        assert!(!superseded.contains("D152"));
+        assert!(found.iter().all(|g| g.from_log && g.paths == [ONTOLOGY]));
+        // D163 cites `run/mod.rs`, which one file of the tree ends with; `reconcile.rs` is borne by three.
+        let run_mod = "crates/athena-core/src/run/mod.rs";
+        assert!(!superseded.contains("D163"));
+        let found = citing_decisions_in(log, &planned(&[run_mod]), &files);
+        assert!(ids_of(&found).contains(&"D163"), "{:?}", ids_of(&found));
+        let scratch = log_entry("D10", "- Cites `reconcile.rs`.");
+        let found = citing_decisions_in(
+            &scratch,
+            &planned(&["crates/athena-core/src/reconcile.rs"]),
+            &files,
+        );
         assert!(found.is_empty(), "{found:?}");
     }
 }
