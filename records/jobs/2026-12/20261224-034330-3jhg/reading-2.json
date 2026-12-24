@@ -1,0 +1,174 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261224-034330-3jhg",
+  "n": 2,
+  "at": "2026-12-24T03:45:07.695701058Z",
+  "invocation_seq": 2,
+  "base_commit": "f81e24f90a17ad7786f2e84dd664cae9e4c53577",
+  "config_sha256": "7798703058e4c65b2aa982b0b4c0b20f72e47ec91539ce9917dcad9ca13d3cff",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Carry approval over when a re-read keeps the same goal and criteria",
+  "summary": "When a request is re-read (config or numbers changed), a non-interactive go (drain, --yes) accepts the new reading if capability, class and acceptance criteria are unchanged, ignoring the guessed file list. Criteria are kept stable by giving the re-reader the approved criteria to reuse verbatim when the request is unchanged, so the comparison matches. A changed criterion is held and the change is reported. Audience: Sri and whoever runs the drain.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "outcome-check",
+      "how": "Last criterion states the outcome: approved re-reads with unchanged criteria run without a person."
+    },
+    {
+      "id": "tested",
+      "how": "New tests plus fmt, clippy and test checks required."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Behavior criteria run the drain and the unit tests, and fail on base."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/reading.rs (same_scope, line 79, compares capability, class_of_work and sorted deliverable path+action, never criteria, so a changed guessed file list holds the request), crates/athena-core/src/run/mod.rs (dispatch lines 1160-1200: config_changed/numbers_changed, reread_after_configuration_change, accepted_by != AcceptedBy::Flag || !same returns GoResult::Reread), crates/athena-core/src/run/pin.rs (read_again_after_misread line 161 also uses same_scope; reread_after_configuration_change line 212), crates/athena-core/src/steward.rs (reread_changed_scope line 362, uses same_scope), crates/athena-context/src/briefs/reader.rs (reader_brief, earlier_readings_section), crates/athena-cli/tests/drain.rs line 4425 (existing config-change reread test). No new record or data file is added, so no records validation or AnyRecord change is needed. The property is measured directly: the drain runs the job (no GoResult::Reread) or returns Reread.",
+    "Interpretation of the user's reply: a text comparison of criteria written fresh by the reader would never match because wording varies between readings. So the re-reader is given the approved reading's criteria in the earlier-readings section of the reader brief (crates/athena-context/src/briefs/reader.rs, which is outside the prompt token budgets) with an instruction to reuse them verbatim unless the request or its replies changed them. The check then compares capability, class_of_work and criteria (kind plus text, order-insensitive), and ignores deliverables. Wording drift alone, with the same meaning, is the case the brief change prevents at source.",
+    "A reread where criteria differ in text is held and returns GoResult::Reread, with a line saying criteria changed (and capability or class if those did). Decline readings are never the same scope.",
+    "Scope of same_scope: dispatch and read_again_after_misread use the new comparison. steward.rs reread_changed_scope keeps its behavior (it is listed in deliverables only if the signature changes); it gets its own test if it changes. Whether the file list matters to the misread reread is a judgment: it is ignored there too, since the file list is a guess.",
+    "Prior jobs 20261221-162257-84y5 (landed, 4 minor findings) and 20261221-162303-2f9c (rejected) are not redone: their results are out of scope here, and all 21 and 10 files their candidates changed are kept as already landed or not re-opened; they are only the cases that surfaced this. Files changed by 20261221-162257-84y5 (verify.rs, records.rs, checks.rs, run/checks.rs, introspect.rs, status.rs, display.rs, reading/retry.rs, routing.rs, gate_counts.rs, scope_guard.rs, run/close.rs, run/mod.rs, run/send_back.rs, run/tests.rs, cli tests, docs) and by 20261221-162303-2f9c (hestia.rs, learning.rs, plan.rs, status.rs, display.rs, refusal_corpus.rs, decision-links.toml, design/hestia.md) are excluded in out_of_scope, apart from run/mod.rs, CHANGELOG.md and docs/decisions.md, which this change also edits. Their findings do not apply: they concern excusal of baseline failures and Hestia fix links, not re-read approval.",
+    "No athena.toml, defaults.toml or workflow change is needed: the rule is code. Consumers: none found for any config key.",
+    "Not a new refusal rule on readings: the replay-of-refusals measure does not apply; this accepts more re-reads, not refuses more."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs queues two approved requests, lands a reading-relevant athena.toml change, and re-reads both with identical criteria (reused text) but a different deliverable file list; the drain runs both with no manual go. Check: cargo test, naming the new test; it fails on the base code, where same_scope compares deliverables.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second new test re-reads a request with one criterion's text changed; the drain does not dispatch it, it returns GoResult::Reread and the output or the new reading's record names the criteria as what changed. Check: cargo test, naming the new test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A unit test in crates/athena-core/src/reading.rs shows same_scope is true for two readings with equal capability, class and criteria but different deliverables, false when a criterion differs, and false for a decline. Check: cargo test -p athena-core.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test in crates/athena-context/src/briefs.rs shows the re-read reader brief carries the approved reading's criteria with the reuse-verbatim instruction, and a request reread with changed text can still change them. Check: cargo test -p athena-context.",
+      "kind": "behavior"
+    },
+    {
+      "text": "same_scope in crates/athena-core/src/reading.rs no longer compares deliverable paths and does compare criteria; crates/athena-core/src/run/mod.rs prints which of capability, class or criteria differed when it holds a re-read; the existing test a_relevant_config_change_rereads_and_drain_accepts_a_reading_of_the_same_scope still passes.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an Unreleased entry for the carried-over approval; docs/decisions.md gets a new appended decision with a Provenance bullet citing introspection 20261223-181918-z517; no existing decision is edited and nothing under records/ changes.",
+      "kind": "content"
+    },
+    {
+      "text": "The recorded fmt, clippy and test checks pass on the final tree (D115); cargo fmt --check and cargo clippy are clean.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Outcome check: an approved request re-read with unchanged capability, class and criteria proceeds without a person; one with a changed criterion is held and says so.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    }
+  ],
+  "out_of_scope": [
+    "Redoing jobs 20261221-162257-84y5 and 20261221-162303-2f9c, or touching their changed files: verify.rs, records.rs, checks.rs, run/checks.rs, introspect.rs, status.rs, display.rs, reading/retry.rs, routing.rs, gate_counts.rs, scope_guard.rs, run/close.rs, run/send_back.rs, run/tests.rs, learning.rs, plan.rs, hestia.rs, refusal_corpus.rs, cli tests status_durations.rs and introspection.rs, docs/records.md, docs/decision-links.toml, docs/design/hestia.md",
+    "Changing athena.toml, defaults.toml, CI workflows or prompt files under crates/*/prompts",
+    "Recording the owner's build instruction in the queue",
+    "Editing existing decisions or anything under records/"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 0.6,
+        "p50": 1.6,
+        "p90": 6.0
+      },
+      "wall_time_s": {
+        "p10": 600.0,
+        "p50": 2300.0,
+        "p90": 5500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6990147783251232,
+      "p_verification_passes": 0.6808199121522694,
+      "p_user_intervenes": 0.08921052631578948,
+      "cost_usd": {
+        "p10": 0.5627920000000001,
+        "p50": 1.7454674,
+        "p90": 8.080993
+      },
+      "wall_time_s": {
+        "p10": 636.476610037217,
+        "p50": 2415.3723636686605,
+        "p90": 5815.33748589946
+      }
+    }
+  },
+  "departures": "Slightly lower acceptance and verification odds than the reference: the criteria-stability design touches the reader brief and the user rejected the prior reading.",
+  "urgent_reason": "Every landing that changes config sends each waiting approved request back to a hand-run go, which is wasted queue time.",
+  "hard_reason": "Changes the rule in dispatch that holds or accepts a re-read request, which gates whether queued work runs.",
+  "producer_effort": "high"
+}
