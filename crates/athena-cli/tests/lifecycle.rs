@@ -2921,6 +2921,119 @@ fn status_bin(fx: &Fixture, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// After the cutover (D111) a job's reading, verification and outcome go to `athena/records` and the work
+/// branch gets code only: the landing commit adds no path under `records/`, no commit since C0 adds one, and
+/// `athena status`, run as the real binary, still lists the job with its verdict.
+#[test]
+fn post_c0_job_records_go_to_the_records_branch_only() {
+    use athena_core::run::GoResult;
+    use athena_core::test_support::land_through_pr;
+    use athena_data::records::AcceptedBy;
+
+    let fx = cutover_fixture();
+    let mut scenario = Scenario::default();
+    scenario.edits = vec![(
+        "README.md".into(),
+        Some("# Demo\n\nHello, reader.\n\nThis is the cutover.\n\nA line.\n".into()),
+    )];
+    let athena = fx.athena(athena_cli::wiring::capabilities(), scenario.script());
+    let proposal = athena.ask("add a line", &Lines::default()).unwrap();
+    let before_go = fx.git.head().unwrap().unwrap();
+    let done = match athena
+        .go(proposal.job.as_str(), AcceptedBy::User, &Lines::default())
+        .unwrap()
+    {
+        GoResult::Finished(f) => *f,
+        GoResult::Reread(_) => panic!("read again instead of run"),
+    };
+    assert_eq!(
+        done.state,
+        athena_data::records::OutcomeState::Landed,
+        "{}",
+        done.reason
+    );
+    let landed = done.landed_commit.unwrap();
+    // The job started on the head it was read at: the reading did not move the work branch.
+    assert_eq!(
+        fx.git
+            .run(["rev-parse", &format!("{landed}^")])
+            .unwrap()
+            .trim(),
+        before_go
+    );
+
+    // The reading, the verification and the outcome are on the remote's athena/records.
+    let tip = fx.records_tip().unwrap();
+    let dir = proposal.job.dir();
+    for name in ["reading-1.json", "verification.json", "outcome.json"] {
+        assert!(
+            fx.bare.path_exists(&tip, &format!("{dir}/{name}")).unwrap(),
+            "{dir}/{name} is not on athena/records"
+        );
+    }
+    // The code commit shows no path under records/, and no commit since C0 adds one.
+    let changed = fx
+        .git
+        .run(["diff-tree", "-r", "--no-commit-id", "--name-only", &landed])
+        .unwrap();
+    assert!(changed.lines().any(|p| p == "README.md"), "{changed}");
+    assert!(
+        changed.lines().all(|p| !p.starts_with("records/")),
+        "the code commit holds records: {changed}"
+    );
+    let added = fx
+        .git
+        .run([
+            "log",
+            "--diff-filter=A",
+            "--name-only",
+            "--format=",
+            &format!("{}..HEAD", fx.c0),
+            "--",
+            "records",
+        ])
+        .unwrap();
+    assert!(
+        added.trim().is_empty(),
+        "records on the work branch: {added}"
+    );
+
+    // After `land`, the real binary's status lists the job with its verdict.
+    let fingerprint = athena_core::store::Records::current(&fx.git, "HEAD")
+        .unwrap()
+        .jobs[proposal.job.as_str()]
+    .verification
+    .as_ref()
+    .unwrap()
+    .verified_fingerprint
+    .clone();
+    let report = land_through_pr(
+        &fx.git,
+        &fx.state_root(),
+        &proposal.job,
+        &landed,
+        &fx.c0,
+        &fingerprint,
+    )
+    .unwrap();
+    assert_eq!(report.link.state, athena_core::pr::LinkState::Landed);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_athena"))
+        .env_remove("ATHENA_NESTED")
+        .env_remove("ATHENA_SCRATCH_DIR")
+        .env("ATHENA_STATE_DIR", fx.state_root())
+        .current_dir(fx.root())
+        .arg("status")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        text.contains(proposal.job.as_str()),
+        "status lists the job:\n{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("landed"), "with its verdict:\n{text}");
+}
+
 #[test]
 fn intervene_accepts_mistake_and_rejects_unknown_category_listing_mistake() {
     let fx = Fixture::new();
@@ -3936,6 +4049,7 @@ fn hand_written_scores_and_outcomes_are_refused() {
         job: Some(proposal.job.clone()),
         source: athena_data::records::InterventionSource::User,
         with_staged_changes: false,
+        staged_tree: None,
     };
     let record = AnyRecord::Intervention(intervention);
     write(

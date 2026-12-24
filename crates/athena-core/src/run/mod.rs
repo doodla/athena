@@ -10,9 +10,10 @@ use crate::land::{Dispatched, Plan, plan};
 use crate::pin::{is_full_sha, mount};
 use crate::reading::{
     BinaryChecker, NO_HISTORY_REASON, Proposal, ReadingChecker, ReplayCheckers, ReplayRun,
-    ReserveStage, SCOPE_REASON_PREFIX, TreeRetrySeed, earlier_misread, planning_resume_seed,
-    replay, replay_cases, replay_declaration_of, replay_limit_percent, resumable_job, retried_job,
-    retry_findings, same_scope, stopped_as_misread, touches_reading_rules, tree_retry_seed,
+    ReserveStage, SCOPE_REASON_PREFIX, TreeRetrySeed, describe_scope_differences, earlier_misread,
+    planning_resume_seed, replay, replay_cases, replay_declaration_of, replay_limit_percent,
+    resumable_job, retried_job, retry_findings, scope_differences, stopped_as_misread,
+    touches_reading_rules, tree_retry_seed,
 };
 use crate::scoring::{self, Happened, score, totals};
 use crate::state::{NoStages, ResumeMark, ResumeStage, Stage, StageSink};
@@ -105,8 +106,9 @@ pub enum GoResult {
     /// (D38). When a relevant change forces a new reading, a caller that accepts by flag
     /// ([`AcceptedBy::Flag`], which `athena drain` uses) accepts it at once and runs the job if it has the
     /// same scope as the reading it replaces ([`crate::reading::same_scope`]: capability, class of work
-    /// and deliverable paths and actions). A reading whose scope changed is returned here for the user to
-    /// accept, as is any reread for [`AcceptedBy::User`].
+    /// and acceptance criteria; the reader's guessed deliverable list is ignored, D225). A reading whose
+    /// scope changed is returned here for the user to accept (a line names what differed), as is any
+    /// reread for [`AcceptedBy::User`].
     Reread(Box<Proposal>),
     /// The job reached a terminal state, or `blocked`.
     Finished(Box<Finished>),
@@ -415,7 +417,27 @@ pub fn introducing_commit(athena: &Athena, rev: &str, path: &str) -> Result<Opti
     let out = athena
         .git
         .run(["log", "--format=%H", "--diff-filter=A", rev, "--", path])?;
-    Ok(out.lines().last().map(str::to_string))
+    if let Some(found) = out.lines().last() {
+        return Ok(Some(found.to_string()));
+    }
+    // After the cutover (D111) a record is on the records branch, not on the work branch.
+    if rev == "HEAD"
+        && athena
+            .git
+            .rev_parse(athena_git::records_branch::RECORDS_REF)?
+            .is_some()
+    {
+        let out = athena.git.run([
+            "log",
+            "--format=%H",
+            "--diff-filter=A",
+            athena_git::records_branch::RECORDS_REF,
+            "--",
+            path,
+        ])?;
+        return Ok(out.lines().last().map(str::to_string));
+    }
+    Ok(None)
 }
 
 impl Athena {
@@ -482,7 +504,7 @@ impl Athena {
         self.refuse_if_stopped()?;
         self.state.registry().reap();
         let head = self.tip_after_rebuild()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         // A structural pass whose file is back under every limit is retired, not read or dispatched.
         self.retire_clean_structural_pass(&head, &records, &id, ui)?;
@@ -679,7 +701,7 @@ impl Athena {
     /// `retry` and `go`, as by hand.
     pub fn stale_changes(&self, job: &str) -> Result<Option<crate::land::StaleChanges>> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let Some(kept) = self.stale_kept(&records, &format!("try again on {job}"), &head)? else {
             return Ok(None);
         };
@@ -1174,19 +1196,27 @@ impl Athena {
             let proposal = self.reread_after_configuration_change(&jc, records, job, ui)?;
             // A non-interactive caller (`--yes`, drain) accepts a reading that promises the same work; any
             // other reread waits for the user.
-            let same = proposal.reader_error.is_none()
-                && proposal
-                    .reading
-                    .as_ref()
-                    .is_some_and(|new| same_scope(&reading, new));
+            let differences = match (&proposal.reader_error, &proposal.reading) {
+                (None, Some(new)) => Some(scope_differences(&reading, new)),
+                _ => None,
+            };
+            let same = differences.as_ref().is_some_and(Vec::is_empty);
             if accepted_by != AcceptedBy::Flag || !same {
+                if accepted_by == AcceptedBy::Flag
+                    && let Some(differences) = differences.filter(|d| !d.is_empty())
+                {
+                    ui.line(&format!(
+                        "reading    the new reading differs from the one it replaces in: {}; it is left for a person",
+                        describe_scope_differences(&differences)
+                    ));
+                }
                 return Ok(GoResult::Reread(Box::new(proposal)));
             }
             ui.line(
                 "reading    the new reading has the same scope as the one it replaces; accepted",
             );
             let new_head = self.tip_after_rebuild()?;
-            let new_records = Records::load(&self.git, &new_head)?;
+            let new_records = Records::current(&self.git, &new_head)?;
             let new_job = new_records
                 .jobs
                 .get(id.as_str())
@@ -1423,7 +1453,7 @@ impl Athena {
             NewFile::record(&AnyRecord::Job(Box::new(job_record.clone()))),
             NewFile::text(format!("{}/brief-producer.md", id.dir()), brief.clone()),
         ];
-        let prediction = self.commit_records(
+        let written = self.commit_records(
             &files,
             &message(
                 &format!("Dispatch: {}", reading.title),
@@ -1432,6 +1462,13 @@ impl Athena {
                 &[("Athena-Job", id.as_str().to_string())],
             ),
         )?;
+        // The job's base is a commit with the code. After the cutover the records are on the records branch
+        // and the work branch did not move, so the base is the head the job was dispatched at (D111).
+        let prediction = if crate::store::records_tip_for(&self.git, head).is_some() {
+            head.to_string()
+        } else {
+            written
+        };
         ui.line(&format!(
             "dispatched {id} · prediction commit {}",
             short(&prediction)
@@ -2513,7 +2550,10 @@ impl Athena {
         if !checks.iter().all(|r| r.passed) {
             return ReplayRun::none("a check failed");
         }
-        let records = match self.head().and_then(|head| Records::load(&self.git, &head)) {
+        let records = match self
+            .head()
+            .and_then(|head| Records::current(&self.git, &head))
+        {
             Ok(records) => records,
             Err(error) => {
                 return ReplayRun::none(&format!("the records could not be read: {error:#}"));
@@ -2585,7 +2625,10 @@ impl Athena {
             ));
             Ok(None)
         };
-        let records = match self.head().and_then(|head| Records::load(&self.git, &head)) {
+        let records = match self
+            .head()
+            .and_then(|head| Records::current(&self.git, &head))
+        {
             Ok(records) => records,
             Err(error) => return skip(&format!("the records could not be read: {error:#}")),
         };
@@ -3239,7 +3282,7 @@ mod stale_carry_tests {
     }
 
     fn records_of(athena: &Athena) -> Records {
-        Records::load(&athena.git, &athena.head().unwrap()).unwrap()
+        Records::current(&athena.git, &athena.head().unwrap()).unwrap()
     }
 
     /// The jobs of `records` that landed.

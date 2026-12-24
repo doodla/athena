@@ -1006,7 +1006,7 @@ impl Athena {
     /// open, and keeps the design-review cadence.
     pub fn code_health_check(&self, now: Timestamp) -> Result<CheckReport> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let health = compute(&self.git, &head, &records, now)?;
         let landed = landings(&self.git, &head)?;
         let total = landed.len() as u32;
@@ -1029,7 +1029,7 @@ impl Athena {
             }
             Some(baseline) if total >= baseline.landings + REVIEW_EVERY => {
                 // The queued structural passes are open work the review should list.
-                let records = Records::load(&self.git, &self.head()?)?;
+                let records = Records::current(&self.git, &self.head()?)?;
                 let since = &landed[..(total - baseline.landings) as usize];
                 let (job, _) = self.queue(&design_review_text(&health, &records, since, total))?;
                 report.review = Some(job);
@@ -1311,7 +1311,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn open_requests(athena: &Athena) -> Vec<String> {
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         let mut out: Vec<String> = records
             .request_jobs()
             .iter()
@@ -1383,7 +1383,7 @@ pub(crate) mod tests {
         athena.queue("Fix crates/x/src/a.rs").unwrap();
 
         let head = athena.head().unwrap();
-        let records = Records::load(&athena.git, &head).unwrap();
+        let records = Records::current(&athena.git, &head).unwrap();
         let health = compute(&athena.git, &head, &records, now).unwrap();
         let a = health
             .files
@@ -1471,7 +1471,7 @@ pub(crate) mod tests {
             close_job(&athena, job, state, now);
         }
         let head = athena.head().unwrap();
-        let records = Records::load(&athena.git, &head).unwrap();
+        let records = Records::current(&athena.git, &head).unwrap();
         let health = compute(&athena.git, &head, &records, now).unwrap();
         assert_eq!(health.files[0].citations, 2);
     }
@@ -1555,7 +1555,7 @@ pub(crate) mod tests {
         assert!(athena.code_health_check(now).unwrap().structural.is_empty());
 
         close_job(&athena, &old, OutcomeState::Rejected, now);
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         assert!(!structural_pass_open(&records, "crates/x/src/big.rs"));
 
         let again = athena.code_health_check(now).unwrap();
@@ -1566,7 +1566,7 @@ pub(crate) mod tests {
         );
         assert_eq!(again.structural[0].0, "crates/x/src/big.rs");
         assert_ne!(again.structural[0].1, old);
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         let open = open_structural_passes(&records);
         assert_eq!(open.len(), 1, "only the new one is open: {open:?}");
         assert_eq!(open[0].0, again.structural[0].1.as_str());
@@ -1634,7 +1634,7 @@ pub(crate) mod tests {
 
     fn remeasure(athena: &Athena, text: &str, now: Timestamp) -> Remeasured {
         let head = athena.head().unwrap();
-        let records = Records::load(&athena.git, &head).unwrap();
+        let records = Records::current(&athena.git, &head).unwrap();
         remeasure_structural(&athena.git, &head, &records, text, now).unwrap()
     }
 
@@ -1804,7 +1804,7 @@ pub(crate) mod tests {
         );
 
         let head = athena.head().unwrap();
-        let records = Records::load(&athena.git, &head).unwrap();
+        let records = Records::current(&athena.git, &head).unwrap();
         let closed = records.jobs.get(job.as_str()).unwrap();
         assert_eq!(closed.state(), JobState::Closed(OutcomeState::Dropped));
         let outcome = closed.outcome.as_ref().unwrap();
@@ -1861,7 +1861,7 @@ pub(crate) mod tests {
                 "{error:#}"
             );
         }
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         assert!(!matches!(
             records.jobs.get(job.as_str()).unwrap().state(),
             JobState::Closed(OutcomeState::Dropped)
@@ -1873,7 +1873,7 @@ pub(crate) mod tests {
         let (_dir, _state, athena) = set_up();
         let now = crate::now();
         let (job, _old) = queue_big_pass(&athena, now);
-        let load = || Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let load = || Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         assert_eq!(retired_reason(load().jobs.get(job.as_str()).unwrap()), None);
         // A person who closes the pass says why in their own words: not a retirement by code health.
         athena
@@ -1964,7 +1964,7 @@ pub(crate) mod tests {
         let report = athena.code_health_check(now).unwrap();
         assert!(report.first_baseline);
         assert!(report.review.is_none());
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         assert_eq!(records.code_health_baselines.len(), 1);
         assert_eq!(records.code_health_baselines[0].landings, 1);
         assert!(!records.code_health_baselines[0].review_queued);
@@ -1974,7 +1974,7 @@ pub(crate) mod tests {
         // the next check neither sets another baseline nor queues a review.
         let fresh_state = tempfile::tempdir().unwrap();
         let fresh = athena_over(dir.path(), fresh_state.path());
-        let reloaded = Records::load(&fresh.git, &fresh.head().unwrap()).unwrap();
+        let reloaded = Records::current(&fresh.git, &fresh.head().unwrap()).unwrap();
         assert_eq!(
             reloaded.code_health_baselines,
             records.code_health_baselines
@@ -1982,7 +1982,7 @@ pub(crate) mod tests {
         let again = fresh.code_health_check(now).unwrap();
         assert!(!again.first_baseline);
         assert!(again.review.is_none());
-        let after = Records::load(&fresh.git, &fresh.head().unwrap()).unwrap();
+        let after = Records::current(&fresh.git, &fresh.head().unwrap()).unwrap();
         assert_eq!(after.code_health_baselines.len(), 1);
     }
 
@@ -2013,7 +2013,7 @@ pub(crate) mod tests {
         land_many(&athena, 11, 1, now);
         let tenth = athena.code_health_check(later(now, 60)).unwrap();
         let job = tenth.review.expect("the tenth landing queues the review");
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         let queued = records.jobs.get(job.as_str()).unwrap();
         assert_eq!(queued.priority(), crate::plan::Priority::High);
         assert_eq!(queued.state(), JobState::Queued);
@@ -2045,7 +2045,7 @@ pub(crate) mod tests {
         land_many(&athena, 2, 10, now);
         let report = athena.code_health_check(later(now, 60)).unwrap();
         let review = report.review.expect("a review is queued");
-        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         let text = records.jobs[review.as_str()]
             .request
             .as_ref()

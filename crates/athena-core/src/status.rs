@@ -556,7 +556,8 @@ pub struct StatusView {
     pub lines: Vec<crate::scope_guard::LineMark>,
     /// The open repeated causes from Hestia's error review (`crate::hestia::repeated_causes`): causes that
     /// occurred in two or more distinct jobs and whose root-cause request has not landed, each with its count
-    /// and the request that addresses it. Empty when there are none. Causes in a stage that `athena.toml` has
+    /// and the request that addresses it. A cause with a recorded fix is listed only when two or more jobs that
+    /// ran after the fix landed show it again (`fixed_by`, `after_fix`). Empty when there are none. Causes in a stage that `athena.toml` has
     /// switched off are not here; see `dormant_causes`.
     pub repeated_causes: Vec<crate::hestia::RepeatedCause>,
     /// One line per repeated failure class joining it to its addressing request and the outcome of that
@@ -1179,7 +1180,7 @@ impl Athena {
     /// The mistakes in the records at `HEAD`, per class and per cause, with the prevention proposed.
     pub fn mistakes(&self) -> Result<MistakeReport> {
         let head = self.head()?;
-        Ok(mistake_report(&Records::load(&self.git, &head)?))
+        Ok(mistake_report(&Records::current(&self.git, &head)?))
     }
 
     /// Walk every request job once: count jobs by state, keep the ten most recent non-queued lines and the open
@@ -1279,7 +1280,7 @@ impl Athena {
         let head = self.head()?;
         // The records come from the `athena/records` worktree when it exists, else from `records/` at HEAD
         // (D111). The per-class forecasts below are computed from the same `records`.
-        let worktree = athena_data::paths::records_worktree(self.state.root());
+        let worktree = self.fresh_records_worktree();
         let records = Records::load_current(&self.git, &head, &worktree)?;
         let set = athena_gate::records::RecordSet::load_current(&self.git, &head, &worktree)?;
         let scan = self.scan_jobs(&records);
@@ -1336,11 +1337,18 @@ impl Athena {
         let (repeated_causes, dormant_causes) =
             crate::hestia::split_dormant(open_causes, &disabled);
         for c in repeated_causes.iter().filter(|c| c.request.is_none()) {
-            next.push(format!(
-                "repeated cause in {} jobs has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
-                c.jobs.len(),
-                c.cause
-            ));
+            match c.fixed_by.as_deref() {
+                Some(fix) => next.push(format!(
+                    "the fix did not work: cause seen in {} jobs that ran after job {fix} landed and has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
+                    c.jobs_after_fix(),
+                    c.cause
+                )),
+                None => next.push(format!(
+                    "repeated cause in {} jobs has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
+                    c.jobs.len(),
+                    c.cause
+                )),
+            }
         }
         // A spec that cannot be read or parsed lists nothing here; the sweep's spec pass reports it.
         let spec_gaps = crate::hestia::spec_gaps_at(&self.git, &head).unwrap_or_default();
@@ -1451,7 +1459,7 @@ impl Athena {
     /// A job's full trace.
     pub fn trace(&self, job_ref: &str) -> Result<JobTrace> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         let job = records.jobs.get(id.as_str()).expect("resolved");
         let to_value = |v: &dyn erased::ToValue| v.to_value();
@@ -1649,6 +1657,7 @@ mod mistake_tests {
             job: None,
             source: InterventionSource::User,
             with_staged_changes: false,
+            staged_tree: None,
         }
     }
 
@@ -4087,7 +4096,7 @@ pub(crate) mod planning_cost_tests {
         let branch = [landing(jobs[2].0, "2026-10-29T14:27:00Z")];
         let (_dir, git) = scratch_repo(&records, &tree, &branch);
 
-        let from_checkout = Records::load(&git, "HEAD").unwrap();
+        let from_checkout = Records::current(&git, "HEAD").unwrap();
         let expected = Throughput::compute(&from_checkout)
             .expect("jobs landed")
             .text();

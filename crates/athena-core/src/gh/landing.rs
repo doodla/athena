@@ -71,9 +71,50 @@ pub fn landed_commit_from_records(
             return Ok(commit.to_string());
         }
     }
-    bail!(
-        "job {job} is not landed on this branch, so there is no landed commit to push; run `athena go {job}` first"
-    )
+    landed_commit_by_content(git, head, job, fingerprint)
+}
+
+/// The landed commit of a job whose landing commit holds code only (D111): records are on `athena/records`,
+/// so no commit adds the job's outcome file. The commit is the newest first-parent commit after the point
+/// `head` shares with the job's base whose change has the verified fingerprint. The walk is bounded by that
+/// shared point and by nothing else, so a busy branch cannot push the job's commit out of range.
+pub fn landed_commit_by_content(
+    git: &Git,
+    head: &str,
+    job: &JobId,
+    fingerprint: &str,
+) -> Result<String> {
+    let not_landed = || {
+        anyhow::anyhow!(
+            "job {job} is not landed on this branch, so there is no landed commit to push; run `athena go {job}` first"
+        )
+    };
+    let Some(tip) = athena_git::records_branch::RecordsWriter::new(git).tip()? else {
+        return Err(not_landed());
+    };
+    let files = athena_gate::jobs::JobFiles::load(git, &tip, job)?;
+    let Some(base) = files.candidate.as_ref().map(|c| c.base_commit.clone()) else {
+        return Err(not_landed());
+    };
+    let shared = git
+        .run(["merge-base", &base, head])
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "job {job}: could not find where {base} and {head} meet, so its landed commit is not searched for: {e}"
+            )
+        })?
+        .trim()
+        .to_string();
+    let range = format!("{shared}..{head}");
+    for commit in git.run(["rev-list", "--first-parent", &range])?.lines() {
+        let Some(parent) = git.parents(commit)?.into_iter().next() else {
+            continue;
+        };
+        if athena_git::attrs::fingerprint(git, commit, &parent)? == fingerprint {
+            return Ok(commit.to_string());
+        }
+    }
+    Err(not_landed())
 }
 
 /// The landed commit of `job`: by trailers before C0, by the job's records after it.
@@ -847,7 +888,7 @@ impl Athena {
         }
         let head = self.head()?;
         // The job comes from the `athena/records` worktree when it exists, else from `records/` at HEAD (D111).
-        let worktree = athena_data::paths::records_worktree(self.state.root());
+        let worktree = self.fresh_records_worktree();
         let records = crate::store::Records::load_current(&self.git, &head, &worktree)?;
         let id = records.resolve(job_ref)?;
         let Some(_lock) = self.state.try_lock_job(&id)? else {

@@ -5405,3 +5405,122 @@ fn oly_b_bnd_01_names_the_origin_guard_as_its_mechanism() {
             .all(|g| g.id != "OLY-B-BND-01")
     );
 }
+
+/// A work repository whose job `JOB` was based on `base` and whose `athena/records` holds the job's candidate,
+/// so [`landed_commit_by_content`] can find where the job's work began.
+mod content_lookup {
+    use super::*;
+    use crate::gh::landing::{landed_commit_by_content, landed_commit_from_records};
+    use athena_data::records::{AnyRecord, Candidate};
+
+    const JOB: &str = "20261012-090000-q9w3";
+
+    fn commit_file(git: &Git, dir: &std::path::Path, path: &str, text: &str) -> String {
+        std::fs::write(dir.join(path), text).unwrap();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-q", "-m", &format!("Change {path}")])
+            .unwrap();
+        git.head().unwrap().unwrap()
+    }
+
+    fn repo() -> (tempfile::TempDir, Git, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::isolated(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [
+            ("user.name", "Test User"),
+            ("user.email", "noreply@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let base = commit_file(&git, dir.path(), "README.md", "# Demo\n");
+        (dir, git, base)
+    }
+
+    fn candidate_of(job: &str, base: &str) -> AnyRecord {
+        AnyRecord::Candidate(Box::new(Candidate {
+            job: JobId::parse(job).unwrap(),
+            base_commit: base.to_string(),
+            base_fingerprint: None,
+            previous_job: None,
+            candidate_commit: None,
+            candidate_tree: None,
+            changes: vec![],
+            fingerprint: None,
+            violations: vec![],
+            producer_report: None,
+        }))
+    }
+
+    fn record(git: &Git, record: &AnyRecord) {
+        RecordsWriter::new(git)
+            .append(
+                "a candidate",
+                &[Change::put(record.canonical_path(), record.to_json())],
+            )
+            .unwrap();
+    }
+
+    fn fingerprint_of(git: &Git, commit: &str) -> String {
+        let parent = git.parents(commit).unwrap().remove(0);
+        athena_git::attrs::fingerprint(git, commit, &parent).unwrap()
+    }
+
+    #[test]
+    fn a_code_only_landing_is_found_by_its_content_however_many_commits_follow_the_base() {
+        let (dir, git, base) = repo();
+        record(&git, &candidate_of(JOB, &base));
+        let landed = commit_file(&git, dir.path(), "job.txt", "the job's change\n");
+        // A busy branch: more commits than any fixed window since the job's base.
+        for n in 0..60 {
+            commit_file(&git, dir.path(), &format!("other-{n}.txt"), "other\n");
+        }
+        let head = git.head().unwrap().unwrap();
+        let job = JobId::parse(JOB).unwrap();
+        let found =
+            landed_commit_by_content(&git, &head, &job, &fingerprint_of(&git, &landed)).unwrap();
+        assert_eq!(found, landed);
+        // `landed_commit_from_records` falls back to the same lookup: no commit adds an outcome file.
+        let again =
+            landed_commit_from_records(&git, &head, &job, &fingerprint_of(&git, &landed)).unwrap();
+        assert_eq!(again, landed);
+    }
+
+    #[test]
+    fn a_base_that_a_rebuild_left_behind_still_bounds_the_walk_at_the_shared_commit() {
+        let (dir, git, base) = repo();
+        // The job's base is on a side branch that main no longer holds; the walk stops where they meet.
+        git.run(["checkout", "-q", "-b", "old-dispatch"]).unwrap();
+        let old_base = commit_file(&git, dir.path(), "old.txt", "old\n");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        record(&git, &candidate_of(JOB, &old_base));
+        let landed = commit_file(&git, dir.path(), "job.txt", "the job's change\n");
+        let head = git.head().unwrap().unwrap();
+        assert_ne!(base, old_base);
+        let job = JobId::parse(JOB).unwrap();
+        let found =
+            landed_commit_by_content(&git, &head, &job, &fingerprint_of(&git, &landed)).unwrap();
+        assert_eq!(found, landed);
+    }
+
+    #[test]
+    fn no_matching_change_no_candidate_and_no_records_branch_are_each_not_landed() {
+        let (dir, git, base) = repo();
+        let job = JobId::parse(JOB).unwrap();
+        let head = commit_file(&git, dir.path(), "job.txt", "the job's change\n");
+        let refused = |git: &Git| {
+            landed_commit_by_content(git, &head, &job, "no-such-fingerprint")
+                .unwrap_err()
+                .to_string()
+        };
+        // No athena/records yet.
+        assert!(refused(&git).contains("is not landed on this branch"));
+        // A branch without the job's candidate.
+        record(&git, &candidate_of("20261012-090000-aaaa", &base));
+        assert!(refused(&git).contains("is not landed on this branch"));
+        // The candidate is there but no commit has the fingerprint.
+        record(&git, &candidate_of(JOB, &base));
+        assert!(refused(&git).contains("is not landed on this branch"));
+    }
+}

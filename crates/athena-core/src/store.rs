@@ -307,6 +307,23 @@ pub struct Records {
     pub invalid: Vec<String>,
 }
 
+/// The tip of the local records branch when job records live on it as seen from `treeish`: `treeish`'s
+/// `athena.toml` names a `[history] cutover_job` and the branch exists. `None` before the cutover.
+pub fn records_tip_for(git: &Git, treeish: &str) -> Option<String> {
+    crate::gh::cutover_job_for(git, treeish)?;
+    athena_git::records_branch::RecordsWriter::new(git)
+        .tip()
+        .ok()
+        .flatten()
+}
+
+/// The checked record files that are current at `treeish`: [`RecordSet::current`] with the records branch
+/// tip when records live on it ([`records_tip_for`]).
+pub fn current_record_set(git: &Git, treeish: &str) -> Result<RecordSet> {
+    let tip = records_tip_for(git, treeish);
+    Ok(RecordSet::current(git, treeish, tip.as_deref())?)
+}
+
 /// The files under `landings/` in `treeish`, as (path, bytes); an absent directory or an unreadable file
 /// counts nothing.
 fn landing_files_in(git: &Git, treeish: &str) -> Vec<(String, Vec<u8>)> {
@@ -410,8 +427,21 @@ impl Records {
         if worktree.is_dir() {
             Records::load_dir(worktree)
         } else {
-            Records::load(git, treeish)
+            Records::current(git, treeish)
         }
+    }
+
+    /// Loads the current records at `treeish` (D111). Before the cutover, or with no local `athena/records`,
+    /// this is [`Records::load`]. After it, job records live on the branch, so the records are the tip's
+    /// `records/` files plus the `records/` files at `treeish` whose path the tip lacks (written to the work
+    /// branch after the cutover and before records moved). It takes no lock and no network.
+    ///
+    /// [`Records::load`] keeps its meaning: every record in `treeish`, for the checks that judge a named
+    /// commit. A reader of the current state calls this.
+    pub fn current(git: &Git, treeish: &str) -> Result<Records> {
+        let tip = records_tip_for(git, treeish);
+        let set = RecordSet::current(git, treeish, tip.as_deref())?;
+        Ok(Records::from_parts(&set, &landing_files(git, treeish)))
     }
 
     /// Assembles the records from the checked files under `records/` and the files under `landings/`.
@@ -1092,6 +1122,136 @@ mod tests {
         // The tree at HEAD has no hold: the worktree is the source when it exists.
         let tree = Records::load(&git, "HEAD").unwrap();
         assert!(!tree.jobs[job_id().as_str()].on_hold());
+    }
+
+    /// A work repository after the cutover whose `records/` holds `job_id()`, with `athena/records` holding
+    /// the same file (the import) and one more job that only the branch has.
+    fn repo_with_records_on_the_branch() -> (tempfile::TempDir, Git, String) {
+        use athena_git::records_branch::{Change, RecordsWriter};
+        let (dir, git) = repo_with_in_tree_job();
+        std::fs::write(
+            dir.path().join("athena.toml"),
+            crate::test_support::with_cutover_job(
+                include_str!("../../../athena.toml"),
+                Some(job_id().as_str()),
+            ),
+        )
+        .unwrap();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-q", "-m", "Name the cutover job"])
+            .unwrap();
+        let writer = RecordsWriter::new(&git);
+        let imported = writer.leftovers(None, "HEAD", "records").unwrap();
+        let tip = writer.append("import", &imported).unwrap();
+        let mut job = dispatched();
+        job.id = other_job_id();
+        let record = AnyRecord::Job(Box::new(job));
+        let tip = {
+            let _ = tip;
+            writer
+                .append(
+                    "a record only the branch has",
+                    &[Change::put(record.canonical_path(), record.to_json())],
+                )
+                .unwrap()
+        };
+        (dir, git, tip)
+    }
+
+    #[test]
+    fn records_seam_current_sees_the_branch_and_the_tree_alike_and_the_worktree_agrees() {
+        let (dir, git, tip) = repo_with_records_on_the_branch();
+        let both = vec![
+            job_id().as_str().to_string(),
+            other_job_id().as_str().to_string(),
+        ];
+        // The tree at the head holds only the first job; the current records are the branch's.
+        assert_eq!(
+            job_ids(&Records::load(&git, "HEAD").unwrap()),
+            vec![job_id().as_str().to_string()]
+        );
+        let current = Records::current(&git, "HEAD").unwrap();
+        assert_eq!(job_ids(&current), both);
+        assert!(current.invalid.is_empty(), "{:?}", current.invalid);
+
+        // The worktree, brought to the tip, gives the same records.
+        let worktree = dir.path().join("worktree");
+        athena_git::records_branch::RecordsWorktree::ensure_at(&git, &worktree, &tip).unwrap();
+        let from_worktree = Records::load_current(&git, "HEAD", &worktree).unwrap();
+        assert_eq!(job_ids(&from_worktree), both);
+
+        // A record the work branch committed after the cutover and the branch lacks is still returned.
+        let mut late = dispatched();
+        late.id = JobId::parse("20261012-090000-q9w3").unwrap();
+        write_job(dir.path(), late.id.clone());
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-q", "-m", "A record on the work branch"])
+            .unwrap();
+        assert_eq!(job_ids(&Records::current(&git, "HEAD").unwrap()).len(), 3);
+        // Before the cutover `current` is `load`.
+        let before = git.run(["rev-parse", "HEAD~2"]).unwrap().trim().to_string();
+        assert_eq!(
+            job_ids(&Records::current(&git, &before).unwrap()),
+            job_ids(&Records::load(&git, &before).unwrap())
+        );
+    }
+
+    /// Every non-test source file reads current records through `Records::current`. `Records::load` and
+    /// `RecordSet::load` stay for the checks that judge one named commit's tree, listed here by file.
+    #[test]
+    fn records_seam_no_reader_still_loads_the_work_tree_by_hand() {
+        const KEEP: [&str; 3] = [
+            "athena-core/src/store.rs",
+            "athena-gate/src/records.rs",
+            "athena-gate/src/reconcile.rs",
+        ];
+        // Judges of a named commit's tree, and the fixture that reads back what it built.
+        const ALSO_KEEP: [&str; 2] = [
+            "athena-gate/src/history.rs",
+            "athena-core/src/test_support.rs",
+        ];
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for krate in std::fs::read_dir(&crates).unwrap() {
+            let src = krate.unwrap().path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut files);
+            }
+        }
+        let mut found = Vec::new();
+        for file in files {
+            let name = file.to_string_lossy().replace('\\', "/");
+            if name.ends_with("/tests.rs")
+                || name.contains("_tests.rs")
+                || KEEP
+                    .iter()
+                    .chain(ALSO_KEEP.iter())
+                    .any(|k| name.ends_with(k))
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let live = text.split("#[cfg(test)]").next().unwrap();
+            for (n, line) in live.lines().enumerate() {
+                if line.contains("Records::load(") || line.contains("RecordSet::load(") {
+                    found.push(format!("{name}:{}", n + 1));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "these readers load the work tree, not the current records (use `Records::current`): {found:?}"
+        );
     }
 
     #[test]

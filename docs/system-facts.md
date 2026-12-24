@@ -39,7 +39,9 @@ whole. Each fact names its source. Where the source is a request and not code, t
 - **Land.** `athena land` lands only a job's own pull request, and only once it is merged and verified. Source:
   `crates/athena-cli/src/main.rs` (help text of the drain command), `crates/athena-core/src/gh.rs`.
 - **Records branch.** Records live on the branch `athena/records` (own root, never merged into main) after
-  C0, the cutover. Source: `docs/design/records-history.md`; `docs/decisions.md` D119.
+  C0, the cutover: Athena writes every job record and intervention there, readers read its tip (or the records
+  worktree kept at the tip), and a landing commit on the work branch holds code only. Source:
+  `docs/design/records-history.md` section 14; `docs/decisions.md` D119, D227.
 - **Remotes.** An SSH remote is refused at admission; use an https URL, for example
   `https://github.com/example/project.git`. Source: the user's request of 2026-10-25; the code that refuses it
   was not found when this file was written. Related: `parse_remote` in `crates/athena-core/src/gh.rs`

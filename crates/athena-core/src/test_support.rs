@@ -52,7 +52,9 @@
 //!
 //! The history above is made of job commits (the bootstrap, the old-way job, the cutover job and its squash)
 //! and the landing-record commits on `athena/records`. It holds no intervention commit and no retry-after-block
-//! landing. A reading for a landing, history or attribution rule that names this fixture as its realistic
+//! landing; the tests in `athena-cli/tests/cutover_fixture.rs` add them after the cutover (a staged hand commit,
+//! a job landing, and a job blocked once and landed on retry), all code-only commits whose records are on
+//! `athena/records` (D227). A reading for a landing, history or attribution rule that names this fixture as its realistic
 //! branch must also add those shapes through the writers, because `check_history_fixture` (in `reading.rs`)
 //! refuses such a reading unless a behavior criterion names a realistic-branch fixture with an intervention
 //! commit, a records-only commit and the job landing. A rule demonstrated on the job commits alone passes

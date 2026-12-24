@@ -7,12 +7,13 @@
 //! it happens under the repository lock.
 
 use crate::Athena;
-use crate::state::StateDir;
+use crate::state::{Lock, StateDir};
 use anyhow::{Result, bail};
 use athena_data::records::AnyRecord;
-use athena_gate::{Change, Scope, gate};
+use athena_gate::{Scope, gate};
 use athena_git::Git;
 use athena_git::index::{IndexEdit, TempIndex};
+use athena_git::records_branch::{Change, RecordsError, RecordsWorktree, RecordsWriter};
 
 /// A file to add in a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +152,32 @@ impl Athena {
     ) -> Result<String> {
         self.committer().commit_records_in(files, message, scope)
     }
+
+    /// The records worktree's path, brought to the tip of the local records branch first when job records
+    /// live on it (D111). A reader that needs a directory (the files of `status`, the steward's workspace,
+    /// introspection) calls this before it reads. It takes only the worktree's own lock, never the
+    /// repository lock, so a reader cannot wait on a landing. Before the cutover nothing is created.
+    pub fn fresh_records_worktree(&self) -> std::path::PathBuf {
+        let path = athena_data::paths::records_worktree(self.state.root());
+        if let Ok(head) = self.head()
+            && let Some(tip) = crate::store::records_tip_for(&self.git, &head)
+        {
+            let _ = RecordsWorktree::ensure_at(&self.git, &path, &tip);
+        }
+        path
+    }
+
+    /// [`Athena::commit_records_with`] for a caller that already holds the repository lock (`held`), as a
+    /// landing does: taking it again in one process would never end.
+    pub fn commit_records_held(
+        &self,
+        held: &Lock,
+        files: &dyn Fn(&str) -> Result<Vec<NewFile>>,
+        message: &str,
+    ) -> Result<String> {
+        self.committer()
+            .commit_records_held(held, files, message, Scope::Commit)
+    }
 }
 
 impl Committer<'_> {
@@ -199,7 +226,11 @@ impl Committer<'_> {
         let sign = self.git.signs_commits()?;
         let message = message_for_parent(self.git, parent, message);
         let commit = self.git.commit_tree(&new_tree, &[parent], &message, sign)?;
-        let violations = gate(self.git, &Change::of_commit(self.git, &commit)?, scope)?;
+        let violations = gate(
+            self.git,
+            &athena_gate::Change::of_commit(self.git, &commit)?,
+            scope,
+        )?;
         if !violations.is_empty() {
             let list = violations
                 .iter()
@@ -251,14 +282,33 @@ impl Committer<'_> {
         self.commit_records_in(files, message, Scope::Commit)
     }
 
-    /// [`Committer::commit_records_with`], gated under `scope`.
+    /// [`Committer::commit_records_with`], gated under `scope`. It takes the repository lock; a caller that
+    /// already holds it calls [`Committer::commit_records_held`].
     pub fn commit_records_in(
         &self,
         files: &dyn Fn(&str) -> Result<Vec<NewFile>>,
         message: &str,
         scope: Scope,
     ) -> Result<String> {
-        let _lock = self.state.lock_repository()?;
+        let lock = self.state.lock_repository()?;
+        self.commit_records_held(&lock, files, message, scope)
+    }
+
+    /// Writes records while the caller holds the repository lock (`held` is the proof: a second hold by one
+    /// process would never end). After the cutover (D111) the records go to the `athena/records` branch and
+    /// the work branch does not move; before it they are committed on the work branch as they always were.
+    /// Returns the commit that holds the records.
+    pub fn commit_records_held(
+        &self,
+        _held: &Lock,
+        files: &dyn Fn(&str) -> Result<Vec<NewFile>>,
+        message: &str,
+        scope: Scope,
+    ) -> Result<String> {
+        let head = self.head()?;
+        if crate::store::records_tip_for(self.git, &head).is_some() {
+            return self.write_to_records_branch(&head, files, message, scope);
+        }
         for _attempt in 0..3 {
             let head = self.head()?;
             let files = files(&head)?;
@@ -273,6 +323,93 @@ impl Committer<'_> {
             }
         }
         bail!("the branch kept moving while Athena committed its records; try again")
+    }
+
+    /// Whether the records branch has a remote to publish to: `origin` exists. Without one the branch is
+    /// local only.
+    fn records_remote(&self) -> Option<&'static str> {
+        self.git
+            .exit(["remote", "get-url", "origin"], None, &[])
+            .ok()
+            .filter(|o| o.code == Some(0))
+            .map(|_| "origin")
+    }
+
+    /// Writes `files(head)` to the records branch as one commit and brings the records worktree to it. The
+    /// files are computed from the branch tip on every attempt (a score reads the interventions there), the
+    /// first write also copies the `records/` files the work branch holds and the branch lacks, and the gate
+    /// judges the result as it judges a records commit on the work branch.
+    fn write_to_records_branch(
+        &self,
+        head: &str,
+        files: &dyn Fn(&str) -> Result<Vec<NewFile>>,
+        message: &str,
+        scope: Scope,
+    ) -> Result<String> {
+        let writer = RecordsWriter::new(self.git);
+        let message = message_for_parent(self.git, head, message);
+        let mut compute = |tip: Option<&str>| -> std::result::Result<Vec<Change>, RecordsError> {
+            let mut changes = writer.leftovers(tip, head, "records")?;
+            let new = files(head).map_err(|e| RecordsError::Failed(format!("{e:#}")))?;
+            changes.extend(new.into_iter().map(|f| Change::put(f.path, f.bytes)));
+            Ok(changes)
+        };
+        let mut check = |tip: Option<&str>, changes: &[Change]| {
+            let new: Vec<NewFile> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    Change::Put { path, bytes } => Some(NewFile {
+                        path: path.clone(),
+                        bytes: bytes.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            self.gate_on_branch_records(head, tip, &new, &message, scope)
+                .map_err(|e| RecordsError::Failed(format!("{e:#}")))
+        };
+        let commit =
+            writer.append_computed(self.records_remote(), &message, &mut compute, &mut check)?;
+        RecordsWorktree::ensure_at(
+            self.git,
+            &athena_data::paths::records_worktree(self.state.root()),
+            &commit,
+        )?;
+        Ok(commit)
+    }
+
+    /// Runs the gate on the records `new` as if they were committed on the work branch at `head`, with the
+    /// branch's own records (`tip`) in the tree they sit on: the checks that read a job's records (the
+    /// closing score, the usage totals, the secret scan) see the same files they would on the work branch.
+    /// Nothing is kept: the commits made for the check are unreferenced.
+    fn gate_on_branch_records(
+        &self,
+        head: &str,
+        tip: Option<&str>,
+        new: &[NewFile],
+        message: &str,
+        scope: Scope,
+    ) -> Result<()> {
+        let index = TempIndex::from_tree(self.git, head)?;
+        let mut edits = Vec::new();
+        if let Some(tip) = tip {
+            for entry in self.git.ls_tree_under(tip, "records")? {
+                if entry.kind == "blob" {
+                    edits.push(IndexEdit::Put {
+                        mode: "100644".into(),
+                        oid: entry.oid,
+                        path: entry.path,
+                    });
+                }
+            }
+        }
+        index.apply(&edits)?;
+        let union = index.write_tree()?;
+        let parent = self
+            .git
+            .commit_tree(&union, &[head], "records on the branch", false)?;
+        self.build_commit_in(&union, &parent, new, message, scope)?;
+        Ok(())
     }
 }
 

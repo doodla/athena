@@ -711,7 +711,7 @@ impl Athena {
         let Ok(head) = self.head() else {
             return 0;
         };
-        let Ok(records) = Records::load(&self.git, &head) else {
+        let Ok(records) = Records::current(&self.git, &head) else {
             return 0;
         };
         let dispatched: Vec<JobId> = records
@@ -1299,7 +1299,7 @@ impl Athena {
         drop(scratch);
 
         let now = crate::now();
-        let known = Records::load(&self.git, &self.head()?)?;
+        let known = Records::current(&self.git, &self.head()?)?;
         let mut id = RecordId::generate(now);
         while known.has_record_id(&id) {
             id = RecordId::generate(now);
@@ -2170,7 +2170,7 @@ mod tests {
     }
 
     fn measurements(athena: &Athena) -> Vec<BuildMeasurement> {
-        Records::load(&athena.git, &athena.head().unwrap())
+        Records::current(&athena.git, &athena.head().unwrap())
             .unwrap()
             .build_measurements
     }

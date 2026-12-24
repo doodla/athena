@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261224-010758-rknm",
+  "round": 1,
+  "at": "2026-12-24T10:21:23.152490271Z",
+  "invocation_seq": 8,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The strict 'filed for the cause' rule drops a landed one-id request that was filed for the cause. Existing backfill tests that the plan calls unchanged will then fail.",
+      "evidence": "Read in hestia.rs. The `backlog()` fixture (5319-5355) queues 'Fix the footer\\n\\nSee introspection {rec_id(900)}' and lands it at at(2000). That cause has two jobs, 'a' and 'b' (5322: `(\"Footer is cut\", 900, 2)`), and the request cites only one of its ids. Test 5366 asserts 6 Queued and 2 Skipped, that the 'Footer is cut' line is Skipped with a reason containing 'has landed' (5405-5411), and that there are 2+7 request jobs (5414-5417). Under the plan's rule this request spans only 1 job, so it is not a fix. The open-only variant then ignores it as a landed request, so the cause has no request, is open, and the backfill queues it. Six tests call `backlog()`: 5366, 5497, 5705, 5746, 5954 and 6002. The Dependents list names 5497 and 6002 as passing unchanged and does not mention the others. This is also a soundness problem. A person's request that says 'see introspection X' is filed for the cause, yet the plan would file a new root-cause request for a cause whose fix already landed. That is the opposite of the goal, which is fewer repeat filings. Criterion 4 does not need the 2-job condition: its 20261221-021229-yfvy shape fails on 'mostly another cause's ids' alone. Fix: Define 'filed for the cause' as: the request cites at least one id of the cause, and the cause's ids are a strict majority of all introspection ids the request cites. Drop the 'at least REPEAT_JOBS jobs' condition. The yfvy shape (1 of 4 ids) is still not a fix, and the footer request (1 of 1) still is. Remove the plan's extra 'a lone single id is not the fix' assertion, or justify it against these tests. List all six `backlog()` tests in Dependents. State what each asserts after the change, including the 'has landed' skip reason at 5408. Either keep that wording in the new 'fixed by job' reason, or say which branch of plan_backfill runs first, since the plan keeps a landed pseudo-request and the existing `request.filter(landed)` branch at 1905 would fire before the new one.",
+      "location": "Plan Decision 1 and step 5 (`cites_for_cause`: ids of at least REPEAT_JOBS jobs); Dependents entry 'backfill skip of a landed cause'; hestia.rs:5342-5353 and 5405-5411",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Changing `closed_by_person` also changes `gate_review`, which the Dependents entry says keeps its behavior.",
+      "evidence": "Read in hestia.rs. `closed_by_person` is called only inside `addressing_request` (858). `gate_review` calls `addressing_request(&records, &[recorded.id])` (3065). After the change, a gate-review request closed as superseded no longer counts as turned down, so `gate_review` may queue the review again. The Dependents entry covers only the landed rule of `addressing_request`. Fix: Choose one: apply the superseded exclusion only in the open-only variant that `repeated_causes` uses, or add the gate_review effect to Dependents with a test.",
+      "location": "Plan step 6 ('Make closed_by_person false for SUPERSEDED_PREFIX'); hestia.rs:858, 894-904, 3065",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Criterion 6's grep for `retried_job` in hestia.rs only passes if the producer takes an optional fallback.",
+      "evidence": "The plan routes the retry walk through `landed_retries_of` in reading/retry.rs, which calls `job_history` and then `retried_job`. If hestia.rs only calls `landed_retries_of`, a grep of hestia.rs finds no `retried_job`. The plan leaves the direct call as a choice ('if a grep … finds nothing'). Fix: Commit to one design. Either hestia.rs calls `crate::reading::retried_job` directly for the 'try again on' step, or record that criterion 6's grep is met through `landed_retries_of`.",
+      "location": "Plan Demonstrations, criterion 6; step 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 5 test uses one later job, while the criterion says 'no sighting of a later job'.",
+      "evidence": "Criterion 5: 'queues no request for a cause that has a fix and no sighting of a later job'. The demonstration builds 'one later job (so fewer than 2)'. The zero-later case is only covered as a side effect of the criterion 1 and 2 tests. Fix: Add a case with a fix and zero later sightings: call error_review on a late write-up of a pre-fix job, and assert no request and exactly one `hestia` line naming the fixing job.",
+      "location": "Plan Demonstrations, criterion 5",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan does not say what happens when a cause has a fix, a recurrence, and a request a person turned down after the fix.",
+      "evidence": "Exit (4) covers 'open or turned-down request and no fix'. Exits (6) and (7) mention only open requests. Step 6 says 'with a recurrence and no open request, request is None', which would ignore a person's `athena close` made after the recurrences. Today `addressing_request` honors such a close (hestia.rs:856-867). Fix: State that a request a person closed after the newest post-fix sighting still blocks filing, and cover it with one assertion.",
+      "location": "Plan Decision 5 (exit table) and step 6",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan fixes the fault where it starts, in `repeated_causes` and `addressing_request` in hestia.rs. It links a fix through landed citing requests, 'try again on' lines (on top of `job_history` and `retried_job`) and the superseded close (a shared helper beside SUPERSEDED_PREFIX, used by the writer at scope_guard.rs:1516). It moves the time boundary to the described job's `dispatched_at` or id time, and adds a Fixed exit to `try_error_review`. I read the cited code and confirmed the named functions, line numbers and test fixtures exist. Most demonstrations isolate each path and would fail without it. One rule is a problem. Requiring a fixing request to cite ids from at least two distinct jobs breaks the existing `backlog()` fixture (hestia.rs:5342-5353): there a landed one-id request is the cause's addressing request, and test 5366 asserts it is skipped as 'has landed'. Six backfill and status tests share that fixture, and the Dependents list says two of them pass unchanged and omits the rest. The rule would also re-file causes that a person's one-id request already fixed, which works against the request's goal. A strict-majority rule satisfies criterion 4 without this cost. Smaller points: the `closed_by_person` change also affects gate_review; the criterion 6 grep depends on an optional fallback; criterion 5 has no zero-later test; and the plan does not say how a person's close after a fix is treated. Verdict: revise."
+}

@@ -3,6 +3,7 @@
 use crate::Result;
 use athena_data::records::{AnyRecord, RecordError, check_record_file};
 use athena_git::Git;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// One file under `records/` in a tree.
@@ -26,10 +27,31 @@ pub struct RecordSet {
 impl RecordSet {
     /// Loads and checks every file under `records/` in `treeish`.
     pub fn load(git: &Git, treeish: &str) -> Result<RecordSet> {
+        RecordSet::load_skipping(git, treeish, &BTreeSet::new())
+    }
+
+    /// The current records when job records live on the records branch (D111): the `records/` files at
+    /// `records_tip`, then those `records/` files in `treeish` whose path the tip does not hold (records the
+    /// work branch committed after the cutover and before records moved). The branch's bytes win for a path
+    /// both hold. With no tip this is [`RecordSet::load`].
+    pub fn current(git: &Git, treeish: &str, records_tip: Option<&str>) -> Result<RecordSet> {
+        let Some(tip) = records_tip else {
+            return RecordSet::load(git, treeish);
+        };
+        let mut set = RecordSet::load(git, tip)?;
+        let have: BTreeSet<String> = set.files.iter().map(|f| f.path.clone()).collect();
+        let rest = RecordSet::load_skipping(git, treeish, &have)?;
+        set.files.extend(rest.files);
+        set.files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(set)
+    }
+
+    /// [`RecordSet::load`] without the paths in `skip`.
+    fn load_skipping(git: &Git, treeish: &str, skip: &BTreeSet<String>) -> Result<RecordSet> {
         let entries: Vec<_> = git
             .ls_tree_under(treeish, "records")?
             .into_iter()
-            .filter(|e| e.kind == "blob")
+            .filter(|e| e.kind == "blob" && !skip.contains(&e.path))
             .collect();
         let oids: Vec<String> = entries.iter().map(|e| e.oid.clone()).collect();
         let blobs = git.cat_blobs(&oids)?;
@@ -166,6 +188,21 @@ mod tests {
         assert_eq!(paths(&current), vec![WORKTREE]);
         assert!(current.errors().next().is_none());
         assert_eq!(current.bytes(WORKTREE), Some(b"worktree".as_slice()));
+    }
+
+    #[test]
+    fn current_is_the_branch_tip_plus_work_branch_records_the_tip_lacks() {
+        use athena_git::records_branch::{Change as Put, RecordsWriter};
+        let (_dir, git) = repo(&[(TREE, "tree"), (WORKTREE, "on the work branch")]);
+        let tip = RecordsWriter::new(&git)
+            .append("tip", &[Put::put(WORKTREE, "on the branch")])
+            .unwrap();
+        let none = RecordSet::current(&git, "HEAD", None).unwrap();
+        assert_eq!(paths(&none), vec![WORKTREE, TREE], "no tip is `load`");
+        let both = RecordSet::current(&git, "HEAD", Some(&tip)).unwrap();
+        assert_eq!(paths(&both), vec![WORKTREE, TREE]);
+        assert_eq!(both.bytes(WORKTREE), Some(b"on the branch".as_slice()));
+        assert_eq!(both.bytes(TREE), Some(b"tree".as_slice()));
     }
 
     #[test]

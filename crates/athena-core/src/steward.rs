@@ -33,7 +33,6 @@ use athena_data::records::{
 };
 use athena_data::roles::{Ladder, RoleDefinition, steward};
 use athena_data::{JobId, RecordId};
-use athena_gate::records::RecordSet;
 use athena_git::Git;
 use athena_git::snapshot::{Snapshot, SnapshotRepo};
 use jiff::Timestamp;
@@ -244,7 +243,7 @@ impl GitView<'_> {
 
 impl View for GitView<'_> {
     fn records(&self) -> Result<Records> {
-        Records::load(self.git, &self.head()?)
+        Records::current(self.git, &self.head()?)
     }
 
     /// The workspace holds the visible files of the commit as a one-commit repository of its own (what the
@@ -257,7 +256,7 @@ impl View for GitView<'_> {
             unreadable.push("code");
             std::fs::create_dir_all(dir)?;
         }
-        match RecordSet::load(self.git, &head) {
+        match crate::store::current_record_set(self.git, &head) {
             Ok(set) => {
                 for file in &set.files {
                     let full = dir.join(&file.path);
@@ -356,7 +355,8 @@ pub struct QueuedWork {
 
 /// Whether the latest reading of `job` is a re-read after a settings change that changed the scope: it was
 /// made under a different `athena.toml` or `defaults.toml` than the reading before it, it does not promise
-/// the same work ([`crate::reading::same_scope`]), and no correction answers the earlier reading. A person's
+/// the same work ([`crate::reading::same_scope`]: capability, class of work and acceptance criteria; the
+/// guessed deliverable list is ignored), and no correction answers the earlier reading. A person's
 /// `athena correct` stores a correction for the reading it replaces, so its new reading is not counted here;
 /// the re-read that follows a settings change stores none. Such a re-read needs a person to run `athena go`.
 fn reread_changed_scope(job: &JobRecords) -> bool {
@@ -404,8 +404,9 @@ pub fn improvement_requests(records: &Records) -> Vec<String> {
 ///   refused the last two, and after a third refusal [`set_aside_work`] says the drain does not read it again
 ///   and closes it as deemed impossible);
 /// - a stored reading that fails a check is left out until a person runs `athena go`;
-/// - a re-read after a settings change that changed the scope is left out until a person runs `athena go`
-///   (a reading made by `athena correct` is not held back).
+/// - a re-read after a settings change that changed the scope (its capability, class of work or acceptance
+///   criteria differ from the reading before it; a different file list alone is no change) is left out until
+///   a person runs `athena go` (a reading made by `athena correct` is not held back).
 pub fn queued_work(records: &Records) -> Vec<QueuedWork> {
     let mut found: Vec<(Timestamp, QueuedWork)> = records
         .jobs
@@ -3417,12 +3418,27 @@ mod tests {
         assert!(!queued[0].read, "{queued:?}");
     }
 
+    /// `stored_reading` with its one criterion's text replaced. The deliverable list is the reader's guess
+    /// and no longer decides whether a re-read changed the scope (D225), so a later reading that must count
+    /// as a changed scope differs in a criterion.
+    fn stored_reading_with_criterion(
+        n: u32,
+        hash: &str,
+        path: &str,
+        text: &str,
+    ) -> athena_data::records::Reading {
+        let mut reading = stored_reading(n, hash, path);
+        reading.acceptance_criteria[0].text = text.into();
+        reading
+    }
+
     #[test]
     fn a_reread_after_a_settings_change_with_a_changed_scope_is_left_for_a_person() {
+        // The criterion differs (the file list differs too, which alone would change nothing).
         let records = proposed_with(
             vec![
                 stored_reading(1, "b", "src/a.rs"),
-                stored_reading(2, "d", "src/lib.rs"),
+                stored_reading_with_criterion(2, "d", "src/lib.rs", "the greeting prints twice"),
             ],
             &[],
         );
@@ -3431,10 +3447,11 @@ mod tests {
 
     #[test]
     fn a_persons_correction_under_changed_settings_is_not_held_back() {
+        // As above, a changed criterion would hold the re-read; the correction for reading 1 lifts the hold.
         let records = proposed_with(
             vec![
                 stored_reading(1, "b", "src/a.rs"),
-                stored_reading(2, "d", "src/lib.rs"),
+                stored_reading_with_criterion(2, "d", "src/lib.rs", "the greeting prints twice"),
             ],
             &[1],
         );
@@ -3445,13 +3462,32 @@ mod tests {
 
     #[test]
     fn a_reread_after_a_settings_change_with_the_same_scope_is_listed_read() {
+        // Only the guessed file list differs from reading 1: same capability, class and criteria.
         let records = proposed_with(
             vec![
                 stored_reading(1, "b", "src/a.rs"),
-                stored_reading(2, "d", "src/a.rs"),
+                stored_reading(2, "d", "src/other.rs"),
             ],
             &[],
         );
+        let queued = queued_work(&records);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].read, "{queued:?}");
+    }
+
+    #[test]
+    fn a_structural_pass_reread_whose_limit_numbers_moved_under_new_settings_is_listed_read() {
+        // Code health writes the limit criterion and replaces it on every reading of a structural pass, so
+        // a moved number beside a changed configuration hash is no change of scope.
+        let limit = |lines: u32| {
+            format!(
+                "{}, as measured by code health: {lines} production lines",
+                crate::code_health::LIMIT_CRITERION_PREFIX
+            )
+        };
+        let first = stored_reading_with_criterion(1, "b", "src/a.rs", &limit(2001));
+        let second = stored_reading_with_criterion(2, "d", "src/a.rs", &limit(2100));
+        let records = proposed_with(vec![first, second], &[]);
         let queued = queued_work(&records);
         assert_eq!(queued.len(), 1);
         assert!(queued[0].read, "{queued:?}");

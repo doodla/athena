@@ -153,8 +153,11 @@ impl Athena {
     ///
     /// The one-reread limit is read from the retry chain ([`earlier_misread`]): a job that is itself the
     /// reread of a misread is not read again. After the retry the rule of the configuration-change reread
-    /// applies (see `dispatch`): a flag-accepted caller whose new reading has the same scope goes on to plan
-    /// and run the new job; any other case hands the new reading back for the user to accept.
+    /// applies (see `dispatch`), with one difference (D225): only the capability and the class of work are
+    /// compared, not the acceptance criteria, because the reader was told it misread and its criteria are
+    /// expected to change. A flag-accepted caller whose new reading keeps both goes on to plan and run the new
+    /// job (the plan critic judges it again); any other case hands the new reading back for the user to
+    /// accept.
     ///
     /// Any job that did not stop as a misread, and any failure to start the reread, returns the stopped job's
     /// result unchanged.
@@ -173,7 +176,7 @@ impl Athena {
             return Ok(GoResult::Finished(stopped));
         }
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let eligible = records
             .jobs
             .get(stopped.job.as_str())
@@ -192,12 +195,28 @@ impl Athena {
                 return Ok(GoResult::Finished(stopped));
             }
         };
-        let same = proposal.reader_error.is_none()
-            && proposal
-                .reading
-                .as_ref()
-                .is_some_and(|new| same_scope(&stopped.reading, new));
+        // Only capability and class of work are compared here, not the criteria. The reader was told it
+        // misread, and the retry reads with no earlier readings to keep, so its criteria and file list are
+        // expected to change; the plan critic still judges the new job, and a job is read again once only.
+        let differences = match (&proposal.reader_error, &proposal.reading) {
+            (None, Some(new)) => Some(
+                crate::reading::scope_differences(&stopped.reading, new)
+                    .into_iter()
+                    .filter(|d| *d != crate::reading::ScopeDifference::Criteria)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        let same = differences.as_ref().is_some_and(Vec::is_empty);
         if accepted_by != AcceptedBy::Flag || !same {
+            if accepted_by == AcceptedBy::Flag
+                && let Some(differences) = differences.filter(|d| !d.is_empty())
+            {
+                ui.line(&format!(
+                    "reading    the new reading differs from the one it replaces in: {}; it is left for a person",
+                    crate::reading::describe_scope_differences(&differences)
+                ));
+            }
             return Ok(GoResult::Reread(Box::new(proposal)));
         }
         ui.line("reading    the new reading has the same scope as the one it replaces; accepted");

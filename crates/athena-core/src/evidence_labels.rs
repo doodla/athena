@@ -438,7 +438,7 @@ impl Athena {
     /// new, and no existing record is edited.
     pub fn derive_labels(&self) -> Result<Summary> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let Derivation {
             labels,
             mut summary,

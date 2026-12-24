@@ -1,0 +1,383 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261222-074302-h6at",
+  "n": 2,
+  "at": "2026-12-24T07:07:41.684451645Z",
+  "invocation_seq": 3,
+  "base_commit": "af455f5f2971b36cc5a4898a3b6d4ff70af84075",
+  "config_sha256": "7af9f477038ea675081ed7d9f9b69cea4da484d5da7e5bf4ebf3c42eb81172a0",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Write job records to athena/records so landings stop resetting them",
+  "summary": "Finish the records move of docs/design/records-history.md (job 7 and step 7b): Athena writes every job record and intervention to the `athena/records` branch with the existing `RecordsWriter`, keeps the records worktree at the branch tip, and every reader reads it. A landing then rebuilds only code, so nobody merges records back by hand. Audience: Sri and the person running Athena, who judge it by carried-state interventions falling to zero.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "The records writer seam (`Committer::commit_records*`) moves to the records branch, instead of automating the hand merge after each reset."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check records at the tip of `athena/records` and their absence on the work branch after a real run, not that functions exist."
+    },
+    {
+      "id": "outcome-check",
+      "how": "The outcome is the count of `carried-state` interventions on real records after landing: expected 0 against 35."
+    },
+    {
+      "id": "tested",
+      "how": "fmt, clippy and the full test suite are a criterion."
+    },
+    {
+      "id": "designed",
+      "how": "The existing reviewed design docs/design/records-history.md is followed and its section 14 updated; a new decision records the move."
+    },
+    {
+      "id": "buy-first",
+      "how": "Reuses the existing `RecordsWriter` and git worktrees; no new crate."
+    },
+    {
+      "id": "small",
+      "how": "One seam for writes and one for reads; removal of `records/` from main and config changes are left out."
+    },
+    {
+      "id": "thrash-stop",
+      "how": "The writer's push retry stays bounded (`with_max_attempts`) and reports failure instead of looping."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: records live where a landing cannot reset them, are written by Athena without hand merging, and stay readable by every role. Sri and the person running Athena judge it by carried-state interventions falling to zero.",
+    "Previous result: the first filing of this request was closed as deemed impossible before any work ran (three readings refused by the realistic-branch fixture rule, `check_history_fixture`). Its job id is not in the brief. It changed no file, so there is nothing to keep or exclude. This reading addresses it by naming the realistic-branch fixture, with an intervention commit, a records-only commit and the job landing, in the first behavior criterion. Reading 1 of this job is kept in substance and narrowed to checkable wording.",
+    "'Build all five' is read as: build the records move in full now, not another design. The five later designs are not identifiable in the copy I read (docs/design holds only records-history.md on this subject); the one design followed is docs/design/records-history.md, job 7 and step 7b. If the five designs differ from it, the planner should say so.",
+    "Code survey: read crates/athena-core/src/commits.rs (`Committer::commit_records`, `commit_records_with`, `commit_records_in` commit records on the current work branch: the writer seam and entry point; `message_for_parent` already strips trailers after C0), crates/athena-git/src/records_branch.rs (`RecordsWriter::append`, `sync_from`, `append_to_remote`, compare-and-swap with retry), crates/athena-core/src/store.rs and crates/athena-gate/src/records.rs (`load_current` reads the worktree when the directory exists, else the treeish; resolution order is worktree first, then tree), crates/athena-data/src/paths.rs (`records_worktree`), crates/athena-core/src/land.rs (work-branch rebuild, `published_heads`, `cutover_state`), crates/athena-core/src/reading/surveys.rs (`check_history_fixture`), crates/athena-cli/tests/cutover_fixture.rs. Records validation: no new record type is added; existing types keep their `check_record_file` / `AnyRecord` coverage. The property is measured directly: tests inspect the tip of `athena/records` and the work branch's commits in a local bare remote, and the outcome by counting `carried-state` intervention records.",
+    "Existing code: crates/athena-git/src/records_branch.rs (`RecordsWriter`), crates/athena-core/src/store.rs (`Records::load_current`), crates/athena-gate/src/records.rs (`RecordSet::load_current`), crates/athena-data/src/paths.rs (`records_worktree`), crates/athena-core/src/test_support.rs (the cutover fixture, D120), docs/design/records-history.md. The job extends these and creates no parallel writer, loader or fixture.",
+    "Environment: tests run on the local machine against a temporary repository and a local bare remote, with no network; they read and write only that fixture's `athena/records` branch. In production Athena pushes to `athena/records` on origin with the push permission it already uses for landing records (D119); the verifier has read-only access to the snapshot and reaches no real records branch or history, so the outcome count on real records is checked later.",
+    "Field meaning: `[history] cutover_job` (athena.toml:159-163: 'the id of the job whose landing is the cutover ... Commits up to and including C0 are judged by the old rules; later commits only by the attribution check'). It is reused unchanged as the switch for writing records to the branch, which fits because the trailer stop already keys on it (`message_for_parent`). Live value: \"20261025-001232-vesh\". The worktree path is the existing `records_worktree(state_dir)` = `<state>/records-worktree`; no new config key is expected.",
+    "The cutover (C0) has already happened: athena.toml names the cutover job, landings and the import are on `athena/records`, and trailers are no longer written. What is left is the writer for per-job records and interventions, creation and refresh of the worktree, and the readers of section 14.2.",
+    "`records/` stays on main, frozen; removing it is job 8 of the design, two weeks after this lands.",
+    "The job is large for one producer run. The design allows a split inside job 7 (writer and worktree first, then readers); the planner may propose that split with evidence, but writing without the readers moved would hide new records from roles, so the two belong in one landing."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test -p athena-cli --test cutover_fixture`. On the realistic-branch fixture (main with the legacy-exempt commits and C0, then at least one intervention commit, one records-only commit and the job landing, plus a retry-after-block landing of a job blocked once and retried), the history check and the attribution check classify each commit as intended: pre-cutover commits by the legacy rule, the intervention commit without a finding, the job landing and the retry-after-block landing attributed from records on `athena/records`. The fixture is the shared one in `crates/athena-core/src/test_support.rs`, extended, not a new one.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-cli --test lifecycle`. A job run end to end through the real `athena` binary against a local bare remote writes its reading, verification and outcome records to `athena/records`; after `land`, `git diff` of the code commit on main shows no path under `records/`, the work branch holds no commit that adds a file under `records/`, and `athena status` still lists the job with its verdict. The test fails if a job record is committed on the work branch.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core`. A landing that rebuilds the work branch onto an advanced main, while a second job's records are written meanwhile, loses no record: every record written before the rebuild is at the tip of `athena/records` afterwards. A second writer whose push is rejected retries and both records land. A records branch left ahead of or behind the worktree by an interrupted write is repaired by the next write, which then pushes without error.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core` and `cargo test -p athena-gate`. With the records worktree present, each reader listed in docs/design/records-history.md sections 13 and 14.2 (status, mistakes and trace, review, retry carry and the reference forecast, audit, audience, introspection, proposals, the steward workspace, hestia reviews, the drain's own load) returns the same result from the worktree as from `records/` at C0 for the same records, and sees a record written after C0 that is absent from `records/` on the work branch. The worktree is brought to the branch tip before a read. Reuses `Records::load_current` and `RecordSet::load_current`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-cli --test drain`. A drain of two queued jobs through the real binary lands both; each job's landing record is on `athena/records`, and no step merges or re-commits records onto the work branch. The test fails when a landing leaves any job record only on the work branch.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` as separate commands, or cite Athena's recorded passing checks on the same final tree. All pass, including `system_facts_budgets_match_computed`.",
+      "kind": "behavior"
+    },
+    {
+      "text": "`git diff` shows no change to any prompt file under `crates/*/prompts/`, to `athena.toml`, `defaults.toml` or `.github/workflows/`; changes are limited to the deliverables and CHANGELOG.md. If the producer finds the required check or `[history]` keys must change, it revises the deliverables with a recorded reason instead of editing them silently.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/design/records-history.md section 14 says which writers and readers moved and lists none of the section 14.2 readers as still on `records/` (or names each one left with its reason). A new appended entry in docs/decisions.md records the move with a Provenance bullet citing Sri's 21 December words 'build all five' and 18 December words 'keep at it'; no existing entry is edited. CHANGELOG.md says job records are written to `athena/records` and a landing no longer resets them.",
+      "kind": "content"
+    },
+    {
+      "text": "Outcome check, written in the new docs/decisions.md entry: the records measure is the count of intervention records of category `carried-state` (`InterventionCategory::CarriedState`) dated after this job lands, read from real records on `athena/records`; expected range 0 per week, against the baseline of 35 in the week to 21 December that the request reports (independent source: the request, not this job's tests). The entry says this is checked by a later review of real records, not by the fixture tests.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/commits.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-git/src/records_branch.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-gate/src/records.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-data/src/paths.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-core/src/manage.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-core/src/review.rs",
+      "action": "modify",
+      "p": 0.55
+    },
+    {
+      "path": "crates/athena-core/src/auditor.rs",
+      "action": "modify",
+      "p": 0.55
+    },
+    {
+      "path": "crates/athena-core/src/audience.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/proposals.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "p": 0.55
+    },
+    {
+      "path": "crates/athena-core/src/work_decisions.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "crates/athena-core/src/watcher.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/evidence_labels.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/code_health.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/design_surface.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "crates/athena-core/src/gh/records.rs",
+      "action": "modify",
+      "p": 0.45
+    },
+    {
+      "path": "crates/athena-core/src/reconcile.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/pr_check.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-gate/src/attribution.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-gate/src/history.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.65
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "xtask/src/walltime.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-cli/tests/cutover_fixture.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/lifecycle.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/tests/trailer_stop.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "docs/design/records-history.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/records.md",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    }
+  ],
+  "out_of_scope": [
+    "Removing `records/` from main's tree and emptying `[history] exempt` (job 8 of the design, two weeks later).",
+    "Governance files: athena.toml, defaults.toml and .github/workflows/ are not changed; `[history] cutover_job` is read as it is.",
+    "Host branch rules on `athena/records` and on main (set by the user on the host).",
+    "Changing the reading rule `check_history_fixture` or the keep-at-it ladder that closed the first filing as deemed impossible.",
+    "Prompt files: no prompt grows (reader and verifier sets have 13 and 3 tokens left).",
+    "Rewriting or moving existing records, or editing past entries of docs/decisions.md."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.5,
+      "p_verification_passes": 0.33,
+      "p_user_intervenes": 0.2,
+      "cost_usd": {
+        "p10": 2.0,
+        "p50": 5.5,
+        "p90": 16.0
+      },
+      "wall_time_s": {
+        "p10": 2400.0,
+        "p50": 5400.0,
+        "p90": 12000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6963325183374084,
+      "p_verification_passes": 0.6812865497076024,
+      "p_user_intervenes": 0.08909329829172141,
+      "cost_usd": {
+        "p10": 0.5634996227844984,
+        "p50": 1.745927989230478,
+        "p90": 8.084449727863136
+      },
+      "wall_time_s": {
+        "p10": 637.4292158417489,
+        "p50": 2417.8078691709993,
+        "p90": 5844.787577296456
+      }
+    }
+  },
+  "departures": "The job moves the single records writer and about sixty reader call sites across core, gate, cli and xtask, with end-to-end tests, in one producer run; it is hard (planner and critic run), and the first filing had three readings refused. So acceptance and verification are below the reference, and cost and time above it. These figures are estimates.",
+  "urgent_reason": "It cuts wasted time: the 35 hand merges of records a week reported in the request, and the failed push a half-done merge caused.",
+  "hard_reason": "It changes records (where every job record is written and read), landing (the work-branch rebuild) and the history check's view of post-cutover commits, so a mistake could lose records or fail pushes.",
+  "producer_effort": "high"
+}

@@ -98,6 +98,25 @@ pub const GIVE_UP_ATTEMPTS: usize = 4;
 /// landed (the close writes `closed: <why>`).
 pub const SUPERSEDED_PREFIX: &str = "closed: superseded";
 
+/// The words of a superseded close that come before the job that landed the work.
+const SUPERSEDED_LANDED_AS: &str = "the work it asks for landed as job ";
+
+/// The reason the scope guard gives when it closes a request as superseded by the job that `landed` the work.
+/// The close stores it as `closed: <this text>`, which [`SUPERSEDED_PREFIX`] starts and [`superseded_job`]
+/// reads back, so the writer and the reader share one format.
+pub fn superseded_why(landed: &str) -> String {
+    format!("superseded: {SUPERSEDED_LANDED_AS}{landed}")
+}
+
+/// The job a stored close reason names as the one that landed the work, when the reason is a superseded
+/// close ([`superseded_why`] after `closed: `); `None` for any other reason.
+pub fn superseded_job(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix(SUPERSEDED_PREFIX)?;
+    let rest = rest.strip_prefix(": ")?;
+    let rest = rest.strip_prefix(SUPERSEDED_LANDED_AS)?;
+    rest.split_whitespace().next()
+}
+
 /// Why the drain holds a line ([`LineHold::kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldKind {
@@ -1513,7 +1532,7 @@ impl Athena {
         };
         let (_, stages) = self.stages(&records);
         for (id, landed) in superseded(&records, &stages) {
-            let why = format!("superseded: the work it asks for landed as job {landed}");
+            let why = superseded_why(&landed);
             self.settle_close(&id, &why, ui, &mut notes);
         }
         for (id, reason) in crate::steward::set_aside_work(&records) {
@@ -1524,7 +1543,7 @@ impl Athena {
 
     fn settle_records(&self) -> Option<Records> {
         let head = self.head().ok()?;
-        Records::load(&self.git, &head).ok()
+        Records::current(&self.git, &head).ok()
     }
 
     /// Closes the open request `id` with `why`. A request already closed is done; another error is a note.
@@ -1593,7 +1612,7 @@ impl Athena {
         use athena_data::records::{AnyRecord, Outcome};
         let target = s.owed_job.as_deref().unwrap_or(s.newest.as_str());
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let jc = crate::capability::JobConfig::at(&self.git, &head)?;
         let words = format!("try again on {target}");
         let (request, _) = self.new_request(&words, &jc, &records)?;
@@ -1618,7 +1637,7 @@ impl Athena {
         };
         self.commit_records_in(
             &|head: &str| {
-                let records = Records::load(&self.git, head)?;
+                let records = Records::current(&self.git, head)?;
                 let score = score(&job, &records, &[], Closing::default(), None, at);
                 Ok(vec![
                     NewFile::record(&AnyRecord::Request(request.clone())),
@@ -1766,7 +1785,7 @@ impl Athena {
 
     fn try_watch_line(&self, job: &JobId, ui: &dyn Ui) -> Result<()> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let requests = request_records(&records);
         let Some(at) = requests.iter().position(|r| r.id == job.as_str()) else {
             return Ok(());
@@ -2162,7 +2181,7 @@ mod watcher_tests {
         }
 
         fn records(&self) -> Records {
-            Records::load(&self.athena.git, &self.athena.head().unwrap()).unwrap()
+            Records::current(&self.athena.git, &self.athena.head().unwrap()).unwrap()
         }
 
         fn pause(&self, first: &JobId) -> PathBuf {
@@ -2876,6 +2895,27 @@ mod watcher_tests {
         // A superseded close is not someone else's close, and on hold is left alone.
         r.athena.set_hold(after.as_str()).unwrap();
         assert!(settle(&r, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_superseded_close_is_read_back_to_the_job_that_landed_the_work() {
+        let stored = format!("closed: {}", superseded_why("20261219-220502-jmrc"));
+        assert!(stored.starts_with(SUPERSEDED_PREFIX), "{stored}");
+        assert_eq!(superseded_job(&stored), Some("20261219-220502-jmrc"));
+        // A reason that is not a superseded close names no job.
+        assert_eq!(superseded_job("closed: not needed"), None);
+        assert_eq!(
+            superseded_job("superseded: the work it asks for landed as job x"),
+            None
+        );
+        assert_eq!(
+            superseded_job("closed: superseded by a person's choice"),
+            None
+        );
+        assert_eq!(
+            superseded_job("closed: superseded: the work it asks for landed as job "),
+            None
+        );
     }
 
     #[test]

@@ -4450,10 +4450,12 @@ fn a_reread_whose_scope_changed_is_left_for_a_person_and_is_not_a_failure() {
     let first = Scenario::default();
     let invocations = first.invocations.clone();
     let mut later = Scenario::default();
+    // The deliverable list is the reader's guess and no longer shows a change of scope (D225), so the scope
+    // changes through a criterion: the content criterion's text differs from the earlier reading's.
     later.reading = reading(
         &[("src/lib.rs", "modify")],
         &[
-            ("content", "README.md ends with a greeting line"),
+            ("content", "README.md ends with a friendly greeting line"),
             ("behavior", "the tests still pass"),
         ],
     );
@@ -4488,6 +4490,148 @@ fn a_reread_whose_scope_changed_is_left_for_a_person_and_is_not_a_failure() {
     assert_eq!(records.jobs[&job].state(), JobState::Proposed);
 }
 
+/// A script that answers reader call `n` with `scenarios[n]` (the last one answers every call after it), and
+/// every other role with the scenario that answered the latest reader call.
+fn readings_by_call(scenarios: Vec<Scenario>) -> Script {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let last = scenarios.len() - 1;
+    let scripts: Vec<Script> = scenarios.into_iter().map(Scenario::script).collect();
+    let readers = AtomicUsize::new(0);
+    let latest = AtomicUsize::new(0);
+    Box::new(move |spec| {
+        if spec.role == Role::Reader {
+            latest.store(
+                readers.fetch_add(1, Ordering::SeqCst).min(last),
+                Ordering::SeqCst,
+            );
+        }
+        scripts[latest.load(Ordering::SeqCst)](spec)
+    })
+}
+
+#[test]
+fn a_config_change_reread_with_only_a_different_file_list_runs_both_approved_requests() {
+    let fx = Fixture::new();
+    // The first two readings guess README.md; the two made after the change guess the study files. The
+    // criteria are the same in all four, so only the guessed file list differs.
+    let guessed = |study: &str| {
+        let mut scenario = rated_scenario_in(study);
+        scenario.reading["deliverables"] =
+            json!([{ "path": "README.md", "action": "modify", "p": 0.9 }]);
+        scenario
+    };
+    let scenarios = vec![
+        guessed("demo"),
+        guessed("other"),
+        rated_scenario_in("demo"),
+        rated_scenario_in("other"),
+    ];
+    let calls: Vec<_> = scenarios.iter().map(|s| s.invocations.clone()).collect();
+    let before_criteria = criteria_texts(&scenarios[0].reading);
+    assert_eq!(before_criteria, criteria_texts(&scenarios[2].reading));
+    assert_ne!(
+        scenarios[0].reading["deliverables"],
+        scenarios[2].reading["deliverables"]
+    );
+    let athena = fx.athena(readings_by_call(scenarios));
+    // Two approved requests wait, each read and stored (proposed).
+    let (first, _) = athena.queue(FIRST).unwrap();
+    let (second, _) = athena.queue(SECOND).unwrap();
+    let jobs = [first.as_str().to_string(), second.as_str().to_string()];
+    for job in &jobs {
+        let read = athena.go(job, AcceptedBy::User, &Quiet).unwrap();
+        assert!(matches!(read, athena_core::run::GoResult::Reread(_)));
+    }
+    // A landing changes a setting that bears on a reading: both readings are now stale.
+    commit_config(&fx, &with_job_usd(&test_config(), "51.0"));
+
+    let lander = RecordingLander::default();
+    let steps = real_steps(&athena, &lander);
+    let report = drain::drain(&steps, work_everything(), &Quiet).unwrap();
+    let text = display::drain(&report);
+    let reads: usize = calls.iter().map(|c| readers(c)).sum();
+    assert_eq!(
+        reads, 4,
+        "two readings before the change, two after: {text}"
+    );
+    assert_eq!(report.landed, 2, "{text}");
+    assert!(!text.contains("needs accepting"), "{text}");
+    assert!(
+        report.jobs.iter().all(|j| j.outcome != "needs accepting"),
+        "{text}"
+    );
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    for job in &jobs {
+        assert_eq!(records.jobs[job].readings.len(), 2, "{job}");
+        assert_eq!(
+            records.jobs[job].job.as_ref().unwrap().accepted_reading,
+            Some(2),
+            "{job}: {text}"
+        );
+        assert_eq!(
+            records.jobs[job].state(),
+            JobState::Closed(OutcomeState::Landed),
+            "{job}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_reread_with_a_changed_criterion_is_held_and_names_the_criteria() {
+    let fx = Fixture::new();
+    let after = with_job_usd(&test_config(), "51.0");
+    let first = Scenario::default();
+    let invocations = first.invocations.clone();
+    let mut later = Scenario::default();
+    // The deliverables are the same as in the first reading: only the content criterion's text differs.
+    later.reading = reading(
+        &[("README.md", "modify")],
+        &[
+            ("content", "README.md ends with a friendly greeting line"),
+            ("behavior", "the tests still pass"),
+        ],
+    );
+    assert_eq!(
+        later.reading["deliverables"], first.reading["deliverables"],
+        "the deliverables must be the same for this test to show the criterion"
+    );
+    let later_calls = later.invocations.clone();
+    let (job, report, said, reads) =
+        drain_after_config_change(&fx, readings_then(first, later), &invocations, &after);
+    let text = display::drain(&report);
+    assert_eq!(reads + readers(&later_calls), 2, "{text}");
+    assert_eq!(report.landed, 0, "{text}");
+    assert_eq!(report.jobs.len(), 1, "{text}");
+    assert_eq!(report.jobs[0].outcome, "needs accepting", "{text}");
+    let reason = report.jobs[0].reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("scope differs") && reason.contains("differs in: criteria"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("capability") && !reason.contains("class of work"),
+        "only the criteria differ: {reason}"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l.contains("differs from the one it replaces in: criteria")),
+        "{said:?}"
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("is left queued") && n.contains("athena go")),
+        "{:?}",
+        report.notes
+    );
+    assert!(report.queued.is_empty(), "{text}");
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    assert_eq!(records.jobs[&job].state(), JobState::Proposed);
+    assert_eq!(records.jobs[&job].readings.len(), 2);
+    assert!(records.jobs[&job].job.is_none(), "it was not dispatched");
+}
+
 #[test]
 fn a_reread_whose_scope_changed_still_waits_for_a_person_in_every_batch() {
     let fx = Fixture::new();
@@ -4495,10 +4639,11 @@ fn a_reread_whose_scope_changed_still_waits_for_a_person_in_every_batch() {
     let first = Scenario::default();
     let invocations = first.invocations.clone();
     let mut later = Scenario::default();
+    // As in the test above: with deliverables ignored (D225), the criterion text is what changes the scope.
     later.reading = reading(
         &[("src/lib.rs", "modify")],
         &[
-            ("content", "README.md ends with a greeting line"),
+            ("content", "README.md ends with a friendly greeting line"),
             ("behavior", "the tests still pass"),
         ],
     );
@@ -6211,6 +6356,83 @@ fn work_everything() -> Limits {
         target_rating: 5,
         max_jobs: 10,
     }
+}
+
+/// After the cutover (D111) a drain of two queued jobs lands both with code-only commits: each job's
+/// closing records and outcome are on `athena/records`, and no step puts a record on the work branch.
+#[test]
+fn post_c0_drain_of_two_jobs_leaves_no_record_on_the_work_branch() {
+    let fx = cutover_fixture();
+    let (first, second) = {
+        let athena = fx.athena(
+            athena_cli::wiring::capabilities(),
+            Scenario::default().script(),
+        );
+        let (first, _) = athena.queue("Add a first line to the README.").unwrap();
+        let (second, _) = athena.queue("Add a notes file.").unwrap();
+        (first.as_str().to_string(), second.as_str().to_string())
+    };
+    let mut for_first = Scenario::default();
+    for_first.edits = vec![(
+        "README.md".into(),
+        Some("# Demo\n\nHello, reader.\n\nThis is the cutover.\n\nA first line.\n".into()),
+    )];
+    let mut for_second = Scenario::default();
+    for_second.edits = vec![("NOTES.md".into(), Some("Notes.\n".into()))];
+    let (a, b) = (for_first.script(), for_second.script());
+    let first_id = first.clone();
+    let script: Script = Box::new(move |spec| {
+        if spec.job.as_str() == first_id {
+            a(spec)
+        } else {
+            b(spec)
+        }
+    });
+    let athena = fx.athena(athena_cli::wiring::capabilities(), script);
+    let lander = RecordingLander::default();
+    let report = drain::drain(&real_steps(&athena, &lander), work_everything(), &Quiet).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(report.landed, 2, "{text}");
+
+    // Each job's closing records and its landed outcome are on the records branch ...
+    let tip = fx.records_tip().unwrap();
+    for job in [&first, &second] {
+        let dir = athena_data::JobId::parse(job).unwrap().dir();
+        for name in ["verification.json", "outcome.json", "score.json"] {
+            assert!(
+                fx.bare.path_exists(&tip, &format!("{dir}/{name}")).unwrap(),
+                "{dir}/{name} is not on athena/records:\n{text}"
+            );
+        }
+    }
+    // ... and the work branch moved by code commits only: nothing since C0 adds a path under records/.
+    let since = format!("{}..HEAD", fx.c0);
+    let added = fx
+        .git
+        .run([
+            "log",
+            "--diff-filter=A",
+            "--name-only",
+            "--format=",
+            &since,
+            "--",
+            "records",
+        ])
+        .unwrap();
+    assert!(
+        added.trim().is_empty(),
+        "records on the work branch: {added}"
+    );
+    let commits = fx
+        .git
+        .run(["rev-list", "--first-parent", "--count", &since])
+        .unwrap();
+    assert_eq!(commits.trim(), "2", "one code commit per job");
+    let merges = fx
+        .git
+        .run(["rev-list", "--merges", "--count", &since])
+        .unwrap();
+    assert_eq!(merges.trim(), "0", "no step merged anything");
 }
 
 // ---------------------------------------------------------------------------------------------------------

@@ -1736,7 +1736,7 @@ impl Athena {
         let Ok(head) = self.head() else {
             return Ok(0);
         };
-        let records = GitRecords::load(&self.git, &head)?;
+        let records = GitRecords::current(&self.git, &head)?;
         let key_of = |r: &IntrospectionRecord| event_key(r.trigger, &r.job, &r.intervention);
         let not_kill_switch = |r: &IntrospectionRecord| {
             r.status != IntrospectionStatus::Failed
@@ -1836,7 +1836,7 @@ impl Athena {
 
     fn event_of_job(&self, job: &JobId) -> Result<Option<Event>> {
         let head = self.head()?;
-        let records = GitRecords::load(&self.git, &head)?;
+        let records = GitRecords::current(&self.git, &head)?;
         let Some(job_records) = records.jobs.get(job.as_str()) else {
             return Ok(None);
         };
@@ -1897,7 +1897,7 @@ impl Athena {
     }
 
     fn event_of_intervention(&self, id: &RecordId) -> Result<Event> {
-        let records = GitRecords::load(&self.git, &self.head()?)?;
+        let records = GitRecords::current(&self.git, &self.head()?)?;
         let i = records
             .interventions
             .iter()
@@ -1928,8 +1928,15 @@ impl Athena {
     pub fn introspect(&self, event: Event, ui: &dyn Ui) -> Result<IntrospectionRecord> {
         let head = self.head()?;
         let root = self.git.dir().to_path_buf();
-        let known = GitRecords::load(&self.git, &head)?;
-        let past = read_records(&root)?;
+        let known = GitRecords::current(&self.git, &head)?;
+        // The records as files: the records worktree at the branch tip once records live on it (D111), else
+        // the working tree (`fresh_records_worktree` makes none before the cutover, so that path is absent).
+        let records_root = self.fresh_records_worktree();
+        let past = if records_root.is_dir() {
+            read_records(&records_root)?
+        } else {
+            read_records(&root)?
+        };
         let cases = narrow_cases(&past, &event);
         let candidates = match &event.intervention {
             Some(id) => match starts_from_history(&root) {
@@ -3958,7 +3965,7 @@ failures:\n    widget::breaks\n\nPost job cleanup.\n[command]/usr/bin/git versio
         let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         athena.driver = driver(prompts.clone());
         let record = athena.introspect(weak_fit_event(), &crate::Quiet).unwrap();
-        let known = GitRecords::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let known = GitRecords::current(&athena.git, &athena.head().unwrap()).unwrap();
         let stored = known
             .introspections
             .iter()

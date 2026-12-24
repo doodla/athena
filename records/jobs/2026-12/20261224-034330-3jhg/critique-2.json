@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261224-034330-3jhg",
+  "round": 2,
+  "at": "2026-12-24T07:44:28.908132592Z",
+  "invocation_seq": 7,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The drain's 'differs in' text is built from the job's last two stored readings, even when the re-read's reader failed and stored nothing new.",
+      "evidence": "When `p.reader_error` is set, `reread_after_configuration_change` stores no new reading. A job that already had two readings (for example after an `athena correct`) would then have its last two older readings compared, and the reason could say 'differs in: criteria' about a difference that has nothing to do with this re-read. The plan keeps the old text only when the records, the job or two readings are missing. Fix: Add ' (differs in: …)' only when `p.reader_error` is None and `p.reading` is Some. Compare `p.reading` with the stored reading just before it, rather than any two readings.",
+      "location": "Plan step 5 / Decision 6; crates/athena-cli/src/drain.rs:5878-5885",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`readings_by_call` picks its scenario by counting every Reader-role call. An introspection or other extra Reader call during the drain would shift the index.",
+      "evidence": "In run/tests.rs:2796-2799, an introspection runs with `Role::Reader`, and that script excludes it by its system prompt ('You write one introspection') before counting reads. The new helper copies `killing_then_two_studies` (drain.rs:7071), which counts every Reader call. Fix: Count only reader calls whose system prompt is not an introspection prompt, as run/tests.rs:2796-2799 does. Also assert the reader count the plan already lists (four), so a shifted index fails loudly.",
+      "location": "Plan step 7 / Demonstration for criterion 1",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The new two-request drain test does not say which request texts it queues. A study reading whose first deliverable is README.md must still pass the reading checks for those texts.",
+      "evidence": "Calls 1-2 use `rated_scenario_in(\"demo\")` with the deliverables replaced by README.md modify, and `queued_work` re-checks `check_reading_text(latest, &request.text)` (steward.rs:428). Fix: Name the two request texts (for example the FIRST/SECOND constants used elsewhere in tests/drain.rs) and confirm that both readings pass `check_reading_text` before the config change.",
+      "location": "Demonstration for criterion 1",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves both earlier major findings. Finding 1: `read_again_after_misread` (pin.rs:195-202) now drops the Criteria difference and compares only capability and class. That is a subset of today's comparison, so the misread path holds strictly fewer re-reads, and a new run/tests.rs test shows a misread re-read with changed criteria carrying on. Finding 2: the cause-dependent numbers exemption is gone. Criteria starting with `LIMIT_CRITERION_PREFIX` (code_health.rs:540; `apply_fresh_criteria` at 695 already filters on it) are left out inside `scope_differences`, so `dispatch`, `steward::reread_changed_scope` and the drain note share one rule. The minor and nit findings (no 'held' clause in the brief; fixture changes stated) are also addressed. I read the code to check the plan's claims. `same_scope` (reading.rs:126-143) compares deliverables and not criteria. Its only callers are mod.rs:1181, pin.rs:199 and steward.rs:370, and the plan names all three. The config re-read passes the earlier readings as history (pin.rs:226-227), and `earlier_readings_section` (reader.rs:643-666) already lists their criteria, so the reuse instruction goes in the right place. `self.records()` exists on the drain steps (drain.rs:5315). The test helpers the demonstrations rely on all exist: `drain_after_config_change`, `readings_then`, `commit_config`, `rated_scenario_in`, `real_steps` and `work_everything`. The changed fixtures (steward.rs:3421-3458, tests/drain.rs:4447 and 4492, run/tests.rs:2779) are the ones that would flip under the new rule, and 'other' is in athena.toml's class list (line 139). Each new drain test would fail on the base code. The plan names the limit of the approach (an exact criteria match that depends on prose in the brief), and a false hold is safe. I found only minor issues: the drain reason can name stale differences when the re-read's reader errored, and counting reader calls by index in the new helper is fragile if an introspection runs as the Reader role."
+}

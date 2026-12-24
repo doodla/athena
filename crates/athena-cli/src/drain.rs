@@ -350,9 +350,10 @@
 //! - **A configuration change.** A reading stays valid across a change that does not bear on it (for
 //!   example `[parallel] max_concurrency`; see `athena_core::run::GoResult::Reread`). When a relevant change
 //!   makes `athena go` read the job again, drain accepts the new reading if its scope (capability, class
-//!   of work, deliverables) is unchanged and runs it in the same drain. If the scope changed, the item is
-//!   left queued with the reason (outcome `needs accepting`, plus a note); that is not a failure and stops
-//!   nothing.
+//!   of work, acceptance criteria) is unchanged and runs it in the same drain; the reader's guessed
+//!   deliverable list is ignored (D225). If the scope changed, the item is left queued with the reason
+//!   (outcome `needs accepting`, the reason names what differed, plus a note); that is not a failure and
+//!   stops nothing.
 //! - **Interrupted jobs give up their build directories.** At the start of a drain and before each run, drain
 //!   removes `target/` of every job that is dispatched with no closing record, has no process in the registry
 //!   and whose job lock is free ([`athena_core::disk::reclaim_interrupted_targets`]). Work trees, kept
@@ -642,7 +643,8 @@ pub struct Run {
     pub outcome: Option<OutcomeState>,
     pub reason: String,
     pub cost: f64,
-    /// True when the job was read again and the new reading's scope differs from the one it replaces, so it
+    /// True when the job was read again and the new reading's scope (capability, class of work or acceptance
+    /// criteria) differs from the one it replaces, so it
     /// is not run until a person accepts it. The job is still proposed: it is neither retried nor counted as
     /// a failure.
     pub needs_accepting: bool,
@@ -4793,7 +4795,7 @@ pub fn dead_drain_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<O
         return Ok(None);
     }
     athena.state.registry().reap();
-    let records = Records::load(&athena.git, &athena.head()?)?;
+    let records = Records::current(&athena.git, &athena.head()?)?;
     let jobs: Vec<(String, String)> = steward::interrupted_work(&records, &|j| athena.worked_on(j))
         .into_iter()
         .map(|w| (w.job.as_str().to_string(), w.title))
@@ -5313,7 +5315,30 @@ impl<'a> RealSteps<'a> {
     }
 
     fn records(&self) -> anyhow::Result<Records> {
-        Records::load(&self.athena.git, &self.athena.head()?)
+        Records::current(&self.athena.git, &self.athena.head()?)
+    }
+
+    /// " (differs in: criteria)": what differs between the last two stored readings of `job`, by the rule
+    /// that held the re-read (`athena_core::reading::scope_differences`, the function `go` used). Empty when
+    /// the records, the job or two readings are missing, so the reason keeps its older text.
+    fn scope_difference_note(&self, job: &str) -> String {
+        let Ok(records) = self.records() else {
+            return String::new();
+        };
+        let Some(record) = records.jobs.get(job) else {
+            return String::new();
+        };
+        let [.., earlier, latest] = record.readings.as_slice() else {
+            return String::new();
+        };
+        let differences = athena_core::reading::scope_differences(earlier, latest);
+        if differences.is_empty() {
+            return String::new();
+        }
+        format!(
+            " (differs in: {})",
+            athena_core::reading::describe_scope_differences(&differences)
+        )
     }
 
     /// Lands `job` through the lander: with `once`, one look at the checks and no wait.
@@ -5877,7 +5902,8 @@ impl Steps for RealSteps<'_> {
                     )
                 } else {
                     format!(
-                        "the request was read again after a configuration change and the new reading's scope differs from the earlier one{}; the reading needs accepting (`athena go {job}`)",
+                        "the request was read again after a configuration change and the new reading's scope differs from the earlier one{}{}; the reading needs accepting (`athena go {job}`)",
+                        self.scope_difference_note(job),
                         p.reader_error
                             .as_ref()
                             .map_or(String::new(), |e| format!(" ({e})"))

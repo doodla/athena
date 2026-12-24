@@ -7462,3 +7462,232 @@ should replace those estimates with its figures.
   `cargo test -p athena-core --lib revision`, `cargo test -p athena-core --test model_roster`,
   `cargo test -p athena-cli --test budgets`. Not run: the model `claude-fable-5-2`. Not measured: misread rejections
   or revised readings on real records, and the reader's cost on the new model.
+
+## D225 · A reading made again keeps its approval when its capability, class of work and acceptance criteria are the same; the guessed file list is ignored, and a difference is named when the re-read is held
+
+- **Status:** Accepted and built; refuses more in one case (a re-read whose criterion changed but whose file list did
+  not, which the base code accepted) and fewer in another (a re-read whose file list changed alone, which the base
+  code held). Amends D202 in prose only: its sentence "a flag caller whose new reading has the same scope goes on"
+  stands, and what counts as the same scope changes here. Files: `crates/athena-core/src/reading.rs`,
+  `crates/athena-core/src/run/mod.rs`, `crates/athena-core/src/run/pin.rs`, `crates/athena-core/src/steward.rs`,
+  `crates/athena-cli/src/drain.rs`, `crates/athena-context/src/briefs/reader.rs`, `docs/design/job-planning.md` and
+  `CHANGELOG.md`.
+- **Case:** Introspection 20261223-181918-z517 and intervention 20261223-181910-xh9v. After a landing changed
+  `athena.toml`, two approved urgent requests (20261221-162257-84y5 and 20261221-162303-2f9c) were read again. The
+  goal and the criteria were the same and only the guessed file list differed, and the drain passed both over until
+  a person ran `athena go`. The person who asked had already said to build them. Every landing that changes a setting
+  bearing on a reading (D38) could do the same to each request still waiting. Neither job is redone here.
+- **Root cause:** `same_scope` in `crates/athena-core/src/reading.rs` compared the deliverables (path and action)
+  and never the criteria. The file list is the reader's guess and varies between two faithful readings of one
+  request, so a faithful re-read looked like a change and was held, while an unfaithful re-read that kept the same
+  files went on. This settles the introspection's open question: the rule is the comparison, not a blanket hold of
+  every re-read.
+- **Decision:** (1) `scope_differences(old, new)` returns what differs among three things: the capability (a decline
+  has none, so it never matches), the class of work and the acceptance criteria. Criteria compare as a list of kind
+  and text, with runs of whitespace collapsed, in any order. Deliverables, title, summary, probabilities and
+  forecasts are ignored. `same_scope` is true when the list is empty. (2) A criterion that starts with
+  `LIMIT_CRITERION_PREFIX` is left out of both sides: code health writes it and replaces it on every reading of a
+  structural pass (`apply_fresh_criteria`), so a moved number is no change of scope, whether the re-read came from a
+  measure, a configuration change or both. (3) `dispatch` and `steward::reread_changed_scope` use the full
+  comparison, so the config-change path and the list of what the drain works agree. When a flag caller holds a
+  re-read, `dispatch` prints which of "capability", "class of work" and "criteria" differed, and the drain's reason
+  for the held item (outcome `needs accepting`) says "differs in: ..." from the same function over the job's last
+  two stored readings. (4) `read_again_after_misread` compares capability and class of work only, not criteria:
+  the reader was told it misread, and the retry reads with no earlier readings, so its criteria and file list are
+  expected to change. The plan critic still judges the new job and a job is read again once only, so this path holds
+  fewer re-reads than before, never more, and it is a deliberate change from D202's "same scope". (5) The reader
+  brief's "Earlier readings" section asks the reader to keep the criteria of the latest earlier reading word for
+  word unless the request, a reply or the rules and settings now in force call for a change.
+  Exits of `dispatch`'s re-read branch: same scope and flag caller, the new reading is accepted and the job runs
+  (`accepted_reading` is the new number); a flag caller with a difference, `GoResult::Reread`, the job stays proposed
+  and the drain lists it as `needs accepting`; a user caller, `GoResult::Reread` as before; a reader error, no new
+  reading and the old reason; the drain killed after the re-read commit, the next drain applies the new rule to the
+  two stored readings and runs a same-scope one.
+- **Limits:** The reuse instruction is prose, and the model may not follow it; the comparison is the mechanism that
+  holds a reading that drifted. A reader that rewords a criterion, or changes punctuation or case, is held and a
+  person runs `athena go`: a false hold is safe, a false acceptance is not. How often a reader keeps its criteria
+  word for word is not measured. A reader-written criterion that starts with the limit prefix is ignored by the
+  comparison, as `apply_fresh_criteria` already treats it as code health's. The test fixtures whose later reading
+  differed only in its file list now differ in a criterion (`steward.rs`, `tests/drain.rs`) or in the class of work
+  (`run/tests.rs`), with the same assertions; those tests guard the hold path, which still exists. No interactive
+  `athena go`, reader error or decline carries an approval over. Which settings invalidate a reading (D38) is
+  unchanged.
+- **Alternatives:** A new record or job field for the carried approval: rejected, the accepted reading number
+  already follows the acceptance and a record needs an allow-list entry. Comparing capability and class only
+  everywhere: rejected, a changed criterion must be held. Comparing the deliverable paths but not their actions:
+  rejected, the path is the guess. A fuzzy or model-based comparison of criteria: rejected, a gate that varies
+  between runs. Editing the reader prompt: rejected, it has 13 tokens of headroom and prompts are outside this job.
+  Comparing criteria in the misread path as well: rejected, it would hold nearly every corrected misread.
+- **Reversal cost:** Restore the deliverable comparison in `same_scope`, the single-argument `dispatch` check, the
+  drain reason and the brief paragraph, and drop this entry. Expected share of past accepted readings newly refused
+  by the reading rules: 0%, the rule compares two stored readings and refuses none.
+- **Provenance:** Introspection 20261223-181918-z517 (prevention: carry the approval over when the goal, criteria and
+  deliverables match, hold and say what changed otherwise) and intervention 20261223-181910-xh9v; proposal
+  20261224-010045-rarm. Read: `reading.rs`, `run/mod.rs`, `run/pin.rs`, `steward.rs`, `drain.rs`,
+  `tests/drain.rs`, `briefs/reader.rs`, `code_health.rs` and `docs/decisions.md` (D38, D202). Ran:
+  `cargo test -p athena-cli --test drain`, `cargo test -p athena-core --lib` on the changed tests and
+  `cargo test -p athena-context --lib reader_brief`. Not measured: how often the reader keeps its criteria on a real
+  re-read.
+
+## D226 · The error review links a repeated cause to the job that fixed it, counts only the jobs that ran after that fix, and files nothing for a fixed cause with no later job
+
+- **Status:** Accepted and built; files fewer root-cause requests (a fixed cause that a late write-up of an old job
+  used to reopen) and reports a real recurrence as "the fix did not work". Files:
+  `crates/athena-core/src/hestia.rs`, `crates/athena-core/src/scope_guard.rs`, `crates/athena-core/src/status.rs`,
+  `crates/athena-core/src/learning.rs`, `crates/athena-cli/src/display.rs`,
+  `crates/athena-core/tests/refusal_corpus.rs`, `docs/design/hestia.md` and `CHANGELOG.md`.
+- **Case:** Request 20261221-021242-9tde. Five introspections of one cause (about five jobs) had no landed citing
+  request: 20261110-124254-zegf and 20261110-151108-70nx were rejected, 20261110-163344-3gaa ("try again on" the
+  second) was rejected, and the fix landed as retry job 20261219-220502-jmrc ("try again on" 3gaa) on 20 December.
+  The citing request 20261110-174034-7xwj was then closed as "superseded: the work it asks for landed as job
+  20261219-220502-jmrc". Two of the five introspections, 20261214-205158-hn30 and 20261215-184528-xh9x, were written
+  on 14 and 15 December about early-November jobs (20261108-083542-0bkk and 20261109-095039-c6ce). The review found
+  no landed citing request and filed the cause again at 02:12 on 21 December. The user asked why something that was
+  fixed is pointed to again. Job 20261221-162303-2f9c, the first attempt at this change, was rejected: its fix link
+  followed only a landed citing request, compared the time an introspection was written, and one cited id made a
+  request the fix of the whole cause.
+- **Root cause:** `addressing_request` in `crates/athena-core/src/hestia.rs` took any landed request whose text held
+  one id of the cause as the cause's remedy, and compared its landing with the time of the newest introspection. Fixes
+  land through "try again on" retries and the scope guard's superseded close as often as through the citing request,
+  so the link was missing; an introspection's time is when the failure was written up, not when the job ran; and one
+  cited id said nothing about which cause the request was filed for.
+- **Decision:** (1) A request is filed for a cause when it cites at least one of the cause's introspection ids and they
+  are a strict majority of all introspection ids it cites. (2) The fix of a cause is the latest landed job reached from
+  such a request: the request, the jobs that retry it or retry those (`reading::retried_job`), or the job its
+  superseded close names (`scope_guard::SUPERSEDED_PREFIX`; `superseded_why` writes the text and `superseded_job` reads
+  it back, so writer and reader share one format). The landing time is that job's own outcome time; a later landing
+  replaces an earlier one. (3) A sighting counts against the fix only if the job it describes ran after the landing:
+  the job record's dispatch time, else the time in its id, else the introspection's own time. (4) `REPEAT_JOBS` and
+  `is_open` use the distinct jobs of those sightings once a fix exists. (5) The review, run on a recorded
+  introspection of a cause with a fix, queues nothing when fewer than two such jobs show it and prints one `hestia`
+  line naming the fixing job. With two or more, it queues one high request that says the fix did not work, names the
+  fixing job and cites only the later introspections; `athena status` prints the same wording and the fixing job.
+  (6) A request a person closed still blocks filing, now until a sighting after the close; the scope guard's superseded
+  close is not a person's close. The gate review keeps its old walk (`Scope::Gate`).
+  Exits of the changed review: a recorded introspection that is not a case, or whose cause is not yet in two jobs,
+  does nothing as before; a fixed cause with fewer than two jobs after the fix prints the line and writes nothing, and
+  `athena status` does not list it; a fixed cause with a recurrence and an open or person-closed request does nothing;
+  a fixed cause with a recurrence and no request queues one request; records that cannot be read, or a request text the
+  boundary refuses, print "the error review could not run" and write nothing, and the next review or the backfill
+  reaches the same plan. The backfill skips a fixed cause with the reason "request <fix> has landed; it fixed the cause
+  and no job that ran after it shows it".
+- **Limits:** The check reads the records; Hestia does not build or run tests on the current code. The citing rule is a
+  heuristic: a request for one cause that cites more ids of another is not read as that cause's fix. An open retry job
+  is not an open request (its text cites no id), so a filing is still possible while it runs. A job that ran across the
+  landing counts as before it, which files less. The tests rebuild the 21 December shape from the recorded ids and
+  outcome times, with request texts written for the test. One existing assertion changed by design: after a
+  landing, one newer write-up of an older job no longer reopens the cause (`a_landed_request_stops_addressing_a_cause_that_recurs_after_the_landing`
+  now needs two jobs that ran after it). No stage speed-up is claimed: the effect is fewer filed jobs.
+- **Alternatives:** Requiring at least two jobs of the cause among the request's cited ids: rejected, it drops a person's
+  one-id request, which is a real fix. Treating any request that holds one id as the fix (the old rule): rejected, it is
+  the reported fault. Reading the superseded close as a person's close in the cause walk: rejected, it hid the job the
+  close names. Editing `closed_by_person` for every caller: rejected, the gate review has no fix link. Copying the walk
+  into a second function: rejected, two loops drift. A new record for the link: rejected, the links are in the records
+  already and a new record needs schema work. Running a build and the tests in the review: out of scope.
+- **Reversal cost:** Restore the landed-request branch for the cause walk, drop `fixed_by` and `after_fix` and the
+  recurrence text, and drop this entry. Expected share of past accepted readings newly refused by the reading rules: 0%
+  (a new accepted case in `tests/refusal_corpus.rs` holds the new request lines).
+- **Provenance:** Sri's request of 21 December ("build all five") and the question in the request that retried
+  20261221-021242-9tde: if something was fixed, why is it getting pointed to again. Records read: requests and outcomes of
+  20261110-124254-zegf, 20261110-151108-70nx, 20261110-163344-3gaa, 20261110-174034-7xwj, 20261219-220502-jmrc and
+  20261221-021242-9tde, and the verifier's findings on 20261221-162303-2f9c. Each rule was checked against the recorded
+  case: the citing rule against the shape of 20261221-021229-yfvy (one id of this cause among three of another), the
+  retry line against 20261110-163344-3gaa and 20261219-220502-jmrc, the superseded close against 20261110-174034-7xwj,
+  the job-date boundary against 20261214-205158-hn30 and 20261215-184528-xh9x, the pre-filing check against
+  20261221-021242-9tde, and a person's close against the existing close tests. Ran: `cargo test -p athena-core --lib hestia`,
+  `cargo test -p athena-core --lib scope_guard`, `cargo test -p athena-core --test refusal_corpus` and
+  `cargo test -p athena-cli display`. Not measured: how many filings the rule avoids in future.
+
+## D227 · After the cutover every job record and intervention is written to `athena/records`, readers read the branch, and a landing commit holds code only, so a landing no longer resets records
+
+- **Status:** Accepted and built (job 7 and step 7b of `docs/design/records-history.md`, now finished); expected to
+  bring carried-state interventions to 0 a week. Follows D111 and the cutover it describes; no earlier entry is edited.
+  Files: `crates/athena-git/src/records_branch.rs`, `crates/athena-core/src/commits.rs`, `store.rs`,
+  `run/close.rs`, `run/mod.rs`, `manage.rs`, `gh/landing.rs`, `pr_check.rs`, the reader files that call
+  `Records::current`, `crates/athena-gate/src/records.rs`, `invariant.rs`, `crates/athena-data/src/records.rs`,
+  `docs/design/records-history.md`, `docs/records.md`, `docs/system-facts.md` and `CHANGELOG.md`.
+- **Case:** Job records were committed on the same branch as code. Each landing rebuilt that branch onto main and
+  the person running Athena merged the records back by hand: 35 times in the week to 21 December, each logged as a
+  carried-state intervention. A merge left half-done by one such reset made a push fail. The move to a branch of
+  their own was designed in November (D111), paused for speed, and five more designs followed without being built.
+  The first filing of this request was closed as deemed impossible before any work ran: three readings were refused
+  by the same reading rule and the queue counted them as impossible.
+- **Root cause:** The records writer (`Committer::commit_records_in`) committed records on the work branch even after
+  the cutover had made `athena/records` the home of every other record, so each landing still had records to carry.
+  The fix is at that seam, not an automation of the hand merge after each reset.
+- **Decision:** (1) After C0 (`[history] cutover_job` in the head's `athena.toml`, and a local `athena/records`),
+  `commit_records_in` / `commit_records_held` write to the branch through the existing `RecordsWriter`, with a new
+  `append_computed`: the files are computed from the tip on every attempt, the gate judges them first (on a commit
+  made only for the check, whose tree is the work head plus the branch's records), a lost push is recomputed and
+  retried up to the existing attempt bound, and a local branch left ahead or behind the remote is reset to it first.
+  The first write also copies every `records/` file the work branch holds and the branch lacks (a differing path is
+  refused and nothing is written). `RecordsWorktree::ensure_at` keeps the records worktree at the tip: it is built
+  beside the final path and moved into place, so a half-made copy is never read. (2) Readers: `Records::current`
+  (tip plus work-branch leftovers) replaces `Records::load` at every reader of the current state, and
+  `store::current_record_set` replaces `RecordSet::load` in `check_working`, `check_history` and the steward
+  workspace. `Records::load` and `RecordSet::load` keep their meaning for the checks that judge one named commit's
+  tree (`history.rs`, `reconcile.rs`). A source scan test (`records_seam_no_reader_still_loads_the_work_tree_by_hand`)
+  fails on a reader that still loads the tree. Readers that need a directory call
+  `Athena::fresh_records_worktree` first (status, hestia, `land`, introspection, proposals, `score-jev`).
+  (3) Landing order after C0: the closing records, then a code-only commit gated by them, then `advance`, then the
+  score and outcome together on the branch, so a refused or interrupted landing never leaves a `landed` outcome
+  without its code. Every exit writes through the same seam: landed, stale, failed (the gate refused), blocked (local
+  edits, or the branch moved three times, which the old flow ended with an error). The retry of a blocked landing
+  builds the code commit, advances, then writes `outcome-landed.json`. (4) The gate (`invariant.rs`): a code-only
+  commit after C0 is a job landing when exactly one job on the branch has a passing verification of its content and
+  passes every landing proof (reading before work, verifier ran and reconciles, the job's models), with no outcome,
+  `blocked`, or `landed`; it is a declared intervention when an intervention record names its tree as
+  `staged_tree`. No message is read. Two eligible jobs give `AmbiguousJobs`; no branch gives `RecordsBranchMissing`.
+  A records-only commit that adds a landed outcome is accepted when the head already holds the content the job
+  verified. (5) `Intervention.staged_tree` (optional, absent in old records) is the tree `git write-tree` gives for
+  the index before the record is written; `intervene` bails when the hand commit's tree differs. (6) `athena land`
+  finds the landed commit by content (`landed_commit_by_content`), walking from the point `head` shares with the
+  job's base, so no commit is skipped however busy the branch was. (7) The dispatch commit's base is the work head
+  (no records commit exists on the work branch), so the producer's snapshot still has code.
+- **Files outside the brief's list, with reasons (criterion 7 allows a recorded reason):**
+  `crates/athena-gate/src/invariant.rs` is the one place that decides whether a commit lands a job; the in-process
+  gate, hooks, `athena check --history` and `land::classify_commit` all call it, so a code-only landing can be
+  recognised nowhere else. `crates/athena-data/src/records.rs` holds the new optional `Intervention.staged_tree`
+  (the struct refuses unknown fields, so old files still parse because the field defaults).
+  `crates/athena-core/src/run/pin.rs` (the one-time re-read after a misread loads the job's records, which are
+  on the branch) and `crates/athena-core/src/labeled.rs` (`score-jev` reads the worktree) changed only to read the
+  current records. `crates/athena-core/tests/context_compression.rs`, `crates/athena-cli/src/display.rs` and
+  `crates/athena-gate/src/landing_tests.rs` gained `staged_tree: None` in struct literals and nothing else.
+  `crates/athena-core/src/run/tests.rs` and `crates/athena-core/src/gh/tests.rs` are the test modules of the listed
+  `run/mod.rs` and `gh/landing.rs`; they hold the records-mode misread re-read test and the content-lookup tests.
+- **Limits:** (a) A job interrupted after its records are written and before the landing is advanced stays
+  dispatched, and there is no resume path that writes its missing outcome. Its retry ("try again on <job>") is a
+  second job with the same content; the gate treats the retried job as superseded by it (`retry_target` in
+  `invariant.rs`, the same form as `retry_reference` and held equal by
+  `the_gates_retry_target_agrees_with_retry_reference`), so the retry's landing is attributed to the retry. Two
+  jobs with the same content and no retry link give `AmbiguousJobs`, and `athena close` on one settles it. This
+  rule has no end-to-end test: only the parser is tested. (b) The gate reads the newest three month directories of `records/jobs` and
+  `records/interventions` on the branch; a job verified earlier is refused, with the cause named. (c) The CI job
+  `pr-head` fetches no `athena/records`, so it reports `RecordsBranchMissing` for a code-only commit; the workflow is
+  out of scope, and the follow-up proposal is to fetch the branch in that job. (d) Each record write now pushes to
+  `origin`, so a write fails when the remote is unreachable; the remote is the source of truth and a local-only
+  write would be reset by the next one. (e) `xtask walltime` still defaults its root to the repository; point
+  `--root` at `<state>/records-worktree`. (f) The tests run on a local bare remote; no real records branch was reached.
+- **Alternatives:** Automating the hand merge after each reset: rejected, it keeps the records on the branch that is
+  reset. Making `Records::load` itself read the tip: rejected, the gate's judges of a named commit need the tree.
+  Always reading through the worktree: rejected, a landing already holding the repository lock would have to refresh
+  it. A message line `Intervention: <id>` to bind a hand commit: rejected, messages are never read for attribution
+  (`invariant.rs`). Writing the landed outcome before the code commit: rejected, a refusal at `advance` would leave a
+  `landed` outcome with no code and records are append-only. A newest-job-wins rule for two jobs with equal content:
+  rejected as a heuristic. Splitting this into two jobs: rejected, writing without the readers moved would hide new
+  records from every role.
+- **Reversal cost:** Restore `commit_records_held`'s work-branch loop and the combined landing commit, point the
+  readers back at `Records::load`, and copy the branch's `records/` files back to main as one commit. Records written
+  since live only on the branch until then (D111, section 11).
+- **Provenance:** Sri on 21 December: "build all five", read as: build the records move in full now, not another
+  design. Sri on 18 December: "keep at it. No arbitrary job failures. If something fails, keep at it till it works,
+  or is deemed impossible." The design followed is `docs/design/records-history.md` (job 7 and step 7b). Records
+  read: the December count of carried-state interventions given in the request. Ran: `cargo test -p athena-git`,
+  `cargo test -p athena-gate`, `cargo test -p athena-core`, `cargo test -p athena-cli --test cutover_fixture`,
+  `--test lifecycle`, `--test drain` and `--test trailer_stop`.
+- **Outcome check:** The records measure is the count of intervention records of category `carried-state`
+  (`InterventionCategory::CarriedState`) dated after this job lands, read from real records on `athena/records`.
+  Expected range: 0 per week, against the baseline of 35 in the week to 21 December that the request reports (an
+  independent source: the request, not this job's tests). This is checked by a later review of real records, not by
+  the fixture tests, which show only that no record is on the work branch and that every record is at the tip of the
+  branch; no loop code computes the measure yet.

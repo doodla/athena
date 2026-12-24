@@ -115,7 +115,7 @@ pub fn refuse_detached(git: &Git, expected: &Dispatched) -> Result<()> {
 /// (a HEAD detached on an older commit) falls back to the first local branch, in name order, whose tip
 /// holds a job record with a dispatch branch. The result is `Unknown` when no record names one.
 pub fn dispatched_from(git: &Git, head: &str, id: &JobId) -> Result<Dispatched> {
-    let records = Records::load(git, head)?;
+    let records = Records::current(git, head)?;
     if let Some(job) = records.jobs.get(id.as_str()).and_then(|j| j.job.as_ref()) {
         return Ok(Dispatched::from_record(job.dispatch_branch.as_deref()));
     }

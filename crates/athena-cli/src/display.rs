@@ -1216,22 +1216,38 @@ fn repeated_causes_section(causes: &[athena_core::hestia::RepeatedCause]) -> Str
             Some(r) => format!("request {} ({})", r.job, r.state),
             None => "no request yet".to_string(),
         };
-        let _ = writeln!(
-            out,
-            "{label:<11} {} time(s) in {} jobs · {} · {request}",
-            c.count(),
-            c.jobs.len(),
-            c.cause
-        );
+        match c.fixed_by.as_deref().filter(|_| c.fix_did_not_work()) {
+            Some(fix) => {
+                let _ = writeln!(
+                    out,
+                    "{label:<11} the fix did not work: job {fix} landed; {} time(s) in {} jobs after it · {} · {request}",
+                    c.after_fix.len(),
+                    c.jobs_after_fix(),
+                    c.cause
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "{label:<11} {} time(s) in {} jobs · {} · {request}",
+                    c.count(),
+                    c.jobs.len(),
+                    c.cause
+                );
+            }
+        }
         if let Some(class) = &c.class {
             let _ = writeln!(out, "{:<11}   class: {class}", "");
         }
-        let _ = writeln!(
-            out,
-            "{:<11}   introspections: {}",
-            "",
-            c.introspections.join(", ")
-        );
+        let shown: Vec<&str> = if c.fix_did_not_work() {
+            c.after_fix
+                .iter()
+                .map(|s| s.introspection.as_str())
+                .collect()
+        } else {
+            c.introspections.iter().map(String::as_str).collect()
+        };
+        let _ = writeln!(out, "{:<11}   introspections: {}", "", shown.join(", "));
     }
     out
 }
@@ -2651,6 +2667,8 @@ mod tests {
             introspections: vec!["20261027-090010-1abc".into(), "20261027-090020-1abc".into()],
             jobs: vec!["20261027-080000-aaaa".into(), "20261027-080100-bbbb".into()],
             request,
+            fixed_by: None,
+            after_fix: Vec::new(),
         };
         let text = repeated_causes_section(&[
             cause(Some(AddressingRequest {
@@ -2684,6 +2702,64 @@ mod tests {
     }
 
     #[test]
+    fn a_recurrence_names_the_fixing_job_and_says_the_fix_did_not_work() {
+        use athena_core::hestia::{RepeatedCause, Sighting};
+        let sighting = |n: u32, job: &str| Sighting {
+            introspection: format!("20261221-0900{n:02}-1abc"),
+            job: job.into(),
+        };
+        let cause = RepeatedCause {
+            key: "class:20261027-090001-1abc".into(),
+            class: None,
+            cause: "The reading stage does not load the earlier verdict.".into(),
+            introspections: vec![
+                "20261027-090010-1abc".into(),
+                "20261027-090020-1abc".into(),
+                "20261221-090010-1abc".into(),
+                "20261221-090020-1abc".into(),
+            ],
+            jobs: vec![
+                "20261027-080000-aaaa".into(),
+                "20261027-080100-bbbb".into(),
+                "20261220-080000-cccc".into(),
+                "20261221-080000-dddd".into(),
+            ],
+            request: None,
+            fixed_by: Some("20261219-220502-jmrc".into()),
+            after_fix: vec![
+                sighting(10, "20261220-080000-cccc"),
+                sighting(20, "20261221-080000-dddd"),
+            ],
+        };
+        let text = repeated_causes_section(std::slice::from_ref(&cause));
+        assert!(
+            text.contains(
+                "the fix did not work: job 20261219-220502-jmrc landed; 2 time(s) in 2 jobs after it"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("no request yet"), "{text}");
+        // Only the sightings after the fix are listed, not the ones the fix was meant to cure.
+        assert!(
+            text.contains("introspections: 20261221-090010-1abc, 20261221-090020-1abc"),
+            "{text}"
+        );
+        assert!(!text.contains("20261027-090010-1abc"), "{text}");
+
+        // With one later job the fix is not shown as failed: the old line is printed.
+        let once = RepeatedCause {
+            after_fix: vec![sighting(10, "20261220-080000-cccc")],
+            ..cause
+        };
+        let text = repeated_causes_section(&[once]);
+        assert!(!text.contains("the fix did not work"), "{text}");
+        assert!(
+            text.starts_with("repeated    4 time(s) in 4 jobs"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn dormant_causes_are_listed_apart_with_their_stage() {
         use athena_core::hestia::{DormantCause, RepeatedCause, Stage};
         let dormant = DormantCause {
@@ -2695,6 +2771,8 @@ mod tests {
                 introspections: vec!["20261027-090010-1abc".into(), "20261027-090020-1abc".into()],
                 jobs: vec!["20261027-080000-aaaa".into(), "20261027-080100-bbbb".into()],
                 request: None,
+                fixed_by: None,
+                after_fix: Vec::new(),
             },
         };
         let text = dormant_causes_section(&[dormant]);
@@ -3349,6 +3427,7 @@ mod context_status_tests {
             job: Some(job_id(job)),
             source: InterventionSource::User,
             with_staged_changes: false,
+            staged_tree: None,
         })
     }
 

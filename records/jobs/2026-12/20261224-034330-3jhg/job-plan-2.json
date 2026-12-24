@@ -1,0 +1,439 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261224-034330-3jhg",
+  "round": 2,
+  "at": "2026-12-24T07:43:19.983862243Z",
+  "invocation_seq": 6,
+  "approach": "Fix the one comparison every re-read path shares. In crates/athena-core/src/reading.rs, replace `same_scope` (lines 126-143: capability, class and deliverable path+action, no criteria) with `scope_differences(old, new) -> Vec<ScopeDifference>` over capability, class of work and acceptance criteria. Criteria compare as a sorted list of (kind, whitespace-normalised text), and criteria whose text starts with `code_health::LIMIT_CRITERION_PREFIX` (code_health.rs:540) are left out of both sides. Code health writes those and `apply_fresh_criteria` (code_health.rs:693-701) replaces them on every fresh measure, so a moved number is not a change of scope. This one rule replaces round 1's cause-dependent `numbers_changed` exemption (finding 2). Deliverables, title, summary, probabilities and forecasts are ignored. `same_scope` becomes `scope_differences(..).is_empty()`, and a decline never matches. Three callers keep their shape. `dispatch` (run/mod.rs:1177-1183) and `steward::reread_changed_scope` (steward.rs:362-372, which decides whether `queued_work` lists a re-read) use the full comparison. `read_again_after_misread` (pin.rs:195-202) drops the Criteria difference and compares capability and class only (finding 1): the reader was told it misread, so its criteria and file list are expected to change, the one-reread limit and the plan critic still guard the new job, and the path holds strictly less than it does today. A flag caller that holds a re-read prints a line naming what differed. The drain reason (drain.rs:5879-5884) names it from the job's last two stored readings with the same function, so it cannot disagree with `dispatch`. The reader brief's '# Earlier readings' section gains an instruction to keep the earlier criteria word for word unless the request, a reply or the rules now in force call for a change. It carries no clause about holds (finding 3). New tests: a unit test, a brief test, a steward test, a misread-path test and two real-drain tests. The existing tests whose fixtures only differed in deliverables are changed to differ in a criterion or class, and the changelog and D225 say so (finding 4). No new record type, config key or file; athena.toml and defaults.toml are untouched.",
+  "decisions": [
+    {
+      "choice": "Replace `same_scope` in place with `scope_differences` (capability, class of work, criteria) plus a thin `same_scope`, ignoring deliverables entirely.",
+      "reason": "Root cause: the rule compares the guessed file list (reading.rs:130-142) and never criteria, so a faithful re-read is held and an unfaithful one with the same files goes on. Callers: run/mod.rs:1181, run/pin.rs:199, steward.rs:370. The first and third share the full comparison, so the config-change path and the queue-listing path always agree. `ScopeDifference::name()` gives 'capability', 'class of work', 'criteria', so a hold can say what changed. `dispatch` already writes accepted_reading for the new reading (tests/drain.rs:4440-4443 asserts Some(2)), so approval follows once the comparison passes.",
+      "rejected": [
+        {
+          "option": "A new approval-carry-over record or job field",
+          "why": "Needs a new record type and allow-list entry; acceptance already follows the accepted new reading."
+        },
+        {
+          "option": "Compare capability and class only everywhere",
+          "why": "The request requires a changed criterion to be held (criterion 2)."
+        },
+        {
+          "option": "Fuzzy or model-based criteria comparison",
+          "why": "A nondeterministic gate. A false hold is safe (a person runs `athena go`) and the brief instruction makes exact matches common."
+        }
+      ]
+    },
+    {
+      "choice": "Compare criteria as a sorted list of (kind, text with whitespace runs collapsed and trimmed); compare nothing about deliverables.",
+      "reason": "The deliverable list is a guess that varies between readings. Kind is kept because it changes how the criterion is judged (CriterionKind, records.rs:64-69). Exact text is the safe side: a case change can change meaning.",
+      "rejected": [
+        {
+          "option": "Compare deliverable paths but not actions",
+          "why": "The path is the guess; that keeps the original fault."
+        },
+        {
+          "option": "Case-insensitive comparison",
+          "why": "A case change can change a criterion's meaning."
+        }
+      ]
+    },
+    {
+      "choice": "Leave out of the criteria comparison every criterion whose text starts with `LIMIT_CRITERION_PREFIX`, in `scope_differences` itself, and delete the `numbers_changed && !config_changed` exemption from `dispatch`. (Answers finding 2.)",
+      "reason": "code_health.rs:538-540 defines the prefix as marking each criterion 'code health wrote, so a fresh measure may replace it', and `apply_fresh_criteria` (code_health.rs:693-701) removes and re-adds those criteria on every reading made from a structural-pass request (reading.rs:819). The keying is therefore on the criterion, not on why the re-read happened, so one rule covers: (a) a structural pass whose file grew in the same period as a config change (accepted, as today, since deliverables are unchanged); (b) `reread_changed_scope`, which has no cause to look at; (c) the drain note, which compares the same stored readings and cannot over-report. The test structural_pass_remeasure_dispatch_rereads_a_stale_reading_and_briefs_every_role_with_fresh_text (run/tests.rs:3655-3713) keeps passing: its two readings differ only in prefixed criteria, because base_script's reader always returns CRITERION (run/tests.rs:247) and `apply_fresh_criteria` prepends the fresh ones.",
+      "rejected": [
+        {
+          "option": "Exempt criteria only when `numbers_changed && !config_changed` in `dispatch`",
+          "why": "Round 1's design. A mixed config-plus-numbers re-read is held although the base code accepts it, and the steward and drain note are left inconsistent."
+        },
+        {
+          "option": "Strip digits from all criteria text",
+          "why": "Would treat 'five tests pass' and 'six tests pass' as the same criterion."
+        }
+      ]
+    },
+    {
+      "choice": "In `read_again_after_misread` (pin.rs:195-202), compare capability and class of work only: take `scope_differences` and drop `ScopeDifference::Criteria`. Hold only when one of those two differs. State this in D225 as a deliberate change from 'capability, class and deliverables' (D202's prose). (Answers finding 1.)",
+      "reason": "The retry reads a new job with no history (`retry` calls `ask`, reading.rs:1424-1428), so the reuse instruction never reaches that reader, and the critic has just said the old reading misread the request, so its new criteria and file list will usually differ. Comparing criteria there would hold nearly every corrected misread and add hand-run `athena go`s, which the request opposes. The new job still runs the plan critic, and `earlier_misread` (pin.rs:154-157, reading.rs:1941) allows only one re-read. Because capability and class are a subset of what the path compared before, it never holds a re-read that goes on today. A new test in run/tests.rs shows a re-read with changed criteria and a changed deliverable carries on under Flag; the existing test at run/tests.rs:2779 changes its 'scope changed' variant from a changed path to a changed class.",
+      "rejected": [
+        {
+          "option": "Compare criteria in the misread path too",
+          "why": "Holds nearly every corrected misread; the plan critic already checks the new reading."
+        },
+        {
+          "option": "Keep the deliverable comparison in the misread path",
+          "why": "The guessed file list would still hold misread re-reads, which is the original fault."
+        }
+      ]
+    },
+    {
+      "choice": "Add the reuse instruction to `earlier_readings_section` (crates/athena-context/src/briefs/reader.rs:643-666), printed only when `inputs.history` is non-empty: keep the criteria of the latest earlier reading word for word (same kind, same text) unless the request, a reply above, or the rules and settings now in force call for a different criterion. No sentence about holds. (Answers finding 3.)",
+      "reason": "Criteria are model-written, so the comparison alone would hold most re-reads. The section is built from `history`: config re-read passes it with no replies (pin.rs:226-227) and `correct` passes it with replies. The reader prompt set is 1987 of 2000 tokens (docs/system-facts.md), so prompt files stay unchanged. Briefs sit outside the fixed sets. The exception for 'rules and settings now in force' keeps D38 meaningful: a re-read exists because the configuration changed, so the reader may change criteria for that reason.",
+      "rejected": [
+        {
+          "option": "Edit crates/athena-context/prompts/reader.md",
+          "why": "13 tokens of headroom; prompt files are out of scope."
+        },
+        {
+          "option": "Copy the earlier criteria into the new reading in code",
+          "why": "Hides a real change by overriding the reader."
+        },
+        {
+          "option": "Tell the reader that differing criteria are held for a person",
+          "why": "Pushes it to copy criteria even when the new configuration needs different ones; weakens D38."
+        }
+      ]
+    },
+    {
+      "choice": "Name the difference in two places and add no record: a progress line from `dispatch` and `read_again_after_misread` when a flag caller holds a re-read, and the drain's Run reason (drain.rs:5879-5884) built from `scope_differences` on the job's last two stored readings, keeping 'scope differs from the earlier one' and 'needs accepting' and inserting ' (differs in: criteria)'.",
+      "reason": "Meets 'record what changed' without a new schema. The existing test asserts 'needs accepting' and 'scope differs' (tests/drain.rs:4473). The drain reads the same two readings `dispatch` compared (the re-read commit stores the new one before `go` returns), through the same function, so there is no over-report. If the records or readings are missing, the old text stays.",
+      "rejected": [
+        {
+          "option": "A `differences` field on `Proposal`",
+          "why": "Touches every Proposal constructor for a display string."
+        },
+        {
+          "option": "A new hold record",
+          "why": "A new record type is out of scope; the held state is readable from the job (Proposed, two readings)."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed flows: `dispatch` re-read branch (run/mod.rs:1165-1207) and `read_again_after_misread` (run/pin.rs:161-205).",
+      "reason": "- dispatch, success (reader gave a reading, `scope_differences` empty, Flag): line at mod.rs:1185, `tip_after_rebuild` (1188), recurse with the new reading (1199); the job goes Proposed to Dispatched and accepted_reading is the new n; the drain reads Finished (drain.rs:5859).\n- dispatch, hold (Flag, differences non-empty): new line naming them, `GoResult::Reread` (1183); the job stays Proposed with two readings; drain.rs:5867-5889 sets needs_accepting with the named reason; `queued_work` skips it through `reread_changed_scope` (steward.rs:424) with the same comparator until a person runs `athena go`.\n- dispatch, hold (User caller): unchanged `GoResult::Reread`, no new line (the user is shown the reading); main.rs:1172-1192 prints it.\n- dispatch, error (reader failed, `reader_error` set, no reading): not the same; the old reason plus the error text; one reading stored, so `reread_changed_scope` (needs two, steward.rs:363) is false and the next drain reads it again, as today.\n- dispatch, error (`n >= max_readings` bail, pin.rs:221-223; tip rebuild or job lookup failing, mod.rs:1188-1194): unchanged `?` errors; the drain shows an error Run.\n- dispatch, interrupt (drain killed after the re-read commit): a Proposed job with two readings; the next drain applies `reread_changed_scope` with the new rule, so a same-scope re-read is listed read and runs (before, it was held: the case of the two live requests).\n- misread, not eligible or `retry` fails (pin.rs:169-183, 188-194): `Finished(stopped)` unchanged.\n- misread, same capability and class, Flag: line, then `go_with_stages` on the new job (pin.rs:204); the plan critic runs again.\n- misread, capability or class differs, Flag: new line naming it, `GoResult::Reread` (pin.rs:201); the drain's successor text (drain.rs:5869-5877) is unchanged.\n- misread, reader error or User caller: `GoResult::Reread` unchanged.\n- misread, interrupt: the retry job is Proposed with one reading; no listing change.",
+      "rejected": []
+    },
+    {
+      "choice": "Not a reading-refusal or matching rule: add no refusal-corpus case.",
+      "reason": "`scope_differences` compares two stored readings and is not a parser, stem list or `check_reading_text` check. No request-text form changes outcome. The corpus calls `queued_work` only with single-reading jobs (crates/athena-core/tests/refusal_corpus.rs, one call; `readings: vec![reading]`), and `reread_changed_scope` returns false for fewer than two readings (steward.rs:363). I read the corpus call site, not its result, and cite none.",
+      "rejected": [
+        {
+          "option": "Add a corpus case for a two-reading job",
+          "why": "The corpus drives single-reading admission refusals; the new rule is covered by the unit, steward and drain tests."
+        }
+      ]
+    },
+    {
+      "choice": "Change the fixtures of the existing tests whose later reading differed only in deliverables, and say why in a test comment, in the changelog and in D225. (Answers finding 4.)",
+      "reason": "With deliverables ignored, those later readings would be accepted. Affected: steward.rs:3421-3444 (second reading gets a different criterion), tests/drain.rs:4447 and 4492 (the later reading's content criterion text differs, deliverable change kept), run/tests.rs:2779 unrefused variant (class changes from docs to other instead of the path). Their assertions are unchanged, so criterion 7's 'still pass' holds for the assertions while the fixture changed; the plan says so rather than implying an untouched test.",
+      "rejected": [
+        {
+          "option": "Delete those tests",
+          "why": "They guard the hold path, which still exists."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Replace `same_scope` with `ScopeDifference`, `scope_differences` (capability, class, criteria; limit criteria left out; deliverables ignored), a names helper and a thin `same_scope`; rewrite the doc comment; add the unit test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "`dispatch`: use `scope_differences` with no cause-dependent exemption; print a line naming the differences when a Flag caller holds a re-read; update the `GoResult::Reread` doc (lines 99-110).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "purpose": "`read_again_after_misread`: compare capability and class only (drop Criteria), print the line naming the difference when held, update the doc comment (lines 154-157).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Update the docs of `reread_changed_scope` and `queued_work`; make the changed-scope tests differ in a criterion; make the same-scope test differ in the deliverable path; add the structural-pass listing test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Change the unrefused variant of the test at 2779 to a changed class; add the misread-path test (changed criteria and deliverable carry on under Flag); comments give the reasons.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "Build the 'needs accepting' reason (5879-5884) with the differences from the job's last two stored readings; update the module doc (350-355) and the field doc (645).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "Add the `readings_by_call` helper and the two new drain tests; change the later reading's criterion text in the tests at 4447 and 4492, with a comment giving the reason.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "purpose": "`earlier_readings_section`: add the keep-the-criteria-word-for-word instruction after the list, only when history is non-empty.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Add the brief test: with history the instruction and criteria appear and nothing about holds; without history neither does.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "New Unreleased/Changed entry: root cause, fix, misread-path and limit-criteria rules, limits, changed fixtures and why, tests, the live requests and introspection 20261223-181918-z517.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append `## D225 · ...` with Status, Case, Root cause, Decision (with the exit table), Limits, Alternatives, Reversal cost and a Provenance bullet citing introspection 20261223-181918-z517; contains 'Amends D202 in prose only'; no existing entry edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add [[link]] older = \"D202\", newer = \"D225\", status = \"amended\" so the phrase in D225 resolves.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "purpose": "One sentence at line 124 defining 'same scope' (capability, class of work, criteria; deliverable list ignored; misread path compares capability and class).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "1. reading.rs: add `pub enum ScopeDifference { Capability, ClassOfWork, Criteria }` with `name()` ('capability', 'class of work', 'criteria') and `describe_scope_differences(&[ScopeDifference]) -> String`. Add `scope_differences(old, new)`: Capability when old.capability is None or the two differ; ClassOfWork when the classes differ; Criteria when the sorted (kind, whitespace-collapsed text) lists differ after dropping every criterion whose text starts with `crate::code_health::LIMIT_CRITERION_PREFIX`. Redefine `same_scope` as `scope_differences(..).is_empty()` and rewrite its doc comment (deliverables are the reader's guess and are ignored; criteria are compared; limit criteria written by code health are left out; a decline never matches). Add the unit test `same_scope_compares_capability_class_and_criteria_and_ignores_deliverables_and_limit_criteria`, including the mixed case (different config_sha256 and a moved limit number).",
+    "2. run/mod.rs `dispatch` (1174-1184): compute `differences = scope_differences(&reading, new)` with no cause-dependent exemption. `same` is true when `reader_error` is None, a reading exists and `differences` is empty. When `accepted_by == Flag`, a reading exists and `differences` is non-empty, print `reading    the new reading differs from the one it replaces in: <names>; it is left for a person` before `return Ok(GoResult::Reread(..))`. Update the `GoResult::Reread` doc (99-110) to say capability, class of work and criteria, deliverables ignored.",
+    "3. run/pin.rs `read_again_after_misread` (195-203): take `scope_differences(&stopped.reading, new)`, drop `ScopeDifference::Criteria` with a comment giving the reason (the retry reads with no history; the reader was told it misread), and hold only when something is left. Print the same line when a Flag caller holds the reading. Update the doc comment (154-157).",
+    "4. briefs/reader.rs `earlier_readings_section`: after the closing sentence, print one paragraph: keep the acceptance criteria of the latest earlier reading word for word (same kind, same text) unless the request, a reply above, or the rules and settings now in force call for a different criterion. No sentence about holds. briefs.rs: add `reader_brief_earlier_readings_tell_the_reader_to_reuse_the_criteria_verbatim` (with history, then without).",
+    "5. drain.rs `Steps::run` Reread arm (5867-5889): in the no-successor case take `self.records()`, the job's last two readings, and `athena_core::reading::scope_differences`; insert ' (differs in: <names>)' after 'scope differs from the earlier one'. Keep the old text when the records, the job or two readings are missing. Update the module doc (350-355) and the field doc (645).",
+    "6. steward.rs: update the docs of `reread_changed_scope` and `queued_work` (criteria, not deliverables). In the tests at 3421-3444 give the second stored reading a different criterion text, with a comment. Make the test at 3447 use a different deliverable path to show the file list is ignored. Add `a_structural_pass_reread_whose_limit_numbers_moved_under_new_settings_is_listed_read` (two readings, different config hashes, different prefixed criterion text).",
+    "7. tests/drain.rs: add `readings_by_call(Vec<Scenario>) -> Script`; add `a_config_change_reread_with_only_a_different_file_list_runs_both_approved_requests` (queue two requests, read both with AcceptedBy::User, `commit_config(with_job_usd(.., \"51.0\"))`, `drain::drain` with `real_steps`; assert landed 2, no 'needs accepting', accepted_reading Some(2) for each, four reader calls); add `a_reread_with_a_changed_criterion_is_held_and_names_the_criteria` via `drain_after_config_change` and `readings_then`; in the tests at 4447 and 4492 change the later reading's content criterion text and comment that, with deliverables ignored, the criterion difference is what holds the re-read.",
+    "8. run/tests.rs: in the unrefused variant at 2779 replace the path change with `reading[\"class_of_work\"] = json!(\"other\")` and a comment (the misread path compares capability and class); drop the `docs/other.md` commit if nothing else uses it. Add `a_misread_reread_with_changed_criteria_and_deliverables_carries_on_under_flag`: the second reading gets a changed criterion text and a changed deliverable path (`docs/other.md`, committed first), the producer and verifier outputs are rewritten to the new text after the second reader call, and the result is `GoResult::Finished`, with the planner called twice and the new job's reading holding the changed text. Check from the plan's file list that the planner's `files` still pass; if not, change only the criterion.",
+    "9. Docs: job-planning.md sentence at line 124; CHANGELOG.md Unreleased/Changed entry; docs/decisions.md D225 (Status; Case from the introspection; Root cause; Decision with the exit table, the limit-criteria rule and the misread-path rule; Limits: prose-only brief instruction, exact criteria comparison, a reader that rewords is held, not measured on real readings; Alternatives; Reversal cost; Provenance citing introspection 20261223-181918-z517 and intervention 20261223-181910-xh9v; 'Amends D202 in prose only'; the changed fixtures named); decision-links.toml [[link]] D202 -> D225 amended.",
+    "10. Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`, including `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-data --lib decision_links` and `cargo test -p athena-cli --test budgets`. Confirm `git diff -- athena.toml defaults.toml` is empty and that the report says why run_pin_tests.rs and lifecycle.rs are unchanged."
+  ],
+  "risks": [
+    {
+      "risk": "The reader rewords criteria despite the brief instruction, so a faithful re-read is still held.",
+      "mitigation": "A false hold is safe: the request waits with the difference named, as today. The comparison is the mechanism; the instruction is prose only, and D225 says so. How often a reader keeps criteria word for word is not measured."
+    },
+    {
+      "risk": "A reader-written criterion that starts with the limit prefix is ignored by the comparison.",
+      "mitigation": "Only code health writes that prefix, and `apply_fresh_criteria` (code_health.rs:695) already removes every criterion with it on each fresh measure, so the comparison and the replacement agree. The ordinary criteria of a structural pass are still compared."
+    },
+    {
+      "risk": "The misread path now goes on with different deliverables and criteria.",
+      "mitigation": "This is intended: the reading is a draft (D224, `scope_outside`). The new job still runs the plan critic and the verifier, `earlier_misread` allows one re-read only, and the path now holds strictly fewer re-reads than before. D225 records it as a deliberate change from D202's prose."
+    },
+    {
+      "risk": "The class change in the updated run/tests.rs:2779 test may trip a reading check.",
+      "mitigation": "Edit only the class in the unrefused variant of run/tests.rs:2779 (docs to other, a class in athena.toml's [classes] list, line 139); run `cargo test -p athena-core --lib a_reread_the_refusal_checks_reject_or_whose_scope_changed_is_handed_back` before finishing. If the reading rules refuse that class, change the capability's card id instead."
+    },
+    {
+      "risk": "The new misread-path test needs the producer and verifier outputs to match the changed criterion text, or the job fails verification.",
+      "mitigation": "The test script rewrites CRITERION in the producer and verifier outputs after the second reader call (only the retry job runs by then). Fallback if the job cannot land: assert the result is `Finished`, not `Reread`, and the planner ran twice, which is the behaviour under test."
+    },
+    {
+      "risk": "The new two-request drain test picks scenarios by reader-call index and depends on the drain re-reading one job after the other.",
+      "mitigation": "The fixture config has max_concurrency 1 and each job lands its own study, as in `killing_then_two_studies` (drain.rs:7071), so job order does not matter."
+    },
+    {
+      "risk": "run_pin_tests.rs and lifecycle.rs are listed as deliverables but are not edited.",
+      "mitigation": "The producer's report names why those two files are unchanged (nothing in them reaches the comparison); run_pin_tests.rs:1232 shows an unchanged planned file is flagged unless a reason is reported."
+    },
+    {
+      "risk": "A re-read whose criteria differ only in a way the whitespace rule does not cover (for example punctuation) is held.",
+      "mitigation": "Held is the safe side and the case is rare; D225 states it."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "same_scope / scope_differences in dispatch",
+      "dependent": "crates/athena-core/src/run/mod.rs:1177-1183 `dispatch` (config-change and numbers-change re-read, Flag caller) and its drain callers `Steps::run` -> `go_with_stages` (drain.rs:5833-5835), `drain_with`, `run_parallel`, `drain_concurrent`",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain (the two new tests and a_relevant_config_change_rereads_and_drain_accepts_a_reading_of_the_same_scope); cargo test -p athena-core --lib structural_pass_remeasure (limit criteria are left out of the comparison, so the numbers-only re-read at run/tests.rs:3655 is still accepted)",
+      "reason": null
+    },
+    {
+      "name": "same_scope / scope_differences in the misread path",
+      "dependent": "crates/athena-core/src/run/pin.rs:195-204 `read_again_after_misread` (retry job after a misread verdict, Flag caller)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib a_misread_verdict_reads_the_request_again_and_carries_on (run/tests.rs:2508), a_misread_reread_is_not_held_by_the_job_that_stopped (2753), a_reread_the_refusal_checks_reject_or_whose_scope_changed_is_handed_back (2779, class changed), and the new a_misread_reread_with_changed_criteria_and_deliverables_carries_on_under_flag; cargo test -p athena-cli --test job_plan a_misread_job_is_read_again_and_its_linked_job_lands (job_plan.rs:717) and tests/drain.rs:2103 (fake steps, unaffected)",
+      "reason": null
+    },
+    {
+      "name": "which re-reads `queued_work` lists",
+      "dependent": "crates/athena-core/src/steward.rs:362-372 `reread_changed_scope`, used by `queued_work` (steward.rs:424), which feeds drain `queue` (drain.rs:5611-5629), `athena plan` and scope_guard `stages` (scope_guard.rs:1219)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib steward (the three changed-scope tests at steward.rs:3421-3458, the new structural-pass listing test, and a_new_reading_with_a_different_scope_under_the_same_settings_is_listed_read at 3461, which needs no edit because the settings hashes match); cargo test -p athena-cli --test drain a_reread_whose_scope_changed_still_waits_for_a_person_in_every_batch",
+      "reason": null
+    },
+    {
+      "name": "the drain reason text 'the new reading's scope differs from the earlier one'",
+      "dependent": "crates/athena-cli/src/drain.rs:5867-5889 Run reason for `GoResult::Reread` and the outcome 'needs accepting' read by the drain report, notes and `report.queued` assertions (tests/drain.rs:4468-4486)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test drain a_reread_whose_scope_changed_is_left_for_a_person_and_is_not_a_failure (the reason keeps 'scope differs' and 'needs accepting'; display::drain is unchanged) and the new changed-criterion test",
+      "reason": null
+    },
+    {
+      "name": "GoResult::Reread for AcceptedBy::User",
+      "dependent": "crates/athena-cli/src/main.rs:1172-1192 `go_and_report` and `display::follow_up` (a person's `athena go`, AcceptedBy::User)",
+      "kind": "code",
+      "test": null,
+      "reason": "A User caller never accepts a re-read (mod.rs:1182 `accepted_by != AcceptedBy::Flag`), so the new comparison changes nothing a person sees and no new line is printed for User. User-caller tests (run/tests.rs:12434, 12521, 3609) read the first reading or a re-read and never reach the comparison."
+    },
+    {
+      "name": "the limit-criterion prefix and the fresh-criteria replacement",
+      "dependent": "crates/athena-core/src/code_health.rs:540 `LIMIT_CRITERION_PREFIX`, `apply_fresh_criteria` (693-701), `Fresh::stale_for` (669-673) and reading.rs:819",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib apply_fresh_criteria_replaces_only_the_limit_criteria and structural_pass_remeasure",
+      "reason": "Read, not changed. `scope_differences` only reads the constant (reading.rs already imports from `crate::code_health`, line 27). `stale_for` still decides when a structural pass is read again (mod.rs:1162); the comparison only decides whether the new reading is accepted. A reader criterion that starts with the prefix is already treated as code-written by `apply_fresh_criteria`, so ignoring it here is consistent."
+    },
+    {
+      "name": "reader brief '# Earlier readings' section",
+      "dependent": "crates/athena-context/src/briefs/reader.rs:643 `earlier_readings_section`, and every caller of `reader_brief` (reading.rs:713 `read_once`; reading/terms.rs:379; briefs.rs tests)",
+      "kind": "code",
+      "test": "cargo test -p athena-context (the new brief test and the existing earlier-reading tests); cargo test -p athena-cli --test budgets",
+      "reason": "The section prints only when `inputs.history` is non-empty (config re-read, and `correct`); a first read and the misread retry have no history and are unchanged. Briefs are outside the fixed prompt sets, so the reader's 1987-of-2000 budget (docs/system-facts.md; tests/budgets.rs `every_role_set_is_within_its_budget`) is unaffected. The existing earlier-attempt tests (briefs.rs:6143-6199) look up the heading position only."
+    },
+    {
+      "name": "history passed to the reader",
+      "dependent": "crates/athena-core/src/reading.rs:1581-1633 `correct` and run/pin.rs:226-227 (the two builders of `history`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib correct; cargo test -p athena-cli --test lifecycle a_correction_rereads_and_records_an_intervention (lifecycle.rs:1270)",
+      "reason": "The instruction defers to replies ('a reply above ... call for a change'), so a correction can still change criteria; `correct` is a User flow and never goes through the Flag comparison."
+    },
+    {
+      "name": "the queued_work listing rule via reread_changed_scope",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs (one `queued_work` call, single-reading jobs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "`reread_changed_scope` returns false unless a job has two readings (steward.rs:363), and the corpus jobs hold one, so no corpus case reaches the changed comparison. The corpus is still run as part of `cargo test --locked`; I read the call site and cite no result."
+    },
+    {
+      "name": "new entry D225 'Amends D202 in prose only'",
+      "dependent": "docs/decision-links.toml header rule (lines 9-19) and the decision gate that holds a job editing docs/decisions.md for a phrase with no link; D202 (decisions.md:6230-6233) says 'a flag caller whose new reading has the same scope goes on'",
+      "kind": "rule",
+      "test": "cargo test -p athena-data --lib decision_links; Athena's recorded decision gate on the final tree. No [[governs]] table lists a changed file (the only one, D08, names snapshot.rs and run/candidate.rs, which are not touched).",
+      "reason": null
+    },
+    {
+      "name": "the definition of 'same scope'",
+      "dependent": "docs/design/job-planning.md:124 ('A flag caller whose new reading has the same scope plans and runs the new job')",
+      "kind": "rule",
+      "test": null,
+      "reason": "Prose only: gains one sentence defining same scope as capability, class of work and acceptance criteria (limit criteria written by code health excluded), the deliverable list ignored, and the misread path comparing capability and class. No code or check reads the file."
+    },
+    {
+      "name": "older documentation of the re-read rule",
+      "dependent": "CHANGELOG.md:3631 (older entry: 'a changed scope leaves the item queued as needs accepting'); docs/design/structure-pass.md:64 'Pin and reread' row; docs/design/parallel-jobs.md reread rows",
+      "kind": "rule",
+      "test": null,
+      "reason": "Historical records of what earlier changes did; they are not edited, and a held changed scope still ends as 'needs accepting', so they stay true."
+    },
+    {
+      "name": "tests that call `go` and match on `GoResult::Reread`",
+      "dependent": "crates/athena-cli/tests/lifecycle.rs:4096-4102, crates/athena-core/src/run_pin_tests.rs (reading-check tests at 2222 and 2285; Reread matches at 2394 and 2413), tests/job_plan.rs, tests/history_pr_head.rs, tests/trailer_stop.rs, scope_guard.rs:2160, test_support.rs:932",
+      "kind": "code",
+      "test": "cargo test --locked",
+      "reason": "They read a request for the first time or run the refusal checks on one reading, and never reach the re-read comparison; the `Reread(_) => panic!` arms are for a first read. lifecycle.rs and run_pin_tests.rs are listed as deliverables but need no edit, so the producer's report must give that reason (an unchanged planned file is flagged without one: run_pin_tests.rs:1232)."
+    },
+    {
+      "name": "record shapes",
+      "dependent": "records allow-list `[records]` / docs/records.md and every reader of readings, jobs and accepted_reading",
+      "kind": "rule",
+      "test": null,
+      "reason": "No record type, field or file is added or changed; the accepted_reading written on acceptance is the one `dispatch` already writes (tests/drain.rs:4440-4443)."
+    },
+    {
+      "name": "which config keys invalidate a reading (D38)",
+      "dependent": "athena.toml `[parallel] max_concurrency` and the `[landing]` keys that `Config::reading_inputs` leaves out; the config-hash compare at run/mod.rs:1163-1164",
+      "kind": "host_setting",
+      "test": "cargo test -p athena-cli --test drain a_change_to_max_concurrency_alone_does_not_invalidate_a_reading",
+      "reason": "Not changed: the hash compare and `reading_inputs` are untouched. A change to max_concurrency alone still makes no re-read, and the new drain test depends on max_concurrency 1 (tests/common/mod.rs:63-68) for its call order."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New drain test over a real fixture repository with a committed athena.toml change. Queue two requests, read each with `AcceptedBy::User` so each waits Proposed with a stored reading, `commit_config(&fx, &with_job_usd(&test_config(), \"51.0\"))`, then run one `drain::drain(&real_steps(&athena, &lander), work_everything(), &Quiet)`.",
+      "command": "cargo test -p athena-cli --test drain a_config_change_reread_with_only_a_different_file_list_runs_both_approved_requests",
+      "observes": "Four reader calls (two before the change, two after, each after-reading listing different deliverables from its first with identical criteria); report.landed == 2; no job line has outcome 'needs accepting'; each job's `job.accepted_reading == Some(2)` read back from `Records::load(&fx.git, &fx.head())`.",
+      "fails_without": "On the base code `same_scope` compares deliverable path+action (reading.rs:139-142), so both re-reads are handed back: report.landed is 0, both outcomes are 'needs accepting' and accepted_reading stays 1; the landed == 2 assertion fails.",
+      "seam": "Production entry point `drain::drain` over `RealSteps` -> `Athena::go_with_stages(.., AcceptedBy::Flag, ..)` (drain.rs:5833-5835) -> `dispatch` (run/mod.rs:1135) -> config-hash compare (1163-1164) -> `reread_after_configuration_change` -> `scope_differences`. Guards: the job is Proposed with a stored reading, and the changed key is in `Config::reading_inputs` (job usd, as the existing test at tests/drain.rs:4427 does). Fixtures that exist today: `Fixture::new`, `commit_config` (drain.rs:4261), `real_steps` (6181), `work_everything` (6208), `RecordingLander`, `rated_scenario_in` (7742), `default_reading` (common/mod.rs:493). Fake: a scripted reader passed to `fx.athena(script)`. Step 6 adds one helper, `readings_by_call(Vec<Scenario>)`, in the style of `killing_then_two_studies` (drain.rs:7071): reader call n is answered by scenario n (the last one repeats) and every other role by the scenario of the latest reader call. Scenarios: calls 1-2 are `rated_scenario_in(\"demo\")` with `reading[\"deliverables\"]` replaced by the default README.md modify (same criteria, different file list); call 3 is `rated_scenario_in(\"demo\")` and call 4 `rated_scenario_in(\"other\")` so each job lands its own study. The fixture config has max_concurrency 1 (tests/common/mod.rs:63-68), so the two jobs run one after the other. The helper only picks canned model output; the comparison under test is not in it."
+    },
+    {
+      "criterion": 2,
+      "method": "New drain test reusing `drain_after_config_change` (drain.rs:4366) and `readings_then` (4349). First reading is `Scenario::default()`. The later one is `Scenario::default()` with the same README.md deliverable and its content criterion changed to 'README.md ends with a friendly greeting line'. The config change is `with_job_usd(&test_config(), \"51.0\")`.",
+      "command": "cargo test -p athena-cli --test drain a_reread_with_a_changed_criterion_is_held_and_names_the_criteria",
+      "observes": "report.landed == 0; one job line with outcome 'needs accepting' whose reason contains 'scope differs' and 'differs in: criteria'; Records show the job Proposed with two readings and `job` None (not dispatched); `report.queued` is empty; a note says 'is left queued' and 'athena go'.",
+      "fails_without": "On the base code criteria are not compared and the deliverables are identical, so the re-read is accepted: landed is 1 and the outcome is 'passed', so the 'needs accepting', Proposed and reason assertions fail.",
+      "seam": "Entry point `drain::drain` over `RealSteps` -> `dispatch` -> `scope_differences` -> the drain Run reason (drain.rs:5879-5884, built from the job's last two stored readings through `athena_core::reading::scope_differences`). `drain_after_config_change`, `readings_then`, `reading(..)` (common/mod.rs:450) and `Scenario` all exist today; the only new thing is the test's own `later` scenario."
+    },
+    {
+      "criterion": 3,
+      "method": "Unit test in the `tests` module of reading.rs. It builds one base `Reading` (`change_reading()` at reading.rs:3052 or `reading_with_criterion` at 5432) and clones variants.",
+      "command": "cargo test -p athena-core --lib same_scope_compares_capability_class_and_criteria_and_ignores_deliverables_and_limit_criteria",
+      "observes": "`same_scope` is true when only deliverables differ (path, action, probability), title or summary differ, and criteria are reordered or differ in whitespace. It is false, with `scope_differences` returning exactly [Criteria], when a criterion's text differs, its kind differs, or one is added or removed. It is false with [Capability] when the capability differs, and with [ClassOfWork] when the class differs; a decline (capability None) on either side is false. Two readings that differ only in a `LIMIT_CRITERION_PREFIX` criterion's number (or one has an extra prefixed criterion) are the same scope, and so are two readings that also differ in `config_sha256`, which is the mixed config-plus-numbers re-read of a structural pass. A prefixed-criterion difference alongside a changed ordinary criterion is still [Criteria].",
+      "fails_without": "The base `same_scope` returns false when only deliverables differ and true when only a criterion differs, so two assertions fail; `scope_differences` does not exist, so the test does not compile.",
+      "seam": "Direct call to the pure functions `crate::reading::{same_scope, scope_differences}` on records built in the test; no fake. `change_reading` and `reading_with_criterion` exist today; `scope_differences` is added by step 1. Two companion tests: steward.rs `a_structural_pass_reread_whose_limit_numbers_moved_under_new_settings_is_listed_read` (two stored readings with different config hashes and different prefixed criterion text; `queued_work` lists the job read), and the existing run/tests.rs:3655 test, which covers `dispatch`."
+    },
+    {
+      "criterion": 4,
+      "method": "Unit test in the `tests` module of briefs.rs, built like the neighbouring earlier-reading tests (briefs.rs:6143-6169): `reader_inputs(&reading())` (briefs.rs:5144), then `inputs.history = vec![(reading(), None)]`, then `reader_brief`. A second input has empty history.",
+      "command": "cargo test -p athena-context --lib reader_brief_earlier_readings_tell_the_reader_to_reuse_the_criteria_verbatim",
+      "observes": "With history, the text after '# Earlier readings' lists the earlier criteria as '- [kind] text' and contains the instruction to keep them word for word unless the request, a reply above, or the rules and settings now in force call for a change, and does not contain 'held'. With empty history the brief has no '# Earlier readings' heading and none of the instruction.",
+      "fails_without": "The base brief prints the earlier criteria but no reuse instruction, so the instruction assertion fails.",
+      "seam": "`athena_context::reader_brief` (called from reading.rs:713), driven with `ReaderInputs` built directly. The instruction is added by step 3 in `earlier_readings_section` (reader.rs:643). Existing: `reader_inputs` and `reading()`."
+    },
+    {
+      "criterion": 5,
+      "method": "Review the diff, and run the tests that carry the changed expectations and the misread-path test.",
+      "command": "git diff -- crates/athena-core/src/reading.rs crates/athena-core/src/run/mod.rs crates/athena-core/src/run/pin.rs crates/athena-cli/src/drain.rs crates/athena-core/src/steward.rs crates/athena-core/src/run/tests.rs && cargo test -p athena-core --lib steward a_misread a_reread_the_refusal_checks structural_pass_remeasure",
+      "observes": "`scope_differences` and `same_scope` no longer read `deliverables` and do compare `acceptance_criteria`; the doc comment says deliverables are ignored, criteria are compared and limit criteria written by code health are left out. `dispatch` prints a line naming 'capability', 'class of work' or 'criteria' when it holds a Flag re-read, and drain.rs builds the same names into the reason. Changed tests each carry a comment giving the reason: steward.rs `a_reread_after_a_settings_change_with_a_changed_scope_is_left_for_a_person` and `a_persons_correction_under_changed_settings_is_not_held_back` (second reading's criterion text differs); `a_reread_after_a_settings_change_with_the_same_scope_is_listed_read` (a different deliverable path, still listed); run/tests.rs:2779 (class changes instead of the path); tests/drain.rs 4447 and 4492 (criterion text differs). New run/tests.rs `a_misread_reread_with_changed_criteria_and_deliverables_carries_on_under_flag` returns `GoResult::Finished`, the planner ran twice, and the new job's reading holds the changed criterion text; the producer and verifier outputs of that test have the criterion text rewritten to match so the job can land.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Content review plus the decision-links check.",
+      "command": "grep -n \"z517\\|Amends D202\" docs/decisions.md; grep -n \"D225\" docs/decision-links.toml; grep -n \"Unreleased\" CHANGELOG.md; cargo test -p athena-data --lib decision_links",
+      "observes": "CHANGELOG.md has a new bullet at the top of `## [Unreleased]` / `### Changed` naming the root cause, the fix, the misread-path and limit-criteria limits, the tests, the changed fixtures and the live requests 20261221-162257-84y5 and 20261221-162303-2f9c. docs/decisions.md ends with a new `## D225 · ...` entry whose Provenance bullet cites introspection 20261223-181918-z517 (and intervention 20261223-181910-xh9v) and which says 'Amends D202 in prose only'; `git diff -- docs/decisions.md` shows only appended lines. docs/decision-links.toml gains one [[link]] older = \"D202\", newer = \"D225\", status = \"amended\" (the file header rule); the decision_links test passes. `git diff -- athena.toml defaults.toml` is empty.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Run the two named tests, then the three recorded checks on the final tree. The second test's fixture changed (its later reading's content criterion text now differs, as well as the deliverable), as the changelog and D225 state; its assertions did not change.",
+      "command": "cargo test -p athena-cli --test drain a_relevant_config_change_rereads_and_drain_accepts_a_reading_of_the_same_scope a_reread_whose_scope_changed_is_left_for_a_person_and_is_not_a_failure && cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "Both named tests pass; fmt, clippy and the full test suite pass. The suite includes `structural_pass_remeasure_*` (run/tests.rs:3605-3765), `a_misread_verdict_reads_the_request_again_and_carries_on` (2508), the refusal corpus and the budgets test.",
+      "fails_without": "Without the fixture edit the second existing test fails under the new rule: its later reading differs only in deliverables, so it would be accepted and landed instead of held. That shows the edit is needed and the new rule applies. The first test is unchanged and passes only if same scope still goes on.",
+      "seam": "Existing tests drive `drain::drain` over `RealSteps` with `drain_after_config_change` (drain.rs:4366), which exists. The second test's `later` scenario is edited in step 6."
+    },
+    {
+      "criterion": 8,
+      "method": "The two new drain tests are the outcome check: after a committed config change, approved waiting requests whose re-read keeps capability, class and criteria land through a real drain with no hand-run `athena go`, and a request whose criterion changed is held with the difference named.",
+      "command": "cargo test -p athena-cli --test drain a_config_change_reread_with_only_a_different_file_list_runs_both_approved_requests a_reread_with_a_changed_criterion_is_held_and_names_the_criteria",
+      "observes": "The first gives landed 2 with accepted_reading 2 on both jobs; the second gives landed 0, outcome 'needs accepting' and a reason naming 'criteria'. Both assert on `Records` read back from the fixture repository, not on a stub.",
+      "fails_without": "On the base code the first test lands 0 and the second lands 1; both fail.",
+      "seam": "As criteria 1 and 2: `drain::drain` over `RealSteps`, the `Fixture` repository, `commit_config`, scripted model output. All exist except the `readings_by_call` helper added in step 6."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "240f5edabd82990db6e2056233a8ad8727558dc590086e887c081ac44790b6ae"
+}

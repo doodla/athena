@@ -783,7 +783,7 @@ impl Athena {
     /// Nothing else is changed. Compare against an earlier one with [`diff`].
     pub fn record_design_surface(&self, commit: &str, now: Timestamp) -> Result<DesignSurface> {
         let inventory = inventory_at(&self.git, commit)?;
-        let known = crate::store::Records::load(&self.git, &self.head()?)?;
+        let known = crate::store::Records::current(&self.git, &self.head()?)?;
         let mut id = RecordId::generate(now);
         while known.has_record_id(&id) {
             id = RecordId::generate(now);
@@ -1095,7 +1095,7 @@ pub fn audience(at: Timestamp) -> RoleDefinition {
         let surface = athena.record_design_surface(&head, now).unwrap();
         assert_eq!(surface.commit, head);
         assert_eq!(surface.inventory, inventory_at(&athena.git, &head).unwrap());
-        let records = crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = crate::store::Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         assert!(records.invalid.is_empty(), "{:?}", records.invalid);
         assert_eq!(records.design_surfaces.len(), 1);
         assert_eq!(records.design_surfaces[0], surface);
