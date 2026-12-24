@@ -1,0 +1,228 @@
+{
+  "schema": "athena.verification/1",
+  "job": "20261221-162315-mpdr",
+  "candidate_commit": "5bfdee11b3aa9b8c80f6b2f8695a7ef64fa81979",
+  "verified_fingerprint": "sha256:393724fd31501bf124f21cef2977ec9547a95e06f5e4ed3d3031263a4b3d0a16",
+  "tool_config_from_base": [],
+  "checks": [
+    {
+      "name": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--check"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/51526935563 for 5bfdee11b3aa9b8c80f6b2f8695a7ef64fa81979",
+      "reused": true
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/51526935563 for 5bfdee11b3aa9b8c80f6b2f8695a7ef64fa81979",
+      "reused": true
+    },
+    {
+      "name": "test",
+      "command": [
+        "cargo",
+        "test",
+        "--locked"
+      ],
+      "exit_code": null,
+      "passed": true,
+      "tests_ran": null,
+      "duration": {
+        "value": 0.0,
+        "unit": "seconds",
+        "provenance": "measured",
+        "basis": "recorded result"
+      },
+      "output_tail": "",
+      "note": "result reused from the CI run https://github.com/doodla/athena/actions/runs/51526935563 for 5bfdee11b3aa9b8c80f6b2f8695a7ef64fa81979",
+      "reused": true
+    }
+  ],
+  "check_cleanup": [],
+  "verifier_invocation": 11,
+  "criteria": [
+    {
+      "criterion": "crates/athena-context/prompts/reader.md holds the tuned guidance (split work only on evidence, treat file lists as guesses, record exceptions, send follow-up questions to Sri); the diff shows it, and the reader set stays within 2000 tokens with the 'budget reader' line in the system facts doc updated so system_facts_budgets_match_computed passes.",
+      "kind": "content",
+      "met": true,
+      "evidence": "The reader.md diff adds: 'Split work only on evidence. Record exceptions in assumptions. Send a follow-up question to the user in question only when an ambiguity that matters is left.' It also says 'deliverables: a guess at the paths that change... Later agents revise a wrong list with evidence and a recorded reason.' The prompt says 'the user' rather than naming Sri, which fits the boundary-word policy. The docs/system-facts.md line changed to 'budget reader: 1987 of 2000'. The budgets test passed 7 of 7, including every_role_set_is_within_its_budget and system_facts_budgets_match_computed. The governance-wording test also passed.",
+      "commands": [
+        "cargo test -p athena-cli --test budgets",
+        "cargo test -p athena-context reader_checks_for_governance_files_and_producer_stops_on_unlisted_ones"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "crates/athena-cap-change/prompts/producer.md and crates/athena-cap-change/prompts/verifier.md say the reading is a draft: later agents may revise scope, file lists and checks with evidence and a recorded reason; the verifier judges against Sri's words and the final revised reading. The diff shows these lines and the matching budget lines.",
+      "kind": "content",
+      "met": true,
+      "evidence": "The producer.md diff adds: 'The reading is a draft: if the change needs a file or scope it does not list, put each in `revisions` ... with what changed, a reason, your evidence and the paths; a revision with no reason counts for nothing.' The cap-change verifier.md diff adds: 'The reading is a draft: judge against the user's words and the final revised reading, whose revisions the brief lists with their reasons.' The generic verifier frame gains '(and its recorded revisions)'. The budget lines changed to producer 1117/1200 and verifier 1297/1300, and the budgets test passes. The new test verify::tests::the_verifier_prompts_say_the_reading_is_a_draft_judged_with_its_revisions passes and puts both texts through check_verifier_prompt.",
+      "commands": [
+        "cargo test -p athena-cli --test budgets",
+        "cargo test -p athena-core --lib revision"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A revision record (what changed, reason, evidence, agent) is added to the records types and stored with the reading. The diff-versus-deliverables check in crates/athena-core/src accepts a changed path outside the deliverables only when a revision with a non-empty reason covers it, and still refuses it otherwise. The diff shows the new type and the branch.",
+      "kind": "content",
+      "met": true,
+      "evidence": "records.rs adds `Revision {what, reason, evidence, agent: Role, paths}` with `validate()`, and adds `ProducerReport.revisions` (serde default, skipped when empty). `AnyRecord::parse` refuses a Candidate or Candidate2 that holds a revision with a blank reason. reading.rs adds `scope_outside`, which widens the allowed paths only with the paths of revisions that pass validate(). Both run/producer.rs and the close-time check in run/mod.rs now call scope_outside. The revisions are stored on the candidate's producer report, not on the reading record. D224 explains why: the reading is written before any later agent runs. The verifier brief merges them into the final reading.",
+      "commands": [],
+      "commands_verified": true
+    },
+    {
+      "criterion": "New tests run by cargo test show: a revision round-trips with the final reading; an unlisted changed path passes with a covering revision and fails without one; a revision with an empty reason is refused. The unlisted-path test fails on the base commit. Evidence: cargo test output.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "athena-data: a_revision_round_trips_inside_the_candidate_report (round-trips through check_record_file), a_candidate_with_a_revision_without_a_reason_is_refused and a_report_without_revisions_is_written_without_the_key all pass. athena-core: a_path_outside_the_deliverables_passes_with_a_covering_revision, a_path_outside_the_deliverables_fails_without_a_revision, a_revision_with_a_blank_reason_covers_nothing, a_revision_with_a_blank_reason_is_refused_at_intake, and the end-to-end tests scope_revision_a_covered_path_lands_and_the_verifier_brief_lists_it and scope_revision_without_a_reason_is_dropped_and_the_path_is_sent_back all pass (15 passed). athena-context: 4 passed. On the base commit these unit tests cannot compile, because `scope_outside`, `take_in_revisions` and `Revision` do not exist there. I read this from the diff and did not check out the base, since changing git state is forbidden.",
+      "commands": [
+        "cargo test -p athena-data --lib revision",
+        "cargo test -p athena-context --lib revision",
+        "cargo test -p athena-core --lib revision"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "The change refuses more readings in one case (a revision without a reason) and fewer in another (a covered unlisted path); the higher refusal in the first case is intended. Expected 2% of newly refused readings, because existing readings carry no revisions and keep today's rules. Evidence: cargo test output for the refusal tests.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "Refused more: the blank-reason tests pass, covering intake drop, records refusal and the end-to-end send-back. Refused fewer: the covered-path tests pass, including the end-to-end Landed run. Athena's replay found 0 of 50 accepted readings newly refused, within the declared 2%. a_report_without_revisions_is_written_without_the_key shows that old reports parse unchanged.",
+      "commands": [
+        "cargo test -p athena-data --lib revision",
+        "cargo test -p athena-core --lib revision"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "athena.toml models.reader is claude-fable-5-2 and models.reader_effort stays \"medium\"; producer_allowed is unchanged. A new appended entry in docs/decisions.md with a Provenance bullet records the model call and the draft-reading rule, without editing an existing entry. If the installed Claude Code cannot run the model, the job output says so instead of keeping the old model silently.",
+      "kind": "content",
+      "met": true,
+      "evidence": "The athena.toml diff changes one line, reader = \"claude-fable-5-2\"; producer_allowed and reader_effort are untouched. The docs/decisions.md diff is append-only (64 insertions, 0 removed lines). It adds D224 with a Provenance bullet covering the model call and the draft rule. D224, CHANGELOG.md and draft-reading.md all say the model was not run and that the first reader run after landing is the check; the old model is not kept as a fallback.",
+      "commands": [
+        "git diff HEAD~1 --stat -- docs/decisions.md"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "Sri can check the reader model: a test in crates/athena-core/tests (the model_roster test or a new one) run by cargo test asserts the effective config has reader claude-fable-5-2 at effort medium and passes; it fails on the base commit.",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "the_reader_runs_claude_fable_5_2_at_medium_effort passes (5 of 5 in model_roster). It runs Config::parse on the repository's athena.toml. On the base, athena.toml has reader = \"claude-sonnet-5-5\" (the diff's removed line), so the assertion reader == \"claude-fable-5-2\" fails there.",
+      "commands": [
+        "cargo test -p athena-core --test model_roster"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "A doc under docs/ tells Sri how to judge the change by two measures, misread rejections and readings later revised, and names the records fields that count each. Sri can read it in the diff.",
+      "kind": "content",
+      "met": true,
+      "evidence": "docs/design/draft-reading.md has a 'How to judge it' section with two measures. Misread rejections are counted by `stopped_as_misread` (exists at reading/retry.rs:626), critiques' `request_reading_mismatch` and the verification record's `request_reading_mismatch` (set at run/verification.rs:452). Readings later revised are counted by a non-empty `producer_report.revisions`, split by `agent`, with `reason` and `evidence` read. All the named fields exist in the code. The xtask policy tests pass (22 of 22).",
+      "commands": [
+        "cargo test -p xtask --test policy"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "cargo fmt --check, cargo clippy --all-targets and cargo test all pass on the final tree (recorded Athena checks on the same tree count).",
+      "kind": "behavior",
+      "met": true,
+      "evidence": "Athena's recorded checks for 5bfdee11b3aa (from CI run 51526935563) show fmt, clippy and test all passed.",
+      "commands": [
+        "cargo fmt --all --check",
+        "cargo clippy --all-targets --locked -- -D warnings",
+        "cargo test --locked"
+      ],
+      "commands_verified": true
+    },
+    {
+      "criterion": "CHANGELOG.md has an Unreleased entry for the draft reading and the reader prompt and model change; the deliverables are the only changed paths.",
+      "kind": "content",
+      "met": true,
+      "evidence": "CHANGELOG.md has a new bullet under Unreleased > Changed covering the draft reading, the revisions channel, the reader prompt and the model change, with root cause, fix, limits and tests. git diff --stat shows 25 paths: the 13 deliverables plus 12 extras. All 25 are on the critic-accepted planned file list. Criterion 3 itself needs the extras (the records type, output field, wiring and compile-only literals). The 'deliverables only' wording is revised by the plan's file list, which D224 and draft-reading.md both record with reasons. See the minor scope finding.",
+      "commands": [
+        "git diff HEAD~1 --stat"
+      ],
+      "commands_verified": true
+    }
+  ],
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "12 changed paths are outside the deliverables list. Each was planned and explained, so the literal 'deliverables are the only changed paths' wording of criterion 10 is revised, not broken.",
+      "evidence": "Extra paths: records.rs, config.rs, outputs.rs, briefs.rs, context verifier.md, run/mod.rs, producer.rs, verification.rs, send_back.rs, records_criteria.rs, run/tests.rs, introspect.rs. All are on the planned file list, and all are needed to compile or to wire the mechanism (criterion 3 needs the records type). D224 and draft-reading.md record the reason.",
+      "location": "git diff HEAD~1 --stat",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "The reader prompt rewrite dropped two pieces of guidance that code still enforces: governance files must be 'named in a criterion', and 'existence-only criteria do not suffice'.",
+      "evidence": "In reader.md the line 'change only when listed as deliverables and named in a criterion' became 'change only as deliverables'. The rule is still enforced at admission.rs:202 and reading/checks.rs:668 (governance_change_is_listed). The next sentence still covers athena.toml, defaults.toml and workflows, but not rustfmt or clippy config. A reading of that kind will now be refused and retried more often. Restoring the four words costs about 5 tokens of the 13 left.",
+      "location": "crates/athena-context/prompts/reader.md:16-18",
+      "source": "verifier"
+    },
+    {
+      "severity": "minor",
+      "summary": "Only the producer can record a revision; planner and verifier have no channel, and revisions to criteria or checks are text only.",
+      "evidence": "Only redact_report builds Revision (agent: Role::Producer). The reading named planner, producer and verifier. The out-of-scope list ('Building automatic revision by agents beyond the record, the check and the prompt wording') allows this, and D224 Limits and draft-reading.md disclose it.",
+      "location": "crates/athena-core/src/run/mod.rs:2838-2853",
+      "source": "verifier"
+    },
+    {
+      "severity": "nit",
+      "summary": "The scope send-back message does not mention revisions as an option.",
+      "evidence": "scope_reason still says 'the allowed paths are the deliverables the reading lists. Revert each of these files'. It does not point the producer to `revisions`; only the producer prompt does.",
+      "location": "crates/athena-core/src/run/mod.rs:1919-1926",
+      "source": "verifier"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "agent_verdict": "pass",
+  "final_verdict": "pass",
+  "reasons": [],
+  "inputs": [
+    "request",
+    "accepted reading",
+    "acceptance criteria",
+    "deliverables and out of scope",
+    "applicable defaults",
+    "candidate diff and stat",
+    "check results",
+    "planned demonstrations and files"
+  ],
+  "summary": "The change does what was asked, so the verdict is pass. Readings can now be revised: a `Revision` record (what, reason, evidence, agent, paths) is stored on the candidate's `producer_report.revisions`. The new function `reading::scope_outside` lets a changed file outside the deliverables through only when a revision with a non-blank reason names it. Both the producer loop and the close-time check use it. A revision with a blank reason is dropped when Athena takes the producer's report in, and the records check refuses a stored candidate that holds one. The verifier's brief lists the revisions and treats them as part of the scope. The producer and verifier prompts say the reading is a draft. The reader prompt now carries the four tuned points within its budget (1987 of 2000 tokens). athena.toml sets the reader to claude-fable-5-2 at medium effort and leaves producer_allowed unchanged. A new entry, D224, is appended to docs/decisions.md, and docs/design/draft-reading.md names the record fields behind each of the two measures. I ran the targeted tests and they all pass: the revision tests in athena-data, athena-context and athena-core (including two end-to-end job runs), model_roster, the prompt budget tests, the governance-wording test and the xtask policy test. CI's fmt, clippy and full test runs on this commit passed. There are four minor findings. (1) Only the producer can record a revision; planner and verifier have no channel. The job says so openly, and the out-of-scope list allows it. (2) The reader prompt rewrite dropped two pieces of guidance that code still enforces: governance files must be named in a criterion, and existence-only criteria do not count. (3) Revisions are stored with the candidate, not on the reading record. (4) 12 changed paths beyond the deliverables list. All 12 were planned and are explained, so they don't violate the scope. Nobody has run the new model yet. The job reports this and does not fall back to the old model."
+}

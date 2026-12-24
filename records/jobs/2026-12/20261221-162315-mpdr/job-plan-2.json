@@ -1,0 +1,558 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-162315-mpdr",
+  "round": 2,
+  "at": "2026-12-24T04:17:04.862400119Z",
+  "invocation_seq": 7,
+  "approach": "Make the reading a draft with one live path, not a dormant record. (1) Producer channel: `ProducerOutput` (athena-context/src/outputs.rs:120) gains an optional `revisions` list (what, reason, evidence, paths). `redact_report` (run/mod.rs:2774) redacts those texts and builds `Revision` records with agent=producer. A revision with a blank reason is refused at that intake, before anything is stored. The kept ones are stored in the candidate's `ProducerReport.revisions`, which is `#[serde(default, skip_serializing_if = \"Vec::is_empty\")]`, so existing candidate records read and write byte for byte as before. `AnyRecord::parse` refuses a stored blank reason as a second check. (2) Check: a new `reading::scope_outside(revisions, allowed, changed)` widens the allowed list with the paths of valid revisions and calls the existing `outside_allowed_paths` (run/mod.rs:1902). The producer loop (producer.rs:494) and the close-time check (mod.rs:2156, reads `closing.candidate.producer_report`) both call it. It stays gated by `limiting_criterion`, so a job whose reading limits no files is checked as today. (3) Verifier: `AcceptedReading` gains `revisions` lines. The verifier brief lists them under the reading, and its Scope sentence widens to 'the list and the recorded revisions' only when revisions exist (an empty list leaves the brief byte-identical, so the golden test at briefs.rs:4763 stands). (4) Wording and config: tuned reader.md (text replaced in place, net growth at most 6 bytes); draft-reading sentences in the change producer.md and verifier.md and one phrase in the generic verifier.md; `models.reader = claude-fable-5-2` (effort stays medium, producer_allowed unchanged); roster test; D224; doc with the two measures; changelog; recomputed budget lines. Revisions are stored on the candidate report, not on the immutable Reading record: a reading is written before any later agent runs, so a field on it would have no writer, and it would force edits to 9 files that build a `Reading`. Revisions to criteria or checks are recorded and shown to the verifier as text. Only `paths` is machine-checked. The planner and the verifier get no new record channel: building that is out of scope.",
+  "decisions": [
+    {
+      "choice": "Store revisions on the candidate's ProducerReport (field `revisions`), not on `Reading` and not as a new record kind.",
+      "reason": "The brief says the revision is stored with the reading. A Reading record is immutable and written before any planner, producer or verifier runs (records.rs:444 has no later writer), so a revision can be stored only on the first record that exists after it. The candidate is stored under the same job (store.rs:37 `JobRecords.candidate`) and both scope checks can already read it (`closing.candidate`, set at candidate.rs:178/220/227 and mod.rs:927/934). The measure 'readings later revised' counts candidates with a non-empty `producer_report.revisions`. A field with serde default and skip-if-empty changes no existing record's bytes. ProducerReport has 5 struct literals to fix (records.rs:2010, run/mod.rs:2828, run/tests.rs:13768, reading.rs:4808, introspect.rs:3372). This drops the 9 `Reading`-literal files that finding 5-7, 9-11 and 13 flagged: refusal_corpus.rs, admission.rs, pr_check.rs, steward.rs, gh/landing.rs, landing_tests.rs and cli/main.rs.",
+      "rejected": [
+        {
+          "option": "`Reading.revisions` (my round 1 design)",
+          "why": "Finding 14: nothing writes it, so the check could never fire and the measure reads zero forever. It also needs `revisions: Vec::new()` in about 11 `Reading` literals."
+        },
+        {
+          "option": "Athena writes reading n+1 with the revisions mid-job",
+          "why": "The latest reading drives job state in status, drain and retry (`same_scope` at reading.rs:79, run/pin.rs:199, steward.rs:362); a reading appearing mid-run risks a re-read or a changed job state. Far wider than the goal."
+        },
+        {
+          "option": "A new `athena.revision/1` record kind next to Correction",
+          "why": "Needs AnyRecord arms (records.rs:1149/1332/1430), store.rs:211/371, gate/jobs.rs:68 and a new JobRecords field, for the same result as one field."
+        }
+      ]
+    },
+    {
+      "choice": "The live channel is an optional `revisions` list in the producer's structured output; Athena sets agent=producer. The planner and verifier get no new record channel.",
+      "reason": "Finding 14 asks for a path that actually carries a revision. `unchanged_planned_files` (outputs.rs:135-139) is the precedent: the producer already gives a path and a reason for a listed file it left unchanged, and Athena already reads it in the loop (producer.rs:484). `revisions` is the same shape for a path changed outside the list. The brief's out-of-scope line bars automatic revision by agents beyond the record, the check and the prompt wording. The planner already states file scope in plan `files` with a purpose, and a verifier's remark goes in its findings. The `Revision.agent` field is the `Role` enum (records.rs:21: Reader, Producer, Verifier, Planner), so those channels can be added later without a new type. The doc says only the producer writes `revisions` records today.",
+      "rejected": [
+        {
+          "option": "Keep the dormant design and drop the producer wording (finding 14's alternative)",
+          "why": "The brief wants later agents to revise with evidence and a recorded reason; with no writer, the 'readings later revised' measure is always zero."
+        },
+        {
+          "option": "Treat every planner `files` entry outside the deliverables as an automatic revision",
+          "why": "It would widen scope silently, with no evidence from the agent that needs the file, and it is automatic revision beyond the brief."
+        }
+      ]
+    },
+    {
+      "choice": "Refuse a blank reason where the revision is taken in: `reading::take_in_revisions` keeps only revisions whose `Revision::validate()` passes, called from `redact_report` before the report is built; the producer loop prints `producer   N revision(s) dropped: no reason given`. `AnyRecord::parse` also refuses a stored Candidate whose report holds a blank-reason revision, as the second check.",
+      "reason": "Finding 15: a blank reason found only at parse would be stored first and then break loading of the job's records on every later read. Intake refusal means the stored candidate never holds one. A dropped revision covers no path, so the path stays outside and is sent back or fails exactly as today. Only the reason is refused; `what`, `evidence` and `agent` are not blank-checked, because the brief names one new refusal and the share measured is for that one rule.",
+      "rejected": [
+        {
+          "option": "Refuse only at AnyRecord::parse (round 1)",
+          "why": "Finding 15: stores first, then breaks loading."
+        },
+        {
+          "option": "Also refuse empty evidence or empty `what`",
+          "why": "Widens the refusal beyond the one case the brief names and measures."
+        }
+      ]
+    },
+    {
+      "choice": "Wire the scope check through one function, `reading::scope_outside(revisions, allowed, changed)`, called from producer.rs:494 and mod.rs:2156, and leave `limiting_criterion` gating and `outside_allowed_paths` untouched. In the producer loop, compute `outside` after `redact_report` (producer.rs:512) so it reads `report.revisions` (redacted, validated). Nothing between lines 493 and 512 reads `outside`.",
+      "reason": "Both sites keep one definition of 'covered' (`./` and directory-prefix handling live in `outside_allowed_paths`, mod.rs:1902-1914). `JobRecord.allowed_paths` is set at dispatch (mod.rs:1440) before any revision exists, so the extension must happen at check time. A revision covers a path equal to one of its `paths`, or under one ending in `/`. A job with no limiting criterion is not checked (producer.rs:325-334, mod.rs:2144-2150), so revisions change nothing there except what the verifier is shown. Refusing every unlisted path would newly refuse most jobs, since an unlisted path today only costs forecast score.",
+      "rejected": [
+        {
+          "option": "Extend `JobRecord.allowed_paths` at dispatch",
+          "why": "The record is written before planning, so it cannot see later revisions."
+        },
+        {
+          "option": "Edit `outside_allowed_paths` itself",
+          "why": "Its tests (run_pin_tests.rs:1291, 1313) and callers stay untouched if the revision step wraps it."
+        }
+      ]
+    },
+    {
+      "choice": "The verifier sees the revisions: `AcceptedReading.revisions: Vec<String>` (briefs.rs:75), filled from the candidate report in verification.rs:72-80 (`reading: accepted.clone()` becomes a clone with the revision lines). `reading_sections` (briefs.rs:310) prints '## Revisions to the reading (each recorded with its reason)' only when non-empty. The Scope paragraph (briefs.rs:1594) says 'the expected deliverables list and the revisions above' only when non-empty. The generic context verifier.md line 8 ('outside the brief's expected deliverables is the scope finding') gets '(and its recorded revisions)'.",
+      "reason": "Criterion 2 needs the verifier to judge against 'the final revised reading'. Today three texts tell it the list alone is the scope: briefs.rs:1594-1595, context verifier.md:8 and its test at briefs.rs:3159. A revision it cannot see, or a Scope sentence that contradicts it, would make the rule empty. Conditional text keeps every existing brief byte-identical (golden `VERIFIER_BRIEF_WITHOUT_A_PLAN`, briefs.rs:4742-4771) and `names()` (briefs.rs:1491, written to verification.json) unchanged.",
+      "rejected": [
+        {
+          "option": "An entry named `reading-revisions` among the checks (the `producer-report-gaps` precedent, verification.rs:105-117)",
+          "why": "The Scope sentence would still say the list alone decides, and the verifier would read the revision as a check, not a reading."
+        },
+        {
+          "option": "A new field on `VerifierInputs`",
+          "why": "At least 6 test literals (briefs.rs:3160, 3187, 3212, 3429, 4475 and more) against 4 for AcceptedReading, and the revisions belong to the reading view."
+        }
+      ]
+    },
+    {
+      "choice": "Reader model: edit only `models.reader` (athena.toml:12) to `claude-fable-5-2`; effort stays 'medium' (athena.toml:20) and `producer_allowed` (athena.toml:15) stays. Remove the `reader` edit tuple from `roles_without_sonnet_are_refused` (config.rs:1692).",
+      "reason": "athena.toml:11 documents `reader` as the model that turns a request into a reading; it limits no producer. Live values: reader sonnet, producer_default sonnet (athena.toml:13), producer_allowed haiku+sonnet, verifier opus (athena.toml:17), so `Config::validate`'s one-per-family rule (config.rs:733-743) still passes. The config test replaces the literal text `reader = \"claude-sonnet-5-5\"` (config.rs:1692) and would panic once the file says fable; its producer_default and hard_producer_model edits (config.rs:1696, 1704) still drop every sonnet role. The introspection agent also runs on `models.reader` and its effort (introspect.rs:2403-2404), so error reviews move to the new model; D224 and the changelog say so.",
+      "rejected": [
+        {
+          "option": "Add claude-fable-5-2 to producer_allowed",
+          "why": "Out of scope; it limits producers only."
+        },
+        {
+          "option": "Split a separate introspection model key",
+          "why": "Out of scope and adds a config key."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed stages. (a) Producer-loop intake and scope check (producer.rs:448-495, then 645-686). success: every outside path covered by a valid revision, or none outside; the loop moves to the other gap checks and `break Some(report)` carries `report.revisions` to `build_candidate` (candidate.rs:83), which stores them; the next reader is the close-time check, then the verifier. fail: a path still outside after the one scope send-back (SCOPE_SEND_BACKS, mod.rs:1892) leaves the loop (producer.rs:673-678); mod.rs:2159 closes it with SCOPE_REASON_PREFIX, which `retry_findings` (retry.rs:496) carries to a retry. error: an `Err` from `redact_report` or `redactor` propagates as before; the new code cannot error. hold: the build-slot wait returns `Err` at producer.rs:444-447, before the report is parsed, so no revision is read or stored. interrupt: a producer deadline or login expiry (producer.rs:407-438) keeps an unfinished candidate with no report, so it has no revisions; its resume is checked with none, and a path outside then fails as it does today. (b) Close-time check (mod.rs:2144-2164). success: no outside path, or all covered by `closing.candidate.producer_report.revisions`; it continues to the decision gate at mod.rs:2171. fail: `failure(ctx, scope_reason(..))`, outcome Failed, no verifier. error: none, the function is pure. hold: skipped when `recorded_checks` is set (resume at the verifier) or the run is nested (mod.rs:2144-2145). interrupt: a resumed candidate is loaded with its stored report (mod.rs:927/934), so its revisions are read again. (c) Verifier input (verification.rs:72-80). success: revision lines are rendered. With none, the brief is byte-identical. There is no fail or error exit. hold and interrupt: a resume at the verifier stage rebuilds the brief from the stored candidate, the same path.",
+      "reason": "Required stage-exit table, one line per exit with the code that reads the state next; every exit that cannot happen is said so.",
+      "rejected": []
+    },
+    {
+      "choice": "Add no refusal_corpus case. The new refusal is not a reading check, so it never reaches `refusing_check`.",
+      "reason": "The corpus feeds a request and a reading to `refusing_check` and finds checks by `step!(check_` lines; `every_acceptance_check_has_a_refusing_corpus_case` (refusal_corpus.rs:3459) fails only for a check step with no case. Its listed input forms (INPUT_FORMS, refusal_corpus.rs:96-129: dash-bullet, star-bullet, number-dot-parts, number-paren-parts, letter-paren-parts, cites-job-without-relying, follow-up-phrase, retry-complaint, governance-path, full-repo-path, crate-relative-path, absent-repo-path, brand-word-or-env-var and the rest) all describe request or reading text, which this plan does not touch. The new rule's own input forms and the tests that carry each: reason '' (a records test and the intake test), reason of spaces or tabs and newlines (intake test), a non-blank reason (covered-path tests), path equal to the changed path, './path', a directory path ending '/', a deletion path, a revision with empty paths (covers nothing), a revision made in memory with a blank reason (`scope_outside` covers nothing), and a reading with no limiting criterion (existing `scope_send_back_a_job_whose_reading_has_no_limit...`, run/tests.rs:5871). `cargo test -p athena-core --test refusal_corpus` is still a regression demonstration; I cite no result from it.",
+      "rejected": [
+        {
+          "option": "A corpus case for a blank-reason revision",
+          "why": "The corpus never reads a revision, so a case would not exercise the rule."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 10 ('the deliverables are the only changed paths') cannot hold literally. This job runs under the base Athena, which has no `revisions` channel (the base schema has no such field and `ProducerOutput` denies unknown fields, producer.rs:448-457), so the producer cannot record its extra paths with the new mechanism. It records each extra path with its reason in its report's `summary` and `open_issues`, and the verifier reads the plan's file list with each purpose (`verifier_plan_section`, briefs/plan.rs:174, used by `verifier_brief_with_plan`, briefs.rs:1568-1605). draft-reading.md and D224 state that this job's plan revised the deliverable list this way. Criterion 10 itself is not a limiting criterion for the scope check: `limits_changed_files` (briefs.rs:187-277) needs 'no file ... outside ... changed', 'no other file changed', 'only ... may change' within 6 words or 'production unchanged', and none of the brief's ten criteria has those shapes, so no job-time scope refusal applies.",
+      "reason": "Finding 16: the verifier must see the evidence for the wider list. It sees the plan and the producer's explanation, and the plan names the compile or mechanism reason for each path.",
+      "rejected": [
+        {
+          "option": "Drop the mechanism's files to fit criterion 10",
+          "why": "The type and the check cannot exist without records.rs, outputs.rs, run/mod.rs and run/producer.rs."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-context/prompts/reader.md",
+      "action": "modify",
+      "purpose": "Rewrite in place with the tuned guidance (split work only on evidence; file lists are guesses later agents may revise; record exceptions in assumptions; follow-up questions go to the user through `question`). Keep the three governance wordings that lib.rs:619-640 tests. Net growth at most 6 bytes (file at most 2815 bytes).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cap-change/prompts/producer.md",
+      "action": "modify",
+      "purpose": "One short passage: the reading is a draft; if the change needs a file or scope the reading does not list, list it under `revisions` in the report with what, a reason, evidence and the paths; a revision with no reason counts for nothing. At most about 470 bytes spare.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cap-change/prompts/verifier.md",
+      "action": "modify",
+      "purpose": "One sentence: the reading is a draft; judge against the user's words and the final revised reading, whose revisions the brief lists with their reasons. At most about 130 bytes after the generic verifier.md edit, wording clear of the check_verifier_prompt shapes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `take_in_revisions` (keep valid revisions), `scope_outside` (widen allowed with valid revisions' paths, call `crate::run::outside_allowed_paths`) and `revision_lines`. Add `revisions: Vec::new()` to the `ProducerReport` literal at line 4808 and `revisions: vec![]` to the `AcceptedReading` literal at line 4425.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/verify.rs",
+      "action": "modify",
+      "purpose": "Add a test that the shipped change verifier fragment and the generic frame keep the draft-reading sentence and pass `check_verifier_prompt`. No change to `judge`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "purpose": "New scope tests beside line 1291 (covered passes; uncovered fails; blank reason covers nothing; directory and ./ forms; intake refuses blank and whitespace reasons). Add `revisions: vec![]` to the `AcceptedReading` literal at line 1048.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/tests/model_roster.rs",
+      "action": "modify",
+      "purpose": "New test `the_reader_runs_claude_fable_5_2_at_medium_effort`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/lib.rs",
+      "action": "modify",
+      "purpose": "Doc-comment line only: a candidate's report may carry recorded revisions. The type lives in records.rs, because lib.rs only declares modules (lib.rs:22-30).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "purpose": "Update the `- budget <set>:` lines to the values the budgets test computes (reader, producer, verifier, and planner and critic if they move).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "athena.toml",
+      "action": "modify",
+      "purpose": "Line 12 only: `reader = \"claude-fable-5-2\"`. A governance file, allowed because the reading lists it and criterion 6 names it.",
+      "governance": true,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D224 after D223 (line 7350) with a Provenance bullet: the model call, the draft-reading rule, the producer revision channel, the intake refusal, the introspection side effect, the criterion-10 revision and the unmeasured limits. No earlier entry edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/draft-reading.md",
+      "action": "create",
+      "purpose": "How Sri judges the change by misread rejections and readings later revised, the fields that count each, how the revision is recorded and checked, and the limits (only the producer writes; criteria and checks are text only; zero until reported).",
+      "governance": false,
+      "exists": false
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One bullet at the top of Unreleased > Changed: draft reading, producer revisions channel, tuned reader prompt, reader to claude-fable-5-2 at medium; root cause, fix, limits, tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: add `Revision` (+ `validate`), `ProducerReport.revisions`, the `AnyRecord::parse` arm for a Candidate/1 or /2 whose report holds a blank-reason revision, `revisions: Vec::new()` in `sample_report` (line 2010), and the three records tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/config.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: remove the `reader` edit tuple from `roles_without_sonnet_are_refused` (line 1692), which panics once athena.toml no longer says `reader = \"claude-sonnet-5-5\"`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/outputs.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: add `RevisionOutput` (what, reason, evidence, paths; JsonSchema, deny_unknown_fields) and `ProducerOutput.revisions` with `#[serde(default)]`; schema test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: `AcceptedReading.revisions` (+ `new` sets an empty list), the revisions section in `reading_sections` and the conditional Scope sentence in `verifier_brief_with_evidence`, and the new briefs test.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/prompts/verifier.md",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: line 8 says the scope finding is a changed file outside the expected deliverables 'and its recorded revisions', so the generic prompt does not contradict the draft rule. About +24 bytes.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: `redact_report` redacts and takes in the revisions (dropping blank reasons), and the close-time check at line 2156 calls `reading::scope_outside` with `closing.candidate.producer_report.revisions`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/producer.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: compute `outside` after `redact_report` with `scope_outside(&report.revisions, ..)` in place of line 494, and print the 'revision dropped: no reason given' line.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/verification.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, required: pass the candidate report's revision lines to the verifier's `AcceptedReading` (line 80).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/send_back.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, compile-only: `revisions: vec![]` in the `AcceptedReading` test literal (line 497).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/records_criteria.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, compile-only: `revisions: vec![]` in the `AcceptedReading` test literal (line 929).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables: `revisions: Vec::new()` in the `ProducerReport` literal (line 13768) and the two end-to-end tests `scope_revision_*` beside the `scope_send_back_*` tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "OUTSIDE the deliverables, compile-only: `revisions: Vec::new()` in the `ProducerReport` test literal (line 3372).",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read athena.toml:10-20, crates/athena-core/tests/model_roster.rs and crates/athena-data/src/config.rs:690-743 and :1688-1708. Change only `reader` on athena.toml line 12 to `claude-fable-5-2`. Delete the `reader` edit tuple from `roles_without_sonnet_are_refused` (config.rs ~1690-1694). Add `the_reader_runs_claude_fable_5_2_at_medium_effort` to model_roster.rs.",
+    "In records.rs add `pub struct Revision { what, reason, evidence, agent: Role, paths: Vec<String> }` (deny_unknown_fields, Clone, PartialEq, Serialize, Deserialize) with `validate()` returning Err when `reason.trim()` is empty; add `#[serde(default, skip_serializing_if = \"Vec::is_empty\")] pub revisions: Vec<Revision>` to `ProducerReport` (records.rs:816); add an `AnyRecord::parse` arm (after the Candidate arms at records.rs:1249-1259) that refuses a Candidate/1 or /2 whose report holds a revision failing `validate()`; set `revisions: Vec::new()` in `sample_report` (line 2010); add the three records tests from criterion 4. Update the lib.rs doc line.",
+    "In crates/athena-context/src/outputs.rs add `RevisionOutput { what, reason, evidence, paths }` (JsonSchema, deny_unknown_fields, doc comments saying what each is and that a revision with no reason counts for nothing) and `#[serde(default)] pub revisions: Vec<RevisionOutput>` on `ProducerOutput` (outputs.rs:120); add `the_producer_schema_asks_for_revisions`.",
+    "In reading.rs add `take_in_revisions(Vec<Revision>) -> Vec<Revision>` (keep those whose `validate()` is Ok), `scope_outside(&[Revision], &[String], &[String]) -> Vec<String>` (allowed plus the `paths` of valid revisions, each once, then `crate::run::outside_allowed_paths`) and `revision_lines(&[Revision]) -> Vec<String>` ('<agent>: <what>. Reason: <reason>. Evidence: <evidence>. Paths: ...'). Run `cargo check --all-targets --locked` and add `revisions` to every literal the compiler reports (reading.rs:4808 and :4425, run/tests.rs:13768, introspect.rs:3372, and the AcceptedReading literals at run_pin_tests.rs:1048, send_back.rs:497, records_criteria.rs:929 once step 6 adds that field).",
+    "Wire the producer path. In run/mod.rs `redact_report` (line 2774) add each revision's what, reason and evidence to the redaction text, rebuild `Revision`s (agent = Role::Producer, paths copied), pass them through `take_in_revisions` and store them in the `ProducerReport`. In producer.rs record `let asked = raw.revisions.len()` before `redact_report(raw, ..)` (line 512), move the `outside` computation to after it using `scope_outside(&report.revisions, allowed, &changed)` (replacing line 494), and print `producer   N revision(s) dropped: no reason given` when `report.revisions.len() < asked`. In run/mod.rs:2156 call `scope_outside(closing.candidate.as_ref().and_then(|c| c.producer_report.as_ref()).map(|r| r.revisions.as_slice()).unwrap_or(&[]), allowed, &changed)`. Leave `outside_allowed_paths`, `AcceptedReading::allowed_paths` and the `limiting_criterion` gating untouched.",
+    "In briefs.rs add `pub revisions: Vec<String>` to `AcceptedReading` (set empty in `new`); print '## Revisions to the reading (each recorded with its reason)' in `reading_sections` only when non-empty; in `verifier_brief_with_evidence` use the existing Scope text when empty and 'The expected deliverables list and the revisions above are the one statement of scope. A changed file that is on neither is the scope finding...' when not. In run/verification.rs build the verifier's reading as `accepted.clone()` with `revisions = revision_lines(candidate.producer_report.revisions)`. Add the briefs test. Fix the AcceptedReading literals reported by the compiler.",
+    "Add the scope tests to run_pin_tests.rs beside line 1291 and the two end-to-end tests to run/tests.rs beside the `scope_send_back_*` tests (wrap `scoped(..)` in a closure that adds `revisions` to the Producer turn and records Verifier prompts). Add the verify.rs fragment test.",
+    "Rewrite reader.md in place with the four guidance points, keeping the three lib.rs:619-640 phrases and each bullet on its own line; `wc -c` at most 2815. Add the draft-reading passage to cap-change producer.md and one sentence to cap-change verifier.md, and the phrase to context verifier.md line 8, with no clause pairing 'accept' with 'unlisted'.",
+    "Run `cargo test -p athena-cli --test budgets`; copy the computed `reader`, `producer`, `verifier` (and planner, critic if they differ) values from the failure message into the `- budget` lines of docs/system-facts.md; rerun until it passes.",
+    "Write docs/design/draft-reading.md (two measures and the fields that count them, the producer channel, the limits, this job's criterion-10 revision, no banned boundary words). Append D224 to docs/decisions.md in D223's shape with a Provenance bullet (request id 20261221-162315-mpdr, files read, commands run, what was not measured, the model not run). Add the CHANGELOG.md bullet under Unreleased > Changed.",
+    "Run `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings`, then the targeted tests: `cargo test -p athena-data --lib revision`, `cargo test -p athena-data --lib roles_without`, `cargo test -p athena-context --lib revision`, `cargo test -p athena-core --lib revision`, `cargo test -p athena-core --lib outside_allowed_paths`, `cargo test -p athena-core --lib mirrors`, `cargo test -p athena-core --test model_roster`, `cargo test -p athena-core --test refusal_corpus`, `cargo test -p athena-cli --test budgets` and `cargo test -p xtask --test policy`. Leave the full `cargo test --locked` to Athena's recorded check.",
+    "In the final report say that the producer could not run `claude-fable-5-2` and that the first reader run after landing is the check; list each path outside the brief's deliverables with its compile or mechanism reason (in `summary` and `open_issues`, because the base Athena has no revisions channel for this job); and say that criterion 10 was revised by the plan's file list."
+  ],
+  "risks": [
+    {
+      "risk": "The producer may not use the new `revisions` field correctly, or may report revisions to escape a send-back it should honor. A revision with a reason covers its listed paths only, and the verifier still judges the change against Sri's words.",
+      "mitigation": "A revision covers only the exact paths or directories it names, the verifier sees every revision with its reason and the plan's file list, and the measure counts revisions by agent and reason. The check stays gated on a limiting criterion and is unchanged for jobs without one."
+    },
+    {
+      "risk": "Revisions of criteria or checks are only text: the machine check covers `paths` alone.",
+      "mitigation": "The doc, D224 and the changelog say so. The verifier sees all revision text in the brief; automatic checks for criteria revisions are out of scope."
+    },
+    {
+      "risk": "This job itself runs under the base Athena, which has no `revisions` channel, so the producer cannot record its 12 extra paths with the new mechanism, and a strict verifier may fail criterion 10.",
+      "mitigation": "The producer lists each extra path with its reason in its report; the verifier sees the plan's files with purposes (briefs.rs:1568-1605); draft-reading.md and D224 state the revision. None of the ten criteria is a limiting criterion for the scope check (briefs.rs:187-277), so no job-time refusal applies."
+    },
+    {
+      "risk": "The prompt budgets are tight (reader 2 tokens spare, verifier 59 for the change verifier set, 36 for the largest set) and the verdict-rule screen refuses some word shapes.",
+      "mitigation": "Replace text in reader.md in place and check `wc -c` at most 2815; keep the verifier additions about 130 bytes in cap-change and about 24 in the generic file; run the budgets test and the new verify.rs fragment test; copy the computed values from the failing message into the facts lines."
+    },
+    {
+      "risk": "A wiring mistake makes the check unconditional or lets a blank reason cover a path, newly refusing or admitting readings wrongly.",
+      "mitigation": "Keep the existing `limiting_criterion` gating at both sites; `scope_outside` ignores any revision whose reason is blank even if built in memory (tested); the existing `scope_send_back_*` tests run unchanged."
+    },
+    {
+      "risk": "The installed Claude Code may not know `claude-fable-5-2`, so every reader and error-review call would fail after landing.",
+      "mitigation": "The Host question; D224 states the setting was not run here; invocation records name the model and effort (athena.toml:18-19), so the first reader run after landing shows the result. No silent fallback to sonnet."
+    },
+    {
+      "risk": "The error review (introspection agent) also moves to the new model and cost, because it reuses `models.reader` and its effort (introspect.rs:2403-2404); the reader cap `reader_usd = 2.00` (athena.toml:44) was set for the old model.",
+      "mitigation": "Named in D224 and the changelog; splitting the key is out of scope. Cost comes from the CLI result, not a price table, so the first runs show the real figure."
+    },
+    {
+      "risk": "Moving `outside` after `redact_report` in the producer loop changes evaluation order in a long function.",
+      "mitigation": "Lines 493-512 read `changed`, `gate`, `mirror_drift` and `left_criteria` but never `outside`; the first reader of `outside` is the condition at line 549. The existing `scope_send_back_*` tests run the loop end to end and stay unchanged."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "ProducerReport gains `revisions`",
+      "dependent": "Struct literals of `ProducerReport`: crates/athena-data/src/records.rs:2010 (`sample_report`), crates/athena-core/src/run/mod.rs:2828 (`redact_report`, production), crates/athena-core/src/run/tests.rs:13768, crates/athena-core/src/reading.rs:4808, crates/athena-core/src/introspect.rs:3372",
+      "kind": "code",
+      "test": "`cargo check --all-targets --locked` fails on any missed literal; each gets `revisions: Vec::new()` except `redact_report`, which fills it. Not literals and unaffected: the pattern `ProducerReport { no_change: Some(n), .. }` (candidate.rs:30) and the JSON fixtures (cli/tests/common/mod.rs:503, agent/src/fake.rs:360), which parse through the serde default.",
+      "reason": null
+    },
+    {
+      "name": "Candidate/1 and /2 records may carry `producer_report.revisions`",
+      "dependent": "Candidate record parsing and the records allow-list: crates/athena-data/src/records.rs:1235 `AnyRecord::parse` and :1474 `check_record_file`; records already on the `athena/records` branch",
+      "kind": "rule",
+      "test": "New records.rs tests `a_revision_round_trips_inside_the_candidate_report`, `a_candidate_with_a_revision_without_a_reason_is_refused`, `a_report_without_revisions_is_written_without_the_key`; the existing `candidate_2_round_trips_with_and_without_a_no_change_outcome` (records.rs:2036) and `a_report_made_before_the_no_change_outcome_still_parses_and_is_written_back_unchanged` (records.rs:2024). Existing records have no key, so they parse and rewrite the same.",
+      "reason": null
+    },
+    {
+      "name": "ProducerReport.revisions",
+      "dependent": "Readers of a stored candidate's report: crates/athena-core/src/reading/retry.rs:704-709 (reads `summary` only) and crates/athena-core/src/introspect.rs:1863-1875 (`producer_report_block`, named fields)",
+      "kind": "code",
+      "test": null,
+      "reason": "Both read named fields of the report; neither enumerates the struct, so the extra field changes what they return for no job. The error review does not see revisions; that is acceptable and not part of the request."
+    },
+    {
+      "name": "ProducerOutput gains `revisions` (serde default)",
+      "dependent": "The producer's parse of its structured output: crates/athena-core/src/run/producer.rs:448-457 (`serde_json::from_value::<ProducerOutput>`), `producer_schema()` (outputs.rs:640, passed at producer.rs:364), and the fixtures built with `serde_json::from_value` (run_pin_tests.rs:1068 and :1195 area, send_back.rs:518)",
+      "kind": "code",
+      "test": "New outputs.rs test `the_producer_schema_asks_for_revisions`; the existing `the_producer_schema_asks_every_run_for_a_nullable_no_change_outcome` (outputs.rs:1101) and the schema-hardening tests keep passing, since `harden` (outputs.rs:590-612) makes every property required, as for `unchanged_planned_files`. The fixtures use `from_value`, so they need no edit.",
+      "reason": null
+    },
+    {
+      "name": "Unlisted-path check",
+      "dependent": "The two callers of the unlisted-path check: crates/athena-core/src/run/producer.rs:493-495 and crates/athena-core/src/run/mod.rs:2144-2164, both gated on `limiting_criterion` (briefs.rs:126) and `JobRecord.allowed_paths` (mod.rs:1440); plus `outside_allowed_paths` (mod.rs:1902) itself",
+      "kind": "code",
+      "test": "The existing `scope_send_back_*` tests (run/tests.rs:5686, 5732, 5765, 5821, 5871, 5901) cover every exit with no revision and stay unchanged; the existing `outside_allowed_paths` tests (run_pin_tests.rs:1291, 1313) and `allowed_paths_equal_the_deliverables...` (run_pin_tests.rs:1354) still pass because those functions are not edited; the new tests cover the revision case.",
+      "reason": null
+    },
+    {
+      "name": "AcceptedReading gains `revisions: Vec<String>`",
+      "dependent": "`AcceptedReading` struct literals and its consumers: briefs.rs:94 (`AcceptedReading::new`), crates/athena-core/src/run_pin_tests.rs:1048, run/send_back.rs:497, run/records_criteria.rs:929, reading.rs:4425; the producer brief and verifier brief both print it through `reading_sections` (briefs.rs:310)",
+      "kind": "code",
+      "test": "`cargo check --all-targets --locked` fails on a missed literal. With an empty list `reading_sections` prints nothing new, so every existing brief test passes, including the golden `a_verifier_brief_without_a_plan_is_byte_identical_to_the_stored_copy` (briefs.rs:4763); the new briefs.rs test covers the non-empty case.",
+      "reason": null
+    },
+    {
+      "name": "Verifier scope finding wording",
+      "dependent": "The verifier's scope statement: crates/athena-context/src/briefs.rs:1594-1595, its test `verifier_briefs_state_that_the_deliverables_list_is_the_scope` (briefs.rs:3159-3183), the golden text at briefs.rs:4751-4752, and crates/athena-context/prompts/verifier.md:8",
+      "kind": "rule",
+      "test": "The Scope paragraph changes only when revisions exist, so briefs.rs:3179-3181 and the golden at :4751 still match; the new briefs.rs test asserts the revised sentence. verifier.md:8 gains '(and its recorded revisions)'; the verifier-prompt tests (verify.rs:3957-3979, 4075) and the new fragment test run it through `check_verifier_prompt`.",
+      "reason": null
+    },
+    {
+      "name": "Verifier prompt wording",
+      "dependent": "Verdict-rule screen on verifier prompt text (D43, D63, D115): crates/athena-core/src/verify.rs:1550 `check_verifier_prompt` and the prompt tests at verify.rs:3957-4075, applied to cap-change verifier.md and context verifier.md",
+      "kind": "rule",
+      "test": "New verify.rs test runs the shipped change fragment and the generic frame through `check_verifier_prompt` and asserts the draft-reading sentence is present; the sentence avoids clauses pairing 'accept' with 'unlisted'.",
+      "reason": null
+    },
+    {
+      "name": "Reader, producer and verifier prompt sizes",
+      "dependent": "Prompt budgets and their facts lines: crates/athena-cli/tests/budgets.rs:84-120 and :355, docs/system-facts.md budget lines (reader 1998 of 2000, producer 1043 of 1200, verifier 1264 of 1300, planner, critic), and the reader headroom line in crates/athena-core/src/run_pin_tests.rs:1625 area",
+      "kind": "rule",
+      "test": "`cargo test -p athena-cli --test budgets`. Edits replace text in reader.md (net growth at most 6 bytes); the producer copies the computed values from the failing test message into the facts lines and reruns until it passes.",
+      "reason": null
+    },
+    {
+      "name": "reader.md text",
+      "dependent": "reader.md governance wordings: crates/athena-context/src/lib.rs:619-640",
+      "kind": "rule",
+      "test": "`cargo test -p athena-context reader_checks_for_governance_files_and_producer_stops_on_unlisted_ones`; the rewrite keeps the three required phrases.",
+      "reason": null
+    },
+    {
+      "name": "Prompt files keep each bullet on its own line",
+      "dependent": "Prompt structure check: crates/athena-core/src/mirrors.rs:530 and its tests (mirrors.rs:1703, 1744)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The edits reword inside lines and add no item to another line; the mirror check reads structure, not wording. `cargo test -p athena-core --lib mirrors` is run as a regression check."
+    },
+    {
+      "name": "athena.toml models.reader",
+      "dependent": "Consumers of `models.reader`: crates/athena-core/src/reading.rs:707 (reader invocation), crates/athena-core/src/introspect.rs:2403-2404 (error review runs on the reader's model and effort), crates/athena-core/tests/model_roster.rs:22, crates/athena-cli/tests/drain.rs:9794-9813",
+      "kind": "host_setting",
+      "test": "`cargo test -p athena-core --test model_roster`",
+      "reason": "reading.rs:707 and introspect.rs:2403 only copy the string into `agent_spec`. The drain.rs test reads the model from `common::test_config()`, not the repository file. The error review's move to the new model is named in D224 and the changelog."
+    },
+    {
+      "name": "athena.toml text `reader = \"claude-sonnet-5-5\"`",
+      "dependent": "crates/athena-data/src/config.rs:1688-1708 `roles_without_sonnet_are_refused`, which edits the live athena.toml text",
+      "kind": "code",
+      "test": "`cargo test -p athena-data --lib roles_without`: the producer deletes the `reader` tuple (config.rs:1692); the producer_default and hard_producer_model edits still remove every sonnet role, so the test still expects `ModelFamily(\"sonnet\")`.",
+      "reason": null
+    },
+    {
+      "name": "Config hash of readings",
+      "dependent": "Queued jobs read under the old configuration: crates/athena-core/src/run/pin.rs:230-260 `reread_after_configuration_change` and steward.rs:362 `reread_changed_scope`, keyed on the stored `config_sha256`",
+      "kind": "rule",
+      "test": null,
+      "reason": "A changed athena.toml already makes unrun jobs re-read; neither path is edited and `same_scope` (reading.rs:79) reads capability, class and deliverables only, so the model change is one more config change they already handle."
+    },
+    {
+      "name": "Scope closing reason",
+      "dependent": "The retry brief's scope findings: crates/athena-core/src/reading/retry.rs:468 (SCOPE_REASON_PREFIX) and :496 `retry_findings`",
+      "kind": "code",
+      "test": null,
+      "reason": "The reason text from `scope_reason` (mod.rs:1919) is unchanged, so `retry_findings` and the existing test at run/tests.rs:5810-5817 are unaffected; a covered path produces no such reason."
+    },
+    {
+      "name": "New prose files",
+      "dependent": "Boundary-word scan over tracked files: xtask/tests/policy.rs:88-117 and :228, applied to the new doc, prompts, D224 and the changelog",
+      "kind": "rule",
+      "test": "`cargo test -p xtask --test policy`; the new text avoids the whole-word list.",
+      "reason": null
+    },
+    {
+      "name": "Decisions that govern changed code",
+      "dependent": "Decision-link gate on changed paths: docs/decision-links.toml `[[governs]]` and `unreconciled` (decision_links.rs:153); the decision gate in the producer loop (`unreconciled_in_snapshot`, producer.rs:498)",
+      "kind": "rule",
+      "test": null,
+      "reason": "No changed path is governed by a link that the plan edits; D224 is appended without a link or an edit to an older entry, so the gate finds nothing unreconciled. The producer checks this with `grep -n \"run/mod.rs\\|run/producer.rs\" docs/decision-links.toml` and, if a link governs a path, adds a reconciling `[[link]]` in docs/decision-links.toml, which is not planned because no search hit was found for these paths."
+    },
+    {
+      "name": "File and function size thresholds",
+      "dependent": "Code-health check after each landing: crates/athena-core/src/code_health.rs (production-line and function-length thresholds on reading.rs, run/mod.rs, producer.rs)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The check only queues a structural-pass request after a landing and never changes a landing's result (code_health.rs:20-21). The change adds a few short functions and lines, not a new long function."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Content check by reading the reader.md diff, plus the two existing tests that guard the file. `every_role_set_is_within_its_budget` (budgets.rs:355) enforces the 2000-token cap and `system_facts_budgets_match_computed` (budgets.rs:84-120) compares each `- budget <set>:` line of docs/system-facts.md with the computed value, so a stale 'budget reader' line fails. The lib.rs:619-640 test keeps the three governance wordings.",
+      "command": "cargo test -p athena-cli --test budgets && cargo test -p athena-context reader_checks_for_governance_files_and_producer_stops_on_unlisted_ones && wc -c crates/athena-context/prompts/reader.md && grep -n -i \"evidence\\|guess\\|exception\\|question\" crates/athena-context/prompts/reader.md",
+      "observes": "reader.md holds the four tuned points: split work only on evidence, file lists are guesses later agents may revise, record exceptions in assumptions, follow-up questions go to the user through `question`. `wc -c` is at most 2815 (2809 now; the set has 2 tokens spare). The budgets tests pass with the recomputed lines. The governance wording test passes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Content check by reading the diff, and by running the existing verifier-prompt screen and budget tests. The producer.md sentence says the reading is a draft and tells the producer to list in `revisions` (what, reason, evidence, paths) any file, scope or check it must change beyond the listed ones; a revision with no reason counts for nothing. The cap-change verifier.md sentence says: judge against the user's words and the final revised reading, whose revisions the brief lists with their reasons. The generic verifier.md line 8 adds 'and its recorded revisions' to the scope finding. The wording avoids the shapes `check_verifier_prompt` (verify.rs:1550) refuses. A new verify.rs test runs the shipped change fragment and the generic frame through `check_verifier_prompt` and asserts the draft-reading sentence is present.",
+      "command": "git diff -- crates/athena-cap-change/prompts/producer.md crates/athena-cap-change/prompts/verifier.md crates/athena-context/prompts/verifier.md docs/system-facts.md && cargo test -p athena-cli --test budgets && cargo test -p athena-core --lib verifier_prompt",
+      "observes": "Each of the three prompt diffs shows its draft-reading line; the budget lines for producer, verifier (and planner and critic, if they move) are updated and `system_facts_budgets_match_computed` passes; the prompt screen passes.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Content check by reading the diff. It shows the `Revision` type (what, reason, evidence, agent, paths) and `Revision::validate` in records.rs; `ProducerReport.revisions` with serde default and skip-if-empty; the `AnyRecord::parse` arm; `RevisionOutput` and `ProducerOutput.revisions` in outputs.rs; `take_in_revisions`, `scope_outside` and `revision_lines` in reading.rs; and `redact_report` building the stored revisions. The grep shows producer.rs and mod.rs now call `scope_outside` and no longer call `outside_allowed_paths` directly, so the branch sits on the real path.",
+      "command": "git diff -- crates/athena-data/src/records.rs crates/athena-context/src/outputs.rs crates/athena-core/src/reading.rs crates/athena-core/src/run/mod.rs crates/athena-core/src/run/producer.rs && grep -n \"scope_outside\\|outside_allowed_paths\" crates/athena-core/src/run/mod.rs crates/athena-core/src/run/producer.rs crates/athena-core/src/reading.rs",
+      "observes": "One `Revision` type stored with the job's candidate report; one branch that admits an outside path only when a revision with a non-blank reason covers it, called from both production sites.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "New cargo tests, all with `revision` in the name. records.rs: `a_revision_round_trips_inside_the_candidate_report` builds a Candidate2 whose `producer_report.revisions` holds one revision, serializes it with `AnyRecord::to_json`, and calls the production `check_record_file(&record.canonical_path(), bytes)` (records.rs:1474), asserting the record equals the original (the records allow-list accepts the field); `a_candidate_with_a_revision_without_a_reason_is_refused` expects `RecordError::Invalid`; `a_report_without_revisions_is_written_without_the_key` checks no 'revisions' key and that an old report text parses with an empty list. outputs.rs: `the_producer_schema_asks_for_revisions`. briefs.rs: `a_verifier_brief_lists_revisions_and_widens_the_scope_sentence` (revisions listed with their reasons; with none, the golden brief is unchanged). run_pin_tests.rs beside `outside_allowed_paths_returns_a_path_outside...` (line 1291): `a_path_outside_the_deliverables_passes_with_a_covering_revision` (changed `crates/a.rs`, `src/extra.rs`, revision paths [`src/extra.rs`] gives empty), `a_path_outside_the_deliverables_fails_without_a_revision` (gives [`src/extra.rs`]), `a_revision_with_a_blank_reason_covers_nothing` (built in memory), `a_revision_covers_a_directory_and_a_dot_slash_path`, `a_revision_with_a_blank_reason_is_refused_at_intake` (calls `take_in_revisions` with '', spaces and a tab-newline reason: all dropped; a non-blank one kept). run/tests.rs, through the real producer loop and close-time check, in the style of `scope_send_back_*` (tests.rs:5686-5901): `scope_revision_a_covered_path_lands_and_the_verifier_brief_lists_it` runs a job whose reading carries the LIMIT criterion, the fake producer adds NOTES.md and reports `revisions: [{what, reason, evidence, paths:[\"NOTES.md\"]}]`, and asserts state Landed, (producer, verifier) = (1, 1), no '## Sent back' in the prompt, the verifier prompt contains '## Revisions to the reading', the reason and NOTES.md, and the stored candidate's `producer_report.revisions` has one entry; `scope_revision_without_a_reason_is_dropped_and_the_path_is_sent_back` uses a blank reason and asserts the send-back names NOTES.md, the job ends Failed with SCOPE_REASON_PREFIX, and the UI said a revision was dropped. The existing `scope_send_back_*` tests are the unchanged-behavior contrast.",
+      "command": "cargo test -p athena-data --lib revision && cargo test -p athena-context --lib revision && cargo test -p athena-core --lib revision",
+      "observes": "All new tests pass on the final tree. The unlisted-path tests fail on the base as described.",
+      "fails_without": "Base commit: the unit tests do not compile (`Revision`, `scope_outside` and `take_in_revisions` do not exist). The end-to-end test `scope_revision_a_covered_path_lands_and_the_verifier_brief_lists_it` fails on base at run time: the fake producer's report carries `revisions`, `ProducerOutput` denies unknown fields (producer.rs:448-457), so the job fails with 'the producer returned no valid report'. If only the non-test code is reverted: the covered-path tests report the path as outside and fail, the blank-reason intake test finds the revision kept and fails, and the records round-trip test fails to parse the field.",
+      "seam": "Production entry points, all existing: `check_record_file` and `AnyRecord::parse` (records.rs:1474, 1235); `Athena::go` through `run_job` (run/tests.rs:5653), which reaches `producer_loop` (producer.rs:298) and `check_and_verify` (mod.rs:2122) with fake agents. Fakes: the `scoped` script (run/tests.rs:5597, exists) is wrapped by a new closure in the test that adds `out[\"revisions\"]` to the Producer turn's `structured` output and records Verifier `user_prompt`s, the same way tests.rs:5632 and :5467 edit `turn.structured`; it is injected as the `script` argument of `run_job`. New production functions `take_in_revisions` and `scope_outside` are added by plan steps 4 and 5, and the unit tests call them directly with a Reading-free fixture (`paths(..)` helper, run_pin_tests.rs). The logic under test sits in the production code, not in the fake: the fake only supplies a structured report."
+    },
+    {
+      "criterion": 5,
+      "method": "The same new tests as criterion 4 show both directions: refused more (a revision without a reason is dropped and the record refuses it) and refused fewer (a path covered by a revision with a reason is admitted). The newly refused share of existing readings is argued from the code and tests, not measured on real records: the only new refusal needs a revision, no existing candidate carries one (`a_report_without_revisions_is_written_without_the_key` shows an old report parses and is written back unchanged), so the expected share of existing records is 0%, below the brief's 2% estimate. I measured no replay; `records/` is absent from my snapshot. The `refusal_corpus` run is a regression guard only; I read its input-form ids and cite no result.",
+      "command": "cargo test -p athena-data --lib revision && cargo test -p athena-core --lib revision && cargo test -p athena-core --test refusal_corpus",
+      "observes": "The blank-reason refusal tests pass, the covered-path tests pass, and the corpus and `scope_send_back_*` tests show no change for readings without revisions.",
+      "fails_without": "Without the intake rule, `a_revision_with_a_blank_reason_is_refused_at_intake` and `scope_revision_without_a_reason_is_dropped_and_the_path_is_sent_back` fail (the refusal does not happen: more refused is the intended direction). Without `scope_outside` widening, `scope_revision_a_covered_path_lands_and_the_verifier_brief_lists_it` fails (the covered path is still refused: fewer refused is the intended direction).",
+      "seam": "Same as criterion 4. The corpus runner `run(c)` and `refusing_check` (refusal_corpus.rs:3451-3455) exist and are untouched."
+    },
+    {
+      "criterion": 6,
+      "method": "Content check. The athena.toml diff changes only line 12 to `reader = \"claude-fable-5-2\"`; lines 15 (producer_allowed) and 20 (reader_effort) are unchanged. The decisions.md diff only appends `## D224 · ...` after D223 (docs/decisions.md:7350) in D223's shape, with a Provenance bullet naming request 20261221-162315-mpdr, the files read, the commands run and what was not measured. The entry records the model call (reader to claude-fable-5-2 at medium, introspection moving with it), the draft-reading rule, the intake refusal, that revisions live on the candidate report, and that criterion 10 was revised by the plan's file list. The producer cannot call a model, so its report must say that it could not run `claude-fable-5-2` under the pinned Claude Code (athena.toml:60) and that the first reader run after landing is the check; it must not restore the old model.",
+      "command": "git diff -- athena.toml docs/decisions.md && grep -n \"^reader\\|^producer_allowed\\|^reader_effort\" athena.toml && grep -n \"^## D224\" docs/decisions.md",
+      "observes": "One changed config line, one appended entry with a Provenance bullet, no earlier entry edited.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "New test `the_reader_runs_claude_fable_5_2_at_medium_effort` in crates/athena-core/tests/model_roster.rs. It loads the repository's athena.toml with the existing `repo_file(\"athena.toml\")` and `Config::parse` (model_roster.rs:11-22), the same parser as production, and asserts `models.reader == \"claude-fable-5-2\"`, `models.reader_effort == \"medium\"` and `producer_allowed == [\"claude-haiku-5-5\", \"claude-sonnet-5-5\"]`. The existing `the_repository_roles_cover_opus_sonnet_and_haiku` must still pass. `roles_without_sonnet_are_refused` (config.rs:1688-1708), with its `reader` edit removed, still expects `ConfigError::ModelFamily(\"sonnet\")`.",
+      "command": "cargo test -p athena-core --test model_roster && cargo test -p athena-data --lib roles_without",
+      "observes": "The new test and the existing roster and config tests pass.",
+      "fails_without": "On the base commit `models.reader` is claude-sonnet-5-5, so the new assertion `reader == \"claude-fable-5-2\"` fails.",
+      "seam": "Production entry `athena_data::Config::parse` on the real repository file; `repo_file` exists (model_roster.rs:11). Nothing is doubled."
+    },
+    {
+      "criterion": 8,
+      "method": "Content check. The new doc says how Sri judges the change by two measures, each with the record field that counts it. (1) Misread rejections: jobs that stopped as a misread, `stopped_as_misread` (reading/retry.rs:626) over a critique's `request_reading_mismatch` (records/plan.rs:171), plus the verifier's own `request_misread` flag on the verification record. (2) Readings later revised: the candidates whose `producer_report.revisions` is non-empty, counted per job, split by each revision's `agent` and `reason`. It says how to read the two together, that only the producer writes revisions today, that criteria and check revisions are text only, that the share is zero until a producer reports one, that I measured neither base figure, and that this job's own plan revised criterion 10's list. It avoids the banned boundary words (xtask/tests/policy.rs:88-117).",
+      "command": "ls docs/design/draft-reading.md && grep -n \"request_reading_mismatch\\|stopped_as_misread\\|revisions\\|reason\\|agent\\|producer_report\" docs/design/draft-reading.md",
+      "observes": "The doc exists, names both measures and the fields that count them, and every field it names exists in the code. `cargo test -p xtask --test policy` passes with it.",
+      "fails_without": null
+    },
+    {
+      "criterion": 9,
+      "method": "The three recorded Athena checks on the final tree (fmt, clippy, test), cited from their recorded results, not rerun in full by the verifier. The producer runs `cargo check --all-targets --locked` after adding the fields, so the compiler lists every literal.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three pass on the same tree.",
+      "fails_without": "A missed `revisions` field in a `ProducerReport` literal, or a missed `revisions` field in an `AcceptedReading` literal, is a compile error, so the whole run fails; a stale budget line fails `system_facts_budgets_match_computed`; the config test panics if its stale `reader` edit stays.",
+      "seam": "Production entry: Athena's recorded checks. No seam is needed."
+    },
+    {
+      "criterion": 10,
+      "method": "Content check. CHANGELOG.md gets one bullet at the top of Unreleased > Changed (shape of CHANGELOG.md:8-12: root cause, fix, limits, tests) for the draft reading, the producer `revisions` channel, the reader prompt and the model change, and it names the introspection side effect. The criterion's 'deliverables are the only changed paths' cannot hold literally: `git diff --stat` shows the 13 deliverables plus 12 named extra paths, each required for a compile or the mechanism, and the plan's file list says why for each. The producer's report lists each extra path with its reason (the draft-reading rule applied to this job), and draft-reading.md and D224 say so.",
+      "command": "git diff --stat && grep -n -m1 \"Unreleased\" CHANGELOG.md",
+      "observes": "A changelog bullet is present; the changed path set equals the plan's file list, deliverables plus the 12 listed extras, with no other path.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [
+    "User: Revisions are stored on the candidate's producer report in the job's records, not on the reading record itself. A reading is written before any later agent runs, so a field on it has no writer and would force edits to 9 more files that build a `Reading`. Criteria 3 and 4 say 'stored with the reading'; do you accept the report as that place, with 'readings later revised' counted as jobs whose candidate report holds revisions? Default if unanswered: proceed this way and say so in D224 and the doc.",
+    "User: The brief's criterion 10 says the deliverables are the only changed paths, but the mechanism needs 12 more paths (listed in files, each marked OUTSIDE, with its reason). Do you accept the deliverable list as widened by them? Default if unanswered: proceed, and the producer lists each extra path with its reason in its report.",
+    "Host: Can the pinned Claude Code (2.1.302, athena.toml:60) run the model id `claude-fable-5-2`? The code passes the id through unchanged (reading.rs:707) and shows nothing about which ids the CLI accepts, and the producer cannot call a model. The job output must say it could not run the model here and that the first reader run after landing is the check; it must not restore the old model silently."
+  ],
+  "producer_section_sha256": "e650c7faf7335c5ed4d094f8d0ab1b6b159704fff636de89429f41e3553684da"
+}

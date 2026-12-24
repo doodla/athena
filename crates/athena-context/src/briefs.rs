@@ -81,6 +81,9 @@ pub struct AcceptedReading {
     pub deliverables: Vec<(String, DeliverableAction, bool)>,
     pub out_of_scope: Vec<String>,
     pub defaults: Vec<AppliedDefault>,
+    /// The reading is a draft: each revision a later agent recorded, with its reason, one line each. Empty
+    /// for a reading nobody revised, which leaves every brief as it was.
+    pub revisions: Vec<String>,
 }
 
 impl AcceptedReading {
@@ -119,6 +122,7 @@ impl AcceptedReading {
                     how: d.how.clone(),
                 })
                 .collect(),
+            revisions: Vec::new(),
         }
     }
 
@@ -333,6 +337,13 @@ fn reading_sections(out: &mut String, reading: &AcceptedReading) {
             ""
         };
         let _ = writeln!(out, "- {path} ({}){note}", action(*a));
+    }
+    if !reading.revisions.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Revisions to the reading (each recorded with its reason)\n"
+        );
+        list(out, &reading.revisions, "");
     }
     let _ = writeln!(out, "\n## Out of scope\n");
     list(out, &reading.out_of_scope, "(nothing stated)");
@@ -1589,11 +1600,22 @@ pub fn verifier_brief_with_evidence(
     );
     let _ = writeln!(out, "## Request (verbatim)\n\n{}\n", quote(&inputs.request));
     reading_sections(&mut out, &inputs.reading);
-    let _ = writeln!(
-        out,
-        "## Scope\n\nThe expected deliverables list is the one statement of scope. A changed file that is not on that \
-         list is the scope finding, judged against the list and not against the wording of a criterion.\n"
-    );
+    if inputs.reading.revisions.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Scope\n\nThe expected deliverables list is the one statement of scope. A changed file that is not on that \
+             list is the scope finding, judged against the list and not against the wording of a criterion.\n"
+        );
+    } else {
+        // The reading is a draft: the revisions recorded with a reason are part of the final reading.
+        let _ = writeln!(
+            out,
+            "## Scope\n\nThe expected deliverables list and the revisions above are the one statement of scope. A changed \
+             file that is on neither is the scope finding, judged against them and not against the wording of a criterion. \
+             Judge each revision against the user's words: a revision whose evidence does not support its reason is a \
+             finding.\n"
+        );
+    }
     if inputs.soundness {
         soundness_section(
             &mut out,
@@ -3180,6 +3202,45 @@ mod tests {
         assert!(
             brief.contains("judged against the list and not against the wording of a criterion")
         );
+    }
+
+    #[test]
+    fn a_verifier_brief_lists_revisions_and_widens_the_scope_sentence() {
+        let mut reading = AcceptedReading::new(&reading(), &defaults(), |_| false);
+        let inputs = |reading: AcceptedReading| VerifierInputs {
+            job: "20261010-153012-k7q2".into(),
+            request: "change the demo".into(),
+            reading,
+            candidate: CandidateView {
+                base: "1".repeat(40),
+                candidate: "2".repeat(40),
+                stat: String::new(),
+                diff: String::new(),
+            },
+            checks: vec![],
+            commands: vec![],
+            tool_config_from_base: vec![],
+            pin: None,
+            replay: None,
+            soundness: false,
+        };
+        let plain = verifier_brief(&inputs(reading.clone()), true);
+        assert!(!plain.contains("## Revisions to the reading"));
+        assert!(plain.contains("The expected deliverables list is the one statement of scope."));
+        reading.revisions =
+            vec!["producer: NOTES.md joins the list. Reason: the note explains the rule. Evidence: x. Paths: NOTES.md.".into()];
+        let revised = verifier_brief(&inputs(reading), true);
+        let (_, after) = revised
+            .split_once("## Revisions to the reading (each recorded with its reason)")
+            .expect("the revisions are listed");
+        assert!(
+            after.contains(
+                "- producer: NOTES.md joins the list. Reason: the note explains the rule."
+            )
+        );
+        assert!(revised.contains("the revisions above are the one statement of scope"));
+        assert!(revised.contains("A changed file that is on neither is the scope finding"));
+        assert!(!revised.contains("The expected deliverables list is the one statement of scope."));
     }
 
     #[test]

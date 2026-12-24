@@ -48,7 +48,7 @@ use athena_data::records::{
     HoldRecord, HoldState, Intervention, InterventionCategory, InterventionSource,
     IntrospectionRecord, IntrospectionStatus, IntrospectionTrigger, Invocation, OTHER_READING_RULE,
     OutcomeState, PreventionKind, PriorityRecord, Quantiles, Reading, ReadingAttempt,
-    ReadingRefusal, Replay, ReplayRefusal, Request, Role,
+    ReadingRefusal, Replay, ReplayRefusal, Request, Revision, Role,
 };
 use athena_data::{JobId, RecordId};
 use athena_gate::redact::Redactor;
@@ -72,6 +72,56 @@ pub use retry::*;
 pub use surveys::*;
 pub use terms::*;
 pub use topics::*;
+
+/// The reading is a draft: a later agent may revise it with evidence, and the revision keeps its reason.
+/// This keeps the revisions a report carries that have a reason; one with a blank reason counts for
+/// nothing, so it is dropped here, before anything is stored (see [`Revision::validate`]).
+pub fn take_in_revisions(revisions: Vec<Revision>) -> Vec<Revision> {
+    revisions
+        .into_iter()
+        .filter(|r| r.validate().is_ok())
+        .collect()
+}
+
+/// The changed paths outside what the reading allows: the deliverables in `allowed`, widened by the paths
+/// of every revision that has a reason. A revision with a blank reason covers nothing, even when it was
+/// built in memory. Matching (`./`, directories ending in `/`) is that of
+/// [`crate::run::outside_allowed_paths`], which this calls.
+pub fn scope_outside(
+    revisions: &[Revision],
+    allowed: &[String],
+    changed: &[String],
+) -> Vec<String> {
+    let mut widened = allowed.to_vec();
+    for revision in revisions.iter().filter(|r| r.validate().is_ok()) {
+        for path in &revision.paths {
+            if !widened.contains(path) {
+                widened.push(path.clone());
+            }
+        }
+    }
+    crate::run::outside_allowed_paths(&widened, changed)
+}
+
+/// One line per revision for the verifier's brief: who, what, why, the evidence and the paths it covers.
+pub fn revision_lines(revisions: &[Revision]) -> Vec<String> {
+    revisions
+        .iter()
+        .map(|r| {
+            let mut line = format!(
+                "{}: {}. Reason: {}. Evidence: {}.",
+                r.agent.as_str(),
+                r.what.trim(),
+                r.reason.trim(),
+                r.evidence.trim()
+            );
+            if !r.paths.is_empty() {
+                line.push_str(&format!(" Paths: {}.", r.paths.join(", ")));
+            }
+            line
+        })
+        .collect()
+}
 
 /// Whether two readings promise the same work: the same capability, the same class of work, and the same
 /// deliverables (path and action). Probabilities, wording, criteria and forecasts may differ. A reading
@@ -4431,6 +4481,7 @@ mod tests {
                     deliverables: vec![],
                     out_of_scope: vec![],
                     defaults: vec![],
+                    revisions: vec![],
                 },
                 checks: vec![],
                 commands: vec![],
@@ -4815,6 +4866,7 @@ mod tests {
             learnings: vec![],
             desires: vec![],
             no_change: None,
+            revisions: vec![],
         });
         candidate
     }
