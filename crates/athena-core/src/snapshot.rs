@@ -1,6 +1,6 @@
 //! The evidence snapshot: a read-only copy of `records/`, `landings/` and main's first-parent history,
-//! written at dispatch outside the producer's working copy, so a producer or verifier can check a claim about
-//! real records without the working copy holding any.
+//! written at dispatch outside the working copy, so a planner, critic, producer or verifier can check a claim
+//! about real records without the working copy holding any.
 //!
 //! The snapshot is runtime state under the job's state directory (`<state>/jobs/<id>/evidence`), not a record
 //! file. It holds:

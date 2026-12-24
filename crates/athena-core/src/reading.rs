@@ -512,6 +512,19 @@ fn check_reading_size(
 }
 
 impl Athena {
+    /// The job's evidence snapshot, for a role that may read it, once dispatch has written it. The producer,
+    /// the verifier, the planner and the critic may read it (never write it); the reader may not. The policy
+    /// file, the read directories and the planning briefs all take the path from here, so a brief never names
+    /// a directory the policy refuses.
+    pub(crate) fn evidence_for(&self, job: &JobId, role: Role) -> Option<PathBuf> {
+        Some(crate::snapshot::evidence_dir(&self.state, job)).filter(|dir| {
+            matches!(
+                role,
+                Role::Producer | Role::Verifier | Role::Planner | Role::Critic
+            ) && dir.is_dir()
+        })
+    }
+
     /// Builds the invocation spec common to every role.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn agent_spec(
@@ -534,9 +547,7 @@ impl Athena {
         let job_dir = self.state.job_dir(job);
         let scratch = job_dir.join("agent");
         std::fs::create_dir_all(&scratch)?;
-        // The producer and the verifier may read the job's evidence snapshot, once dispatch has written it.
-        let evidence = Some(crate::snapshot::evidence_dir(&self.state, job))
-            .filter(|dir| matches!(role, Role::Producer | Role::Verifier) && dir.is_dir());
+        let evidence = self.evidence_for(job, role);
         let policy = Policy {
             role,
             root: snapshot.to_path_buf(),

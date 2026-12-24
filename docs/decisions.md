@@ -7676,3 +7676,81 @@ should replace those estimates with its figures.
   D08, D169. Ran: `cargo test -p athena-core --lib steward`, `cargo test -p athena-git`,
   `cargo test -p athena-data` and `cargo test -p athena-cli --test steward`. Not measured: whether repeat patching
   falls after the requests are built.
+
+## D228 · The planner and the critic may read the job's evidence snapshot, read-only, and their briefs say it is there; D08 is checked and stands
+
+- **Status:** Accepted and built. Files: `crates/athena-core/src/reading.rs` (`evidence_for`, used by `agent_spec`),
+  `crates/athena-core/src/run/planning.rs`, `crates/athena-core/src/run/mod.rs`,
+  `crates/athena-context/src/briefs.rs` and `crates/athena-context/src/briefs/planner.rs`
+  (`planning_evidence_section`, `planner_brief_with_evidence`, `critic_brief_with_evidence`),
+  `crates/athena-agent/src/policy.rs`, `crates/athena-agent/src/lib.rs`, `crates/athena-core/src/snapshot.rs`,
+  `crates/athena-core/src/run/tests.rs`, `docs/system-facts.md`, `docs/design/job-planning.md` and `CHANGELOG.md`.
+- **Case:** Sri asked whether job planning is worth its cost. As the request states (figures not re-measured here): since
+  1 December, 21 planned jobs were rejected at the final review, and in five of them the plan did not fit the real cases
+  the request was about: 20261108-083542-0bkk, 20261216-154309-22ad, 20261219-070243-0nmx, 20261220-154258-6zfy and
+  20261221-162303-2f9c. The verifier found each mismatch by reading Athena's own records. The five jobs are evidence
+  only; none is retried here and none of their candidate work is kept. Job 22ad, read in this job's evidence snapshot:
+  its request cited introspections of the refused landing push to the owner's working branch
+  (`records/introspections/2026-12/20261215-153708-4ptf.json` says the local branch ended up 4 commits ahead and 2859
+  behind the remote, and `records/introspections/2026-12/20261216-154250-j0wq.json` says GitHub refused the landing
+  push to the working branch with HTTP 403). The plan probed the `athena/<job>` branches of stacked jobs instead. The
+  critic's round 1 (`records/jobs/2026-12/20261216-154309-22ad/critique-1.json`, verdict revise) said the plan did not
+  cite the 403 text of the six introspections to show the refusals were credential-wide; the critic accepted the plan in round 3
+  (`records/jobs/2026-12/20261216-154309-22ad/critique-3.json`, verdict accept). The verifier's blocker (`records/jobs/2026-12/20261216-154309-22ad/verification.json`, finding 1) says the introspections
+  name the refused push as the working branch and that the probe would have passed on the recorded landing; its third
+  finding says D198 called the refusals unreadable when they were in the evidence snapshot. The rejection is also
+  recorded as `records/introspections/2026-12/20261217-004300-fbh3.json`, which says the reading was never checked
+  against the recorded failures it was meant to prevent.
+- **Root cause:** `agent_spec` gave the evidence directory (`Policy::evidence` and the hook's read directories) only
+  to the producer and the verifier, and the planner and critic briefs never named it. The snapshot is written at
+  dispatch, before planning runs, so the records existed on disk; the two roles that decide what a job builds could not
+  reach them, and they planned and reviewed on invented examples and agreed with each other.
+- **Decision:** One helper, `Athena::evidence_for(job, role)`, returns the job's evidence directory for the producer,
+  verifier, planner and critic when it exists. `agent_spec` takes both the policy field and the read directories from
+  it, and both planning rounds take the path for the brief from it, so the policy and the brief cannot disagree. A
+  planning-specific brief section (`planning_evidence_section`, after the reading and the system facts) names the path;
+  says it holds `records/`, `landings/` and `history.json`; says to read the real cases before planning (the critic: to
+  check the plan's claims about real cases against them); says the tools are Read, Grep and Glob only, so there is no
+  `status --snapshot` run; says it is read-only and that the working copy still has no `records/`; and says to cite
+  files in it by the path inside it, not the machine path. `planner_brief` and `critic_brief` keep their signature and
+  text; the `_with_evidence` functions with no path return the same text. `planning_grant` is unchanged: Read, Grep
+  and Glob, no writes. Both briefs go to the agent only, and no stored brief for either role exists, so no
+  placeholder is stored. A missing directory gives the old behavior (no field, no read directory, no section).
+  Exits of the planning rounds are unchanged: only the inputs of the two agent calls change. D08 was checked: it
+  governs `crates/athena-git/src/snapshot.rs` and `run/candidate.rs`, and neither is touched.
+- **Limits:** This gives the roles the information; it does not make them use it, and it does not claim to prevent
+  the five rejections. The planner and critic may read a lot, so their tokens and time can rise; the caps
+  (`planner_usd`, `critic_usd` and the timeouts) are unchanged. No saving is claimed. Whether planned jobs are still
+  rejected for not fitting the real cases, and what planning costs per landed job before and after, is for the person
+  running Athena to read from the records (jobs, critiques, invocations); nothing here measures it. The roles'
+  working copy still has no `records/`, so a plan cannot be checked for real cases from the working copy alone.
+  **Prose-only:** that the planner reads the records and plans from them, and that the critic checks the plan's claims
+  against them.
+- **Alternatives:** A separate `plan_evidence` field in `Policy`: rejected, the documented meaning of `evidence` (a
+  directory outside the snapshot that may be read, never written) already fits. Copying the records into the planner's
+  working copy: rejected, it contradicts the system fact that the working copy has no `records/`, makes them
+  writable, and lets them leak into the plan's file list. Adding the section to `planner.md` and `critic.md`:
+  rejected, the planner prompt set has 12 tokens left. Reusing the producer's `evidence_section`: rejected, it tells
+  the reader to run a cargo command that the planning grant refuses. A new field on `PlannerInputs` and
+  `CriticInputs`: rejected, every constructor would change; the wrapper functions avoid that. A status section that
+  counts planned jobs rejected for not fitting real cases, a rule that classes old rejections, a check that refuses a
+  plan that cites no real record, and a gate or marker: all rejected, because Sri's reply left the before-and-after
+  measurement to the person running Athena, and the cause is missing access, not a missing refusal.
+- **Reversal cost:** Low. Make `evidence_for` return the directory for the producer and the verifier only, and drop the
+  two `_with_evidence` calls in `planning.rs` and this entry. No record, config key or file format changes. Expected
+  share of past accepted readings newly refused by the reading rules: 0% (no reading rule changed).
+- **Provenance:** Cause: the planner and critic had no reach to records (above). Sri's reply to the first reading left
+  the before-and-after measurement to the person running Athena, so no report in `athena status`, no rule that classes
+  old rejections, and no new check, gate or marker is added. The request's figures are as stated, not re-measured.
+  Read, in this job's evidence snapshot: `records/jobs/2026-12/20261216-154309-22ad/verification.json`,
+  `records/jobs/2026-12/20261216-154309-22ad/critique-1.json`,
+  `records/jobs/2026-12/20261216-154309-22ad/critique-3.json`,
+  `records/introspections/2026-12/20261217-004300-fbh3.json`,
+  `records/introspections/2026-12/20261217-052134-yebb.json`,
+  `records/introspections/2026-12/20261215-153708-4ptf.json` and
+  `records/introspections/2026-12/20261216-154250-j0wq.json`. Read in the code: `reading.rs` (`agent_spec`),
+  `run/planning.rs`, `run/mod.rs` (the snapshot is written before `plan_round`), `briefs.rs`, `briefs/planner.rs` and
+  `policy.rs`. Ran: `cargo test -p athena-agent evidence`, `cargo test -p athena-context evidence`,
+  `cargo test -p athena-core planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief`,
+  `cargo test -p athena-core the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch`,
+  and with the old role filter put back for a moment, both of those core tests failed.

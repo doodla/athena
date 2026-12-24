@@ -24,7 +24,8 @@ pub use boundary::{
 pub use plan::{producer_prompt_with_plan, render_plan_section};
 pub use planner::{
     CallSite, CallerList, CriticInputs, DeliverableFact, EarlierRound, FunctionCallers,
-    PlanRevision, PlannerInputs, critic_brief, planner_brief,
+    PlanRevision, PlannerInputs, critic_brief, critic_brief_with_evidence, planner_brief,
+    planner_brief_with_evidence,
 };
 pub use reader::{
     CHANGELOG_DEFAULT_PHRASE, CHANGELOG_PATH, CODE_SURVEY_GUIDE, CRITERIA_RULES_HEADING,
@@ -719,6 +720,11 @@ pub fn evidence_placeholder(job: &str) -> String {
     format!("<state>/jobs/{job}/evidence")
 }
 
+/// What the evidence snapshot holds, said the same way in every brief that names it.
+const EVIDENCE_HOLDS: &str = "It holds `records/` (every file under records/ at the base commit), `landings/` (the landing records) \
+     and `history.json` (the base commit and the newest 200 first-parent commits of main: hash, commit \
+     time, subject, trailers).";
+
 /// The "Evidence snapshot" section: where the real records are for a check that needs them, shown only when
 /// the job has a snapshot.
 fn evidence_section(out: &mut String, path: Option<&str>) {
@@ -731,13 +737,32 @@ fn evidence_section(out: &mut String, path: Option<&str>) {
          Athena copied the real records when this job was dispatched into a read-only directory outside your \
          working copy:\n\n\
          - path: {path}\n\n\
-         It holds `records/` (every file under records/ at the base commit), `landings/` (the landing records) \
-         and `history.json` (the base commit and the newest 200 first-parent commits of main: hash, commit \
-         time, subject, trailers). Every check of real records, such as counting jobs, reading an earlier job's \
+         {EVIDENCE_HOLDS} Every check of real records, such as counting jobs, reading an earlier job's \
          records or comparing a claim with history, uses this snapshot and not the working copy. Read it with \
          the Read, Grep and Glob tools, or run `cargo run -p athena-cli -- status --snapshot {path}`, which \
          prints the job counts, the history summary and the throughput section from it. It is read-only: a \
          write to it fails. The working copy still has no records/.\n"
+    );
+}
+
+/// The "Evidence snapshot" section of the planner and critic briefs, shown only when the job has a snapshot.
+/// They have the Read, Grep and Glob tools and no shell, so unlike [`evidence_section`] it names no command.
+/// `use_line` says what each role does with the records before it writes or reviews a plan.
+pub(crate) fn planning_evidence_section(out: &mut String, path: Option<&str>, use_line: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "## Evidence snapshot\n\n\
+         Athena copied the real records when this job was dispatched into a read-only directory outside your \
+         working copy:\n\n\
+         - path: {path}\n\n\
+         {EVIDENCE_HOLDS} {use_line} A plan built on examples that were invented and not read has failed \
+         before. You have the Read, Grep and Glob tools only: no shell, so no `status --snapshot`. It is \
+         read-only: a write to it fails. The working copy still has no records/. In a plan or a critique, cite \
+         a file of the snapshot by its path inside it (`records/...`, `landings/...`), not by the full path \
+         above.\n"
     );
 }
 
@@ -4791,6 +4816,84 @@ mod tests {
         // With a path the brief only grows by the section.
         let with = verifier_brief_with_evidence(&verifier, None, Some(EVIDENCE), true);
         assert!(with.len() > verifier_brief(&verifier, true).len());
+    }
+
+    /// What a planner or critic brief says about the evidence snapshot: the path, what it holds, that the
+    /// tools are Read, Grep and Glob, that it is read-only, that the working copy has no `records/`, and
+    /// that a plan cites snapshot-relative paths.
+    fn assert_names_the_snapshot_for_planning(who: &str, brief: &str) {
+        assert_eq!(brief.matches("## Evidence snapshot").count(), 1, "{who}");
+        assert_eq!(brief.matches(&format!("- path: {EVIDENCE}")).count(), 1);
+        for needed in [
+            "`records/`",
+            "`landings/`",
+            "`history.json`",
+            "hash, commit time, subject, trailers",
+            "Read, Grep and Glob tools only: no shell",
+            "read-only",
+            "The working copy still has no records/.",
+            "cite a file of the snapshot by its path inside it (`records/...`, `landings/...`), not by the full path",
+        ] {
+            assert!(brief.contains(needed), "the {who} brief omits {needed:?}");
+        }
+        // The producer's section sends the reader to a command the planning grant refuses.
+        let at = brief.find("## Evidence snapshot").unwrap();
+        let section = &brief[at..];
+        let section = &section[..section[3..].find("\n## ").map_or(section.len(), |n| n + 3)];
+        assert!(!section.contains("cargo run"), "{who}: {section}");
+        assert!(!section.to_lowercase().contains("cost"), "{who}: {section}");
+    }
+
+    #[test]
+    fn the_planner_brief_names_the_evidence_snapshot_and_says_to_read_the_real_cases_first() {
+        let brief = planner_brief_with_evidence(&planner_inputs(None), Some(EVIDENCE));
+        assert_names_the_snapshot_for_planning("planner", &brief);
+        assert!(brief.contains("Before you plan, read the real cases the request is about"));
+        // After the reading and the system facts, before the checks.
+        assert!(
+            brief.find("## System facts").unwrap() < brief.find("## Evidence snapshot").unwrap()
+        );
+        assert!(
+            brief.find("## Evidence snapshot").unwrap()
+                < brief
+                    .find("## Checks Athena will run on the result")
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn the_critic_brief_names_the_evidence_snapshot_and_says_to_check_the_plans_real_cases() {
+        let brief = critic_brief_with_evidence(&critic_inputs(), Some(EVIDENCE));
+        assert_names_the_snapshot_for_planning("critic", &brief);
+        assert!(brief.contains("Before you review, check the plan's claims about real cases"));
+        assert!(
+            brief.find("## Evidence snapshot").unwrap()
+                < brief.find("## Plan under review").unwrap()
+        );
+    }
+
+    #[test]
+    fn planning_briefs_without_an_evidence_path_are_the_briefs_they_were() {
+        let planner = planner_inputs(None);
+        assert_eq!(
+            planner_brief_with_evidence(&planner, None),
+            planner_brief(&planner)
+        );
+        assert!(!planner_brief(&planner).contains("Evidence snapshot"));
+        let critic = critic_inputs();
+        assert_eq!(
+            critic_brief_with_evidence(&critic, None),
+            critic_brief(&critic)
+        );
+        assert!(!critic_brief(&critic).contains("Evidence snapshot"));
+        // With a path the brief only grows by the section.
+        assert!(
+            planner_brief_with_evidence(&planner, Some(EVIDENCE)).len()
+                > planner_brief(&planner).len()
+        );
+        assert!(
+            critic_brief_with_evidence(&critic, Some(EVIDENCE)).len() > critic_brief(&critic).len()
+        );
     }
 
     #[test]
