@@ -7346,3 +7346,55 @@ should replace those estimates with its figures.
   excused_test`, `cargo test -p athena-data --lib excused`, `cargo test -p athena-core --test refusal_corpus`.
   Not measured: the added build time of a genuine failure, how many past rejections this would have prevented,
   and the share of jobs whose pull request CI stays red after an excusal.
+
+## D223 · The producer's list of decisions also finds an entry that names a file by its file name or a trailing part of its path; the base commit's file tree decides which names are ambiguous
+
+- **Status:** Accepted and built; information only. Amends D219 in prose only: its Limits sentence that only a full
+  path is found no longer holds, and the gate and the `[[governs]]` list are as D156 and D219 left them. Files:
+  `crates/athena-data/src/decision_links.rs`, `crates/athena-core/src/run/checks.rs`,
+  `crates/athena-context/src/briefs.rs`, `crates/athena-core/src/run/tests.rs`, `crates/athena-cli/src/decisions.rs`,
+  `docs/decision-links.toml` and `CHANGELOG.md`.
+- **Case:** Failure class behavior-change-leaves-contradicting-decision-record-caught-only-at-final-verdict (class
+  20261104-153440-xf17), seen in seven jobs after D219 built a list from the log's citations. The introspections are
+  20261104-153423-esay (job 20261010-225741-yvk0), 20261106-012825-ay9k (job 20261105-180339-w5h7),
+  20261106-042756-h268 (job 20261102-223344-sqs9), 20261106-191104-tvy1 (job 20261106-185252-bhjf),
+  20261108-010633-1v8s (job 20261108-004822-e16j), 20261217-223443-dqwx (job 20261215-091445-50y0) and
+  20261223-052117-bpj8 (job 20261222-194513-16t4). In the last, D122 states a rule about the priority record and
+  names `reading.rs` only by its file name, so the list gave the producer no decision to reconcile.
+- **Root cause:** The producer's list of decisions about its files read only entries that cite a file by its full
+  path, so a decision that names the file by its file name or a trailing part of its path was not shown, and a change
+  that reverses it was found only at the final verdict. The log mostly names files by file name (`reading.rs`,
+  `ontology.rs`) or by a trailing part (`run/checks.rs`); 29 lines of it cite a bare `reading.rs`.
+- **Decision:** `citing_decisions_in(log, planned, tree)` and `decisions_for_in(links, log, planned, tree)` in
+  `crates/athena-data/src/decision_links.rs` take the paths of the base commit's files. A backticked token names a
+  planned path when it is a trailing part of it, cut at a `/` (so `reading.rs` and `run/checks.rs` both qualify),
+  whose last segment holds a `.`, and no other file of the tree and no other planned path ends the same way. A
+  trailing `:<n>` or `::item` is ignored as before. The tree decides what is ambiguous (`mod.rs`, `lib.rs`,
+  `main.rs`, `checks.rs`, `reconcile.rs`), so no list of names is kept by hand; a top-level file equal to the token
+  counts as another file, so `README.md` does not name `docs/README.md`. `CHANGELOG.md`, `docs/decisions.md` and
+  `docs/decision-links.toml` stay unmatched, and an empty tree switches the form off. `citing_decisions` and
+  `decisions_for` keep their signatures and call the new functions with an empty tree. `Athena::governing_decisions`
+  reads the base commit's tree with `ls_tree` (an unreadable tree gives an empty one) and calls `decisions_for_in`.
+  The producer's section says an entry cites a path in full or by a file name or trailing part that no other file
+  bears, and that a shared name is listed only for an entry with the full path, so the producer searches the log for
+  it. The match is advice: the planned full path is listed with `from_log` true, and `unreconciled` and the gate do
+  not read it.
+- **Limits:** A name or trailing part that another file bears is still found only when an entry gives the full path
+  or a longer trailing part. A directory name such as `run/`, a help text or constant that no entry names, and a
+  token for a file that was renamed or deleted are not matched. A heavily cited file gives a longer list (29 lines
+  cite a bare `reading.rs`). The effect on producers is not measured. The verifier brief does not carry this section,
+  so it is unchanged.
+- **Alternatives:** A hand-kept list of ambiguous names (`mod.rs`, `lib.rs`, `main.rs`, `tests.rs`, `README.md`):
+  rejected, it is another hand-kept list, the cause D219 named, and it still lists decisions about another file of
+  the same name. Bare file names only: rejected, `run/mod.rs` and `gh/transport.rs` are cited by a trailing part and
+  a file name is the one-segment case of the same rule. A check that holds a job for an unreconciled name-cited
+  decision: rejected, the information can prevent the failure and a refusal needs a stated share. Backfilling
+  `[[governs]]`: rejected, it repeats the hand-kept list.
+- **Tradeoff:** One `ls_tree` call per job at dispatch, and a few more lines in the producer's section.
+- **Reversal cost:** Delete `citing_decisions_in`, `decisions_for_in`, `token_names` and `ends_with_segments`, restore
+  the call in `governing_decisions` and the section text, and remove the tests, the link, this entry and the
+  changelog bullet. Expected share of past accepted readings newly refused, 0%.
+- **Provenance:** Request 20261223-052144-av7k. Read: `decision_links.rs`, `run/checks.rs`, `run/mod.rs`,
+  `briefs.rs`, `docs/decision-links.toml`, D122 and D163. Ran: `cargo test -p athena-data decision_links`,
+  `cargo test -p athena-context governing_decisions`, `cargo test -p athena-core --lib the_producer_prompt_names` and
+  `cargo test -p athena-cli decisions`. Not measured: the effect on producers.

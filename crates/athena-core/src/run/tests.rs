@@ -5168,6 +5168,44 @@ mod produce_and_verify_order_tests {
     }
 
     #[test]
+    fn the_producer_prompt_names_a_decision_the_log_cites_by_file_name() {
+        use athena_context::briefs::{GOVERNING_HEADING, producer_prompt_with_governing};
+        // D10 names `reading.rs` by its file name only; the list governs nothing planned.
+        let repo = repo();
+        commit_file(&repo, "docs/decision-links.toml", GOVERNING_SRC);
+        commit_file(
+            &repo,
+            "docs/decisions.md",
+            "# Decisions\n\n## D10 · The reader\n\n- Describes `reading.rs`.\n- **Provenance:** a\n",
+        );
+        commit_file(&repo, "crates/x/src/reading.rs", "pub fn read() {}\n");
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            counting(Arc::default(), None),
+        );
+        let planned = ["crates/x/src/reading.rs".to_string()];
+        let found = athena.governing_decisions("HEAD", &planned);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].decision, "D10");
+        assert!(found[0].from_log, "advice only: {found:?}");
+        assert_eq!(found[0].paths, planned);
+        let prompt = producer_prompt_with_governing("PROMPT", &found);
+        assert!(prompt.contains(GOVERNING_HEADING), "{prompt}");
+        assert!(
+            prompt.contains("\n- crates/x/src/reading.rs: D10\n"),
+            "{prompt}"
+        );
+
+        // A second file with the same name makes the name ambiguous: no decision is listed for it.
+        commit_file(&repo, "crates/y/src/reading.rs", "pub fn read() {}\n");
+        assert!(athena.governing_decisions("HEAD", &planned).is_empty());
+    }
+
+    #[test]
     fn governed_edit_with_an_amending_entry_and_link_reaches_the_verifier() {
         use athena_data::decision_links::GATE_REASON_PREFIX;
         let repo = governed_repo(GOVERNING);

@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-052144-av7k",
+  "round": 1,
+  "at": "2026-12-24T01:19:28.640394699Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The uniqueness guard looks only at the planned paths, not the repository tree, so a file name matches decisions about other files with the same name. The plan's own real-log example is such a false match.",
+      "evidence": "Glob of the snapshot finds crates/athena-cli/tests/reconcile.rs, crates/athena-core/src/reconcile.rs and crates/athena-gate/src/reconcile.rs, plus crates/athena-core/src/checks.rs, crates/athena-core/src/reading/checks.rs and crates/athena-core/src/run/checks.rs. In docs/decisions.md:4564, D163 says 'The stand-ins of `crates/athena-cli/tests/slot_exec.rs`, `reconcile.rs`, `checks.rs`, `reading.rs`'. There `reconcile.rs` is the CLI test file, yet the plan proposes asserting D163 for planned crates/athena-core/src/reconcile.rs. Under the planned-only guard, any job that plans one of the three reconcile.rs files gets every decision that cites any of them, and the test would lock that false match in as correct. The five-name stop-list is a hand-kept list. A careful engineer would reject both as the wrong scope. Tree-wide uniqueness is available: Athena::governing_decisions (run/checks.rs:818) holds self.git, and docs_at (run/checks.rs:802) already lists the base tree with ls_tree_under. Fix: Match a file name only when it is unique among the files of the base commit's tree, not just among the planned paths. Pass the base tree's paths into the scan, for example with a new `decisions_for_in(base_links, log, planned, tree_paths)` called from governing_decisions with the ls_tree listing, keeping `decisions_for` as a wrapper for existing callers. Then mod.rs, lib.rs, main.rs, checks.rs and reconcile.rs are left out because the tree shows they are ambiguous, with no hand-kept AMBIGUOUS_NAMES. Add the dependents this creates (run/checks.rs:823 and its run tests) with their test commands. Replace the D163/reconcile.rs real-log assertion with a true match whose file name is unique in the tree (see the next finding).",
+      "location": "Plan Decision 1 (`names_by_basename`: 'exactly one planned path has that file name'); Demonstration for criterion 5 (D163 / crates/athena-core/src/reconcile.rs)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The real-log case that fails without the change should be the recorded failure of the seventh introspection: D122 cited as `reading.rs` for crates/athena-core/src/reading.rs.",
+      "evidence": "In docs/decisions.md:3054, D122's Provenance cites `reading.rs` by file name only, and its queued-only rule and alternative (f) are what job 20261222-194513-16t4 reversed (D221, docs/decisions.md:7235-7245). The snapshot has exactly one reading.rs (crates/athena-core/src/reading.rs). D221 only says 'Amends D122', so D122 is not phrase-superseded. Job 16t4 ran after D219's request (20261222-001215-sk7k), which suggests its producer had the full-path scan and still missed D122 because of the file name. That is direct evidence for this root cause. Fix: Assert that `citing_decisions(include_str!(docs/decisions.md), &planned(&[\"crates/athena-core/src/reading.rs\"]))` lists D122, and that D122 has no backticked full path to that file. This fails without the change and demonstrates the case of the seventh introspection. Keep the D152 assertion as the criterion's literal half.",
+      "location": "Demonstration for criterion 5 and Step 3",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The plan rejects segment-boundary suffix tokens (`run/mod.rs`, `run/checks.rs`) as noisier, but they are more specific than a bare file name, and a file name is just a one-segment suffix.",
+      "evidence": "Grep finds 23 lines in docs/decisions.md with tokens such as `run/...rs`, `reading/...rs` and `gh/...rs` (for example D163 at :4567 and :4611 cites `run/mod.rs` and `gh/transport.rs`; D219's Provenance at :7161 cites `run/checks.rs` and `run/mod.rs`). With mod.rs on the stop-list, decisions about crates/athena-core/src/run/mod.rs stay invisible in both forms. Fix: Either match any token that equals a segment-boundary suffix of a planned path and is unique in the tree (one rule covering both file names and partial paths), or correct the stated reason: the suffix form is excluded to keep the change small, not because it adds noise. Record the gap in D223's Limits either way.",
+      "location": "Plan Decision 1, rejected alternative 'trailing path suffix'",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan fixes the right place. `scan`/`token_cites` (decision_links.rs:300-345) match only a full path or a directory prefix, and D219's own Limits (docs/decisions.md:7149) record that a bare file name is not covered. Every caller goes through `decisions_for` (the only production caller is run/checks.rs:823), and the gate is untouched, so no refusal is added. The dependents I grepped match the plan's list: the briefs tests, the run tests at 5104/5131 and the decisions.rs link tests. The criteria demonstrations are honest, including the note that the D152 half of criterion 5 cannot fail. The flaw is in the soundness of the ambiguity guard. Requiring a file name to be unique among the planned paths does not stop it naming the wrong file. The repository has three `reconcile.rs` and three `checks.rs` files, and the plan's own real-log example is a false match: D163's `reconcile.rs` sits next to `crates/athena-cli/tests/slot_exec.rs` and means the CLI test file, yet the plan proposes to assert it for crates/athena-core/src/reconcile.rs. A tree-wide uniqueness check is available at the call site (`self.git.ls_tree_under`, used at run/checks.rs:802). It would also replace the hand-kept AMBIGUOUS_NAMES list. Smaller points: the plan rejects segment-boundary suffixes such as `run/mod.rs` as noisier, although they are more specific than a bare name. And D122 with crates/athena-core/src/reading.rs is a better real-log case, because it is the failure of the seventh introspection (16t4)."
+}

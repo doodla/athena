@@ -1690,8 +1690,11 @@ pub const GOVERNING_HEADING: &str = "## Decisions that govern files you will cha
 ///
 /// A `[[governs]]` entry (`from_log` false) is gated, so it gets the reconcile rule and one line with its paths.
 /// A decision derived from the log (`from_log` true) is advice: the section lists, for each planned path, every
-/// decision whose log entry cites it, with the rule for a statement the change makes false. No decision is
-/// left out for being old: the oldest entries hold the statements a change most often reverses.
+/// decision whose log entry cites it, with the rule for a statement the change makes false. An entry cites a
+/// path by its full path, or by a file name or trailing part that only one file of the repository bears
+/// (`decisions_for_in` decides that from the base tree); a name that several files bear, such as `mod.rs`,
+/// is listed only for an entry that gives the full path, and the text tells the producer to search for it.
+/// No decision is left out for being old: the oldest entries hold the statements a change most often reverses.
 pub fn governing_decisions_section(governing: &[athena_data::decision_links::Governing]) -> String {
     if governing.is_empty() {
         return String::new();
@@ -1731,7 +1734,11 @@ pub fn governing_decisions_section(governing: &[athena_data::decision_links::Gov
         }
         out.push_str(
             "Entries of `docs/decisions.md` cite each path listed below in backticks, in the decisions listed \
-             with it. Search the log for the path and read those entries before you change the file. If none \
+             with it: by its full path, or by a file name or trailing part (`reading.rs`, `run/checks.rs`) \
+             that no other file of the repository ends with. A name that several files bear (`mod.rs`, \
+             `lib.rs`, `checks.rs`) is listed only for an entry that gives the full path, so search the log \
+             for those names yourself. Search the log for the path, its file name and its trailing parts, and \
+             read those entries before you change the file. If none \
              of their statements turns false, add nothing. If one does, update the other text that repeats \
              it, and append an entry to the log (`## D<n> · title`, the next id, with a Provenance bullet) \
              that says `Amends D<m>` or `Supersedes D<m>`, and add a `[[link]]` to `docs/decision-links.toml` \
@@ -4245,6 +4252,46 @@ mod tests {
             producer_prompt_with_governing("PROMPT", &unrelated),
             "PROMPT"
         );
+    }
+
+    #[test]
+    fn governing_decisions_name_a_file_cited_by_its_file_name() {
+        use athena_data::decision_links::{decisions_for, decisions_for_in};
+        let ontology = "crates/athena-cli/tests/ontology.rs".to_string();
+        let planned = std::slice::from_ref(&ontology);
+        let tree = vec![ontology.clone(), "crates/athena-cli/src/lib.rs".to_string()];
+        let log = "# log\n\n## D08 · b\n\n- No path.\n\n## D152 · ontology\n\n- The test `ontology.rs` checks terms.\n";
+        let list = "[[governs]]\ndecision = \"D08\"\npaths = [\"crates/git/snapshot.rs\"]\n";
+        let found = decisions_for_in(list, log, planned, &tree);
+        let prompt = producer_prompt_with_governing("PROMPT", &found);
+        assert!(prompt.contains(GOVERNING_HEADING), "{prompt}");
+        assert!(
+            prompt.contains("\n- crates/athena-cli/tests/ontology.rs: D152\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("D08"), "{prompt}");
+        for text in [
+            "Search the log for the path",
+            "add nothing",
+            "`Amends D<m>` or `Supersedes D<m>`",
+            "`older` is D<m>",
+            "file name",
+            "trailing part",
+            "mod.rs",
+        ] {
+            assert!(prompt.contains(text), "the prompt omits {text}: {prompt}");
+        }
+        for text in [
+            "fails",
+            "sent back once",
+            "no check refuses",
+            "governs crates",
+        ] {
+            assert!(!prompt.contains(text), "the prompt holds {text}: {prompt}");
+        }
+        // A form that knows no tree lists nothing for a file name, so the prompt is as given.
+        let blind = decisions_for(list, log, planned);
+        assert_eq!(producer_prompt_with_governing("PROMPT", &blind), "PROMPT");
     }
 
     #[test]

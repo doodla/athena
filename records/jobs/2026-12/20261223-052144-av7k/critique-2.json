@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261223-052144-av7k",
+  "round": 2,
+  "at": "2026-12-24T01:28:17.369034152Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/checks.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/checks.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The real-tree test walk can pick up untracked or hidden files that the production `ls_tree` never sees, so the real-tree assertions can fail for reasons unrelated to the change.",
+      "evidence": "The walk lists every file under CARGO_MANIFEST_DIR/../.. and skips only `.git`, `target` and `records`. Untracked files are included, so the result can differ from `ls_tree` of the base. Examples are hidden tool directories, editor backups, or a nested checkout or worktree copy of the crates. A stray second `reading.rs` or `reconcile.rs` would then flip the real-tree assertions in criteria 3(g) and 5. Production uses the git tree (checks.rs, Decision 3), so the test and the production code read different sets of files. Fix: Skip every directory whose name starts with `.` as well as `target` and `records`. Keep the precondition assertion with its message naming the cause. Optionally also check that the walked list contains Cargo.toml and docs/decisions.md, so a wrong root fails loudly instead of matching nothing.",
+      "location": "Decision 7 / Step 3 (`real_tree` std::fs walk)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Chaining the planned paths onto the tree counts a planned path twice when it is already in the tree, and counts deleted or renamed planned paths as bearers of their name; the plan leaves both implicit.",
+      "evidence": "The planned paths are chained onto the base tree. A planned path that the change deletes or renames is therefore still counted as a bearer of its name. That is harmless, but D223's Limits do not mention it, and a planned path that is also in the tree appears twice. The `other != path` comparison handles the duplicate, but only if it compares strings and not positions. Fix: State in step 2 that `other != path` compares string values, so a planned path that is also in the tree is not counted as a second bearer. Have test (b)'s control put the planned path in the tree too, which pins this.",
+      "location": "Decision 1 / Step 2 (`token_names` over tree.iter().chain(planned))",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The D163 assertion relies on a precondition (one tree file ending in `run/mod.rs`) that the test never checks.",
+      "evidence": "The D163 assertion depends on the real tree holding exactly one file ending in `run/mod.rs`. Glob shows crates/athena-core/src/run/mod.rs, gh/mod.rs and tests/common/mod.rs, so it holds today. But the plan's precondition check covers only `/reading.rs`. Fix: Add a precondition assertion that exactly one tree path ends with `/run/mod.rs` before asserting D163, with a message naming the cause, in the same form as the `reading.rs` precondition.",
+      "location": "Demonstration for criterion 5, assertion (5)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 fixes the round-1 major finding, and both minors are taken up. File names and trailing parts of a path now count as unique only when checked against the base commit's whole file tree (`Git::ls_tree` at athena-git lib.rs:538, filtered to blobs). The tree is read inside `Athena::governing_decisions` (run/checks.rs:818-828). The hand-kept list of ambiguous names is gone, and one suffix rule covers both `reading.rs` and `run/mod.rs`. I checked these claims in the snapshot. `scan`, `token_cites` and `path_tokens` are at decision_links.rs:274-345 as described. `decisions_for` and `citing_decisions` are called only at checks.rs:823, the decision_links.rs tests and briefs.rs:4233/4242, so the empty-tree wrappers keep every existing result. D122 cites `reading.rs` by file name only (docs/decisions.md:3054), and the snapshot has exactly one reading.rs. D163 cites `run/mod.rs` (:4567, :4611); the snapshot has one run/mod.rs among three mod.rs files, and D163 is not phrase-superseded (no hit for Supersedes or Superseded-by D163). The three reconcile.rs files make `reconcile.rs` ambiguous. The test helpers `athena_with` (run/tests.rs:201), `commit_file` (:370), `counting` (:4443) and `governed_job_with` (:4565) exist with the signatures the plan uses. The existing pipeline tests at :5104 and :5131 plan README.md only, so reading the tree leaves their results unchanged. The D219 -> D223 link fits after the D122 -> D221 link (toml :268-271). The change adds no refusal. Each demonstration runs production entry points, including a real-git test of `governing_decisions`, and the key assertions fail without the change: D122 on the real log, D10 for `reading.rs` in the git repo, and the scratch-log file-name test. The remaining findings are minor: the scope widens to two run/ files (Athena already raised this; the plan justifies it), the real-tree walk is fragile, and the planned-new-file case needs care."
+}
