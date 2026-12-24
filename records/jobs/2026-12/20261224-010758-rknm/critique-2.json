@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261224-010758-rknm",
+  "round": 2,
+  "at": "2026-12-24T10:35:39.623533644Z",
+  "invocation_seq": 10,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The recorded case did not test the job-date boundary, but D226 and hestia.md could say it did.",
+      "evidence": "The fix was retry job 20261219-220502-jmrc, so it landed after 19 December 22:05 UTC. The two late write-ups, hn30 and xh9x, are dated 14 and 15 December, so their own `at` is before that landing. In the real records they come before the fix under the old `at` rule too. The criterion 2 test moves the landing to 2026-12-13 to make the boundary matter. Risk 1 notices this mismatch, but the criterion 9 line 'job-date boundary and hn30/xh9x' reads as if the recorded case showed the rule. The earlier rejected job failed partly because its changelog and design doc misstated this case. Fix: In D226, hestia.md and the CHANGELOG, say that the boundary was checked on a test built from the hn30/xh9x shape with the landing moved before the write-ups. Say that in the recorded case both write-ups are dated before jmrc landed. Say that what stops the 21 December filing is the fix link, not the boundary.",
+      "location": "Plan Demonstration for criterion 9 (one line per rule, 'job-date boundary and hn30/xh9x'); Risk 1; Step 11",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A job dispatched after the fix landed but before Athena rebuilt still ran the old code, yet it counts as a sighting after the fix.",
+      "evidence": "The timeline in the brief puts 'landing and rebuild' as the last stage. Hestia causes are Athena's own failures, so for a short time after landing, a job can start on the old binary. Job records carry `athena: Option<Build>` (athena-data records.rs:653). The plan does not use it. The effect is toward filing more, but it needs two such jobs to file, so it is a risk rather than a defect. Fix: Name this window in D226's Limits line. Alternatively, when `Job.athena` is present, count a sighting only if the build that ran it contains the fix commit.",
+      "location": "Plan Decision 4 (boundary is `dispatched_at`, else id time) and Risks",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "A substring search of every introspection id in every request text runs on each status, drain plan and error review. Extracting the ids from each text would be simpler and linear.",
+      "evidence": "repeated_causes is called from status.rs:1307, improvement_of (hestia.rs:981), plan_backfill (1899) and try_error_review (3085). Introspection ids have the fixed form YYYYMMDD-HHMMSS-xxxx (id.rs:3). The cost in the plan is labelled an unmeasured estimate. Fix: Split each request text into tokens of the id shape, look each one up in a HashSet of introspection ids, and compute each cause's share from that. The result is the same at O(total text) cost.",
+      "location": "Plan Decision 1 / Step 5 `citing_requests` (O(requests x introspections) `text.contains`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "E11 says a fixed cause with no recurrence is skipped by the backfill, but an open citing request still takes precedence, so such a cause is ranked and can be requeued.",
+      "evidence": "In Decision 5, `request` is the open citing request ahead of the landed fix. plan_backfill (hestia.rs:1905) skips only when `request.landed`. Otherwise backfill_step (1829-1890) can Requeue: it closes the request and queues a copy. That is the 21 December window after jmrc landed and before the scope guard superseded the third citing request. `is_open` would be false, so status hides the cause, but improvement_of (982-990) still lists the open request. Base code behaves the same, so this is not a regression. It does contradict 'files nothing for a fixed cause' and E11 as written. Fix: In plan_backfill, skip a cause whose `fixed_by` is Some and `fix_did_not_work()` is false, whatever `request` holds, with the 'has landed' reason. Alternatively, correct E11 and name the gap in D226's Limits.",
+      "location": "Plan Decision 5 (request order: open first) and Decision 8 exit E11",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read hestia.rs (addressing_request, closed_by_person, repeated_causes, improvement_of, plan_backfill, existing_request, backfill_step, try_error_review, gate_review, and the backlog(), 4686, 4919, 5159, 5552 and 5589 tests), scope_guard.rs, reading/retry.rs, store.rs, status.rs, athena-data id.rs and records.rs, refusal_corpus.rs and spec.toml. Round 1 had one major finding: the strict citing rule dropped the one-id footer request. The new majority rule fixes it. The footer request cites 1 of 1 ids, it lands at at(2000), and jobs 'a' and 'b' have 08:00 ids, so it is the fix and the branch at hestia.rs:1905 still gives the 'has landed' reason. All six backlog() tests are now listed. The four round-1 minors are also fixed. Scope::Gate keeps gate_review on the old walk. The plan commits to calling retried_job directly, so the criterion 6 grep holds. Criterion 5 now has a zero-later-sightings case. A person's close made after the newest post-fix sighting still blocks filing. The plan's claims match the code: retried_job is re-exported from crate::reading, Job.dispatched_at exists, the status.rs:2613 stub exists, INPUT_FORMS has length 91, and SUPERSEDED_PREFIX and the writer are at scope_guard.rs:99 and 1516. Each behavior criterion has a test with a real seam that would fail without the rule. I found no blocker or major issue. Four minor issues remain. (1) The docs could overstate what the recorded case tested. (2) Jobs that start after the landing but before the rebuild still run the old build. (3) The citation-matching pass is O(requests x introspections) substring search. (4) A fixed cause that still has a stale open citing request goes into the backfill ranking. Verdict: accept."
+}

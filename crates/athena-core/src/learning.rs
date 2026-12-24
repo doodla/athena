@@ -94,6 +94,8 @@ mod tests {
                 state: if landed { "landed" } else { "queued" }.into(),
                 landed,
             }),
+            fixed_by: None,
+            after_fix: Vec::new(),
         }
     }
 
@@ -142,6 +144,23 @@ mod tests {
         assert_eq!(
             lines[1],
             "learning: slow gate (FC-2) · request job-8 (open) · class of work unknown"
+        );
+    }
+
+    #[test]
+    fn a_fixed_cause_joins_to_its_fixing_job_as_a_landed_request() {
+        // The error review holds the job that fixed a cause as its landed request, so the line names it.
+        let mut fixed = cause(
+            Some("flaky tests (FC-1)"),
+            Some(("20261219-220502-jmrc", true)),
+        );
+        fixed.fixed_by = Some("20261219-220502-jmrc".into());
+        let lines = join(&[fixed], &|_| None, &[], None);
+        assert_eq!(
+            lines,
+            [
+                "learning: flaky tests (FC-1) · request 20261219-220502-jmrc (landed) · class of work unknown"
+            ]
         );
     }
 

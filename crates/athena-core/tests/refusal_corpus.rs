@@ -93,7 +93,8 @@ struct Case {
 
 /// The input forms the corpus must hold. A form no case carries fails `corpus_covers_the_listed_input_forms`;
 /// a case tag outside this list fails it too, so a typo cannot hide a gap.
-const INPUT_FORMS: [&str; 91] = [
+const INPUT_FORMS: [&str; 92] = [
+    "root-cause-recurrence-lines",
     "dash-bullet",
     "star-bullet",
     "number-dot-parts",
@@ -710,6 +711,8 @@ fn generated_speed_root_cause_request() -> String {
             cause_job('b').as_str().to_string(),
         ],
         request: None,
+        fixed_by: None,
+        after_fix: Vec::new(),
     };
     let records = Records {
         introspections: vec![first, second],
@@ -1814,6 +1817,8 @@ fn generated_root_cause_request(sentence: Option<&str>) -> String {
             cause_job('b').as_str().to_string(),
         ],
         request: None,
+        fixed_by: None,
+        after_fix: Vec::new(),
     };
     let records = Records {
         introspections: vec![first, second],
@@ -1828,6 +1833,44 @@ fn generated_root_cause_request(sentence: Option<&str>) -> String {
             1,
         ),
     }
+}
+
+/// The job a recurrence request names as the fix that did not work.
+const FIXING_JOB: &str = "20261219-220502-jmrc";
+
+/// A root-cause request built by `hestia::root_cause_request` for a cause whose fix, job `FIXING_JOB`, did not
+/// work: two later introspections about two jobs that ran after it, and one earlier one the request leaves out.
+fn generated_recurrence_request() -> String {
+    let earlier_one = introspection(5, 'c', "Load the earlier verdict in the reading.");
+    let first = introspection(10, 'a', "Load the earlier verdict in the reading.");
+    let second = introspection(20, 'b', "Read the verdict before the reading is written.");
+    let sighting = |i: &IntrospectionRecord| athena_core::hestia::Sighting {
+        introspection: i.id.to_string(),
+        job: i.job.as_ref().unwrap().as_str().to_string(),
+    };
+    let cause = athena_core::hestia::RepeatedCause {
+        key: "cause:verdict".into(),
+        class: None,
+        cause: "the reading does not load the earlier verdict".into(),
+        introspections: vec![
+            earlier_one.id.to_string(),
+            first.id.to_string(),
+            second.id.to_string(),
+        ],
+        jobs: vec![
+            cause_job('c').as_str().to_string(),
+            cause_job('a').as_str().to_string(),
+            cause_job('b').as_str().to_string(),
+        ],
+        request: None,
+        fixed_by: Some(FIXING_JOB.into()),
+        after_fix: vec![sighting(&first), sighting(&second)],
+    };
+    let records = Records {
+        introspections: vec![earlier_one, first, second],
+        ..Records::default()
+    };
+    athena_core::hestia::root_cause_request(&cause, &records).unwrap()
 }
 
 /// An approved-work request built by `work_decisions::approve_request` for a work item titled `title`, whose
@@ -2468,6 +2511,27 @@ fn request_citing_cases() -> Vec<Case> {
         earlier(OTHER_JOB, "Add parts coverage to reading acceptance"),
         earlier(RETRIED_JOB, "Check that a cited prior job exists"),
     ];
+    out.push(c);
+    // The request Hestia queues when a fix did not work: it names the job that landed the fix and cites only
+    // the later introspections. Naming the fixing job as evidence is not following it up.
+    let mut c = case(
+        "root-cause-recurrence-cites-the-fixing-job",
+        "the root-cause request of a cause seen again after job 20261219-220502-jmrc landed; built by hestia::root_cause_request",
+        &[
+            "dash-bullet",
+            "cites-job-without-relying",
+            "root-cause-recurrence-lines",
+        ],
+        &generated_recurrence_request(),
+        3,
+        Expected::Accept,
+    );
+    let mut referenced = cause_jobs_referenced();
+    referenced.push(earlier(
+        FIXING_JOB,
+        "Load the earlier verdict in the reading",
+    ));
+    c.referenced = referenced;
     out.push(c);
 
     // A retry complaint: the retried job is `attempt`, and the reading must account for it.
