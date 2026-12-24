@@ -812,7 +812,10 @@ impl Athena {
 
     /// The decisions for the producer's brief about the `planned` paths: the base's `[[governs]]` entries that
     /// cover them, then the decisions whose entries in the base's log cite them in backticks, each decision
-    /// once (`decisions_for`). Both are read from the base commit. A base with no list gives none and prints
+    /// once (`decisions_for_in`). Both are read from the base commit. An entry cites a path in full, or by a
+    /// file name or trailing part (`reading.rs`, `run/checks.rs`); the base's file tree decides which names
+    /// only one file bears, so a name shared with another file (`mod.rs`) is matched only in full. A tree
+    /// that cannot be read leaves exact-path matching. A base with no list gives none and prints
     /// nothing; an unreadable list gives the log-derived decisions alone, and the gate at the candidate is
     /// where an unreadable list is reported. Only the `[[governs]]` entries are gated.
     pub(super) fn governing_decisions(
@@ -820,10 +823,19 @@ impl Athena {
         base: &str,
         planned: &[String],
     ) -> Vec<athena_data::decision_links::Governing> {
-        athena_data::decision_links::decisions_for(
+        let tree: Vec<String> = self
+            .git
+            .ls_tree(base)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.kind == "blob")
+            .map(|e| e.path)
+            .collect();
+        athena_data::decision_links::decisions_for_in(
             &self.committed_text(base, DECISION_LINKS),
             &self.committed_text(base, DECISION_LOG),
             planned,
+            &tree,
         )
     }
 
@@ -1324,5 +1336,134 @@ impl Athena {
                 redactor: ctx.redactor,
             },
         ))
+    }
+}
+
+impl Athena {
+    /// The base re-run stage (D222): for each failed check whose newly failing tests can be named, runs just
+    /// those tests again on a fresh snapshot of the base commit, and records on the check each test that
+    /// fails there too as excused. The verdict then does not count it against the job.
+    ///
+    /// It runs after the candidate's checks and before the verdict reads them, and only ever adds excusals,
+    /// so it can turn a refusal into a pass and never the other way. It takes a build slot per command like
+    /// a check does but never holds the job: low disk, a wait for a slot, a failed snapshot, a timed-out
+    /// re-run or any other error is a log line and leaves the verdict as it would have been. A nested run
+    /// makes no re-run. Only the kill switch stops the job, as in any stage.
+    pub(super) fn base_rerun(
+        &self,
+        ctx: &RunContext<'_>,
+        job_dir: &std::path::Path,
+        base: &str,
+        checks: &mut [CheckRun],
+        baseline: Option<&Baseline>,
+    ) -> Result<()> {
+        if self.nested.is_some() || checks.iter().all(|c| c.passed) {
+            return Ok(());
+        }
+        let jc = ctx.jc;
+        let specs = ctx.capability.checks(jc);
+        let mut wanted: Vec<(usize, &crate::capability::CheckSpec)> = Vec::new();
+        for (at, check) in checks.iter().enumerate().filter(|(_, c)| !c.passed) {
+            let Some(spec) = specs.iter().find(|s| s.name == check.name) else {
+                continue;
+            };
+            match crate::checks::rerun_plan(check, spec, baseline) {
+                Ok(_) => wanted.push((at, spec)),
+                Err(Some(why)) => ctx.ui.line(&format!(
+                    "re-run     {}: not re-run on the base: {why}",
+                    check.name
+                )),
+                Err(None) => {}
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let dir = job_dir.join("baseline-rerun");
+        let result = self.base_rerun_in(ctx, job_dir, &dir, base, checks, &wanted, baseline);
+        let _ = crate::pin::remove_tree(&dir);
+        if let Err(e) = result {
+            ctx.ui.line(&format!("re-run     skipped: {e:#}"));
+        }
+        self.refuse_if_stopped()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn base_rerun_in(
+        &self,
+        ctx: &RunContext<'_>,
+        job_dir: &std::path::Path,
+        dir: &std::path::Path,
+        base: &str,
+        checks: &mut [CheckRun],
+        wanted: &[(usize, &crate::capability::CheckSpec)],
+        baseline: Option<&Baseline>,
+    ) -> Result<()> {
+        let jc = ctx.jc;
+        let id = ctx.id();
+        if dir.exists() {
+            crate::pin::remove_tree(dir)?;
+        }
+        let snapshot = Snapshot::create(&self.git, base, base, dir, SnapshotRepo::Base)?;
+        if let Some(pin_dir) = &ctx.pin_dir {
+            mount(pin_dir, snapshot.dir())?;
+        }
+        let env = athena_agent::env::build(
+            &EnvSpec {
+                agents: &jc.config.agents,
+                job: id.as_str(),
+                job_dir,
+                snapshot: snapshot.dir(),
+                side: Side::Verify,
+                capability_env: &ctx.capability.env(jc),
+            },
+            |key| std::env::var(key).ok(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let prepared = snapshot.work_tree_tree()?;
+        let registry = self.state.registry();
+        let pipeline = jc.config.pipeline();
+        let limit = jc
+            .config
+            .budget
+            .check_timeout_s
+            .min(crate::checks::RERUN_TIMEOUT_S);
+        let exec = SnapExec {
+            athena: self,
+            snapshot: &snapshot,
+            prepared: &prepared,
+            env: &env,
+            registry: &registry,
+            job: id.as_str(),
+            timeout: std::time::Duration::from_secs(limit),
+            redactor: ctx.redactor,
+            cleanup: std::cell::RefCell::new(Vec::new()),
+            id,
+            ui: ctx.ui,
+            min_free_gb: jc.config.min_free_gb(),
+            gated: std::cell::Cell::new(false),
+            slots: crate::slots::SlotQueue::from_config(&self.state, &pipeline),
+            job_dir,
+            slot_max_gb: pipeline.slot_max_gb,
+            in_loop: false,
+        };
+        for (at, spec) in wanted {
+            let outcome =
+                crate::checks::excuse_by_base_reruns(&checks[*at], spec, baseline, &mut |s| {
+                    crate::routing::Exec::exec(&exec, s)
+                });
+            let name = checks[*at].name.clone();
+            if !outcome.excused.is_empty() {
+                ctx.ui.line(&format!(
+                    "re-run     {name}: {} test(s) failed on the base, excused",
+                    outcome.excused.len()
+                ));
+            }
+            if let Some(why) = &outcome.skipped {
+                ctx.ui.line(&format!("re-run     {name}: stopped: {why}"));
+            }
+            checks[*at].excused_tests.extend(outcome.excused);
+        }
+        Ok(())
     }
 }

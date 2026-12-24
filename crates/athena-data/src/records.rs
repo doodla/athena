@@ -905,6 +905,24 @@ pub struct CheckRun {
     /// check) and in records written before this field; `athena status` sums it into its "build wait" line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_s: Option<f64>,
+    /// The failing tests of this check that Athena does not count against the job, each with the reason
+    /// (D222). A test is excused when it also failed in the baseline run on the base commit, or when it failed
+    /// again in a bounded re-run of just that test on the base commit (so it fails intermittently there). The
+    /// names are the same `<binary> <test>` form as `failed_tests`. Empty for an ordinary check; absent in
+    /// records written before this field. `athena status` counts the jobs that excused each test, so a test
+    /// that is always excused shows up as its own problem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excused_tests: Vec<ExcusedTest>,
+}
+
+/// One failing test that a check does not count against the job, and why (D222).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExcusedTest {
+    /// The test name, as in `CheckRun::failed_tests`.
+    pub test: String,
+    /// Why it is excused: it also failed in the baseline run, or it failed again in a re-run on the base.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3505,6 +3523,7 @@ mod tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         };
         Baseline {
             job: job(),
@@ -3539,6 +3558,57 @@ mod tests {
         let record = AnyRecord::Baseline(Box::new(baseline));
         let text = record.to_json();
         assert_eq!(AnyRecord::parse("x", text.as_bytes()).unwrap(), record);
+    }
+
+    fn excused(test: &str, reason: &str) -> ExcusedTest {
+        ExcusedTest {
+            test: test.into(),
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn excused_tests_round_trip_and_the_record_is_accepted_at_its_path() {
+        let mut check = sample_baseline().checks.remove(1);
+        check.failed_tests = vec!["lib a".into(), "lib b".into()];
+        check.excused_tests = vec![
+            excused(
+                "lib a",
+                "also failed in the baseline run on the base commit",
+            ),
+            excused(
+                "lib b",
+                "failed when re-run on the base commit (re-run 1 of 2)",
+            ),
+        ];
+        let json = serde_json::to_value(&check).unwrap();
+        assert_eq!(json["excused_tests"][1]["test"], "lib b");
+        assert_eq!(
+            json["excused_tests"][1]["reason"],
+            "failed when re-run on the base commit (re-run 1 of 2)"
+        );
+        let mut baseline = sample_baseline();
+        baseline.checks = vec![check];
+        let record = AnyRecord::Baseline(Box::new(baseline));
+        let text = record.to_json();
+        assert_eq!(AnyRecord::parse("x", text.as_bytes()).unwrap(), record);
+        let path = record.canonical_path();
+        assert!(check_record_file(&path, text.as_bytes()).is_ok());
+        let wrong = format!("{}/verification.json", job().dir());
+        assert!(check_record_file(&wrong, text.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_check_written_before_excused_tests_existed_loads_with_none_and_writes_without_the_key() {
+        let check = sample_baseline().checks.remove(0);
+        let json = serde_json::to_value(&check).unwrap();
+        assert!(json.get("excused_tests").is_none(), "{json}");
+        let old: CheckRun = serde_json::from_value(json).unwrap();
+        assert!(old.excused_tests.is_empty());
+        assert_eq!(old, check);
+        // An unknown field inside an excused test is still refused.
+        let bad = r#"{"test":"a","reason":"b","extra":1}"#;
+        assert!(serde_json::from_str::<ExcusedTest>(bad).is_err());
     }
 
     #[test]

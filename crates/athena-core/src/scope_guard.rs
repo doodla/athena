@@ -3521,6 +3521,7 @@ mod watcher_tests {
             reused: false,
             revert_for,
             queued_s: None,
+            excused_tests: Vec::new(),
         };
         let with_check = |c: athena_data::records::CheckRun| {
             let mut job = gap.job(&base);

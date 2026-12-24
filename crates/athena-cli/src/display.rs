@@ -1437,6 +1437,7 @@ pub fn status(v: &StatusView) -> String {
     if !v.gate_counts.is_empty() {
         out.push_str(&gate_counts_lines(&v.gate_counts));
     }
+    out.push_str(&athena_core::status::excused_tests_text(&v.excused_tests));
     if let Some(rules) = &v.reading_rules {
         out.push_str(&rules.text());
     }

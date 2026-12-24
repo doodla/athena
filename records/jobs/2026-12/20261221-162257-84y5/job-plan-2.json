@@ -1,0 +1,552 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-162257-84y5",
+  "round": 2,
+  "at": "2026-12-23T19:37:47.462638725Z",
+  "invocation_seq": 7,
+  "approach": "Add an optional `excused_tests` list (test, reason) to `CheckRun`. `verify::is_pre_existing` (verify.rs:204) then also stops blocking a failed check when every failing test is in the baseline's failure list or in the check's own `excused_tests`. The old check-name fallback is untouched. A new bounded stage `Athena::base_rerun` (run/checks.rs) runs after the candidate checks and before `mark_pre_existing` (run/mod.rs:2394). It re-runs only the newly failing, named tests of a plain `cargo test` check on a fresh snapshot of the base commit, at most 2 runs, 20 names, 3600 s each. A test that fails in any re-run is excused with a reason naming the re-run. This now includes a red check reused from CI (finding 11). `verify::record_excused` records the baseline-sourced excusals. `judge` adds one Minor finding per check naming each excused test and its reason; Minor never blocks (verify.rs:660-664, 875). `status::excused_test_counts` is the cross-job view, shown in `athena status`.\n\nAnswers to the findings:\n- 1-10 (files outside the brief's deliverables): `CheckRun` has no `Default` and every literal names all fields, so the new field forces a one-line edit at each literal; criterion 3 requires the field on `CheckRun`. Compile-forced files: run/mod.rs:2361, run/send_back.rs, run/close.rs:733, routing.rs, reading.rs:2575, scope_guard.rs:3511, gate_counts.rs:504, cli tests status_durations.rs:12 and introspection.rs:1191. run/mod.rs also takes the one stage call. display.rs is cut to a 3-line print call: the rendering moves into `status.rs` (a deliverable), as `durations.text()` does (display.rs:1435).\n- 11 (reused red CI check skipped): accepted. `excuse_by_base_reruns` takes a `reused` red check whose names are real `<binary> <test>` names. The re-run command comes from the configured `test` spec, not from CI. A reused baseline is green-only (run/checks.rs:1261-1264), so there only the re-run can excuse. Two wiring tests cover local and red-CI sources.\n- 12 (tree retry): accepted. `reading/retry.rs` `qualifies_for_tree_retry` (347-348) and `carry` (764) treat a fully excused failed check as not failed, through a new `verify::is_excused_failure` (note starts with `PRE_EXISTING_NOTE`). It touches no reading rule and no refusal.\n- 13 (cost): BASE_RERUNS is 2, not 3. The stage is skipped, with no re-run at all, when the check cannot be fully excused (any marker, doc-test name or more than 20 names). Each re-run is capped at 3600 s, not the 14400 s `check_timeout_s` (athena.toml:53). The added time is estimated in Risks.\n- 14 (red CI on the PR): not fixed here. It goes in D222 Limits, Risks and one `User:` question. A red required `ci` check keeps a PR from merging (gh/client.rs:1245-1256; gh/tests.rs:3394).\n- 15 (`Docs.check` is `&'static`): the wiring test writes the `cargo` stub script into a tempdir and leaks its path and the slice with `Box::leak`, so the `Docs` field type does not change.\n\nThe change only narrows refusals: `is_pre_existing` can return true more often, never less often. It adds no reading, admission, landing, history-check or attribution rule, so no commit-shape table applies.",
+  "decisions": [
+    {
+      "choice": "Store the excusal on the CheckRun as `excused_tests: Vec<ExcusedTest{test, reason}>`, a new field, and make `is_pre_existing` read it.",
+      "reason": "`is_pre_existing` (verify.rs:204) is the one rule read by `judge` (blocking filter 448, pass condition 660-664), `failure_path_finding` (809), `held_for_timeout` (checks.rs:591) and the in-loop run (run/checks.rs:518-520), so one change keeps them agreeing. The record is stored in verification.json (run/verification.rs:436), so the verdict is replayable and the cross-job count has something to read. Documented meaning of `failed_tests` (records.rs:878-888): 'The tests that failed in this run, so the baseline and the candidate can be compared test by test.' That is not 'failed but not counted against the job', so this is a new field, not a reuse. It is optional with `#[serde(default, skip_serializing_if = \"Vec::is_empty\")]`, like `failed_tests`, `reused`, `revert_for` and `queued_s` (records.rs:887-907), so old records load and no schema tag changes. The new clause does not depend on `Baseline::failed_before` (plan.rs:233): a test flaky on a base whose baseline passed the check must still be excusable.",
+      "rejected": [
+        {
+          "option": "Pass a separate excused-tests argument in VerdictInputs",
+          "why": "It is stored in no record, so replay and the cross-job count would recompute it, and every `is_pre_existing` caller would need the argument."
+        },
+        {
+          "option": "Infer flakiness from the single baseline run only",
+          "why": "A test that passed in the baseline run and failed once in the candidate run (the intermittent build-folder case) would still block; the request asks for a re-run on the base."
+        },
+        {
+          "option": "Re-run on the candidate tree",
+          "why": "It shows the test is flaky, not that it fails on the base; a test the change made flaky would be excused."
+        },
+        {
+          "option": "A sidecar record for excusals",
+          "why": "Criterion 3 requires a field on CheckRun; a sidecar would add a record file and schema to `check_record_file`/`AnyRecord`."
+        },
+        {
+          "option": "Add `impl Default for CheckRun` so literals need no edit",
+          "why": "Existing literals name every field and use no `..Default::default()`, so each still needs editing, and a Default would let later literals silently omit fields."
+        }
+      ]
+    },
+    {
+      "choice": "Re-run only the newly failing names of a failed plain `cargo test` check, on a base snapshot, at most BASE_RERUNS = 2 runs, MAX_RERUN_TESTS = 20 names, RERUN_TIMEOUT_S = 3600 per run. Accept a locally run check and a red check reused from CI. Skip the whole re-run when the check cannot be fully excused.",
+      "reason": "Bounds the cost to the case that rejects jobs today. The live `test` check is `cargo test --locked`, kind test (athena.toml:106-109, 132-135), so `cargo_test_args` (checks.rs:57-71) calls it plain. Names are `<binary> <test>` (checks.rs:112-163); the CI log reader gives the same form (gh/client.rs:369, ci_result.rs:95-98), so a reused red check's names compare with a local run's. Candidates are `failed_tests` not in `baseline.failed_tests_before(name)` and not already excused. The re-run is skipped, with a ui line saying why, when any candidate is not a rerunnable name or there are more than 20 candidates. Not rerunnable: a marker entry (`<binary> (did not finish)`; CI `test (shard N) (log not read)`, `(no failing tests listed)`, `(did not finish)`, and `(list cut at 50)`, gh/client.rs:232, 404-409), a `doc-tests ` name, a name starting with `-`, or a name whose test path holds whitespace or `(`. Such a check blocks whatever a re-run finds, so the builds would be wasted. The command is the configured own flags, then `--`, the configured trailing args, `--exact`, then the test paths with the binary prefix stripped, passed to `Command` as separate arguments (never a shell). `run_check` adds `--no-fail-fast` itself (checks.rs:616-621). A name missing on the base runs zero tests, which `run_check` marks not passed with no failed names (checks.rs:684-689), so it is not excused; a base that does not build names nothing. A test is excused when its full `<binary> <test>` name is in a re-run's `failed_tests`; reason `failed when re-run on the base commit (re-run <i> of 2)` with i the first failing re-run. A test that failed is not re-run again; the stage stops once every name is excused. Each re-run is a separate cargo command, each rebuilding the workspace crates because the slot's workspace output is cleaned after every command (run/checks.rs:220-224), so a cap of 2 limits what a real failure pays. The configured `check_timeout_s` is 14400 (athena.toml:53), too long for an optional step, hence the constant.",
+      "rejected": [
+        {
+          "option": "BASE_RERUNS = 3",
+          "why": "Finding 13: every genuine failure would pay three base builds; 2 re-runs plus the baseline run give three base samples."
+        },
+        {
+          "option": "Skip reused CI checks",
+          "why": "Finding 11: the reused red check is the normal GitHub path (routing.rs:273-293), and a reused baseline is green-only (run/checks.rs:1261-1264), so without it a flaky test is never excused there."
+        },
+        {
+          "option": "Re-run the whole check on the base",
+          "why": "A full `cargo test` per repeat costs minutes; filtering by name avoids the test run, though not the build."
+        },
+        {
+          "option": "A config key for the number of repeats",
+          "why": "athena.toml and defaults.toml are out of scope and nothing reads such a key; constants suffice."
+        },
+        {
+          "option": "Excuse only a test that fails in the single baseline run",
+          "why": "That is the existing rule; the request also wants a test that fails intermittently on the base excused."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table of `Athena::base_rerun` (run/checks.rs, called from `check_and_verify` inside `if !resumed_checks`, run/mod.rs:2263-2394).",
+      "reason": "(1) Not attempted: a nested run (`self.nested.is_some()`, run/mod.rs:2359-2381 builds only passed placeholders); a resumed job (recorded checks are all-passed and the call sits inside `if !resumed_checks`, run/mod.rs:2262-2275, 2416-2419); no failed check; or `excuse_by_base_reruns` finds nothing to run (passed, timed-out, name-less check; all names already in the baseline list; an unrerunnable name or marker; more than 20 names; spec not a plain cargo test). It returns Ok at once with check_runs unchanged, plus a ui line for a failed check it skipped for a reason; the next reader is `record_excused` then `mark_pre_existing` (run/mod.rs:2394), which apply the old rule. (2) Excused: some or all names fail in a re-run. `excused_tests` is pushed on the check and a ui line `check re-run: <check>: <n> test(s) failed on the base, excused` is written. Next readers: `is_pre_existing` in `mark_pre_existing`, `held_for_timeout` (checks.rs:591) and `judge` (verify.rs:448, 660-664); verification.json (run/verification.rs:436); the Minor finding; `status::excused_test_counts`; retry.rs. (3) Not excused: every re-run passed or named no failure; nothing is pushed and the check blocks in `judge` as before. (4) Skipped on error: snapshot or env error, `LowDisk` (run/checks.rs:173-177, 188-192), `SlotWait` (slots acquire, run/checks.rs:184-187), or a timed-out re-run. The error becomes `check re-run skipped: <why>`, nothing is excused for that check, excusals already found stay, and the verdict is as in (3). (5) Kill switch: the snapshot dir is removed, then `self.refuse_if_stopped()?` returns Err out of `check_and_verify`, the same exit as any check-stage error (run/mod.rs:2347); no record is written. (6) Hold: cannot happen; the stage never calls `hold_for_disk` or `hold_for_slot_wait`, because a hold over an optional step that only widens excusal would stop a job for nothing. (7) Interrupt or process death: nothing is persisted before the verification record. `<job_dir>/baseline-rerun` is removed at the start of the next run (as `baseline_checks` does, run/checks.rs:1295-1297) or with the job. A failed check wrote no resume mark (only all-passed checks do, run/mod.rs:2416-2419), so a resume runs the checks and this stage again.",
+      "rejected": [
+        {
+          "option": "Hold the job on low disk or slot wait like the main checks (run/mod.rs:2336-2346)",
+          "why": "A hold would stop a job over an extra step that can only widen what is excused; failing to widen leaves the verdict as today."
+        },
+        {
+          "option": "Make a failed re-run fail the job",
+          "why": "The stage must never turn a pass into a fail or add a refusal."
+        }
+      ]
+    },
+    {
+      "choice": "Record baseline-sourced excusals in a new idempotent `verify::record_excused(checks, baseline)` (reason `EXCUSED_BY_BASELINE` = 'also failed in the baseline run on the base commit'), called right after the re-run stage and before `mark_pre_existing`. Keep `PRE_EXISTING_NOTE` as the note prefix of a fully excused check. Add `verify::is_excused_failure(check)` (failed and note starts with the prefix).",
+      "reason": "`gate_counts::gates_of` (gate_counts.rs:74-81), scope_guard (864-868) and introspect (1345-1349) read the note prefix to decide a failed check is not a gate or cause, so keeping it leaves them unchanged. 'Already failed on the base commit' is true for a re-run excusal too, because the test failed on the base commit in the re-run. Excused tests are recorded even when another test still blocks, so a partial excusal is visible in the finding. `failure_split` (verify.rs:216) puts excused names in the 'already failing' list. `is_excused_failure` is the one place that reads the prefix for retry.rs.",
+      "rejected": [
+        {
+          "option": "A new note text for re-run excusals",
+          "why": "gate_counts, scope_guard and introspect would then count an excused check as a gate that ended a job."
+        },
+        {
+          "option": "Fold record_excused into mark_pre_existing",
+          "why": "mark_pre_existing only writes a note; separate functions keep each job to one thing and let tests call record_excused directly."
+        }
+      ]
+    },
+    {
+      "choice": "The cross-job view is `status::excused_test_counts(&Records) -> Vec<ExcusedTestCount{check, test, jobs, reason}>`, shown as `StatusView.excused_tests` (`skip_serializing_if = \"Vec::is_empty\"`) and rendered by `status::excused_tests_text`, which display.rs prints after the gate counts.",
+      "reason": "It matches the gate-count view (status.rs:490, 1406; display.rs:1437). `jobs` is the number of distinct request jobs (`records.request_jobs()`, store.rs:545) whose verification lists the (check, test); `reason` is the newest job's (that list is newest first). Sorted by jobs descending then name, at most 10 rows. A key skipped when empty leaves existing status JSON assertions unchanged (cli tests/introspection.rs:1497, 1513). The header line says a test excused in many jobs is its own problem. Rendering lives in core, so the test needs no CLI fixture and display.rs needs only a 3-line call.",
+      "rejected": [
+        {
+          "option": "Only document a query in docs/records.md",
+          "why": "Nobody would run it, so an always-excused test would stay invisible."
+        },
+        {
+          "option": "Put the count in the introspection prompt input (introspect.rs `user_prompt`)",
+          "why": "It changes the introspection input contract and the mirrored, budgeted prompt text (SYSTEM_PROMPT names each input, introspect.rs:3165)."
+        },
+        {
+          "option": "A render function in display.rs with its own test",
+          "why": "It would need a StatusView fixture the display tests do not have (display.rs has none), and puts logic outside the deliverable status.rs."
+        }
+      ]
+    },
+    {
+      "choice": "A fully excused failed check no longer disqualifies a tree retry, and its output is not carried: `qualifies_for_tree_retry` (reading/retry.rs:347-348) and `carry` (retry.rs:764) use `c.passed || verify::is_excused_failure(c)` and `!c.passed && !is_excused_failure(c)`.",
+      "reason": "Finding 12. The retry path reads `c.passed` directly, so a rejected job whose only failed check is excused would restart from the base, and the retry's producer would be told to fix a failing check that the verdict ignores. The new tree-retry condition also applies to a baseline-excused check, which is consistent: the verdict ignores both. A tree retry verifies the new candidate in full (retry.rs:327-329), so loosening it cannot let a bad candidate through. This edits no reading rule: it is not `check_reading*`, and the corpus is untouched. `carry` filters the same way, so the retry brief shows only checks that count against the job.",
+      "rejected": [
+        {
+          "option": "State that tree retry stays refused and accept it as a limit",
+          "why": "The excused test would still cost the job a cheap retry, which is the harm the request names."
+        }
+      ]
+    },
+    {
+      "choice": "Matching rule for names. Input forms and the test that covers each (no refusal_corpus case: that corpus runs request and reading shapes through the reading gate, refusal_corpus.rs:1-15, and holds no check or baseline case; a grep of crates/athena-core/tests for baseline|pre-existing|failed_tests|CheckRun|excused finds only an unrelated line in context_compression.rs).",
+      "reason": "Forms: plain `<binary> <test>`, local or reused → `excused_tests_rerun_*` (checks.rs, closure) and the verify cases A-C; `<binary> (did not finish)` → no re-run, never excused (checks.rs test plus the existing crashed-binary test, verify.rs:2901-2908); `doc-tests <crate> <test>` → no re-run; CI markers `test (shard 2) (log not read)`, `(no failing tests listed)`, `(did not finish)`, `(list cut at 50)` → no re-run (checks.rs test; existing verify.rs:2088-2104 keeps the old rule); a name starting with `-` or holding whitespace → no re-run, so it can never reach a command line as a flag; a name-less check → old check-name rule (verify.rs:2916-2919); a timed-out check → no re-run; more than 20 names → no re-run; an empty `excused_tests` → old rule exactly. The plan still runs `cargo test -p athena-core --test refusal_corpus` to show the corpus is unchanged.",
+      "rejected": [
+        {
+          "option": "Add refusal_corpus cases",
+          "why": "The matching here is not a reading rule and the corpus gate cannot call it."
+        }
+      ]
+    },
+    {
+      "choice": "Wire the stage with one call in `check_and_verify`; make only compile-forced edits outside the brief's deliverables, plus the retry.rs change and a 3-line display.rs call.",
+      "reason": "Answers findings 1-10. Compile-forced literal sites read in the code: run/mod.rs:2361; run/send_back.rs:377, 578; run/close.rs:733; routing.rs:305, 543; reading.rs:2575; scope_guard.rs:3511; gate_counts.rs:504; cli tests status_durations.rs:12 and introspection.rs:1191. Inside deliverable files the literals are introspect.rs:2614, status.rs:3006, records.rs:3495, run/tests.rs (6377, 7437, 9866), verify.rs (from 1297) and checks.rs (289, 321, 537, 634, 710, 740, 895, 1670). `cargo check --all-targets` names every site, so none is missed.",
+      "rejected": [
+        {
+          "option": "Hook the re-run into run/checks.rs or verify.rs so run/mod.rs is untouched",
+          "why": "Stage ordering and `mark_pre_existing` are decided in `check_and_verify`, and run/mod.rs holds a CheckRun literal that must change anyway."
+        }
+      ]
+    },
+    {
+      "choice": "Leave the red required CI check on a job's pull request, and the reading replay's skip for any failed check, as they are; say so in D222 Limits and in Risks.",
+      "reason": "Finding 14. A required `ci` check that is red keeps the pull request open and unmerged (`classify_checks`, gh/client.rs:1245-1256; test gh/tests.rs:3394); nothing in the code re-runs CI (the only `gh run rerun` text is a denied agent command, agent/policy.rs:1563). So an excused flaky test may let verification pass while the PR stays red until CI is re-run by a person or a follow-up request. Changing landing or CI is outside this request and the out-of-scope list. Likewise `replay_run` (run/mod.rs:2502) skips the replay when any check failed, as it does today for a baseline-excused check; making it run for excused checks would add refusals, which criterion 6 forbids.",
+      "rejected": [
+        {
+          "option": "Make `land` re-run CI when the only failures are excused",
+          "why": "A landing change with its own rules and tests; not requested, and it would need a host call this plan cannot verify."
+        },
+        {
+          "option": "Run the replay for excused jobs",
+          "why": "It can newly refuse jobs that pass today."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "purpose": "Add `ExcusedTest { test, reason }` (deny_unknown_fields) and `CheckRun.excused_tests` with `#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` and a doc comment; add the field to the literal at 3495; add the sibling round-trip tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/verify.rs",
+      "action": "modify",
+      "purpose": "`EXCUSED_BY_BASELINE`, extended `is_pre_existing` and `failure_split`, new `record_excused` and `is_excused_failure`, the Minor excusal finding in `judge`, the tests `excused_tests_verdict_*`, `excused_tests_finding_*`, `excused_tests_rerun_*`; the field in each CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/checks.rs",
+      "action": "modify",
+      "purpose": "BASE_RERUNS, MAX_RERUN_TESTS, RERUN_TIMEOUT_S, `rerunnable_test`, `rerun_spec`, `RerunOutcome`, `excuse_by_base_reruns` (closure-driven) and the `excused_tests_rerun_*` tests; the field in each CheckRun literal.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "`Athena::base_rerun`: base snapshot at `<job_dir>/baseline-rerun`, env as `baseline_checks`, a `SnapExec` over it with the re-run timeout, `excuse_by_base_reruns` per failed check, ui lines, removal of the snapshot on every path, kill-switch check.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "`ExcusedTestCount`, `excused_test_counts`, `excused_tests_text`, `StatusView.excused_tests` and its fill at 1406, the `excused_test_counts_*` tests, the field in the literal at 3006.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "Compile-forced only: `excused_tests: Vec::new()` in the CheckRun literal at 2614.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "`Docs::checks` gives CheckKind::Test to a program named `cargo`; `ci_reuse_run_over` (override closure for the check seam); the wiring tests `excused_tests_rerun_wiring_*` for the local and red-CI sources; the field in the literals at 6377, 7437 and 9866.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/records.md",
+      "action": "modify",
+      "purpose": "Document `excused_tests` in the `athena.verification/1` row (line 97) and the status listing.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D222 after D221 with a Provenance bullet and the Limits (red PR CI, replay skip, cost); no existing entry edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "A bullet under `## [Unreleased]` / `### Changed`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 1). The CheckRun literal at 2361 is compile-forced, and the single call (`base_rerun`, then `record_excused`) goes in `check_and_verify` inside `if !resumed_checks`, before `mark_pre_existing` (2394).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 2). A 3-line `if !v.excused_tests.is_empty()` print of `excused_tests_text` after the gate counts (1437), because the text of `athena status` is composed only here.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading/retry.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 12). `qualifies_for_tree_retry` (347-348) and `carry` (764) use `verify::is_excused_failure`. Not a reading rule.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 6). The CheckRun literal at 2575 is compile-forced; the tree-retry tests `excused_tests_verdict_tree_retry_*` go in its tests beside `qualifies` (4155).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/send_back.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 3). Compile-forced: the field in the test CheckRun literals at 377 and 578.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 4). Compile-forced: the field in the CheckRun literal at 733.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/routing.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 5). Compile-forced: the field in the CheckRun literals at 305 and 543.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 7). Compile-forced: the field in the test CheckRun literal at 3511.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gate_counts.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 8). Compile-forced: the field in the test CheckRun literal at 504.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/status_durations.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 9). Compile-forced: the field in the CheckRun literal at 12.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/introspection.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable (finding 10). Compile-forced: the field in the CheckRun literal at 1191.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "records.rs: add `pub struct ExcusedTest { pub test: String, pub reason: String }` (Debug, Clone, PartialEq, Serialize, Deserialize, deny_unknown_fields) and `CheckRun.excused_tests: Vec<ExcusedTest>` with `#[serde(default, skip_serializing_if = \"Vec::is_empty\")]` and a doc comment (meaning, the baseline and re-run reasons, absent in older records). Add `excused_tests: Vec::new()` to the literal at 3495 and the sibling round-trip tests (see criterion 3), named with `excused`.",
+    "Add `excused_tests: Vec::new()` to every other CheckRun literal: checks.rs (289, 321, 537, 634, 710, 740, 895, 1670), verify.rs (from 1297 through 3677), status.rs:3006, gate_counts.rs:504, reading.rs:2575, introspect.rs:2614, scope_guard.rs:3511, run/mod.rs:2361, run/close.rs:733, run/send_back.rs:377 and 578, routing.rs:305 and 543, run/tests.rs (6377, 7437, 9866), cli tests status_durations.rs:12 and introspection.rs:1191. Run `cargo check --all-targets` to catch any site a grep missed.",
+    "verify.rs: add `pub const EXCUSED_BY_BASELINE: &str = \"also failed in the baseline run on the base commit\"`. Change `is_pre_existing` to keep the existing rule, and otherwise return true when the check failed, `failed_tests` is non-empty and every name is in the baseline's `failed_tests_before(name)` or in `excused_tests` (not gated on `failed_before`). Change `failure_split` so an excused name goes in the 'already' list. Add idempotent `record_excused(checks: &mut [CheckRun], baseline: Option<&Baseline>)`: for each failed check, push `ExcusedTest{test, reason: EXCUSED_BY_BASELINE}` for each failed test in the baseline list and not yet excused. Add `pub fn is_excused_failure(check) -> bool` (failed and note starts with `PRE_EXISTING_NOTE`). In `judge`, after the blocking-check loop (449-473), add for each check with non-empty `excused_tests` one Minor Athena finding: summary `Check <name>: <n> failing test(s) excused, not counted against the job`, evidence `<test>: <reason>; ...`. Add the `excused_tests_verdict_*`, `excused_tests_finding_*` and `excused_tests_rerun_*` (verify part) tests.",
+    "checks.rs: add `BASE_RERUNS: usize = 2`, `MAX_RERUN_TESTS: usize = 20`, `RERUN_TIMEOUT_S: u64 = 3600`. Add `rerunnable_test(name) -> Option<&str>`: the test path after the first space, `None` for a name starting with `(` or `-`, a binary token `doc-tests`, a path that is empty, starts with `(` or `-`, or holds whitespace. Add `rerun_spec(spec, tests) -> Option<CheckSpec>`: `None` unless `spec.kind == CheckKind::Test` and `cargo_test_args(program, args).1` is true; otherwise `<program> <own flags> -- <configured trailing args> --exact <test paths>`, kind Test, same name. Add `RerunOutcome { excused: Vec<ExcusedTest>, skipped: Option<String> }` and `excuse_by_base_reruns(check, spec, baseline, run: &mut dyn FnMut(&CheckSpec) -> Result<CheckRun>) -> RerunOutcome`. It returns an empty outcome for a passed, timed-out or name-less check, or when every name is in the baseline list. Candidates are `failed_tests` not in the baseline list and not already excused. If any candidate is not rerunnable, or there are more than MAX_RERUN_TESTS, it returns empty with `skipped` saying why and makes no run. A `reused` red check is accepted. Otherwise it runs the spec for the still-unexcused names up to BASE_RERUNS times, stops early when all are excused, and stops with `skipped` on an `Err` or a `timed_out` run. A candidate whose full `<binary> <test>` name is in a run's `failed_tests` is excused with reason `failed when re-run on the base commit (re-run <i> of 2)`. Add the `excused_tests_rerun_*` tests (closure fake) listed under criterion 2.",
+    "run/checks.rs: add `Athena::base_rerun(&self, ctx, job_dir, base: &str, capability_env, checks: &mut [CheckRun], baseline: Option<&Baseline>) -> Result<()>`. Return at once when `self.nested.is_some()` or no check is failed. Look up each failed check's configured spec by name from `ctx.capability.checks(jc)`. Remove `<job_dir>/baseline-rerun` if present; `Snapshot::create(&self.git, &p, &p, dir, SnapshotRepo::Base)`; mount `ctx.pin_dir`; build the Verify-side env as `baseline_checks` does (1288-1314); `prepared = snapshot.work_tree_tree()?`; build a `SnapExec` as at run/mod.rs:2294-2312 with `in_loop: false`, a new `gated` cell, and `timeout = min(check_timeout_s, RERUN_TIMEOUT_S)`. Call `excuse_by_base_reruns` per failed check with `|spec| exec.exec(spec)`, push the returned `excused` onto the check's `excused_tests`, and write the ui lines. Remove the snapshot dir on every path. Call `self.refuse_if_stopped()?` last. Turn any other error (snapshot, env, `LowDisk`, `SlotWait`) into `check re-run skipped: <why>`.",
+    "run/mod.rs `check_and_verify`: inside `if !resumed_checks`, after the `checks` ui line and before `mark_pre_existing` (2394), call `self.base_rerun(ctx, &job_dir, p.as_str(), &capability_env, &mut check_runs, usable_baseline)?` and then `crate::verify::record_excused(&mut check_runs, usable_baseline)`; the existing `mark_pre_existing` and `held_for_timeout` follow unchanged.",
+    "reading/retry.rs: in `qualifies_for_tree_retry` (347-348) replace `!all(|c| c.passed)` with `!all(|c| c.passed || crate::verify::is_excused_failure(c))`; in `carry` (764) filter `!c.passed && !crate::verify::is_excused_failure(c)`. In reading.rs tests add `excused_tests_verdict_tree_retry_*` beside `qualifies` (4155): a content-only rejection whose only failed check has the `PRE_EXISTING_NOTE` prefix qualifies; one with a failed check and no note does not; `carry` omits the excused check and keeps an unexcused failed check.",
+    "status.rs: add `ExcusedTestCount { check, test, jobs, reason }` (Debug, Clone, PartialEq, Eq, Serialize), `excused_test_counts(records: &Records) -> Vec<ExcusedTestCount>` over `records.request_jobs()` and each job's `verification.checks[].excused_tests` (distinct jobs per (check, test), the newest job's reason, sorted by jobs descending then name, at most 10), and `excused_tests_text(&[ExcusedTestCount]) -> String` (header line saying a test excused in many jobs is its own problem, then one line per row; empty for none). Add `StatusView.excused_tests` with `#[serde(skip_serializing_if = \"Vec::is_empty\")]`, fill it at 1406, and add the `excused_test_counts_*` tests beside `landed_job_with_waits`.",
+    "display.rs: after the gate counts (1437-1439) add `if !v.excused_tests.is_empty() { out.push_str(&athena_core::status::excused_tests_text(&v.excused_tests)); }` (or the import form the file already uses for status items).",
+    "run/tests.rs: in `Docs::checks` (142-157) give `CheckKind::Test` to a check whose program's file name is `cargo` (all existing tests use `true` or `sh`). Split `ci_reuse_run_with` (9937) into `ci_reuse_run_over(origin, check, setup, over: Option<Rc<dyn Fn(&CheckSpec) -> Option<CheckRun>>>)`, where the seam closure consults `over` first, and keep `ci_reuse_run_with` calling it with `None`. Add the wiring tests `excused_tests_rerun_wiring_*`: write an executable `cargo` stub script into a tempdir (prints the `Running ...` and `test result: ok. 1 passed; 0 failed` lines, exits 0), `Box::leak` its path and the check slice, then four cases: local source with a flaky-on-base re-run (job passes its checks, `excused_tests` stored with the re-run reason, excusal finding present); local source with a passing re-run (rejected, reason contains `check test failed`); red CI source (`CiReply::RedTest`) with a failing re-run (the reused red `test` check is excused); red CI source with a passing re-run (rejected).",
+    "docs/records.md: extend the `athena.verification/1` row (line 97) with `excused_tests` and how `athena status` lists the most often excused tests. docs/decisions.md: append D222 in D221's format (Status with files, Case, Root cause, Decision, Limits including red PR CI, replay skip and cost, Alternatives, Tradeoff, Reversal cost, Provenance naming this request and the files read). CHANGELOG.md: add a bullet under `## [Unreleased]` / `### Changed` naming the root cause, the fix, the bounds, the status view and the red-CI limit.",
+    "Run `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` and `cargo test -p athena-core --test refusal_corpus`, and fix what they show."
+  ],
+  "risks": [
+    {
+      "risk": "The base re-run adds build time to a job whose check failed with a named test the baseline does not list, including a genuine failure that passes on the base in every re-run (finding 13). Each re-run is a separate cargo command, and the slot's workspace output is cleaned after each command (run/checks.rs:220-224), so each re-run rebuilds the workspace crates on the base, plus the filtered test run. Estimate, not measured: a few minutes to a quarter hour per re-run on this repository, so up to about half an hour added to a job that is rejected anyway, and no time to a job whose checks pass.",
+      "mitigation": "At most 2 re-runs for at most 20 names; it stops once every name is excused; skipped altogether when the check cannot be fully excused (marker, doc-test name, more than 20 names, not a plain cargo test). Each re-run is capped at 3600 s, so the worst case is 2 hours, not 2 x 14400 s. Every error or timeout is a skip line, never a hold or a failure."
+    },
+    {
+      "risk": "A test the change broke, and which also fails on the base in a re-run for an unrelated reason, is excused.",
+      "mitigation": "Only a named, rerunnable test that fails in a re-run is excused; a deterministic break passes on the base. A test missing on the base runs zero tests, which is not a pass and names no failure (checks.rs:684-689), and a base that does not build names nothing. The reason names the re-run, and `athena status` counts the jobs per test, so an always-excused test becomes visible."
+    },
+    {
+      "risk": "A job that passes verification because its failing test is excused can still have a red required `ci` check on its pull request, which blocks the merge (finding 14). That is likely on the GitHub path, where the red CI run is the check result.",
+      "mitigation": "Not fixed here: landing and CI are outside the request. It is stated in D222 Limits and the CHANGELOG bullet, and raised as a `User:` question. Until then a person re-runs CI on the PR, or a follow-up request is queued."
+    },
+    {
+      "risk": "An excused job skips the reading replay (run/mod.rs:2502, 'a check failed'), as a baseline-excused job does today, so a change that also breaks readings could pass unmeasured.",
+      "mitigation": "Unchanged on purpose (running it would add refusals, against criterion 6). Recorded in D222 Limits and in dependents. The replay record says `a check failed`, so the skip is visible."
+    },
+    {
+      "risk": "A binary older than this change cannot read a verification record that carries `excused_tests` (deny_unknown_fields, records.rs:868).",
+      "mitigation": "The key is written only when a test is excused, as for `queued_s`. The field is optional, so new binaries read every old record."
+    },
+    {
+      "risk": "The wiring tests need a Test-kind check in the `Docs` harness, whose checks are all CheckKind::Command (run/tests.rs:153), and a real `cargo` stub for the baseline run.",
+      "mitigation": "`Docs::checks` gives Test kind only to a program whose file name is `cargo`; the stub is an executable script in a tempdir with its path leaked to fit `&'static` (finding 15); `check_seam` gives the candidate and re-run results, and `ci_seam` the red CI run. If the harness cannot show a case cheaply, the producer reports what the wiring covers, and criteria 1-5 stay shown at function level."
+    },
+    {
+      "risk": "Many files outside the brief's deliverables are touched (findings 1-10, 12).",
+      "mitigation": "All but display.rs, run/mod.rs and reading/retry.rs are one-line compile-forced additions at CheckRun literals, named with their lines; `cargo check --all-targets` lists any missed site. display.rs gets a 3-line print call; retry.rs two one-line conditions."
+    },
+    {
+      "risk": "Every `athena status` shows a row for a test excused once, which is noise.",
+      "mitigation": "The view is capped at 10 rows, sorted by number of jobs, and printed only when non-empty; a test excused in many jobs rises to the top."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "is_pre_existing now also true when every failing test is in the baseline list or in `excused_tests`",
+      "dependent": "crates/athena-core/src/verify.rs `judge`: blocking filter (448) and pass condition (660-664)",
+      "kind": "code",
+      "test": "New `excused_tests_verdict_*`; the existing is_pre_existing and verdict tests (verify.rs:2078-2921) keep their meaning because `excused_tests` is empty in them.",
+      "reason": null
+    },
+    {
+      "name": "is_pre_existing and failure_split",
+      "dependent": "crates/athena-core/src/verify.rs `failure_path_finding` (809) and `judge` (454, via `failure_split` 216)",
+      "kind": "code",
+      "test": "New `excused_tests_finding_*` asserts an excused name is listed under 'already failing on the base'; existing the_finding_for_a_failed_check_separates_new_from_base_failures.",
+      "reason": null
+    },
+    {
+      "name": "is_pre_existing",
+      "dependent": "crates/athena-core/src/checks.rs `held_for_timeout` (591)",
+      "kind": "code",
+      "test": null,
+      "reason": "A timed-out check records no failed_tests (checks.rs:691-696 names only a process that exited with a code), and the new clause needs a non-empty list, so the hold rule is unchanged. Existing held_for_timeout tests (checks.rs:1745, 1783) cover it."
+    },
+    {
+      "name": "is_pre_existing",
+      "dependent": "crates/athena-core/src/run/checks.rs `run_loop_checks` (518-520), the producer's in-loop run",
+      "kind": "code",
+      "test": null,
+      "reason": "The in-loop run is advisory and its records carry no `excused_tests`, so it behaves as before. It does not run the base re-run, so a flaky test can still be sent back to the producer once; that is not a refusal."
+    },
+    {
+      "name": "check_runs between the routed checks and `mark_pre_existing`",
+      "dependent": "crates/athena-core/src/run/mod.rs `check_and_verify` (2262-2419), `resume_candidate` (949), nested placeholders (2359-2381)",
+      "kind": "code",
+      "test": "New `excused_tests_rerun_wiring_*` (local and red-CI sources); existing nested and resume tests in run/tests.rs.",
+      "reason": "A resumed job takes recorded all-passed checks (2270-2275, 2416-2419) and the stage sits inside `if !resumed_checks`, so it makes no re-run. A nested run holds only passed placeholders and `base_rerun` returns at once for `self.nested.is_some()`."
+    },
+    {
+      "name": "CI-reused red checks and reused green baseline",
+      "dependent": "crates/athena-core/src/routing.rs `run_routed_with_record` (273-293) which builds the red reused check with names from `with_failure_detail`; crates/athena-core/src/run/checks.rs `reused_baseline` (green-only, 1261-1264)",
+      "kind": "code",
+      "test": "New reused case in checks.rs `excused_tests_rerun_*` and the red-CI wiring test (RedTest, run/tests.rs:9802).",
+      "reason": "routing.rs and the baseline are not changed. The reused red record keeps `failed_tests` and `reused: true`; only the new stage reads them. With a green-only baseline `failed_tests_before` is empty, so only the re-run can excuse."
+    },
+    {
+      "name": "`PRE_EXISTING_NOTE` prefix on a fully excused check",
+      "dependent": "crates/athena-core/src/gate_counts.rs `gates_of` (74-81); crates/athena-core/src/scope_guard.rs (864-868); crates/athena-core/src/introspect.rs (1345-1349)",
+      "kind": "rule",
+      "test": "Existing a_pre_existing_failure_and_a_revert_demonstration_are_not_gates (gate_counts.rs:744 area) and a_pre_existing_failed_check_is_not_listed_as_a_cause (introspect.rs:3718 area).",
+      "reason": "`mark_pre_existing` writes the same prefix for a fully excused check, so it is not a gate or cause, as for a baseline-excused one. A check that still blocks has no prefix and is a gate as before."
+    },
+    {
+      "name": "`PRE_EXISTING_NOTE` and the CLI test config's `test` check",
+      "dependent": "crates/athena-cli/tests/lifecycle.rs (429, 461) and the CLI test config (crates/athena-cli/tests/common/mod.rs:77-80)",
+      "kind": "code",
+      "test": null,
+      "reason": "The CLI test `test` check runs `sh -c ...`, so `rerun_spec` returns None (not a plain cargo test) and no re-run happens; the baseline rule these tests read is unchanged."
+    },
+    {
+      "name": "The CheckRun field set (`excused_tests` added)",
+      "dependent": "crates/athena-data/src/records.rs `CheckRun` (deny_unknown_fields) and every `CheckRun { .. }` literal: records.rs:3495; checks.rs 289, 321, 537, 634, 710, 740, 895, 1670; verify.rs (from 1297); gate_counts.rs:504; reading.rs:2575; introspect.rs:2614; scope_guard.rs:3511; status.rs:3006; run/mod.rs:2361; run/close.rs:733; run/send_back.rs:377, 578; routing.rs:305, 543; run/tests.rs:6377, 7437, 9866; cli tests status_durations.rs:12 and introspection.rs:1191",
+      "kind": "code",
+      "test": "`cargo check --all-targets` and `cargo test --locked` compile and run all of them; the new records.rs round-trip tests; the cli tests status_durations and introspection.",
+      "reason": null
+    },
+    {
+      "name": "`athena.verification/1` and `athena.baseline/1` records read through `check_record_file` and `AnyRecord::parse`",
+      "dependent": "crates/athena-gate/src/content.rs:81, crates/athena-gate/src/records.rs:40 and 88, xtask/src/decisions.rs:289, `Records::load_current` (crates/athena-core/src/store.rs:411), the history round-trip test crates/athena-data/src/history.rs:573",
+      "kind": "code",
+      "test": "New records.rs round-trip tests with an old-record case.",
+      "reason": "The field is optional with a serde default, so every record on the records branch still parses, and new records parse in the same functions because the type is shared. Schema tags stay `/1`. A binary older than this change cannot read a verification that carries `excused_tests` (deny_unknown_fields), as for `queued_s`; the key is written only when a test is excused."
+    },
+    {
+      "name": "New `StatusView.excused_tests` (skipped when empty)",
+      "dependent": "crates/athena-core/src/status.rs `StatusView` and its one constructor (1386-1406); crates/athena-cli/src/display.rs:1437; the status JSON assertions in crates/athena-cli/tests/introspection.rs:1497, 1513",
+      "kind": "code",
+      "test": "New `excused_test_counts_*` in status.rs; the existing status JSON tests keep passing because an empty list writes no key.",
+      "reason": null
+    },
+    {
+      "name": "A fully excused failed check and tree retry",
+      "dependent": "crates/athena-core/src/reading/retry.rs `qualifies_for_tree_retry` (347-348) and `carry` (764); callers run/mod.rs:569, cli drain.rs:337",
+      "kind": "code",
+      "test": "New `excused_tests_verdict_tree_retry_*` in reading.rs tests (beside `qualifies`, 4155); the existing only_a_rejection_with_every_check_passed_and_content_criteria_unmet_qualifies (4164) keeps its 'a check failed' case, which has no note.",
+      "reason": null
+    },
+    {
+      "name": "Reading replay skipped when any check failed",
+      "dependent": "crates/athena-core/src/run/mod.rs `replay_run` (2502-2504)",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged on purpose: it skips the replay for any failed check, including a baseline-excused one today. Running it for excused jobs could newly refuse jobs that pass today, against criterion 6. Recorded as a limit in D222 and in Risks."
+    },
+    {
+      "name": "Resume mark written only when every check passed",
+      "dependent": "crates/athena-core/src/run/mod.rs (2416-2419), `write_resume_mark`",
+      "kind": "code",
+      "test": null,
+      "reason": "An excused check is still `passed: false`, so no mark is written, as for a baseline-excused check today; a stop between the checks and the verifier reruns the checks and the re-run on resume. This costs time, never a refusal."
+    },
+    {
+      "name": "A red required CI check on the job's pull request",
+      "dependent": "crates/athena-core/src/gh/client.rs `classify_checks` (1245-1256), gh/tests.rs:3394, `land` and `early_run_wait` (gh/early.rs:52-59)",
+      "kind": "code",
+      "test": null,
+      "reason": "Unchanged and not fixable here (landing and CI are outside the request). A job whose only failures are excused passes verification, but a red required `ci` run on its PR still blocks the merge until CI is re-run by a person or a follow-up request. Stated in D222 Limits and in one `User:` question."
+    },
+    {
+      "name": "The verifier's view of a check",
+      "dependent": "crates/athena-core/src/run/verification.rs `verifier_check_views` (514-524), `check_result_view` (verify.rs:62-75), crates/athena-context/src/briefs.rs (1336, 1658, 1670)",
+      "kind": "code",
+      "test": null,
+      "reason": "The verifier brief shows the note and failing tests of a check; a fully excused check keeps the same note prefix, so the prompt text and the mirrored prompt registry are untouched. The excused tests appear in the stored Minor finding, not in the brief."
+    },
+    {
+      "name": "Build slots and concurrent drains used by the re-run",
+      "dependent": "`[parallel] max_concurrency` drains (cli drain.rs `run_parallel`) and the build-slot queue (crates/athena-core/src/slots.rs, `Class::Check`)",
+      "kind": "host_setting",
+      "test": "`excused_tests_rerun_*` closure-Err case: nothing is excused and `skipped` carries the reason.",
+      "reason": "The re-run takes one `Class::Check` slot per command through `SnapExec::exec` (run/checks.rs:184-187) after the job's own checks released theirs, so a job never holds two slots. A wait past `build_wait_s` is a `SlotWait` error, which the stage turns into a skip line, never a hold."
+    },
+    {
+      "name": "Configured checks and limits the re-run reads",
+      "dependent": "athena.toml:106-109 and 132-135 (the `test` check, `cargo test --locked`, kind test), the capability `CARGO_TARGET_DIR` env, `[budget] check_timeout_s = 14400` (athena.toml:53)",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Read only: no key added or changed. The `test` check is plain under `cargo_test_args` (checks.rs:57-71). The re-run uses the smaller constant RERUN_TIMEOUT_S = 3600, never above `check_timeout_s`."
+    },
+    {
+      "name": "Docs and policy scans over the edited files",
+      "dependent": "docs/records.md (line 97), CHANGELOG.md `## [Unreleased]`, docs/decisions.md D222, xtask/tests/policy.rs and xtask/tests/spec.rs",
+      "kind": "rule",
+      "test": "`cargo test --locked` runs the xtask scans.",
+      "reason": "The added text names no banned word and no email-like text, and D222 follows D221's headings."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "New unit tests `excused_tests_verdict_*` in the `tests` module of crates/athena-core/src/verify.rs, built with the existing helpers `baseline_with` (2160), `failing` (2022) and `judge_against` (2171). Case A: the baseline lists `lib a` failing for check `test`; the candidate `test` check fails with `lib a` only; `record_excused`, `mark_pre_existing`, `judge_against` give Verdict::Pass and `excused_tests` is [lib a with the baseline reason]. Case B: the baseline passed `test`; the candidate fails with `lib b`, and `excused_tests` holds `lib b` with a re-run reason (as the stage records it); the judgment is Pass. Case C: failing tests `lib a` and `lib c`, where `lib c` is in neither the baseline nor `excused_tests`; the judgment is Fail, `reasons` contains `check test failed`, and the finding evidence contains `newly failing: lib c`. Tree-retry cases named `excused_tests_verdict_tree_retry_*` sit in reading.rs tests beside `qualifies` (4155): a rejected content-only job whose only failed check is fully excused (note starts with PRE_EXISTING_NOTE) qualifies, and one whose failed check has no such note still does not; `carry` omits the excused check's output and keeps an unexcused one's.",
+      "command": "cargo test -p athena-core --lib excused_tests_verdict",
+      "observes": "Pass for A and B with the excused list recorded on the check; Fail for C naming `lib c` as newly failing; the excused-check job qualifies for tree retry and the unexcused one does not.",
+      "fails_without": "Removing the `excused_tests` clause of `is_pre_existing` makes case B return Fail; removing `record_excused` leaves case A's list empty; using `any` instead of `all` over the failing names makes case C return Pass. Without the retry.rs change the tree-retry case returns false and the carry case still lists the excused check.",
+      "seam": "Production entry points `verify::record_excused` and `verify::is_excused_failure` (added by step 3), `verify::mark_pre_existing` (verify.rs:227, exists), `verify::judge` (verify.rs:409, exists), `reading::qualifies_for_tree_retry` (retry.rs:330, exists, changed by step 7) and `reading::retry::carry` (retry.rs:756). Fixtures: plain `CheckRun`, `Baseline` and `JobRecords` values from the existing helpers `baseline_with`, `failing`, `content_only_rejection` (reading.rs:4136) and `job_with_checks`; all exist. No fake; nothing under test is inside a double."
+    },
+    {
+      "criterion": 2,
+      "method": "Three levels, all named `excused_tests_rerun_*` so one filter runs them. (a) checks.rs: `excuse_by_base_reruns` is called with a failed `test` check naming `lib a::flaky` and `lib a::real` (neither in the baseline) and a closure standing in for running a spec on the base. The closure's first result fails `lib a::flaky` only and later ones pass. Assert `lib a::flaky` is excused with a reason containing `re-run on the base commit` and `re-run 1 of 2`; `lib a::real` is not; the spec the closure received holds `--exact` and only those two names without the binary prefix; runs stop at BASE_RERUNS (2); and the run stops early when every name is excused. More cases: the closure returns Err or a timed-out run, so nothing is excused and `skipped` carries the reason; a `(did not finish)` name, a `doc-tests` name, a CI marker such as `test (shard 2) (log not read)`, `(list cut at 50)`, a name starting with `-`, a timed-out check and 21 names each make no closure call; a failed check that is `reused: true` with real names (the red-CI form) does call the closure and a flaky name is excused (finding 11). (b) verify.rs: the excusal of (a) is merged onto the check and `judge` still returns Fail for `lib a::real` while `lib a::flaky` is listed as already failing. (c) run/tests.rs wiring tests `excused_tests_rerun_wiring_*` drive `Athena::go` end to end, in two sources. Local: origin None, checks `fmt`, `clippy`, `test` all running an executable `cargo` stub script from a tempdir (it prints `Running unittests src/lib.rs (target/debug/deps/demo-1a2b3c)` and `test result: ok. 1 passed; 0 failed`, exit 0, so the baseline passes). Red CI: origin GITHUB with `CiReply::RedTest` (run/tests.rs:9687, 9802-9806), whose shard log names `athena_core build_inputs::reads_the_lockfile` and `athena_core build_inputs::rejects_a_stale_input`, and the `test` check comes back `reused` and red (as at 10648-10656). The stub path and the check slice are leaked with `Box::leak` to fit `Docs.check: &'static [&'static str]` (finding 15). The seam closure is the new override of `ci_reuse_run_over`: for a spec named `test` holding `--exact` it returns a failed run naming the failing tests, and in the reject variant a passing run; for the local source it also returns the failed `test` run naming `demo flaky` for the plain spec. Assert the stored verification has `excused_tests` with the re-run reason, `judge` gives Pass for the check, and with the passing re-run the job is Rejected with a reason containing `check test failed`.",
+      "command": "cargo test -p athena-core --lib excused_tests_rerun",
+      "observes": "`lib a::flaky` is excused with a reason naming the re-run; `lib a::real`, which passes on every re-run, still blocks; a reused red CI check is re-run and excused the same way; in the end-to-end tests a test that fails on the base lets the job pass its checks and a test that passes on the base does not.",
+      "fails_without": "If the stage were removed or its result ignored, `lib a::flaky` is not in `excused_tests`, and the wiring tests' pass cases are rejected. If a test that passed in every re-run were excused, the `lib a::real` assertion and the wiring reject cases fail. If reused checks were skipped again, the reused case and the red-CI wiring test fail.",
+      "seam": "Production entry points `checks::excuse_by_base_reruns` and `checks::rerun_spec` (added by step 4), `verify::judge` (exists), and `Athena::go` through `check_and_verify` and `Athena::base_rerun` (steps 5 and 6). Doubles: the closure in (a) stands in for `SnapExec::exec` on a base snapshot, an I/O boundary, while the choice of tests, number of runs and reason text live in the function. In (c): `check_seam::install(Rc<dyn Fn(&CheckSpec) -> CheckRun>)` (exists, run/mod.rs:1763-1793, read by `SnapExec::exec` at run/checks.rs:200-203, used at run/tests.rs:9986) and `ci_seam::install(runner, sleeper)` (exists, run/mod.rs:1801-1828, used at run/tests.rs:9980). Step 10 adds: the `ci_reuse_run_over` helper (the body of `ci_reuse_run_with`, run/tests.rs:9937, with an extra optional override closure; `ci_reuse_run_with` calls it with None), and a kind-Test rule in `Docs::checks` (run/tests.rs:142-157) for a program whose file name is `cargo`."
+    },
+    {
+      "criterion": 3,
+      "method": "New sibling round-trip tests in records.rs beside `a_check_written_before_queued_s_existed_reads_with_none_and_writes_without_the_key` (3520) and `a_checks_wait_for_a_build_slot_round_trips` (3530), built from `sample_baseline()` (3494), named with `excused`. (i) A check with two `ExcusedTest` entries serialises with an `excused_tests` key, and a Baseline record holding it round-trips through `AnyRecord::to_json` and `AnyRecord::parse` equal. (ii) `check_record_file(&record.canonical_path(), text.as_bytes())` accepts it, with the wrong-path refusal pattern of records.rs:3480-3491. (iii) A check with an empty list writes no `excused_tests` key, and the JSON with the key removed, as an older record has it, parses to an empty list equal to the original. `records_round_trip_through_the_envelope` (1607) round-trips a Reading and stays as it is. The same field is also carried by a Verification record in a test that round-trips `verification.json`.",
+      "command": "cargo test -p athena-data --lib excused",
+      "observes": "Equal round trip, the record accepted at its canonical path, an old record loads with an empty list, and an empty list writes no key.",
+      "fails_without": "Without `#[serde(default)]` the old-record case fails to parse. Without `skip_serializing_if` the no-key assertion fails. If the type were not part of the shared `CheckRun`, `check_record_file` would reject the new key because of `deny_unknown_fields` (records.rs:868) and assertion (ii) fails.",
+      "seam": "Production entry points `AnyRecord::to_json`, `AnyRecord::parse`, `AnyRecord::canonical_path` and `check_record_file` (exist, records.rs:1310, 1456). Fixture `sample_baseline()` (exists, records.rs:3494); no double. The field and `ExcusedTest` type are added by step 1."
+    },
+    {
+      "criterion": 4,
+      "method": "New unit test `excused_tests_finding_names_each_test_and_its_reason` in verify.rs: judge a fully excused check with one baseline-reason excusal (`lib a`) and one re-run excusal (`lib b`, reason `failed when re-run on the base commit (re-run 1 of 2)`). Assert exactly one excusal finding for check `test` with summary `Check test: 2 failing test(s) excused, not counted against the job`, severity Minor, source Athena, and evidence containing `lib a: also failed in the baseline run on the base commit; lib b: failed when re-run on the base commit (re-run 1 of 2)`, and the judgment is Pass. A second case where `lib c` still blocks: the `newly failing: lib c` finding lists the excused tests under `already failing on the base`, and the excusal finding is still present. The wiring tests of criterion 2 also assert the stored findings.",
+      "command": "cargo test -p athena-core --lib excused_tests_finding",
+      "observes": "The rendered finding text carries both test names and both reasons, and it is Minor, so it does not block.",
+      "fails_without": "If the finding were not emitted the summary and evidence assertions fail; if it were Major the fully excused case would no longer pass.",
+      "seam": "Production entry point `verify::judge` (verify.rs:409, exists) through the helper `judge_against` (verify.rs:2171, exists). No fake. The finding is added to `judge` by step 3."
+    },
+    {
+      "criterion": 5,
+      "method": "New tests `excused_test_counts_*` in status.rs `tests` beside `landed_job_with_waits` (3489), using `timed_job` (3365), `loaded` (3447) and `queued_test_run` (3001). Three landed jobs whose verification check `test` carries `excused_tests`: `lib a::flaky` in all three, `lib b::once` in one, and a fourth job with none. `excused_test_counts(&loaded(records))` returns `lib a::flaky` first with `jobs == 3` and the newest job's reason, then `lib b::once` with `jobs == 1`, no row for the fourth job, and at most 10 rows when 12 distinct tests are excused. A second test asserts `excused_tests_text` prints the header line (a test excused in many jobs is its own problem) and one line per row, and an empty list prints nothing; a StatusView serialisation check shows no `excused_tests` key when the list is empty. The one-line print call in display.rs:1437 area is checked by `grep -n excused_tests crates/athena-cli/src/display.rs`.",
+      "command": "cargo test -p athena-core --lib excused_test_counts",
+      "observes": "The most often excused test is listed first with its job count and newest reason; an empty list prints nothing and writes no JSON key.",
+      "fails_without": "If the count function or the StatusView field were absent the test would not compile; if jobs were counted per record row instead of per distinct job, `jobs == 3` fails; if the cap were missing, the 12-test case fails.",
+      "seam": "Production entry points `status::excused_test_counts(&Records)`, `status::excused_tests_text` and the `StatusView.excused_tests` field filled in `status()` (status.rs:1386-1406). Fixtures `timed_job`, `loaded`, `queued_test_run` exist. The function, text and field are added by step 8, and the print call by step 9."
+    },
+    {
+      "criterion": 6,
+      "method": "The field is documented in the `athena.verification/1` row of docs/records.md (line 97), with its two reasons, that older records lack it, and that `athena status` lists the most often excused tests. CHANGELOG.md has a bullet under `## [Unreleased]` / `### Changed` (CHANGELOG.md:8, 10) naming the root cause (a test that also fails on the base blocked the job), the fix, the bounds (2 re-runs, 20 tests, plain cargo test only), the red-CI limit and the status view. `git diff --stat` shows no change to reading checks (`reading.rs` only in its test module and one literal; `reading/retry.rs` for tree retry only), admission.rs, athena.toml, defaults.toml or any workflow. `cargo test -p athena-core --test refusal_corpus` is also run, to show the corpus gives the same results.",
+      "command": "grep -n \"excused_tests\" docs/records.md CHANGELOG.md",
+      "observes": "The grep finds the field in both files; `git diff --stat` lists no governance file and no reading-check file; the refusal corpus passes unchanged.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "The diff shows only added lines at the end: a new `## D222 · ...` entry after D221 (docs/decisions.md:7229-7275) in D221's format: Status with files, Case, Root cause, Decision (base re-run, bounded, record on CheckRun, cross-job count, tree retry), Limits (red PR CI, replay skip, cost, a test the change broke that also flakes on the base), Alternatives, Tradeoff, Reversal cost and a Provenance bullet naming this request and the files read. `grep -n \"^## D222\" docs/decisions.md` finds one heading and `git diff` shows no removed line.",
+      "command": "git diff docs/decisions.md",
+      "observes": "One appended entry with a Provenance bullet and no existing entry edited.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "The three checks Athena runs on the final tree are run as separate commands: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. All exit 0. `cargo test --locked` compiles and runs every updated CheckRun literal in all crates, the old tests at verify.rs:2078-2921 (unchanged meaning, because `excused_tests` is empty there), the cli tests status_durations.rs and introspection.rs, and the xtask policy and spec tests that read the edited docs. `cargo test -p athena-core --test refusal_corpus` is also run.",
+      "command": "cargo test --locked",
+      "observes": "All three commands exit 0, as Athena records them on the final tree.",
+      "fails_without": "A CheckRun literal without `excused_tests` is a compile error, so every cargo command fails. A changed expectation in an existing test fails `cargo test`. Unused or unreachable new code fails clippy with `-D warnings`. Unformatted new code fails `cargo fmt --check`.",
+      "seam": "The production entry points are the three Athena check commands themselves (athena.toml:93-109; `checks::run_check`, checks.rs:603). The fixture is the whole final workspace tree. No fake or double. The seam exists today: they are the repository's own checks and the plan adds nothing to them."
+    }
+  ],
+  "open_questions": [
+    "User: A job whose only failing tests are excused passes verification, but a red required `ci` check on its pull request can still keep it from merging (gh/client.rs:1245-1256; gh/tests.rs:3394), and nothing in Athena re-runs CI. This plan records that as a limit in D222 and does not change landing. Should a follow-up request be queued for re-running CI, or for waiving a red CI run caused by an excused test?"
+  ],
+  "producer_section_sha256": "bb06a7197689f2fbf0906af554e9450b0c81c6d59c062a3ed190f693f919d6bd"
+}

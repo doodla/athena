@@ -150,7 +150,16 @@ mod produce_and_verify_order_tests {
                 .map(|name| CheckSpec {
                     name: name.to_string(),
                     run: self.check.iter().map(|part| part.to_string()).collect(),
-                    kind: CheckKind::Command,
+                    // A check run by a program named `cargo` is a test check, as in `athena.toml`.
+                    kind: if self.check.first().is_some_and(|p| {
+                        std::path::Path::new(p)
+                            .file_name()
+                            .is_some_and(|n| n == "cargo")
+                    }) {
+                        CheckKind::Test
+                    } else {
+                        CheckKind::Command
+                    },
                     skip_when_only: None,
                 })
                 .collect()
@@ -5159,6 +5168,44 @@ mod produce_and_verify_order_tests {
     }
 
     #[test]
+    fn the_producer_prompt_names_a_decision_the_log_cites_by_file_name() {
+        use athena_context::briefs::{GOVERNING_HEADING, producer_prompt_with_governing};
+        // D10 names `reading.rs` by its file name only; the list governs nothing planned.
+        let repo = repo();
+        commit_file(&repo, "docs/decision-links.toml", GOVERNING_SRC);
+        commit_file(
+            &repo,
+            "docs/decisions.md",
+            "# Decisions\n\n## D10 · The reader\n\n- Describes `reading.rs`.\n- **Provenance:** a\n",
+        );
+        commit_file(&repo, "crates/x/src/reading.rs", "pub fn read() {}\n");
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            counting(Arc::default(), None),
+        );
+        let planned = ["crates/x/src/reading.rs".to_string()];
+        let found = athena.governing_decisions("HEAD", &planned);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].decision, "D10");
+        assert!(found[0].from_log, "advice only: {found:?}");
+        assert_eq!(found[0].paths, planned);
+        let prompt = producer_prompt_with_governing("PROMPT", &found);
+        assert!(prompt.contains(GOVERNING_HEADING), "{prompt}");
+        assert!(
+            prompt.contains("\n- crates/x/src/reading.rs: D10\n"),
+            "{prompt}"
+        );
+
+        // A second file with the same name makes the name ambiguous: no decision is listed for it.
+        commit_file(&repo, "crates/y/src/reading.rs", "pub fn read() {}\n");
+        assert!(athena.governing_decisions("HEAD", &planned).is_empty());
+    }
+
+    #[test]
     fn governed_edit_with_an_amending_entry_and_link_reaches_the_verifier() {
         use athena_data::decision_links::GATE_REASON_PREFIX;
         let repo = governed_repo(GOVERNING);
@@ -6391,6 +6438,7 @@ mod produce_and_verify_order_tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         };
         let baseline = |entry: CheckRun| Baseline {
             job: JobId::parse("20261018-073510-m3yh").unwrap(),
@@ -7451,6 +7499,7 @@ echo '--> src/x.rs:120:9' >&2"#
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -9880,6 +9929,7 @@ echo '--> src/x.rs:120:9' >&2"#
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -9939,6 +9989,20 @@ echo '--> src/x.rs:120:9' >&2"#
         check: &'static [&'static str],
         setup: impl FnOnce(&Git) -> CiReplies,
     ) -> CiReuse {
+        ci_reuse_run_over(origin, check, setup, None)
+    }
+
+    /// What the check fake answers for a spec before the default passing run: `Some(run)` takes the spec.
+    type CheckOverride = std::rc::Rc<dyn Fn(&CheckSpec) -> Option<CheckRun>>;
+
+    /// [`ci_reuse_run_with`] whose check fake asks `over` first, so a test decides the result of the candidate's
+    /// check and of a re-run of it on the base.
+    fn ci_reuse_run_over(
+        origin: Option<&str>,
+        check: &'static [&'static str],
+        setup: impl FnOnce(&Git) -> CiReplies,
+        over: Option<CheckOverride>,
+    ) -> CiReuse {
         let repo = repo();
         let git = Git::at(repo.path());
         if let Some(url) = origin {
@@ -9985,7 +10049,9 @@ echo '--> src/x.rs:120:9' >&2"#
         let seen = executed.clone();
         let _check = check_seam::install(std::rc::Rc::new(move |spec: &CheckSpec| {
             seen.borrow_mut().push(spec.name.clone());
-            passed_run(spec)
+            over.as_ref()
+                .and_then(|over| over(spec))
+                .unwrap_or_else(|| passed_run(spec))
         }));
         let ui = Lines::default();
         let done = finished(
@@ -10677,6 +10743,200 @@ echo '--> src/x.rs:120:9' >&2"#
         assert!(
             !prompt.contains("2026-11-01T06:01"),
             "timestamps are stripped"
+        );
+    }
+
+    /// An executable `cargo` that passes: the harness lines of one passing test. The baseline of a test
+    /// check named `cargo test` runs it for real (only the candidate's checks go through the check fake).
+    /// Its path and the check slice are leaked so they fit `Docs::check`, which is `&'static`.
+    fn cargo_stub(dir: &tempfile::TempDir) -> &'static [&'static str] {
+        let path = dir.path().join("cargo");
+        athena_testkit::write_executable(
+            &path,
+            "#!/bin/sh\necho '     Running unittests src/lib.rs (target/debug/deps/demo-1a2b3c)'\n\
+             echo 'test result: ok. 1 passed; 0 failed; 0 ignored'\n",
+        );
+        let program: &'static str = Box::leak(path.display().to_string().into_boxed_str());
+        Box::leak(Box::new([program, "test"]))
+    }
+
+    /// A failed `test` check naming `names`, as a run of `cargo test` leaves it.
+    fn failed_named(spec: &CheckSpec, names: &[&str]) -> CheckRun {
+        CheckRun {
+            exit_code: Some(101),
+            passed: false,
+            tests_ran: Some(2),
+            failed_tests: names.iter().map(|n| n.to_string()).collect(),
+            ..passed_run(spec)
+        }
+    }
+
+    /// The check fake of a job whose `test` check fails with `candidate` and whose re-run on the base (the
+    /// spec with `--exact`) fails with `rerun`; a re-run naming no test passes.
+    fn rerun_override(
+        candidate: &'static [&'static str],
+        rerun: &'static [&'static str],
+    ) -> CheckOverride {
+        std::rc::Rc::new(move |spec: &CheckSpec| {
+            if spec.name != "test" {
+                return None;
+            }
+            if spec.run.iter().any(|a| a == "--exact") {
+                return (!rerun.is_empty()).then(|| failed_named(spec, rerun));
+            }
+            Some(failed_named(spec, candidate))
+        })
+    }
+
+    const FLAKY: &[&str] = &["demo flaky"];
+
+    #[test]
+    fn excused_tests_rerun_wiring_local_a_test_that_fails_on_the_base_is_excused() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = cargo_stub(&dir);
+        let run = ci_reuse_run_over(
+            None,
+            check,
+            |_| CiReplies::new(CiReply::Missing),
+            Some(rerun_override(FLAKY, FLAKY)),
+        );
+        let test = run.checks().iter().find(|c| c.name == "test").unwrap();
+        assert!(!test.passed, "the check itself still failed");
+        assert_eq!(test.excused_tests.len(), 1, "{:#?}", run.lines);
+        assert_eq!(test.excused_tests[0].test, "demo flaky");
+        assert!(
+            test.excused_tests[0].reason.contains("re-run 1 of 2"),
+            "{}",
+            test.excused_tests[0].reason
+        );
+        assert!(
+            test.note
+                .as_deref()
+                .is_some_and(|n| n.starts_with(athena_data::records::PRE_EXISTING_NOTE)),
+            "{:?}",
+            test.note
+        );
+        let verification = run.done.verification.as_ref().unwrap();
+        assert!(
+            !verification
+                .reasons
+                .iter()
+                .any(|r| r.contains("check test failed")),
+            "{:?}",
+            verification.reasons
+        );
+        assert!(
+            verification
+                .findings
+                .iter()
+                .any(|f| f.summary.contains("excused") && f.evidence.contains("demo flaky")),
+            "{:#?}",
+            verification.findings
+        );
+        assert_ne!(
+            run.done.state,
+            OutcomeState::Rejected,
+            "{}",
+            run.done.reason
+        );
+        assert!(
+            run.lines
+                .iter()
+                .any(|l| l.starts_with("re-run     test: 1 test(s) failed on the base, excused")),
+            "{:#?}",
+            run.lines
+        );
+        // The re-run asked the check fake for the `test` spec once more, with `--exact`.
+        assert_eq!(run.executed.iter().filter(|n| *n == "test").count(), 2);
+    }
+
+    #[test]
+    fn excused_tests_rerun_wiring_local_a_test_that_passes_on_the_base_still_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = cargo_stub(&dir);
+        let run = ci_reuse_run_over(
+            None,
+            check,
+            |_| CiReplies::new(CiReply::Missing),
+            Some(rerun_override(FLAKY, &[])),
+        );
+        let test = run.checks().iter().find(|c| c.name == "test").unwrap();
+        assert!(test.excused_tests.is_empty());
+        assert_eq!(
+            run.done.state,
+            OutcomeState::Rejected,
+            "{}",
+            run.done.reason
+        );
+        assert!(
+            run.done.reason.contains("check test failed"),
+            "{}",
+            run.done.reason
+        );
+        // Both re-runs were made, and each passed.
+        assert_eq!(run.executed.iter().filter(|n| *n == "test").count(), 3);
+    }
+
+    #[test]
+    fn excused_tests_rerun_wiring_red_ci_a_reused_check_whose_tests_fail_on_the_base_is_excused() {
+        const BOTH: &[&str] = &[
+            "athena_core build_inputs::reads_the_lockfile",
+            "athena_core build_inputs::rejects_a_stale_input",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let check = cargo_stub(&dir);
+        let run = ci_reuse_run_over(
+            Some(GITHUB),
+            check,
+            |_| CiReplies::new(CiReply::RedTest),
+            Some(rerun_override(&[], BOTH)),
+        );
+        let test = run.checks().iter().find(|c| c.name == "test").unwrap();
+        assert!(!test.passed && test.reused);
+        assert_eq!(
+            test.excused_tests
+                .iter()
+                .map(|e| e.test.as_str())
+                .collect::<Vec<_>>(),
+            BOTH
+        );
+        let verification = run.done.verification.as_ref().unwrap();
+        assert!(
+            !verification
+                .reasons
+                .iter()
+                .any(|r| r.contains("check test failed")),
+            "{:?}",
+            verification.reasons
+        );
+        // The candidate's own run came from CI; only the re-run reached the check fake.
+        assert_eq!(run.executed, ["test"]);
+    }
+
+    #[test]
+    fn excused_tests_rerun_wiring_red_ci_a_test_that_passes_on_the_base_still_rejects() {
+        const ONE: &[&str] = &["athena_core build_inputs::reads_the_lockfile"];
+        let dir = tempfile::tempdir().unwrap();
+        let check = cargo_stub(&dir);
+        let run = ci_reuse_run_over(
+            Some(GITHUB),
+            check,
+            |_| CiReplies::new(CiReply::RedTest),
+            Some(rerun_override(&[], ONE)),
+        );
+        let test = run.checks().iter().find(|c| c.name == "test").unwrap();
+        // One of the two failing tests fails on the base, the other does not: the check still blocks.
+        assert_eq!(test.excused_tests.len(), 1);
+        assert_eq!(
+            run.done.state,
+            OutcomeState::Rejected,
+            "{}",
+            run.done.reason
+        );
+        assert!(
+            run.done.reason.contains("check test failed"),
+            "{}",
+            run.done.reason
         );
     }
 

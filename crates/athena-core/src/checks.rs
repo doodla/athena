@@ -12,7 +12,7 @@ use crate::ci_result::{CiRecord, Source};
 use anyhow::Result;
 use athena_agent::procs::{GRACE, Registry, isolate, kill_group};
 use athena_data::config::CheckKind;
-use athena_data::records::{Baseline, CheckRun};
+use athena_data::records::{Baseline, CheckRun, ExcusedTest};
 use athena_data::{Quantity, Unit};
 use athena_gate::redact::Redactor;
 use regex::Regex;
@@ -299,6 +299,7 @@ pub fn skipped_run(spec: &CheckSpec, note: String) -> CheckRun {
         reused: false,
         revert_for: Vec::new(),
         queued_s: None,
+        excused_tests: Vec::new(),
     }
 }
 
@@ -331,6 +332,7 @@ pub fn runs_from_record(specs: &[CheckSpec], record: &CiRecord, sha: &str) -> Ve
                 reused: true,
                 revert_for: Vec::new(),
                 queued_s: None,
+                excused_tests: Vec::new(),
             })
         })
         .collect()
@@ -648,6 +650,7 @@ pub fn run_check(spec: &CheckSpec, ctx: &CheckContext<'_>) -> Result<CheckRun> {
                 reused: false,
                 revert_for: Vec::new(),
                 queued_s: None,
+                excused_tests: Vec::new(),
             });
         }
     };
@@ -724,6 +727,7 @@ pub fn run_check(spec: &CheckSpec, ctx: &CheckContext<'_>) -> Result<CheckRun> {
         reused: false,
         revert_for: Vec::new(),
         queued_s: None,
+        excused_tests: Vec::new(),
     })
 }
 
@@ -750,9 +754,180 @@ pub fn baseline_runs(specs: &[CheckSpec], ctx: &CheckContext<'_>) -> Vec<CheckRu
                 reused: false,
                 revert_for: Vec::new(),
                 queued_s: None,
+                excused_tests: Vec::new(),
             },
         })
         .collect()
+}
+
+/// How many times a newly failing test is re-run on the base commit (D222). With the one baseline run this
+/// gives three samples of the base, and a failure that is real costs at most this many extra builds.
+pub const BASE_RERUNS: usize = 2;
+
+/// The most newly failing tests a base re-run takes on. A check with more is not re-run, since a failure that
+/// wide is the job's own and the builds would only add time.
+pub const MAX_RERUN_TESTS: usize = 20;
+
+/// The deadline of one base re-run, in seconds. It is shorter than the configured check deadline because the
+/// re-run is an optional step that can only widen what is excused.
+pub const RERUN_TIMEOUT_S: u64 = 3600;
+
+/// What a base re-run of one failed check found: the tests it excused, and why it gave up if it did.
+#[derive(Debug, Default, PartialEq)]
+pub struct RerunOutcome {
+    /// The tests that failed again on the base commit, each with the reason naming the re-run.
+    pub excused: Vec<ExcusedTest>,
+    /// Why the re-run did not happen or stopped early, for a line in the job's log. `None` when there was
+    /// nothing to re-run or the re-run ended normally.
+    pub skipped: Option<String>,
+}
+
+/// The test path of a recorded failing-test name (`<binary> <test>`), when a test run can select it by
+/// name. `None` for the markers (`<binary> (did not finish)`, `test (shard 2) (log not read)`), for doc
+/// tests, and for any path that is empty, starts with `-` (it would read as a flag) or holds whitespace.
+pub fn rerunnable_test(name: &str) -> Option<&str> {
+    if name.starts_with('-') {
+        return None;
+    }
+    let (binary, test) = name.split_once(' ')?;
+    let bad = binary.is_empty()
+        || binary == "doc-tests"
+        || test.is_empty()
+        || test.starts_with(['(', '-'])
+        || test.contains(char::is_whitespace);
+    (!bad).then_some(test)
+}
+
+/// The spec that re-runs only `tests` (test paths without the binary prefix) of a plain `cargo test` check:
+/// the configured program and own flags, then `--`, the configured trailing arguments, `--exact` and the
+/// paths, each as its own argument. `None` when the check is not a test check or not a plain `cargo test`.
+pub fn rerun_spec(spec: &CheckSpec, tests: &[&str]) -> Option<CheckSpec> {
+    if spec.kind != CheckKind::Test {
+        return None;
+    }
+    let (program, args) = spec.run.split_first()?;
+    if !cargo_test_args(program, args).1 {
+        return None;
+    }
+    let (own, trailing) = match args.iter().position(|a| a == "--") {
+        Some(at) => (&args[..at], &args[at + 1..]),
+        None => (args, &[][..]),
+    };
+    let mut run = vec![program.clone()];
+    run.extend(own.iter().cloned());
+    run.push("--".to_string());
+    run.extend(trailing.iter().cloned());
+    if !trailing.iter().any(|a| a == "--exact") {
+        run.push("--exact".to_string());
+    }
+    run.extend(tests.iter().map(|t| t.to_string()));
+    Some(CheckSpec {
+        name: spec.name.clone(),
+        run,
+        kind: CheckKind::Test,
+        skip_when_only: None,
+    })
+}
+
+/// The tests a base re-run of `check` would take on: its failing tests that the baseline did not fail and that
+/// are not excused yet. `Err` says there is nothing to run: `Err(None)` when the check passed, timed out,
+/// names no test, or every name is covered already; `Err(Some(why))` when it has candidates a re-run cannot
+/// excuse as a whole (a name that cannot be selected, more than [`MAX_RERUN_TESTS`], or a check that is
+/// not a plain `cargo test`), which blocks whatever a re-run finds, so the builds are not spent.
+pub fn rerun_plan(
+    check: &CheckRun,
+    spec: &CheckSpec,
+    baseline: Option<&Baseline>,
+) -> std::result::Result<Vec<String>, Option<String>> {
+    if check.passed || timed_out(check) || check.failed_tests.is_empty() {
+        return Err(None);
+    }
+    let before = baseline.map_or(&[][..], |b| b.failed_tests_before(&check.name));
+    let candidates: Vec<String> = check
+        .failed_tests
+        .iter()
+        .filter(|t| !before.contains(t) && !check.excused_tests.iter().any(|e| &e.test == *t))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Err(None);
+    }
+    if candidates.len() > MAX_RERUN_TESTS {
+        return Err(Some(format!(
+            "{} tests newly failing, more than the {MAX_RERUN_TESTS} a re-run takes",
+            candidates.len()
+        )));
+    }
+    if let Some(bad) = candidates.iter().find(|t| rerunnable_test(t).is_none()) {
+        return Err(Some(format!("`{bad}` cannot be re-run by name")));
+    }
+    if rerun_spec(spec, &[]).is_none() {
+        return Err(Some("the check is not a plain cargo test".to_string()));
+    }
+    Ok(candidates)
+}
+
+/// Re-runs the newly failing tests of a failed `check` on the base commit and excuses each one that fails
+/// there too (D222). `spec` is the configured check; `run` runs a spec on a snapshot of the base commit.
+///
+/// The candidates are the check's failing tests that the baseline did not fail and that are not excused yet.
+/// Nothing is run, and `excused` is empty, for a passed, timed-out or name-less check, when every name is in
+/// the baseline already, and when a candidate cannot be named to a test run (see [`rerunnable_test`]) or
+/// there are more than [`MAX_RERUN_TESTS`]: such a check blocks whatever a re-run finds. Otherwise the
+/// candidates run up to [`BASE_RERUNS`] times, only those not excused so far, and a test that fails in a
+/// run is excused with a reason naming it. A run that errors or times out stops the loop with `skipped`
+/// set. A test that passes in every run is not excused, so a failure the change made still blocks.
+pub fn excuse_by_base_reruns(
+    check: &CheckRun,
+    spec: &CheckSpec,
+    baseline: Option<&Baseline>,
+    run: &mut dyn FnMut(&CheckSpec) -> Result<CheckRun>,
+) -> RerunOutcome {
+    let mut outcome = RerunOutcome::default();
+    let candidates = match rerun_plan(check, spec, baseline) {
+        Ok(candidates) => candidates,
+        Err(why) => {
+            outcome.skipped = why;
+            return outcome;
+        }
+    };
+    for attempt in 1..=BASE_RERUNS {
+        let pending: Vec<&String> = candidates
+            .iter()
+            .filter(|t| !outcome.excused.iter().any(|e| &e.test == *t))
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        let paths: Vec<&str> = pending.iter().filter_map(|t| rerunnable_test(t)).collect();
+        let Some(rerun) = rerun_spec(spec, &paths) else {
+            outcome.skipped = Some("the check is not a plain cargo test".to_string());
+            break;
+        };
+        match run(&rerun) {
+            Err(e) => {
+                outcome.skipped = Some(format!("re-run {attempt} did not run: {e:#}"));
+                break;
+            }
+            Ok(result) if timed_out(&result) => {
+                outcome.skipped = Some(format!("re-run {attempt} timed out"));
+                break;
+            }
+            Ok(result) => {
+                for test in pending {
+                    if result.failed_tests.contains(test) {
+                        outcome.excused.push(ExcusedTest {
+                            test: test.clone(),
+                            reason: format!(
+                                "failed when re-run on the base commit (re-run {attempt} of {BASE_RERUNS})"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -905,6 +1080,7 @@ mod tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -1680,6 +1856,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -1933,5 +2110,221 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored
         assert_eq!(skip_note(&spec, &[]), None);
         assert_eq!(skip_note(&spec, &paths(&["docs/a.md", "src/lib.rs"])), None);
         assert!(skip_note(&spec, &paths(&["docs/a.md", "x/b.json"])).is_some());
+    }
+
+    fn cargo_test_spec() -> CheckSpec {
+        CheckSpec {
+            name: "test".into(),
+            run: vec!["cargo".into(), "test".into(), "--locked".into()],
+            kind: CheckKind::Test,
+            skip_when_only: None,
+        }
+    }
+
+    fn rerun_result(passed: bool, failed: &[&str]) -> CheckRun {
+        CheckRun {
+            name: "test".into(),
+            command: vec!["cargo".into(), "test".into()],
+            exit_code: Some(if passed { 0 } else { 101 }),
+            passed,
+            tests_ran: Some(2),
+            duration: Quantity::measured(1.0, Unit::Seconds, "test"),
+            output_tail: String::new(),
+            note: None,
+            failed_tests: failed.iter().map(|t| t.to_string()).collect(),
+            reused: false,
+            revert_for: Vec::new(),
+            queued_s: None,
+            excused_tests: Vec::new(),
+        }
+    }
+
+    fn failed_with(names: &[&str]) -> CheckRun {
+        rerun_result(false, names)
+    }
+
+    /// The candidate check names two tests; the first re-run fails only `flaky`, later ones pass.
+    #[test]
+    fn excused_tests_rerun_excuses_a_test_that_fails_on_the_base_and_not_one_that_passes() {
+        let check = failed_with(&["lib a::flaky", "lib a::real"]);
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let mut run = |spec: &CheckSpec| -> Result<CheckRun> {
+            seen.push(spec.run.clone());
+            Ok(if seen.len() == 1 {
+                failed_with(&["lib a::flaky"])
+            } else {
+                rerun_result(false, &[])
+            })
+        };
+        let out = excuse_by_base_reruns(&check, &cargo_test_spec(), None, &mut run);
+        assert_eq!(out.skipped, None);
+        assert_eq!(out.excused.len(), 1);
+        assert_eq!(out.excused[0].test, "lib a::flaky");
+        assert!(out.excused[0].reason.contains("re-run on the base commit"));
+        assert!(out.excused[0].reason.contains("re-run 1 of 2"));
+        // Two runs, both bounded by BASE_RERUNS; the first holds both names, the second only the real one.
+        assert_eq!(seen.len(), BASE_RERUNS);
+        assert_eq!(
+            seen[0],
+            vec![
+                "cargo", "test", "--locked", "--", "--exact", "a::flaky", "a::real"
+            ]
+        );
+        assert_eq!(
+            seen[1],
+            vec!["cargo", "test", "--locked", "--", "--exact", "a::real"]
+        );
+    }
+
+    #[test]
+    fn excused_tests_rerun_stops_early_when_every_name_is_excused() {
+        let check = failed_with(&["lib a::x", "lib a::y"]);
+        let mut calls = 0;
+        let mut run = |_: &CheckSpec| -> Result<CheckRun> {
+            calls += 1;
+            Ok(failed_with(&["lib a::x", "lib a::y"]))
+        };
+        let out = excuse_by_base_reruns(&check, &cargo_test_spec(), None, &mut run);
+        assert_eq!(calls, 1);
+        assert_eq!(out.excused.len(), 2);
+    }
+
+    #[test]
+    fn excused_tests_rerun_leaves_names_the_baseline_failed_to_the_baseline_rule() {
+        let check = failed_with(&["lib a::old", "lib a::new"]);
+        let baseline = Baseline {
+            job: athena_data::JobId::parse("20261018-073510-m3yh").unwrap(),
+            base_commit: "a".repeat(40),
+            before_invocation: 1,
+            checks: vec![failed_with(&["lib a::old"])],
+            note: None,
+            reused_from: None,
+        };
+        let mut seen = Vec::new();
+        let mut run = |spec: &CheckSpec| -> Result<CheckRun> {
+            seen.push(spec.run.clone());
+            Ok(failed_with(&["lib a::new"]))
+        };
+        let out = excuse_by_base_reruns(&check, &cargo_test_spec(), Some(&baseline), &mut run);
+        assert_eq!(out.excused.len(), 1);
+        assert_eq!(out.excused[0].test, "lib a::new");
+        // The name the baseline already failed is not run again.
+        assert!(!seen[0].contains(&"a::old".to_string()));
+    }
+
+    #[test]
+    fn excused_tests_rerun_gives_up_on_an_error_or_a_timeout() {
+        let check = failed_with(&["lib a::t"]);
+        let mut run = |_: &CheckSpec| -> Result<CheckRun> { Err(anyhow::anyhow!("no disk")) };
+        let out = excuse_by_base_reruns(&check, &cargo_test_spec(), None, &mut run);
+        assert!(out.excused.is_empty());
+        assert!(out.skipped.unwrap().contains("no disk"));
+
+        let mut run = |_: &CheckSpec| -> Result<CheckRun> {
+            let mut r = rerun_result(false, &[]);
+            r.exit_code = None;
+            r.note = Some(deadline_note(10));
+            Ok(r)
+        };
+        let out = excuse_by_base_reruns(&check, &cargo_test_spec(), None, &mut run);
+        assert!(out.excused.is_empty());
+        assert!(out.skipped.unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn excused_tests_rerun_makes_no_run_when_the_check_cannot_be_fully_excused() {
+        let many: Vec<String> = (0..=MAX_RERUN_TESTS)
+            .map(|n| format!("lib t::n{n}"))
+            .collect();
+        let many_refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut timed = failed_with(&["lib a::t"]);
+        timed.exit_code = None;
+        timed.note = Some(deadline_note(5));
+        let cases: Vec<CheckRun> = vec![
+            failed_with(&["lib (did not finish)"]),
+            failed_with(&["lib a::ok", "doc-tests demo src/lib.rs - f (line 3)"]),
+            failed_with(&["doc-tests demo a::b"]),
+            failed_with(&["test (shard 2) (log not read)"]),
+            failed_with(&["test (no failing tests listed)"]),
+            failed_with(&["test (list cut at 50)"]),
+            failed_with(&["-lib a::t"]),
+            failed_with(&["lib --nocapture"]),
+            failed_with(&["lib a b"]),
+            failed_with(&[]),
+            rerun_result(true, &[]),
+            timed,
+            failed_with(&many_refs),
+        ];
+        for check in cases {
+            let mut calls = 0;
+            let mut run = |_: &CheckSpec| -> Result<CheckRun> {
+                calls += 1;
+                Ok(failed_with(&[]))
+            };
+            let out = excuse_by_base_reruns(&check, &cargo_test_spec(), None, &mut run);
+            assert_eq!(calls, 0, "{:?}", check.failed_tests);
+            assert!(out.excused.is_empty());
+        }
+    }
+
+    #[test]
+    fn excused_tests_rerun_takes_a_red_check_reused_from_ci() {
+        let mut check = failed_with(&["athena_core build_inputs::reads_the_lockfile"]);
+        check.reused = true;
+        check.exit_code = None;
+        let mut run = |_: &CheckSpec| -> Result<CheckRun> {
+            Ok(failed_with(&[
+                "athena_core build_inputs::reads_the_lockfile",
+            ]))
+        };
+        let out = excuse_by_base_reruns(&check, &cargo_test_spec(), None, &mut run);
+        assert_eq!(out.excused.len(), 1);
+    }
+
+    #[test]
+    fn excused_tests_rerun_needs_a_plain_cargo_test_check() {
+        let check = failed_with(&["lib a::t"]);
+        let not_cargo = CheckSpec {
+            run: vec!["sh".into(), "-c".into(), "true".into()],
+            ..cargo_test_spec()
+        };
+        assert!(rerun_spec(&not_cargo, &["a::t"]).is_none());
+        let command_kind = CheckSpec {
+            kind: CheckKind::Command,
+            ..cargo_test_spec()
+        };
+        assert!(rerun_spec(&command_kind, &["a::t"]).is_none());
+        let mut calls = 0;
+        let mut run = |_: &CheckSpec| -> Result<CheckRun> {
+            calls += 1;
+            Ok(failed_with(&["lib a::t"]))
+        };
+        let out = excuse_by_base_reruns(&check, &not_cargo, None, &mut run);
+        assert_eq!(calls, 0);
+        assert!(out.excused.is_empty());
+        assert!(out.skipped.is_some());
+        // Configured trailing arguments are kept, and `--exact` is not doubled.
+        let with_args = CheckSpec {
+            run: vec![
+                "cargo".into(),
+                "test".into(),
+                "--".into(),
+                "--exact".into(),
+                "--nocapture".into(),
+            ],
+            ..cargo_test_spec()
+        };
+        assert_eq!(
+            rerun_spec(&with_args, &["a::t"]).unwrap().run,
+            vec!["cargo", "test", "--", "--exact", "--nocapture", "a::t"]
+        );
+    }
+
+    #[test]
+    fn excused_tests_rerun_names_are_split_at_the_binary() {
+        assert_eq!(rerunnable_test("athena_core a::b::c"), Some("a::b::c"));
+        assert_eq!(rerunnable_test("lib (did not finish)"), None);
+        assert_eq!(rerunnable_test("lib"), None);
+        assert_eq!(rerunnable_test("doc-tests demo a"), None);
     }
 }

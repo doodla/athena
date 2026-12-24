@@ -2585,6 +2585,7 @@ mod tests {
             reused: false,
             revert_for: Vec::new(),
             queued_s: None,
+            excused_tests: Vec::new(),
         }
     }
 
@@ -4158,6 +4159,31 @@ mod tests {
             job.candidate.as_ref(),
             job.verification.as_ref(),
         )
+    }
+
+    #[test]
+    fn excused_tests_verdict_tree_retry_treats_a_fully_excused_check_as_not_failed() {
+        let mut job = content_only_rejection();
+        let checks = &mut job.verification.as_mut().unwrap().checks;
+        checks[1].passed = false;
+        // A failed check with no note still counts against the job.
+        assert!(!qualifies(&job));
+        // A failed check the verdict marked as excused does not.
+        job.verification.as_mut().unwrap().checks[1].note = Some(format!(
+            "{}; ran with --no-fail-fast",
+            athena_data::records::PRE_EXISTING_NOTE
+        ));
+        assert!(qualifies(&job));
+        // The retry brief carries the failed check that counts, and not the excused one.
+        let redactor = Redactor::new(&athena_gate::builtin_config()).unwrap();
+        let verification = job.verification.as_mut().unwrap();
+        verification.checks[0] = check("fmt", false, "FMT-OUTPUT");
+        verification.checks[1].output_tail = "EXCUSED-OUTPUT".into();
+        let carried = carry(&job, &redactor).unwrap().unwrap();
+        let text = carried.findings.join("\n");
+        assert!(text.contains("failed check fmt"), "{text}");
+        assert!(text.contains("FMT-OUTPUT"), "{text}");
+        assert!(!text.contains("EXCUSED-OUTPUT"), "{text}");
     }
 
     #[test]

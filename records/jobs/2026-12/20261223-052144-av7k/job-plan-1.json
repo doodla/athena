@@ -1,0 +1,245 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261223-052144-av7k",
+  "round": 1,
+  "at": "2026-12-24T01:17:20.710442236Z",
+  "invocation_seq": 2,
+  "approach": "Root cause: the producer's governing-decisions advice is derived by `scan` in crates/athena-data/src/decision_links.rs, and `token_cites` (line 300) accepts only a token equal to the full planned path or a directory prefix. The log usually names a file by its basename (for example `checks.rs`, `reconcile.rs`, `ontology.rs`), so those decisions never reach the producer, and a reversed statement surfaces only at the final verdict. Fix at that origin by giving the producer the information: `scan` also matches a backticked token with no slash that equals the file name of a planned path. Ambiguity guards limit noise: the name must be unique among the planned paths and must not be mod.rs, lib.rs, main.rs, tests.rs or README.md. The three ALWAYS_CITED files stay excluded. `path::item` and `:line` suffixes are already stripped by `path_tokens` (lines 274-296), so `ontology.rs::claim_problems` and `ontology.rs:12` match too. The result is still advice only (`from_log` true); `unreconciled` and the gate are not touched, so no refusal is added. The producer text in `governing_decisions_section` (briefs.rs:1733) is reworded to say entries cite a path by full path or by file name, to search the log for both, and to state the exclusions. Record the change in a new appended D223 (amends D219 in prose only, with a `[[link]]`), a CHANGELOG bullet and a decisions.rs test that pins the root-cause sentence. Tests: new unit tests in decision_links.rs and briefs.rs; existing path-citation tests stay unchanged.",
+  "decisions": [
+    {
+      "choice": "Match a no-slash backticked token to a planned path's file name inside `scan`, with a helper `names_by_basename(token, path, planned)`. It is true only when: the path has a `/` (top-level files already match exactly), its file name equals the token, the file name is not in a new const `AMBIGUOUS_NAMES` (mod.rs, lib.rs, main.rs, tests.rs, README.md), the path is not ALWAYS_CITED, and exactly one planned path has that file name.",
+      "reason": "The fault is in what `scan` recognises (decision_links.rs:300-307, 320-329), so every caller (`decisions_for` at checks.rs:823, `citing_decisions`) gets the fix. Uniqueness among planned paths and the stop-list keep a bare `lib.rs` or `checks.rs` from naming the wrong file. The existing test at decision_links.rs:1439 (bare `lib.rs` with planned `src/lib.rs` is not matched) still holds because lib.rs is in the list.",
+      "rejected": [
+        {
+          "option": "Match any token that is a trailing path suffix at a segment boundary (`run/checks.rs`, `tests/ontology.rs`)",
+          "why": "Beyond the reading (basename and `path::item`); it adds a second matching form and more noise. Recorded as a limit in D223."
+        },
+        {
+          "option": "Match basenames with no ambiguity guard",
+          "why": "`mod.rs`, `lib.rs` and `main.rs` exist in many crates, and a decision about one would be listed for every planned file of that name."
+        },
+        {
+          "option": "Add a refusal or gate that holds jobs with unreconciled basename-cited decisions",
+          "why": "The request prefers giving the stage information; this is out of scope and would be a new refusal rule."
+        },
+        {
+          "option": "Backfill `[[governs]]` for every decision",
+          "why": "It repeats the hand-kept list that is the cause (D219 Alternatives)."
+        }
+      ]
+    },
+    {
+      "choice": "Keep the shared `Governing` record and the `from_log` flag unchanged: a basename match returns the planned full path in `paths`.",
+      "reason": "`governing_decisions_section` (briefs.rs:1719-1745) groups by planned path, so the producer sees `- crates/athena-cli/tests/ontology.rs: D152` with no change to the data shape, `run/checks.rs`, or `run/mod.rs:1544`.",
+      "rejected": [
+        {
+          "option": "Add a `by_name` field to Governing",
+          "why": "It touches the struct constructed in tests in several crates (briefs.rs tests, decision_links tests) for no reader that needs it."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow, in one line each. `scan` has no failure exit: success returns a Vec and an empty Vec is the no-match case. Error: none; the function is infallible and `decisions_for` states it never fails (decision_links.rs:378). Hold or fail: none, because the result is advice and `decision_gate` (run/checks.rs:104) reads only `governing`/`unreconciled`. Interrupt: not applicable, because the function is pure and synchronous.",
+      "reason": "The brief asks for an exit table when a core flow changes; this one has a single exit, so this entry says so.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-data/src/decision_links.rs",
+      "action": "modify",
+      "purpose": "Add `AMBIGUOUS_NAMES` and a helper `names_by_basename`; extend `scan` (lines 311-345) to use it; update the doc comments (module, `Governing.from_log`, `scan`, `citing_decisions`); add the tests for criteria 2, 3 and 5.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Reword the log-advice paragraph (line 1733) and the doc comment (1691-1694): entries cite a path by full path or file name; search for both; state the exclusions. Add the producer-text test for criterion 4.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Unreleased bullet naming the root cause (file-name citations not shown to the producer), D223, the class and the seven introspections.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D223 with Status, Case (class id and seven introspections), Root cause, Decision, Limits, Alternatives, Tradeoff, Reversal cost (expected 0% newly refused), Provenance, and one 'Amends D219 in prose only' phrase. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "purpose": "Add `[[link]]` D219 -> D223 `amended` with a comment, and update the comment at lines 34-36 to say the advice list matches a full path or a file name.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/decisions.rs",
+      "action": "modify",
+      "purpose": "Add the test for criterion 1 (D223 root cause, Provenance, one phrase, link resolves, changelog names it), in the style of the D187 test.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read decision_links.rs lines 243-393 and the tests at 1331-1522 again. Add `const AMBIGUOUS_NAMES: [&str; 5] = [\"mod.rs\", \"lib.rs\", \"main.rs\", \"tests.rs\", \"README.md\"]` beside ALWAYS_CITED, with a doc comment.",
+    "Add `fn names_by_basename(token: &str, path: &str, planned: &[String]) -> bool`: true when token has no '/', path contains '/', path is not ALWAYS_CITED, `path.rsplit('/').next() == Some(token)`, token is not in AMBIGUOUS_NAMES, and exactly one planned path has that file name. Keep `token_cites` unchanged; in `scan` (line 323) skip only when neither `token_cites` nor `names_by_basename` holds. Update the module doc (23-26), the `from_log` doc (205-206) and the `scan`/`citing_decisions` docs to state file-name matching and the exclusions (criterion 6).",
+    "Add tests in decision_links.rs for criteria 2, 3 and 5 (names given in the demonstrations). Before writing the D163 assertion, use Grep on docs/decisions.md lines 4545-4624 to pick a planned path that D163 cites only by file name and confirm D163 is not superseded by phrase.",
+    "In briefs.rs, reword the paragraph at line 1733 and the doc comment at 1691-1694: entries cite a path by its full path or its file name, in backticks; search the log for both; a file name shared by two planned files, and mod.rs, lib.rs, main.rs, tests.rs and README.md, are matched by full path only. Keep every pinned phrase and avoid the forbidden words. Add the criterion 4 test.",
+    "Append `## D223 · ...` to docs/decisions.md after D222: Status (files, with 'Amends D219 in prose only: the gate and the `[[governs]]` list are as D156 and D219 left them'), Case (class id and the seven introspection ids and jobs), Root cause (the sentence the test pins), Decision, Limits (suffix paths such as `run/checks.rs`, help text or constants no entry names, effect on producers not measured), Alternatives, Tradeoff, Reversal cost (expected share of past accepted readings newly refused: 0%), Provenance bullet. Add the changelog bullet under Unreleased with the same root-cause sentence and 'D223'. Add the D219->D223 `[[link]]` and update the toml comment at 34-36.",
+    "Add the D223 test to crates/athena-cli/src/decisions.rs, modelled on lines 512-534 and 615-637.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, then `cargo test -p athena-data`, `cargo test -p athena-context`, `cargo test -p athena-cli decisions`, `cargo test -p athena-core --lib the_producer_prompt_names`, `cargo test -p athena-core --test refusal_corpus` and finally `cargo test --locked`."
+  ],
+  "risks": [
+    {
+      "risk": "File-name matching lists decisions about a different file of the same name (for example `checks.rs` in two crates), adding noise.",
+      "mitigation": "Advice only (from_log true); the guards (unique among planned, stop-list). Measured in my read: for six common names (drain, briefs, checks, decision_links, snapshot, ontology .rs) the log has about 37 backticked file-name hits in docs/decisions.md, so the added lists are short. D223 records this as an estimate, not a measurement of producer effect."
+    },
+    {
+      "risk": "The rewording of the producer text breaks a pinned phrase or adds a forbidden word ('fails', 'sent back once', 'governs crates', 'no check refuses').",
+      "mitigation": "Keep every pinned phrase; the tests at briefs.rs:4175-4199 and 4126-4153 run unchanged; write the exclusions as 'is matched by its full path only'."
+    },
+    {
+      "risk": "D223 or the toml comment trips a repository test: a second supersession phrase without a link, a forbidden advice phrase in toml comments, a banned word.",
+      "mitigation": "One 'Amends D219 in prose only' phrase and its link; quote earlier decisions without the words Amends/Supersedes; avoid the phrases at decisions.rs:565; the new decisions.rs test and the mirrors rule check this."
+    },
+    {
+      "risk": "The real-log test in criterion 5 depends on a log entry that could later be superseded.",
+      "mitigation": "The producer confirms with Grep that D163 is not phrase-superseded and not listed in a `superseded` link, and asserts only that the id is present."
+    },
+    {
+      "risk": "Strictly, only criterion 2's test is required to fail without the change; criterion 5's D152 half passes either way.",
+      "mitigation": "Said in the demonstration; the D163 assertion supplies the real-log case that fails without the change."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`decisions_for` result: the list may now include decisions found by file name",
+      "dependent": "crates/athena-core/src/run/checks.rs:818-828 `governing_decisions` (called from run/mod.rs:1544 `dispatch` into `producer_prompt_with_governing`)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --lib the_producer_prompt_names (run/tests.rs:5104 and 5131). Both use planned `README.md` (a top-level file) and a log whose D12 cites `src/lib.rs` with a slash, so no new match appears and the job still lands with the verifier run once.",
+      "reason": null
+    },
+    {
+      "name": "The gate reads only `[[governs]]`",
+      "dependent": "crates/athena-core/src/run/checks.rs:104 `decision_gate`, `unreconciled` (decision_links.rs:150) and `governing` (decision_links.rs:214)",
+      "kind": "rule",
+      "test": null,
+      "reason": "Unchanged: these never call `scan`, `citing_decisions` or `decisions_for` (decision_links.rs:150-197 read only the list; the existing test `a_decision_cited_only_in_the_log_is_never_unreconciled` at line 1524 asserts it). The new matches are advice with from_log true."
+    },
+    {
+      "name": "Producer section wording ('cite each path ... in backticks')",
+      "dependent": "crates/athena-context/src/briefs.rs:1695 `governing_decisions_section` and its tests at briefs.rs:4126-4254",
+      "kind": "code",
+      "test": "cargo test -p athena-context governing. The reworded text keeps every phrase the existing tests pin (`Search the log for the path`, `add nothing`, `Amends D<m>`, `older` is D<m>, `reads only the [[governs]] list`) and adds none of 'fails', 'sent back once', 'no check refuses', 'governs crates', which the tests at 4189-4199 forbid.",
+      "reason": null
+    },
+    {
+      "name": "`path_tokens` in decision_links.rs",
+      "dependent": "crates/athena-core/src/reading/checks.rs:450 and crates/athena-core/src/reading.rs:10188, listed as callers of `path_tokens`",
+      "kind": "code",
+      "test": null,
+      "reason": "False hit: `path_tokens` in decision_links.rs:274 is private (`fn`, not `pub`), so no other crate calls it; those sites call a different function of the same name in the reading module. The change to `scan` does not alter `path_tokens`."
+    },
+    {
+      "name": "The appended D223 phrase and its new `[[link]]`; comments in the toml",
+      "dependent": "crates/athena-cli/src/decisions.rs tests (`the_real_list_and_log_leave_no_link_unresolved`, lines 589-613, and `the_real_list_is_keyed_on_ids_and_gives_no_line_number_advice`, lines 544-569) and docs/decision-links.toml",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli decisions. The D223 text holds exactly one 'Amends D219' phrase that opens a statement with an id, and the toml gains `older = \"D219\"`, `newer = \"D223\"`, `status = \"amended\"`. Lines 596-603 slice the log at D187 and D212, so the append at the end does not change them. New toml comments avoid 'line number', '(line ' and the other advice phrases that test forbids (lines 564-568); the keys stay newer, older and status.",
+      "reason": null
+    },
+    {
+      "name": "Format of the new docs/decisions.md entry",
+      "dependent": "crates/athena-core/src/mirrors.rs:302-400 rule `decision entries` (heading form, id greater than the highest before it, Provenance bullet) and `xtask/tests/policy.rs` boundary scan",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --lib mirrors and cargo test -p xtask. D223 uses `## D223 · title`, an id above D222 (last heading, docs/decisions.md:7277), and a `- **Provenance:**` bullet; no banned words or email-like text.",
+      "reason": null
+    },
+    {
+      "name": "Appending to docs/decisions.md and CHANGELOG.md Unreleased",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs (cases that include_str docs/decisions.md and CHANGELOG.md, lines 1706-1720 and 2269-2300)",
+      "kind": "code",
+      "test": "cargo test -p athena-core --test refusal_corpus. Those cases find entries D164 and the ambiguous-name entry by id, so an appended entry changes no result; the plan adds no reading or refusal rule, so it adds no corpus case. I read the file and did not run it.",
+      "reason": null
+    },
+    {
+      "name": "New supersession phrase in the log",
+      "dependent": "`athena backtest` condition (a) (crates/athena-cli/src/backtest.rs:334 `parse_supersessions`) and `link_problems` callers (run/checks.rs:104)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli decisions (the new D223 test checks one hit and a resolved link) and cargo test -p athena-cli --test backtest, whose real-record cases parse the real log.",
+      "reason": null
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A new unit test in crates/athena-cli/src/decisions.rs, modelled on `d187_has_a_provenance_and_one_phrase_and_the_changelog_names_it` (lines 615-637) and `the_root_cause_is_named_in_the_changelog_and_the_log` (lines 512-534). It reads docs/decisions.md and CHANGELOG.md with `repo_file`, finds the `D223 · ` entry, and asserts: a `- **Provenance:**` bullet; the whitespace-normalised root-cause sentence ('A decision that names a file by its file name and not by its full path is not shown to the producer, so a change that reverses it is found only at the final verdict.') in both the entry and the CHANGELOG Unreleased section; the class id `behavior-change-leaves-contradicting-decision-record-caught-only-at-final-verdict` and all seven introspection ids in the entry; exactly one parsed hit, D219 -> D223; and 'D223' in Unreleased. A second assertion in the same test: `link_problems(base_list, list, base_log, log)` for the base with D223 and its link removed is empty, and the real list resolves.",
+      "command": "cargo test -p athena-cli d223",
+      "observes": "The test passes: the entry, changelog bullet and link are present and the phrase has its link.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "New test in decision_links.rs tests. A scratch log built with the existing `log_entry` helper (line 1346) has D10 citing `ontology.rs`. A second case checks `ontology.rs::claim_problems` and `ontology.rs:12`. The planned path is `crates/athena-cli/tests/ontology.rs`. It calls `citing_decisions(&log, &planned(&[ONTOLOGY]))` and expects `[Governing{decision:\"D10\", paths:[ONTOLOGY], from_log:true}]`. It also calls `decisions_for(LIST, &log, ..)` with a list that governs something else and expects D10 with from_log true. A superseded entry citing the same basename is skipped.",
+      "command": "cargo test -p athena-data a_decision_naming_a_planned_file_by_its_file_name_is_found",
+      "observes": "D10 is listed once with from_log true and the planned full path.",
+      "fails_without": "`token_cites(\"ontology.rs\", ONTOLOGY)` is false in the base (decision_links.rs:300-307), so the result is empty and the assertion fails.",
+      "seam": "`citing_decisions` and `decisions_for` are public production entry points (decision_links.rs:365, 379). The fixture is a log string passed by argument. It exists."
+    },
+    {
+      "criterion": 3,
+      "method": "New tests in decision_links.rs. (a) A log entry citing `mod.rs`, `lib.rs`, `main.rs`, `tests.rs` and `README.md` finds nothing for planned `crates/a/mod.rs`, `crates/a/src/lib.rs`, `crates/a/src/main.rs`, `crates/a/tests.rs` and `docs/README.md`. (b) A log citing `CHANGELOG.md`, `decisions.md` and `decision-links.toml` finds nothing for the planned always-cited paths (the nested name `docs/decisions.md` has the file name `decisions.md`; the token `decisions.md` must not match it). (c) A basename shared by two planned paths (`crates/a/checks.rs` and `crates/b/checks.rs`) is not matched, but is matched when only one of them is planned. (d) A token with a slash that is not the full path (`run/checks.rs`) is not matched. (e) A top-level planned `README.md` still matches the exact token `README.md`.",
+      "command": "cargo test -p athena-data basename",
+      "observes": "Each excluded form gives an empty list; the control cases (c second half, e) give the decision.",
+      "fails_without": "Without the guards, (a) and (c) would list the decision. Without the change at all, the control in (c) would find nothing.",
+      "seam": "`citing_decisions` with scratch logs and `planned(...)`; exists (decision_links.rs:365, helpers at 1342-1348)."
+    },
+    {
+      "criterion": 4,
+      "method": "New test in briefs.rs next to `governing_decisions_from_the_log_reach_the_producer_prompt_for_a_cited_file_only` (line 4228). A scratch log has D152 citing `ontology.rs` only by file name. `decisions_for(list, log, &[\"crates/athena-cli/tests/ontology.rs\"])` feeds `producer_prompt_with_governing(\"PROMPT\", &found)`. It asserts the prompt holds `GOVERNING_HEADING`, the line `- crates/athena-cli/tests/ontology.rs: D152\\n`, the reconcile rule texts already pinned in the neighbouring test (`Search the log for the path`, `add nothing`, `Amends D<m>`, `older` is D<m>), the new words 'file name' and the exclusion list (`mod.rs`), and none of 'fails', 'sent back once'.",
+      "command": "cargo test -p athena-context governing_decisions_name_a_file_cited_by_its_file_name",
+      "observes": "The rendered producer section lists the basename-cited decision with the rule.",
+      "fails_without": "Without the scan change `decisions_for` is empty and the prompt is just `PROMPT`, so the heading assertion fails. Without the reworded text, the 'file name' assertion fails.",
+      "seam": "`decisions_for` (athena-data) and `producer_prompt_with_governing` (briefs.rs:1751) are production functions; athena-context reaches athena-data (system facts, crate context: deps data). The `from_log` helper (briefs.rs:4155) exists."
+    },
+    {
+      "criterion": 5,
+      "method": "Extend `the_real_log_cites_d152_for_the_ontology_test` (decision_links.rs:1372-1378) or add a sibling that keeps its assertions: `citing_decisions(include_str!(\"../../../docs/decisions.md\"), &planned(&[ONTOLOGY]))` lists D152 with from_log true. The sibling uses a real entry that cites a file only by file name. D163 (docs/decisions.md lines 4545-4624) cites `reconcile.rs` and `checks.rs` by file name; the producer first confirms with Grep which planned path (for example `crates/athena-core/src/reconcile.rs`) D163 does not cite by full path, and that D163 is not phrase-superseded, then asserts D163 is listed.",
+      "command": "cargo test -p athena-data the_real_log",
+      "observes": "D152 is listed (it already is with a full-path citation: this half cannot fail without the change, and the plan says so). D163 is listed only through the file-name match.",
+      "fails_without": "The D163 assertion fails without the change, since the entry holds no full path to the planned file; the D152 assertion holds either way.",
+      "seam": "`citing_decisions` on the real log via `include_str!`, as the existing test does (decision_links.rs:1373). It exists."
+    },
+    {
+      "criterion": 6,
+      "method": "The doc comment of `citing_decisions` (decision_links.rs:358-364), the module doc (lines 23-26), the `Governing.from_log` field comment (205-206) and `scan`'s comment are updated to state file-name matching and its exclusions (the three always-cited files, the ambiguous names, a name shared by two planned paths). The producer text at briefs.rs:1733 and the doc comment at briefs.rs:1691-1694 say the same. Then run the existing path-citation tests unchanged.",
+      "command": "grep -n \"file name\" crates/athena-data/src/decision_links.rs crates/athena-context/src/briefs.rs",
+      "observes": "grep shows the file-name text in both files. `cargo test -p athena-data decision_links` and `cargo test -p athena-context governing` pass with the existing tests at decision_links.rs:1351-1522 and briefs.rs:4126-4254 unmodified (`git diff` shows only added lines or doc/prose edits in those test regions).",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Check the diff names only the six deliverables, and that it touches none of `unreconciled`, `decision_gate`, `link_problems` or the `[[governs]]` table: `grep -n \"fn unreconciled\\|fn decision_gate\" crates/athena-data/src/decision_links.rs crates/athena-core/src/run/checks.rs` shows them outside the diff hunks. Run `cargo test -p athena-core --lib the_producer_prompt_names` to show the job pipeline is unchanged (the test at run/tests.rs:5131 asserts the log-derived advice leaves the job Landed with the verifier run once). Also `cargo test -p athena-core --test refusal_corpus`; I read the file's header and the cases that include decisions.md (lines 1706-1720, 2269-2300), which read named entries by id, so an appended D223 does not change them. I did not run it.",
+      "command": "git diff --stat",
+      "observes": "No gate code changes; the new matches have from_log true; D223 states an expected 0% of past accepted readings newly refused.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "Run the three Athena checks on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`. Clippy points to watch: no needless collect in the new helper, and the const is an array of &str like ALWAYS_CITED.",
+      "command": "cargo test --locked",
+      "observes": "All three pass.",
+      "fails_without": "Any new test or doc line that does not compile or does not format fails them; the new tests fail if the scan is not changed.",
+      "seam": "The recorded checks Athena runs on the tree (fmt, clippy, test); exist in the checks configuration."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "71f01bfec66106536e353e8e24bf0081661ea7a39de9f8fcd1c72a2533edf86c"
+}
