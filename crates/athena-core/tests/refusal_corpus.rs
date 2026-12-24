@@ -710,9 +710,54 @@ fn generated_speed_root_cause_request() -> String {
             cause_job('b').as_str().to_string(),
         ],
         request: None,
+        fix: None,
+        after_fix: Vec::new(),
     };
     let records = Records {
         introspections: vec![first, second],
+        ..Records::default()
+    };
+    athena_core::hestia::root_cause_request(&cause, &records).unwrap()
+}
+
+/// The job the failed-fix request names as the change that did not work.
+fn fix_job() -> JobId {
+    JobId::parse("20261027-080900-fk7d").unwrap()
+}
+
+/// A root-cause request built by `hestia::root_cause_request` for a cause that was fixed and recorded again in
+/// two jobs after the fix: the request names the fix job and lists only the later introspections.
+fn generated_failed_fix_root_cause_request() -> String {
+    let before = introspection(5, 'c', "The speed-up of the tests was not checked.");
+    let first = introspection(
+        10,
+        'a',
+        "Make the checks faster; a speed-up of the tests saves 12 minutes.",
+    );
+    let second = introspection(20, 'b', "Time each stage before a speed-up is planned.");
+    let cause = athena_core::hestia::RepeatedCause {
+        key: "cause:speed".into(),
+        class: Some("Speed-up planned from a figure (20261027-090500-1abc)".into()),
+        cause: "the request said the tests were 12 minutes slower and nothing checked it".into(),
+        introspections: vec![
+            before.id.to_string(),
+            first.id.to_string(),
+            second.id.to_string(),
+        ],
+        jobs: vec![
+            cause_job('a').as_str().to_string(),
+            cause_job('b').as_str().to_string(),
+        ],
+        request: None,
+        fix: Some(athena_core::hestia::FixingChange {
+            job: fix_job().as_str().to_string(),
+            kind: athena_core::hestia::FixKind::Landed,
+            at: "2026-10-27T09:00:07Z".parse().unwrap(),
+        }),
+        after_fix: vec![first.id.to_string(), second.id.to_string()],
+    };
+    let records = Records {
+        introspections: vec![before, first, second],
         ..Records::default()
     };
     athena_core::hestia::root_cause_request(&cause, &records).unwrap()
@@ -912,6 +957,29 @@ fn timing_claim_cases() -> Vec<Case> {
     c.request = generated_speed_root_cause_request();
     c.bullets_expected = 3;
     c.referenced = cause_jobs_referenced();
+    out.push(c);
+    // The same generator for a cause whose fix did not work: it also names the fix job, as a plain reference.
+    let mut c = timing_case(
+        "timing-claim-generated-failed-fix-root-cause",
+        "a root-cause request of Athena's own generator for a cause seen again after its fix, which names the fix job and quotes the speed words in copied lines; built by hestia::root_cause_request",
+        &[
+            "dash-bullet",
+            "cites-job-without-relying",
+            "timing-claim-generated-root-cause-lines",
+        ],
+        "Fix the cause in the reading gate",
+        &[],
+        &["crates/athena-core/src/reading.rs"],
+        Expected::Accept,
+    );
+    c.request = generated_failed_fix_root_cause_request();
+    c.bullets_expected = 3;
+    let mut referenced = cause_jobs_referenced();
+    referenced.insert(
+        0,
+        earlier(fix_job().as_str(), "Check that the speed claim holds"),
+    );
+    c.referenced = referenced;
     out.push(c);
     out.push(timing_case(
         "timing-claim-shorten-prompt-with-tests",
@@ -1814,6 +1882,8 @@ fn generated_root_cause_request(sentence: Option<&str>) -> String {
             cause_job('b').as_str().to_string(),
         ],
         request: None,
+        fix: None,
+        after_fix: Vec::new(),
     };
     let records = Records {
         introspections: vec![first, second],
@@ -1890,6 +1960,32 @@ fn generated_request_has_the_generators_shapes() {
     for word in ["ladder", "layer", "tier", "rung"] {
         assert!(lower.contains(word), "{word} is not in:\n{text}");
     }
+}
+
+#[test]
+fn failed_fix_request_names_the_fix_and_lists_only_the_sightings_since() {
+    let text = generated_failed_fix_root_cause_request();
+    let fix = fix_job();
+    assert!(
+        text.contains(&format!(
+            "The fix did not work: request {fix} landed on 2026-10-27, and the same cause was recorded again in 2 job(s) after that."
+        )),
+        "{text}"
+    );
+    // The paragraph comes after the generator's own opening paragraphs and before the class line.
+    let opening = text.find("The same cause has produced failures").unwrap();
+    let paragraph = text.find("The fix did not work").unwrap();
+    let class_line = text.find("\nFailure class: ").unwrap();
+    assert!(opening < paragraph && paragraph < class_line, "{text}");
+    assert!(
+        text.contains("Seen 2 time(s) in 2 jobs since that change."),
+        "{text}"
+    );
+    let introspections = text
+        .lines()
+        .filter(|l| l.starts_with("Introspection "))
+        .count();
+    assert_eq!(introspections, 2, "{text}");
 }
 
 #[test]

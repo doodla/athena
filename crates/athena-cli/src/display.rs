@@ -1216,9 +1216,14 @@ fn repeated_causes_section(causes: &[athena_core::hestia::RepeatedCause]) -> Str
             Some(r) => format!("request {} ({})", r.job, r.state),
             None => "no request yet".to_string(),
         };
+        let since = if c.fix.is_some() {
+            " since the fix"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "{label:<11} {} time(s) in {} jobs · {} · {request}",
+            "{label:<11} {} time(s) in {} jobs{since} · {} · {request}",
             c.count(),
             c.jobs.len(),
             c.cause
@@ -1226,12 +1231,53 @@ fn repeated_causes_section(causes: &[athena_core::hestia::RepeatedCause]) -> Str
         if let Some(class) = &c.class {
             let _ = writeln!(out, "{:<11}   class: {class}", "");
         }
-        let _ = writeln!(
-            out,
-            "{:<11}   introspections: {}",
-            "",
-            c.introspections.join(", ")
-        );
+        match &c.fix {
+            // A cause with no fix lists its introspections as before.
+            None => {
+                let _ = writeln!(
+                    out,
+                    "{:<11}   introspections: {}",
+                    "",
+                    c.introspections.join(", ")
+                );
+            }
+            Some(fix) => {
+                if c.fix_failed() {
+                    let more = if c.is_repeat() {
+                        ""
+                    } else {
+                        "; a second job queues a new request"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{:<11}   the fix did not work: {}, seen again in {} job(s) since{more}",
+                        "",
+                        fix.describe(),
+                        c.jobs.len()
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{:<11}   fixed: {}; not seen since",
+                        "",
+                        fix.describe()
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "{:<11}   introspections since the fix: {}",
+                    "",
+                    c.after_fix.join(", ")
+                );
+                let before: Vec<&str> = c
+                    .introspections
+                    .iter()
+                    .filter(|id| !c.after_fix.contains(id))
+                    .map(String::as_str)
+                    .collect();
+                let _ = writeln!(out, "{:<11}   before the fix: {}", "", before.join(", "));
+            }
+        }
     }
     out
 }
@@ -2651,6 +2697,8 @@ mod tests {
             introspections: vec!["20261027-090010-1abc".into(), "20261027-090020-1abc".into()],
             jobs: vec!["20261027-080000-aaaa".into(), "20261027-080100-bbbb".into()],
             request,
+            fix: None,
+            after_fix: Vec::new(),
         };
         let text = repeated_causes_section(&[
             cause(Some(AddressingRequest {
@@ -2684,6 +2732,63 @@ mod tests {
     }
 
     #[test]
+    fn a_cause_seen_after_its_fix_says_the_fix_did_not_work() {
+        use athena_core::hestia::{FixKind, FixingChange, RepeatedCause};
+        let ids = |ns: &[u32]| -> Vec<String> {
+            ns.iter()
+                .map(|n| format!("20261027-0900{n}-1abc"))
+                .collect()
+        };
+        let cause = |after: &[u32], jobs: &[&str]| RepeatedCause {
+            key: "class:20261027-090001-1abc".into(),
+            class: None,
+            cause: "The reading stage does not load the earlier verdict.".into(),
+            introspections: ids(&[10, 20, 30, 40]),
+            jobs: jobs.iter().map(|j| j.to_string()).collect(),
+            request: None,
+            fix: Some(FixingChange {
+                job: "20261027-090030-cccc".into(),
+                kind: FixKind::Landed,
+                at: "2026-10-27T09:08:20Z".parse().unwrap(),
+            }),
+            after_fix: ids(after),
+        };
+        let text = repeated_causes_section(&[cause(
+            &[30, 40],
+            &["20261027-080200-cccc", "20261027-080300-dddd"],
+        )]);
+        assert!(
+            text.starts_with("repeated    2 time(s) in 2 jobs since the fix"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "the fix did not work: request 20261027-090030-cccc landed on 2026-10-27"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "introspections since the fix: 20261027-090030-1abc, 20261027-090040-1abc"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("before the fix: 20261027-090010-1abc, 20261027-090020-1abc"),
+            "{text}"
+        );
+        assert!(!text.contains("a second job queues"), "{text}");
+        // One later job is below the bar: the line says a second job queues a new request.
+        let one = repeated_causes_section(&[cause(&[30], &["20261027-080200-cccc"])]);
+        assert!(one.contains("the fix did not work"), "{one}");
+        assert!(one.contains("a second job queues a new request"), "{one}");
+        // A cause with no sighting since the fix does not claim the fix failed.
+        let quiet = repeated_causes_section(&[cause(&[], &[])]);
+        assert!(!quiet.contains("the fix did not work"), "{quiet}");
+        assert!(quiet.contains("not seen since"), "{quiet}");
+    }
+
+    #[test]
     fn dormant_causes_are_listed_apart_with_their_stage() {
         use athena_core::hestia::{DormantCause, RepeatedCause, Stage};
         let dormant = DormantCause {
@@ -2695,6 +2800,8 @@ mod tests {
                 introspections: vec!["20261027-090010-1abc".into(), "20261027-090020-1abc".into()],
                 jobs: vec!["20261027-080000-aaaa".into(), "20261027-080100-bbbb".into()],
                 request: None,
+                fix: None,
+                after_fix: Vec::new(),
             },
         };
         let text = dormant_causes_section(&[dormant]);

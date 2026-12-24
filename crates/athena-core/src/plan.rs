@@ -468,7 +468,8 @@ pub const IMPROVEMENT_GAP: usize = 2;
 
 /// The fewest distinct jobs a cause must be recorded in before the request that addresses it is raised to
 /// urgent. Hestia files such a request from [`crate::hestia::REPEAT_JOBS`] (two) jobs; this is the higher bar for
-/// treating it as urgent.
+/// treating it as urgent. The jobs are those of the sightings since the cause's latest fix, and of all its
+/// sightings when it has none.
 pub const REPEAT_URGENT_JOBS: usize = 3;
 
 /// What [`Plan::build_improving`] needs to know about Athena's own improvement requests and about the run so
@@ -479,7 +480,8 @@ pub struct Improvement {
     /// The ids of the improvement requests: the Steward's and Hestia's.
     pub items: Vec<String>,
     /// For an improvement request that addresses a repeated cause, in how many distinct jobs the cause is
-    /// recorded. An id with no entry has no cause count and is never raised to urgent.
+    /// recorded: counting only the sightings since the cause's latest fix, or all of them when it has none. An
+    /// id with no entry has no cause count and is never raised to urgent.
     pub cause_jobs: BTreeMap<String, usize>,
     /// How many dispatches in a row have gone to other work, as the run stands. Zero for a plan made before
     /// any dispatch; values above [`IMPROVEMENT_GAP`] count as [`IMPROVEMENT_GAP`].

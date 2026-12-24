@@ -1335,13 +1335,11 @@ impl Athena {
             .and_then(|jc| check_durations(&records, jc.config.budget.check_timeout_s));
         let (repeated_causes, dormant_causes) =
             crate::hestia::split_dormant(open_causes, &disabled);
-        for c in repeated_causes.iter().filter(|c| c.request.is_none()) {
-            next.push(format!(
-                "repeated cause in {} jobs has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
-                c.jobs.len(),
-                c.cause
-            ));
-        }
+        next.extend(
+            repeated_causes
+                .iter()
+                .filter_map(crate::hestia::RepeatedCause::next_line),
+        );
         // A spec that cannot be read or parsed lists nothing here; the sweep's spec pass reports it.
         let spec_gaps = crate::hestia::spec_gaps_at(&self.git, &head).unwrap_or_default();
         next.extend(spec_gaps.iter().map(|g| g.next_line()));

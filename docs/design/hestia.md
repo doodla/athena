@@ -230,8 +230,41 @@ introspection that resolves to no registry class is grouped by its cause text wi
 (`introspect::normalise`). An introspection with no job, no cause, or a failed status is not a case. The
 cause shown is the earliest introspection's wording.
 
-**Repeat.** A cause is a repeat when its introspections are about two or more distinct jobs (`REPEAT_JOBS`).
-Two introspections of one job are one job, so a single job that failed twice is not a repeat.
+**Repeat.** A cause is a repeat when its sightings are about two or more distinct jobs (`REPEAT_JOBS`). A
+sighting is one recorded introspection that is a case of the cause. Two introspections of one job are one job, so
+a single job that failed twice is not a repeat. When the cause has a fix (next paragraph), only the sightings
+recorded after the fix count; when it has none, all of them do.
+
+**Fix link.** `repeated_causes` records, for each cause, the change that fixed it (`RepeatedCause::fix`, a
+`FixingChange` with the request job, how it ended and when). The fix is the closed request job that cites an
+introspection id of the cause and ended in one of two ways. It landed. Or it found the problem already handled:
+it failed with an empty change that its producer reported as `already_done`, or planning stopped on a critic's
+reject of a plan whose approach starts `No change:`. Both are read from structured records, never from free text.
+A request that is still open, was rejected after a verdict, failed for another reason, or was closed by a person
+is not a fix, and neither is a request that cites none of the cause's ids. When several requests qualify, the one
+that closed last is the fix. Its close time is the cut-off.
+
+**Post-fix counting.** A sighting counts only when it was recorded strictly after the fix closed
+(`RepeatedCause::after_fix`). `count()`, `jobs` and `is_repeat()` read those sightings, and `introspections`
+stays the full list. A cause whose sightings all precede its fix is therefore not a repeat: five sightings
+between 29 October and 10 November, all before the request that landed on them, count as none. A cause stays in
+the list once it spanned two jobs, so a fixed cause seen in only one job since is still shown.
+
+**The fix did not work.** A sighting after a fix is reported as "the fix did not work", naming the fix job:
+`athena status` and the error review print it, and the display separates the introspections since the fix from
+those before it. One later job only reports it; a second later job (`REPEAT_JOBS` again, over the later
+sightings) queues a new root-cause request that opens with a "The fix did not work" paragraph naming the fix job as
+a plain reference and lists only the later sightings.
+
+**Pre-filing check.** Before queuing, the review and the backfill read the records for the failure after the fix:
+a cause with a fix and fewer than two later jobs is not filed. The review prints "already fixed by request ...
+no sighting since" when there is none, and the backfill skips it with the same reason. The check reads records
+only; it runs no test or build on today's code.
+
+**Limits.** A fix is linked only through the introspection ids its request cites: a change that landed from a
+request citing none is not linked. A verifier's rejection is not read as "already handled", because its wording
+is free text. A reworded `No change:` marker would go unseen. A slow-to-repeat failure waits for its second later
+job before a request is queued.
 
 **Request and dedupe.** When the just-recorded introspection makes its cause a repeat, and no open or landed
 request cites any introspection of that cause, the review queues one request through the shared steward request
@@ -246,9 +279,11 @@ close, so the review does not queue again what a person turned down. The review 
 itself; the request runs as a job under the usual checks and the independent verifier.
 
 **Status.** `athena status` lists each open repeated cause (`StatusView::repeated_causes`): the count of
-introspections, the number of distinct jobs, the cause, its class, the introspection ids, and the request that
-addresses it (or "no request yet", which also adds a line to the next steps). A cause drops off the list when its
-request has landed.
+sightings that count, the number of distinct jobs they were about, the cause, its class, the introspection ids, and
+the request that addresses it (or "no request yet", which also adds a line to the next steps when the review will
+queue one). A cause with a fix lists the fix job, the introspections since the fix and those before it, and
+says "the fix did not work" when it was seen again. A cause drops off the list when its request has landed, or
+when it was fixed and has not been seen since.
 
 **Scope guard counting.** A related change in `scope_guard.rs` makes the guard count attempts per line of work
 instead of per job id. A line joins a request, the request it retries ("try again on <job>", the previous job of

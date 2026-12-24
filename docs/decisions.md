@@ -7346,3 +7346,63 @@ should replace those estimates with its figures.
   excused_test`, `cargo test -p athena-data --lib excused`, `cargo test -p athena-core --test refusal_corpus`.
   Not measured: the added build time of a genuine failure, how many past rejections this would have prevented,
   and the share of jobs whose pull request CI stays red after an excusal.
+
+## D223 · A repeated cause records the change that fixed it, and only the sightings recorded after that change count
+
+- **Status:** Accepted and built. Amends D216 in prose only: D216 names what the repeat counts leave out; this
+  entry adds one more thing they leave out, the sightings that precede the cause's fix. D216 still holds. Files:
+  `crates/athena-core/src/hestia.rs` (`FixingChange`, `FixKind`, `fixing_change`, `found_handled`,
+  `repeated_causes`, `RepeatedCause`, `try_error_review`, `plan_backfill`, `root_cause_request_at`),
+  `crates/athena-core/src/status.rs` (the next-step line), `crates/athena-core/src/learning.rs`,
+  `crates/athena-core/src/plan.rs` (comments), `crates/athena-cli/src/display.rs`, `docs/design/hestia.md` and
+  `CHANGELOG.md`.
+- **Case:** On 21 December the error review filed a repeated failure ("the reading cited past jobs by id but
+  nothing resolved those ids to their deliverables") from five sightings, all between 29 October and 10 November.
+  The checker showed in two minutes that today's code already handled it, with an existing test, and the job was
+  rejected ($1.37). In the same week one cause had been filed nine times and another six. Sri on 21 December:
+  "build all five", and, about repeat filings: "What's the underlying issue there. If something was fixed, why is
+  it getting pointed to again".
+- **Root cause:** `repeated_causes` counted every sighting of a cause for ever and kept no link to the change that
+  fixed it. A request that landed addressed the cause only until a newer sighting was recorded, and a request
+  that ended as already handled was closed and not landed, so it did not address the cause at all: the backfill,
+  which runs at every drain and sweep, filed the cause again each time.
+- **Decision:** (1) Each repeated cause carries `fix`, the latest closed request job that cites one of its
+  introspection ids and either landed, or found the problem already handled: it failed with an empty change its
+  producer reported as `already_done`, or planning stopped on a critic's reject of a plan whose approach starts
+  `No change:`. The close time of that request is the cut-off. (2) `after_fix` holds the sightings recorded
+  strictly after it; `count()`, `jobs` and `is_repeat()` read those, and `introspections` stays the full list. A
+  cause with no fix counts as before. (3) A sighting after a fix is reported as "the fix did not work", naming the
+  fix job, in `athena status` and in the review's lines. (4) Before queuing, the review and the backfill read the
+  records: a fixed cause with fewer than two later jobs is not filed, and the user is told in a line. Two later
+  jobs queue a new request that opens with a "The fix did not work" paragraph naming the fix job and lists only
+  the later sightings. (5) A fixed cause with no sighting since is closed in `athena status`, and the learning
+  line says it was fixed and not seen since.
+- **Limits:** A fix is linked only through introspection ids its request cites; a change that landed from a
+  request citing none is not linked, and such a cause still counts every sighting. A verifier's rejection is not
+  read as "already handled": its wording is free text, and a reworded sentence would silently stop the rule. A
+  reworded `No change:` marker or planning-stopped reason would go unseen. "The failure still happens on today's
+  code" is decided from records, by the sightings recorded after the fix; no test or build is run. A sighting
+  recorded after the fix may come from a job that ran before the fix landed. Landing time and sighting time come
+  from two records, and a sighting at exactly the close time counts as before the fix.
+- **Alternatives:** Link a fix by the cause's words or class name: rejected, a landed request on a related topic
+  could hide a real recurrence. Use the earliest fix: rejected, after a failed first fix the old sightings would
+  count again. Shrink `introspections` to the later sightings: rejected, `latest_at`, `mentions`, the rebuilt
+  request and the display read the full list. Keep `jobs` over all sightings and add a second list: rejected, two
+  lists invite reading the wrong one. Queue on one later sighting, as before: rejected, one noisy job would file
+  a request each time. Run the failing test on today's code before filing: out of scope here.
+- **Tradeoff:** A failure that recurs after a fix is queued only when a second later job shows it, so a
+  slow-to-repeat failure is queued later; `athena status` and the review line show it from the first later
+  sighting. A cause that was fixed and stays quiet is never filed again.
+- **Reversal cost:** Remove the two fields and their methods from `RepeatedCause`, `fixing_change` and
+  `found_handled`, the two review exits, the backfill skips and the paragraph of the request text, and the
+  display lines. No record file or schema changes, so nothing written needs migrating. The effect on the number of
+  repeat filings is not measured.
+- **Provenance:** Sri's request of 21 December ("build all five", and "What's the underlying issue there. If
+  something was fixed, why is it getting pointed to again"); job 20261221-162303-2f9c, "Link each failure cause to
+  the change that fixed it, and count only sightings after that change". Read: `hestia.rs` (`repeated_causes`,
+  `addressing_request`, `error_review`, `plan_backfill`), `status.rs`, `learning.rs`, `display.rs`,
+  `run/candidate.rs` (the producer's no-change report) and `run/planning.rs` (the planning stop). Ran:
+  `cargo test -p athena-core --lib hestia`, `cargo test -p athena-core --lib learning`,
+  `cargo test -p athena-cli --lib display`, `cargo test -p athena-core --test refusal_corpus`. Not measured: how
+  many past filings this would have prevented, and the real records of the 21 December case (the evidence
+  snapshot was not used for a measured count).
