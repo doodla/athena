@@ -1,0 +1,76 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-074302-h6at",
+  "round": 2,
+  "at": "2026-12-24T12:58:36.83911708Z",
+  "invocation_seq": 7,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-data/src/records.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-data/src/records.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/invariant.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/invariant.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/landing_tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/landing_tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "blocker",
+      "summary": "The dispatch commit returned by commit_records is the job's code base. In records mode it would be a records-branch commit with no code in its tree.",
+      "evidence": "run/mod.rs:1436 `let prediction = self.commit_records(&files, ...)` and :1466 `prediction: prediction.clone()` make it `ctx.prediction`. That value is the base for the whole job: `Snapshot::create(&self.git, &p, &p, ..)` (checks.rs:1311), the producer snapshot (producer.rs:135), `fingerprint(&self.git, base, base)` (checks.rs:1133-1134), `baseline_for(.., &ctx.prediction)` (checks.rs:515), candidate.rs:67/161, `base_commit: Some(ctx.prediction)` in the outcome (close.rs:62), and in retry_landing `fingerprint(.., &base)` plus `config_at(.., Some(&base))` (close.rs:506-553). The plan says `commit_records*` keep their return type but return a records-branch commit id in records mode, and that 'the prediction commit is a branch commit'. Then the producer would work on a tree holding only records, and fingerprints and config would be read from a tree that has no athena.toml. Also, `introducing_commit(self, \"HEAD\", reading_path)` (close.rs:40, :522; manage.rs:175) searches the work branch for the reading, which is no longer there. Fix: Separate the two meanings. In records mode, dispatch records the work-branch head as the job's base (`ctx.base`, `candidate.base_commit`, `outcome.base_commit`) and keeps the records-branch commit id separately as the prediction proof. Grep every caller that uses the return value of commit_records/commit_records_with/commit_records_in as a code commit, and list each one with its fix in the dependents. Move `introducing_commit` to search `athena/records` in records mode. The criterion-2 lifecycle test should check that the producer snapshot and `candidate.base_commit` are the work-branch head.",
+      "location": "Files: crates/athena-core/src/run/mod.rs ('the prediction commit is a branch commit'); Dependents: `Committer::commit_records*` target ('a records-branch commit id in records mode'); run/mod.rs:1436-1466",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The new records-tip rule rejects a retry-after-block landing, because outcome-landed does not exist yet when the code commit is gated",
+      "evidence": "Decision 3 and step 15 write `outcome-landed.json` only after `build_commit` and `advance`, and say `retry_landing` follows the same order. When `build_commit` gates the code commit, the job's records on the tip hold only the blocked outcome. `not_landed` (invariant.rs:364-370) is then true ('!outcomes.is_empty() && all not Landed'), so decision 7 excludes the job and the commit gets `Uncovered::GovernedChange`. The plan's claim that 'the later_outcome is landed, which not_landed already treats as landed' only holds after the outcome is written. Criterion 1's retry-after-block row would fail. Fix: For the in-process gate of the code commit, treat a job whose newest outcome is `blocked` (with `after_blocked` retry pending) like a job with no outcome. Or write outcome-landed before the code commit and handle LocalEdits with a later `failed`/`blocked` outcome. Add a unit test for this exact order: a blocked outcome on the tip, code commit gated, then outcome-landed written.",
+      "location": "Decision 7 (landed_on_records: 'not `held` and not `not_landed`'), Decision 3 (outcome-landed written after the code commit), commit-shape row (i)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The records-tip landing rule is much weaker than the existing landing proof. It is a special case where the existing check should be reused.",
+      "evidence": "A records-bearing landing passes only through `job_problem`. That checks job.json with an accepted reading, `prediction_problem` (the reading came before dispatch and before every producer and verifier invocation), that candidate.json holds the landed fingerprint, that candidate and verification name the same candidate commit, that a successful verifier invocation used the job's verifier model, usage reconciliation, and no second landing. The new rule checks only a passing verification with an equal fingerprint, not held or not_landed, and not named by a landing record. So after the switch, a code-only commit lands with no proof that the prediction came first. That proof is what attribution exists to keep. Fix: Split `job_problem` into the diff check ('adds candidate/verification/outcome') and the proof checks over `JobFiles`. Run the proof checks on JobFiles loaded from the records tip in `landed_on_records`, without requiring a landed outcome before the commit. Add unit tests in which each missing proof refuses a code-only commit.",
+      "location": "Decision 7 / Step 14 (`landed_on_records`); invariant.rs:615-748 `job_problem`, :754 `prediction_problem`",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "Round-1 finding 8 is not resolved: the plan still says the work may not fit one producer run",
+      "evidence": "Decision 2: 'I cannot show that Part 2 fits one producer run'. Risk 1 says about 50 files, a gate change and about 95 reader edits. Part 2 alone covers the writer, gate, landing order, intervene, the fixture, three cli test files and the docs. Criteria 1, 2, 3, 5, 8 and 9 all depend on Part 2, so a run that stops after Part 1 fails verification. The open question passes the decision to the user instead of planning for it. Fix: Make Part 1 and Part 2 separate jobs: Part 1 now, Part 2 queued with a dependency on Part 1's job id. Give each part its own criteria (criterion 4 for Part 1; criteria 1-3, 5, 8 and 9 for Part 2). Or give size evidence that Part 2 fits, for example by counting the non-test lines it changes against a past landing of similar size in HISTORY.txt.",
+      "location": "Decision 2, Risk 1, Open question (answer to round-1 finding 8)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "After an interruption, `athena retry` has no defined path for a job with a verification and no outcome",
+      "evidence": "The plan says such a job 'reads as interrupted (hold shape)' and `athena retry <job>` resumes it. But `held` (invariant.rs:356-361) requires no verification, and `retry_landing` needs an outcome (`context(\"a blocked job has an outcome\")`, close.rs:511-514). The code commit is already on the work branch, so a re-run could build a second landing or fail. Fix: Name the resume path. For example, at retry or reconcile, find a work-branch commit whose fingerprint equals the job's verification and write only the missing `outcome-landed`. Add a test that interrupts between advance and outcome.",
+      "location": "Decision 3, exit 'Interrupt between steps 3 and 4'",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The 'fails without the behavior' claim for the rebuild test is asserted, not shown",
+      "evidence": "`resync_tip_keeping` (land.rs:331-359) replays the commits of `landed..head`. So records committed on the work branch are replayed today, not dropped. In records mode records are never on the work branch, so the test may pass both with and without the change. Fix: Base the test on what goes wrong today (records committed on the work branch while a landing runs, then a reset or carried-state merge), or replace the 'fails without' line with an observed failure from running the test on the base tree.",
+      "location": "Demonstration for criterion 3 (i)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 2 resolves most of round 1. Blocker 3 is closed by the catch-up copy. Records are append-only (gate content.rs) and the import keeps the same paths, so catch-up conflicts should be rare. Major 4 is answered by the commit-shape table, major 5 by the two-phase fixture, major 6 by the published_heads, history.rs:153 and landing_tests entries, and major 7 by matching on `staged_tree`. Major 8 is only part-answered: the plan admits Part 2 may not fit one producer run and leaves that as an open question for the user. A new blocker that earlier rounds missed: the commit that `commit_records` returns at dispatch becomes `ctx.prediction`, and that commit is the job's code base (run/mod.rs:1436-1466). The producer snapshot, baseline checks, candidate base, landing plan and retry_landing's fingerprint and config_at all read it. The plan makes it a records-branch commit, whose tree holds no code. The changed decision 7 has two more defects. Its records-tip landing rule rejects a retry-after-block landing, because the plan writes outcome-landed only after the code commit is gated. And it drops most of `job_problem`'s proof, such as the check that the reading came before the work and the verifier-invocation checks, so a code-only landing is judged by a much weaker rule than a records-bearing one."
+}
