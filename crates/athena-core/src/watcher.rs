@@ -348,7 +348,7 @@ impl Athena {
         }
         let signals = host_error_signals().map_err(anyhow::Error::msg)?;
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let firings = evaluate(&signals, &records.host_errors, &records.decision_states);
         let mut written = Vec::new();
         for firing in firings {
@@ -456,6 +456,7 @@ mod tests {
             job: job.map(|j| JobId::parse(j).unwrap()),
             source: athena_data::records::InterventionSource::User,
             with_staged_changes: false,
+            staged_tree: None,
         }
     }
 

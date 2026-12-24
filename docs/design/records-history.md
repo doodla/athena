@@ -541,14 +541,38 @@ Step 7b moves the readers of §13 one slice at a time. Every slice reads the wor
 - The forecast that moved is the `athena status` per-class headline. The reference forecaster
   (`scoring::reference` and `scoring::history`, called from `reading.rs`) is a different reader and has not
   moved.
-- Nothing creates the worktree yet, so with no worktree every reader behaves as before.
+- Nothing creates the worktree yet, so with no worktree every reader behaves as before. (Superseded by §14.3: the
+  writer creates it and keeps it at the tip.)
 
-### 14.2 Readers still on `records/` (follow-ups for later slices)
+### 14.3 The writer, and every reader moved (D227)
+
+The writer and the readers moved together, because writing to the branch without the readers would hide new
+records from every role.
+
+- **Writers moved.** After C0 (`[history] cutover_job` in the head's `athena.toml`, and a local `athena/records`)
+  every record Athena writes goes to `athena/records` through `RecordsWriter::append_computed`: `ask`, `go` (dispatch,
+  closing records, score, outcome, holds), `intervene`, close, the review, audit, audience, steward, Hestia and the
+  watcher. A landing commit holds code only. The worktree is kept at the tip by `RecordsWorktree::ensure_at`
+  after each write. Before C0 nothing changes.
+- **Readers moved.** Seam A readers call `Records::current` (the tip's `records/` files plus the `records/` files at
+  the head that the tip lacks; before C0 it is `Records::load`), `RecordSet::current` through
+  `store::current_record_set` (`check_working`, `check_history`, the steward workspace). Seam B readers (status,
+  Hestia, `athena land`, `read_records` in introspection and proposals, `score-jev`) take the worktree path from
+  `Athena::fresh_records_worktree`, which brings it to the tip first. The `xtask walltime` default root stays the
+  repository; `--root <state>/records-worktree` reads the branch.
+- **Not moved, with the reason.** Group C (`history.rs`, `reconcile.rs`) and the tree reads of group D judge a named
+  commit's tree; a records-mode landing is judged from the branch by the rules in `invariant.rs`
+  (`covered_from_tip`), and `pr_check.rs` reads a landing's job records from the branch when its tree holds none.
+  `Records::load` and `RecordSet::load` stay for them; a source scan test lists any reader that still loads the work
+  tree by hand.
+
+### 14.2 The readers of §13 (each now reads the branch; see §14.3)
 
 Found by searching `crates/*/src`, `xtask/src` and `crates/athena-cli/src`, outside test code, for `Records::load(`,
 `RecordSet::load(`, `GitRecords::load(`, `JobFiles::load(`, `ls_tree_under(` on `records/`, `landings/` or a
 subdirectory of them, `read_files_under(`, and `read_dir(` or `join("records")` on a records path. Function names,
-no line numbers. Each reader below is a follow-up slice, not part of the first slice.
+no line numbers. Each reader below was a follow-up slice; all of group A, B and E moved in §14.3, and groups C and D
+stay on tree reads for the reason given there.
 
 **Group A: `Records::load` callers (seam A, athena-core).**
 

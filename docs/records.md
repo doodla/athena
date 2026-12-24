@@ -25,6 +25,11 @@ names.
 
 ## Layout
 
+After the cutover (`[history] cutover_job`, D111) this tree is on the branch `athena/records`, not on the work
+branch: Athena writes every record there, readers read the branch tip (or the records worktree at
+`<state>/records-worktree`, kept at the tip), and `records/` on main is frozen at C0 (D227). The paths below are
+the same on the branch.
+
 ```text
 records/
   jobs/<YYYY-MM>/<job id>/
@@ -99,7 +104,7 @@ Every record has a `schema` field naming its type and version.
 | `athena.critique/1` | The critic's review of the plan of the same round, at `critique-<round>.json`. `round` (from 1; round 0 is refused), `at`, `invocation_seq` (the critic's invocation, or null when Athena's own checks ended the round before any critic call), `agent_verdict` (`accept`, `revise` or `reject`, or null), `final_verdict` (the same three values, decided by Athena), `findings` (the same `Finding` shape as a verification, with `source` of `critic` or `athena`), `request_reading_mismatch` (set only when the critic's `request_misread` was true, with its `request_misread_reason` or "no explanation given"), `summary`. A critique whose `final_verdict` is `accept` while it holds a blocker or major finding is invalid. Nothing writes this record yet |
 | `athena.outcome/1` | `state` (`landed`, `blocked`, `rejected`, `failed`, `timed_out`, `stale`, `dropped`, `declined`, `abandoned`, or `closed` for the bootstrap), `reason`, `at`, `totals` (all-in cost, execution cost, execution wall time, tokens by model, invocation count; required for every job but the bootstrap), the branch, base, and candidate; `after_blocked`; for the bootstrap, `through_commit` |
 | `athena.score/1` | the `rules` string, which ends in the rules version (`v1`, or `v2` once a cost known only as a bound scores `provisional`); a score is recomputed under the version it records, so older scores keep verifying after the rules change, and a version this Athena does not have is refused; per event (`reading_accepted` for every reading, `verification_passes`, `user_intervenes`), each forecaster's probability, the outcome, each Brier score, and whether it is provisional; `deliverables` (the scoring set, each term, the sum); per quantity (`cost_usd`, `wall_time_s`), each forecaster's quantiles, the actual, the WIS, and whether it fell inside the 80% interval; the unscored `models` check; `cause` for a re-score. A score is derived data: the gate recomputes every score a commit adds from the job's records in that commit and refuses one that differs, and a re-score must come in the commit that adds its intervention (D56) |
-| `athena.intervention/1` | `what`, `why`, `class_of_work`, `category`, `job`, `source` (`user` or `observed`), `with_staged_changes` |
+| `athena.intervention/1` | `what`, `why`, `class_of_work`, `category`, `job`, `source` (`user` or `observed`), `with_staged_changes`, `staged_tree` (optional: the git tree of the staged hand commit, written after the cutover so the commit is found by its tree; D227) |
 | `athena.restart/1` | `cost` (free text), `minutes` and `tokens` (estimated unless measured), `lost`, `via` |
 | `athena.resolution/1` | `target_path`, `target_field`, `value`, `note`: supplies a pending quantity |
 | `athena.host-error/1` | A call to the code host was refused. `id`, `at`, `status_code` (an integer from 100 to 599, or absent when the call failed before an HTTP answer), `operation` (`merge`, `create-pr`, `read-repo`, `read-pr`, `read-checks`), `job` (the job the call was made for), `phase` (`reading`, `producing`, `verifying`, `landing`), `message_class` (`server-error`, `method-not-allowed`, `unprocessable`, `not-found`, `not-authorized`, `rate-limited`, `other-status`, `no-answer`; it follows from `status_code` and the gate refuses one that does not). The client's own text is **not** a field and is never stored. The host client writes one for every refused call, including each repeat of a transient failure (500, 502, 503, 504, repeated up to three calls in all); `athena land --pr` commits them under an `Athena-Record` trailer |

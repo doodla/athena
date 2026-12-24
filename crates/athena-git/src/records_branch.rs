@@ -29,6 +29,7 @@
 use crate::index::{IndexEdit, TempIndex};
 use crate::{Git, GitError, null_oid};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The full name of the records branch.
@@ -262,7 +263,108 @@ pub enum RecordsError {
         "records branch update gave up after {attempts} attempts: the tip kept moving (last failure: {last})"
     )]
     Contended { attempts: usize, last: String },
+    /// The caller's `compute` or `check` of [`RecordsWriter::append_computed`] failed. Nothing was written.
+    #[error("{0}")]
+    Failed(String),
 }
+
+/// The checkout of the records branch that readers of files use (§13 seam B of
+/// `docs/design/records-history.md`): a detached git worktree kept at the branch tip.
+#[derive(Debug)]
+pub struct RecordsWorktree;
+
+impl RecordsWorktree {
+    /// Makes `path` a checkout of `tip`, creating it when absent and bringing it to `tip` when it exists.
+    /// The final directory exists only when complete: a new checkout is built at `<path>.new` and moved into
+    /// place. Callers share `<path>.lock` for the duration of the call only.
+    pub fn ensure_at(git: &Git, path: &Path, tip: &str) -> Result<(), RecordsError> {
+        use std::fs::OpenOptions;
+        let mut lock_name = path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| RecordsError::Failed(e.to_string()))?;
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| RecordsError::Failed(format!("{}: {e}", lock_path.display())))?;
+        lock.lock()
+            .map_err(|e| RecordsError::Failed(format!("{}: {e}", lock_path.display())))?;
+        let result = Self::ensure_locked(git, path, tip);
+        let _ = lock.unlock();
+        result
+    }
+
+    fn ensure_locked(git: &Git, path: &Path, tip: &str) -> Result<(), RecordsError> {
+        let fail = |e: std::io::Error| RecordsError::Failed(format!("{}: {e}", path.display()));
+        if path.join(".git").exists() {
+            let inside = Git::at(path);
+            let refreshed = inside
+                .exit(["checkout", "--detach", "--force", tip], None, &[])
+                .map(|o| o.code == Some(0))
+                .unwrap_or(false)
+                && inside
+                    .exit(["clean", "-fdq"], None, &[])
+                    .map(|o| o.code == Some(0))
+                    .unwrap_or(false);
+            if refreshed {
+                return Ok(());
+            }
+            // A checkout that will not refresh is rebuilt rather than read as it is.
+            let _ = git.exit(
+                ["worktree", "remove", "--force", &path.display().to_string()],
+                None,
+                &[],
+            );
+            let _ = std::fs::remove_dir_all(path);
+        } else if path.exists() {
+            std::fs::remove_dir_all(path).map_err(fail)?;
+        }
+        let mut staging_name = path.as_os_str().to_owned();
+        staging_name.push(".new");
+        let staging = PathBuf::from(staging_name);
+        if staging.exists() {
+            let _ = git.exit(
+                [
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &staging.display().to_string(),
+                ],
+                None,
+                &[],
+            );
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        let _ = git.exit(["worktree", "prune"], None, &[]);
+        git.run([
+            "worktree",
+            "add",
+            "--detach",
+            "--force",
+            &staging.display().to_string(),
+            tip,
+        ])?;
+        git.run([
+            "worktree",
+            "move",
+            &staging.display().to_string(),
+            &path.display().to_string(),
+        ])?;
+        Ok(())
+    }
+}
+
+/// What [`RecordsWriter::append_computed`] asks of its caller: the changes to write, given the tip they are
+/// written on.
+pub type Compute<'a> = dyn FnMut(Option<&str>) -> Result<Vec<Change>, RecordsError> + 'a;
+
+/// What [`RecordsWriter::append_computed`] asks of its caller before a push: refuse the changes (given the tip)
+/// by returning an error, and nothing is written.
+pub type Check<'a> = dyn FnMut(Option<&str>, &[Change]) -> Result<(), RecordsError> + 'a;
 
 /// Appends files to the records branch of one repository.
 #[derive(Debug, Clone)]
@@ -464,6 +566,145 @@ impl<'a> RecordsWriter<'a> {
             attempts: self.max_attempts,
             last,
         })
+    }
+
+    /// Appends the changes `compute` returns as one commit and publishes it (`remote` is `Some` when the
+    /// branch lives on a remote, `None` for a local-only repository). Unlike
+    /// [`append_to_remote`](Self::append_to_remote), what is written is **recomputed from the tip on every
+    /// attempt**: `compute(tip)` runs after the tip is read (the remote's when there is one), and `check`
+    /// sees the changes before anything is pushed. A refusal from either writes nothing. When the compare-
+    /// and-swap or the push is lost to another writer both run again on the new tip, up to the attempt
+    /// bound, then [`RecordsError::Contended`] is returned. A local branch left ahead of or behind the
+    /// remote by an interrupted write is reset to the remote first, so the push is a fast-forward.
+    ///
+    /// When `compute` returns nothing, or only same-bytes puts at existing paths, nothing is written and
+    /// the tip is returned.
+    pub fn append_computed(
+        &self,
+        remote: Option<&str>,
+        message: &str,
+        compute: &mut Compute<'_>,
+        check: &mut Check<'_>,
+    ) -> Result<String, RecordsError> {
+        let sign = self.git.signs_commits()?;
+        if let Some(remote) = remote {
+            self.sync_from(remote)?;
+        }
+        let mut last = String::new();
+        for attempt in 1..=self.max_attempts {
+            let remote_tip = match remote {
+                Some(remote) => self.git.fetch_remote_branch(remote, RECORDS_BRANCH)?,
+                None => None,
+            };
+            let base = match &remote_tip {
+                Some(tip) => {
+                    // `compute` reads the branch through the local ref, so it must hold the tip the
+                    // changes are computed from, including after a lost push.
+                    if self.tip()?.as_deref() != Some(tip.as_str()) {
+                        self.git.set_ref(RECORDS_REF, tip)?;
+                    }
+                    Some(tip.clone())
+                }
+                None => self.tip()?,
+            };
+            let changes = compute(base.as_deref())?;
+            check(base.as_deref(), &changes)?;
+            if changes.is_empty() {
+                return base.ok_or_else(|| refused("", "nothing to write"));
+            }
+            let puts = self.validate(&changes)?;
+            let new_files = self.plan(base.as_deref(), &puts)?;
+            if new_files.is_empty() {
+                return base.ok_or_else(|| refused("", "nothing to write"));
+            }
+            let commit = self.build_commit(base.as_deref(), new_files, message, sign, &[])?;
+            match remote {
+                Some(remote) => {
+                    let pushed = match &remote_tip {
+                        Some(expected) => {
+                            self.git
+                                .push_if_remote_at(remote, RECORDS_BRANCH, &commit, expected)
+                        }
+                        None => self.git.push_branch(remote, RECORDS_BRANCH, &commit),
+                    };
+                    match pushed {
+                        Ok(()) => {
+                            self.git.set_ref(RECORDS_REF, &commit)?;
+                            return Ok(commit);
+                        }
+                        Err(error) => {
+                            let now = self.git.fetch_remote_branch(remote, RECORDS_BRANCH)?;
+                            if now == remote_tip {
+                                return Err(error.into());
+                            }
+                            last = error.to_string();
+                        }
+                    }
+                }
+                None => {
+                    let expected = base.as_deref().unwrap_or_else(|| null_oid());
+                    let swap =
+                        self.git
+                            .exit(["update-ref", RECORDS_REF, &commit, expected], None, &[])?;
+                    if swap.code == Some(0) {
+                        return Ok(commit);
+                    }
+                    last = swap.stderr;
+                }
+            }
+            if attempt < self.max_attempts {
+                std::thread::sleep(Duration::from_millis(5 * attempt as u64));
+            }
+        }
+        Err(RecordsError::Contended {
+            attempts: self.max_attempts,
+            last,
+        })
+    }
+
+    /// The files under `dir/` in `treeish` that `tip` does not hold, as puts. This is the first write's
+    /// catch-up: records the work branch committed after the cutover and before records moved to the
+    /// branch. A path both hold with different bytes is refused, and nothing is returned, so no record is
+    /// silently replaced. Paths are compared by blob id, so an up-to-date branch costs two tree listings.
+    pub fn leftovers(
+        &self,
+        tip: Option<&str>,
+        treeish: &str,
+        dir: &str,
+    ) -> Result<Vec<Change>, RecordsError> {
+        let have: BTreeMap<String, String> = match tip {
+            Some(tip) => self
+                .git
+                .ls_tree_under(tip, dir)?
+                .into_iter()
+                .map(|e| (e.path, e.oid))
+                .collect(),
+            None => BTreeMap::new(),
+        };
+        let mut missing = Vec::new();
+        for entry in self.git.ls_tree_under(treeish, dir)? {
+            if entry.kind != "blob" {
+                continue;
+            }
+            match have.get(&entry.path) {
+                None => missing.push(entry),
+                Some(oid) if *oid == entry.oid => {}
+                Some(_) => {
+                    return Err(refused(
+                        &entry.path,
+                        "this record is on the records branch and on the work branch with different bytes; \
+                         resolve it by hand before Athena writes",
+                    ));
+                }
+            }
+        }
+        let oids: Vec<String> = missing.iter().map(|e| e.oid.clone()).collect();
+        let blobs = self.git.cat_blobs(&oids)?;
+        Ok(missing
+            .into_iter()
+            .zip(blobs)
+            .map(|(e, bytes)| Change::put(e.path, bytes))
+            .collect())
     }
 
     /// Checks paths and refuses deletes and renames. Returns the puts with their blob ids, de-duplicated.
@@ -1226,5 +1467,180 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, RecordsError::Refused { .. }), "{err}");
         assert_eq!(writer.tip().unwrap(), None, "no branch was created");
+    }
+
+    #[test]
+    fn append_computed_recomputes_after_a_lost_push_and_both_records_land() {
+        let (_b, bare) = bare_remote();
+        let (_d, git) = clone_of(&bare);
+        let (_d2, rival) = clone_of(&bare);
+        let writer = RecordsWriter::new(&git);
+        writer
+            .append_to_remote("origin", "seed", &[Change::put("seed.json", "s")], &[])
+            .unwrap();
+        let computed = Cell::new(0);
+        let mut compute = |tip: Option<&str>| {
+            computed.set(computed.get() + 1);
+            // The file depends on the tip it was computed from.
+            let n = git.ls_tree(tip.unwrap()).unwrap().len();
+            Ok(vec![Change::put("mine.json", format!("saw {n}"))])
+        };
+        let mut check = |_: Option<&str>, _: &[Change]| {
+            if computed.get() == 1 {
+                RecordsWriter::new(&rival)
+                    .append_to_remote("origin", "rival", &[Change::put("rival.json", "r")], &[])
+                    .unwrap();
+            }
+            Ok(())
+        };
+        let tip = writer
+            .append_computed(Some("origin"), "mine", &mut compute, &mut check)
+            .unwrap();
+        assert_eq!(
+            computed.get(),
+            2,
+            "the files were computed again on the new tip"
+        );
+        assert_eq!(remote_tip(&bare).as_deref(), Some(tip.as_str()));
+        assert_eq!(
+            paths(&bare, &tip),
+            vec!["mine.json", "rival.json", "seed.json"]
+        );
+        let mine = files(&bare, &tip)
+            .into_iter()
+            .find(|(p, _)| p == "mine.json")
+            .unwrap();
+        assert_eq!(mine.1, b"saw 2");
+    }
+
+    #[test]
+    fn append_computed_with_a_failing_check_writes_nothing() {
+        let (_b, bare) = bare_remote();
+        let (_d, git) = clone_of(&bare);
+        let writer = RecordsWriter::new(&git);
+        let seed = writer
+            .append_to_remote("origin", "seed", &[Change::put("seed.json", "s")], &[])
+            .unwrap();
+        let err = writer
+            .append_computed(
+                Some("origin"),
+                "bad",
+                &mut |_| Ok(vec![Change::put("bad.json", "b")]),
+                &mut |_, _| Err(RecordsError::Failed("not a record".into())),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not a record"), "{err}");
+        assert_eq!(remote_tip(&bare).as_deref(), Some(seed.as_str()));
+        assert_eq!(writer.tip().unwrap().as_deref(), Some(seed.as_str()));
+    }
+
+    #[test]
+    fn append_computed_repairs_a_local_branch_ahead_of_the_remote() {
+        let (_b, bare) = bare_remote();
+        let (_d, git) = clone_of(&bare);
+        let writer = RecordsWriter::new(&git);
+        writer
+            .append_to_remote("origin", "seed", &[Change::put("seed.json", "s")], &[])
+            .unwrap();
+        // An interrupted write: a commit on the local branch the remote never had.
+        writer
+            .append("stray", &[Change::put("stray.json", "x")])
+            .unwrap();
+        let tip = writer
+            .append_computed(
+                Some("origin"),
+                "next",
+                &mut |_| Ok(vec![Change::put("next.json", "n")]),
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(remote_tip(&bare).as_deref(), Some(tip.as_str()));
+        assert_eq!(paths(&bare, &tip), vec!["next.json", "seed.json"]);
+        assert_eq!(writer.tip().unwrap().as_deref(), Some(tip.as_str()));
+    }
+
+    #[test]
+    fn append_computed_in_a_local_repository_writes_the_local_branch() {
+        let (_d, git) = repo_with(&[("a.txt", "a")]);
+        let writer = RecordsWriter::new(&git);
+        let first = writer
+            .append_computed(
+                None,
+                "one",
+                &mut |_| Ok(vec![Change::put("one.json", "1")]),
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        let second = writer
+            .append_computed(
+                None,
+                "two",
+                &mut |tip| {
+                    assert_eq!(tip, Some(first.as_str()));
+                    Ok(vec![Change::put("two.json", "2")])
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(paths(&git, &second), vec!["one.json", "two.json"]);
+    }
+
+    #[test]
+    fn leftovers_are_the_absent_paths_only_and_a_differing_path_is_refused() {
+        let (_d, git) = repo_with(&[
+            ("records/a.json", "a"),
+            ("records/b.json", "b"),
+            ("other/c.json", "c"),
+        ]);
+        let writer = RecordsWriter::new(&git);
+        let tip = writer
+            .append("import", &[Change::put("records/a.json", "a")])
+            .unwrap();
+        let left = writer.leftovers(Some(&tip), "HEAD", "records").unwrap();
+        assert_eq!(left, vec![Change::put("records/b.json", "b")]);
+        let tip = writer.append("more", &left).unwrap();
+        assert!(
+            writer
+                .leftovers(Some(&tip), "HEAD", "records")
+                .unwrap()
+                .is_empty(),
+            "a second catch-up copies nothing"
+        );
+        let (_d3, git3) = repo_with(&[("records/a.json", "work")]);
+        let w3 = RecordsWriter::new(&git3);
+        let t3 = w3
+            .append("seed", &[Change::put("records/a.json", "branch")])
+            .unwrap();
+        let err = w3.leftovers(Some(&t3), "HEAD", "records").unwrap_err();
+        assert!(matches!(err, RecordsError::Refused { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_worktree_is_created_complete_and_brought_to_a_moved_tip() {
+        let (_d, git) = repo_with(&[("a.txt", "a")]);
+        let writer = RecordsWriter::new(&git);
+        let first = writer
+            .append("one", &[Change::put("records/one.json", "1")])
+            .unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("records-worktree");
+        RecordsWorktree::ensure_at(&git, &path, &first).unwrap();
+        assert_eq!(std::fs::read(path.join("records/one.json")).unwrap(), b"1");
+        assert!(!base.path().join("records-worktree.new").exists());
+        let second = writer
+            .append("two", &[Change::put("records/two.json", "2")])
+            .unwrap();
+        // A stray file in the checkout does not survive the refresh.
+        std::fs::write(path.join("stray.txt"), "x").unwrap();
+        RecordsWorktree::ensure_at(&git, &path, &second).unwrap();
+        assert_eq!(std::fs::read(path.join("records/two.json")).unwrap(), b"2");
+        assert!(!path.join("stray.txt").exists());
+        let head = Git::at(&path).head().unwrap().unwrap();
+        assert_eq!(head, second);
+        // A leftover half-built copy from an interrupted run is replaced, not read.
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::create_dir_all(base.path().join("records-worktree.new")).unwrap();
+        RecordsWorktree::ensure_at(&git, &path, &second).unwrap();
+        assert_eq!(std::fs::read(path.join("records/one.json")).unwrap(), b"1");
     }
 }

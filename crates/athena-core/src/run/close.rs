@@ -21,7 +21,7 @@ impl Athena {
         let verification_record = closing.verification.clone();
         let wall_time = closing.happened.wall_time_execution_s;
         let score_on = |head: &str| -> Result<Score> {
-            let records = Records::load(&self.git, head)?;
+            let records = Records::current(&self.git, head)?;
             Ok(score(
                 ctx.job,
                 &records,
@@ -289,7 +289,25 @@ impl Athena {
         // A detached HEAD stops here, before any score, closing commit or stale outcome is built: a stale
         // outcome would otherwise be committed onto the detached commit.
         crate::land::refuse_detached(&self.git, &dispatched)?;
-        for _attempt in 0..3 {
+        // After the cutover (D111) the closing records go to the records branch and the landing commit holds
+        // code only, so a landing resets nothing that holds records.
+        let on_branch = crate::store::records_tip_for(&self.git, &self.head()?).is_some();
+        if on_branch {
+            let (landed, attempt_score) = self.land_on_branch(
+                ctx,
+                &_lock,
+                verified,
+                closing,
+                landing_message,
+                trailers,
+                &outcome,
+                score_on,
+                &dispatched,
+            )?;
+            result = Some(landed);
+            score = Some(attempt_score);
+        }
+        for _attempt in 0..(if on_branch { 0 } else { 3 }) {
             let head = self.head()?;
             let attempt_score = score_on(&head)?;
             let mut closing_files = closing.files.clone();
@@ -303,7 +321,7 @@ impl Athena {
                 // closing score from the records in that commit's tree. A branch that does not hold the
                 // job's record (it was cut before dispatch) would make the gate refuse Athena's own
                 // commit, so nothing is written there.
-                let holds_job = Records::load(&self.git, &head)?
+                let holds_job = Records::current(&self.git, &head)?
                     .jobs
                     .get(id.as_str())
                     .is_some_and(|j| j.job.is_some());
@@ -480,6 +498,113 @@ impl Athena {
         })))
     }
 
+    /// The landing when records live on the records branch (D111). The order is: the closing records and the
+    /// score, once, on the branch; then a code-only commit gated by those records and advanced onto the work
+    /// branch; then the outcome on the branch. The outcome comes last so a refused or interrupted landing
+    /// never leaves a `landed` outcome without its code (records are append-only). Every exit writes its
+    /// outcome through the same seam: `landed`, `stale`, `failed` (the gate refused the commit), or `blocked`
+    /// (local edits in the checkout, or a branch that kept moving; `athena go` retries a blocked landing).
+    ///
+    /// Returns the (state, reason, commit, landed commit) of the result and the score written.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn land_on_branch(
+        &self,
+        ctx: &RunContext<'_>,
+        lock: &crate::state::Lock,
+        verified: &Verified,
+        closing: &Closing,
+        landing_message: &str,
+        trailers: &[(&str, String)],
+        outcome: &dyn Fn(OutcomeState, String, bool) -> Outcome,
+        score_on: &dyn Fn(&str) -> Result<Score>,
+        dispatched: &Dispatched,
+    ) -> Result<((OutcomeState, String, String, Option<String>), Score)> {
+        let title = &ctx.reading.title;
+        let scored: std::cell::RefCell<Option<Score>> = std::cell::RefCell::new(None);
+        // The records the landing is judged by: the candidate, verification and invocations. The score is
+        // written with the outcome, as it always was: the gate recomputes it from the job's records.
+        self.commit_records_held(
+            lock,
+            &|_head: &str| Ok(closing.files.clone()),
+            &message(&format!("Closing records: {title}"), "", trailers),
+        )?;
+        let write_outcome = |state: OutcomeState, reason: &str| -> Result<(String, Score)> {
+            let commit = self.commit_records_held(
+                lock,
+                &|head: &str| {
+                    let score = score_on(head)?;
+                    let mut files =
+                        vec![NewFile::record(&AnyRecord::Score(Box::new(score.clone())))];
+                    files.push(NewFile::record(&AnyRecord::Outcome(Box::new(outcome(
+                        state,
+                        reason.to_string(),
+                        false,
+                    )))));
+                    *scored.borrow_mut() = Some(score);
+                    Ok(files)
+                },
+                &message(&closing_subject(state, title), reason, trailers),
+            )?;
+            let score = scored
+                .borrow_mut()
+                .take()
+                .expect("a committed outcome has a score");
+            Ok((commit, score))
+        };
+        let mut moved = String::from("the branch kept moving while Athena landed");
+        for _attempt in 0..3 {
+            let head = self.head()?;
+            match plan(&self.git, verified, &head, dispatched)? {
+                Plan::Stale(reason) | Plan::OtherBranch(reason) => {
+                    let (commit, score) = write_outcome(OutcomeState::Stale, &reason)?;
+                    return Ok(((OutcomeState::Stale, reason, commit, None), score));
+                }
+                Plan::Tree(tree) => {
+                    let commit = match self.build_commit(&tree, &head, &[], landing_message) {
+                        Ok(commit) => commit,
+                        Err(refused) => {
+                            let reason =
+                                format!("the gate refused the landing commit: {refused:#}");
+                            let (commit, score) = write_outcome(OutcomeState::Failed, &reason)?;
+                            return Ok(((OutcomeState::Failed, reason, commit, None), score));
+                        }
+                    };
+                    match self.advance(&commit, &head)? {
+                        Ok(()) => {
+                            let (_, score) =
+                                write_outcome(OutcomeState::Landed, "verified and landed")?;
+                            return Ok((
+                                (
+                                    OutcomeState::Landed,
+                                    "verified and landed".into(),
+                                    commit.clone(),
+                                    Some(commit),
+                                ),
+                                score,
+                            ));
+                        }
+                        Err(Refusal::Moved) => {
+                            moved = "the branch kept moving while Athena landed".into();
+                            continue;
+                        }
+                        Err(Refusal::LocalEdits(stderr)) => {
+                            let reason = format!(
+                                "verified, but local edits in the checkout conflict with the change: {}",
+                                stderr.trim()
+                            );
+                            let (commit, score) = write_outcome(OutcomeState::Blocked, &reason)?;
+                            return Ok(((OutcomeState::Blocked, reason, commit, None), score));
+                        }
+                    }
+                }
+            }
+        }
+        // The change is verified and nothing is wrong with it: the branch moved each time. A blocked outcome
+        // lets `athena go` land it again, where the old flow had to stop with an error.
+        let (commit, score) = write_outcome(OutcomeState::Blocked, &moved)?;
+        Ok(((OutcomeState::Blocked, moved, commit, None), score))
+    }
+
     /// `go` on a blocked job: re-runs the landing algorithm and lands with `outcome-landed.json`.
     pub(super) fn retry_landing(
         &self,
@@ -585,9 +710,27 @@ impl Athena {
                     "job {id} can no longer land: {reason}. It stays blocked; `athena close {id} --why \"...\"` abandons it, and a new ask redoes the work"
                 ),
                 Plan::Tree(tree) => {
-                    let commit = self.build_commit(&tree, &head, &files, &landing_message)?;
+                    // After the cutover the landing commit holds code only and the outcome goes to the
+                    // records branch once the commit is on the branch (D111).
+                    let on_branch = crate::store::records_tip_for(&self.git, &head).is_some();
+                    let commit = if on_branch {
+                        self.build_commit(&tree, &head, &[], &landing_message)?
+                    } else {
+                        self.build_commit(&tree, &head, &files, &landing_message)?
+                    };
                     match self.advance(&commit, &head)? {
                         Ok(()) => {
+                            if on_branch {
+                                self.commit_records_held(
+                                    &_lock,
+                                    &|_head: &str| Ok(files.clone()),
+                                    &message(
+                                        &closing_subject(OutcomeState::Landed, &reading.title),
+                                        "landed on retry",
+                                        &trailers,
+                                    ),
+                                )?;
+                            }
                             ui.line(&format!(
                                 "landed     {} \"{}\"{}",
                                 short(&commit),

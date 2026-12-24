@@ -176,7 +176,7 @@ impl Athena {
             return Ok(GoResult::Finished(stopped));
         }
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let eligible = records
             .jobs
             .get(stopped.job.as_str())

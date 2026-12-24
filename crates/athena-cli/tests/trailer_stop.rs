@@ -49,7 +49,7 @@ fn has_athena_line(git: &Git, commit: &str) -> bool {
 }
 
 fn verified_fingerprint(git: &Git, commit: &str, job: &JobId) -> String {
-    let records = athena_core::store::Records::load(git, commit).unwrap();
+    let records = athena_core::store::Records::current(git, commit).unwrap();
     records.jobs[job.as_str()]
         .verification
         .as_ref()
@@ -155,15 +155,11 @@ fn post_c0_landing_through_land_pr() {
     );
     let landing = landing_for(fx, &p.merged);
     let kinds: Vec<LandingKind> = landing.commits.iter().map(|c| c.kind).collect();
-    // The intervention first, the job's landing last, and between them the job's own records-only commits
-    // (its reading, and the records `go` commits before it lands).
-    assert_eq!(kinds.first(), Some(&LandingKind::DeclaredIntervention));
-    assert_eq!(kinds.last(), Some(&LandingKind::JobLanding));
-    assert!(kinds.len() >= 3, "{landing:#?}");
-    assert!(
-        kinds[1..kinds.len() - 1]
-            .iter()
-            .all(|k| *k == LandingKind::RecordsOnly),
+    // The pull request holds code only: the intervention, then the job's landing. The job's records are on
+    // `athena/records`, so no records-only commit sits between them (D111).
+    assert_eq!(
+        kinds,
+        vec![LandingKind::DeclaredIntervention, LandingKind::JobLanding],
         "{landing:#?}"
     );
     for commit in &landing.commits {
@@ -298,13 +294,15 @@ fn retry_landing_after_c0_searches_no_trailer_and_writes_none() {
     let commit = retried.landed_commit.unwrap();
     let message = fx.git.message(&commit).unwrap();
     assert!(!message.contains("Athena-"), "{message}");
+    let outcome_landed = format!("{}/outcome-landed.json", proposal.job.dir());
     assert!(
-        fx.git
-            .path_exists(
-                &commit,
-                &format!("{}/outcome-landed.json", proposal.job.dir())
-            )
-            .unwrap()
+        !fx.git.path_exists(&commit, &outcome_landed).unwrap(),
+        "the landing commit holds code only"
+    );
+    let tip = fx.records_tip().unwrap();
+    assert!(
+        fx.bare.path_exists(&tip, &outcome_landed).unwrap(),
+        "the outcome is on athena/records"
     );
 
     // The retried job lands through land_pr: its landed commit is found from the records.

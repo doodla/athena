@@ -1769,7 +1769,7 @@ impl Athena {
     pub fn spec_review(&self, ui: &dyn Ui) -> Result<SpecReport> {
         let head = self.head()?;
         let gaps = spec_gaps_at(&self.git, &head)?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let plan = plan_spec_requests(&gaps, &records);
         let mut report = SpecReport {
             gaps: gaps.len(),
@@ -2860,7 +2860,7 @@ impl Athena {
             return Ok(None);
         }
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let Some(measured) = Throughput::compute(&records) else {
             return Ok(None);
         };
@@ -3234,7 +3234,7 @@ impl Athena {
     /// again: a cause that an open request covers is skipped, so a second run changes nothing.
     pub fn error_review_backfill(&self, ui: &dyn Ui) -> Result<BackfillReport> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let config = crate::capability::JobConfig::at(&self.git, &head)?.config;
         let disabled = Stage::disabled(&config);
         let mut report = BackfillReport::default();
@@ -3390,7 +3390,7 @@ impl Athena {
         let Some(gate) = recorded.prevention.as_deref().and_then(gate_of_prevention) else {
             return Ok(None);
         };
-        let records = Records::load(&self.git, &self.head()?)?;
+        let records = Records::current(&self.git, &self.head()?)?;
         let Some(count) = gate_counts(&records)
             .into_iter()
             .find(|c| c.gate == gate && c.ends >= 1 && c.disagreements >= 1)
@@ -3410,7 +3410,7 @@ impl Athena {
     }
 
     fn try_error_review(&self, recorded: &IntrospectionRecord) -> Result<Review> {
-        let records = Records::load(&self.git, &self.head()?)?;
+        let records = Records::current(&self.git, &self.head()?)?;
         let Some(key) = cause_key(&records, recorded) else {
             return Ok(Review::Nothing);
         };
@@ -3438,7 +3438,7 @@ impl Athena {
     /// at HEAD.
     fn current_records(&self) -> Result<Records> {
         let head = self.head()?;
-        let worktree = athena_data::paths::records_worktree(self.state.root());
+        let worktree = self.fresh_records_worktree();
         Records::load_current(&self.git, &head, &worktree)
     }
 
@@ -3601,7 +3601,7 @@ impl Athena {
         let Some(lock_hash) = cargo_lock_blob(&self.git, &head)? else {
             return Ok(None);
         };
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         if !measure_build_due(
             BuildMeasurement::latest(&records.build_measurements),
             &lock_hash,
@@ -3682,7 +3682,7 @@ impl Athena {
     /// The reading rule check over the records at `head` (the `athena/records` worktree when it exists, as
     /// `athena status` reads them). A failure to read them is the check's error, which the sweep reports.
     fn reading_rules_check(&self, head: &str) -> ReadingRulesCheck {
-        let worktree = athena_data::paths::records_worktree(self.state.root());
+        let worktree = self.fresh_records_worktree();
         let stats = Records::load_current(&self.git, head, &worktree)
             .map(|records| ReadingRuleStats::compute(&records))
             .map_err(|e| format!("{e:#}"));
@@ -3697,7 +3697,7 @@ impl Athena {
         duties: Option<(DutyReport, DutyContext)>,
     ) -> Result<Sweep> {
         let known = match self.git.head()? {
-            Some(head) => Records::load(&self.git, &head)?,
+            Some(head) => Records::current(&self.git, &head)?,
             None => bail!(
                 "the repository has no commits yet; commit athena.toml and defaults.toml first"
             ),
@@ -3741,7 +3741,7 @@ impl Athena {
         let Some(head) = self.git.head()? else {
             return Ok(None);
         };
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let full: Vec<Sweep> = records
             .hestia_sweeps
             .iter()
@@ -4313,7 +4313,7 @@ mod tests {
     }
 
     fn records(athena: &Athena) -> Records {
-        Records::load(&athena.git, &athena.head().unwrap()).unwrap()
+        Records::current(&athena.git, &athena.head().unwrap()).unwrap()
     }
 
     /// One `[[requirement]]` of a fixture spec, owned by Hestia.

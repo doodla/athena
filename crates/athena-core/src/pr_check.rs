@@ -117,7 +117,7 @@ pub fn check_pr_head(git: &Git, base: &str, head: &str) -> Result<PrReport> {
             .rfind(|c| c.kind == LandingKind::JobLanding)
     {
         let job = landing.job.clone().context("a job landing names its job")?;
-        let verified = JobFiles::load(git, &landing.tree, &job)?
+        let verified = job_files(git, &landing.tree, &job)?
             .verification
             .context("a job landing holds its verification")?
             .verified_fingerprint;
@@ -139,11 +139,27 @@ pub fn check_pr_head(git: &Git, base: &str, head: &str) -> Result<PrReport> {
     Ok(report)
 }
 
+/// The records of `job` as the landing at `tree` shows them: in the tree itself, or, for a code-only landing
+/// after the cutover (D111), on the records branch.
+fn job_files(git: &Git, tree: &str, job: &athena_data::JobId) -> Result<JobFiles> {
+    use athena_git::records_branch::{RecordsTip, resolve_tip};
+    let files = JobFiles::load(git, tree, job)?;
+    if files.verification.is_none()
+        && let RecordsTip::At { tip, .. } = resolve_tip(git)?
+    {
+        let on_branch = JobFiles::load(git, &tip, job)?;
+        if on_branch.verification.is_some() {
+            return Ok(on_branch);
+        }
+    }
+    Ok(files)
+}
+
 /// Why a job landing does not stand (verification failed, or the prediction does not precede the work), if
 /// it does not.
 fn landing_problem(git: &Git, landing: &PrCommit) -> Result<Option<String>> {
     let job = landing.job.clone().context("a job landing names its job")?;
-    let files = JobFiles::load(git, &landing.tree, &job)?;
+    let files = job_files(git, &landing.tree, &job)?;
     match &files.verification {
         None => return Ok(Some(format!("job {job} has no verification record"))),
         Some(v) if v.final_verdict != Verdict::Pass => {

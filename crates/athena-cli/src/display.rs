@@ -3427,6 +3427,7 @@ mod context_status_tests {
             job: Some(job_id(job)),
             source: InterventionSource::User,
             with_staged_changes: false,
+            staged_tree: None,
         })
     }
 

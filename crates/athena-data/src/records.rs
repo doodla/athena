@@ -1127,6 +1127,12 @@ pub struct Intervention {
     pub source: InterventionSource,
     /// True when the user's staged hand changes were committed together with this record (D39).
     pub with_staged_changes: bool,
+    /// The git tree the staged hand commit has, taken from the index before the record is written. After the
+    /// cutover (D111) the record lives on the records branch and the hand commit carries no record, so this
+    /// is how the commit is found: a commit whose tree equals it is the declared one. Absent in records
+    /// written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_tree: Option<String>,
 }
 
 /// `athena.restart/1`: a reset of the user's own context.
@@ -2277,6 +2283,7 @@ mod tests {
             job: None,
             source: InterventionSource::User,
             with_staged_changes: true,
+            staged_tree: None,
         });
         assert_eq!(
             record.canonical_path(),

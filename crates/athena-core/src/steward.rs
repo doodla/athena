@@ -33,7 +33,6 @@ use athena_data::records::{
 };
 use athena_data::roles::{Ladder, RoleDefinition, steward};
 use athena_data::{JobId, RecordId};
-use athena_gate::records::RecordSet;
 use athena_git::Git;
 use athena_git::snapshot::{Snapshot, SnapshotRepo};
 use jiff::Timestamp;
@@ -244,7 +243,7 @@ impl GitView<'_> {
 
 impl View for GitView<'_> {
     fn records(&self) -> Result<Records> {
-        Records::load(self.git, &self.head()?)
+        Records::current(self.git, &self.head()?)
     }
 
     /// The workspace holds the visible files of the commit as a one-commit repository of its own (what the
@@ -257,7 +256,7 @@ impl View for GitView<'_> {
             unreadable.push("code");
             std::fs::create_dir_all(dir)?;
         }
-        match RecordSet::load(self.git, &head) {
+        match crate::store::current_record_set(self.git, &head) {
             Ok(set) => {
                 for file in &set.files {
                     let full = dir.join(&file.path);

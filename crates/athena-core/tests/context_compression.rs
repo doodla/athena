@@ -151,6 +151,7 @@ fn intervention(
         job: on_job.map(job_id),
         source: InterventionSource::User,
         with_staged_changes: false,
+        staged_tree: None,
     })
 }
 

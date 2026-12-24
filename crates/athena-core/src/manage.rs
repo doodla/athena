@@ -91,7 +91,7 @@ impl Athena {
         }
         self.state.registry().reap();
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         let Some(_lock) = self.state.try_lock_job(&id)? else {
             bail!("job {id} is running in another athena process; `athena stop` terminates it");
@@ -191,7 +191,7 @@ impl Athena {
         };
         let commit = self.commit_records_in(
             &|head: &str| {
-                let records = Records::load(&self.git, head)?;
+                let records = Records::current(&self.git, head)?;
                 let score = score(
                     &job,
                     &records,
@@ -312,7 +312,7 @@ impl Athena {
     /// `athena intervene`: records an intervention, with the user's staged changes when asked.
     pub fn intervene(&self, args: &InterveneArgs, ui: &dyn Ui) -> Result<Intervened> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let config = JobConfig::at(&self.git, &head)?.config;
         if !config.is_class(&args.class) {
             bail!(
@@ -341,6 +341,7 @@ impl Athena {
                 "--with-staged was given, but nothing is staged; `git add` your hand changes first"
             );
         }
+        let on_branch = crate::store::records_tip_for(&self.git, &head).is_some();
         let redactor = self.redactor(&config, None)?;
         let mut text = vec![args.what.trim().to_string(), args.why.trim().to_string()];
         redactor.redact_all(&mut text)?;
@@ -358,6 +359,13 @@ impl Athena {
             job: job.clone(),
             source: InterventionSource::User,
             with_staged_changes: args.with_staged,
+            // After the cutover the record is on the records branch and the hand commit carries none, so
+            // the commit is found by its tree: the one the index has now (D111).
+            staged_tree: if args.with_staged && on_branch {
+                Some(self.git.write_index_tree()?)
+            } else {
+                None
+            },
         };
         let mut files = vec![NewFile::record(&AnyRecord::Intervention(
             intervention.clone(),
@@ -386,7 +394,22 @@ impl Athena {
             trailers.push(("Athena-Job", job_id.as_str().to_string()));
         }
         let msg = message(&subject, &body, &trailers);
-        let commit = if args.with_staged {
+        let commit = if args.with_staged && on_branch {
+            // The record first, on the records branch; then the hand changes alone as a code-only commit,
+            // which the gate covers by the record's staged tree.
+            self.commit_records(&files, &msg)?;
+            let commit = self.commit_with_staged(&[], &msg)?;
+            let wanted = intervention.staged_tree.as_deref().unwrap_or_default();
+            let made = self.git.tree_of(&commit)?;
+            if made != wanted {
+                bail!(
+                    "the hand commit {} has tree {made}, not the staged tree {wanted} the intervention \
+                     record names, so the record covers no commit",
+                    short(&commit)
+                );
+            }
+            commit
+        } else if args.with_staged {
             self.commit_with_staged(&files, &msg)?
         } else {
             self.commit_records(&files, &msg)?
@@ -446,7 +469,7 @@ impl Athena {
             bail!("say what the restart cost with --cost");
         }
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let config = JobConfig::at(&self.git, &head)?.config;
         let redactor = self.redactor(&config, None)?;
         let mut text = vec![args.cost.trim().to_string()];
@@ -519,7 +542,7 @@ impl Athena {
     pub fn check_working(&self) -> Result<CheckReport> {
         let head = self.head()?;
         let mut report = CheckReport::default();
-        let set = athena_gate::records::RecordSet::load(&self.git, &head)?;
+        let set = crate::store::current_record_set(&self.git, &head)?;
         report.records = set.files.len();
         for error in set.errors() {
             report
@@ -542,7 +565,7 @@ impl Athena {
     pub fn check_history(&self) -> Result<CheckReport> {
         let head = self.head()?;
         let history = check_history(&self.git, &head)?;
-        let set = athena_gate::records::RecordSet::load(&self.git, &head)?;
+        let set = crate::store::current_record_set(&self.git, &head)?;
         let mut violations = history.violations;
         violations.extend(check_resolutions(&set));
         Ok(CheckReport {

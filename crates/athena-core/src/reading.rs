@@ -1111,7 +1111,7 @@ impl Athena {
         let head = self.head()?;
         refuse_banned_input(text)?;
         let jc = JobConfig::at(&self.git, &head)?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let mut id = RecordId::generate(crate::now());
         while records.jobs.contains_key(id.as_str()) {
             id = RecordId::generate(crate::now());
@@ -1156,7 +1156,7 @@ impl Athena {
         let head = self.head()?;
         refuse_banned_input(text)?;
         let jc = JobConfig::at(&self.git, &head)?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let (request, redactor) = self.new_request(text, &jc, &records)?;
         let job = request.job.clone();
         if admission {
@@ -1213,7 +1213,7 @@ impl Athena {
             );
         };
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let job_id = records.resolve(job_ref)?;
         let job = records.jobs.get(job_id.as_str()).expect("resolved");
         if !matches!(
@@ -1253,7 +1253,7 @@ impl Athena {
     /// `HEAD`.
     pub fn set_hold(&self, job_ref: &str) -> Result<JobId> {
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let job_id = records.resolve(job_ref)?;
         let job = records.jobs.get(job_id.as_str()).expect("resolved");
         if !matches!(
@@ -1283,7 +1283,7 @@ impl Athena {
     /// state the job is in; a job that is not on hold is refused before anything is committed.
     pub fn release_hold(&self, job_ref: &str) -> Result<JobId> {
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let job_id = records.resolve(job_ref)?;
         let job = records.jobs.get(job_id.as_str()).expect("resolved");
         if !job
@@ -1344,7 +1344,7 @@ impl Athena {
             bail!("git user.name is not set; run git config user.name \"Your Name\" and try again");
         };
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let n = records.focus.iter().map(|f| f.n).max().unwrap_or(0) + 1;
         let focus = FocusRecord {
             n,
@@ -1368,7 +1368,7 @@ impl Athena {
     /// The current focus (`athena focus`): the focus record with the highest `n`, if any was set.
     pub fn focus(&self) -> Result<Option<FocusRecord>> {
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         Ok(records.current_focus().cloned())
     }
 
@@ -1377,7 +1377,7 @@ impl Athena {
         self.refuse_if_stopped()?;
         let head = self.head()?;
         let jc = JobConfig::at(&self.git, &head)?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let request = job
             .request
             .clone()
@@ -1392,7 +1392,7 @@ impl Athena {
         self.refuse_if_stopped()?;
         let head = self.head()?;
         let jc = JobConfig::at(&self.git, &head)?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let request = job
             .request
             .clone()
@@ -1501,7 +1501,7 @@ impl Athena {
     /// <target>") and whether the introspection record seeds it.
     fn retry_request(&self, job_ref: &str, ui: &dyn Ui) -> Result<(String, bool)> {
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         let job = records.jobs.get(id.as_str()).expect("resolved");
         // A paused line is refused before any model is called (`scope_guard`).
@@ -1566,7 +1566,7 @@ impl Athena {
             bail!("the correction is empty");
         }
         let head = self.head()?;
-        let records = crate::store::Records::load(&self.git, &head)?;
+        let records = crate::store::Records::current(&self.git, &head)?;
         let job_id = records.resolve(job_ref)?;
         let job = records.jobs.get(job_id.as_str()).expect("resolved").clone();
         match job.state() {
@@ -1621,6 +1621,7 @@ impl Athena {
                 job: Some(job_id.clone()),
                 source: InterventionSource::Observed,
                 with_staged_changes: false,
+                staged_tree: None,
             };
             files.push(NewFile::record(&AnyRecord::Correction(Correction {
                 job: job_id.clone(),
@@ -1751,7 +1752,7 @@ pub(crate) fn total_cost(invocations: &[Invocation]) -> f64 {
 /// The records of a job at the current commit.
 pub fn job_records(athena: &Athena, job_ref: &str) -> Result<(Records, JobRecords)> {
     let head = athena.head()?;
-    let records = Records::load(&athena.git, &head)?;
+    let records = Records::current(&athena.git, &head)?;
     let id = records.resolve(job_ref)?;
     let job = records.jobs.get(id.as_str()).expect("resolved").clone();
     Ok((records, job))
@@ -2667,6 +2668,33 @@ mod tests {
         );
     }
 
+    /// The gate cannot call core, so it repeats the form of `retry_reference` to see which job a retry
+    /// supersedes (`athena_gate::invariant::retry_target`, D227). The two must agree on every form.
+    #[test]
+    fn the_gates_retry_target_agrees_with_retry_reference() {
+        for text in [
+            "try again on 20261001-000009-bbbb",
+            "Try Again On 20261001-000009-bbbb.",
+            "  try again on 20261001-000009-bbbb, please",
+            "try again on 20261001-0000",
+            "try again on 20261001-000009-bbbb!?",
+            "try again on",
+            "try again on .",
+            "Try again on   ",
+            "retry 20261001-000009-bbbb",
+            "add a greeting",
+            "",
+            "try again onmonday",
+            "ünïcode try again on x",
+        ] {
+            assert_eq!(
+                athena_gate::invariant::retry_target(text),
+                retry_reference(text).ok().flatten(),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_bare_try_again_on_is_refused_and_a_named_job_is_found() {
         for bare in ["try again on", "Try again on   ", "try again on ."] {
@@ -3539,7 +3567,7 @@ mod tests {
 
     /// Commits a reading for `job` (queued), so the job is proposed. `decline` makes it a declined reading.
     fn commit_reading(athena: &Athena, job: &str, decline: bool) {
-        let records = crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = crate::store::Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         let mut reading = final_reading(&records.jobs[job]);
         if decline {
             reading.capability = None;
@@ -3557,7 +3585,7 @@ mod tests {
 
     /// The plan entries of `jobs`, oldest first, as `athena plan` builds them from the records at `HEAD`.
     fn entries_of(athena: &Athena, jobs: &[&str]) -> Vec<crate::plan::PlanEntry> {
-        let records = crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let records = crate::store::Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         jobs.iter()
             .map(|job| {
                 let mut entry = plan_entry(
@@ -3588,7 +3616,7 @@ mod tests {
             .as_str()
             .to_string();
         commit_reading(&athena, &read, false);
-        let load = || crate::store::Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let load = || crate::store::Records::current(&athena.git, &athena.head().unwrap()).unwrap();
         assert_eq!(load().jobs[&read].state(), JobState::Proposed);
         let request_before = load().jobs[&read].request.clone();
         let jobs = [older.as_str(), read.as_str()];
@@ -3692,7 +3720,7 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.to_string().contains("running now"), "{error}");
         assert_eq!(athena.head().unwrap(), head);
-        let records = crate::store::Records::load(&athena.git, &head).unwrap();
+        let records = crate::store::Records::current(&athena.git, &head).unwrap();
         assert_eq!(records.jobs[TREE_JOB].priorities.len(), 2);
     }
 

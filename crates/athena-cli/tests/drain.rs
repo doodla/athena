@@ -6358,6 +6358,83 @@ fn work_everything() -> Limits {
     }
 }
 
+/// After the cutover (D111) a drain of two queued jobs lands both with code-only commits: each job's
+/// closing records and outcome are on `athena/records`, and no step puts a record on the work branch.
+#[test]
+fn post_c0_drain_of_two_jobs_leaves_no_record_on_the_work_branch() {
+    let fx = cutover_fixture();
+    let (first, second) = {
+        let athena = fx.athena(
+            athena_cli::wiring::capabilities(),
+            Scenario::default().script(),
+        );
+        let (first, _) = athena.queue("Add a first line to the README.").unwrap();
+        let (second, _) = athena.queue("Add a notes file.").unwrap();
+        (first.as_str().to_string(), second.as_str().to_string())
+    };
+    let mut for_first = Scenario::default();
+    for_first.edits = vec![(
+        "README.md".into(),
+        Some("# Demo\n\nHello, reader.\n\nThis is the cutover.\n\nA first line.\n".into()),
+    )];
+    let mut for_second = Scenario::default();
+    for_second.edits = vec![("NOTES.md".into(), Some("Notes.\n".into()))];
+    let (a, b) = (for_first.script(), for_second.script());
+    let first_id = first.clone();
+    let script: Script = Box::new(move |spec| {
+        if spec.job.as_str() == first_id {
+            a(spec)
+        } else {
+            b(spec)
+        }
+    });
+    let athena = fx.athena(athena_cli::wiring::capabilities(), script);
+    let lander = RecordingLander::default();
+    let report = drain::drain(&real_steps(&athena, &lander), work_everything(), &Quiet).unwrap();
+    let text = display::drain(&report);
+    assert_eq!(report.landed, 2, "{text}");
+
+    // Each job's closing records and its landed outcome are on the records branch ...
+    let tip = fx.records_tip().unwrap();
+    for job in [&first, &second] {
+        let dir = athena_data::JobId::parse(job).unwrap().dir();
+        for name in ["verification.json", "outcome.json", "score.json"] {
+            assert!(
+                fx.bare.path_exists(&tip, &format!("{dir}/{name}")).unwrap(),
+                "{dir}/{name} is not on athena/records:\n{text}"
+            );
+        }
+    }
+    // ... and the work branch moved by code commits only: nothing since C0 adds a path under records/.
+    let since = format!("{}..HEAD", fx.c0);
+    let added = fx
+        .git
+        .run([
+            "log",
+            "--diff-filter=A",
+            "--name-only",
+            "--format=",
+            &since,
+            "--",
+            "records",
+        ])
+        .unwrap();
+    assert!(
+        added.trim().is_empty(),
+        "records on the work branch: {added}"
+    );
+    let commits = fx
+        .git
+        .run(["rev-list", "--first-parent", "--count", &since])
+        .unwrap();
+    assert_eq!(commits.trim(), "2", "one code commit per job");
+    let merges = fx
+        .git
+        .run(["rev-list", "--merges", "--count", &since])
+        .unwrap();
+    assert_eq!(merges.trim(), "0", "no step merged anything");
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The in-flight table, through the drain over the real steps and the real `Athena::go_with_stages`
 

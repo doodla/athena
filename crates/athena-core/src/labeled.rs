@@ -849,7 +849,13 @@ impl Athena {
     /// `athena score-jev`: reads the records in the working tree, builds the labeled set and scores Jev's
     /// recorded shadow answers against it. Read-only: nothing is written, committed or asked of Jev.
     pub fn score_jev(&self, cut: Option<Timestamp>) -> Result<Report> {
-        let inputs = read_inputs(self.git.dir())?;
+        // The records worktree once records live on the branch (D111), else the working tree.
+        let records_root = self.fresh_records_worktree();
+        let inputs = if records_root.is_dir() {
+            read_inputs(&records_root)?
+        } else {
+            read_inputs(self.git.dir())?
+        };
         let set = build(&inputs);
         Ok(report(&set, &inputs.classes, cut))
     }

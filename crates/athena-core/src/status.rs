@@ -1180,7 +1180,7 @@ impl Athena {
     /// The mistakes in the records at `HEAD`, per class and per cause, with the prevention proposed.
     pub fn mistakes(&self) -> Result<MistakeReport> {
         let head = self.head()?;
-        Ok(mistake_report(&Records::load(&self.git, &head)?))
+        Ok(mistake_report(&Records::current(&self.git, &head)?))
     }
 
     /// Walk every request job once: count jobs by state, keep the ten most recent non-queued lines and the open
@@ -1280,7 +1280,7 @@ impl Athena {
         let head = self.head()?;
         // The records come from the `athena/records` worktree when it exists, else from `records/` at HEAD
         // (D111). The per-class forecasts below are computed from the same `records`.
-        let worktree = athena_data::paths::records_worktree(self.state.root());
+        let worktree = self.fresh_records_worktree();
         let records = Records::load_current(&self.git, &head, &worktree)?;
         let set = athena_gate::records::RecordSet::load_current(&self.git, &head, &worktree)?;
         let scan = self.scan_jobs(&records);
@@ -1459,7 +1459,7 @@ impl Athena {
     /// A job's full trace.
     pub fn trace(&self, job_ref: &str) -> Result<JobTrace> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         let job = records.jobs.get(id.as_str()).expect("resolved");
         let to_value = |v: &dyn erased::ToValue| v.to_value();
@@ -1657,6 +1657,7 @@ mod mistake_tests {
             job: None,
             source: InterventionSource::User,
             with_staged_changes: false,
+            staged_tree: None,
         }
     }
 
@@ -4095,7 +4096,7 @@ pub(crate) mod planning_cost_tests {
         let branch = [landing(jobs[2].0, "2026-10-29T14:27:00Z")];
         let (_dir, git) = scratch_repo(&records, &tree, &branch);
 
-        let from_checkout = Records::load(&git, "HEAD").unwrap();
+        let from_checkout = Records::current(&git, "HEAD").unwrap();
         let expected = Throughput::compute(&from_checkout)
             .expect("jobs landed")
             .text();

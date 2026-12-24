@@ -477,6 +477,7 @@ fn squash_with_intervention(forge: bool) -> Vec<Violation> {
         job: Some(job_id()),
         source: InterventionSource::User,
         with_staged_changes: false,
+        staged_tree: None,
     };
     let mut rescore = athena_score::rescore(&closing, cause, ts("2026-10-11T09:00:01Z"));
     if forge {

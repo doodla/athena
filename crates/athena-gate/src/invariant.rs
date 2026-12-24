@@ -171,6 +171,26 @@ pub fn check(
     {
         return Ok(Vec::new());
     }
+    // After the cutover the records that cover a code-only commit are on the records branch (D111).
+    let mut from_tip: Option<String> = None;
+    if matches!(landing_result, Err(None)) && trailers_stopped(git, change) {
+        match covered_from_tip(git, change, judged, &fp, history)? {
+            FromTip::Job(_) | FromTip::Intervention => return Ok(Vec::new()),
+            FromTip::Ambiguous(jobs) => {
+                from_tip = Some(format!(
+                    "the commit {}",
+                    Uncovered::AmbiguousJobs(jobs.len()).clause()
+                ));
+            }
+            FromTip::NoBranch => {
+                from_tip = Some(format!(
+                    "the commit {}",
+                    Uncovered::RecordsBranchMissing.clause()
+                ));
+            }
+            FromTip::Nothing(reason) => from_tip = reason,
+        }
+    }
     let jobs = trailer_values(&trailers, JOB);
     if jobs.contains(&JobId::BOOTSTRAP) {
         let tip = history
@@ -198,6 +218,7 @@ pub fn check(
     }
     let why = match landing_result {
         Err(Some(reason)) => reason,
+        _ if from_tip.is_some() => from_tip.unwrap_or_default(),
         _ => "governed content changed without a verified landing, a declared intervention, or the open bootstrap range"
             .to_string(),
     };
@@ -218,7 +239,237 @@ pub fn landing_job(
 ) -> Result<BTreeSet<JobId>> {
     let trailers = change.trailers(git)?;
     let fp = fingerprint(git, &change.tree, &judged.rules)?;
-    Ok(landing(git, change, judged, &trailers, &fp, history)?.unwrap_or_default())
+    let direct = landing(git, change, judged, &trailers, &fp, history)?.unwrap_or_default();
+    if direct.is_empty()
+        && change.parents.len() == 1
+        && trailers_stopped(git, change)
+        && fingerprint(git, &change.parents[0], &judged.rules)? != fp
+        && let FromTip::Job(job) = covered_from_tip(git, change, judged, &fp, history)?
+    {
+        return Ok(BTreeSet::from([job]));
+    }
+    // A records-only commit that adds a landed outcome (D111): the outcome is written to the records branch
+    // after the code commit is on the work branch, so the code the job verified is already the content of
+    // the tree the outcome is judged against. The job must pass every landing proof against it.
+    if direct.is_empty()
+        && change.parents.len() == 1
+        && trailers_stopped(git, change)
+        && fingerprint(git, &change.parents[0], &judged.rules)? == fp
+    {
+        let mut found = BTreeSet::new();
+        for d in judged.diff.iter().filter(|d| d.status == 'A') {
+            let mut parts = d.path.split('/');
+            if let (Some("records"), Some("jobs"), Some(_), Some(id), Some(name), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) && matches!(name, "outcome.json" | "outcome-landed.json")
+                && let Ok(job) = JobId::parse(id)
+                && job.is_request()
+                && d.path == format!("{}/{name}", job.dir())
+                && job_problem_from(
+                    git,
+                    change,
+                    judged,
+                    &change.parents[0],
+                    &job,
+                    Some(&fp),
+                    history,
+                    Some(&change.tree),
+                )?
+                .is_none()
+            {
+                found.insert(job);
+            }
+        }
+        return Ok(found);
+    }
+    Ok(direct)
+}
+
+/// What the records branch says about a commit that changes governed content and adds no records (D111).
+enum FromTip {
+    /// The one job whose closing records on the branch cover the commit.
+    Job(JobId),
+    /// A declared intervention whose staged tree is the commit's tree.
+    Intervention,
+    /// Several jobs on the branch hold the commit's content.
+    Ambiguous(Vec<JobId>),
+    /// There is no records branch here to ask.
+    NoBranch,
+    /// Nothing on the branch covers it; the reason names the closest miss, when there is one.
+    Nothing(Option<String>),
+}
+
+/// How many of the newest month directories of `records/jobs` and `records/interventions` the lookup reads.
+/// A job verified earlier than this fails closed, with the cause named, and `athena retry` verifies it again.
+const TIP_SCAN_MONTHS: usize = 3;
+
+/// The job a request retries: its text is "try again on <job id or a prefix of one>", the form
+/// `athena retry` records (matched without regard to case, the id ends at the first space, and trailing
+/// `. , ; : ! ?` are dropped). `None` for any other text, and for a bare "try again on".
+pub fn retry_target(text: &str) -> Option<&str> {
+    const PREFIX: &str = "try again on ";
+    let text = text.trim();
+    let head = text.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let id = text[PREFIX.len()..]
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    (!id.is_empty()).then_some(id)
+}
+
+/// The tip of the records branch as a reader sees it: the local branch, or the remote-tracking ref.
+fn records_tip(git: &Git) -> Result<Option<String>> {
+    use athena_git::records_branch::{RecordsTip, resolve_tip};
+    Ok(match resolve_tip(git)? {
+        RecordsTip::Missing => None,
+        RecordsTip::At { tip, .. } => Some(tip),
+        RecordsTip::Diverged { local, .. } => Some(local),
+    })
+}
+
+/// The files at `tip` named `name` (or ending `.json` when `name` is `None`) under `records/<kind>/<month>/`,
+/// from the newest [`TIP_SCAN_MONTHS`] months, as (path, bytes). `depth` is the number of path parts after the
+/// month.
+fn recent_files(
+    git: &Git,
+    tip: &str,
+    kind: &str,
+    name: Option<&str>,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let entries: Vec<_> = git
+        .ls_tree_under(tip, &format!("records/{kind}"))?
+        .into_iter()
+        .filter(|e| e.kind == "blob")
+        .filter(|e| {
+            let last = e.path.rsplit('/').next().unwrap_or("");
+            match name {
+                Some(name) => last == name,
+                None => last.ends_with(".json"),
+            }
+        })
+        .collect();
+    let mut months: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.path.split('/').nth(2))
+        .collect();
+    months.sort_unstable();
+    months.dedup();
+    let keep: BTreeSet<&str> = months.iter().rev().take(TIP_SCAN_MONTHS).copied().collect();
+    let chosen: Vec<_> = entries
+        .iter()
+        .filter(|e| e.path.split('/').nth(2).is_some_and(|m| keep.contains(m)))
+        .collect();
+    let oids: Vec<String> = chosen.iter().map(|e| e.oid.clone()).collect();
+    let blobs = git.cat_blobs(&oids)?;
+    Ok(chosen
+        .into_iter()
+        .map(|e| e.path.clone())
+        .zip(blobs)
+        .collect())
+}
+
+/// Whether the records branch covers `change`, a commit after the cutover that changes governed content and
+/// adds no records. It is covered when exactly one job there holds the commit's content `fp` with a passing
+/// verification that survives every landing proof (a reading before the work, a verifier that ran and
+/// reconciles, the job's own models), and whose outcome is missing (the outcome is written after the commit is
+/// made), blocked, or landed; or when a declared intervention names the commit's tree as its `staged_tree`.
+/// No message is read.
+fn covered_from_tip(
+    git: &Git,
+    change: &Change,
+    judged: &Judged,
+    fp: &str,
+    history: Option<&HistoryState>,
+) -> Result<FromTip> {
+    let Some(tip) = records_tip(git)? else {
+        return Ok(FromTip::NoBranch);
+    };
+    let Some(parent) = change.parents.first() else {
+        return Ok(FromTip::Nothing(None));
+    };
+    // A declared intervention: the hand commit's tree is the one the record took from the index.
+    for (path, bytes) in recent_files(git, &tip, "interventions", None)? {
+        if let Ok(AnyRecord::Intervention(i)) = AnyRecord::parse(&path, &bytes)
+            && i.with_staged_changes
+            && i.staged_tree.as_deref() == Some(change.tree.as_str())
+        {
+            return Ok(FromTip::Intervention);
+        }
+    }
+    let mut eligible: Vec<JobId> = Vec::new();
+    let mut miss: Option<String> = None;
+    for (path, bytes) in recent_files(git, &tip, "jobs", Some("verification.json"))? {
+        let Ok(AnyRecord::Verification(v)) = AnyRecord::parse(&path, &bytes) else {
+            continue;
+        };
+        if v.verified_fingerprint != fp || v.final_verdict != Verdict::Pass {
+            continue;
+        }
+        let job = v.job.clone();
+        let files = JobFiles::load(git, &tip, &job)?;
+        let newest = files.later_outcome.as_ref().or(files.outcome.as_ref());
+        if let Some(outcome) = newest
+            && !matches!(outcome.state, OutcomeState::Blocked | OutcomeState::Landed)
+        {
+            miss.get_or_insert(format!(
+                "job {} verified this content but its outcome is {}, so it does not cover the commit",
+                job.as_str(),
+                outcome.state.as_str()
+            ));
+            continue;
+        }
+        match job_problem_from(
+            git,
+            change,
+            judged,
+            parent,
+            &job,
+            Some(fp),
+            history,
+            Some(&tip),
+        )? {
+            None => eligible.push(job),
+            Some(problem) => {
+                miss.get_or_insert(problem);
+            }
+        }
+    }
+    eligible.sort();
+    eligible.dedup();
+    if eligible.len() > 1 {
+        // A job that was interrupted and retried (`athena retry` records "try again on <job>") is
+        // superseded by its retry: the retry is the one whose landing this is.
+        let mut superseded: BTreeSet<JobId> = BTreeSet::new();
+        for job in &eligible {
+            let path = format!("{}/request.json", job.dir());
+            if let Some(bytes) = git.show_file(&tip, &path)?
+                && let Ok(AnyRecord::Request(request)) = AnyRecord::parse(&path, &bytes)
+                && let Some(target) = retry_target(&request.text)
+            {
+                let hits: Vec<&JobId> = eligible
+                    .iter()
+                    .filter(|other| *other != job && other.as_str().starts_with(target))
+                    .collect();
+                if let [only] = hits.as_slice() {
+                    superseded.insert((*only).clone());
+                }
+            }
+        }
+        eligible.retain(|job| !superseded.contains(job));
+    }
+    Ok(match eligible.len() {
+        0 => FromTip::Nothing(miss),
+        1 => FromTip::Job(eligible.remove(0)),
+        _ => FromTip::Ambiguous(eligible),
+    })
 }
 
 /// The jobs whose closing records (`candidate.json`, `verification.json`, `outcome.json`, or
@@ -286,6 +537,12 @@ pub enum Uncovered {
     NoVerification(JobId),
     /// It changes governed content without landing a verified job or declaring an intervention.
     GovernedChange,
+    /// More than one job's verification on the records branch holds the commit's content, so the commit is
+    /// not attributed to either. Closing one of them (`athena close`) settles it.
+    AmbiguousJobs(usize),
+    /// After the cutover a code-only commit is covered by records on `athena/records`, and there is no such
+    /// branch in this clone.
+    RecordsBranchMissing,
 }
 
 impl Uncovered {
@@ -301,6 +558,15 @@ impl Uncovered {
             ),
             Uncovered::GovernedChange => "changes governed content without landing a verified job \
                  or declaring an intervention, so no verification covers it; nothing was recorded"
+                .to_string(),
+            Uncovered::AmbiguousJobs(n) => format!(
+                "changes governed content that {n} jobs on athena/records each verified, so it is \
+                 attributed to none of them; close the ones that did not land (`athena close`); \
+                 nothing was recorded"
+            ),
+            Uncovered::RecordsBranchMissing => "changes governed content, and this clone has no \
+                 athena/records branch to show which job or intervention covers it \
+                 (`git fetch origin athena/records:athena/records`); nothing was recorded"
                 .to_string(),
         }
     }
@@ -341,6 +607,29 @@ pub fn classify_pre_merge(
     } else if fingerprint(git, &change.tree, &judged.rules)?
         != fingerprint(git, &judged.base, &judged.rules)?
     {
+        // After the cutover a landing commit holds code only; the records that cover it are on the branch.
+        if trailers_stopped(git, &change) {
+            let fp = fingerprint(git, &change.tree, &judged.rules)?;
+            match covered_from_tip(git, &change, &judged, &fp, None)? {
+                FromTip::Job(job) => {
+                    return Ok(Ok(PreMergeCommit {
+                        tree: change.tree,
+                        kind: LandingKind::JobLanding,
+                        job: Some(job),
+                    }));
+                }
+                FromTip::Intervention => {
+                    return Ok(Ok(PreMergeCommit {
+                        tree: change.tree,
+                        kind: LandingKind::DeclaredIntervention,
+                        job: None,
+                    }));
+                }
+                FromTip::Ambiguous(jobs) => return Ok(Err(Uncovered::AmbiguousJobs(jobs.len()))),
+                FromTip::NoBranch => return Ok(Err(Uncovered::RecordsBranchMissing)),
+                FromTip::Nothing(_) => {}
+            }
+        }
         return Ok(Err(Uncovered::GovernedChange));
     } else {
         (LandingKind::RecordsOnly, None)
@@ -621,12 +910,34 @@ fn job_problem(
     landed: Option<&str>,
     history: Option<&HistoryState>,
 ) -> Result<Option<String>> {
+    job_problem_from(git, change, judged, parent, job, landed, history, None)
+}
+
+/// [`job_problem`], reading the job's records from `tip` (the records branch) instead of from the landed
+/// tree when `tip` is given (D111): a code-only landing carries no records, so the job's closing records
+/// are on the branch. The landed tree's diff says nothing about them, so the closing-record shape is not
+/// judged; the outcome may still be missing (the outcome is written after the landing commit is made) or
+/// blocked, and an earlier landing is looked for in `history` only.
+#[allow(clippy::too_many_arguments)]
+fn job_problem_from(
+    git: &Git,
+    change: &Change,
+    judged: &Judged,
+    parent: &str,
+    job: &JobId,
+    landed: Option<&str>,
+    history: Option<&HistoryState>,
+    tip: Option<&str>,
+) -> Result<Option<String>> {
     let refuse = |reason: String| Ok(Some(reason));
     let dir = job.dir();
 
     // The job was read and dispatched, and the reading came before the work, as its records show.
-    let before = JobFiles::load(git, parent, job)?;
-    let after = JobFiles::load(git, &change.tree, job)?;
+    let before = match tip {
+        Some(_) => JobFiles::default(),
+        None => JobFiles::load(git, parent, job)?,
+    };
+    let after = JobFiles::load(git, tip.unwrap_or(&change.tree), job)?;
     let Some(dispatched) = &after.job else {
         return refuse(format!(
             "{dir}/job.json is not in the landed tree, so no dispatched job lands here"
@@ -660,26 +971,37 @@ fn job_problem(
             .outcome
             .as_ref()
             .is_some_and(|o| o.state == OutcomeState::Blocked);
-    let (outcome_path, outcome) = match (fresh, retried) {
-        (true, _) => (format!("{dir}/outcome.json"), after.outcome.as_ref()),
-        (false, true) => (
-            format!("{dir}/outcome-landed.json"),
-            after.later_outcome.as_ref(),
-        ),
-        (false, false) => {
-            return refuse(format!(
-                "a landing commit adds {dir}/candidate.json, verification.json, and a landed outcome.json, \
-                 or outcome-landed.json after a blocked outcome"
-            ));
+    let (outcome_path, outcome) = if tip.is_some() {
+        // The newest outcome the branch holds, if the landing has one yet.
+        match &after.later_outcome {
+            Some(o) => (format!("{dir}/outcome-landed.json"), Some(o)),
+            None => (format!("{dir}/outcome.json"), after.outcome.as_ref()),
+        }
+    } else {
+        match (fresh, retried) {
+            (true, _) => (format!("{dir}/outcome.json"), after.outcome.as_ref()),
+            (false, true) => (
+                format!("{dir}/outcome-landed.json"),
+                after.later_outcome.as_ref(),
+            ),
+            (false, false) => {
+                return refuse(format!(
+                    "a landing commit adds {dir}/candidate.json, verification.json, and a landed outcome.json, \
+                     or outcome-landed.json after a blocked outcome"
+                ));
+            }
         }
     };
-    let (Some(candidate), Some(verified), Some(outcome)) =
-        (&after.candidate, &after.verification, outcome)
-    else {
+    let (Some(candidate), Some(verified)) = (&after.candidate, &after.verification) else {
         return refuse(format!(
             "{dir} lacks the candidate, verification, or outcome record a landing needs"
         ));
     };
+    if outcome.is_none() && tip.is_none() {
+        return refuse(format!(
+            "{dir} lacks the candidate, verification, or outcome record a landing needs"
+        ));
+    }
     if let Some(fp) = landed {
         if candidate.fingerprint.as_deref() != Some(fp) {
             return refuse(format!(
@@ -731,7 +1053,9 @@ fn job_problem(
         return refuse(v.detail.clone());
     }
     let invocations: Vec<&Invocation> = after.invocations.iter().map(|(_, i)| i).collect();
-    if let Some(v) = reconcile::check_outcome(&outcome_path, outcome, &invocations).first() {
+    if let Some(outcome) = outcome
+        && let Some(v) = reconcile::check_outcome(&outcome_path, outcome, &invocations).first()
+    {
         return refuse(v.detail.clone());
     }
 

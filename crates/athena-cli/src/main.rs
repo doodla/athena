@@ -1024,7 +1024,7 @@ fn proposed_run(
     job: &str,
 ) -> Option<(athena_data::JobId, athena_data::records::Quantiles)> {
     let head = athena.head().ok()?;
-    let records = Records::load(&athena.git, &head).ok()?;
+    let records = Records::current(&athena.git, &head).ok()?;
     let id = records.resolve(job).ok()?;
     let record = records.jobs.get(id.as_str())?;
     let reading = record.latest_reading()?;
@@ -1132,7 +1132,7 @@ fn queued_job(athena: &Athena, job: &str) -> bool {
     let Ok(head) = athena.head() else {
         return false;
     };
-    let Ok(records) = Records::load(&athena.git, &head) else {
+    let Ok(records) = Records::current(&athena.git, &head) else {
         return false;
     };
     records

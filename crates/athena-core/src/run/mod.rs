@@ -417,7 +417,27 @@ pub fn introducing_commit(athena: &Athena, rev: &str, path: &str) -> Result<Opti
     let out = athena
         .git
         .run(["log", "--format=%H", "--diff-filter=A", rev, "--", path])?;
-    Ok(out.lines().last().map(str::to_string))
+    if let Some(found) = out.lines().last() {
+        return Ok(Some(found.to_string()));
+    }
+    // After the cutover (D111) a record is on the records branch, not on the work branch.
+    if rev == "HEAD"
+        && athena
+            .git
+            .rev_parse(athena_git::records_branch::RECORDS_REF)?
+            .is_some()
+    {
+        let out = athena.git.run([
+            "log",
+            "--format=%H",
+            "--diff-filter=A",
+            athena_git::records_branch::RECORDS_REF,
+            "--",
+            path,
+        ])?;
+        return Ok(out.lines().last().map(str::to_string));
+    }
+    Ok(None)
 }
 
 impl Athena {
@@ -484,7 +504,7 @@ impl Athena {
         self.refuse_if_stopped()?;
         self.state.registry().reap();
         let head = self.tip_after_rebuild()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let id = records.resolve(job_ref)?;
         // A structural pass whose file is back under every limit is retired, not read or dispatched.
         self.retire_clean_structural_pass(&head, &records, &id, ui)?;
@@ -681,7 +701,7 @@ impl Athena {
     /// `retry` and `go`, as by hand.
     pub fn stale_changes(&self, job: &str) -> Result<Option<crate::land::StaleChanges>> {
         let head = self.head()?;
-        let records = Records::load(&self.git, &head)?;
+        let records = Records::current(&self.git, &head)?;
         let Some(kept) = self.stale_kept(&records, &format!("try again on {job}"), &head)? else {
             return Ok(None);
         };
@@ -1196,7 +1216,7 @@ impl Athena {
                 "reading    the new reading has the same scope as the one it replaces; accepted",
             );
             let new_head = self.tip_after_rebuild()?;
-            let new_records = Records::load(&self.git, &new_head)?;
+            let new_records = Records::current(&self.git, &new_head)?;
             let new_job = new_records
                 .jobs
                 .get(id.as_str())
@@ -1433,7 +1453,7 @@ impl Athena {
             NewFile::record(&AnyRecord::Job(Box::new(job_record.clone()))),
             NewFile::text(format!("{}/brief-producer.md", id.dir()), brief.clone()),
         ];
-        let prediction = self.commit_records(
+        let written = self.commit_records(
             &files,
             &message(
                 &format!("Dispatch: {}", reading.title),
@@ -1442,6 +1462,13 @@ impl Athena {
                 &[("Athena-Job", id.as_str().to_string())],
             ),
         )?;
+        // The job's base is a commit with the code. After the cutover the records are on the records branch
+        // and the work branch did not move, so the base is the head the job was dispatched at (D111).
+        let prediction = if crate::store::records_tip_for(&self.git, head).is_some() {
+            head.to_string()
+        } else {
+            written
+        };
         ui.line(&format!(
             "dispatched {id} · prediction commit {}",
             short(&prediction)
@@ -2523,7 +2550,10 @@ impl Athena {
         if !checks.iter().all(|r| r.passed) {
             return ReplayRun::none("a check failed");
         }
-        let records = match self.head().and_then(|head| Records::load(&self.git, &head)) {
+        let records = match self
+            .head()
+            .and_then(|head| Records::current(&self.git, &head))
+        {
             Ok(records) => records,
             Err(error) => {
                 return ReplayRun::none(&format!("the records could not be read: {error:#}"));
@@ -2595,7 +2625,10 @@ impl Athena {
             ));
             Ok(None)
         };
-        let records = match self.head().and_then(|head| Records::load(&self.git, &head)) {
+        let records = match self
+            .head()
+            .and_then(|head| Records::current(&self.git, &head))
+        {
             Ok(records) => records,
             Err(error) => return skip(&format!("the records could not be read: {error:#}")),
         };
@@ -3249,7 +3282,7 @@ mod stale_carry_tests {
     }
 
     fn records_of(athena: &Athena) -> Records {
-        Records::load(&athena.git, &athena.head().unwrap()).unwrap()
+        Records::current(&athena.git, &athena.head().unwrap()).unwrap()
     }
 
     /// The jobs of `records` that landed.

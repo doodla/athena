@@ -4795,7 +4795,7 @@ pub fn dead_drain_notice(athena: &Athena, procs: &dyn Procs) -> anyhow::Result<O
         return Ok(None);
     }
     athena.state.registry().reap();
-    let records = Records::load(&athena.git, &athena.head()?)?;
+    let records = Records::current(&athena.git, &athena.head()?)?;
     let jobs: Vec<(String, String)> = steward::interrupted_work(&records, &|j| athena.worked_on(j))
         .into_iter()
         .map(|w| (w.job.as_str().to_string(), w.title))
@@ -5315,7 +5315,7 @@ impl<'a> RealSteps<'a> {
     }
 
     fn records(&self) -> anyhow::Result<Records> {
-        Records::load(&self.athena.git, &self.athena.head()?)
+        Records::current(&self.athena.git, &self.athena.head()?)
     }
 
     /// " (differs in: criteria)": what differs between the last two stored readings of `job`, by the rule

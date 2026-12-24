@@ -2579,6 +2579,76 @@ mod produce_and_verify_order_tests {
         assert!(producers.iter().all(|s| s.job == finished.job.as_str()));
     }
 
+    /// After the cutover (D111) the stopped job's records are on `athena/records`, not in the work tree, so the
+    /// one-time re-read finds the job there: it runs once, as its own job, and no record reaches the work branch.
+    #[test]
+    fn records_seam_a_misread_in_records_mode_is_read_again_once_from_the_records_branch() {
+        let repo = repo_with_planning(3);
+        let state = tempfile::tempdir().unwrap();
+        let (athena, seen) = recorded_planning(
+            &repo,
+            &state,
+            vec![
+                critique_with_misread(true, json!(MISREAD_HOW)),
+                critique_with_misread(false, json!(null)),
+            ],
+        );
+        // The records branch exists locally, so records are written to it and read from it.
+        athena_git::records_branch::RecordsWriter::new(&athena.git)
+            .append(
+                "start the records branch",
+                &[athena_git::records_branch::Change::put(
+                    "notes/seed.txt",
+                    "seed\n",
+                )],
+            )
+            .unwrap();
+        let before = athena.head().unwrap();
+        let (first, result) = go_as(&athena, AcceptedBy::Flag, &Quiet);
+        let finished = finished_of(result);
+        assert_ne!(finished.job, first, "the reread runs as its own job");
+        assert_eq!(finished.state, OutcomeState::Landed, "{}", finished.reason);
+
+        // Both jobs are on the branch and neither is in any work-branch commit.
+        let records = crate::store::Records::current(&athena.git, "HEAD").unwrap();
+        assert_eq!(records.jobs.len(), 2, "the first job and one reread");
+        assert_eq!(
+            records.jobs[first.as_str()].outcome.as_ref().unwrap().state,
+            OutcomeState::Failed
+        );
+        let tip = athena_git::records_branch::RecordsWriter::new(&athena.git)
+            .tip()
+            .unwrap()
+            .unwrap();
+        for job in [&first, &finished.job] {
+            assert!(
+                athena
+                    .git
+                    .path_exists(&tip, &format!("{}/outcome.json", job.dir()))
+                    .unwrap(),
+                "{job} has no outcome on athena/records"
+            );
+        }
+        let added = athena
+            .git
+            .run([
+                "log",
+                "--diff-filter=A",
+                "--name-only",
+                "--format=",
+                &format!("{before}..HEAD"),
+                "--",
+                "records",
+            ])
+            .unwrap();
+        assert!(
+            added.trim().is_empty(),
+            "records on the work branch: {added}"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(of_role(&seen, Role::Reader).len(), 2, "read again once");
+    }
+
     /// A second misread stops the job after one reread, and the stop says so.
     #[test]
     fn a_second_misread_stops_the_job_after_one_reread() {

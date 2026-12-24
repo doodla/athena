@@ -7597,3 +7597,97 @@ should replace those estimates with its figures.
   20261221-021242-9tde, and a person's close against the existing close tests. Ran: `cargo test -p athena-core --lib hestia`,
   `cargo test -p athena-core --lib scope_guard`, `cargo test -p athena-core --test refusal_corpus` and
   `cargo test -p athena-cli display`. Not measured: how many filings the rule avoids in future.
+
+## D227 · After the cutover every job record and intervention is written to `athena/records`, readers read the branch, and a landing commit holds code only, so a landing no longer resets records
+
+- **Status:** Accepted and built (job 7 and step 7b of `docs/design/records-history.md`, now finished); expected to
+  bring carried-state interventions to 0 a week. Follows D111 and the cutover it describes; no earlier entry is edited.
+  Files: `crates/athena-git/src/records_branch.rs`, `crates/athena-core/src/commits.rs`, `store.rs`,
+  `run/close.rs`, `run/mod.rs`, `manage.rs`, `gh/landing.rs`, `pr_check.rs`, the reader files that call
+  `Records::current`, `crates/athena-gate/src/records.rs`, `invariant.rs`, `crates/athena-data/src/records.rs`,
+  `docs/design/records-history.md`, `docs/records.md`, `docs/system-facts.md` and `CHANGELOG.md`.
+- **Case:** Job records were committed on the same branch as code. Each landing rebuilt that branch onto main and
+  the person running Athena merged the records back by hand: 35 times in the week to 21 December, each logged as a
+  carried-state intervention. A merge left half-done by one such reset made a push fail. The move to a branch of
+  their own was designed in November (D111), paused for speed, and five more designs followed without being built.
+  The first filing of this request was closed as deemed impossible before any work ran: three readings were refused
+  by the same reading rule and the queue counted them as impossible.
+- **Root cause:** The records writer (`Committer::commit_records_in`) committed records on the work branch even after
+  the cutover had made `athena/records` the home of every other record, so each landing still had records to carry.
+  The fix is at that seam, not an automation of the hand merge after each reset.
+- **Decision:** (1) After C0 (`[history] cutover_job` in the head's `athena.toml`, and a local `athena/records`),
+  `commit_records_in` / `commit_records_held` write to the branch through the existing `RecordsWriter`, with a new
+  `append_computed`: the files are computed from the tip on every attempt, the gate judges them first (on a commit
+  made only for the check, whose tree is the work head plus the branch's records), a lost push is recomputed and
+  retried up to the existing attempt bound, and a local branch left ahead or behind the remote is reset to it first.
+  The first write also copies every `records/` file the work branch holds and the branch lacks (a differing path is
+  refused and nothing is written). `RecordsWorktree::ensure_at` keeps the records worktree at the tip: it is built
+  beside the final path and moved into place, so a half-made copy is never read. (2) Readers: `Records::current`
+  (tip plus work-branch leftovers) replaces `Records::load` at every reader of the current state, and
+  `store::current_record_set` replaces `RecordSet::load` in `check_working`, `check_history` and the steward
+  workspace. `Records::load` and `RecordSet::load` keep their meaning for the checks that judge one named commit's
+  tree (`history.rs`, `reconcile.rs`). A source scan test (`records_seam_no_reader_still_loads_the_work_tree_by_hand`)
+  fails on a reader that still loads the tree. Readers that need a directory call
+  `Athena::fresh_records_worktree` first (status, hestia, `land`, introspection, proposals, `score-jev`).
+  (3) Landing order after C0: the closing records, then a code-only commit gated by them, then `advance`, then the
+  score and outcome together on the branch, so a refused or interrupted landing never leaves a `landed` outcome
+  without its code. Every exit writes through the same seam: landed, stale, failed (the gate refused), blocked (local
+  edits, or the branch moved three times, which the old flow ended with an error). The retry of a blocked landing
+  builds the code commit, advances, then writes `outcome-landed.json`. (4) The gate (`invariant.rs`): a code-only
+  commit after C0 is a job landing when exactly one job on the branch has a passing verification of its content and
+  passes every landing proof (reading before work, verifier ran and reconciles, the job's models), with no outcome,
+  `blocked`, or `landed`; it is a declared intervention when an intervention record names its tree as
+  `staged_tree`. No message is read. Two eligible jobs give `AmbiguousJobs`; no branch gives `RecordsBranchMissing`.
+  A records-only commit that adds a landed outcome is accepted when the head already holds the content the job
+  verified. (5) `Intervention.staged_tree` (optional, absent in old records) is the tree `git write-tree` gives for
+  the index before the record is written; `intervene` bails when the hand commit's tree differs. (6) `athena land`
+  finds the landed commit by content (`landed_commit_by_content`), walking from the point `head` shares with the
+  job's base, so no commit is skipped however busy the branch was. (7) The dispatch commit's base is the work head
+  (no records commit exists on the work branch), so the producer's snapshot still has code.
+- **Files outside the brief's list, with reasons (criterion 7 allows a recorded reason):**
+  `crates/athena-gate/src/invariant.rs` is the one place that decides whether a commit lands a job; the in-process
+  gate, hooks, `athena check --history` and `land::classify_commit` all call it, so a code-only landing can be
+  recognised nowhere else. `crates/athena-data/src/records.rs` holds the new optional `Intervention.staged_tree`
+  (the struct refuses unknown fields, so old files still parse because the field defaults).
+  `crates/athena-core/src/run/pin.rs` (the one-time re-read after a misread loads the job's records, which are
+  on the branch) and `crates/athena-core/src/labeled.rs` (`score-jev` reads the worktree) changed only to read the
+  current records. `crates/athena-core/tests/context_compression.rs`, `crates/athena-cli/src/display.rs` and
+  `crates/athena-gate/src/landing_tests.rs` gained `staged_tree: None` in struct literals and nothing else.
+  `crates/athena-core/src/run/tests.rs` and `crates/athena-core/src/gh/tests.rs` are the test modules of the listed
+  `run/mod.rs` and `gh/landing.rs`; they hold the records-mode misread re-read test and the content-lookup tests.
+- **Limits:** (a) A job interrupted after its records are written and before the landing is advanced stays
+  dispatched, and there is no resume path that writes its missing outcome. Its retry ("try again on <job>") is a
+  second job with the same content; the gate treats the retried job as superseded by it (`retry_target` in
+  `invariant.rs`, the same form as `retry_reference` and held equal by
+  `the_gates_retry_target_agrees_with_retry_reference`), so the retry's landing is attributed to the retry. Two
+  jobs with the same content and no retry link give `AmbiguousJobs`, and `athena close` on one settles it. This
+  rule has no end-to-end test: only the parser is tested. (b) The gate reads the newest three month directories of `records/jobs` and
+  `records/interventions` on the branch; a job verified earlier is refused, with the cause named. (c) The CI job
+  `pr-head` fetches no `athena/records`, so it reports `RecordsBranchMissing` for a code-only commit; the workflow is
+  out of scope, and the follow-up proposal is to fetch the branch in that job. (d) Each record write now pushes to
+  `origin`, so a write fails when the remote is unreachable; the remote is the source of truth and a local-only
+  write would be reset by the next one. (e) `xtask walltime` still defaults its root to the repository; point
+  `--root` at `<state>/records-worktree`. (f) The tests run on a local bare remote; no real records branch was reached.
+- **Alternatives:** Automating the hand merge after each reset: rejected, it keeps the records on the branch that is
+  reset. Making `Records::load` itself read the tip: rejected, the gate's judges of a named commit need the tree.
+  Always reading through the worktree: rejected, a landing already holding the repository lock would have to refresh
+  it. A message line `Intervention: <id>` to bind a hand commit: rejected, messages are never read for attribution
+  (`invariant.rs`). Writing the landed outcome before the code commit: rejected, a refusal at `advance` would leave a
+  `landed` outcome with no code and records are append-only. A newest-job-wins rule for two jobs with equal content:
+  rejected as a heuristic. Splitting this into two jobs: rejected, writing without the readers moved would hide new
+  records from every role.
+- **Reversal cost:** Restore `commit_records_held`'s work-branch loop and the combined landing commit, point the
+  readers back at `Records::load`, and copy the branch's `records/` files back to main as one commit. Records written
+  since live only on the branch until then (D111, section 11).
+- **Provenance:** Sri on 21 December: "build all five", read as: build the records move in full now, not another
+  design. Sri on 18 December: "keep at it. No arbitrary job failures. If something fails, keep at it till it works,
+  or is deemed impossible." The design followed is `docs/design/records-history.md` (job 7 and step 7b). Records
+  read: the December count of carried-state interventions given in the request. Ran: `cargo test -p athena-git`,
+  `cargo test -p athena-gate`, `cargo test -p athena-core`, `cargo test -p athena-cli --test cutover_fixture`,
+  `--test lifecycle`, `--test drain` and `--test trailer_stop`.
+- **Outcome check:** The records measure is the count of intervention records of category `carried-state`
+  (`InterventionCategory::CarriedState`) dated after this job lands, read from real records on `athena/records`.
+  Expected range: 0 per week, against the baseline of 35 in the week to 21 December that the request reports (an
+  independent source: the request, not this job's tests). This is checked by a later review of real records, not by
+  the fixture tests, which show only that no record is on the work branch and that every record is at the tip of the
+  branch; no loop code computes the measure yet.
