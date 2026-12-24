@@ -7462,3 +7462,69 @@ should replace those estimates with its figures.
   `cargo test -p athena-core --lib revision`, `cargo test -p athena-core --test model_roster`,
   `cargo test -p athena-cli --test budgets`. Not run: the model `claude-fable-5-2`. Not measured: misread rejections
   or revised readings on real records, and the reader's cost on the new model.
+
+## D225 · A reading made again keeps its approval when its capability, class of work and acceptance criteria are the same; the guessed file list is ignored, and a difference is named when the re-read is held
+
+- **Status:** Accepted and built; refuses more in one case (a re-read whose criterion changed but whose file list did
+  not, which the base code accepted) and fewer in another (a re-read whose file list changed alone, which the base
+  code held). Amends D202 in prose only: its sentence "a flag caller whose new reading has the same scope goes on"
+  stands, and what counts as the same scope changes here. Files: `crates/athena-core/src/reading.rs`,
+  `crates/athena-core/src/run/mod.rs`, `crates/athena-core/src/run/pin.rs`, `crates/athena-core/src/steward.rs`,
+  `crates/athena-cli/src/drain.rs`, `crates/athena-context/src/briefs/reader.rs`, `docs/design/job-planning.md` and
+  `CHANGELOG.md`.
+- **Case:** Introspection 20261223-181918-z517 and intervention 20261223-181910-xh9v. After a landing changed
+  `athena.toml`, two approved urgent requests (20261221-162257-84y5 and 20261221-162303-2f9c) were read again. The
+  goal and the criteria were the same and only the guessed file list differed, and the drain passed both over until
+  a person ran `athena go`. The person who asked had already said to build them. Every landing that changes a setting
+  bearing on a reading (D38) could do the same to each request still waiting. Neither job is redone here.
+- **Root cause:** `same_scope` in `crates/athena-core/src/reading.rs` compared the deliverables (path and action)
+  and never the criteria. The file list is the reader's guess and varies between two faithful readings of one
+  request, so a faithful re-read looked like a change and was held, while an unfaithful re-read that kept the same
+  files went on. This settles the introspection's open question: the rule is the comparison, not a blanket hold of
+  every re-read.
+- **Decision:** (1) `scope_differences(old, new)` returns what differs among three things: the capability (a decline
+  has none, so it never matches), the class of work and the acceptance criteria. Criteria compare as a list of kind
+  and text, with runs of whitespace collapsed, in any order. Deliverables, title, summary, probabilities and
+  forecasts are ignored. `same_scope` is true when the list is empty. (2) A criterion that starts with
+  `LIMIT_CRITERION_PREFIX` is left out of both sides: code health writes it and replaces it on every reading of a
+  structural pass (`apply_fresh_criteria`), so a moved number is no change of scope, whether the re-read came from a
+  measure, a configuration change or both. (3) `dispatch` and `steward::reread_changed_scope` use the full
+  comparison, so the config-change path and the list of what the drain works agree. When a flag caller holds a
+  re-read, `dispatch` prints which of "capability", "class of work" and "criteria" differed, and the drain's reason
+  for the held item (outcome `needs accepting`) says "differs in: ..." from the same function over the job's last
+  two stored readings. (4) `read_again_after_misread` compares capability and class of work only, not criteria:
+  the reader was told it misread, and the retry reads with no earlier readings, so its criteria and file list are
+  expected to change. The plan critic still judges the new job and a job is read again once only, so this path holds
+  fewer re-reads than before, never more, and it is a deliberate change from D202's "same scope". (5) The reader
+  brief's "Earlier readings" section asks the reader to keep the criteria of the latest earlier reading word for
+  word unless the request, a reply or the rules and settings now in force call for a change.
+  Exits of `dispatch`'s re-read branch: same scope and flag caller, the new reading is accepted and the job runs
+  (`accepted_reading` is the new number); a flag caller with a difference, `GoResult::Reread`, the job stays proposed
+  and the drain lists it as `needs accepting`; a user caller, `GoResult::Reread` as before; a reader error, no new
+  reading and the old reason; the drain killed after the re-read commit, the next drain applies the new rule to the
+  two stored readings and runs a same-scope one.
+- **Limits:** The reuse instruction is prose, and the model may not follow it; the comparison is the mechanism that
+  holds a reading that drifted. A reader that rewords a criterion, or changes punctuation or case, is held and a
+  person runs `athena go`: a false hold is safe, a false acceptance is not. How often a reader keeps its criteria
+  word for word is not measured. A reader-written criterion that starts with the limit prefix is ignored by the
+  comparison, as `apply_fresh_criteria` already treats it as code health's. The test fixtures whose later reading
+  differed only in its file list now differ in a criterion (`steward.rs`, `tests/drain.rs`) or in the class of work
+  (`run/tests.rs`), with the same assertions; those tests guard the hold path, which still exists. No interactive
+  `athena go`, reader error or decline carries an approval over. Which settings invalidate a reading (D38) is
+  unchanged.
+- **Alternatives:** A new record or job field for the carried approval: rejected, the accepted reading number
+  already follows the acceptance and a record needs an allow-list entry. Comparing capability and class only
+  everywhere: rejected, a changed criterion must be held. Comparing the deliverable paths but not their actions:
+  rejected, the path is the guess. A fuzzy or model-based comparison of criteria: rejected, a gate that varies
+  between runs. Editing the reader prompt: rejected, it has 13 tokens of headroom and prompts are outside this job.
+  Comparing criteria in the misread path as well: rejected, it would hold nearly every corrected misread.
+- **Reversal cost:** Restore the deliverable comparison in `same_scope`, the single-argument `dispatch` check, the
+  drain reason and the brief paragraph, and drop this entry. Expected share of past accepted readings newly refused
+  by the reading rules: 0%, the rule compares two stored readings and refuses none.
+- **Provenance:** Introspection 20261223-181918-z517 (prevention: carry the approval over when the goal, criteria and
+  deliverables match, hold and say what changed otherwise) and intervention 20261223-181910-xh9v; proposal
+  20261224-010045-rarm. Read: `reading.rs`, `run/mod.rs`, `run/pin.rs`, `steward.rs`, `drain.rs`,
+  `tests/drain.rs`, `briefs/reader.rs`, `code_health.rs` and `docs/decisions.md` (D38, D202). Ran:
+  `cargo test -p athena-cli --test drain`, `cargo test -p athena-core --lib` on the changed tests and
+  `cargo test -p athena-context --lib reader_brief`. Not measured: how often the reader keeps its criteria on a real
+  re-read.

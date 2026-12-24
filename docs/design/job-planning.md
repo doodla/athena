@@ -122,7 +122,10 @@ be dispatched a second time. The reread is therefore a retry job ("try again on"
 after the first job's closing commit and hooks, in `go_with_stages`: it goes through the ordinary reader path and
 refusal checks, and the critic's explanation reaches the reader through the retry brief's earlier-attempt section.
 A flag caller whose new reading has the same scope plans and runs the new job; any other case, and a reading that
-the refusal checks refuse twice, is handed back as `GoResult::Reread`. The limit of one reread is read from the
+the refusal checks refuse twice, is handed back as `GoResult::Reread`. "The same scope" is the same capability, class
+of work and acceptance criteria (D225): the guessed deliverable list is ignored, and a limit criterion that code health
+writes is left out. This path compares the capability and class of work only, because the reader was told it
+misread and its criteria are expected to change. The limit of one reread is read from the
 retry chain (a job whose chain holds a job stopped as a misread is not read again), and a second misread stops with
 the text "The reading was already re-read once". In the drain, the run names the job it ended on, so that job is
 landed or retried; a handed-back reread is a proposed job that the drain's work list runs on its next pass, as it
