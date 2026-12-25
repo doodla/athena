@@ -367,3 +367,12 @@ Athena's decision log, not here. Newest last.
   information so I can just read that? I don't know what step back or fixes 5... mean". The status page now opens
   on a "For you" tab: every message and decision for Sri is a dated, self-contained note there, newest first,
   with each option explained in full (no letters, numbers or shorthand from elsewhere). Chat repeats it the same way.
+
+## OP-27. Simplify until things are moving (2026-12-24)
+
+- Sri: "Keep the Sutton's bitter lesson in mind. You're here to simplify till things are moving along properly".
+  In practice: before a job runs, cut its reading to the core the request needs; prefer giving agents the facts
+  over adding a check, gate, marker or report; measure by hand from the records when that saves machinery; and do
+  not pass on proposals whose fix is one more rule.
+- Sri, the same day: "Giving the planner/reviewer access seems worth it" and "Also lift the cost stop" (on moving
+  job records off the code branch).
