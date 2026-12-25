@@ -11574,6 +11574,8 @@ echo '--> src/x.rs:120:9' >&2"#
         verifier_prompt: String,
         revert_left: bool,
         head_readme: String,
+        /// The job's own directory (removed when the job closes).
+        job_dir: std::path::PathBuf,
     }
 
     /// Runs a planned job over `repo` with `plan`. When `runs` is set, a mapper makes every demonstration
@@ -11585,11 +11587,32 @@ echo '--> src/x.rs:120:9' >&2"#
         runs: Option<&str>,
         also_edit: Option<(&str, &str)>,
     ) -> DemoJob {
+        run_demonstration_job_watching(repo, plan, runs, also_edit, None)
+    }
+
+    /// What a verifier hook gets: the verifier's own invocation, at the moment its turn starts.
+    type VerifierHook = std::sync::Arc<dyn Fn(&AgentInvocation) + Send + Sync>;
+
+    /// [`run_demonstration_job`], and `on_verifier` is called when the verifier's turn starts, in the job's
+    /// own directory and with the verifier's snapshot and environment (the job's directory is removed when
+    /// the job closes, so what the verifier's side builds can only be observed from here).
+    fn run_demonstration_job_watching(
+        repo: &tempfile::TempDir,
+        plan: serde_json::Value,
+        runs: Option<&str>,
+        also_edit: Option<(&str, &str)>,
+        on_verifier: Option<VerifierHook>,
+    ) -> DemoJob {
         let state = tempfile::tempdir().unwrap();
         let calls = Calls::default();
         let inner = planning_script(vec![plan], vec![accepting_critique()], calls.clone());
         let extra = also_edit.map(|(p, t)| (p.to_string(), t.to_string()));
         let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            if spec.role == Role::Verifier
+                && let Some(hook) = &on_verifier
+            {
+                hook(spec);
+            }
             let mut turn = inner(spec);
             if spec.role == Role::Producer
                 && let Some((path, text)) = &extra
@@ -11613,7 +11636,8 @@ echo '--> src/x.rs:120:9' >&2"#
             }))
         });
         let (id, finished) = finished_job(&athena);
-        let revert_left = athena.state.job_dir(&id).join("revert").exists();
+        let job_dir = athena.state.job_dir(&id);
+        let revert_left = job_dir.join("revert").exists();
         let calls = calls.lock().unwrap().clone();
         let verifier_prompt = prompts_of(&calls, Role::Verifier)[0].to_string();
         let head_readme = String::from_utf8(
@@ -11628,6 +11652,7 @@ echo '--> src/x.rs:120:9' >&2"#
             verifier_prompt,
             revert_left,
             head_readme,
+            job_dir,
         }
     }
 
@@ -11764,6 +11789,249 @@ echo '--> src/x.rs:120:9' >&2"#
         );
         assert!(!job.verifier_prompt.contains("fails-without-"));
         assert!(!job.revert_left);
+    }
+
+    /// What the verifier's side saw when its turn started, and what its own build then did.
+    #[derive(Default)]
+    struct VerifierSaw {
+        main_rs: String,
+        target_dir: String,
+        marker_kept: bool,
+        revert_dir_left: bool,
+        alpha_paths: Vec<String>,
+        source_not_newer: Option<bool>,
+        build_status: Option<i32>,
+        build_stdout: String,
+        build_stderr: String,
+    }
+
+    /// Every path under `root` (relative to it) whose name contains `needle`, at any depth.
+    fn paths_containing(root: &std::path::Path, needle: &str) -> Vec<String> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            needle: &str,
+            out: &mut Vec<String>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap().display().to_string();
+                if rel.contains(needle) {
+                    out.push(rel);
+                }
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    walk(root, &path, needle, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, needle, &mut out);
+        out.sort();
+        out
+    }
+
+    const ALPHA_BASE: &str = "fn main() {\n    println!(\"base\");\n}\n";
+    const ALPHA_CANDIDATE: &str = "fn main() {\n    println!(\"candidate\");\n}\n";
+
+    /// The environment of the two real cargo commands in the test below, and what could make the verifier's
+    /// build reuse the reverted build's output.
+    ///
+    /// Settings that would do it if they came in from the process that runs the tests (the outer
+    /// `cargo test`, or a CI shard): `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` (one directory for both
+    /// builds), other `CARGO_BUILD_*` and `CARGO_PROFILE_*` settings, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`,
+    /// `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_RUSTC_WRAPPER` (a cache that serves one
+    /// build's output to the other), `CARGO_INCREMENTAL`, and `RUSTUP_TOOLCHAIN` (a toolchain other than the
+    /// repository's). The test rules them out by never passing them on: the demonstration's cargo is started
+    /// by production code (`run_check`), which clears the environment and sets only the job's own map, and the
+    /// verifier's cargo here is started with `env_clear()` and the verifier's own map (`spec.env`). The
+    /// repository's `rust-toolchain.toml` is committed in the fixture, so the toolchain is the repository's, not
+    /// a machine default, and `Cargo.lock` is committed and used with `--locked --offline`, because the
+    /// verifier's snapshot is write-protected and a lock file cargo wanted to write would be refused.
+    /// A `.cargo/config.toml` in a parent directory, or under `HOME` or `CARGO_HOME`, is not cleared by that,
+    /// which is why the assertions look at the files cargo wrote (where the reverted build's output went, and
+    /// that nothing of it is in the verifier's directory) and not only at the variables.
+    #[test]
+    fn the_verifier_builds_the_candidate_after_a_fails_without_run_built_the_reverted_copy() {
+        let repo = repo_with_planning(3);
+        commit_file(
+            &repo,
+            "Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        commit_file(
+            &repo,
+            "Cargo.lock",
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 3\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        );
+        commit_file(&repo, "rust-toolchain.toml", PINNED_TOOLCHAIN);
+        commit_file(&repo, "src/main.rs", ALPHA_BASE);
+        let mut plan = demonstration_plan("cargo test --locked alpha");
+        plan["files"].as_array_mut().unwrap().push(
+            json!({ "path": "src/main.rs", "action": "modify", "purpose": "Print the candidate." }),
+        );
+        let obs = tempfile::tempdir().unwrap();
+        let o = obs.path().display().to_string();
+        // The demonstration: put a stand-in third-party file in the verifier's directory, build the reverted
+        // copy with real cargo, and write down where it built and what it printed.
+        let script = format!(
+            "set -e; verify=\"$(dirname \"$CARGO_TARGET_DIR\")/verify\"; \
+             mkdir -p \"$verify/debug/deps\"; echo stand-in > \"$verify/debug/deps/libserde-0123abcd.rlib\"; \
+             cargo build --locked --offline --quiet; \
+             echo \"$CARGO_TARGET_DIR\" > '{o}/demo-target-dir'; \
+             ls -1 \"$CARGO_TARGET_DIR/debug/deps\" > '{o}/revert-listing'; \
+             \"$CARGO_TARGET_DIR/debug/alpha\" > '{o}/revert-run'; \
+             echo 'test result: ok. 1 passed; 0 failed'"
+        );
+        let saw = std::sync::Arc::new(Mutex::new(VerifierSaw::default()));
+        let hook: VerifierHook = {
+            let saw = saw.clone();
+            let revert_run = obs.path().join("revert-run");
+            std::sync::Arc::new(move |spec: &AgentInvocation| {
+                let target = std::path::PathBuf::from(spec.env.get("CARGO_TARGET_DIR").unwrap());
+                let mut s = VerifierSaw {
+                    main_rs: std::fs::read_to_string(spec.workdir.join("src/main.rs"))
+                        .unwrap_or_default(),
+                    target_dir: target.display().to_string(),
+                    marker_kept: target.join("debug/deps/libserde-0123abcd.rlib").exists(),
+                    revert_dir_left: target.parent().unwrap().join("revert").exists(),
+                    alpha_paths: paths_containing(&target, "alpha"),
+                    ..VerifierSaw::default()
+                };
+                let modified =
+                    |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified());
+                s.source_not_newer = match (
+                    modified(&spec.workdir.join("src/main.rs")),
+                    modified(&revert_run),
+                ) {
+                    (Ok(source), Ok(built)) => Some(source <= built),
+                    _ => None,
+                };
+                let out = std::process::Command::new("cargo")
+                    .args(["run", "--locked", "--offline", "--quiet"])
+                    .current_dir(&spec.workdir)
+                    .env_clear()
+                    .envs(&spec.env)
+                    .output()
+                    .unwrap();
+                s.build_status = out.status.code();
+                s.build_stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                s.build_stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                *saw.lock().unwrap() = s;
+            })
+        };
+        let job = run_demonstration_job_watching(
+            &repo,
+            plan,
+            Some(&script),
+            Some(("src/main.rs", ALPHA_CANDIDATE)),
+            Some(hook),
+        );
+        assert_eq!(
+            job.finished.state,
+            OutcomeState::Landed,
+            "{}",
+            job.finished.reason
+        );
+        let saw = saw.lock().unwrap();
+        let read = |name: &str| std::fs::read_to_string(obs.path().join(name)).unwrap_or_default();
+        let prompt = &job.verifier_prompt;
+        // The set-up: the verifier's snapshot holds the candidate, and the reverted copy really built and ran
+        // the base in a directory of its own.
+        assert_eq!(
+            saw.main_rs, ALPHA_CANDIDATE,
+            "the verifier's snapshot does not hold the candidate's source"
+        );
+        assert_eq!(
+            read("revert-run").trim(),
+            "base",
+            "the demonstration did not run the reverted copy: {prompt}"
+        );
+        assert!(
+            read("revert-listing")
+                .lines()
+                .any(|l| l.starts_with("alpha-")),
+            "the reverted build wrote no alpha output where its CARGO_TARGET_DIR points: {}",
+            read("revert-listing")
+        );
+        assert_eq!(
+            read("demo-target-dir").trim(),
+            job.job_dir.join("target/revert").display().to_string(),
+            "the reverted build did not run in a directory of its own"
+        );
+        assert_eq!(
+            saw.target_dir,
+            job.job_dir.join("target/verify").display().to_string(),
+            "the verifier's build directory changed"
+        );
+        // Nothing of the verifier's directory was deleted, and the reverted build left nothing in it.
+        assert!(
+            saw.marker_kept,
+            "the verifier's build directory was emptied; the fails-without run must not force a rebuild"
+        );
+        assert!(
+            saw.alpha_paths.is_empty(),
+            "the reverted build left output in the verifier's directory: {:?}",
+            saw.alpha_paths
+        );
+        assert!(
+            !saw.revert_dir_left,
+            "the reverted build's directory is still there when the verifier starts"
+        );
+        // The hazard is real in this run: the candidate's source is not newer than the reverted output.
+        assert_eq!(
+            saw.source_not_newer,
+            Some(true),
+            "the candidate's source is newer than the reverted build, so this run could not show reuse"
+        );
+        // The outcome: the verifier's build compiles and runs the candidate.
+        assert_eq!(
+            saw.build_status,
+            Some(0),
+            "the verifier's build failed: {}",
+            saw.build_stderr
+        );
+        assert_eq!(
+            saw.build_stdout.trim(),
+            "candidate",
+            "the verifier's build ran the reverted copy: {}",
+            saw.build_stderr
+        );
+    }
+
+    #[test]
+    fn the_fails_without_run_redirects_every_build_directory_variable_it_holds() {
+        use crate::run::checks::revert_build_dirs;
+        let job_dir = std::path::Path::new("/jobs/j1");
+        let own = "/jobs/j1/target/revert".to_string();
+        let verify = "/jobs/j1/target/verify".to_string();
+        let held = |keys: &[&str]| -> BTreeMap<String, String> {
+            let mut env: BTreeMap<String, String> = keys
+                .iter()
+                .map(|k| (k.to_string(), verify.clone()))
+                .collect();
+            env.insert("HOME".into(), "/h".into());
+            env
+        };
+        for keys in [
+            vec!["CARGO_TARGET_DIR"],
+            vec!["CARGO_BUILD_TARGET_DIR"],
+            vec!["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"],
+        ] {
+            let mut env = held(&keys);
+            revert_build_dirs(&mut env, job_dir).unwrap();
+            for key in &keys {
+                assert_eq!(env[*key], own, "{key} still names the verifier's directory");
+            }
+            assert_eq!(env.len(), keys.len() + 1, "{env:?}");
+            assert_eq!(env["HOME"], "/h");
+        }
+        // No build directory variable: none is added, and nothing is refused.
+        let mut none = held(&[]);
+        revert_build_dirs(&mut none, job_dir).unwrap();
+        assert_eq!(none, held(&[]));
     }
 
     // -----------------------------------------------------------------------------------------------------

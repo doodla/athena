@@ -623,6 +623,26 @@ fn scratch_target(root: &std::path::Path, relative: &str) -> Result<PathBuf> {
     Ok(at)
 }
 
+/// The directory under `<job_dir>/target` where the fails-without runs build, apart from `verify`.
+const REVERT_BUILD_DIR: &str = "revert";
+
+/// Points every build-directory variable `env` holds (`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`) at
+/// `<job_dir>/target/revert`, so the reverted copy never builds where the verifier does (see
+/// [`Athena::demonstration_runs`]). A variable `env` does not hold is not added. The result is checked
+/// against the job-directory rule (D46) again.
+pub(super) fn revert_build_dirs(
+    env: &mut std::collections::BTreeMap<String, String>,
+    job_dir: &std::path::Path,
+) -> Result<(), String> {
+    let own = job_dir.join("target").join(REVERT_BUILD_DIR);
+    for key in athena_agent::env::BUILD_DIR_VARS {
+        if let Some(value) = env.get_mut(key) {
+            *value = own.display().to_string();
+        }
+    }
+    athena_agent::env::check_build_dirs(env, job_dir)
+}
+
 /// Whether the demonstrations run in this build. A production build always runs them. A test build, or one
 /// with the `test-support` feature (the integration tests run planned jobs with fake agents), runs them only
 /// when a test installed [`demo_seam`], so no test starts a real `cargo test` by accident.
@@ -954,6 +974,9 @@ impl Athena {
             return (Vec::new(), Vec::new());
         }
         let dir = job_dir.join("revert");
+        // The reverted build's own directory (see `demonstration_runs`); a killed run may have left it.
+        let build = job_dir.join("target").join(REVERT_BUILD_DIR);
+        let _ = crate::pin::remove_tree(&build);
         let outcome = self.demonstration_runs(
             ctx,
             job_dir,
@@ -963,6 +986,7 @@ impl Athena {
             capability_env,
         );
         let _ = crate::pin::remove_tree(&dir);
+        let _ = crate::pin::remove_tree(&build);
         match outcome {
             Ok(records) => records,
             Err(e) => (
@@ -980,6 +1004,16 @@ impl Athena {
         }
     }
 
+    /// Runs each demonstration command in the scratch copy `dir` and returns the views and stored runs.
+    ///
+    /// The reverted build must not share fresh output with the verifier's build. The verifier's snapshot
+    /// is made before this run, so its sources are older than anything the reverted build writes. A build
+    /// in the verifier's directory (`target/verify`) could then take the reverted crates' output as current
+    /// and run the base code in place of the candidate's. So the reverted copy builds in
+    /// `<job_dir>/target/revert` (`revert_build_dirs`), which is removed after the run, and nothing is
+    /// cleaned from `target/verify`: its third-party output stays warm. This does not depend on cargo's
+    /// freshness rule, on file times, or on the environment the process inherited: the command starts from
+    /// the explicit environment built here.
     fn demonstration_runs(
         &self,
         ctx: &RunContext<'_>,
@@ -1042,7 +1076,7 @@ impl Athena {
                 _ => {}
             }
         }
-        let env = athena_agent::env::build(
+        let mut env = athena_agent::env::build(
             &EnvSpec {
                 agents: &jc.config.agents,
                 job: ctx.id().as_str(),
@@ -1054,6 +1088,7 @@ impl Athena {
             |key| std::env::var(key).ok(),
         )
         .map_err(anyhow::Error::msg)?;
+        revert_build_dirs(&mut env, job_dir).map_err(anyhow::Error::msg)?;
         let registry = self.state.registry();
         let timeout = std::time::Duration::from_secs(jc.config.budget.check_timeout_s);
         let mut ran = to_run.into_iter();
