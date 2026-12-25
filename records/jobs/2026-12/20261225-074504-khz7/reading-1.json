@@ -1,0 +1,213 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261225-074504-khz7",
+  "n": 1,
+  "at": "2026-12-25T08:53:11.734685087Z",
+  "invocation_seq": 1,
+  "base_commit": "0b7cd987f36639327afa434198124a79519ef4d1",
+  "config_sha256": "7af9f477038ea675081ed7d9f9b69cea4da484d5da7e5bf4ebf3c42eb81172a0",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Reuse a passing result when the base's code under test is unchanged",
+  "summary": "Change how a job's baseline decides between reuse and a local run: it should ask one thing, whether the base's governed content (its fingerprint) equals content a recorded passing run tested, not whether the base commit is shaped like 'the landing of one job'. Bookkeeping on top of a landing (records commits, a merge of the records branch, the operator's custody file) must then no longer force the roughly 27-minute local run seen in job 20261225-024424-jq4k. Audience: Sri, who judges it by the 'ci baseline' line and baseline time of later jobs; the goal is less wasted run time, by simplifying the decision and not by adding a case.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "The decision itself is changed (content, not commit shape), not one more exception for the custody file or the records merge."
+    },
+    {
+      "id": "small",
+      "how": "One focused change to the baseline reuse decision; simplification is preferred over a new case, as the request asks."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check a job on the traced commit shape reusing the baseline, and local runs still happening when content differs."
+    },
+    {
+      "id": "outcome-check",
+      "how": "The first criterion is the outcome Sri sees: reuse on bookkeeping-only bases; a records measure states how many of the 37 local runs would go away."
+    },
+    {
+      "id": "tested",
+      "how": "New and kept tests in crates/athena-core/src/run/tests.rs; fmt, clippy and test pass."
+    },
+    {
+      "id": "designed",
+      "how": "Alternatives and the choice are written in a new appended decision."
+    },
+    {
+      "id": "evidence",
+      "how": "The request's figures are labeled as the request's; the measure in the decision names its method or is labeled an estimate."
+    },
+    {
+      "id": "mechanism",
+      "how": "The safety rule (no reuse for other content, red runs, workflow edits) stays enforced in code and tests."
+    },
+    {
+      "id": "lazy-requests",
+      "how": "The cause was traced in checks.rs (`content_commit` and `landed_job`) before asking anything."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/run/checks.rs (entry point `take_baseline` at about line 904 calls `reused_baseline`, line 1155; order: GitHub origin check, route covers fmt/clippy/test, the base's own fingerprint, `content_commit` steps over at most 20 single-parent commits that touch only records/, then `landed_job` requires one parent and exactly one added verification.json, which is where 'the base is not the landing of one job' comes from at line 1196; then the default-branch tip is tried by fingerprint; `green_run` reads CI and never runs a check), crates/athena-git/src/attrs.rs (`fingerprint`, line 139: SHA-256 over governed paths, so records/ and owner-declared paths are ignored) and crates/athena-core/src/run/tests.rs (the local-run case table near line 10962, case 'a landing of two jobs'). `content_commit` stops at any commit that touches a file outside records/ or has two parents, which matches the traced case: a custody commit and a merge. The property is measured directly by the baseline record (`reused_from`, checks marked reused) and the 'ci         baseline' output line. No record file or record type is added unless the planner needs one; if one is, it must pass `check_record_file` and the `AnyRecord` round-trip tests in crates/athena-data/src/records.rs.",
+    "Existing code: crates/athena-core/src/run/checks.rs (`reused_baseline`, `content_commit`, `landed_job`, `green_run`), crates/athena-git/src/attrs.rs (`fingerprint`) and docs/design/ci-routing.md already hold the mechanism; the job changes how they decide and creates none of them.",
+    "Field meaning: the decision reuses `verified_fingerprint` of the verification record (crates/athena-data/src/records.rs:990), documented at crates/athena-core/src/run/checks.rs:586 as 'The fingerprint of that candidate's governed content, as verified.' It fits because equal fingerprints mean byte-identical governed content (crates/athena-git/src/attrs.rs:138), which is what 'the code under test has not changed' means here. No config key is reused.",
+    "Environment: the job runs on the operator's machine with a GitHub origin. The baseline decision reads CI run results from GitHub (read only, through the existing CI source), reads local git history and the local `origin/<default>` ref, and may read job records (on the `athena/records` branch after the cutover); it writes only the job's own baseline record. Tests use the existing stand-in CI replies and temporary repositories; nothing reaches the network.",
+    "The custody file is not in the reader's copy and its path is not named in the repository (searched for 'custody' in file names and in .gitattributes, athena.toml, BRIEF.md). .gitattributes declares only /CLAUDE.md, /BRIEF.md and /LICENSE. Assumed: the planner checks, from the evidence snapshot, whether the two bases of jobs 20261224-213702-bqtv and 20261225-024424-jq4k have equal governed-content fingerprints. If they do, deciding by fingerprint alone settles the case. If the custody file counts as governed, it is made not to count through the existing path classes in .gitattributes, not by a new special case in code.",
+    "'Just tested' and 'a passing run' are read as: a finished green run of fmt, clippy and test (a CI run, as today) on content with the same fingerprint. Whether a passing local run recorded by an earlier job also counts is left to the planner; trusting it is allowed if it needs no new record type.",
+    "The figures in the request (37 of 60 baselines, about 27 minutes each, 16.6 hours, 31 minutes for jq4k) are the request's own; the reader could not read records and did not measure them.",
+    "Job 20261225-024424-jq4k (landed, verdict pass) is named only as the traced example of a slow baseline. Its two minor findings (uneven wording of contract rule 2; 3 tokens of verifier budget headroom) concern the agent contract and do not apply here; they are not fixed by this change. Of its candidate's files, CHANGELOG.md is a deliverable for this change's own entry; the other three are out of scope.",
+    "Job 20261224-213702-bqtv (rejected, verdict fail) is named only as the example of a base that did reuse a result. Its findings (the verifier building leftovers of the reverted copy, the CI-only test failure, the clean running with another environment, the D229 claim) concern the verifier's build folder and do not apply to the baseline decision; its rejected candidate is not rebuilt or fixed here. Of its candidate's files, CHANGELOG.md, crates/athena-core/src/run/checks.rs, crates/athena-core/src/run/tests.rs and docs/decisions.md are deliverables for this change's own content; crates/athena-core/src/slots.rs and docs/design/agent-and-build-slots.md are out of scope.",
+    "No refusal rule is added or tightened; expected 0% of newly refused readings."
+  ],
+  "question": "Is the custody file declared as an owner path (athena-exclude or athena-readonly) in .gitattributes? If it is governed content, the job will treat declaring it there as the fix for that file, since a fingerprint match cannot otherwise ignore it.",
+  "acceptance_criteria": [
+    {
+      "text": "Outcome for Sri: a test in crates/athena-core/src/run/tests.rs builds the traced shape of job 20261225-024424-jq4k (a landed job with a green CI run; then on top of it commits that change only records/, a commit that changes one bookkeeping file outside records/ that is not governed content, and a two-parent merge) and starts a job on that base. The baseline record has `reused_from` set, every check marked reused, no local baseline run happened, and the output has a `ci         baseline reused from` line and no `baseline runs locally` line. Checked by Athena's recorded `cargo test --locked` check passing on the candidate, or by `cargo test -p athena-core --lib ci_reuse`-style filter naming the new test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Safety kept: tests show the baseline still runs locally, with one `ci         baseline runs locally: <reason>` line, when the base's governed content differs from every content a passing run tested (a code file changed on top of the landing), when the matching run is red, unfinished or missing, and when the run's commit changed a file under .github/workflows/. Checked by the recorded `cargo test --locked` check passing; the existing cases in the table near crates/athena-core/src/run/tests.rs:10962 pass or are replaced by cases of the same meaning.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Simpler decision, not another case: in the diff of crates/athena-core/src/run/checks.rs the reuse decision no longer depends on the base commit's shape. The reason string 'the base is not the landing of one job' and the test that a commit has exactly one parent and adds exactly one verification.json are gone from the decision (`grep -c \"not the landing of one job\" crates/athena-core/src/run/checks.rs` prints 0), and `reused_baseline` with its helpers does not have more branches than before (read the diff: no new match arm that names records/, a merge or the custody file as a special case).",
+      "kind": "content"
+    },
+    {
+      "text": "Existing code is reused: the decision compares governed-content fingerprints with the existing `fingerprint` in crates/athena-git/src/attrs.rs and reads CI results through the existing `green_run` / `crate::routing::run_routed_with_record` path in crates/athena-core/src/run/checks.rs; no second fingerprint or CI lookup is written.",
+      "kind": "content"
+    },
+    {
+      "text": "Measured on real records: a new appended entry in docs/decisions.md, with a Provenance bullet, states for the jobs of 18 to 25 December 2026 how many of the baselines that ran locally the new decision would have reused, with the command or method that counted it. Expected range: 19 to 37 of the 37 the request counts (the 37 of 60 is the request's figure, an independent source; the lower bound 19 is an estimate). If the records cannot be reached by the role that writes the entry, the entry says so and labels the number an estimate.",
+      "kind": "content"
+    },
+    {
+      "text": "The new docs/decisions.md entry records the alternatives considered (at least: keep the commit-shape rule and add a case for bookkeeping commits; decide by fingerprint alone) and why the chosen one is simpler; no existing entry of docs/decisions.md is edited. CHANGELOG.md has an entry for this change.",
+      "kind": "content"
+    },
+    {
+      "text": "Governance: athena.toml, defaults.toml and files under .github/workflows/ are unchanged in `git diff --stat`. .gitattributes changes only if the planner shows with evidence that the custody file counts as governed content and declaring it there is the chosen fix; otherwise it is unchanged.",
+      "kind": "content"
+    },
+    {
+      "text": "Scope limit: `git diff --stat` shows changes only in the deliverables (CHANGELOG.md included); no prompt file, no new check, gate, setting or report is added.",
+      "kind": "content"
+    },
+    {
+      "text": "The recorded fmt, clippy and test checks (`cargo fmt --check`, `cargo clippy`, `cargo test --locked`) pass on the candidate.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.98
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "docs/design/ci-routing.md",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-git/src/attrs.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "docs/records.md",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": ".gitattributes",
+      "action": "modify",
+      "p": 0.12
+    }
+  ],
+  "out_of_scope": [
+    "athena.toml, defaults.toml and files under .github/workflows/: not changed; no setting is added.",
+    "Any new check, gate, role, setting, report, refusal or hold reason, and any prompt file (crates/athena-context/prompts/, crates/athena-cap-change/prompts/, crates/athena-cap-study/prompts/).",
+    "Making the local test run itself faster, warm build caches, or changing how the candidate's own checks are routed or reused.",
+    "Changing how or how often the operator commits the custody file, or how the records branch is merged back.",
+    "Files job 20261225-024424-jq4k's candidate changed that stay as landed and are not touched: crates/athena-context/prompts/contract.md, crates/athena-context/src/lib.rs, docs/system-facts.md. Its two minor findings are not addressed.",
+    "Files job 20261224-213702-bqtv's candidate changed that this change drops (that candidate was rejected and is not rebuilt): crates/athena-core/src/slots.rs, docs/design/agent-and-build-slots.md. Its verifier-build fix and findings are not addressed here.",
+    "Anything under records/, and edits to existing entries of docs/decisions.md."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.45,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 2.0,
+        "p50": 6.0,
+        "p90": 20.0
+      },
+      "wall_time_s": {
+        "p10": 2400.0,
+        "p50": 5400.0,
+        "p90": 10800.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6876190476190477,
+      "p_verification_passes": 0.6816208393632417,
+      "p_user_intervenes": 0.08958333333333333,
+      "cost_usd": {
+        "p10": 0.5684779573158363,
+        "p50": 1.7853538999999996,
+        "p90": 8.135021877722036
+      },
+      "wall_time_s": {
+        "p10": 644.1374972527432,
+        "p50": 2452.5779548815626,
+        "p90": 6028.685867974106
+      }
+    }
+  },
+  "departures": "A hard job in the run pipeline with a planner and critic, a stronger producer setting, a test file of over 11,000 lines and a full test check of about 27 minutes; the custody file's status is unknown to the reader, and the last pipeline change near this code (job 20261224-213702-bqtv) was rejected. So cost and time are above the reference and the pass chance is below it.",
+  "urgent_reason": "It cuts duplicated checks: 37 of 60 baselines from 18 to 25 December re-ran the full tests on already-tested code, about 16.6 hours (figures from the request).",
+  "hard_reason": "It changes the run pipeline's baseline step (when a job's base checks are reused and not run), where a wrong reuse silently hides a red base from verification.",
+  "producer_effort": "high"
+}
