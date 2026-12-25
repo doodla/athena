@@ -11767,6 +11767,215 @@ echo '--> src/x.rs:120:9' >&2"#
     }
 
     // -----------------------------------------------------------------------------------------------------
+    // What the fails-without run leaves in the verifier's build path
+
+    /// What the fake verifier found in its build path and what its own build printed.
+    #[derive(Default, Clone)]
+    struct VerifierBuild {
+        /// The file names in `debug/deps` and `debug/.fingerprint` of its `CARGO_TARGET_DIR` when it began.
+        before: Vec<String>,
+        /// What `debug/alpha` printed after `cargo build --offline` in its working directory.
+        printed: Option<String>,
+    }
+
+    /// Commits a workspace of one crate, `alpha`, that prints `base`, with its lock file (the verifier's
+    /// snapshot is locked read-only, so cargo cannot write one there).
+    fn commit_alpha_workspace(repo: &tempfile::TempDir) {
+        commit_file(
+            repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\"]\nresolver = \"2\"\n",
+        );
+        commit_file(
+            repo,
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        commit_file(
+            repo,
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        );
+        commit_file(
+            repo,
+            "alpha/src/main.rs",
+            "fn main() { println!(\"base\"); }\n",
+        );
+    }
+
+    /// Runs a job over the `alpha` workspace whose producer changes `alpha` to print `candidate`, whose one
+    /// demonstration runs `sh -c <demo_body>` in the reverted scratch copy, and whose fake verifier looks at
+    /// its build path and, when `build` is set, builds and runs `alpha` there the way a real verifier does
+    /// (its own working directory and environment). Returns the job, the output lines and what the verifier
+    /// saw.
+    fn run_alpha_job(
+        repo: &tempfile::TempDir,
+        demo_body: &str,
+        build: bool,
+    ) -> (Box<Finished>, Vec<String>, VerifierBuild) {
+        let mut plan = demonstration_plan("cargo test --locked demo");
+        plan["files"].as_array_mut().unwrap().push(
+            json!({ "path": "alpha/src/main.rs", "action": "modify", "purpose": "Print the candidate." }),
+        );
+        let state = tempfile::tempdir().unwrap();
+        let calls = Calls::default();
+        let inner = planning_script(vec![plan], vec![accepting_critique()], calls);
+        let seen = Arc::new(Mutex::new(VerifierBuild::default()));
+        let seen_by_script = seen.clone();
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Producer {
+                turn.edits.push((
+                    "alpha/src/main.rs".into(),
+                    Some("fn main() { println!(\"candidate\"); }\n".into()),
+                ));
+                turn.structured.as_mut().unwrap()["files"] =
+                    json!(["README.md", "alpha/src/main.rs"]);
+            }
+            if spec.role == Role::Verifier {
+                let target = std::path::PathBuf::from(&spec.env["CARGO_TARGET_DIR"]);
+                let mut found = seen_by_script.lock().unwrap();
+                for dir in ["debug/deps", "debug/.fingerprint"] {
+                    if let Ok(entries) = std::fs::read_dir(target.join(dir)) {
+                        for e in entries.flatten() {
+                            found
+                                .before
+                                .push(e.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                if build {
+                    let built = std::process::Command::new("cargo")
+                        .args(["build", "--offline", "--locked"])
+                        .current_dir(&spec.workdir)
+                        .env_clear()
+                        .envs(&spec.env)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        built.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&built.stderr)
+                    );
+                    let out = std::process::Command::new(target.join("debug/alpha"))
+                        .output()
+                        .unwrap();
+                    found.printed = Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                }
+            }
+            turn
+        });
+        let athena = athena_with(
+            repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let body = demo_body.to_string();
+        let _seam =
+            crate::run::checks::demo_seam::install(std::rc::Rc::new(move |_argv: &[String]| {
+                vec!["sh".to_string(), "-c".to_string(), body.clone()]
+            }));
+        let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+        let ui = Lines::default();
+        let GoResult::Finished(finished) = athena
+            .go(proposal.job.as_str(), AcceptedBy::User, &ui)
+            .unwrap()
+        else {
+            panic!("expected the job to finish");
+        };
+        let lines = ui.0.lock().unwrap().clone();
+        let seen = seen.lock().unwrap().clone();
+        (finished, lines, seen)
+    }
+
+    #[test]
+    fn the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy()
+     {
+        let repo = repo_with_planning(3);
+        commit_alpha_workspace(&repo);
+        // The demonstration builds the reverted copy, where `alpha` prints `base`, in the verifier's build
+        // path.
+        let (finished, lines, seen) = run_alpha_job(&repo, "cargo build --offline -q", true);
+        assert_eq!(
+            finished.state,
+            OutcomeState::Landed,
+            "{}: {lines:#?}",
+            finished.reason
+        );
+        assert!(
+            !seen.before.iter().any(|n| n.starts_with("alpha-")),
+            "the reverted crate's output is still in the verifier's build path: {:?}",
+            seen.before
+        );
+        assert_eq!(
+            seen.printed.as_deref(),
+            Some("candidate"),
+            "the verifier's build ran the reverted copy"
+        );
+    }
+
+    #[test]
+    fn the_fails_without_run_keeps_third_party_output_in_the_verifiers_build_path_and_removes_the_reverted_crates_output()
+     {
+        let repo = repo_with_planning(3);
+        commit_alpha_workspace(&repo);
+        let body = "cargo build --offline -q && mkdir -p \"$CARGO_TARGET_DIR/debug/deps\" \
+                    && echo x > \"$CARGO_TARGET_DIR/debug/deps/libserde-0123abcd.rlib\"";
+        let (finished, lines, seen) = run_alpha_job(&repo, body, false);
+        assert_eq!(
+            finished.state,
+            OutcomeState::Landed,
+            "{}: {lines:#?}",
+            finished.reason
+        );
+        assert!(
+            seen.before.contains(&"libserde-0123abcd.rlib".to_string()),
+            "third-party output was deleted with the rest: {:?}",
+            seen.before
+        );
+        assert!(
+            !seen.before.iter().any(|n| n.starts_with("alpha-")),
+            "{:?}",
+            seen.before
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("warning:")),
+            "the normal path falls back to nothing: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_clean_after_the_fails_without_run_deletes_the_verifier_build_path_and_does_not_fail_the_job()
+     {
+        let repo = repo_with_planning(3);
+        commit_alpha_workspace(&repo);
+        // A manifest cargo cannot read, so the clean fails.
+        commit_file(&repo, "Cargo.toml", "this is not a manifest\n");
+        let body = "mkdir -p \"$CARGO_TARGET_DIR/debug/deps\" \
+                    && echo x > \"$CARGO_TARGET_DIR/debug/deps/libserde-0123abcd.rlib\"";
+        let (finished, lines, seen) = run_alpha_job(&repo, body, false);
+        assert_eq!(
+            finished.state,
+            OutcomeState::Landed,
+            "{}: {lines:#?}",
+            finished.reason
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("warning: could not clean the fails-without build")),
+            "{lines:#?}"
+        );
+        assert!(
+            seen.before.is_empty(),
+            "the directory it could not trust is gone: {:?}",
+            seen.before
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------------------
     // `hard` mode plans an easy job whose Behavior criterion asks for a failing run without the fix
 
     /// A reading with one criterion of this kind and text, otherwise as a reader's: not marked hard.

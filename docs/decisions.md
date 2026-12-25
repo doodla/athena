@@ -7754,3 +7754,54 @@ should replace those estimates with its figures.
   `cargo test -p athena-core planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief`,
   `cargo test -p athena-core the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch`,
   and with the old role filter put back for a moment, both of those core tests failed.
+
+## D229 · The fails-without run removes the reverted workspace crates' output from the verifier's build path; D188 and the build-path rule stand
+
+- **Status:** Accepted and built. Files: `crates/athena-core/src/run/checks.rs` (`demonstration_runs`,
+  `clean_demonstration_build`), `crates/athena-core/src/run/tests.rs`, `crates/athena-core/src/slots.rs` (a test
+  only), `docs/design/agent-and-build-slots.md` section 11 and `CHANGELOG.md`.
+- **Case:** Athena's "fails without the fix" run builds a reverted copy of the candidate, and it builds in the
+  verifier's build path, `<job>/target/verify` (`CARGO_TARGET_DIR` for the verify side). The verifier then builds the
+  candidate in that same directory. Cargo calls a workspace crate's output fresh when no source file is newer than
+  it, and it does not key that output by the directory the source sits in. The verifier's snapshot is made before the
+  runs, so its files are older than the reverted build, and the verifier built on the reverted crates' output. Seen
+  twice, with CI green on the same change both times: job 20261222-074302-h6at (rejected) had four criteria counted
+  as unmet because the verifier could not exercise them, and job 20261221-171507-ev3j (landed) had a debug build fail
+  on a stale athena-git library, which the verifier worked around with a release build.
+- **Root cause:** The demonstration run takes no build slot, links no warm directory and cleans nothing after it,
+  unlike a check (`SnapExec::exec`, which cleans the slot's workspace output after each command). Its output stayed
+  in the one directory the verifier reads next. Measured in this job: with the new clean call removed, a verifier-side
+  `cargo build` after a demonstration that built the reverted copy printed `base` (the reverted code) and the
+  directory still held the reverted crate's units; with it, the build prints `candidate`.
+- **Decision:** After the demonstration runs, `Athena::demonstration_runs` calls `clean_demonstration_build`, which
+  runs the existing `crate::slots::clean_workspace_output` over the scratch copy with the verify build path as the
+  target. It removes only the workspace crates' output, which is exactly what the reverted run built; third-party
+  output stays, so the verifier does not build everything again. The clean follows every run that built, including
+  one that failed. Only when the clean fails is the whole verify directory deleted, with a `warning:` line, as
+  `SnapExec::clean_slot_target` does for a slot. A problem here never fails the job. No config key, check, record,
+  role, report, refusal or hold reason is added, and the verifier prompt is unchanged. The `CARGO_TARGET_DIR` value in
+  `athena.toml` and the rule that every build path lies inside the job directory stand. The baseline checks and the
+  base re-run go through a build slot with its own clean, so they leave nothing here.
+- **Alternatives:** Running the demonstrations in a build directory of their own: rejected, the verifier would build
+  every third-party crate cold, because the demonstrations are what warm `target/verify` for it today, and it needs a
+  second build-path override. Deleting `target/verify` after the demonstrations: rejected, it forces a full rebuild on
+  the normal path; it stays only as the fallback. Touching the candidate's files so they are newer: rejected, the
+  verifier's snapshot is locked read-only, and it would be a second freshness mechanism. A verifier prompt rule to
+  work around stale builds: rejected, the prompt set has 14 tokens left and the cause is better removed than worked
+  around. Linking a build slot for the demonstrations: rejected, it adds a wait and a disk gate to a stage that has
+  none, and does not warm the verifier's directory.
+- **Reversal cost:** Low. Remove the `clean_demonstration_build` call and function and the tests that name them; no
+  record, config key or file format changes. Expected share of past accepted readings newly refused by the reading
+  rules: 0% (no reading rule changed).
+- **Provenance:** Cause: the two verifier findings above. Read, in this job's evidence snapshot:
+  `records/jobs/2026-12/20261222-074302-h6at/verification.json` (its second major finding: criteria 1, 2, 5 and part
+  of 3 not exercised because the shared target directory held stale artifacts from the fails-without run, with CI
+  green on the same commit) and `records/jobs/2026-12/20261221-171507-ev3j/verification.json` (the debug run failed
+  on a stale athena-git library in the shared target directory; the release run passed). Read in the code:
+  `run/checks.rs` (`demonstration_runs`, `SnapExec::exec`, `clean_slot_target`), `slots.rs`
+  (`clean_workspace_output`) and `docs/design/agent-and-build-slots.md` section 11. Ran:
+  `cargo test -p athena-core the_verifiers_build_after_the_fails_without_run`,
+  `cargo test -p athena-core the_fails_without_run_keeps_third_party_output`,
+  `cargo test -p athena-core a_failed_clean_after_the_fails_without_run` and
+  `cargo test -p athena-core a_build_over_older_source`; with the clean call removed for a moment, the first three
+  failed (the first on its build printing `base`). The two jobs' own work is not retried or changed here.
