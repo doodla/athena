@@ -1,0 +1,223 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261224-034330-3jhg",
+  "n": 3,
+  "at": "2026-12-24T06:58:37.120656483Z",
+  "invocation_seq": 3,
+  "base_commit": "7e377c3705dd44c9711d9444b3ae74d79f082428",
+  "config_sha256": "7af9f477038ea675081ed7d9f9b69cea4da484d5da7e5bf4ebf3c42eb81172a0",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Carry approval over to a re-read with the same goal and criteria",
+  "summary": "When a queued, approved request is read again (config or measured numbers changed), a non-interactive go (drain, --yes) accepts the new reading if capability, class of work and acceptance criteria match the approved one, ignoring the guessed deliverable file list; the re-read brief tells the reader to reuse the approved criteria verbatim so they match. A changed criterion is held and the hold says what changed. Audience: Sri and whoever runs the drain. Jobs 20261221-162257-84y5 and 20261221-162303-2f9c are only the cases that surfaced this; neither is redone.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "Fix the comparison rule (same_scope) that every re-read path uses, not only the config-change case."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run a real drain over a fixture with a committed config change and assert the jobs landed or were held."
+    },
+    {
+      "id": "outcome-check",
+      "how": "A criterion states the outcome: approved requests run without a hand-run go; changed criteria are held."
+    },
+    {
+      "id": "tested",
+      "how": "New unit and drain tests; fmt, clippy and test checks pass on the final tree."
+    },
+    {
+      "id": "mechanism",
+      "how": "The carry-over is enforced in code by same_scope; the verbatim-reuse instruction is prose in the brief and the comparison is the mechanism that holds a drifted reading."
+    },
+    {
+      "id": "designed",
+      "how": "The rule change is written as a new appended decision with Provenance."
+    },
+    {
+      "id": "small",
+      "how": "One rule change and its tests; neither earlier job is redone."
+    },
+    {
+      "id": "no-empty-success",
+      "how": "The drain test asserts report.landed is 2, not just that the queue is empty."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Code survey: read crates/athena-core/src/reading.rs (same_scope, lines 126-143: compares capability, class_of_work and deliverable path+action; ignores criteria), crates/athena-core/src/run/mod.rs (dispatch, lines 1135-1194: config or numbers changed -> reread_after_configuration_change -> AcceptedBy::Flag plus same_scope goes on, else GoResult::Reread), crates/athena-core/src/run/pin.rs (read_again_after_misread and reread_after_configuration_change, both callers of the rule), crates/athena-core/src/steward.rs (reread_changed_scope uses same_scope), crates/athena-cli/src/drain.rs (lines 5833-5889: drain calls go_with_stages with AcceptedBy::Flag and reports 'scope differs ... needs accepting'), crates/athena-cli/tests/drain.rs (drain_after_config_change, readings_then, and the two existing re-read tests at 4425 and 4447), crates/athena-context/src/briefs/reader.rs (the '# Earlier readings' section of the reader brief). Entry point and order: drain -> go -> dispatch -> config hash compare -> re-read -> same_scope. No new record type or data file is added, so the records allow-list is untouched. The property is measured directly: a drain over a fixture repository with a committed athena.toml change, asserting the jobs ran and landed.",
+    "Root cause, from the code: same_scope compares the deliverable file list, which is a guess and varies between readings, and does not compare criteria. So a faithful re-read with a different file list is held. This settles the introspection's open hypothesis: it is the comparison, not a blanket hold policy.",
+    "The request says compare 'goal, acceptance criteria and deliverables' but ignore 'the guessed file list'. In a reading, the deliverables are the guessed file list. I read this as: compare capability, class of work and acceptance criteria (kind and text); ignore deliverable paths, actions and probabilities, title, summary wording and forecasts. A decline (no capability) never matches.",
+    "Criteria text is written by a model and would rarely repeat word for word. To make the comparison hold, the re-read reader brief (the existing '# Earlier readings' section, which is outside the fixed prompt token budgets) tells the reader to reuse the approved criteria verbatim when the request text is unchanged. Comparison is exact on kind and whitespace-trimmed text, in order-insensitive form.",
+    "'Record what changed' is met by the drain report reason and the progress line naming which of capability, class of work or criteria differed. No new record schema is added.",
+    "Job 20261221-162257-84y5 (landed, verdict pass): its four minor/nit findings concern test excusal and do not apply to this change; its landed work is kept untouched. Files it changed that this change also touches (CHANGELOG.md, docs/decisions.md, crates/athena-core/src/reading.rs, crates/athena-core/src/run/mod.rs) are edited only for the re-read rule.",
+    "Job 20261221-162303-2f9c (rejected, misread): its findings concern Hestia's fix link and sighting cut-off and are not addressed here; that request needs its own retry. Its candidate work is not picked up. CHANGELOG.md and docs/decisions.md are edited here only for the re-read rule.",
+    "Existing code: the change extends same_scope in crates/athena-core/src/reading.rs, dispatch in crates/athena-core/src/run/mod.rs, the drain reason in crates/athena-cli/src/drain.rs and the test helpers drain_after_config_change and readings_then in crates/athena-cli/tests/drain.rs; it adds no parallel mechanism.",
+    "athena.toml and defaults.toml are not changed; tests change a fixture configuration only (as with_job_usd does today)."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A new test in crates/athena-cli/tests/drain.rs queues two requests, reads both (approved, waiting), commits a reading-relevant athena.toml change to the fixture, and has the reader return for each the same capability, class and criteria but a different deliverable file list. One real drain (drain::drain with RealSteps) re-reads both and runs both: report.landed is 2, no job has outcome 'needs accepting', and each job's accepted_reading is 2. Check: cargo test -p athena-cli --test drain, naming the new test. The test fails on the base code, where same_scope compares deliverables.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A second new test in crates/athena-cli/tests/drain.rs re-reads a request with one criterion's text changed and the deliverables unchanged. The drain does not run it: the job stays Proposed, its outcome is 'needs accepting', and the report reason names the criteria as what changed. Check: cargo test -p athena-cli --test drain, naming the new test. It fails on the base code, where criteria are not compared.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A unit test in crates/athena-core/src/reading.rs shows same_scope is true for two readings with equal capability, class and criteria but different deliverables, false when a criterion's text or kind differs, false when capability or class differs, and false for a decline. Check: cargo test -p athena-core, naming the test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test in crates/athena-context/src/briefs.rs shows a re-read reader brief with an earlier reading carries, under '# Earlier readings', that reading's criteria and an instruction to reuse them verbatim when the request is unchanged; a first-read brief carries no such instruction. Check: cargo test -p athena-context, naming the test.",
+      "kind": "behavior"
+    },
+    {
+      "text": "In the diff, same_scope in crates/athena-core/src/reading.rs no longer compares deliverable paths and does compare acceptance criteria, and its doc comment says so; the hold path in crates/athena-core/src/run/mod.rs or crates/athena-cli/src/drain.rs states which of capability, class of work or criteria differed. Any existing test whose expectation changes because of the new rule (for example in crates/athena-core/src/steward.rs or run/tests.rs) is updated in the diff with the reason visible in the test.",
+      "kind": "content"
+    },
+    {
+      "text": "CHANGELOG.md has an Unreleased entry for the carried-over approval. docs/decisions.md gets a new appended decision with a Provenance bullet citing introspection 20261223-181918-z517; no existing decision is edited. Only the deliverables change; athena.toml and defaults.toml do not.",
+      "kind": "content"
+    },
+    {
+      "text": "The existing tests a_relevant_config_change_rereads_and_drain_accepts_a_reading_of_the_same_scope and a_reread_whose_scope_changed_is_left_for_a_person_and_is_not_a_failure still pass, and the recorded fmt, clippy and test checks pass on the final tree (D115).",
+      "kind": "behavior"
+    },
+    {
+      "text": "Outcome check for Sri and whoever runs the drain: after a config change, every approved waiting request whose re-read keeps capability, class and criteria lands through the drain with no hand-run athena go, and one whose criterion changed is held with the difference named. Check: the two new drain tests above, run with cargo test -p athena-cli --test drain.",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "p": 0.7
+    },
+    {
+      "path": "crates/athena-context/src/briefs/reader.rs",
+      "action": "modify",
+      "p": 0.8
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/run/pin.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/run_pin_tests.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "crates/athena-cli/tests/lifecycle.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "Redoing or changing the work of job 20261221-162257-84y5: its other candidate files are not touched: crates/athena-cli/src/display.rs, crates/athena-cli/tests/introspection.rs, crates/athena-cli/tests/status_durations.rs, crates/athena-core/src/checks.rs, crates/athena-core/src/gate_counts.rs, crates/athena-core/src/introspect.rs, crates/athena-core/src/reading/retry.rs, crates/athena-core/src/routing.rs, crates/athena-core/src/run/checks.rs, crates/athena-core/src/run/close.rs, crates/athena-core/src/run/send_back.rs, crates/athena-core/src/scope_guard.rs, crates/athena-core/src/status.rs, crates/athena-core/src/verify.rs, crates/athena-data/src/records.rs, docs/records.md.",
+    "Retrying rejected job 20261221-162303-2f9c or fixing its findings: its candidate work is dropped here and these files are not touched: crates/athena-cli/src/display.rs, crates/athena-core/src/hestia.rs, crates/athena-core/src/learning.rs, crates/athena-core/src/plan.rs, crates/athena-core/src/status.rs, crates/athena-core/tests/refusal_corpus.rs, docs/design/hestia.md.",
+    "Changing athena.toml, defaults.toml, CI workflows or the fixed prompt files under crates/*/prompts/.",
+    "Changing which configuration keys invalidate a reading (D38), or removing the re-read itself.",
+    "A new record type for the comparison; editing existing decisions or anything under records/.",
+    "Carrying approval over for an interactive go (AcceptedBy::User), a reader error, or a decline."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.65,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 1.2,
+        "p50": 3.2,
+        "p90": 9.5
+      },
+      "wall_time_s": {
+        "p10": 1200.0,
+        "p50": 3000.0,
+        "p90": 6600.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6963325183374084,
+      "p_verification_passes": 0.6812865497076024,
+      "p_user_intervenes": 0.08909329829172141,
+      "cost_usd": {
+        "p10": 0.5634996227844984,
+        "p50": 1.745927989230478,
+        "p90": 8.084449727863136
+      },
+      "wall_time_s": {
+        "p10": 637.4292158417489,
+        "p50": 2417.8078691709993,
+        "p90": 5844.787577296456
+      }
+    }
+  },
+  "departures": "A hard job with planner and critic, touching the dispatch rule shared by three callers and the large drain test file, with existing tests that may depend on the old rule; cost and time above the reference and pass rate below it. This is the third reading, so acceptance is slightly below reference.",
+  "urgent_reason": "It cuts wasted time: every landing that changes configuration makes each approved waiting request stall until a person runs athena go by hand.",
+  "hard_reason": "It changes the run pipeline and the drain: the rule in dispatch (same_scope) that decides whether a re-read request runs or is held for a person.",
+  "producer_effort": "high"
+}

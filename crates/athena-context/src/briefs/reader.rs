@@ -662,6 +662,10 @@ fn earlier_readings_section(out: &mut String, inputs: &ReaderInputs) {
             out,
             "Read the request again with the user's replies; they take precedence over earlier readings.\n"
         );
+        let _ = writeln!(
+            out,
+            "Keep the acceptance criteria of the latest earlier reading word for word (the same kind and the same text) unless the request, a reply above, or the rules and settings now in force call for a different criterion. The list of deliverable files may be chosen afresh.\n"
+        );
     }
 }
 

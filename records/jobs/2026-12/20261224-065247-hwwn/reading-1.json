@@ -1,0 +1,294 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261224-065247-hwwn",
+  "n": 1,
+  "at": "2026-12-24T07:31:05.586122445Z",
+  "invocation_seq": 3,
+  "base_commit": "fc206db4be9d251626bb3141c8c6bba05fbc2873",
+  "config_sha256": "7af9f477038ea675081ed7d9f9b69cea4da484d5da7e5bf4ebf3c42eb81172a0",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Let the planner and critic read the evidence snapshot, and measure it",
+  "summary": "Agent behavior change for Sri, who judges whether job planning earns its cost: the planner and the critic get read-only access to the same evidence snapshot (real records, landings, history.json) the producer and verifier already read, before any code is written, shown on job 20261216-154309-22ad. `athena status` then reports, before and after this change, how many planned jobs were rejected at final verification for not fitting the real cases and what planning costs per landed job. Jobs 20261108-083542-0bkk, 20261216-154309-22ad and 20261219-070243-0nmx are evidence cases only; none is retried.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "The fix gives the planner and critic the missing information (the real records) at the point where `agent_spec` withholds it, and adds no refusal rule."
+    },
+    {
+      "id": "outcome-check",
+      "how": "The criteria check the outcome: the planner and critic policy and briefs carry the snapshot, and `status` on real records reports mismatch rejections and planning cost per landed job."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria run the real planning path and the real status command, not only type or wiring checks."
+    },
+    {
+      "id": "no-empty-success",
+      "how": "An empty 'after' group must be reported in words as no planned job yet, never as zero rejections."
+    },
+    {
+      "id": "mechanism",
+      "how": "Access is enforced by the agent policy (read-only evidence path), tested for both roles; the grant stays without writes."
+    },
+    {
+      "id": "evidence",
+      "how": "The new decision cites the snapshot paths for the demonstration job and labels the request's counts (21 and 5) as taken from the request."
+    },
+    {
+      "id": "small",
+      "how": "One change: access plus the measure that shows whether it worked; retries of the five jobs and keep-rule changes are excluded."
+    },
+    {
+      "id": "tested",
+      "how": "New tests in athena-core and athena-agent; fmt, clippy and test must pass."
+    },
+    {
+      "id": "designed",
+      "how": "The job is marked hard so a planner and critic review the design, and a new decision records alternatives."
+    },
+    {
+      "id": "lazy-requests",
+      "how": "The mechanism, files and bounding rules were recovered from the code; one question is asked about the before baseline, with a default."
+    },
+    {
+      "id": "public",
+      "how": "The decision and tests name no person, machine or working-branch owner; the stored brief keeps the snapshot placeholder path."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: Sri wants to judge from records whether job planning is worth its cost; the planner and critic are the agents changed. 'Planning' is used in the job-planning sense (planner and critic), not `athena plan` queue ordering.",
+    "Roles changed: planner and critic only. The change is carried by their briefs (`planner_brief`, `critic_brief` in crates/athena-context/src/briefs/planner.rs) and by the agent policy, which sit outside the fixed prompt sets. crates/athena-context/prompts/planner.md has 12 tokens left and stays unchanged; crates/athena-context/prompts/critic.md has 98 left and may gain at most one short line. The reader gets no records access in this job.",
+    "Bounding rules kept: the planning grant stays Read, Grep and Glob with no Bash, no git and no writes (`planning_grant` in crates/athena-core/src/run/planning.rs); the snapshot stays read-only; `[job_plan]` in athena.toml (enabled = true, mode = \"hard\", planner_usd = 3.00, critic_usd = 3.00, max_rounds = 5) is unchanged; no rule that refuses or holds work is added.",
+    "Code survey: I read crates/athena-core/src/snapshot.rs (the snapshot holds records/, landings/ and history.json, locked read-only, under <state>/jobs/<id>/evidence), crates/athena-core/src/run/mod.rs lines 1280-1330 (dispatch writes the snapshot at line 1303, before `plan_round` is called at line 1511, so it exists when planning starts), crates/athena-core/src/run/planning.rs lines 464-645 and 1088-1125 (`planning_round` builds a `plan-<round>` PlainWithHistory copy without records/ and calls `agent_spec`), crates/athena-core/src/reading.rs lines 455-490 (`agent_spec` sets `Policy.evidence` only for Role::Producer and Role::Verifier: the entry point of the gap), crates/athena-context/src/briefs.rs lines 716-742 (`evidence_section`, used by the producer and verifier briefs only), and crates/athena-core/src/status/planning.rs (`planning_cost` already gives planner and critic USD per landed planned job, split at the first resumed plan; `keep_rule`). Not read: crates/athena-agent/src/policy.rs beyond grep hits (line 412-451: a read inside `read_extra` is allowed, a write never), the critic round, and the records validation code. If the change adds an optional field to a plan, critique or verification record under crates/athena-data/src/records/, the plan must name `check_record_file`, `AnyRecord` or the round-trip test that covers it. The property is measured directly: by the policy file and brief the planner and critic actually receive, and by `status` run on real records.",
+    "Existing code: reuse `evidence_dir` and `write` in crates/athena-core/src/snapshot.rs, `evidence_section` in crates/athena-context/src/briefs.rs, the `read_extra` path of crates/athena-agent/src/policy.rs, and `planning_cost` in crates/athena-core/src/status/planning.rs; do not build a second snapshot or a second cost measure.",
+    "Field meaning: `Policy.evidence` is reused for two more roles. Documented meaning (crates/athena-agent/src/policy.rs:43): 'The evidence snapshot: a directory outside the snapshot that may be read, never written.' It fits because the planner and critic need the same read-only reach. Live config: athena.toml `[job_plan] enabled = true`, `mode = \"hard\"`.",
+    "Environment: everything runs on the local machine. The only records and history reached are the job's evidence snapshot directory (read-only: records/, landings/, history.json) through Read, Grep, Glob and `cargo run -p athena-cli -- status --snapshot <path>`. No push, pull request, network or records-branch write is needed.",
+    "Before and after: the cutover is the dispatch of the first job whose planner was given the evidence snapshot, recorded on that job's plan record (a new optional field), so old records need no edit. The 'before' window starts 2026-12-01 to match the request's count of 21. 'After' rejections for not fitting the real cases come from a new recorded marker set at verification; 'before' uses the five job ids the request names as a cited baseline, because old records carry no such marker and records are append-only. The plan may choose another mechanism if it records why in the new decision.",
+    "Demonstration: job 20261216-154309-22ad is the default case, because its decision D198 said the six introspections could not be read while the verifier found them under records/introspections/2026-12/ in the evidence snapshot. The producer may add another of the five. A live re-plan of that job by a model is not part of verification; the demonstration is that the planner and critic can now reach those exact files.",
+    "Previous results: jobs 20261108-083542-0bkk, 20261216-154309-22ad and 20261219-070243-0nmx are cited as evidence, not retried. Their findings (the joiner-word bundling check, the permission probe on the wrong branch, guessed `Files:` paths) no longer apply to this change because none of that code is redone; each candidate's work is dropped. Files they changed that are listed as deliverables here (CHANGELOG.md, docs/decisions.md, crates/athena-core/src/reading.rs, crates/athena-cli/src/display.rs, crates/athena-cli/tests/job_plan.rs, crates/athena-core/src/land.rs, crates/athena-core/src/gh/landing.rs, crates/athena-core/src/steward.rs) are touched only for this change (for land.rs, gh/landing.rs and steward.rs, at most a test-fixture line for a new record field).",
+    "Jobs 20261220-154258-6zfy and 20261221-162303-2f9c were named but their records were not shown to me; this reading does not depend on them.",
+    "Forecast figures are estimates, not measured."
+  ],
+  "question": "For the 'before' count of planned jobs rejected for not fitting the real cases, should Athena use the five jobs you named as a fixed, cited baseline (the default this reading runs on), or derive the count by a rule over old verifier findings?",
+  "acceptance_criteria": [
+    {
+      "text": "Run `cargo test -p athena-core`: a test drives a planned job through the real planning path (`plan_round` in crates/athena-core/src/run/planning.rs, with the fake agent) and asserts that the policy file written for the planner and for the critic names the job's evidence snapshot as readable and not writable, and that both briefs name its path and say it holds records/, landings/ and history.json. The test fails when `agent_spec` in crates/athena-core/src/reading.rs gives the snapshot only to the producer and verifier.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-agent`: a policy test shows that for the planner and the critic a read inside the evidence snapshot is allowed, a write to it is refused, and a read outside both the working copy and the snapshot is still refused.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Demonstration on job 20261216-154309-22ad (or another of the five named jobs): run `cargo test -p athena-core` and see a test named for that job whose fixture has the shape of the real records the verifier cited (for 22ad, an introspection under records/introspections/ that names the refused working branch); it asserts the planner and the critic may read that file through their policy. The new entry in docs/decisions.md lists the real snapshot paths for the chosen job, and the verifier confirms with the Read tool that those files exist in this job's evidence snapshot and say what the entry claims.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Outcome Sri can check, on real records: run `cargo run -p athena-cli -- status --snapshot <this job's evidence snapshot path>`. It prints, for planned jobs before and after the cutover, (a) how many were rejected at final verification and how many of those for not fitting the real cases, and (b) planning cost in USD per landed job. Expected range, from an independent source: every commit time in history.json is earlier than this change, so the 'after' group holds 0 jobs and the output says in words that no planned job has run with evidence yet (not a zero shown as a result); the 'before' group, from 2026-12-01, shows 21 to 30 planned jobs rejected at verification (21 is the request's count; the upper bound is an estimate for jobs closed since) and 5 to 21 for not fitting the real cases, with a positive USD cost per landed job.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Run `cargo test -p athena-core status`: unit tests in crates/athena-core/src/status/planning.rs (or status.rs) build records with planned jobs on both sides of the cutover, a rejection marked as not fitting the real cases on each side, and landed jobs with planner and critic cost; they assert the counts and the USD per landed job on each side, that an empty group reports none and not zero, and that the cutover is the first job whose plan record says the planner had the snapshot.",
+      "kind": "behavior"
+    },
+    {
+      "text": "docs/system-facts.md: the 'Plain copy for readers' fact now says the planner and critic can read the job's evidence snapshot (read-only) while their working copy still has no records/; `cargo test -p athena-cli --test budgets` passes, so every prompt set stays inside its budget and the budget lines match.",
+      "kind": "content"
+    },
+    {
+      "text": "`git diff` shows `planning_grant` in crates/athena-core/src/run/planning.rs still grants only Read, Grep and Glob with no writes, and shows no change to athena.toml or defaults.toml. No reading check is added: expected 0% of newly refused readings.",
+      "kind": "content"
+    },
+    {
+      "text": "docs/decisions.md gains one new appended entry (no existing entry edited) with a Provenance bullet that states: the cause (planner and critic had no reach to records), the alternatives considered, how the before and after groups and the 'did not fit the real cases' marker are defined, and that the before baseline of five jobs comes from the request. CHANGELOG.md has an entry for the change. docs/design/job-planning.md describes the new access and measure if it describes what the planner and critic can read.",
+      "kind": "content"
+    },
+    {
+      "text": "`git diff --stat` shows changes only in the deliverables (CHANGELOG.md included), and none of the dropped candidate work of jobs 20261108-083542-0bkk, 20261216-154309-22ad or 20261219-070243-0nmx (the separable-changes check, the push permission probe, the frontier view) appears in the diff.",
+      "kind": "content"
+    },
+    {
+      "text": "The recorded checks fmt, clippy and test pass on the final candidate tree (`cargo fmt --check`, `cargo clippy`, `cargo test`).",
+      "kind": "behavior"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-context/src/briefs/planner.rs",
+      "action": "modify",
+      "p": 0.9
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-agent/src/policy.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-core/src/status/planning.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "crates/athena-core/src/snapshot.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-data/src/records/plan.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-data/src/records/core.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/run/verification.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "crates/athena-cli/tests/job_plan.rs",
+      "action": "modify",
+      "p": 0.4
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "p": 0.6
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-context/prompts/critic.md",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/spec.toml",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "p": 0.15
+    }
+  ],
+  "out_of_scope": [
+    "Retrying or redoing jobs 20261108-083542-0bkk, 20261216-154309-22ad, 20261219-070243-0nmx, 20261220-154258-6zfy or 20261221-162303-2f9c; each needs its own request",
+    "Files changed by the candidate of 20261108-083542-0bkk that stay untouched: defaults.toml, crates/athena-core/src/reading/checks.rs, crates/athena-core/tests/refusal_corpus.rs (its separable-changes work is dropped)",
+    "Files changed by the candidate of 20261216-154309-22ad that stay untouched: crates/athena-core/src/gh/tests.rs, crates/athena-core/src/test_support.rs (its push permission probe is dropped; land.rs and gh/landing.rs get at most a fixture line)",
+    "Files changed by the candidate of 20261219-070243-0nmx that stay untouched: crates/athena-cli/src/drain.rs, crates/athena-cli/src/main.rs, crates/athena-cli/tests/drain.rs, crates/athena-core/src/hestia.rs, crates/athena-core/src/plan.rs, crates/athena-core/src/reading/topics.rs (its frontier and touched-path work is dropped)",
+    "athena.toml, defaults.toml, .github/workflows/, setup.sh and anything under records/: no change; `[job_plan]` mode, budgets and round limit stay as they are",
+    "Changing the keep rule's thresholds or verdict, or turning planning on for jobs that are not hard",
+    "Giving the reader access to records, and any new check that refuses or holds a reading or a plan",
+    "crates/athena-context/prompts/planner.md, reader.md, verifier.md and contract.md (no token room; the briefs carry the new text)",
+    "Editing existing entries of docs/decisions.md or relabeling old records"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.45,
+      "p_user_intervenes": 0.15,
+      "cost_usd": {
+        "p10": 3.5,
+        "p50": 9.0,
+        "p90": 24.0
+      },
+      "wall_time_s": {
+        "p10": 2400.0,
+        "p50": 5000.0,
+        "p90": 12000.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6963325183374084,
+      "p_verification_passes": 0.6812865497076024,
+      "p_user_intervenes": 0.08909329829172141,
+      "cost_usd": {
+        "p10": 0.5634996227844984,
+        "p50": 1.745927989230478,
+        "p90": 8.084449727863136
+      },
+      "wall_time_s": {
+        "p10": 637.4292158417489,
+        "p50": 2417.8078691709993,
+        "p90": 5844.787577296456
+      }
+    }
+  },
+  "departures": "A hard job that runs a planner and critic and spans four crates (agent policy, briefs, run pipeline, status measure) plus a possible record field and a real-records criterion, so cost and time sit well above the reference and a first-pass verification is less likely; the measure's before baseline is an open question, which raises the chance of user intervention. All figures are estimates.",
+  "urgent_reason": "It cuts rejected attempts: 5 of the 21 planned jobs rejected at final review since 1 December (the request's count) failed because the plan was made without the real records.",
+  "hard_reason": "It changes the run pipeline (what the planner and critic may read while a job is planned) and the agent read policy that guards the evidence snapshot, so a mistake is costly or hard to see.",
+  "producer_effort": "high"
+}

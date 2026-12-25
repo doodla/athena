@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261224-034330-3jhg",
+  "round": 1,
+  "at": "2026-12-24T07:37:56.185873837Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "Comparing criteria in the misread path will hold almost every corrected misread re-read for a person, the opposite of what this request wants, and no criterion or test shows it.",
+      "evidence": "pin.rs:188 re-reads through `self.retry`, which passes no history. The plan says so itself (decision 4: 'The misread retry path passes no history'), so the reuse-verbatim instruction never reaches that reader. The critic has just said the reading misread the request, so the new criteria will almost always be worded differently. Under the new `same_scope`, the drain (AcceptedBy::Flag) gets `GoResult::Reread` and needs a hand-run `athena go`. Today, a misread re-read with the same deliverables goes on, and the plan critic checks it again. The plan calls this 'as intended', but the only dependent test it names, `a_misread_verdict_reads_the_request_again_and_carries_on` (run/tests.rs:2508), passes only because the scripted reader repeats identical criteria. No test covers a misread re-read whose criteria changed. This adds hand-run go's on a second path, which works against the request ('should never wait on a hand-run go'). Fix: In `read_again_after_misread`, drop `ScopeDifference::Criteria` the same way dispatch does for numbers, so that path compares only capability and class. The second plan critic round still checks the new reading. Add a run/tests.rs case where a misread re-read with changed criteria still carries on under Flag. If holding is truly wanted there, put it in D225 as a deliberate behavior change and add a test that shows it.",
+      "location": "Plan decision 1 / Dependents entry for run/pin.rs `read_again_after_misread` (pin.rs:195-204)",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The exemption for measured numbers is a special case keyed on why the re-read happened. A general rule keyed on the criterion fits better: the code already marks code-written limit criteria with a prefix.",
+      "evidence": "code_health.rs:538-540 defines `LIMIT_CRITERION_PREFIX` as the start of 'each criterion ... code health wrote, so a fresh measure may replace it', and `apply_fresh_criteria` (code_health.rs:693-701) already filters on it. The plan's exemption applies only in `dispatch`, and only when `numbers_changed && !config_changed`. That has three consequences: (a) a structural pass whose file grew is held when a config change lands in the same period, although the base code accepts it because its deliverables are unchanged; (b) `steward::reread_changed_scope` (steward.rs:362-372) compares stored readings without the exemption; (c) the drain note over-reports 'criteria' (the plan's own Risk 2). All three are regressions or inconsistencies that the plan accepts as 'rare'. Fix: In `scope_differences`, leave out criteria whose text starts with `code_health::LIMIT_CRITERION_PREFIX` (these are code-written measured numbers, replaced by `apply_fresh_criteria`), and delete the cause-dependent exemption in `dispatch`. One rule then covers dispatch, steward and the drain note. Extend the criterion-3 unit test: two readings that differ only in a limit criterion's number count as the same scope, and a mixed config-plus-numbers re-read of a structural pass is accepted.",
+      "location": "Plan decision 3 (numbers-only exemption in `dispatch`) and Risks 2 and 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Telling the reader that 'a reading whose criteria differ is held for a person' pushes it to copy criteria even when the new configuration calls for different ones, which weakens D38.",
+      "evidence": "D38 (the commits quoted in the request) says a reading is valid only for the configuration it was made under, and the re-read exists because that configuration changed. Step 3 adds an incentive clause on top of the reuse instruction. Fix: Keep the reuse instruction and its 'unless the request, a reply or the new rules require a change' exception, and drop the clause about holds. Add the new configuration's rules to that exception.",
+      "location": "Plan step 3 (reader brief instruction text)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The criterion says the existing test `a_reread_whose_scope_changed_is_left_for_a_person_and_is_not_a_failure` 'still passes', but the plan edits its fixture.",
+      "evidence": "Plan step 6(d) changes a criterion in the later reading at tests/drain.rs:4453-4459. Fix: Say in the decision or the changelog that the test's fixture changed and why. Criterion 5 already allows this.",
+      "location": "Criterion 7 demonstration",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the snapshot code the plan cites and found the fault where it says: `same_scope` (reading.rs:126-143) compares the guessed deliverable list and ignores criteria. All three callers it names exist and match: dispatch at run/mod.rs:1177-1183, read_again_after_misread at pin.rs:195-202, and reread_changed_scope at steward.rs:362-372. I found no other reader of `same_scope`. The drain tests use real `drain::drain` with `RealSteps` and existing helpers (`readings_then`, `drain_after_config_change`, `rated_scenario_in`). Both scenarios use identical criteria text, so the order in which the drain takes the two jobs does not matter, and each demonstration would fail on the base code. Two design problems need revising. First, comparing criteria in the misread re-read path, where the reader gets no earlier readings, will hold almost every corrected misread re-read for a person; that adds hand-run go's, against the request, and no test shows it. Second, the measured-numbers exemption depends on why the re-read happened. Leaving out the code-written criteria that start with `LIMIT_CRITERION_PREFIX`, which the code already recognises, would cover dispatch, steward and the drain note with one rule, and would avoid the regression for a structural pass hit by a config change and a re-measure together. The changelog entry, the decision with its link, and leaving athena.toml and defaults.toml untouched are all handled correctly."
+}

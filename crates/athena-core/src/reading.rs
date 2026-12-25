@@ -24,7 +24,7 @@
 use crate::admission::{governance_change_is_listed, is_governance};
 use crate::capability::{JobConfig, ToolGrant};
 use crate::checks::tail;
-use crate::code_health::{Fresh, apply_fresh_criteria};
+use crate::code_health::{Fresh, LIMIT_CRITERION_PREFIX, apply_fresh_criteria};
 use crate::commits::{NewFile, message};
 use crate::invocation::InvocationFacts;
 use crate::plan::{Ending, JobEnd, Priority};
@@ -123,23 +123,82 @@ pub fn revision_lines(revisions: &[Revision]) -> Vec<String> {
         .collect()
 }
 
-/// Whether two readings promise the same work: the same capability, the same class of work, and the same
-/// deliverables (path and action). Probabilities, wording, criteria and forecasts may differ. A reading
-/// with no capability (a decline) is never the same scope as anything.
-pub fn same_scope(old: &Reading, new: &Reading) -> bool {
-    let deliverables = |r: &Reading| -> Vec<(String, String)> {
+/// What differs between two readings of the same request, for [`scope_differences`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeDifference {
+    /// The capability differs, or the earlier reading is a decline (it has none).
+    Capability,
+    /// The class of work differs.
+    ClassOfWork,
+    /// The acceptance criteria differ (kind or text; code health's limit criteria are left out).
+    Criteria,
+}
+
+impl ScopeDifference {
+    /// The name a hold line and the drain report use.
+    pub fn name(self) -> &'static str {
+        match self {
+            ScopeDifference::Capability => "capability",
+            ScopeDifference::ClassOfWork => "class of work",
+            ScopeDifference::Criteria => "criteria",
+        }
+    }
+}
+
+/// The names of `differences`, joined for a line a person reads ("capability, criteria").
+pub fn describe_scope_differences(differences: &[ScopeDifference]) -> String {
+    differences
+        .iter()
+        .map(|d| d.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What differs in scope between an approved reading (`old`) and the one that replaces it (`new`): the
+/// capability, the class of work and the acceptance criteria.
+///
+/// Deliverables are not compared. The file list is the reader's guess and varies between two faithful
+/// readings of one request (D225), so it is no sign that the work changed; the title, summary,
+/// probabilities and forecasts are ignored for the same reason. Criteria are compared as a list of
+/// (kind, text) with whitespace runs collapsed, in any order. A criterion that starts with
+/// [`crate::code_health::LIMIT_CRITERION_PREFIX`] is left out of both sides: code health writes it and
+/// replaces it with a fresh measure on every reading of a structural pass, so a moved number is no change
+/// of scope. A reading with no capability (a decline) differs from anything in capability.
+pub fn scope_differences(old: &Reading, new: &Reading) -> Vec<ScopeDifference> {
+    let criteria = |r: &Reading| -> Vec<(String, String)> {
         let mut list: Vec<(String, String)> = r
-            .deliverables
+            .acceptance_criteria
             .iter()
-            .map(|d| (d.path.clone(), format!("{:?}", d.action)))
+            .filter(|c| !c.text.starts_with(LIMIT_CRITERION_PREFIX))
+            .map(|c| {
+                (
+                    format!("{:?}", c.kind),
+                    c.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                )
+            })
             .collect();
         list.sort();
         list
     };
-    old.capability.is_some()
-        && old.capability == new.capability
-        && old.class_of_work == new.class_of_work
-        && deliverables(old) == deliverables(new)
+    let mut differences = Vec::new();
+    if old.capability.is_none() || old.capability != new.capability {
+        differences.push(ScopeDifference::Capability);
+    }
+    if old.class_of_work != new.class_of_work {
+        differences.push(ScopeDifference::ClassOfWork);
+    }
+    if criteria(old) != criteria(new) {
+        differences.push(ScopeDifference::Criteria);
+    }
+    differences
+}
+
+/// Whether two readings promise the same work: [`scope_differences`] is empty. The same capability, the
+/// same class of work and the same acceptance criteria; the deliverable list (path, action, probability),
+/// the wording and the forecasts may differ. A reading with no capability (a decline) is never the same
+/// scope as anything.
+pub fn same_scope(old: &Reading, new: &Reading) -> bool {
+    scope_differences(old, new).is_empty()
 }
 
 /// Where a job is when its budget is checked against everything still to run (see [`budget_reserve`]).
@@ -5437,6 +5496,103 @@ mod tests {
             kind: CriterionKind::Behavior,
         }];
         reading
+    }
+
+    #[test]
+    fn same_scope_compares_capability_class_and_criteria_and_ignores_deliverables_and_limit_criteria()
+     {
+        let base = scoped_reading("Add a greeting.", &["src/greeting.rs"], &[]);
+        let criterion = |text: &str, kind: CriterionKind| Criterion {
+            text: text.into(),
+            kind,
+        };
+
+        // Only the guessed file list, the wording and a probability differ: the same scope.
+        let mut files = scoped_reading("A different summary.", &["src/other.rs", "README.md"], &[]);
+        files.title = "Another title".into();
+        files.deliverables[0].p = 0.1;
+        assert!(same_scope(&base, &files));
+        assert!(scope_differences(&base, &files).is_empty());
+
+        // Criteria in another order, or with other whitespace, are the same criteria.
+        let mut two = base.clone();
+        two.acceptance_criteria = vec![
+            criterion("the greeting prints", CriterionKind::Content),
+            criterion("the tests pass", CriterionKind::Behavior),
+        ];
+        let mut reordered = two.clone();
+        reordered.acceptance_criteria.reverse();
+        reordered.acceptance_criteria[0].text = "the  tests\n pass ".into();
+        assert!(same_scope(&two, &reordered));
+
+        // A changed text, a changed kind, an added or a removed criterion is a criteria difference.
+        let mut text = base.clone();
+        text.acceptance_criteria[0].text = "the greeting prints twice".into();
+        let mut kind = base.clone();
+        kind.acceptance_criteria[0].kind = CriterionKind::Behavior;
+        for changed in [&text, &kind, &two] {
+            assert!(!same_scope(&base, changed));
+            assert_eq!(
+                scope_differences(&base, changed),
+                vec![ScopeDifference::Criteria]
+            );
+        }
+        assert_eq!(
+            scope_differences(&two, &base),
+            vec![ScopeDifference::Criteria]
+        );
+
+        // A different capability or class is named, whatever the criteria say.
+        let mut capability = base.clone();
+        capability.capability = Some("study".into());
+        assert_eq!(
+            scope_differences(&base, &capability),
+            vec![ScopeDifference::Capability]
+        );
+        let mut class = base.clone();
+        class.class_of_work = "docs".into();
+        assert_eq!(
+            scope_differences(&base, &class),
+            vec![ScopeDifference::ClassOfWork]
+        );
+        let mut both = class.clone();
+        both.acceptance_criteria[0].text = "other".into();
+        assert_eq!(
+            describe_scope_differences(&scope_differences(&base, &both)),
+            "class of work, criteria"
+        );
+
+        // A decline on either side never matches, not even another decline.
+        let mut decline = base.clone();
+        decline.capability = None;
+        assert!(!same_scope(&base, &decline));
+        assert!(!same_scope(&decline, &base));
+        assert!(!same_scope(&decline, &decline.clone()));
+
+        // A limit criterion written by code health is left out: a moved number, an added one, and a
+        // changed configuration hash beside it (a structural pass read again for both causes) are not a
+        // change of scope. An ordinary criterion beside it is still compared.
+        let mut measured = base.clone();
+        measured.acceptance_criteria.insert(
+            0,
+            criterion(
+                &format!(
+                    "{LIMIT_CRITERION_PREFIX}, as measured by code health: 2001 production lines"
+                ),
+                CriterionKind::Behavior,
+            ),
+        );
+        let mut moved = measured.clone();
+        moved.acceptance_criteria[0].text =
+            format!("{LIMIT_CRITERION_PREFIX}, as measured by code health: 2105 production lines");
+        moved.config_sha256 = "d".repeat(64);
+        assert!(same_scope(&measured, &moved));
+        assert!(same_scope(&base, &measured));
+        moved.acceptance_criteria[1].text = "the greeting prints twice".into();
+        assert_eq!(
+            scope_differences(&measured, &moved),
+            vec![ScopeDifference::Criteria]
+        );
     }
 
     #[test]

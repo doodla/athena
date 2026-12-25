@@ -2779,9 +2779,6 @@ mod produce_and_verify_order_tests {
     fn a_reread_the_refusal_checks_reject_or_whose_scope_changed_is_handed_back() {
         for refused in [true, false] {
             let repo = repo_with_planning(3);
-            if !refused {
-                commit_file(&repo, "docs/other.md", "# Other\n");
-            }
             let state = tempfile::tempdir().unwrap();
             let seen = SeenCalls::default();
             let inner = naming_the_retried_job(planning_script(
@@ -2810,7 +2807,9 @@ mod produce_and_verify_order_tests {
                             reading["deliverables"][0]["path"] = json!("docs/missing.md");
                             reading["deliverables"][0]["action"] = json!("delete");
                         } else {
-                            reading["deliverables"][0]["path"] = json!("docs/other.md");
+                            // The misread path compares capability and class of work (D225). A changed
+                            // file list no longer counts as a change of scope, so the class changes.
+                            reading["class_of_work"] = json!("other");
                         }
                     }
                 }
@@ -2852,6 +2851,86 @@ mod produce_and_verify_order_tests {
             );
             assert!(of_role(&seen, Role::Producer).is_empty());
         }
+    }
+
+    /// The misread path compares capability and class of work only (D225). A reader that was told it
+    /// misread changes its criteria and its file list, and a flag caller still goes on: the new job is
+    /// planned, judged by the critic again and run.
+    #[test]
+    fn a_misread_reread_with_changed_criteria_and_deliverables_carries_on_under_flag() {
+        const REWORDED: &str = "README.md describes the demo in plain words";
+        let repo = repo_with_planning(3);
+        commit_file(&repo, "docs/other.md", "# Other\n");
+        let state = tempfile::tempdir().unwrap();
+        let seen = SeenCalls::default();
+        let inner = naming_the_retried_job(planning_script(
+            vec![good_plan()],
+            vec![
+                critique_with_misread(true, json!(MISREAD_HOW)),
+                critique_with_misread(false, json!(null)),
+            ],
+            Calls::default(),
+        ));
+        let reads = Arc::new(Mutex::new(0usize));
+        let counted = reads.clone();
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            let introspection = spec
+                .system_prompt
+                .starts_with("You write one introspection");
+            if spec.role == Role::Reader && !introspection {
+                *counted.lock().unwrap() += 1;
+            }
+            // From the second read on, the reading is the reread's: reworded criterion, another file list.
+            if *counted.lock().unwrap() > 1
+                && !introspection
+                && let Some(out) = turn.structured.as_mut()
+            {
+                match spec.role {
+                    Role::Reader => {
+                        out["acceptance_criteria"][0]["text"] = json!(REWORDED);
+                        out["deliverables"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({ "path": "docs/other.md", "action": "modify", "p": 0.2 }));
+                    }
+                    Role::Producer => {
+                        out["criteria_check"][0]["criterion"] = json!(REWORDED);
+                    }
+                    Role::Verifier => {
+                        out["criteria"][0]["criterion"] = json!(REWORDED);
+                    }
+                    _ => {}
+                }
+            }
+            turn
+        });
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            recording(script, seen.clone()),
+        );
+        let ui = Lines::default();
+        let (first, result) = go_as(&athena, AcceptedBy::Flag, &ui);
+        let finished = finished_of(result);
+        assert_ne!(finished.job, first, "the reread runs as its own job");
+        assert_eq!(finished.state, OutcomeState::Landed, "{}", finished.reason);
+        let records = records_of(&athena);
+        let again = &records.jobs[finished.job.as_str()];
+        assert_eq!(again.readings[0].acceptance_criteria[0].text, REWORDED);
+        assert_eq!(again.readings[0].deliverables.len(), 2);
+        let first_reading = &records.jobs[first.as_str()].readings[0];
+        assert_ne!(
+            first_reading.acceptance_criteria,
+            again.readings[0].acceptance_criteria
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(of_role(&seen, Role::Planner).len(), 2, "planned again");
+        assert!(!of_role(&seen, Role::Producer).is_empty());
+        let said = ui.0.lock().unwrap().join("\n");
+        assert!(!said.contains("left for a person"), "{said}");
     }
 
     /// `base_script` whose verifier answers with this misread flag and reason.

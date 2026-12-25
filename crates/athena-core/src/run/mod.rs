@@ -10,9 +10,10 @@ use crate::land::{Dispatched, Plan, plan};
 use crate::pin::{is_full_sha, mount};
 use crate::reading::{
     BinaryChecker, NO_HISTORY_REASON, Proposal, ReadingChecker, ReplayCheckers, ReplayRun,
-    ReserveStage, SCOPE_REASON_PREFIX, TreeRetrySeed, earlier_misread, planning_resume_seed,
-    replay, replay_cases, replay_declaration_of, replay_limit_percent, resumable_job, retried_job,
-    retry_findings, same_scope, stopped_as_misread, touches_reading_rules, tree_retry_seed,
+    ReserveStage, SCOPE_REASON_PREFIX, TreeRetrySeed, describe_scope_differences, earlier_misread,
+    planning_resume_seed, replay, replay_cases, replay_declaration_of, replay_limit_percent,
+    resumable_job, retried_job, retry_findings, scope_differences, stopped_as_misread,
+    touches_reading_rules, tree_retry_seed,
 };
 use crate::scoring::{self, Happened, score, totals};
 use crate::state::{NoStages, ResumeMark, ResumeStage, Stage, StageSink};
@@ -105,8 +106,9 @@ pub enum GoResult {
     /// (D38). When a relevant change forces a new reading, a caller that accepts by flag
     /// ([`AcceptedBy::Flag`], which `athena drain` uses) accepts it at once and runs the job if it has the
     /// same scope as the reading it replaces ([`crate::reading::same_scope`]: capability, class of work
-    /// and deliverable paths and actions). A reading whose scope changed is returned here for the user to
-    /// accept, as is any reread for [`AcceptedBy::User`].
+    /// and acceptance criteria; the reader's guessed deliverable list is ignored, D225). A reading whose
+    /// scope changed is returned here for the user to accept (a line names what differed), as is any
+    /// reread for [`AcceptedBy::User`].
     Reread(Box<Proposal>),
     /// The job reached a terminal state, or `blocked`.
     Finished(Box<Finished>),
@@ -1174,12 +1176,20 @@ impl Athena {
             let proposal = self.reread_after_configuration_change(&jc, records, job, ui)?;
             // A non-interactive caller (`--yes`, drain) accepts a reading that promises the same work; any
             // other reread waits for the user.
-            let same = proposal.reader_error.is_none()
-                && proposal
-                    .reading
-                    .as_ref()
-                    .is_some_and(|new| same_scope(&reading, new));
+            let differences = match (&proposal.reader_error, &proposal.reading) {
+                (None, Some(new)) => Some(scope_differences(&reading, new)),
+                _ => None,
+            };
+            let same = differences.as_ref().is_some_and(Vec::is_empty);
             if accepted_by != AcceptedBy::Flag || !same {
+                if accepted_by == AcceptedBy::Flag
+                    && let Some(differences) = differences.filter(|d| !d.is_empty())
+                {
+                    ui.line(&format!(
+                        "reading    the new reading differs from the one it replaces in: {}; it is left for a person",
+                        describe_scope_differences(&differences)
+                    ));
+                }
                 return Ok(GoResult::Reread(Box::new(proposal)));
             }
             ui.line(

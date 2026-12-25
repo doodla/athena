@@ -6169,6 +6169,43 @@ mod tests {
     }
 
     #[test]
+    fn reader_brief_earlier_readings_tell_the_reader_to_reuse_the_criteria_verbatim() {
+        // A re-read carries the earlier reading and its criteria, and asks for them word for word, so a
+        // faithful re-read keeps the scope its approval was given for (D225).
+        let earlier = reading();
+        let inputs = reader_inputs(&earlier);
+        assert!(!earlier.acceptance_criteria.is_empty());
+        let brief = reader_brief(&inputs);
+        let start = brief.find("# Earlier readings").unwrap();
+        let section = &brief[start..];
+        for c in &earlier.acceptance_criteria {
+            assert!(
+                section.contains(&format!("  - [{}] {}", kind(c.kind), c.text)),
+                "{section}"
+            );
+        }
+        assert!(
+            section.contains(
+                "Keep the acceptance criteria of the latest earlier reading word for word"
+            ),
+            "{section}"
+        );
+        assert!(
+            section.contains(
+                "unless the request, a reply above, or the rules and settings now in force call for a different criterion"
+            ),
+            "{section}"
+        );
+
+        // A first read has no earlier reading, so it carries no such instruction.
+        let mut first = reader_inputs(&earlier);
+        first.history.clear();
+        let brief = reader_brief(&first);
+        assert!(!brief.contains("# Earlier readings"));
+        assert!(!brief.contains("word for word"), "{brief}");
+    }
+
+    #[test]
     fn reader_briefs_leave_out_empty_reading_and_correction_headings() {
         let mut inputs = reader_inputs(&reading());
         inputs.earlier_attempt = Some(EarlierAttempt {
