@@ -1054,7 +1054,7 @@ impl Git {
     }
 
     /// The newest `limit` commits on the first-parent chain of `rev`, newest first, each with its short hash,
-    /// committer date (`YYYY-MM-DD`), subject and changed paths (against the first parent; no rename
+    /// committer date (`YYYY-MM-DD`), committer time (strict ISO 8601), subject and changed paths (against the first parent; no rename
     /// detection). Read-only: it runs one `git log`.
     pub fn log_history(&self, rev: &str, limit: usize) -> Result<Vec<HistoryCommit>> {
         let out = self.run_bytes(
@@ -1066,7 +1066,7 @@ impl Git {
                 "--no-renames".into(),
                 "--name-only".into(),
                 "-z".into(),
-                "--format=%x01%h%x02%cs%x02%s%x03".into(),
+                "--format=%x01%h%x02%cs%x02%cI%x02%s%x03".into(),
                 rev.to_string(),
                 "--".into(),
             ],
@@ -1139,6 +1139,8 @@ impl Git {
 pub struct HistoryCommit {
     pub hash: String,
     pub date: String,
+    /// Committer time, strict ISO 8601: when the commit was made on this chain.
+    pub committed_at: String,
     pub subject: String,
     pub paths: Vec<String>,
 }
@@ -1162,9 +1164,10 @@ fn parse_history(out: &[u8]) -> Vec<HistoryCommit> {
         let Some((head, rest)) = chunk.split_once('\u{3}') else {
             continue;
         };
-        let mut fields = head.splitn(3, '\u{2}');
+        let mut fields = head.splitn(4, '\u{2}');
         let hash = fields.next().unwrap_or_default().to_string();
         let date = fields.next().unwrap_or_default().to_string();
+        let committed_at = fields.next().unwrap_or_default().to_string();
         let subject = fields.next().unwrap_or_default().to_string();
         let mut paths: Vec<String> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -1177,6 +1180,7 @@ fn parse_history(out: &[u8]) -> Vec<HistoryCommit> {
         commits.push(HistoryCommit {
             hash,
             date,
+            committed_at,
             subject,
             paths,
         });
@@ -1306,6 +1310,7 @@ mod tests {
         assert_eq!(log[0].subject, "second | with  odd chars");
         assert_eq!(log[0].paths, ["a.txt"]);
         assert_eq!(log[0].date.len(), 10);
+        assert!(log[0].committed_at.contains('T'), "{}", log[0].committed_at);
         assert_eq!(log[1].subject, "init");
         assert_eq!(log[1].paths, ["a.txt", "d/b.txt"]);
         assert_eq!(git.log_history("HEAD", 1).unwrap().len(), 1);

@@ -34,8 +34,8 @@ use athena_data::records::{
 use athena_data::roles::{Ladder, RoleDefinition, steward};
 use athena_data::{JobId, RecordId};
 use athena_gate::records::RecordSet;
-use athena_git::Git;
-use athena_git::snapshot::{Snapshot, SnapshotRepo};
+use athena_git::snapshot::{Snapshot, SnapshotRepo, visible_history};
+use athena_git::{Git, HistoryCommit};
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,220 @@ pub fn tick(state: &StateDir, cadence: u32) -> Result<bool> {
         format!("{}\n", if due { 0 } else { count }),
     )
     .context("writing the steward's counter")?;
+    Ok(due)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The weekly design review: when it starts
+
+/// Days between two weekly reviews.
+pub const REVIEW_DAYS: i64 = 7;
+
+/// The fewest commits to one area in the window for the area trigger.
+pub const AREA_PATCHES: usize = 8;
+
+/// How many times its usual share of the commits an area must reach in the window for the area trigger.
+pub const AREA_RISE: usize = 2;
+
+/// The fewest commits before the window for the area trigger: a share of a short log says nothing.
+pub const AREA_BASELINE_COMMITS: usize = 40;
+
+/// The most requests one review queues.
+pub const MAX_REVIEW_REQUESTS: usize = 3;
+
+/// How many first-parent commits are read to find [`GIT_LOG_COMMITS`] visible ones.
+pub const GIT_LOG_SCAN: usize = 400;
+
+const REVIEW_SECONDS: i64 = REVIEW_DAYS * 86_400;
+
+/// The key prefix of a request the weekly review queues.
+pub const REVIEW_KEY: &str = "review:";
+
+/// The key prefix of the report on an earlier review request: recorded, never queued.
+pub const OUTCOME_KEY: &str = "review-outcome:";
+
+fn last_review_path(state: &StateDir) -> PathBuf {
+    state.root().join("steward-last-review")
+}
+
+/// When the last weekly review started. None before the first look, or when the file cannot be read.
+pub fn last_review(state: &StateDir) -> Option<Timestamp> {
+    std::fs::read_to_string(last_review_path(state))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// Records that a weekly review started at `at`.
+pub fn set_last_review(state: &StateDir, at: Timestamp) -> Result<()> {
+    std::fs::create_dir_all(state.root()).context("creating the state directory")?;
+    std::fs::write(last_review_path(state), format!("{at}\n"))
+        .context("writing the steward's last-review time")
+}
+
+/// The areas of the code a changed path belongs to: the production Rust file itself (under `crates/*/src/`
+/// or `xtask/src/`, not a test file) and, when it lies below a subdirectory of `src/`, that module directory
+/// (ending with `/`). Any other path names no area.
+pub fn areas_of(path: &str) -> Vec<String> {
+    if !path.ends_with(".rs") {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let below = match parts.as_slice() {
+        ["crates", _, "src", rest @ ..] if !rest.is_empty() => 3,
+        ["xtask", "src", rest @ ..] if !rest.is_empty() => 2,
+        _ => return Vec::new(),
+    };
+    let file = parts[parts.len() - 1];
+    if file == "tests.rs" || file.ends_with("_tests.rs") {
+        return Vec::new();
+    }
+    let mut areas = vec![path.to_string()];
+    if parts.len() > below + 1 {
+        areas.push(format!("{}/", parts[..=below].join("/")));
+    }
+    areas
+}
+
+/// When a commit was made on main, None when its time does not parse.
+fn commit_time(commit: &HistoryCommit) -> Option<Timestamp> {
+    commit.committed_at.trim().parse().ok()
+}
+
+/// How often one area was patched in the window, against how often before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaRise {
+    pub area: String,
+    /// Commits in the window that touch the area.
+    pub in_window: usize,
+    /// Commits in the window.
+    pub window_commits: usize,
+    /// Commits before the window that touch the area.
+    pub earlier: usize,
+    /// Commits before the window.
+    pub earlier_commits: usize,
+}
+
+impl AreaRise {
+    /// Whether the area is patched again and again: at least [`AREA_PATCHES`] commits in the window, a log
+    /// before the window of at least [`AREA_BASELINE_COMMITS`] commits, and a share of the window's commits at
+    /// least [`AREA_RISE`] times its share of the earlier ones. In whole numbers:
+    /// `in_window / window_commits >= AREA_RISE * earlier / earlier_commits`.
+    pub fn fires(&self) -> bool {
+        self.in_window >= AREA_PATCHES
+            && self.earlier_commits >= AREA_BASELINE_COMMITS
+            && self.in_window * self.earlier_commits
+                >= AREA_RISE * self.earlier * self.window_commits
+    }
+}
+
+/// Why a review starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewWhy {
+    /// [`REVIEW_DAYS`] have passed since the last review.
+    Week,
+    /// One area is patched again and again; the area's name.
+    Area(String),
+}
+
+/// A review that is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDue {
+    pub why: ReviewWhy,
+    /// The window starts here: the last review, or seven days back when that is longer ago.
+    pub since: Timestamp,
+    /// The areas patched at least three times in the window, those that fire first, then by count.
+    pub rises: Vec<AreaRise>,
+}
+
+/// The areas touched in the commits made after `since` (and no later than `now`), each with its share of the
+/// earlier commits. A commit whose time does not parse is not counted.
+fn area_rises(history: &[HistoryCommit], since: Timestamp, now: Timestamp) -> Vec<AreaRise> {
+    let mut window: BTreeMap<String, usize> = BTreeMap::new();
+    let mut earlier: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut window_commits, mut earlier_commits) = (0, 0);
+    for commit in history {
+        let Some(at) = commit_time(commit) else {
+            continue;
+        };
+        if at > now {
+            continue;
+        }
+        let areas: BTreeSet<String> = commit.paths.iter().flat_map(|p| areas_of(p)).collect();
+        let (counts, total) = if at > since {
+            (&mut window, &mut window_commits)
+        } else {
+            (&mut earlier, &mut earlier_commits)
+        };
+        *total += 1;
+        for area in areas {
+            *counts.entry(area).or_default() += 1;
+        }
+    }
+    let mut rises: Vec<AreaRise> = window
+        .into_iter()
+        .filter(|(_, n)| *n >= 3)
+        .map(|(area, in_window)| AreaRise {
+            earlier: earlier.get(&area).copied().unwrap_or(0),
+            area,
+            in_window,
+            window_commits,
+            earlier_commits,
+        })
+        .collect();
+    rises.sort_by(|a, b| {
+        b.fires()
+            .cmp(&a.fires())
+            .then(b.in_window.cmp(&a.in_window))
+            .then(a.area.cmp(&b.area))
+    });
+    rises.truncate(12);
+    rises
+}
+
+/// Whether a weekly review is due, from the time of the last one, the commits on main (None when they could
+/// not be read: only the weekly trigger can fire then) and the time now. Pure; [`claim_review`] reads and
+/// writes the last-review time. No last review, or one in the future, is never due.
+pub fn review_due(
+    last: Option<Timestamp>,
+    history: Option<&[HistoryCommit]>,
+    now: Timestamp,
+) -> Option<ReviewDue> {
+    let last = last?;
+    let age = now.as_second() - last.as_second();
+    if age < 0 {
+        return None;
+    }
+    let since = Timestamp::from_second(last.as_second().max(now.as_second() - REVIEW_SECONDS))
+        .unwrap_or(last);
+    let rises = history
+        .map(|h| area_rises(h, since, now))
+        .unwrap_or_default();
+    let why = if age >= REVIEW_SECONDS {
+        ReviewWhy::Week
+    } else {
+        ReviewWhy::Area(rises.iter().find(|r| r.fires())?.area.clone())
+    };
+    Some(ReviewDue { why, since, rises })
+}
+
+/// Decides whether a weekly review starts now, and claims it: when it is due, the last-review time is
+/// written before the model runs, so two finished jobs close together cannot start two reviews. The first
+/// look, with no time recorded, only records `now` and starts nothing. A call before the next review is due
+/// writes nothing.
+pub fn claim_review(
+    state: &StateDir,
+    history: Option<&[HistoryCommit]>,
+    now: Timestamp,
+) -> Result<Option<ReviewDue>> {
+    let _lock = state.lock_repository()?;
+    let Some(last) = last_review(state) else {
+        set_last_review(state, now)?;
+        return Ok(None);
+    };
+    let due = review_due(Some(last), history, now);
+    if due.is_some() {
+        set_last_review(state, now)?;
+    }
     Ok(due)
 }
 
@@ -109,12 +323,44 @@ impl Athena {
             return;
         }
         let role = steward(crate::now());
-        match tick(&self.state, role.cadence_tasks) {
-            Ok(false) => {}
-            Ok(true) => {
+        let counted = match tick(&self.state, role.cadence_tasks) {
+            Ok(due) => due,
+            Err(error) => {
+                ui.line(&format!("steward    not started: {error:#}"));
+                return;
+            }
+        };
+        // The weekly design review is claimed here, before the run is spawned, so the time is recorded
+        // once whichever job finishes next.
+        let history = GitView { git: &self.git }.history();
+        let review = match claim_review(&self.state, history.as_deref(), crate::now()) {
+            Ok(review) => review,
+            Err(error) => {
+                ui.line(&format!("steward    not started: {error:#}"));
+                None
+            }
+        };
+        match (counted, review) {
+            (false, None) => {}
+            (counted, review) => {
+                let mut why: Vec<String> = Vec::new();
+                if counted {
+                    why.push(format!("{} finished tasks", role.cadence_tasks));
+                }
+                match &review {
+                    Some(ReviewDue {
+                        why: ReviewWhy::Week,
+                        ..
+                    }) => why.push("weekly review".into()),
+                    Some(ReviewDue {
+                        why: ReviewWhy::Area(area),
+                        ..
+                    }) => why.push(format!("area {area} rising")),
+                    None => {}
+                }
                 ui.line(&format!(
-                    "steward    started in the background ({} finished tasks)",
-                    role.cadence_tasks
+                    "steward    started in the background ({})",
+                    why.join(", ")
                 ));
                 let git = self.git.clone();
                 let state = self.state.clone();
@@ -136,7 +382,14 @@ impl Athena {
                         jev: None,
                     };
                     let view = GitView { git: &athena.git };
-                    let outcome = run(&athena, &view, &RequestQueue, &role, crate::now());
+                    let outcome = run_pass(
+                        &athena,
+                        &view,
+                        &RequestQueue,
+                        &role,
+                        crate::now(),
+                        Some(review),
+                    );
                     let path = error_path(&athena.state);
                     match outcome {
                         Ok(_) => {
@@ -148,7 +401,6 @@ impl Athena {
                     }
                 });
             }
-            Err(error) => ui.line(&format!("steward    not started: {error:#}")),
         }
     }
 }
@@ -226,6 +478,43 @@ pub trait View: Sync {
     /// Writes the read-only workspace into `dir`, which must not exist yet. Returns the sources, by name, that
     /// could not be written.
     fn workspace(&self, dir: &Path) -> Result<Vec<&'static str>>;
+    /// The last [`GIT_LOG_COMMITS`] commits on main, newest first, with the paths a commit changed that agents
+    /// may see: what `GIT-LOG.txt` lists. None when they cannot be read; the weekly review is then the only
+    /// one that can start.
+    fn history(&self) -> Option<Vec<HistoryCommit>> {
+        None
+    }
+}
+
+/// The commits `GIT-LOG.txt` lists: first-parent commits of `head` with their visible paths only (the filter
+/// `HISTORY.txt` uses), so the steward sees no more than the planner.
+fn git_log_commits(git: &Git, head: &str) -> athena_git::Result<Vec<HistoryCommit>> {
+    visible_history(git, head, head, GIT_LOG_SCAN, GIT_LOG_COMMITS as usize)
+}
+
+/// The text of `GIT-LOG.txt`: one block per commit, `<short hash> <commit time> <subject>` then one indented
+/// line per changed path.
+fn git_log_text(commits: &[HistoryCommit]) -> String {
+    let mut out = format!(
+        "# Last {GIT_LOG_COMMITS} commits on main (newest first): short hash, commit time, subject, changed paths.\n\
+         # Paths hidden from agents are left out; a commit that changed only such paths is not listed.\n\n"
+    );
+    for commit in commits {
+        out.push_str(&format!(
+            "{} {} {}\n",
+            commit.hash, commit.committed_at, commit.subject
+        ));
+        if commit.paths.is_empty() {
+            out.push_str("    (no paths)\n");
+        }
+        for path in &commit.paths {
+            out.push_str(&format!("    {path}\n"));
+        }
+    }
+    if commits.is_empty() {
+        out.push_str("(no commits)\n");
+    }
+    out
 }
 
 /// The real view: the records and code at the current commit.
@@ -248,8 +537,9 @@ impl View for GitView<'_> {
     }
 
     /// The workspace holds the visible files of the commit as a one-commit repository of its own (what the
-    /// producer sees: no private paths, no `records/`), a copy of `records/`, and `GIT-LOG.txt`, the subjects
-    /// of the last commits. The full object history is not given: private paths stay hidden.
+    /// producer sees: no private paths, no `records/`), a copy of `records/`, and `GIT-LOG.txt`, the last
+    /// commits on main with their times, subjects and changed paths. The full object history is not given:
+    /// private paths stay hidden, in the log too.
     fn workspace(&self, dir: &Path) -> Result<Vec<&'static str>> {
         let head = self.head()?;
         let mut unreadable = Vec::new();
@@ -277,20 +567,16 @@ impl View for GitView<'_> {
                 std::fs::create_dir_all(dir.join(path))?;
             }
         }
-        let log = self.git.run([
-            "log",
-            "-n",
-            &GIT_LOG_COMMITS.to_string(),
-            "--date=short",
-            "--format=%h %ad %s",
-            &head,
-        ]);
-        match log {
-            Ok(text) => std::fs::write(dir.join(GIT_LOG_FILE), text)?,
+        match git_log_commits(self.git, &head) {
+            Ok(commits) => std::fs::write(dir.join(GIT_LOG_FILE), git_log_text(&commits))?,
             Err(_) => unreadable.push("git-log"),
         }
         unreadable.dedup();
         Ok(unreadable)
+    }
+
+    fn history(&self) -> Option<Vec<HistoryCommit>> {
+        git_log_commits(self.git, &self.head().ok()?).ok()
     }
 }
 
@@ -1089,6 +1375,8 @@ const MAX_KEY: usize = 120;
 const MAX_REQUEST: usize = 4000;
 /// The fewest distinct instances a non-blind-spot item may cite: one instance is not a general weakness.
 const MIN_EVIDENCE: usize = 2;
+/// The most jobs Athena writes on the `Evidence:` line of a review request.
+const MAX_EVIDENCE_LINE: usize = 5;
 
 fn ladder(rung: RungOutput) -> Ladder {
     match rung {
@@ -1183,6 +1471,43 @@ pub fn validate_items(
     role: &RoleDefinition,
     records: &Records,
 ) -> Validated {
+    validate_items_for(items, role, records, false)
+}
+
+/// What a key says about an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyClass {
+    Routine,
+    /// A request of the weekly review.
+    Review,
+    /// The report on an earlier review request.
+    Outcome,
+}
+
+fn key_class(key: &str) -> KeyClass {
+    if key.starts_with(OUTCOME_KEY) {
+        KeyClass::Outcome
+    } else if key.starts_with(REVIEW_KEY) {
+        KeyClass::Review
+    } else {
+        KeyClass::Routine
+    }
+}
+
+/// [`validate_items`] for a run that may be a weekly review (`review`). Only in a review run may a key start
+/// with `review:` or `review-outcome:`. A review request is kind repeated-failure at a rung the role may
+/// change, with no brief (nobody is asked), and cites at least two jobs; at most [`MAX_REVIEW_REQUESTS`] of
+/// them are accepted, counted after the ones whose key is already recorded or repeated in the report, which
+/// take no slot and are rejected.
+pub fn validate_items_for(
+    items: Vec<StewardItemOutput>,
+    role: &RoleDefinition,
+    records: &Records,
+    review: bool,
+) -> Validated {
+    let known: BTreeSet<&str> = records.work_items.iter().map(|w| w.key.as_str()).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut slots = 0;
     let mut out = Validated::default();
     for (n, item) in items.into_iter().enumerate() {
         if n >= MAX_ITEMS {
@@ -1192,7 +1517,25 @@ pub fn validate_items(
             ));
             continue;
         }
-        match validate_item(item, role, records) {
+        match validate_item(item, role, records, review) {
+            Ok(change) if review && key_class(&change.key) == KeyClass::Review => {
+                if known.contains(change.key.as_str()) || !seen.insert(change.key.clone()) {
+                    out.rejected.push(format!(
+                        "item {}: {}: already recorded, so it is not queued again",
+                        n + 1,
+                        change.key
+                    ));
+                } else if slots >= MAX_REVIEW_REQUESTS {
+                    out.rejected.push(format!(
+                        "item {}: {}: a weekly review queues at most {MAX_REVIEW_REQUESTS} requests",
+                        n + 1,
+                        change.key
+                    ));
+                } else {
+                    slots += 1;
+                    out.changes.push(change);
+                }
+            }
             Ok(change) => out.changes.push(change),
             Err(reason) => out.rejected.push(format!("item {}: {reason}", n + 1)),
         }
@@ -1204,6 +1547,7 @@ fn validate_item(
     item: StewardItemOutput,
     role: &RoleDefinition,
     records: &Records,
+    review: bool,
 ) -> Result<ProposedChange, String> {
     // The title is stored in the work item and copied into requests, so it is reworded here, before the
     // length check, because the plain wording can be longer.
@@ -1232,6 +1576,27 @@ fn validate_item(
         };
     }
     let key = check_key(&item.key)?;
+    let class = key_class(&key);
+    if class != KeyClass::Routine {
+        if !review {
+            return Err(format!(
+                "{key}: a key starting `{REVIEW_KEY}` or `{OUTCOME_KEY}` is for the weekly review, and this \
+                 run is not one"
+            ));
+        }
+        if item.brief.is_some() {
+            return Err(format!(
+                "{key}: a review item asks no owner, so it has no brief"
+            ));
+        }
+        let (wanted, name) = match class {
+            KeyClass::Outcome => (StewardKindOutput::Proposal, "proposal"),
+            _ => (StewardKindOutput::RepeatedFailure, "repeated-failure"),
+        };
+        if item.kind != wanted {
+            return Err(format!("{key}: this review item is kind {name}"));
+        }
+    }
     if item.evidence.is_empty() {
         return Err(format!(
             "{key}: an item that is not a blind spot cites its evidence"
@@ -1270,7 +1635,14 @@ fn validate_item(
         ));
     }
     let rung = ladder(item.rung);
-    let request = plain_boundary_text(item.request.unwrap_or_default().trim())
+    if class == KeyClass::Outcome && role.may_change(rung) {
+        return Err(format!(
+            "{key}: a report on an earlier review request is recorded above your limit and queues \
+             nothing, so give it a rung above `{}`",
+            role.highest_rung.as_str()
+        ));
+    }
+    let mut request = plain_boundary_text(item.request.unwrap_or_default().trim())
         .map_err(|e| format!("{key}: request: {e}"))?;
     let brief = item
         .brief
@@ -1282,6 +1654,46 @@ fn validate_item(
             "{key}: rung {} is at or below your limit, so the item needs a request to queue",
             rung.as_str()
         ));
+    }
+    match class {
+        KeyClass::Routine => {}
+        KeyClass::Outcome => {}
+        KeyClass::Review => {
+            if !role.may_change(rung) {
+                return Err(format!(
+                    "{key}: a review request is at a rung you may change (at or below `{}`), so that it \
+                     is queued and built like any other",
+                    role.highest_rung.as_str()
+                ));
+            }
+            // A request that follows up or depends on a job is refused by the reading, so it is refused
+            // here, with the reason. Citing a job as evidence is not a dependency.
+            if !crate::reading::followed_up_ids(&request).is_empty()
+                || !crate::reading::dependency_ids_in(&request).is_empty()
+            {
+                return Err(format!(
+                    "{key}: a review request does not follow up on or depend on a job; cite the jobs on \
+                     its `Evidence:` line instead"
+                ));
+            }
+            // Athena writes the evidence into the request, before the length check, so the finished text is
+            // what is checked.
+            let mut jobs: Vec<&str> = Vec::new();
+            for reference in evidence.iter().filter(|r| r.kind == RefKind::Job) {
+                if !jobs.contains(&reference.value.as_str()) {
+                    jobs.push(reference.value.as_str());
+                }
+            }
+            jobs.truncate(MAX_EVIDENCE_LINE);
+            request = format!(
+                "{}\n\nEvidence: {}",
+                request.trim_end(),
+                jobs.iter()
+                    .map(|j| format!("job {j}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
     }
     if request.chars().count() > MAX_REQUEST {
         return Err(format!(
@@ -1331,7 +1743,133 @@ fn check_brief(raw: StewardBriefOutput) -> Result<OwnerBrief, String> {
 // ---------------------------------------------------------------------------------------------------------
 // The brief
 
+/// What the weekly design review adds to the brief.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewBrief {
+    pub why: ReviewWhy,
+    /// The window starts here.
+    pub since: Timestamp,
+    /// The day of this review, `YYYY-MM-DD`: the last part of a request's key.
+    pub date: String,
+    /// The areas patched at least three times in the window.
+    pub rises: Vec<AreaRise>,
+    /// Each earlier review request: key, title and the day it was queued.
+    pub earlier_requests: Vec<(String, String, String)>,
+    /// Each earlier report on a review request: key and title.
+    pub earlier_outcomes: Vec<(String, String)>,
+    /// The repeated causes Athena already files requests for ([`cause_lines`]).
+    pub causes: Vec<String>,
+}
+
+/// One line for each repeated cause of the error review, the newest 30: the cause, how many jobs it was seen
+/// in, and the request that addresses it. A cause text that cannot be reworded is withheld.
+pub fn cause_lines(causes: &[crate::hestia::RepeatedCause]) -> Vec<String> {
+    let start = causes.len().saturating_sub(30);
+    causes[start..]
+        .iter()
+        .map(|c| {
+            let text = plain_boundary_text(c.cause.trim())
+                .unwrap_or_else(|_| "cause text withheld".to_string());
+            let request = match &c.request {
+                Some(r) => format!("request {} ({})", r.job, r.state),
+                None => "no request yet; Athena files one".to_string(),
+            };
+            format!("{text} ({} jobs; {request})", c.jobs.len())
+        })
+        .collect()
+}
+
+/// The weekly review's section of the brief.
+fn review_section(review: &ReviewBrief) -> String {
+    let mut text = String::from("\n## Weekly review\n\n");
+    let trigger = match &review.why {
+        ReviewWhy::Week => format!("{REVIEW_DAYS} days have passed since the last review"),
+        ReviewWhy::Area(area) => format!("`{area}` is patched again and again"),
+    };
+    text.push_str(&format!(
+        "This run is also Athena's weekly design review. It started because {trigger}. The window is the \
+         commits made after {}. Review Athena's week: read the changes to main, the job outcomes, the \
+         interventions and the restarts, and the design notes. Name the areas that keep getting patched, one \
+         failure at a time, and the design fact underneath each; then queue at most {MAX_REVIEW_REQUESTS} \
+         design-level requests for Athena to build.\n\n",
+        review.since
+    ));
+    text.push_str(
+        "Read, in this workspace:\n\
+         - `GIT-LOG.txt`: the last 200 commits on main, newest first, each with its commit time and the files \
+         it changed. A landed job is one commit, so count patches by the files, not by a commit tag.\n\
+         - `records/jobs`: each job's request, outcome and failed checks.\n\
+         - `records/interventions` and `records/restarts`: the times a person stepped in by hand, and the \
+         restarts.\n\
+         - `docs/design`: the design notes. A note that names the deeper fix for an area and was never built \
+         is the best evidence.\n\n",
+    );
+    if review.rises.is_empty() {
+        text.push_str("Counted by Athena: no area was patched three times in the window.\n\n");
+    } else {
+        text.push_str(
+            "Counted by Athena (commits in the window / earlier commits touching the area):\n",
+        );
+        for r in &review.rises {
+            text.push_str(&format!(
+                "- `{}`: {} of {} in the window, {} of {} before it\n",
+                r.area, r.in_window, r.window_commits, r.earlier, r.earlier_commits
+            ));
+        }
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "Each request is an item with key `{REVIEW_KEY}<area>:{date}` (a short area slug), kind \
+         `repeated-failure`, the `implementation` rung, a null `brief`, and a `request` that says the design \
+         change to build, names the files to change as `Files:`, and gives bullets for acceptance. Cite at \
+         least two jobs as evidence; Athena adds them to the request as an `Evidence:` line. Do not write \
+         'follow up' or 'depends on' a job in a request. The owner is not asked: the requests are queued and \
+         built like any other. Athena accepts at most {MAX_REVIEW_REQUESTS} and rejects the rest, so choose the \
+         best.\n\n",
+        date = review.date
+    ));
+    text.push_str("### Did the patching fall?\n\n");
+    if review.earlier_requests.is_empty() {
+        text.push_str("No earlier review request exists yet.\n\n");
+    } else {
+        text.push_str(
+            "For each area an earlier review request named, count the patches to that area since that \
+             request (the changed files in `GIT-LOG.txt` and the jobs in `records/jobs`) against the same \
+             length of time before it, and report whether the count fell. Report it as an item with key \
+             `review-outcome:<area>:<request-date>:<review-date>` (the request's day and this review's day), \
+             kind `proposal`, the `design-decisions` rung, a null `brief` and a null `request`; its evidence \
+             cites at least two jobs or paths and its title says the two counts. Where the request's job has \
+             not landed, say 'not built yet' and give no fall. Earlier review requests:\n",
+        );
+        for (key, title, date) in &review.earlier_requests {
+            text.push_str(&format!("- {key} ({date}): {title}\n"));
+        }
+        text.push('\n');
+    }
+    if !review.earlier_outcomes.is_empty() {
+        text.push_str("Already reported (a key reported again is dropped):\n");
+        for (key, title) in review.earlier_outcomes.iter().rev().take(60) {
+            text.push_str(&format!("- {key}: {title}\n"));
+        }
+        text.push('\n');
+    }
+    text.push_str("### Causes Athena already files requests for\n\n");
+    if review.causes.is_empty() {
+        text.push_str("None yet.\n");
+    } else {
+        text.push_str(
+            "Athena's error review files a request for each of these repeated causes. Do not queue a review \
+             request that restates one; cite them as evidence of repeated patching instead.\n",
+        );
+        for line in &review.causes {
+            text.push_str(&format!("- {line}\n"));
+        }
+    }
+    text
+}
+
 /// The steward's user prompt: what is in its workspace, what Athena counted, and what is already queued.
+/// With `review`, it also holds the weekly design review's section.
 pub fn brief(
     role: &RoleDefinition,
     readable: &[&str],
@@ -1339,11 +1877,13 @@ pub fn brief(
     failures: &BTreeMap<String, Vec<JobId>>,
     known_keys: &BTreeSet<String>,
     audience: Option<&AudienceRating>,
+    review: Option<&ReviewBrief>,
 ) -> String {
     let mut text = String::from("# Steward run\n\n");
     text.push_str(
         "You work read-only in the current directory, which holds Athena's code, a copy of `records/`, and \
-         `GIT-LOG.txt` (recent commit subjects; the full history is not available). Inspect it with Read, \
+         `GIT-LOG.txt` (the last commits on main: commit time, subject and changed files; the full history \
+         is not available). Inspect it with Read, \
          Grep, Glob, `git log|show|diff|status`, and `ls`. Read GitHub with `gh run list|view`, \
          `gh pr list|view`, and `gh api <endpoint>` (GET only). Nothing else runs.\n\n",
     );
@@ -1395,6 +1935,9 @@ pub fn brief(
     }
     for key in known_keys.iter().rev().take(200) {
         text.push_str(&format!("- {key}\n"));
+    }
+    if let Some(review) = review {
+        text.push_str(&review_section(review));
     }
     text.push_str(
         "\n## Your report\n\nReturn `items`: at most 20, empty when there is nothing to report. Each cites \
@@ -1478,6 +2021,7 @@ fn consult(
     role: &RoleDefinition,
     records: &Records,
     now: Timestamp,
+    review: Option<&ReviewBrief>,
 ) -> Result<(Consulted, Vec<&'static str>)> {
     let head = athena.head()?;
     let jc = JobConfig::at(&athena.git, &head)?;
@@ -1501,6 +2045,7 @@ fn consult(
         &repeated_failures(records),
         &known_keys,
         crate::audience::latest(records),
+        review,
     );
     let composed: Composed = steward_system_prompt(&role.prompt, role.version);
     let grant = ToolGrant {
@@ -1558,7 +2103,7 @@ fn consult(
     }
     let report: StewardOutput = serde_json::from_value(output.structured.unwrap_or_default())
         .context("the steward returned no valid report")?;
-    let mut validated = validate_items(report.items, role, records);
+    let mut validated = validate_items_for(report.items, role, records, review.is_some());
     // What the model wrote goes into records, so it is redacted first.
     let mut text: Vec<String> = validated
         .changes
@@ -1584,12 +2129,63 @@ fn consult(
 /// them with the role definition (when it is not yet recorded) and the invocation records in one records
 /// commit. Does nothing, and commits nothing, when there is nothing to queue. A nested run makes no model
 /// call and does nothing.
+///
+/// A run is also the weekly design review when one is due ([`claim_review`]): the brief then holds the review
+/// section and the report may hold review requests.
 pub fn run(
     athena: &Athena,
     view: &dyn View,
     applier: &dyn Applier,
     role: &RoleDefinition,
     now: Timestamp,
+) -> Result<Report> {
+    run_pass(athena, view, applier, role, now, None)
+}
+
+/// The review as the run's `ReviewBrief`, from the records.
+fn review_brief(due: &ReviewDue, records: &Records, now: Timestamp) -> ReviewBrief {
+    let by_prefix = |prefix: &str| -> Vec<&WorkItem> {
+        let mut items: Vec<&WorkItem> = records
+            .work_items
+            .iter()
+            .filter(|w| w.key.starts_with(prefix))
+            .collect();
+        items.sort_by_key(|w| w.at);
+        items
+    };
+    ReviewBrief {
+        why: due.why.clone(),
+        since: due.since,
+        date: now.strftime("%Y-%m-%d").to_string(),
+        rises: due.rises.clone(),
+        earlier_requests: by_prefix(REVIEW_KEY)
+            .into_iter()
+            .map(|w| {
+                (
+                    w.key.clone(),
+                    w.title.clone(),
+                    w.at.strftime("%Y-%m-%d").to_string(),
+                )
+            })
+            .collect(),
+        earlier_outcomes: by_prefix(OUTCOME_KEY)
+            .into_iter()
+            .map(|w| (w.key.clone(), w.title.clone()))
+            .collect(),
+        causes: cause_lines(&crate::hestia::repeated_causes(records)),
+    }
+}
+
+/// [`run`], with the review decided already when `decided` is set (the caller claimed it, as
+/// `note_finished` does before it starts the run); otherwise the review is claimed here, once the records
+/// can be read.
+fn run_pass(
+    athena: &Athena,
+    view: &dyn View,
+    applier: &dyn Applier,
+    role: &RoleDefinition,
+    now: Timestamp,
+    decided: Option<Option<ReviewDue>>,
 ) -> Result<Report> {
     if athena.nested.is_some() {
         return Ok(Report::default());
@@ -1620,7 +2216,13 @@ pub fn run(
                     "A record file could not be read as a record",
                 ));
             }
-            let (consulted, unreadable) = consult(athena, view, role, &records, now)?;
+            let due = match decided {
+                Some(due) => due,
+                None => claim_review(&athena.state, view.history().as_deref(), now)?,
+            };
+            let review = due.as_ref().map(|d| review_brief(d, &records, now));
+            let (consulted, unreadable) =
+                consult(athena, view, role, &records, now, review.as_ref())?;
             for source in unreadable {
                 candidates.push(blind_spot_change(
                     source,
@@ -2674,7 +3276,7 @@ mod tests {
         )]);
         let known = BTreeSet::from(["blind-spot:github".to_string()]);
         let names: Vec<&str> = SOURCES.iter().map(|s| s.name).collect();
-        let text = brief(&role, &names, &["git-log"], &failures, &known, None);
+        let text = brief(&role, &names, &["git-log"], &failures, &known, None, None);
         assert!(text.contains("## Audience rating"));
         assert!(text.contains("No audience rating"));
         for name in [
@@ -2700,6 +3302,7 @@ mod tests {
             &["git-log"],
             &BTreeMap::new(),
             &BTreeSet::new(),
+            None,
             None,
         );
         assert!(!without.contains("- git-log: GIT-LOG.txt"));
@@ -3620,5 +4223,903 @@ mod tests {
         release.send(()).unwrap();
         finished.recv().unwrap();
         wait_for_background();
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // The weekly design review
+
+    fn days_before(at: Timestamp, days: i64) -> Timestamp {
+        Timestamp::from_second(at.as_second() - days * 86_400).unwrap()
+    }
+
+    fn review_now() -> Timestamp {
+        "2026-12-24T12:00:00Z".parse().unwrap()
+    }
+
+    fn commit(hash: &str, at: Timestamp, paths: &[&str]) -> HistoryCommit {
+        HistoryCommit {
+            hash: hash.into(),
+            date: at.to_string()[..10].to_string(),
+            committed_at: at.to_string(),
+            subject: format!("change {hash}"),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    /// A log with `window_total` commits after `since` and `earlier_total` before it. The first `*_hits` of
+    /// each touch `path`; the others touch only a document.
+    fn log_around(
+        since: Timestamp,
+        path: &str,
+        (window_hits, window_total): (usize, usize),
+        (earlier_hits, earlier_total): (usize, usize),
+    ) -> Vec<HistoryCommit> {
+        let mut log = Vec::new();
+        for i in 0..window_total {
+            let at = Timestamp::from_second(since.as_second() + 60 * (i as i64 + 1)).unwrap();
+            let paths: &[&str] = if i < window_hits {
+                &[path]
+            } else {
+                &["docs/a.md"]
+            };
+            log.push(commit(&format!("w{i}"), at, paths));
+        }
+        for i in 0..earlier_total {
+            let at = Timestamp::from_second(since.as_second() - 60 * (i as i64 + 1)).unwrap();
+            let paths: &[&str] = if i < earlier_hits {
+                &[path]
+            } else {
+                &["docs/a.md"]
+            };
+            log.push(commit(&format!("e{i}"), at, paths));
+        }
+        log
+    }
+
+    fn fires(log: &[HistoryCommit], since: Timestamp) -> bool {
+        matches!(
+            review_due(Some(since), Some(log), review_now()),
+            Some(ReviewDue {
+                why: ReviewWhy::Area(_),
+                ..
+            })
+        )
+    }
+
+    #[test]
+    fn an_area_is_a_production_rust_file_or_its_module_directory() {
+        assert_eq!(
+            areas_of("crates/x/src/m/a.rs"),
+            ["crates/x/src/m/a.rs", "crates/x/src/m/"]
+        );
+        assert_eq!(areas_of("crates/x/src/a.rs"), ["crates/x/src/a.rs"]);
+        assert_eq!(
+            areas_of("xtask/src/b/c/d.rs"),
+            ["xtask/src/b/c/d.rs", "xtask/src/b/"]
+        );
+        for path in [
+            "crates/x/src/tests.rs",
+            "crates/x/src/m/tests.rs",
+            "crates/x/src/run_pin_tests.rs",
+            "crates/x/tests/t.rs",
+            "docs/a.md",
+            "CHANGELOG.md",
+            "crates/x/src/data.json",
+            "build.rs",
+        ] {
+            assert!(areas_of(path).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_weekly_trigger_fires_after_seven_days_and_not_before() {
+        let now = review_now();
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().join("repo"));
+        set_last_review(&state, days_before(now, 8)).unwrap();
+        let due = claim_review(&state, None, now).unwrap();
+        assert_eq!(due.map(|d| d.why), Some(ReviewWhy::Week));
+        assert_eq!(last_review(&state), Some(now), "the claim is recorded");
+        assert_eq!(
+            claim_review(&state, None, now).unwrap(),
+            None,
+            "a second call before seven days starts nothing"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().join("repo"));
+        let six = days_before(now, 6);
+        set_last_review(&state, six).unwrap();
+        assert_eq!(claim_review(&state, None, now).unwrap(), None);
+        assert_eq!(last_review(&state), Some(six), "nothing is written");
+        // The line is at seven days.
+        let seven = days_before(now, 7);
+        assert!(review_due(Some(seven), None, now).is_some());
+        assert!(
+            review_due(
+                Some(Timestamp::from_second(seven.as_second() + 1).unwrap()),
+                None,
+                now
+            )
+            .is_none()
+        );
+        // A stamp in the future is never due.
+        assert!(
+            review_due(
+                Some(Timestamp::from_second(now.as_second() + 60).unwrap()),
+                None,
+                now
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_first_look_seeds_the_stamp_and_starts_nothing() {
+        let now = review_now();
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().join("repo"));
+        assert_eq!(last_review(&state), None);
+        assert_eq!(claim_review(&state, None, now).unwrap(), None);
+        assert_eq!(last_review(&state), Some(now));
+        // An unreadable stamp is a first look too.
+        std::fs::write(last_review_path(&state), "not a time\n").unwrap();
+        assert_eq!(claim_review(&state, None, now).unwrap(), None);
+        assert_eq!(last_review(&state), Some(now));
+    }
+
+    #[test]
+    fn the_area_trigger_fires_on_a_burst_and_not_on_steady_churn() {
+        let now = review_now();
+        // The stamp is a day old, so the weekly trigger cannot help.
+        let since = days_before(now, 1);
+        let hot = "crates/x/src/a.rs";
+        assert!(
+            fires(&log_around(since, hot, (8, 16), (5, 100)), since),
+            "a burst"
+        );
+        assert!(
+            !fires(&log_around(since, hot, (8, 16), (50, 100)), since),
+            "steady churn"
+        );
+        assert!(
+            !fires(&log_around(since, hot, (7, 16), (0, 100)), since),
+            "one under the floor"
+        );
+        // A touch from before the stamp is not in the window.
+        let mut before = log_around(since, hot, (7, 16), (0, 100));
+        before.push(commit("old", days_before(since, 1), &[hot]));
+        assert!(!fires(&before, since), "a touch before the stamp");
+        assert!(
+            !fires(&log_around(since, hot, (8, 16), (0, 39)), since),
+            "a short baseline"
+        );
+        assert!(
+            fires(&log_around(since, hot, (8, 16), (0, 40)), since),
+            "the shortest baseline"
+        );
+        for other in [
+            "crates/x/src/tests.rs",
+            "crates/x/src/a_tests.rs",
+            "crates/x/tests/t.rs",
+            "docs/design/x.md",
+            "CHANGELOG.md",
+        ] {
+            assert!(
+                !fires(&log_around(since, other, (12, 16), (0, 100)), since),
+                "{other}"
+            );
+        }
+        // A module directory counts the touches of all its files.
+        let mut log = log_around(since, "docs/a.md", (0, 0), (0, 100));
+        for (i, file) in ["a.rs", "b.rs", "c.rs"].iter().cycle().take(8).enumerate() {
+            let at = Timestamp::from_second(since.as_second() + 60 * (i as i64 + 1)).unwrap();
+            log.push(commit(
+                &format!("m{i}"),
+                at,
+                &[&format!("crates/x/src/m/{file}")],
+            ));
+        }
+        for i in 0..8 {
+            let at = Timestamp::from_second(since.as_second() + 3600 + 60 * i).unwrap();
+            log.push(commit(&format!("d{i}"), at, &["docs/a.md"]));
+        }
+        let due = review_due(Some(since), Some(&log), now).unwrap();
+        assert_eq!(due.why, ReviewWhy::Area("crates/x/src/m/".into()));
+        assert_eq!(due.since, since);
+        assert!(
+            due.rises
+                .iter()
+                .any(|r| r.area == "crates/x/src/m/a.rs" && r.in_window == 3)
+        );
+
+        // Claimed: the stamp is rewritten, and the next call starts nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().join("repo"));
+        set_last_review(&state, since).unwrap();
+        let log = log_around(since, hot, (8, 16), (5, 100));
+        assert!(claim_review(&state, Some(&log), now).unwrap().is_some());
+        assert_eq!(last_review(&state), Some(now));
+        assert_eq!(claim_review(&state, Some(&log), now).unwrap(), None);
+    }
+
+    #[test]
+    fn the_drain_rs_counts_of_18_to_24_december_do_not_fire_the_area_trigger() {
+        // drain.rs was in 11 of the 33 commits of 18 to 24 December and 29 of the 167 before (read from
+        // HISTORY.txt): 1.9 times its usual share, under the 2 times the rule asks for.
+        let now = review_now();
+        let since = days_before(now, 6);
+        let path = "crates/athena-cli/src/drain.rs";
+        assert!(!fires(&log_around(since, path, (11, 33), (29, 167)), since));
+        assert!(fires(&log_around(since, path, (14, 33), (29, 167)), since));
+    }
+
+    #[test]
+    fn a_trigger_with_no_history_leaves_only_the_weekly_one() {
+        let now = review_now();
+        assert!(review_due(Some(days_before(now, 1)), None, now).is_none());
+        assert!(review_due(Some(days_before(now, 8)), None, now).is_some());
+    }
+
+    #[test]
+    fn the_git_log_and_history_leave_out_hidden_paths() {
+        let (dir, git) = scratch_repo(&[
+            ("secret/.gitattributes", "* athena-exclude\n".to_string()),
+            ("secret/plan.md", "plan\n".to_string()),
+            ("src/a.rs", "fn a() {}\n".to_string()),
+        ]);
+        let write_commit = |path: &str, text: &str, subject: &str| {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+            git.run(["add", "-A"]).unwrap();
+            git.run(["commit", "-q", "-m", subject]).unwrap();
+        };
+        write_commit("secret/x.md", "x\n", "secret only");
+        write_commit("records/jobs/x.json", "{}\n", "records only");
+        write_commit("src/a.rs", "fn a() { 1; }\n", "visible");
+        let view = GitView { git: &git };
+        let history = view.history().unwrap();
+        let subjects: Vec<&str> = history.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects, ["visible", "c0"]);
+        assert_eq!(history[0].paths, ["src/a.rs"]);
+        for c in &history {
+            assert!(
+                c.committed_at.parse::<Timestamp>().is_ok(),
+                "{}",
+                c.committed_at
+            );
+            assert!(commit_time(c).is_some());
+            assert!(
+                c.paths
+                    .iter()
+                    .all(|p| !p.contains("secret") && !p.starts_with("records"))
+            );
+        }
+        let work = tempfile::tempdir().unwrap();
+        let workspace = work.path().join("ws");
+        assert!(view.workspace(&workspace).unwrap().is_empty());
+        let text = std::fs::read_to_string(workspace.join(GIT_LOG_FILE)).unwrap();
+        assert!(text.contains("\n    src/a.rs\n"), "{text}");
+        assert!(text.contains(&history[0].committed_at), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("records/"), "{text}");
+        assert!(
+            !text.contains("secret only") && !text.contains("records only"),
+            "the hidden-only commits are not listed: {text}"
+        );
+    }
+
+    // -- validation of a review report
+
+    fn review_item(key: &str, jobs: &[&str], request: &str) -> StewardItemOutput {
+        StewardItemOutput {
+            kind: StewardKindOutput::RepeatedFailure,
+            key: key.into(),
+            title: format!("The design fact under {key}"),
+            rung: RungOutput::Implementation,
+            source: StewardRefOutput {
+                kind: RefKindOutput::Path,
+                value: "records/jobs".into(),
+            },
+            evidence: jobs
+                .iter()
+                .map(|j| StewardRefOutput {
+                    kind: RefKindOutput::Job,
+                    value: j.to_string(),
+                })
+                .collect(),
+            request: Some(request.into()),
+            brief: None,
+        }
+    }
+
+    const JOB_A: &str = "20261010-153012-k7q2";
+    const REVIEW_REQUEST: &str = "Make restart recovery one state machine\n\nThe restart paths were patched seven times.\n\n- Every restart path calls the one function\n- fmt, clippy and test pass\n\nFiles: crates/athena-core/src/steward.rs";
+
+    fn four_review_items() -> Vec<StewardItemOutput> {
+        ["review:a", "review:b", "review:c", "review:d"]
+            .iter()
+            .map(|k| review_item(k, &[JOB_A, SECOND_JOB], REVIEW_REQUEST))
+            .collect()
+    }
+
+    fn work_item(key: &str, kind: WorkItemKind) -> WorkItem {
+        WorkItem {
+            id: RecordId::generate(at()),
+            at: at(),
+            role: "steward".into(),
+            kind,
+            key: key.into(),
+            title: format!("Earlier {key}"),
+            rung: Ladder::Implementation,
+            source: Reference::path("records/jobs"),
+            evidence: vec![Reference::path("records/jobs")],
+            brief: None,
+        }
+    }
+
+    #[test]
+    fn a_review_accepts_three_requests_and_rejects_the_fourth_with_a_reason() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let valid = validate_items_for(four_review_items(), &role, &records, true);
+        let keys: Vec<&str> = valid.changes.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["review:a", "review:b", "review:c"]);
+        assert_eq!(valid.rejected.len(), 1, "{:?}", valid.rejected);
+        assert!(
+            valid.rejected[0].contains("review:d"),
+            "{:?}",
+            valid.rejected
+        );
+        assert!(
+            valid.rejected[0].contains("at most 3"),
+            "{:?}",
+            valid.rejected
+        );
+        for change in &valid.changes {
+            assert_eq!(change.kind, WorkItemKind::RepeatedFailure);
+            assert_eq!(change.rung, Ladder::Implementation);
+            assert!(change.brief.is_none());
+            assert!(
+                change
+                    .request
+                    .ends_with(&format!("Evidence: job {JOB_A}, job {SECOND_JOB}")),
+                "{}",
+                change.request
+            );
+        }
+    }
+
+    #[test]
+    fn a_routine_run_is_not_capped_at_three() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let items: Vec<StewardItemOutput> = (0..4)
+            .map(|n| {
+                item(
+                    StewardKindOutput::Proposal,
+                    &format!("k{n}"),
+                    RungOutput::DesignDecisions,
+                )
+            })
+            .collect();
+        for review in [false, true] {
+            let valid = validate_items_for(items.clone(), &role, &records, review);
+            assert_eq!(
+                valid.changes.len(),
+                4,
+                "review {review}: {:?}",
+                valid.rejected
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_item_citing_one_instance_is_rejected() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let one = review_item("review:a", &[JOB_A, JOB_A], REVIEW_REQUEST);
+        let valid = validate_items_for(vec![one], &role, &records, true);
+        assert!(valid.changes.is_empty());
+        assert!(
+            valid.rejected[0].contains("one instance is not a general weakness"),
+            "{:?}",
+            valid.rejected
+        );
+    }
+
+    #[test]
+    fn a_review_item_with_a_brief_is_rejected() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let mut request = review_item("review:a", &[JOB_A, SECOND_JOB], REVIEW_REQUEST);
+        request.brief = Some(brief_output());
+        let mut outcome = review_item(
+            "review-outcome:a:2026-12-24:2026-12-31",
+            &[JOB_A, SECOND_JOB],
+            "",
+        );
+        outcome.kind = StewardKindOutput::Proposal;
+        outcome.rung = RungOutput::DesignDecisions;
+        outcome.request = None;
+        outcome.brief = Some(brief_output());
+        let valid = validate_items_for(vec![request, outcome], &role, &records, true);
+        assert!(valid.changes.is_empty(), "{:?}", valid.changes);
+        assert_eq!(valid.rejected.len(), 2);
+        for reason in &valid.rejected {
+            assert!(reason.contains("asks no owner"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_review_key_outside_a_review_run_is_rejected() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let valid = validate_items(four_review_items(), &role, &records);
+        assert!(valid.changes.is_empty());
+        assert_eq!(valid.rejected.len(), 4);
+        assert!(
+            valid.rejected[0].contains("weekly review"),
+            "{:?}",
+            valid.rejected
+        );
+    }
+
+    #[test]
+    fn a_review_item_of_kind_proposal_is_rejected() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let mut proposal = review_item("review:a", &[JOB_A, SECOND_JOB], REVIEW_REQUEST);
+        proposal.kind = StewardKindOutput::Proposal;
+        let valid = validate_items_for(vec![proposal], &role, &records, true);
+        assert!(valid.changes.is_empty());
+        assert!(
+            valid.rejected[0].contains("repeated-failure"),
+            "{:?}",
+            valid.rejected
+        );
+        // A request above the limit would only be recorded, and the review means to queue it.
+        let mut high = review_item("review:b", &[JOB_A, SECOND_JOB], REVIEW_REQUEST);
+        high.rung = RungOutput::DesignDecisions;
+        let valid = validate_items_for(vec![high], &role, &records, true);
+        assert!(valid.changes.is_empty());
+        assert!(
+            valid.rejected[0].contains("you may change"),
+            "{:?}",
+            valid.rejected
+        );
+    }
+
+    #[test]
+    fn a_review_request_that_follows_up_or_depends_on_a_job_is_rejected() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let follow = format!("{REVIEW_REQUEST}\n\nFollow up on job {JOB_A}");
+        let depends = format!("{REVIEW_REQUEST}\n\nDepends on {JOB_A}");
+        let cites = format!("{REVIEW_REQUEST}\n\nSeen in {JOB_A} and {SECOND_JOB}");
+        let items = vec![
+            review_item("review:a", &[JOB_A, SECOND_JOB], &follow),
+            review_item("review:b", &[JOB_A, SECOND_JOB], &depends),
+            review_item("review:c", &[JOB_A, SECOND_JOB], &cites),
+        ];
+        let valid = validate_items_for(items, &role, &records, true);
+        let keys: Vec<&str> = valid.changes.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["review:c"], "{:?}", valid.rejected);
+        assert_eq!(valid.rejected.len(), 2);
+        assert!(
+            valid
+                .rejected
+                .iter()
+                .all(|r| r.contains("follow up on or depend on")),
+            "{:?}",
+            valid.rejected
+        );
+    }
+
+    #[test]
+    fn a_review_request_is_checked_for_length_after_the_evidence_line() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let padded = |chars: usize| {
+            let mut text = String::from("Make one design change\n\n");
+            while text.chars().count() < chars {
+                text.push_str("word ");
+            }
+            text.truncate(chars);
+            text
+        };
+        let long = padded(3995);
+        assert!(long.chars().count() <= MAX_REQUEST);
+        let ok = padded(3500);
+        let valid = validate_items_for(
+            vec![
+                review_item("review:long", &[JOB_A, SECOND_JOB], &long),
+                review_item("review:ok", &[JOB_A, SECOND_JOB], &ok),
+            ],
+            &role,
+            &records,
+            true,
+        );
+        assert_eq!(valid.changes.len(), 1, "{:?}", valid.rejected);
+        assert_eq!(valid.changes[0].key, "review:ok");
+        let text = &valid.changes[0].request;
+        assert!(text.chars().count() <= MAX_REQUEST);
+        assert!(text.lines().last().unwrap().starts_with("Evidence: job "));
+        assert!(valid.rejected[0].contains("4000"), "{:?}", valid.rejected);
+    }
+
+    #[test]
+    fn a_known_review_key_takes_no_cap_slot() {
+        let role = steward(at());
+        let mut records = records_with_job(JOB_A);
+        records
+            .work_items
+            .push(work_item("review:a", WorkItemKind::RepeatedFailure));
+        let valid = validate_items_for(four_review_items(), &role, &records, true);
+        let keys: Vec<&str> = valid.changes.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["review:b", "review:c", "review:d"],
+            "{:?}",
+            valid.rejected
+        );
+        assert_eq!(valid.rejected.len(), 1);
+        assert!(
+            valid.rejected[0].contains("already recorded"),
+            "{:?}",
+            valid.rejected
+        );
+        // A key repeated in one report takes one slot.
+        let mut twice = four_review_items();
+        twice[1].key = "review:a".into();
+        let valid = validate_items_for(twice, &role, &records_with_job(JOB_A), true);
+        assert_eq!(valid.changes.len(), 3, "{:?}", valid.rejected);
+        assert!(
+            valid.rejected[0].contains("already recorded"),
+            "{:?}",
+            valid.rejected
+        );
+    }
+
+    fn outcome_item(key: &str, rung: RungOutput) -> StewardItemOutput {
+        let mut outcome = review_item(key, &[JOB_A, SECOND_JOB], "");
+        outcome.kind = StewardKindOutput::Proposal;
+        outcome.rung = rung;
+        outcome.request = None;
+        outcome
+    }
+
+    #[test]
+    fn an_outcome_report_is_recorded_above_the_limit_and_queues_nothing() {
+        let role = steward(at());
+        let records = records_with_job(JOB_A);
+        let key = "review-outcome:restart:2026-12-24:2026-12-31";
+        let valid = validate_items_for(
+            vec![
+                outcome_item(key, RungOutput::DesignDecisions),
+                outcome_item(
+                    "review-outcome:b:2026-12-24:2026-12-31",
+                    RungOutput::Implementation,
+                ),
+            ],
+            &role,
+            &records,
+            true,
+        );
+        assert_eq!(valid.changes.len(), 1, "{:?}", valid.rejected);
+        assert_eq!(valid.changes[0].key, key);
+        assert!(valid.changes[0].brief.is_none());
+        assert!(
+            valid.rejected[0].contains("queues nothing"),
+            "{:?}",
+            valid.rejected
+        );
+        let (decision, work) = decide(
+            &role,
+            &valid.changes[0],
+            &RequestQueue,
+            &BTreeSet::new(),
+            at(),
+        )
+        .unwrap();
+        assert_eq!(decision, Decision::Proposed);
+        assert!(
+            crate::work_decisions::open_proposals(&Records {
+                work_items: vec![work],
+                ..Records::default()
+            })
+            .is_empty()
+        );
+    }
+
+    // -- the review run
+
+    struct ReviewView {
+        records: Records,
+        history: Option<Vec<HistoryCommit>>,
+    }
+
+    impl View for ReviewView {
+        fn records(&self) -> Result<Records> {
+            Ok(self.records.clone())
+        }
+
+        fn workspace(&self, dir: &Path) -> Result<Vec<&'static str>> {
+            std::fs::create_dir_all(dir)?;
+            Ok(Vec::new())
+        }
+
+        fn history(&self) -> Option<Vec<HistoryCommit>> {
+            self.history.clone()
+        }
+    }
+
+    fn review_json(key: &str, jobs: &[&str], request: &str) -> serde_json::Value {
+        serde_json::to_value(review_item(key, jobs, request)).unwrap()
+    }
+
+    /// Runs the steward over `records` against a fake model that reports `items` and keeps the prompts it
+    /// was given. `last_review_days` is how old the stamp is.
+    fn run_review(
+        items: Vec<serde_json::Value>,
+        records: Records,
+        last_review_days: i64,
+    ) -> (
+        Report,
+        Athena,
+        Vec<String>,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        use athena_agent::fake::{FakeAgentDriver, FakeTurn};
+        let (dir, state, mut athena) = crate::code_health::tests::set_up();
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&prompts);
+        let output = serde_json::json!({ "items": items });
+        athena.driver = Arc::new(FakeAgentDriver::new(Box::new(move |spec| {
+            seen.lock().unwrap().push(spec.user_prompt.clone());
+            FakeTurn::output(output.clone())
+        })));
+        let now = crate::now();
+        set_last_review(&athena.state, days_before(now, last_review_days)).unwrap();
+        let view = ReviewView {
+            records,
+            history: Some(Vec::new()),
+        };
+        let report = run(&athena, &view, &RequestQueue, &steward(now), now).unwrap();
+        let prompts = prompts.lock().unwrap().clone();
+        (report, athena, prompts, dir, state)
+    }
+
+    fn steward_requests(athena: &Athena) -> Vec<String> {
+        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let mut texts: Vec<String> = records
+            .jobs
+            .values()
+            .filter_map(|j| j.request.as_ref())
+            .filter(|r| r.channel == REQUEST_CHANNEL)
+            .map(|r| r.text.clone())
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn a_review_run_queues_three_of_four_requests_and_rejects_the_fourth() {
+        let items: Vec<serde_json::Value> = ["review:a", "review:b", "review:c", "review:d"]
+            .iter()
+            .map(|k| review_json(k, &[JOB_A, SECOND_JOB], REVIEW_REQUEST))
+            .collect();
+        let (report, athena, prompts, _dir, _state) = run_review(items, records_with_job(JOB_A), 8);
+        assert_eq!(report.applied.len(), 3, "{report:?}");
+        assert_eq!(report.queued, ["review:a", "review:b", "review:c"]);
+        assert_eq!(report.rejected.len(), 1, "{:?}", report.rejected);
+        assert!(
+            report.rejected[0].contains("review:d") && report.rejected[0].contains("at most 3")
+        );
+
+        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        let requests = steward_requests(&athena);
+        assert_eq!(requests.len(), 3, "three jobs on the steward channel");
+        for text in &requests {
+            assert!(
+                text.contains(&format!("Evidence: job {JOB_A}, job {SECOND_JOB}")),
+                "{text}"
+            );
+        }
+        let kinds: Vec<WorkItemKind> = records.work_items.iter().map(|w| w.kind).collect();
+        assert_eq!(kinds, [WorkItemKind::RepeatedFailure; 3]);
+        assert!(
+            records
+                .roles
+                .iter()
+                .any(|r| r.name == "steward" && r.version == 4)
+        );
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("## Weekly review"), "{}", prompts[0]);
+        assert!(crate::work_decisions::open_proposals(&records).is_empty());
+        let stamp = last_review(&athena.state).unwrap();
+        assert!(
+            stamp > days_before(crate::now(), 1),
+            "the claim was written: {stamp}"
+        );
+    }
+
+    #[test]
+    fn a_review_run_over_a_weekly_stamp_that_is_not_due_has_no_review_section() {
+        let items = vec![review_json(
+            "review:a",
+            &[JOB_A, SECOND_JOB],
+            REVIEW_REQUEST,
+        )];
+        let (report, athena, prompts, _dir, _state) = run_review(items, records_with_job(JOB_A), 1);
+        assert!(
+            report.applied.is_empty() && report.queued.is_empty(),
+            "{report:?}"
+        );
+        assert!(
+            report.rejected[0].contains("weekly review"),
+            "{:?}",
+            report.rejected
+        );
+        assert!(!prompts[0].contains("Weekly review"));
+        assert!(steward_requests(&athena).is_empty());
+    }
+
+    #[test]
+    fn a_review_item_of_kind_proposal_records_no_proposal_and_queues_nothing() {
+        let mut item = review_json("review:a", &[JOB_A, SECOND_JOB], REVIEW_REQUEST);
+        item["kind"] = "proposal".into();
+        let (report, athena, _prompts, _dir, _state) =
+            run_review(vec![item], records_with_job(JOB_A), 8);
+        assert!(
+            report.queued.is_empty() && report.applied.is_empty(),
+            "{report:?}"
+        );
+        assert!(
+            report.rejected[0].contains("repeated-failure"),
+            "{:?}",
+            report.rejected
+        );
+        let records = Records::load(&athena.git, &athena.head().unwrap()).unwrap();
+        assert!(records.work_items.is_empty());
+        assert!(steward_requests(&athena).is_empty());
+    }
+
+    #[test]
+    fn a_later_outcome_report_for_the_same_request_is_recorded() {
+        let mut records = records_with_job(JOB_A);
+        records.work_items.push(work_item(
+            "review-outcome:restart:2026-12-24:2026-12-31",
+            WorkItemKind::Proposal,
+        ));
+        let items: Vec<serde_json::Value> = [
+            "review-outcome:restart:2026-12-24:2026-12-31",
+            "review-outcome:restart:2026-12-24:2027-01-07",
+        ]
+        .iter()
+        .map(|k| {
+            let mut v = review_json(k, &[JOB_A, SECOND_JOB], "");
+            v["kind"] = "proposal".into();
+            v["rung"] = "design-decisions".into();
+            v["request"] = serde_json::Value::Null;
+            v
+        })
+        .collect();
+        let (report, athena, _prompts, _dir, _state) = run_review(items, records, 8);
+        assert_eq!(
+            report.queued,
+            ["review-outcome:restart:2026-12-24:2027-01-07"]
+        );
+        assert!(
+            report.applied.is_empty(),
+            "an outcome report queues nothing"
+        );
+        assert!(steward_requests(&athena).is_empty());
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    }
+
+    // -- the review's brief
+
+    fn review_brief_for_test() -> ReviewBrief {
+        let causes = [crate::hestia::RepeatedCause {
+            key: "k".into(),
+            class: None,
+            cause: "the restart path loses the job lock".into(),
+            introspections: vec!["i1".into(), "i2".into()],
+            jobs: vec![JOB_A.into(), SECOND_JOB.into()],
+            request: Some(crate::hestia::AddressingRequest {
+                job: "20261220-100000-abcd".into(),
+                state: "queued".into(),
+                landed: false,
+            }),
+            fixed_by: None,
+            after_fix: Vec::new(),
+        }];
+        ReviewBrief {
+            why: ReviewWhy::Week,
+            since: days_before(review_now(), 7),
+            date: "2026-12-31".into(),
+            rises: vec![AreaRise {
+                area: "crates/x/src/m/".into(),
+                in_window: 9,
+                window_commits: 30,
+                earlier: 3,
+                earlier_commits: 150,
+            }],
+            earlier_requests: vec![(
+                "review:restart-recovery:2026-12-24".into(),
+                "One restart path".into(),
+                "2026-12-24".into(),
+            )],
+            earlier_outcomes: vec![(
+                "review-outcome:restart-recovery:2026-12-24:2026-12-31".into(),
+                "Patches fell from 7 to 2".into(),
+            )],
+            causes: cause_lines(&causes),
+        }
+    }
+
+    fn review_brief_text(review: Option<&ReviewBrief>) -> String {
+        let names: Vec<&str> = SOURCES.iter().map(|s| s.name).collect();
+        brief(
+            &steward(at()),
+            &names,
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            None,
+            review,
+        )
+    }
+
+    #[test]
+    fn the_review_brief_lists_sources_says_the_owner_is_not_asked_and_names_hestias_requests() {
+        let text = review_brief_text(Some(&review_brief_for_test()));
+        let section = text
+            .split("## Weekly review")
+            .nth(1)
+            .expect("a review section");
+        for needle in [
+            "GIT-LOG.txt",
+            "commit time",
+            "files it changed",
+            "records/jobs",
+            "records/interventions",
+            "records/restarts",
+            "docs/design",
+            "The owner is not asked",
+            "built like any other",
+            "at most 3",
+            "`crates/x/src/m/`: 9 of 30",
+            "the restart path loses the job lock",
+            "request 20261220-100000-abcd (queued)",
+            "Do not queue a review request that restates one",
+        ] {
+            assert!(section.contains(needle), "{needle}\n{section}");
+        }
+        assert!(!review_brief_text(None).contains("Weekly review"));
+        assert!(!review_brief_text(None).contains("The owner is not asked"));
+    }
+
+    #[test]
+    fn the_review_brief_asks_for_the_patch_count_since_each_earlier_request() {
+        let text = review_brief_text(Some(&review_brief_for_test()));
+        for needle in [
+            "count the patches to that area since that request",
+            "report whether the count fell",
+            "review-outcome:<area>:<request-date>:<review-date>",
+            "not built yet",
+            "- review:restart-recovery:2026-12-24 (2026-12-24): One restart path",
+            "- review-outcome:restart-recovery:2026-12-24:2026-12-31: Patches fell from 7 to 2",
+            "`review:<area>:2026-12-31`",
+        ] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
+        let mut none = review_brief_for_test();
+        none.earlier_requests.clear();
+        none.earlier_outcomes.clear();
+        assert!(review_brief_text(Some(&none)).contains("No earlier review request exists yet"));
     }
 }

@@ -1,0 +1,34 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261221-171507-ev3j",
+  "round": 1,
+  "at": "2026-12-24T18:23:05.508470041Z",
+  "invocation_seq": 9,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The review pass never enforces kind repeated-failure, so a review item of kind proposal is both queued and approved by the drain into a duplicate job.",
+      "evidence": "validate_item maps any non-RepeatedFailure, non-blind-spot kind to WorkItemKind::Proposal (steward.rs:1292-1295). decide applies a briefless in-limit change and keeps change.kind (steward.rs:957, :970-974), so the recorded WorkItem stays a Proposal with no WorkDecision. open_proposals lists a Proposal with no decision and in_limit true (work_decisions.rs:56-58), and the drain approves it via split_open (drain.rs:5629). Step 5 checks only the `review:` key, at least 2 Job or Commit refs, no brief and the cap. Nothing refuses kind proposal, so the hazard the plan itself names in decision 2 is guarded only by prompt wording, contrary to the 'mechanism' default. Fix: In validate_items_for(.., review=true), reject a request-bound item whose kind is not repeated-failure, with a reason. This also makes the existing 2-distinct-Job rule (steward.rs:1254) the evidence floor, so the weaker 'Job or Commit' check can go. Add a test `a_review_item_of_kind_proposal_is_rejected` that runs it through validate_items_for and through `run`, and asserts no Proposal work item is recorded. Add split_open/open_proposals to the dependents entry with that test.",
+      "location": "Decision 2 / Step 5 (validate_items_for); crates/athena-core/src/steward.rs:1291-1295, :957-974; crates/athena-core/src/work_decisions.rs:51-59; crates/athena-cli/src/drain.rs:5629",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The area trigger counts changes per production file, which flags any frequently edited file (false positives) and misses multi-file areas; it does not detect repeat patching.",
+      "evidence": "In HISTORY.txt, crates/athena-cli/src/drain.rs appears in about 14 commits and crates/athena-core/src/run/mod.rs in about 10 between 2026-12-14 and 2026-12-21 (for example lines 201-411). Most are feature work: 'Detach `athena drain` into a tracked worker' (:317), 'Merge green waiting pull requests between drain jobs' (:237), 'Pick up verified, unmerged jobs' (:252). With 8 commits since the stamp, the trigger fires on drain.rs every few days whatever the work is, so it effectively replaces the weekly cadence with paid runs. The request's areas (restart recovery, flaky tests) span several files and may never reach 8 in one file. The plan's own open question concedes it 'will fire in the first week'. Fix: Make the trigger measure a rise against each file's usual rate, using the same 200-commit log. Fire when a production file's count since the stamp is at least the threshold and at least twice its average weekly count over the rest of the log. Alternatively, also group by module directory. Record the rule and the drain.rs counterexample in D227, and add a test case where steady high churn does not fire and a burst does.",
+      "location": "Decision 4 / Step 3 (area_of, AREA_PATCHES = 8) / Risks; HISTORY.txt",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The review overlaps Hestia's repeated-cause root-cause requests, and the plan does not mention them, so it can queue a second request for the same cause.",
+      "evidence": "hestia::repeated_causes groups introspections by cause and root_cause_request builds a request for each, which covers 'the same failure cause was filed 9 times' from the request. The plan's brief lists only earlier `review:` work items, and its dependents list omits hestia.rs, so the Steward is not told which causes already have a root-cause request. Fix: Have the review section of brief() list Hestia's open and landed root-cause requests (from repeated_causes), and tell the Steward not to repeat them. Add hestia.rs to the dependents list with the reason.",
+      "location": "Dependents list / Step 6 (review section of brief); crates/athena-core/src/hestia.rs:1142, :1290",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan finds the Steward's instructions where the reading says (roles.rs STEWARD_PROMPT/steward(), steward.rs brief/validate_items/run/note_finished). Its file and line references check out: athena_in at code_health.rs:1247 inside pub(crate) mod tests, FakeAgentDriver::new at fake.rs:60, records_with_jobs at steward.rs:2251, scratch_repo at :3545, roles.rs:329/:334 and records.rs:2760. Keeping run's signature and seeding the stamp on first use protects the existing callers and tests. The cap and trigger demonstrations would fail if the behavior were removed. Two findings need revision. (1) The design's guard against duplicate jobs, that review items are kind repeated-failure and not proposal, is not enforced. validate_items_for checks only the key prefix, references, no brief and the cap. A model reporting kind proposal at implementation is queued by decide and also listed by open_proposals, so the drain builds a second job (work_decisions.rs:51-59, drain.rs:5629). (2) The area trigger counts how often one file changes, not how often it is patched. HISTORY.txt shows drain.rs changed by about 14 commits and run/mod.rs by about 10 in 14-21 December, mostly feature work. At 8 per file the trigger fires every few days on ordinary churn, while the multi-file areas the request names may never fire it. A minor overlap with Hestia's repeated-cause root-cause requests is also noted."
+}
