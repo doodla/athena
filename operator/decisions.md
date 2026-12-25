@@ -376,3 +376,9 @@ Athena's decision log, not here. Newest last.
   not pass on proposals whose fix is one more rule.
 - Sri, the same day: "Giving the planner/reviewer access seems worth it" and "Also lift the cost stop" (on moving
   job records off the code branch).
+
+## OP-28. Athena is paused (2026-12-25)
+
+- Sri, 2026-12-25 about 1:30am Pacific: "Pause Athena." The queue was asked to stop after its current job
+  (`athena drain-stop`). Do not start or restart the queue, and start no job by hand, until Sri says to resume.
+  A container restart does not lift this. Lease renewals and status updates go on.
