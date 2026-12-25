@@ -7818,3 +7818,43 @@ should replace those estimates with its figures.
   and stands: the new directory is inside the job directory. Ran: `cargo test -p athena-core the_verifier_builds_the_candidate`
   and `cargo test -p athena-core the_fails_without_run_redirects`; with the `revert_build_dirs` call taken out for a
   moment, the first failed on the directory the reverted build ran in.
+
+## D230 · `approve-work --yes` records the job and its approval first and a detached worker reads it; the help of `retry` and `approve-work` names the time-limit risk
+
+- **Status:** Accepted and built. Files: `crates/athena-core/src/work_decisions.rs` (`queue_approved_work`,
+  `record_approval`), `crates/athena-cli/src/commands.rs` (`approve_work`), `crates/athena-cli/src/main.rs` (help text,
+  the dispatch arm and the help test), `crates/athena-cli/tests/detach.rs` and `CHANGELOG.md`.
+- **Case:** Job 20261104-062100-0mm4 set out to keep a caller's command time limit from ending a job partway, and ended
+  without a candidate. Since then `ask --yes` and `retry --yes` record the request as a queued job and hand it to a
+  detached worker before anything is read (D205). `approve-work --yes` was left: it read the request in the caller's
+  process (`Athena::approve_work` calls `ask`) and detached only after that, in `go_and_report`.
+- **Root cause:** The detach decision for `approve-work` came after the reading, so a time limit during the reading ended
+  the command with no job record and nothing for `athena status` or a drain to resume. The help of neither command said
+  that a time limit ends a run made in the caller's process.
+- **Decision:** `Athena::queue_approved_work` makes the checks `approve_work` makes (an open proposal, a request text
+  that can be made admissible), records the request with `queue_to_run` (no model call), and commits the same approval
+  record naming that job (`record_approval`, shared with `approve_work`). `commands::approve_work` calls it through
+  `detach_queued`, as `retry` does. Without `--yes`, and with `--foreground` or `--json`, `approve_work` and
+  `show_proposal` run as before with the same stdout and exit codes; with `--yes` and one of those two flags stderr gains
+  the notice `detach_queued` prints for any command that reads in the caller. The help of `retry` and `approve-work`
+  (the `yes` argument) says that a caller's command time limit ends a run made in the caller's process and leaves the job
+  interrupted, that `--yes` alone records the job as queued and returns at once with a detached worker, and that
+  `athena status` and the worker log show it and `athena drain` or `athena retry` resume it. Exits: a refusal before
+  anything is committed gives exit 1 with nothing recorded and no worker; a failure of the approval commit after the
+  request commit names the job and starts no worker (the job stays queued, the drain finds it, and the item still shows
+  as open); a worker that cannot start names `athena go <job>` and `athena drain`; a started worker prints the
+  `worker pid` line and exits 0. Commit order for `approve-work --yes`: `Queue a request`, `Approve work item`, then the
+  worker's `Read a request`. No record type, config key or landing rule changes; each commit is of a kind that exists.
+- **Alternatives:** A new `--queue` flag: rejected, the default already returns at once and `--yes` carries the meaning
+  `retry --yes` has. Detaching inside `approve_work` or `ask`: rejected, the drain calls `approve_work` and is itself
+  the supervised process. One commit for the request and the approval: rejected, it changes the commit shape of `ask`
+  and `retry`. `accept-proposal --yes` has the same read-then-detach order and is left for its own job.
+- **Reversal cost:** Low. Point the dispatch arm back at `approve_work` and `show_proposal`, and drop
+  `queue_approved_work`; `record_approval` can stay. Expected share of past accepted readings newly refused by the
+  reading rules: 0% (no reading rule changed).
+- **Provenance:** Cause: the detach decision followed the reading (above). Read in the code: `commands.rs` (`ask`,
+  `retry`), `main.rs` (`detach_queued`, `start_queued_worker`, `go_and_report`), `reading.rs` (`queue_to_run`,
+  `queue_request`), `work_decisions.rs` (`approve_work`) and `steward.rs` (`queued_work`). Ran:
+  `cargo test -p athena-cli --test detach` (the three new tests and `every_run_command_starts_a_detached_session_leader_worker_and_returns`)
+  and `cargo test -p athena-cli retry_and_approve_work_help`. Job 20261104-062100-0mm4 is cited as the case and is not
+  re-judged here.

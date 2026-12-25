@@ -52,6 +52,21 @@ pub(crate) fn retry(job: String, yes: bool, json: bool) -> Result<u8> {
     show_proposal(&athena, proposal, yes, json)
 }
 
+pub(crate) fn approve_work(id: String, yes: bool, json: bool) -> Result<u8> {
+    let athena = open(true)?;
+    // With `--yes` the request built from the work item is recorded as a queued job and the work item is
+    // approved by it before anything is read; a detached worker then reads and runs the job.
+    if let Some(code) = detach_queued(&athena, yes, json, || {
+        athena
+            .queue_approved_work(&id, &Terminal)
+            .map(|(job, _)| job)
+    })? {
+        return Ok(code);
+    }
+    let proposal = athena.approve_work(&id, &Terminal)?;
+    show_proposal(&athena, proposal, yes, json)
+}
+
 pub(crate) fn propose(json: bool) -> Result<u8> {
     let athena = open(true)?;
     let generated = athena.propose(&Terminal)?;

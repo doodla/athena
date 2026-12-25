@@ -9,13 +9,13 @@ mod common;
 
 use athena_agent::fake::FakeAgentDriver;
 use athena_cli::drain::{self, DrainState, PidRecord, Procs, RealProcs, Stop};
-use athena_core::Athena;
 use athena_core::run::GoResult;
 use athena_core::state::{StateDir, WORKER_END, WORKER_START};
 use athena_core::store::{JobState, Records};
+use athena_core::{Athena, Quiet, steward};
 use athena_data::records::{
-    AcceptedBy, AnyRecord, Build, OutcomeState, OwnerBrief, Reference, Request, WorkItem,
-    WorkItemKind,
+    AcceptedBy, AnyRecord, Build, OutcomeState, OwnerBrief, Reference, Request, WorkDecisionState,
+    WorkItem, WorkItemKind,
 };
 use athena_data::roles::Ladder;
 use athena_data::{JobId, RecordId};
@@ -713,6 +713,193 @@ fn retry_yes_records_the_request_first_and_reads_in_a_detached_worker() {
     let queued = position(&format!("Queue a request: try again on {failed}"));
     let read = position("Read a request");
     assert!(read < queued, "newest first: {subjects:#?}");
+}
+
+#[test]
+fn approve_work_queue_first_records_a_queued_job_and_its_approval_and_reads_nothing() {
+    // The path `approve-work --yes` takes before any worker starts: the request is recorded as a queued job
+    // and the work item is approved by it, with no reading and no model call.
+    let fx = seeded();
+    let athena = fx.athena(Scenario::default().script());
+    assert_eq!(athena.status().unwrap().work_proposals.len(), 1);
+
+    let (job, _) = athena.queue_approved_work(ITEM, &Quiet).unwrap();
+
+    let records = Records::load(&fx.git, &fx.head()).unwrap();
+    let recorded = records.jobs.get(job.as_str()).expect("the job is recorded");
+    assert_eq!(recorded.state(), JobState::Queued);
+    let request = recorded.request.as_ref().expect("the request is recorded");
+    assert!(
+        request
+            .text
+            .starts_with("Make readers see the cited records"),
+        "{}",
+        request.text
+    );
+    assert!(
+        request.text.contains("Add the frobnicate option"),
+        "the cited job's content is copied into the request:\n{}",
+        request.text
+    );
+    assert!(recorded.readings.is_empty(), "nothing was read");
+    assert!(recorded.invocations.is_empty(), "no model was called");
+    assert!(recorded.job.is_none() && recorded.candidate.is_none() && recorded.outcome.is_none());
+
+    // The work item's approval names that job, so the item is no longer open.
+    assert_eq!(records.work_decisions.len(), 1);
+    let decision = &records.work_decisions[0];
+    assert_eq!(decision.work_item.as_str(), ITEM);
+    assert_eq!(
+        decision.decision,
+        WorkDecisionState::Approved { job: job.clone() }
+    );
+    assert!(athena.status().unwrap().work_proposals.is_empty());
+
+    // The item is decided: neither a second approval nor a rejection is accepted.
+    let again = athena.queue_approved_work(ITEM, &Quiet).unwrap_err();
+    assert!(
+        format!("{again:#}").contains("already approved"),
+        "{again:#}"
+    );
+    assert!(athena.reject_work(ITEM, "no").is_err());
+}
+
+#[test]
+fn approve_work_yes_records_the_request_first_and_reads_in_a_detached_worker() {
+    let fx = seeded();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut workers = Workers::default();
+    let out = nested(fx.root(), scratch.path(), &["approve-work", ITEM, "--yes"]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    let (pid, job, log) = worker_line(&stdout);
+    let log = PathBuf::from(log);
+    workers.note(pid, &log);
+    assert_eq!(log, log_of(scratch.path(), &job), "{stdout}");
+    // The reading is not on this command's output: the worker reads it.
+    assert!(
+        !stdout.lines().any(|l| l.starts_with("athena · job ")),
+        "the command read in its own process:\n{stdout}"
+    );
+    assert_eq!(
+        stderr.matches("in a detached worker").count(),
+        1,
+        "{stderr}"
+    );
+    for needle in [
+        format!("pid {pid}"),
+        log.display().to_string(),
+        "athena status".to_string(),
+        format!("athena go {job}"),
+        "athena drain".to_string(),
+        format!("athena retry {job}"),
+    ] {
+        assert!(
+            stderr.contains(&needle),
+            "{needle:?} missing from:\n{stderr}"
+        );
+    }
+    // The request is on record, and the work item approved by it, by the time the command has returned.
+    let records = scratch_records(scratch.path());
+    let request = records
+        .jobs
+        .get(&job)
+        .and_then(|j| j.request.clone())
+        .expect("the request is recorded");
+    assert!(
+        request
+            .text
+            .starts_with("Make readers see the cited records"),
+        "{}",
+        request.text
+    );
+    assert_eq!(records.work_decisions.len(), 1);
+    assert_eq!(
+        records.work_decisions[0].decision,
+        WorkDecisionState::Approved {
+            job: JobId::parse(&job).unwrap()
+        }
+    );
+
+    // The worker, alone in its session, reads and then runs: start line, reading, end line, in that order.
+    let log_text = wait_for_worker_end(&log);
+    let (started_pid, session) = start_line(&log_text).expect("a start line");
+    assert_eq!((started_pid, session), (pid, pid), "{log_text}");
+    assert_ne!(session, our_session());
+    let start = log_text.find(WORKER_START).unwrap();
+    let read =
+        reading_text_in(&log_text, &job).unwrap_or_else(|| panic!("no reading in:\n{log_text}"));
+    let end = log_text.rfind(WORKER_END).unwrap();
+    assert!(start < read && read < end, "{log_text}");
+    assert_eq!(exit_code_of(&log_text), "0", "{log_text}");
+    assert!(matches!(
+        job_state(scratch.path(), &job),
+        JobState::Closed(_)
+    ));
+    assert_eq!(accepted_by(scratch.path(), &job), Some(AcceptedBy::Flag));
+
+    // The request was committed before the reading: the queue commit is older than the read commit, and the
+    // approval is recorded between them.
+    let subjects = commit_subjects(scratch.path());
+    let position = |prefix: &str| {
+        subjects
+            .iter()
+            .position(|s| s.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix:?} in {subjects:#?}"))
+    };
+    let queued = position("Queue a request: Make readers see the cited records");
+    let approved = position(&format!("Approve work item {ITEM}"));
+    let read = position("Read a request");
+    assert!(
+        read < approved && approved < queued,
+        "newest first: {subjects:#?}"
+    );
+}
+
+#[test]
+fn a_queued_approval_is_found_and_run_by_a_foreground_drain() {
+    // A worker that never started (or was lost) leaves the approved job queued; the drain picks it up.
+    let fx = seeded();
+    let scratch = tempfile::tempdir().unwrap();
+    queue(fx.root(), scratch.path(), "write down a note");
+    let athena = scratch_athena(scratch.path());
+    let (job, _) = athena.queue_approved_work(ITEM, &Quiet).unwrap();
+
+    let records = scratch_records(scratch.path());
+    let listed = steward::queued_work(&records);
+    let found = listed
+        .iter()
+        .find(|q| q.job == job)
+        .unwrap_or_else(|| panic!("the approved job is not in the drain's queue: {listed:?}"));
+    assert!(!found.read);
+    assert_eq!(job_state(scratch.path(), job.as_str()), JobState::Queued);
+    assert!(!log_of(scratch.path(), job.as_str()).exists());
+
+    let out = nested(
+        fx.root(),
+        scratch.path(),
+        &["drain", "--budget", "1000", "--foreground"],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "{stderr}\n{stdout}"
+    );
+    assert!(matches!(
+        job_state(scratch.path(), job.as_str()),
+        JobState::Closed(_)
+    ));
+    // The drain lists an approved job once: the item still has the one decision.
+    let records = scratch_records(scratch.path());
+    assert_eq!(records.work_decisions.len(), 1);
+    let id = records.resolve(job.as_str()).unwrap();
+    assert!(
+        records
+            .jobs
+            .get(id.as_str())
+            .is_some_and(|j| !j.readings.is_empty()),
+        "the drain read the job"
+    );
 }
 
 #[test]
