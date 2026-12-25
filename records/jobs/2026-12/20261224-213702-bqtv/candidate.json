@@ -1,0 +1,155 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261224-213702-bqtv",
+  "base_commit": "ddba33ec0b5368ddce0b9a2bbb5b469d1903fc3c",
+  "base_fingerprint": "sha256:72bd7f94e836f1b7e4a664e1a2889ec5830ff84d1663109b482b2d48572282f3",
+  "previous_job": "20261224-183329-dczn",
+  "candidate_commit": "7033cde791fcc6337ef5912ff0ccdcaef3e5baa9",
+  "candidate_tree": "df32917cbc3fe9fbceb10dd78bc8bffc85de3cd5",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 667461
+    },
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 68126
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 623797
+    },
+    {
+      "path": "crates/athena-core/src/slots.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 43409
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 699596
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 73653
+    }
+  ],
+  "fingerprint": "sha256:77ba0eef144b71cd3e4d1d7d56c3a01ef21f3b6e8b4c8caf8d6c36e1e71b4549",
+  "violations": [],
+  "producer_report": {
+    "summary": "The verifier now builds the candidate it judges, not the reverted copy Athena's fails-without run leaves in its build folder. Root cause, confirmed by running it: the demonstration run builds the reverted copy in `<job>/target/verify`, which is the verifier's own build path. It took no build slot and cleaned nothing. Cargo calls a workspace crate's output fresh when no source file is newer than it, and the verifier's snapshot is older than that build. With the fix removed, the verifier's build printed `base` (the reverted code). The fix is in `demonstration_runs` (run/checks.rs). After the runs, on every path that built, a new private helper `clean_demonstration_build` calls the existing `clean_workspace_output` over the scratch copy with the verify build path as target. Only workspace crates' output is removed. Third-party output stays, so nothing is rebuilt cold. If the clean fails, it prints a warning and deletes the whole directory, as `clean_slot_target` does. The job never fails because of it. Tests: three job-level tests drive `Athena::go` through `demonstration_runs` with a real `cargo build`: the verifier prints `candidate`; a third-party marker survives and no `alpha-*` unit is left; a failed clean falls back to deleting the directory and the job still lands. All three failed with the clean call removed. A fourth test in slots.rs builds with real cargo twice over one path with older candidate source; the control prints `base`, and after `clean_workspace_output` it prints `candidate`. I also added decision D229, a CHANGELOG entry, a doc comment on the changed functions and a paragraph in the build-slots design note section 11. No config, prompt, workflow, check, role, report or refusal change.",
+    "files": [
+      "crates/athena-core/src/run/checks.rs",
+      "crates/athena-core/src/run/tests.rs",
+      "crates/athena-core/src/slots.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md",
+      "docs/design/agent-and-build-slots.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo test -p athena-core --lib fails_without",
+        "result": "pass",
+        "note": "10 passed, including the three new run/tests.rs tests"
+      },
+      {
+        "command": "cargo test -p athena-core --lib a_build_over_older",
+        "result": "pass",
+        "note": "real-cargo build twice over one path; the control prints base"
+      },
+      {
+        "command": "cargo test -p athena-core (whole crate, parallel)",
+        "result": "pass",
+        "note": "1806 passed, 0 failed, 1 ignored (not caused by this change); doc/integration tests pass"
+      },
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed; the boundary scan found nothing"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p xtask -p athena-gate",
+        "result": "pass",
+        "note": "all test results ok"
+      },
+      {
+        "command": "cargo test --locked (whole workspace)",
+        "result": "not-run",
+        "note": "left to Athena's checks; athena-cli's whole test suite was not run here"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "Outcome for the verifier: after Athena's fails-without run has built a reverted copy of a candidate, a build of the candidate at the verifier's build path (`CARGO_TARGET_DIR` for Side::Verify) compiles the candidate's source, not the reverted source. A new test in crates/athena-core (found by `grep` in the diff, run with `cargo test -p athena-core <test name>`) drives the real path `Athena::demonstration_records` / `demonstration_runs` in crates/athena-core/src/run/checks.rs, not a stand-in helper, and asserts that what the reverted run built is not seen by the next build at the verifier's build path. The test fails when the fix in the non-test code is reverted.",
+        "status": "met",
+        "evidence": "Run `cargo test -p athena-core the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy`: it passes. The test (run/tests.rs) runs a full job through `Athena::go`, so `verification_stage`, `demonstration_records` and `demonstration_runs` run for real. The demonstration is a real `cargo build` of the reverted copy. The fake verifier builds in its own workdir with its own env, runs `debug/alpha`, and the test asserts no `alpha-*` unit was in the verify build path before and that the binary prints `candidate`. I commented out the `clean_demonstration_build` call: the test then failed on the directory assertion (alpha-15cadaa1baa8d096 units left). With only that assertion disabled it failed on the behavior assertion, left `Some(\"base\")`, right `Some(\"candidate\")`. Both edits are restored."
+      },
+      {
+        "criterion": "The property is measured directly at least once: a test builds a small crate with real `cargo` twice over the same source path (first a reverted version, then the candidate version whose files are not newer than the first build's output, as in the two reported cases) and asserts the second build uses the candidate's code. Run it with `cargo test -p athena-core <test name>`; if the producer shows a real cargo build in a unit test is not workable, the diff says why in a comment at the test and the first criterion's test stands alone.",
+        "status": "met",
+        "evidence": "Run `cargo test -p athena-core a_build_over_older_source_reuses_the_reverted_output_until_the_workspace_output_is_cleaned` (slots.rs tests): it passes. It builds a one-crate workspace printing `base`, writes the candidate source over the same path with its mtime an hour earlier, and asserts the control build still prints `base`. It then runs `clean_workspace_output` and asserts a build prints `candidate`, with a third-party marker kept. The control showing `base` confirms the hazard is real."
+      },
+      {
+        "criterion": "A verification is not made to rebuild everything: the fix does not delete the whole verifier build directory on the normal path. A test run with `cargo test -p athena-core <test name>` asserts that output in the verifier's build path that did not come from the reverted workspace crates (for example a third-party or marker file) is still there after the fails-without run, or that the reverted run built in a directory of its own inside the job's directory (D46: every build path stays inside the job directory).",
+        "status": "met",
+        "evidence": "Run `cargo test -p athena-core the_fails_without_run_keeps_third_party_output_in_the_verifiers_build_path_and_removes_the_reverted_crates_output`: it passes. The demonstration writes `libserde-0123abcd.rlib` into the verify `debug/deps` after a real build. The test asserts the marker is still there when the verifier starts, no `alpha-*` entry is, and no `warning:` line appeared. It fails without the clean (alpha units remain, checked) and would fail if the whole directory were deleted. `a_failed_clean_after_the_fails_without_run_deletes_the_verifier_build_path_and_does_not_fail_the_job` covers the fallback: an invalid manifest, a warning, the directory deleted, the job still Landed. It passes, and failed with the clean call removed."
+      },
+      {
+        "criterion": "The existing fails-without behavior is kept: the tests in crates/athena-core/src/run/tests.rs whose names contain `demonstration` still pass under `cargo test -p athena-core demonstration`, and Athena's recorded `fmt`, `clippy` and `test` checks pass on the final tree.",
+        "status": "met",
+        "evidence": "The whole `cargo test -p athena-core` ran in parallel: 1806 passed, 0 failed, so the existing demonstration tests pass (they have no Cargo.toml, so the helper is a no-op there). `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` pass. The recorded workspace `cargo test --locked` is left to Athena's checks; I did not run athena-cli's whole suite."
+      },
+      {
+        "criterion": "Scope limit: the diff changes only the deliverables. `git diff --stat` shows no change to athena.toml, defaults.toml, any file under .github/workflows/, or any prompt file under crates/*/prompts/; the diff adds no config key, no new check in the capability's check list, no role, no report and no new refusal or hold reason. CHANGELOG.md gains one entry for this job.",
+        "status": "met",
+        "evidence": "`git status --short` lists only CHANGELOG.md, crates/athena-core/src/run/checks.rs, crates/athena-core/src/run/tests.rs, crates/athena-core/src/slots.rs, docs/decisions.md and docs/design/agent-and-build-slots.md. CHANGELOG.md has one new bullet at the top of `## [Unreleased]`, naming job 20261224-213702-bqtv. The cargo test -p xtask --test policy scan passes."
+      },
+      {
+        "criterion": "The diff reuses or extends the existing code in crates/athena-core/src/run/checks.rs (`demonstration_runs`, and where useful `SnapExec::clean_slot_target`, `crate::slots::clean_workspace_output` in crates/athena-core/src/slots.rs, or `athena_agent::env::build`) and adds no second mechanism for running or cleaning builds.",
+        "status": "met",
+        "evidence": "Run `grep -n 'clean_workspace_output\\|remove_tree\\|clean_demonstration_build' crates/athena-core/src/run/checks.rs`. The new private helper `clean_demonstration_build` calls the existing `crate::slots::clean_workspace_output` and `crate::pin::remove_tree`, mirroring `clean_slot_target`. No new `Command::new(\"cargo\")` in non-test code, and slots.rs has only a test added."
+      },
+      {
+        "criterion": "If the fix changes where a build happens or what is cleaned, a new appended entry in docs/decisions.md records it with a Provenance bullet naming jobs 20261222-074302-h6at and 20261221-171507-ev3j; no existing entry is edited. A doc comment on the changed function in crates/athena-core/src/run/checks.rs states, for an outside reader, why the reverted build must not share fresh output with the verifier's build.",
+        "status": "met",
+        "evidence": "Run `grep -n 'D229\\|20261222-074302-h6at\\|20261221-171507-ev3j' docs/decisions.md`. D229 is appended at the end with Status, Case, Root cause, Decision, Alternatives, Reversal cost and Provenance, and the Provenance names both jobs. It has no `Amends` or `Supersedes` phrase, so decision-links.toml is unchanged. The new doc comments on `demonstration_runs`, `clean_demonstration_build` and `demonstration_records` in checks.rs give the cargo freshness reason and the snapshot-older-than-reverted-build reason. docs/design/agent-and-build-slots.md section 11 has one added paragraph."
+      }
+    ],
+    "open_issues": [
+      "I did not run the whole workspace `cargo test --locked`, only athena-core, xtask, athena-gate and the mirrors test, which Athena's recorded test check covers.",
+      "The new real-cargo tests need `cargo` on PATH and take about 8 seconds each in the job tests. The existing slot test at run/tests.rs:8624 has the same need."
+    ],
+    "mistakes": [],
+    "learnings": [
+      "Cargo's metadata hash for path packages uses the path relative to the workspace root, so a reverted copy at <job>/revert and the verifier snapshot at <job>/verify share fingerprints and units in one target dir. Measured: without the clean, the verifier's build printed `base`.",
+      "`clean_workspace_output` runs `cargo clean -p <member>` with Athena's own environment, so it needs no slot and no build link.",
+      "The producer's shell refuses here-documents, echo, sed and a `&&` chain after a quoted expansion; use Edit and Read."
+    ],
+    "desires": []
+  }
+}

@@ -1,0 +1,266 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261224-213702-bqtv",
+  "round": 1,
+  "at": "2026-12-25T03:33:22.797629383Z",
+  "invocation_seq": 2,
+  "approach": "Root cause (confirmed by reading, not run): `Athena::demonstration_runs` (crates/athena-core/src/run/checks.rs:983-1088) builds the env with `Side::Verify` (:1045-1056), so `CARGO_TARGET_DIR` is `<job_dir>/target/verify` (athena.toml:90,:121). It then calls `run_check` directly (:1068). Unlike `SnapExec::exec` (:193-224), it takes no slot, links no warm directory and cleans nothing afterwards. The reverted build's workspace-crate output stays in `<job>/target/verify`. The verifier's snapshot `<job>/verify` is made earlier (run/mod.rs:2254), so its files are older than that output. The verifier's later `cargo build` at the same build path (`Side::Verify` env) therefore sees fresh output from the reverted source. This is the same-package, older-source case recorded as R14 in docs/design/reviews/athena-v0-review-2.md:145. The two findings fit it: cargo did not recompile athena-data and athena-git (job h6at), and the debug build failed (job ev3j). The producer must confirm the failure without the fix, as the first test requires.\n\nFix, in one place: after the fails-without builds, remove only the workspace crates' output from the verify build path. Do this with the existing `crate::slots::clean_workspace_output` (slots.rs:377-428, `cargo clean --offline --target-dir <dir> -p <member>` for each workspace member). Third-party output, already built for the verifier, stays, so the verifier does not rebuild everything.\n\nImplementation in checks.rs:\n- After `env` is built in `demonstration_runs`, run the demonstration loop so its result is kept without `?` returning early.\n- Then call a new private helper on `Athena`: `clean_demonstration_build(workspace = snapshot.dir(), env[\"CARGO_TARGET_DIR\"], ui)`.\n- Then return the loop's result. The clean runs on every exit that reached a build, including a failed `run_check`.\n- The helper skips when the target path is absent. `clean_workspace_output` already returns early for a missing `Cargo.toml` at slots.rs:378.\n- The helper cleans against the reverted scratch copy because its members are exactly what the reverted run built.\n- If the clean fails, it prints a `warning:` line through `ctx.ui` and deletes the whole verify directory with `crate::pin::remove_tree` (pin.rs:221). This mirrors `SnapExec::clean_slot_target` (:322-336), where whole-directory deletion is the fallback only.\n- It adds no setting, check, record or refusal.\n- Extend the doc comment on `demonstration_runs` (and the pointer on `demonstration_records`) to explain for an outside reader why the reverted build must not leave fresh output for the verifier's build.\n\nOther files:\n- docs/decisions.md gets a new entry D229 appended at the end, with a Provenance bullet naming jobs 20261222-074302-h6at and 20261221-171507-ev3j. It contains no \"Amends\" or \"Supersedes\" phrase, so docs/decision-links.toml needs no link. It says D188 and the D46 build-path rule stand.\n- CHANGELOG.md gets one entry under `## [Unreleased]` (line 8).\n- docs/design/agent-and-build-slots.md gets one short sentence next to section 11 line 552, saying the demonstrations' workspace output is cleaned after them.\n\nOut of scope for the fix: baseline checks and the base re-run. Both go through `SnapExec` with a slot link and a clean (run/mod.rs:2311, checks.rs:1431), so they leave no workspace output in `target/verify`.",
+  "decisions": [
+    {
+      "choice": "Clean the workspace crates' output from the verify build path after the fails-without run, with the existing `clean_workspace_output`; delete the whole directory only if cleaning fails.",
+      "reason": "It removes exactly the stale part (the reverted workspace crates' units and fingerprints) and keeps third-party output, so the verifier does not rebuild everything. It reuses the slot clean the checks already use (slots.rs:377, checks.rs:322), so there is no second mechanism (criterion 6). The scratch copy's members are the crates the reverted run built, so `cargo clean -p` removes all of them (the scratch copy is still on disk when the clean runs: `demonstration_records` removes it at :965 only after `demonstration_runs` returns).",
+      "rejected": [
+        {
+          "option": "Run the demonstrations in a build directory of their own, such as `<job_dir>/target/revert`",
+          "why": "The verifier would then build every third-party crate cold, because today the demonstrations are what warm `target/verify` for it. That is the full rebuild the request asks to avoid. It also needs a second env override beside `CARGO_TARGET_DIR`, with its own `check_build_dirs` handling (env.rs:123)."
+        },
+        {
+          "option": "Delete `<job>/target/verify` after the demonstrations",
+          "why": "It forces a full rebuild on the normal path, which is out of scope. It is kept only as the fallback when `cargo clean` fails."
+        },
+        {
+          "option": "Touch the candidate's source files so they are newer than the reverted build's output",
+          "why": "The verifier snapshot is locked and immutable (pin.rs:225-226), and mtime games are a second freshness mechanism. A verifier prompt rule is also out: the prompt has 14 tokens left."
+        },
+        {
+          "option": "Link a build slot's warm directory for the demonstrations and clean it as `SnapExec` does",
+          "why": "It would need a slot, a wait and disk-gate handling in a stage that today takes none. It would not warm `target/verify` for the verifier, and it would change what the demonstrations cost."
+        }
+      ]
+    },
+    {
+      "choice": "Clean inside `demonstration_runs`, around the run loop, and not in `demonstration_records` or `verification_stage`.",
+      "reason": "The env, the target path and the scratch workspace are all known there. Exit table of `demonstration_runs` (checks.rs:983-1088):\n- Success: the loop finishes, the clean runs, records are returned. `demonstration_records` (:966-967) returns them and removes `<job>/revert` (:965).\n- `run_check` error (:1068-1078): the result is kept, the clean still runs, then the Err goes up. `demonstration_records` turns it into 'not run' records (:968-979) and the stale output is already gone.\n- Error before the env exists (snapshot, `git diff_tree`, revert writes at :1019-1044): nothing was built, so there is nothing to clean, and the Err is handled the same way.\n- No runnable group (:1014-1016): nothing is built and nothing is cleaned.\n- Nested run, no plan, no groups, or `!demo_runs_here()` (:949-955): the function is never reached, which is today's behavior.\n- Clean fails: a warning line, the verify directory is deleted whole, the records are still returned, and the job is never failed (the existing contract at :937-938).\n- Interrupt or kill switch: `run_check` or the process ends and the job stops. The verifier does not run, and a resume re-runs from the kept candidate, so the leftover is not read.\nThe next reader of `target/verify` is the verifier's `cargo` (verification.rs:185 onward) and, after it, `BuildFolder` drop (disk.rs, D188), which removes `target/`.",
+      "rejected": [
+        {
+          "option": "Clean at the start of the verifier stage (verification.rs)",
+          "why": "It splits the cause from its fix and would clean even when nothing was built. The listed deliverable verification.rs is left unchanged."
+        }
+      ]
+    },
+    {
+      "choice": "Check the cargo behaviour in the tests and do not rely on it: the first test asserts both the compiled output and the directory state, and a separate real-cargo test builds twice over the same source path.",
+      "reason": "If cargo's metadata hash differed between `<job>/revert` and `<job>/verify`, a pure behaviour assertion could pass without the fix. The directory assertion (no `alpha-*` unit left, third-party marker kept) fails without the fix whatever cargo does, and the same-path test removes the dependency on path hashing. The existing test at run/tests.rs:8624-8686 already shows that a real `cargo build --offline` of a one-crate workspace is workable in a unit test.",
+      "rejected": [
+        {
+          "option": "A test that only checks `cargo clean` was called",
+          "why": "It checks activity, not the outcome (the outcome-check and behavior-evidence defaults)."
+        }
+      ]
+    },
+    {
+      "choice": "No change to `athena.toml`, `defaults.toml`, workflows, prompts, env.rs, state.rs, mod.rs, verification.rs or decision-links.toml. These listed deliverables are optional and are not touched.",
+      "reason": "The fix needs only checks.rs. `CARGO_TARGET_DIR` keeps its documented meaning (athena.toml:90 and :121 `{job_dir}/target/{side}`; env.rs:139-143 describes the link) and every build path stays inside the job directory (D46, `check_build_dirs` env.rs:123). The new D229 entry has no 'Amends' or 'Supersedes' phrase, so no `[[link]]` is needed, and `[[governs]]` lists only D08's two files (decision-links.toml:306-311), which are not touched.",
+      "rejected": [
+        {
+          "option": "Edit env.rs `BuildLink` or add a state.rs verify-directory helper",
+          "why": "Neither is needed. The env carries the target path, and `remove_tree` already deletes it."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "In `demonstration_runs`, run the demonstration loop, then call a new private helper `clean_demonstration_build` that runs `clean_workspace_output(snapshot.dir(), CARGO_TARGET_DIR)`, and on failure prints a warning and removes the verify build path with `remove_tree`. Skip when the target is absent. Extend the doc comments of `demonstration_runs` and `demonstration_records` with the reason for an outside reader.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the tests for criteria 1 and 3 in the demonstration block: the verifier-side build prints the candidate, third-party output survives, and a failed clean falls back to deleting the directory without failing the job.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/slots.rs",
+      "action": "modify",
+      "purpose": "Tests module only: the real-cargo build-twice test of criterion 2 (a control that shows the stale reuse, then `clean_workspace_output`). No non-test change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under `## [Unreleased]` for this job: the stale reverted build in the verifier's build directory, and the fix.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D229 with Case, Root cause, Decision, Alternatives and a Provenance bullet naming jobs 20261222-074302-h6at and 20261221-171507-ev3j. No existing entry is edited, and no 'Amends' or 'Supersedes' phrase is used.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "action": "modify",
+      "purpose": "One sentence in section 11 (near line 552) saying that the demonstrations' workspace output is cleaned from `target/verify` after them, so the verifier builds its own tree on warm third-party output.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Re-read `demonstration_runs` and `demonstration_records` (checks.rs:941-1088). In `demonstration_runs`, run the loop at :1059-1086 so its `Result` is kept before returning. Call `self.clean_demonstration_build(snapshot.dir(), &env, ctx.ui)` after the env exists on every path, then return the loop's result.",
+    "Add the private helper `clean_demonstration_build` next to `clean_slot_target`. Read the target path from `env.get(\"CARGO_TARGET_DIR\")` and return if it is missing or does not exist. Call `crate::slots::clean_workspace_output(workspace, target)`. On Err, print `warning: could not clean the fails-without build, so the verifier's build directory is deleted: {e:#}` through the Ui, then call `crate::pin::remove_tree(target)`. Print a second warning if that fails too. The helper never returns an error.",
+    "Write the doc comments for the outside reader on `demonstration_runs` and a pointer on `demonstration_records`: the reverted build shares `target/verify` with the verifier's build, cargo treats output as fresh when sources are not newer, the verifier's snapshot is older than the reverted build, so without the clean the verifier would build on the reverted crates' output.",
+    "Add the first test and the third-party-output tests to run/tests.rs. Reuse `repo_with_planning`, `commit_file`, `planning_script`, `demonstration_plan` and `athena_with` as `run_demonstration_job` does. Add the fake verifier closure that builds and runs `alpha` in `spec.workdir` with `spec.env`. Add the invalid-manifest test for the fallback.",
+    "Add the real-cargo build-twice test to the slots.rs tests module: the control, then `clean_workspace_output`, then a build that prints `candidate`, with the third-party marker kept.",
+    "Run each new test with the clean call temporarily removed and record that the first and third tests fail. Then restore the call. Run `cargo test -p athena-core demonstration`, `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.",
+    "Append D229 to docs/decisions.md (the last entry now is D228 at line 7680), with a Provenance bullet naming both jobs and the records. Add one CHANGELOG.md entry under `## [Unreleased]` and the one sentence in docs/design/agent-and-build-slots.md section 11. Do not edit decision-links.toml, and use no 'Amends' or 'Supersedes' phrase."
+  ],
+  "risks": [
+    {
+      "risk": "The root cause is inferred from the code and the two findings and was not reproduced. If cargo's metadata hash differed between the scratch copy `<job>/revert` and the verifier snapshot `<job>/verify`, the first test's behaviour assertion could pass without the fix.",
+      "mitigation": "The first test also asserts the directory state, which fails without the fix whatever cargo does. The same-path test of criterion 2 does not depend on path hashing. The producer must run the first test with the clean call removed, see it fail, and say so in the diff. If it cannot be made to fail, the root cause is wrong and the producer reports that without landing a guess."
+    },
+    {
+      "risk": "`cargo clean -p <member>` in the scratch copy lists only the reverted copy's members. A crate that exists only in the candidate was never built by the reverted run, so nothing is left to clean for it.",
+      "mitigation": "This is the intended set: the clean removes exactly what the reverted run built."
+    },
+    {
+      "risk": "A real `cargo build` inside a unit test is slow or needs network. The verifier snapshot may be locked read-only (pin.rs:225-226), and cargo may write `Cargo.lock` into it.",
+      "mitigation": "The fixture crate has no dependencies, uses `--offline`, and commits a `Cargo.lock`; the existing test at run/tests.rs:8624-8686 already does this. The cargo build writes only to `CARGO_TARGET_DIR`. If a real build proves unworkable, criterion 2 allows a comment in the diff and criterion 1's test stands alone."
+    },
+    {
+      "risk": "The clean adds a `cargo metadata` and `cargo clean` run, about a second, per demonstration run.",
+      "mitigation": "This is an estimate, not a measurement. The cost is far below the cold third-party rebuild the other designs would cause, and the helper skips when nothing was built."
+    },
+    {
+      "risk": "Workspace members of the scratch copy could make `cargo clean -p <name>` ambiguous (two packages of one name).",
+      "mitigation": "The same call is already used for the slots (slots.rs:412-419) on the same workspace, and a failure falls back to deleting the directory."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`Athena::demonstration_records` / `demonstration_runs` (checks.rs:941-1088): what it leaves in the verify build path",
+      "dependent": "crates/athena-core/src/run/verification.rs:166 `verification_stage`, the only caller of `demonstration_records`; the verifier's `cargo` build then reads `<job>/target/verify`",
+      "kind": "code",
+      "test": "the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy and the_fails_without_run_keeps_third_party_output_in_the_verifiers_build_path_and_removes_the_reverted_crates_output (run/tests.rs). The return value and the stored `fails-without-N` records are unchanged, so verification.rs:173-174 needs no edit.",
+      "reason": null
+    },
+    {
+      "name": "the demonstration's observable output and its never-fails-the-job contract",
+      "dependent": "crates/athena-core/src/run/tests.rs demonstration block (:11558-12100): tests asserting the record text, the removed `<job>/revert`, and the landed outcome",
+      "kind": "code",
+      "test": "cargo test -p athena-core demonstration. These repositories have no `Cargo.toml` and no target directory, so the helper does nothing; the revert and clean are not observable in their asserts.",
+      "reason": null
+    },
+    {
+      "name": "the demonstration run through the `test-support` feature",
+      "dependent": "crates/athena-cli/tests/job_plan.rs:1492 (the test-support seam runs a demonstration and asserts `fails-without-1: not a check`), plus crates/athena-cli/tests/drain.rs where plans carry fails-without criteria",
+      "kind": "code",
+      "test": "cargo test --locked (the whole workspace). The helper is a no-op without a build directory or manifest, so output is unchanged.",
+      "reason": null
+    },
+    {
+      "name": "`crate::slots::clean_workspace_output` (slots.rs:377)",
+      "dependent": "crates/athena-core/src/run/checks.rs `SnapExec::exec` / `clean_slot_target` (:221-224, :322-336) and run/mod.rs:2673 `loop_replay`, the other callers of `clean_workspace_output`",
+      "kind": "code",
+      "test": "after_a_command_the_slot_keeps_third_party_output_and_loses_workspace_crate_output (run/tests.rs:8624). The function's signature and behaviour are not changed; the plan adds only a call site and a test.",
+      "reason": null
+    },
+    {
+      "name": "the job's `<job>/target/verify` directory and what it holds after the demonstrations",
+      "dependent": "crates/athena-core/src/disk.rs `BuildFolder` drop (D188, docs/design/agent-and-build-slots.md section 11) and `sweep_idle_targets`, which remove `<job>/target` when the job ends",
+      "kind": "code",
+      "test": null,
+      "reason": "The fix only removes files inside `target/verify` earlier, on a job-local path, so the folder slot, the disk gate (`verifier_environment_problem`, verification.rs:185) and the measured bytes still hold or shrink. Removal of the whole `target/` at job end is unchanged."
+    },
+    {
+      "name": "`CARGO_TARGET_DIR` for `Side::Verify`",
+      "dependent": "crates/athena-agent/src/env.rs `check_build_dirs` (:123) and `BuildLink` (:146); athena.toml:90 and :121 `CARGO_TARGET_DIR = \"{job_dir}/target/{side}\"`",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Not changed. The fix reads `env[\"CARGO_TARGET_DIR\"]` as built and uses it only as the `--target-dir` argument of `cargo clean`, so the D46 rule that every build path lies inside the job directory is untouched."
+    },
+    {
+      "name": "decision log and the decision-link gate",
+      "dependent": "docs/decisions.md D46 (superseded by D79 per decision-links.toml:46-49), D188 (:5526), and the `[[governs]]` gate (decision-links.toml:306-311, D08 only)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The change touches no file under D08's governed paths (athena-git snapshot.rs, run/candidate.rs). The new D229 entry has no 'Amends' or 'Supersedes' phrase, so the 'phrase has no link' rule (decision-links.toml:16-19) has nothing to check, and decision-links.toml stays unchanged."
+    },
+    {
+      "name": "refusal and matching rules",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs and the other refusal or matching rules",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan adds or changes no parser, stem list, stop list, reading check, refusal or hold reason, so no corpus case applies."
+    },
+    {
+      "name": "verifier prompt budget",
+      "dependent": "the verifier's prompt set (crates/athena-cap-change/prompts/verifier.md), 1286 of 1300 tokens in docs/system-facts.md",
+      "kind": "rule",
+      "test": null,
+      "reason": "The prompts are not changed (the fix removes the cause), so `system_facts_budgets_match_computed` is unaffected."
+    },
+    {
+      "name": "commit-shape classification",
+      "dependent": "Landing, history-check and attribution rules (crates/athena-gate)",
+      "kind": "rule",
+      "test": null,
+      "reason": "The plan changes no classification function, record shape, or records file, so no commit-shape table applies. A candidate commit holds only code, tests and docs, as for any ordinary job."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A real-path test over the production demonstration run and the production verifier-side build. Add `the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy` to crates/athena-core/src/run/tests.rs, in the demonstration block after line ~11632.\n1. Set up with `repo_with_planning(3)`, then `commit_file` a one-crate workspace: `Cargo.toml` with `members=[\"alpha\"]`, `alpha/Cargo.toml`, a committed `Cargo.lock`, and `alpha/src/main.rs` printing `base`.\n2. Run `run_demonstration_job`-style code with `also_edit` set to `alpha/src/main.rs` (printing `candidate`), and add `alpha/src/main.rs` to the plan's `files` as the existing `also_edit` users do.\n3. Install `demo_seam` so the demonstration command is `sh -c 'cargo build --offline -q'`. It runs in the scratch copy with the production env, including `CARGO_TARGET_DIR=<job>/target/verify`.\n4. In the fake verifier script (`Role::Verifier`), first list `debug/deps` and `.fingerprint` under the target path and record whether any `alpha-*` entry is there. Then run `cargo build --offline` with `.env_clear().envs(&spec.env)` in `spec.workdir`. Run `$CARGO_TARGET_DIR/debug/alpha` and store its stdout in an `Arc<Mutex<_>>`.\n5. Assert that no `alpha-*` entry was there before the verifier's build, and that the stdout is `candidate`.\n6. The producer should check that the `alpha` build in the demonstration really ran. If the verifier snapshot's lock refuses a `Cargo.lock` write, the committed lock avoids it.",
+      "command": "cargo test -p athena-core the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy",
+      "observes": "The verifier-side build prints `candidate`. Before the verifier's build, the verify build path holds no workspace-crate (`alpha`) output from the reverted run. The job lands, since a demonstration never fails a job.",
+      "fails_without": "With the new clean call removed from `demonstration_runs`, the reverted `alpha` units and fingerprints stay in `target/verify`. The directory assertion fails, and the verifier's build reuses them and prints `base` (as in jobs h6at and ev3j).",
+      "seam": "Production entry point: `Athena::go` → `check_and_verify` → `verification_stage` (verification.rs:166) → `Athena::demonstration_records` → `demonstration_runs`. The fixture is `demo_seam::install(Rc<dyn Fn(&[String]) -> Vec<String>>)` (checks.rs:654-684), which already exists and maps the demonstration argv to `sh -c <body>`; the body does the real `cargo build` in the scratch copy. The fake verifier is `athena_agent::fake::Script`, injected through `athena_with(.., script)` (tests.rs:201); the existing `run_demonstration_job` shows the pattern. `AgentInvocation.workdir` and `.env` are public (athena-agent lib.rs:72-74). No new seam is needed. The production env-building and the cargo clean run for real."
+    },
+    {
+      "criterion": 2,
+      "method": "A real-cargo test with no job around it. Add `a_build_over_older_source_reuses_the_reverted_output_until_the_workspace_output_is_cleaned` to the tests module of crates/athena-core/src/slots.rs (line ~431), next to the clean's other uses.\n1. In a tempdir, create a one-crate workspace at one path, with a `Cargo.lock`. The reverted `alpha/src/main.rs` prints `base`.\n2. Run `cargo build --offline` with an explicit `CARGO_TARGET_DIR` (and `env_remove` of the rustc-wrapper variables, as tests.rs:8657-8658 does).\n3. Write the candidate source (printing `candidate`) and set its mtime an hour before the first build's output with `File::set_modified`. This is the reported case: candidate files are not newer than the first build's output.\n4. Control: a second build over the same target prints `base` (the reverted output is reused). This shows the hazard is real, so the test is not vacuous.\n5. Call `clean_workspace_output(workspace, target)`, build again, and assert the binary prints `candidate`.\n6. Also assert that a file the test put in `debug/deps` as a third-party marker is still there.\nIf the producer finds the control step flaky on some cargo version, the diff says why in a comment and drops only the control.",
+      "command": "cargo test -p athena-core a_build_over_older_source_reuses_the_reverted_output_until_the_workspace_output_is_cleaned",
+      "observes": "The control build prints `base`. After `clean_workspace_output`, the second build over the same source path prints `candidate`, and the marker survives.",
+      "fails_without": "If `clean_workspace_output` did not remove the workspace crate's units and fingerprints, the third build would still print `base`.",
+      "seam": "Production entry point: `crate::slots::clean_workspace_output` (slots.rs:377), the same function the fix calls. No fake: the fixture is a tempdir workspace and the real `cargo` on PATH, as in the existing test at tests.rs:8624. The seam exists today. No test double holds logic under test."
+    },
+    {
+      "criterion": 3,
+      "method": "Add two tests to crates/athena-core/src/run/tests.rs beside the first.\n(a) `the_fails_without_run_keeps_third_party_output_in_the_verifiers_build_path_and_removes_the_reverted_crates_output`: same job fixture as criterion 1, but the demonstration body is `sh -c 'cargo build --offline -q && mkdir -p \"$CARGO_TARGET_DIR/debug/deps\" && echo x > \"$CARGO_TARGET_DIR/debug/deps/libserde-0123abcd.rlib\"'`. The verifier closure lists `<job>/target/verify/debug/deps`. The test asserts the `libserde-0123abcd.rlib` marker is present, no `alpha-*` entry remains, and the directory was not deleted whole.\n(b) `a_failed_clean_after_the_fails_without_run_deletes_the_verifier_build_path_and_does_not_fail_the_job`: the repository's `Cargo.toml` is committed as an invalid manifest, so `cargo metadata` fails inside `clean_workspace_output`. The demonstration body makes the marker. The test asserts the job still reaches the verifier and lands, the UI lines include a `warning:` about the clean, and the marker is gone, which is the documented fallback.",
+      "command": "cargo test -p athena-core the_fails_without_run_keeps_third_party_output_in_the_verifiers_build_path && cargo test -p athena-core a_failed_clean_after_the_fails_without_run_deletes_the_verifier_build_path",
+      "observes": "On the normal path the third-party marker is still in the verify build path after the fails-without run, so the verifier does not rebuild everything. Only when the clean fails is the whole directory removed, with a warning, and the job is not failed.",
+      "fails_without": "If the fix deleted `target/verify` whole (the rejected design), test (a) loses the marker and fails. If the fix did not clean, `alpha-*` remains and (a) fails. If the clean error were propagated, (b) would not land.",
+      "seam": "Same as criterion 1: `Athena::go` through `demonstration_records` / `demonstration_runs`, with `demo_seam` and the fake verifier script, both existing. The `Lines`/`Ui` recorder used at tests.rs:8650 (`let ui = Lines::default()`) exists. The invalid-manifest fixture is plain file content committed with `commit_file`; nothing is stubbed."
+    },
+    {
+      "criterion": 4,
+      "method": "Run the existing demonstration tests unchanged: names containing `demonstration` (tests.rs:11641, :11677, :11703, :11974, :11987, :12013 and the rest of the block). They use `demo_seam` with `sh -c` bodies in repositories with no `Cargo.toml`, so the new helper finds no target directory or workspace manifest and does nothing. Then run the full recorded checks: fmt, clippy and test. The cli job-plan test at crates/athena-cli/tests/job_plan.rs:1492 runs a demonstration through `test-support` and asserts `fails-without-1: not a check`; it runs in the full `cargo test --locked`.",
+      "command": "cargo test -p athena-core demonstration",
+      "observes": "All tests whose names contain `demonstration` pass. Then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` pass on the final tree.",
+      "fails_without": "A helper that ran `cargo clean` on a missing target directory, or that returned an error through `?`, would fail these existing tests, since their repositories have no workspace or build directory. They guard the early-exit conditions.",
+      "seam": "Production `demonstration_records` through the existing `demo_seam` and `run_demonstration_job` (tests.rs:11582). No new seam."
+    },
+    {
+      "criterion": 5,
+      "method": "Inspect the final diff. It names only checks.rs, run/tests.rs, slots.rs (tests module), CHANGELOG.md, docs/decisions.md and docs/design/agent-and-build-slots.md. It has no change to athena.toml, defaults.toml, `.github/workflows/`, or `crates/*/prompts/`. It adds no config key, check, role, report or refusal. CHANGELOG.md has one new entry under `## [Unreleased]`.",
+      "command": "git diff --stat",
+      "observes": "The stat lists only the files above, and `git diff -- CHANGELOG.md` shows one added entry.",
+      "fails_without": null
+    },
+    {
+      "criterion": 6,
+      "method": "Read the diff of checks.rs. The fix calls `crate::slots::clean_workspace_output` and `crate::pin::remove_tree`. It adds no new function in slots.rs outside the tests module and no second cleaning or build-running path. The warning-and-fallback shape follows `SnapExec::clean_slot_target` (checks.rs:322-336).",
+      "command": "grep -n \"clean_workspace_output\\|remove_tree\\|clean_demonstration_build\" crates/athena-core/src/run/checks.rs",
+      "observes": "One new call site of `clean_workspace_output` for the demonstrations (besides `clean_slot_target`), the one new private helper, and no new `Command::new(\"cargo\")` in the diff.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Read the diff of docs/decisions.md and checks.rs.\n- docs/decisions.md ends with a new `## D229 · ...` entry with Status, Case, Root cause, Decision, Alternatives and a **Provenance** bullet. The Provenance bullet cites job 20261222-074302-h6at (its verification finding on the shared target directory, `records/jobs/2026-12/20261222-074302-h6at/verification.json`) and job 20261221-171507-ev3j (its nit about the stale athena-git library in the debug build directory). No existing entry is edited, and the entry has no 'Amends' or 'Supersedes' phrase.\n- The doc comment on `demonstration_runs` explains why the reverted build must not leave fresh output for the verifier's build: cargo calls output fresh when the source is not newer, and the verifier's snapshot is older than the reverted build.\nNote: the planner read the h6at verification record only in outline (its findings mention stale, shared target and leftover). Job ev3j's record folder was not opened; the Provenance wording for it comes from the brief's reading.",
+      "command": "grep -n \"D229\\|20261222-074302-h6at\\|20261221-171507-ev3j\" docs/decisions.md",
+      "observes": "One new entry D229 at the end of the file, both job ids in its Provenance bullet, and `cargo test --locked` still passing the decision-link checks, with decision-links.toml unchanged.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "dfa1c20b12a8e04c25f3746c2c812c57aa5eff64743183aadca78a2f836878bf"
+}
