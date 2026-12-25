@@ -1,0 +1,62 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-074302-h6at",
+  "round": 4,
+  "at": "2026-12-24T13:16:54.344099594Z",
+  "invocation_seq": 11,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/invariant.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/invariant.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "The staged-intervention rule reads the commit message and does not bind the record to the commit's content. This breaks the gate's design rule and brings back round-1 finding 7 in another form.",
+      "evidence": "invariant.rs:311 says of `classify_pre_merge`: 'Messages are never read.' attribution.rs:7 quotes design §5.3: 'the check never reads a commit message for attribution'. D7 now accepts a code-only governed commit as a DeclaredIntervention when its message names any Intervention with `with_staged_changes == true`. Nothing ties that record to the commit's tree, and nothing stops one record from covering several commits. Any later commit that copies the line passes. The round-2 plan bound the record to the commit by `staged_tree`; round 4 dropped that binding to save cost. Fix: Bind the intervention to content, not to the message. Either restore the optional `staged_tree` field (athena-data records.rs, with its recorded out-of-list reason) and match it against the commit's tree, or store the staged tree's governed fingerprint in a record the gate already reads. Also require that no landing record has already named that intervention. Add gate tests for both refusals: a message line copied onto an unrelated commit, and a second commit reusing the same record.",
+      "location": "D7 (staged hand commit rule: 'its message carries the line `Intervention: <record id>`'); D9 row (h); crates/athena-gate/src/invariant.rs:311; crates/athena-gate/src/attribution.rs:7",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "A job that was interrupted and then retried stays eligible for ever. The resume path can mark it landed on its retry's commit, and the gate can attribute the retry's commit to it.",
+      "evidence": "reading.rs:1514 says 'An interrupted job stays dispatched after it is retried'. In records mode, old job A keeps a passing verification and no outcome. After retry B lands with the same fingerprint, running `athena go A` reaches the new resume path in the Dispatched arm. `landed_commit_by_content` finds B's commit, and the path writes A's `outcome.json` as landed, so two jobs now claim one commit. Separately, if B fails any `job_proof` check, the newest-wins rule falls through to A, and B's commit is attributed to A. The repository already records which job replaced which: `retries_by_job` (reading.rs:1518). Choosing the newest id is a heuristic where that data could be read instead. Fix: Exclude from eligibility, and from the resume path, any job that `retries_by_job` shows as already retried. Use that rule in place of newest-wins; keep a refusal for two unrelated eligible jobs. Add tests: retry B lands, then `go A` writes nothing; and B with a proof problem does not fall back to A.",
+      "location": "D6 (INTERRUPT exit and resume path); D7 ('Two or more eligible jobs: the newest job id wins'); crates/athena-core/src/reading.rs:1514-1528; crates/athena-core/src/run/mod.rs:529-551",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "A current-records reader is missing from the rename list: the one-time re-read after a misread silently stops after the switch.",
+      "evidence": "pin.rs:178-186 (`read_again_after_misread`, called from `go_with_stages` at run/mod.rs:471) runs `Records::load(&self.git, &head)` and looks up `stopped.job`. In records mode the stopped job's records are only on `athena/records`, so `eligible` is false and the re-read returns early with no error. pin.rs is not among the plan's files or dependents, and step 5 renames only in the files it lists. Fix: Add run/pin.rs:179 to the rename and to the dependents list. Add a records-mode test in which a planning stop judged as a misread is read again once. Before finalising the list, grep every `Records::load(` outside tests and decide each call site explicitly.",
+      "location": "Dependents: 'Records::load -> Records::current (same signature)'; Files (run/pin.rs absent); crates/athena-core/src/run/pin.rs:179",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Call sites the replace-all pattern misses will not raise compiler errors, because `Records::load` still exists.",
+      "evidence": "The pattern `Records::load(&self.git,` misses audience.rs:230, auditor.rs:300 and reading.rs:1754 (`&athena.git`), steward.rs:247 (`self.git`) and land.rs:118 (`git`). Each still compiles and keeps reading the work tree. The `GitRecords` sites (proposals.rs, introspect.rs) do match, since `GitRecords` is an alias of `store::Records` (proposals.rs:23). Fix: List every non-test `Records::load(` call site in the plan with its decision: rename it, or keep the tree read and say why. Do not rely on the compiler to find them.",
+      "location": "Step 5 ('fix other receivers (`git`, `athena.git`) by compiler errors'); D1(a)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`RecordSet::load` readers have no records-mode counterpart, so `athena check` stops validating new records.",
+      "evidence": "`check_working` (manage.rs:522) and `check_history` (manage.rs:545) call `RecordSet::load(&self.git, &head)`, and steward.rs:260 does the same. The plan adds no `RecordSet::current`, and the rename pattern covers only `Records::load`. After the switch, the local `athena check` validates only the frozen `records/`. Fix: Add `RecordSet::current` (the tip plus leftovers, matching D2), or state for each of these sites why it should stay on the tree.",
+      "location": "Files: manage.rs ('checks ... renamed'), steward.rs; crates/athena-core/src/manage.rs:522, :545; crates/athena-core/src/steward.rs:260",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The fallback walk of the newest 50 commits is a fixed bound, and the plan gives no test for its failure case.",
+      "evidence": "After a rebuild, `candidate.base_commit` may no longer be an ancestor of the work branch. The lookup then scans a fixed window of 50 commits. A busy drain can push the job's commit outside that window, and `land` would then fail with 'not landed on this branch'. Fix: When the base is not an ancestor, walk from the merge-base of the base and the head instead of a fixed count, or say why 50 commits is always enough. Add a gh/landing.rs test in which the base was rebuilt away.",
+      "location": "D8 (`landed_commit_by_content`: 'the newest 50 when that base is not an ancestor')",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The round-4 plan resolves most earlier blockers and majors. The dispatch base is kept as a code commit (D5). The repository-lock double hold is closed by `commit_records_held(&Lock)` (D4; state.rs:165-169 confirms the lock is an exclusive file lock taken fresh on each call). `athena land` finds the landed commit by content (D8; gh/landing.rs:57-86 confirms the old lookup would fail). The size concern is answered by naming the $10 producer cap, cutting the reader conversion to a signature-compatible `Records::current`, and giving a fallback split. Three problems remain on parts that changed in this round. (1) The new staged-intervention rule in D7 binds a code-only commit to an intervention by an `Intervention: <id>` line in the commit message. invariant.rs:311 says \"Messages are never read\" and attribution.rs:7 cites design §5.3, \"the check never reads a commit message for attribution\". The rule also does not tie the record to the commit's content, so it brings back round-1 finding 7 in another form. (2) The D7 rule that the newest eligible job wins, together with the D6 resume path, never retires a job that was interrupted and then retried. Once its retry lands, `athena go` on the old job finds the retry's commit by fingerprint and writes a landed outcome for the old job as well. If the retry fails `job_proof`, the old job takes the retry's commit. `retries_by_job` (reading.rs:1518) already records which job replaced which. (3) The reader rename misses run/pin.rs:179. After the switch, that read does not see the stopped job's records, so the one-time re-read after a misread silently stops. Smaller gaps: the replace-all pattern misses the `athena.git`, `self.git` and `git` receivers, and the plan relies on compiler errors that will not occur because `Records::load` still exists. `RecordSet::load` callers in manage.rs (`athena check`) and steward.rs have no records-mode counterpart. Verdict: revise."
+}
