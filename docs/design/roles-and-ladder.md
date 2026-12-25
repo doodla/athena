@@ -6,16 +6,25 @@ one role, one ladder. Both rows are Partial in the map: A9-1 because the model-b
 run live and has the limits listed below, and A10-1 because cost and yield tracking, reshaping and retiring
 are not built.
 
+## Where the Steward's instructions live
+
+In code, not in a prompt file. The role's words and version are `STEWARD_PROMPT` and `steward()` in
+`crates/athena-data/src/roles.rs`. What the Steward reads, how it is briefed and how its report is checked are in
+`crates/athena-core/src/steward.rs`: `brief` (the user prompt), `SOURCES` (what it may read), `validate_items_for`
+(the checks on its report), `run` (one pass) and `note_finished` (when a pass starts). A change to how the
+Steward behaves is a change to those two files and a new version of the role record.
+
 ## What was built
 
 - **A role is a recorded definition** (`athena.role/1`, `crates/athena-data/src/roles.rs`): a name, a version,
   a goal, a short stable prompt, a cadence counted in finished tasks, and the highest rung of the ladder the
   role may change by itself. A change to a role is a new record with the next version.
 - **One role, the steward.** It runs after every five finished tasks (a task that landed or was rejected),
-  on its own thread, so the job that triggered it returns first. **The steward calls a model.** Its stored
+  and for the weekly design review (below), on its own thread, so the job that triggered it returns first.
+  **The steward calls a model.** Its stored
   prompt (`STEWARD_PROMPT`, recorded with the role; version 2 is the first that calls a model, version 3 steps
   back across repeated failures and blind spots, decides for itself and briefs the owner only for an
-  environment change or a token) is the system
+  environment change or a token, version 4 adds the weekly design review) is the system
   prompt of an agent run through the same driver as the other roles. The agent reads and reports work items;
   Athena validates them and queues them. The invocation is recorded (role, usage, cost) like any other.
 - **Read-only, by the tool policy.** The agent gets Read, Grep, Glob and Bash. Bash allows `git status`,
@@ -107,7 +116,8 @@ are not built.
    starts again and the steward is spawned. `go` does not wait for it, and the command binary waits only
    after its own work is done, so the run is not cut off at exit.
 2. Athena builds the agent a workspace through a `View` and starts it. The workspace holds the code as the
-   producer sees it (no private paths, no `records/`), a copy of `records/`, and `GIT-LOG.txt`. The brief
+   producer sees it (no private paths, no `records/`), a copy of `records/`, and `GIT-LOG.txt` (the last 200
+   commits on main with commit time, subject and changed paths). The brief
    names the sources: `jobs`, `events` (interventions, restarts, host errors, resolutions), `introspections`,
    `class-registry`, `decisions`, `git-log`, `code`, and `github` (read with `gh`). Athena also passes what
    it counted: the classes with two or more rejected or failed jobs (the old repeated-failure count, now an
@@ -137,6 +147,42 @@ are not built.
 7. A nested run never starts the steward and `run` does nothing there, so no model call happens outside a job.
 
 The steward never edits `defaults.toml`, `athena.toml`, `BRIEF.md`, or the owner's goals.
+
+## The weekly design review
+
+The steward also reviews Athena's week and turns what keeps getting patched into design changes that Athena builds
+itself (decision D227). It is a pass the steward runs, not a role: the same role, the same run, with one more
+section in the brief and a stricter check on the report.
+
+- **When.** Once every 7 days, and earlier when one area is patched again and again. `note_finished` claims the
+  review when a task finishes: the time of the last review is a file in the state directory
+  (`steward-last-review`), written when the review is claimed and before the model runs, so two jobs that finish
+  together start one review. The first look on a state directory only writes the time and starts nothing. An *area*
+  is a production Rust file under `crates/*/src/` or `xtask/src/` (not a test file) or the module directory
+  below `src/` that holds it. The area trigger fires when the area is in at least 8 commits since the last review
+  (at most the last 7 days), the 200-commit log holds at least 40 earlier commits, and the area's share of the
+  commits in the window is at least twice its share of the earlier ones. A flat count would fire again and again on
+  the largest files, which are busy with feature work; on 18 to 24 December `drain.rs` was in 11 of 33 commits
+  against 29 of 167 before, 1.9 times its share, and does not fire. A pattern that spans files and crates
+  (restart recovery) is named by the model from the file lists; the weekly trigger is the backstop.
+- **What it reads.** `GIT-LOG.txt` (the commits on main with commit time and the changed files, hidden paths left
+  out, as for `HISTORY.txt`), `records/jobs` (outcomes), `records/interventions` and `records/restarts` (where a
+  person stepped in), and `docs/design` (the notes, among them fixes described and never built). Athena adds the
+  areas it counted and the repeated causes the error review already files requests for, so the review does not
+  restate them.
+- **What it queues.** At most 3 requests, each naming an area, the design fact under it and the change to build,
+  with evidence of at least 2 jobs. Each is kind `repeated-failure`, key `review:<area>:<date>`, at the
+  implementation rung (within the steward's limit), with no brief: the owner is not asked, and the request is
+  built like any other, under the checks and the verifier. Athena writes the cited jobs into the request as an
+  `Evidence:` line. In code: the cap, the key, the kind, the rung, the evidence floor, the length, no brief, and
+  a request that says "follow up" or "depends on" a job is refused (`validate_items_for`).
+- **How it is judged.** By whether repeat patching in the named areas falls afterwards, **not by the number of
+  requests queued**: a review that queues nothing, because the week held no pattern, is working. Each review
+  lists the earlier review requests and asks the steward to count, for each area, the patches to it since the
+  request, and to report whether the count fell, as an item `review-outcome:<area>:<request-date>:<review-date>`
+  (kind proposal, above the limit, no brief), which is recorded and queues nothing. The count falling is the
+  measure; the comparison itself is **prose-only** (no code maps a semantic area to files), and so is the rule that a
+  review request does not restate a cause the error review already files.
 
 ## Alternatives considered
 
@@ -206,9 +252,11 @@ graded by a yardstick its own reading set. The auditor is a second grader whose 
 
 ## Limits
 
-- **Git history.** The agent sees `GIT-LOG.txt`, the hash, date and subject of the last 200 commits, and a
+- **Git history.** The agent sees `GIT-LOG.txt`, the hash, commit time, subject and visible changed paths of the
+  last 200 commits on main (the first-parent chain, so a merged branch counts once), and a
   one-commit snapshot of the code. It does not get the full object history, because private paths must stay
-  hidden. A subject line that names a private path would appear in the log file.
+  hidden: a path hidden from agents is left out of the log, and a commit that changed only such paths is not
+  listed. A subject line that names a private path would still appear in the log file.
 - **Model and budget.** The steward borrows the verifier's model and its per-invocation cost cap and timeout
   (`[models] verifier`, `[budget] verifier_usd` and `verifier_timeout_s` in `athena.toml`). It is not charged
   to any job. A steward-specific model and budget is future work.

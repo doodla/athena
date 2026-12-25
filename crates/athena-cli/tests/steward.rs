@@ -431,6 +431,86 @@ fn the_fake_steward_reads_every_named_source_in_a_workspace_without_private_file
     }
 }
 
+#[test]
+fn a_due_review_reads_changed_paths_and_queues_three_requests() {
+    // The weekly design review over the real view: GIT-LOG.txt holds commit times and changed paths, the
+    // brief holds the review section, three of four requests are queued, and the fourth is refused.
+    let fx = Fixture::new();
+    let mut failing = Scenario::default();
+    failing.edits = vec![("README.md".into(), None)];
+    let first = fx.athena(failing.script());
+    let ui = Lines::default();
+    let jobs = [go_one(&first, &ui), go_one(&first, &ui)];
+
+    let request = "Make restart recovery one state machine\n\nThe restart paths were patched again and again.\n\n- Every restart path calls the one function\n- fmt, clippy and test pass\n\nFiles: crates/athena-core/src/steward.rs";
+    let items: Vec<Value> = ["review:a", "review:b", "review:c", "review:d"]
+        .iter()
+        .map(|key| {
+            item(
+                "repeated-failure",
+                key,
+                "Restart recovery was patched again and again",
+                "implementation",
+                ("path", "records/jobs"),
+                &[("job", &jobs[0]), ("job", &jobs[1])],
+                Some(request),
+            )
+        })
+        .collect();
+    let mut scenario = steward_scenario(items);
+    scenario.steward_reads = Some(Arc::new(|spec: &AgentInvocation| {
+        let mut done = reads(spec);
+        if spec.user_prompt.contains("## Weekly review") {
+            done.push("check weekly-review-section".into());
+        }
+        let log = std::fs::read_to_string(spec.workdir.join("GIT-LOG.txt")).unwrap_or_default();
+        if log.contains("T") && log.contains("\n    README.md\n") {
+            done.push("check git-log-has-time-and-paths".into());
+        }
+        done
+    }));
+    let athena = fx.athena(scenario.script());
+    let now = athena_core::now();
+    steward::set_last_review(
+        &athena.state,
+        jiff::Timestamp::from_second(now.as_second() - 8 * 86_400).unwrap(),
+    )
+    .unwrap();
+
+    let report = run_steward(&athena);
+    assert_eq!(report.applied.len(), 3, "{report:?}");
+    assert_eq!(report.rejected.len(), 1, "{:?}", report.rejected);
+    assert!(report.rejected[0].contains("review:d") && report.rejected[0].contains("at most 3"));
+    let after = records(&fx);
+    let queued: Vec<_> = after
+        .jobs
+        .values()
+        .filter_map(|j| j.request.as_ref())
+        .filter(|r| r.channel == "steward")
+        .collect();
+    assert_eq!(queued.len(), 3);
+    for request in &queued {
+        assert!(
+            request
+                .text
+                .contains(&format!("Evidence: job {}, job {}", jobs[0], jobs[1])),
+            "{}",
+            request.text
+        );
+    }
+    let run = &after.steward_runs[0];
+    for check in [
+        "check weekly-review-section",
+        "check git-log-has-time-and-paths",
+    ] {
+        assert!(run.commands_run.iter().any(|c| c == check), "{check}");
+    }
+    assert!(
+        steward::last_review(&athena.state).unwrap() > now,
+        "the review was claimed at the start of the run"
+    );
+}
+
 /// A view that reads like the real one but reports a source it could not write.
 struct LosesTheGitLog<'a>(GitView<'a>);
 
