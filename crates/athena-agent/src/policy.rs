@@ -16,8 +16,8 @@
 //!   `-F`, `--field`, `--raw-field`, `--input`, and a method other than GET are denied by name;
 //! - every path argument, after resolving `..` and symlinks, must lie inside the snapshot, and outside its
 //!   `.git`; output redirection is confined the same way. The one exception is the job's evidence snapshot
-//!   (`Policy::evidence`): a directory outside the snapshot that the producer and verifier may read and
-//!   never write;
+//!   (`Policy::evidence`): a directory outside the snapshot that the planner, critic, producer and verifier
+//!   may read and never write;
 //! - roles without write access (reader, verifier, steward) may not write at all.
 //!
 //! The file tools are confined the same way. A denial wins even where a permission rule would allow the
@@ -41,7 +41,8 @@ pub struct Policy {
     /// Whether the role may write files (only the producer).
     pub writes: bool,
     /// The evidence snapshot: a directory outside the snapshot that may be read, never written. Only the
-    /// producer and the verifier have one. Absent in a policy file written before the snapshot existed.
+    /// planner, critic, producer and verifier have one. Absent in a policy file written before the snapshot
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PathBuf>,
 }
@@ -1431,6 +1432,78 @@ mod tests {
                     "{role:?} {command}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_evidence_snapshot_may_be_read_by_the_planner_and_the_critic_and_never_written() {
+        for role in [Role::Planner, Role::Critic] {
+            let (dir, evidence, mut p) = with_evidence(role);
+            // The planning grant: Read, Grep and Glob, no commands and no writes.
+            p.commands.clear();
+            assert!(!p.writes);
+            let at = evidence.path().join("records/a.json");
+            let at = at.to_str().unwrap();
+            let folder = evidence.path().to_str().unwrap();
+            let mut plain = p.clone();
+            plain.evidence = None;
+            for (tool, input) in [
+                ("Read", json!({ "file_path": at })),
+                ("Grep", json!({ "pattern": "x", "path": folder })),
+                ("Glob", json!({ "pattern": format!("{folder}/**/*.json") })),
+            ] {
+                // Without the field the same reads are denied, so the allowance is the field's.
+                assert!(
+                    matches!(evaluate(&plain, tool, &input, None), Decision::Deny(_)),
+                    "{role:?} {tool} without the evidence field"
+                );
+                assert_eq!(
+                    evaluate(&p, tool, &input, None),
+                    Decision::NoObjection,
+                    "{role:?} {tool}"
+                );
+            }
+            // No write reaches it.
+            for tool in ["Write", "Edit", "MultiEdit"] {
+                assert!(
+                    matches!(
+                        evaluate(&p, tool, &json!({ "file_path": at }), None),
+                        Decision::Deny(_)
+                    ),
+                    "{role:?} {tool}"
+                );
+            }
+            // A read inside the working copy is still allowed.
+            let own = dir.path().join("src/lib.rs");
+            assert_eq!(
+                evaluate(
+                    &p,
+                    "Read",
+                    &json!({ "file_path": own.to_str().unwrap() }),
+                    None
+                ),
+                Decision::NoObjection,
+                "{role:?} working copy"
+            );
+            // A read outside both the working copy and the snapshot is still refused.
+            let sibling = format!("{folder}-other");
+            std::fs::create_dir_all(&sibling).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("secret"), "s").unwrap();
+            for file_path in [
+                "/etc/hostname".to_string(),
+                format!("{sibling}/x"),
+                outside.path().join("secret").to_str().unwrap().to_string(),
+            ] {
+                assert!(
+                    matches!(
+                        evaluate(&p, "Read", &json!({ "file_path": file_path }), None),
+                        Decision::Deny(_)
+                    ),
+                    "{role:?} {file_path}"
+                );
+            }
+            std::fs::remove_dir_all(&sibling).unwrap();
         }
     }
 

@@ -1,0 +1,380 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261224-065247-hwwn",
+  "round": 1,
+  "at": "2026-12-24T21:42:34.294699814Z",
+  "invocation_seq": 6,
+  "approach": "The fault is that `agent_spec` (crates/athena-core/src/reading.rs:537-539) gives `Policy::evidence` and `HookSpec::read_dirs` (reading.rs:545, 577) only to `Role::Producer | Role::Verifier`. The planner and critic briefs (crates/athena-context/src/briefs/planner.rs:182, :561) never mention the snapshot. The snapshot is already written at dispatch (run/mod.rs:1313) before `plan_round` runs (run/mod.rs:1521), so only the role filter and the two briefs change. Steps: (1) Add one helper `Athena::evidence_for(job, role) -> Option<PathBuf>` in reading.rs. It returns the evidence dir for Producer, Verifier, Planner and Critic when the directory exists. `agent_spec` uses it for the policy and for `read_dirs`, and both planning rounds call it for the brief, so the brief and the policy cannot disagree. (2) Add `planning_evidence_section` in briefs.rs, and `planner_brief_with_evidence` and `critic_brief_with_evidence` in planner.rs. The old `planner_brief` and `critic_brief` call them with None, so the existing callers and tests (planning.rs:520, 726 and the briefs.rs tests) are untouched. The section is not a copy of the producer's `evidence_section`, because the planner and critic have only Read, Grep and Glob (planning.rs:1091-1098) and the producer text tells the reader to run `cargo run ... status --snapshot`. The new section names the path and says it holds records/, landings/ and history.json. It tells them to take real cases from it before planning or reviewing, says it is read-only and that the working copy still has no records/, and says to cite files in the plan by their path inside the snapshot, not the machine path. (3) planning.rs passes the path to both briefs; `planning_grant` is not touched. (4) Update the doc comments in policy.rs, agent/lib.rs, snapshot.rs and run/mod.rs, and the `athena_context::briefs` import in run/mod.rs:32-34. (5) Tests in athena-agent, athena-context and athena-core. (6) Edit docs/system-facts.md, job-planning.md and CHANGELOG.md, and append D228 to docs/decisions.md. No refusal or matching rule is added, so the refusal-corpus section does not apply. No record type, config key, check or status code changes. No stored planner or critic brief exists (briefs.rs and planning.rs only build the text sent as `user_prompt`), so no placeholder is needed. Answer to the round-1 finding (criterion 8 named no test seam): criterion 8 is run through Athena's real check runner, `run_check` (crates/athena-core/src/checks.rs:605) as called from the check stage (run/checks.rs:208) with the fmt, clippy and test specs of athena.toml (fmt at :94-95, clippy at :100-101), and through the verifier running the same cargo commands under its policy (athena.toml:86). The demonstration uses no fake, so no logic sits in a double, and the seam exists today. It is set out in the criterion-8 demonstration below.",
+  "decisions": [
+    {
+      "choice": "Widen the existing role filter through one helper, `evidence_for`, in reading.rs, used by `agent_spec` and by both planning rounds.",
+      "reason": "`Policy::evidence` is documented at crates/athena-agent/src/policy.rs:43 as 'a directory outside the snapshot that may be read, never written', and `HookSpec::read_dirs` at crates/athena-agent/src/lib.rs:49 as directories the agent may read (turned into `--add-dir` at claude.rs:125). Both fit a planner and critic with the same read-only reach, so no new field is needed. The policy file and the brief take the path from one function, so a missing directory leaves both without the snapshot.",
+      "rejected": [
+        {
+          "option": "Add a separate `plan_evidence` field to Policy",
+          "why": "The documented meaning already fits; a second field would need the same confine logic (policy.rs:98-117) and a second doc."
+        },
+        {
+          "option": "Copy the records into the planner's working copy",
+          "why": "The system fact says the working copy has no records/. Copying also makes the records writable and lets them leak into the plan's file list; the snapshot is locked read-only (snapshot.rs:140 checks the lock holds)."
+        },
+        {
+          "option": "Add the evidence section to planner.md and critic.md",
+          "why": "planner.md has 12 tokens left of its budget (docs/system-facts.md budget lines); the briefs sit outside the budgets."
+        }
+      ]
+    },
+    {
+      "choice": "A planning-specific brief section, `planning_evidence_section`, and `*_with_evidence` brief functions that follow the producer pattern (`producer_brief` -> `producer_brief_with_evidence`, briefs.rs:745-751).",
+      "reason": "The planner and critic have no Bash, so the producer text (briefs.rs:737-739: 'run `cargo run -p athena-cli -- status --snapshot`') would send them to a tool the grant refuses. Keeping `planner_brief(&PlannerInputs)` and `critic_brief(&CriticInputs)` as they are leaves every existing constructor of those input structs and every existing brief test untouched.",
+      "rejected": [
+        {
+          "option": "Add an `evidence: Option<String>` field to PlannerInputs and CriticInputs",
+          "why": "Every test that builds those structs (briefs.rs:3592, 3806 and others) would need the new field; the wrapper functions avoid that."
+        },
+        {
+          "option": "Reuse `evidence_section` unchanged",
+          "why": "It tells the reader to run cargo, which the planning grant refuses; the brief would instruct a denied action."
+        }
+      ]
+    },
+    {
+      "choice": "Leave the before-and-after measurement to the person running Athena: no report, no classing rule, no check, gate or marker.",
+      "reason": "Sri's reply (the reading's assumptions) dropped the `athena status` report and any rule that classes old rejections. The records already hold planned jobs, critiques, verdicts and invocation costs, so the person running Athena can measure from them by hand.",
+      "rejected": [
+        {
+          "option": "A status section counting planned jobs rejected for not fitting real cases",
+          "why": "Dropped by Sri's reply; it would need a rule to class old rejections."
+        },
+        {
+          "option": "A plan check that refuses plans that cite no real record",
+          "why": "Dropped: no new check or gate. The root cause is lack of access, not a missing refusal."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow (planning rounds): no exit is added or removed; only the inputs of the two agent calls change. One line per exit. Success: `RoundEnd::Accepted` (planning.rs:445) returns the plan section to dispatch (run/mod.rs:1528), which `producer_prompt_with_plan` reads; unchanged. Fail: a planner or critic outcome other than Success calls `stop_planning` (planning.rs:574-581, 778-782), which leaves a failed job with PLANNING_STOPPED_PREFIX, read by `close_dispatched` (run/mod.rs:1529); unchanged. Error: `agent_spec` returning Err (reading.rs:536, 548, 560) propagates with `?` (planning.rs:533, 738); the new helper adds no Err path (it only tests `is_dir`). Hold: `login_gate` before planning (run/mod.rs:1518) and `preflight` (planning.rs:497, 720) both run before any call to the new helper; unchanged. Interrupt: `recover_interrupted` (manage.rs:273) reads the invocation records written by `invoke_and_record`; the evidence directory persists in the job directory and is not recreated; unchanged. A missing evidence directory (is_dir false) gives no policy field, no read dir and no brief section: the old behavior.",
+      "reason": "Athena's rule for a changed flow is a tabulated exit list; this is it, with no exit added or removed.",
+      "rejected": [
+        {
+          "option": "Add a new stop reason when the snapshot is missing at planning time",
+          "why": "The snapshot is written before planning on every path to `plan_round` (run/mod.rs:1313 before 1521); a failure there already fails dispatch, and a new exit would be a new gate, which Sri's reply dropped."
+        }
+      ]
+    },
+    {
+      "choice": "No edit to docs/decision-links.toml.",
+      "reason": "The only [[governs]] entry is D08 for crates/athena-git/src/snapshot.rs and run/candidate.rs (decision-links.toml:306-311). None of the 13 deliverables is governed (the changed snapshot.rs is crates/athena-core/src/snapshot.rs, a different path), so the gate (`unreconciled`, decision_links.rs:153) finds nothing to reconcile.",
+      "rejected": [
+        {
+          "option": "Add an `amended` [[link]] entry",
+          "why": "Nothing governed is touched, and decision-links.toml is not a deliverable."
+        }
+      ]
+    },
+    {
+      "choice": "Criterion 8 is demonstrated by running the real checks on the real final tree, with no test double.",
+      "reason": "The criterion is that the three recorded checks pass. Athena runs them with `run_check` (checks.rs:605) from the check stage (run/checks.rs:208), and the verifier may run the same cargo commands (athena.toml:86). Anything but the real cargo would put the logic under test in the double. The `check_seam` fake at run/checks.rs:201 is `#[cfg(test)]` only and is not used.",
+      "rejected": [
+        {
+          "option": "Demonstrate through the `check_seam` fake",
+          "why": "The fake returns a canned CheckRun, so it would show nothing about the tree."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Add `Athena::evidence_for(job, role)` returning the evidence dir for Producer, Verifier, Planner and Critic when it exists; `agent_spec` (lines 537-539) uses it for `Policy::evidence` and `read_dirs`; update the comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/planning.rs",
+      "action": "modify",
+      "purpose": "`planning_round` and `critic_round` call `evidence_for` and build the briefs with `planner_brief_with_evidence` and `critic_brief_with_evidence`; `planning_grant` is not changed.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs/planner.rs",
+      "action": "modify",
+      "purpose": "Add `planner_brief_with_evidence` and `critic_brief_with_evidence`; `planner_brief` and `critic_brief` call them with None. The section goes after the reading sections and system facts.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-context/src/briefs.rs",
+      "action": "modify",
+      "purpose": "Add `planning_evidence_section` (no cargo instruction; Read, Grep and Glob only; cite snapshot-relative paths), sharing the 'what it holds' wording with `evidence_section`; re-export the new functions; add brief tests (path, contents, working-copy and snapshot-relative-path sentences, once per brief, equal to the old brief when the path is None).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-agent/src/policy.rs",
+      "action": "modify",
+      "purpose": "Update the module and field doc comments (lines 18-19, 43-44) to include the planner and critic; add the test for both roles.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-agent/src/lib.rs",
+      "action": "modify",
+      "purpose": "Doc comment of `HookSpec::read_dirs` (lines 49-50): which roles get a read directory.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "Add the planning-path test (criterion 1) and the job-22ad test (criterion 3); update the comment at tests.rs:1050.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "Add the two new brief functions to the `athena_context::briefs` import (lines 32-34) that planning.rs reaches through `use super::*`; update the comment at lines 1308-1311 to say the planner and critic may read the snapshot.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/snapshot.rs",
+      "action": "modify",
+      "purpose": "Module doc (lines 1-3): the snapshot is for the planner and critic as well as the producer and verifier.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "purpose": "Rewrite the 'Plain copy for readers' fact: the planner and critic can read the job's evidence snapshot (read-only) while their working copy has no records/; leave the budget lines.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D228 (no older entry edited), with real snapshot paths for job 20261216-154309-22ad and a Provenance bullet.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an entry under [Unreleased] / Changed with root cause, fix, limits and tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/job-planning.md",
+      "action": "modify",
+      "purpose": "State in the planner paragraph (lines 50-52) that the planner and critic may read the job's evidence snapshot, read-only.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read crates/athena-core/src/reading.rs:517-584 and add `pub(crate) fn evidence_for(&self, job: &JobId, role: Role) -> Option<PathBuf>`: `Some(snapshot::evidence_dir(&self.state, job)).filter(|d| matches!(role, Role::Producer | Role::Verifier | Role::Planner | Role::Critic) && d.is_dir())`. Use it in `agent_spec` for both `Policy::evidence` and `HookSpec::read_dirs`. Update the comment at line 537.",
+    "In crates/athena-context/src/briefs.rs add `planning_evidence_section(out, path: &str, role_line)`. Pull the 'what it holds' sentence of `evidence_section` (lines 734-736) into a shared const so both use it. The new section says: the path; it holds records/, landings/, history.json; use it for real cases before you plan or review (the critic: to check the plan's claims about real cases); the tools are Read, Grep and Glob only, no shell and no `status --snapshot`; read-only; the working copy still has no records/; cite files in the plan as `records/...`, not the machine path. Avoid the words cost, usd and $ in it.",
+    "In crates/athena-context/src/briefs/planner.rs add `planner_brief_with_evidence(inputs, evidence: Option<&str>)` and `critic_brief_with_evidence(inputs, evidence)`; make `planner_brief` and `critic_brief` call them with None. Put the section after `reading_sections` and `system_facts_section`. Export both new functions where `planner_brief` is exported, and add them to the import list in crates/athena-core/src/run/mod.rs:32-34.",
+    "In crates/athena-core/src/run/planning.rs, in `planning_round` (line 520) and `critic_round` (line 726), compute `let evidence = self.evidence_for(&id, Role::Planner / Role::Critic).map(|d| d.display().to_string());` and call the `_with_evidence` brief functions. Leave `planning_grant` and `plan_findings` as they are.",
+    "Add briefs.rs tests next to briefs.rs:4628-4790: both briefs name the path, `records/`, `landings/`, `history.json`, read-only, the working-copy sentence and the snapshot-relative-path sentence; the section appears once per brief; with None the new functions equal `planner_brief` and `critic_brief`; the section holds no `cargo run` and no 'cost'.",
+    "Add the athena-agent policy test (criterion 2) beside policy.rs:1377 using `with_evidence`, with `commands` cleared and the baseline Deny when `evidence` is None. Update the doc comments in policy.rs, agent/lib.rs, snapshot.rs and run/mod.rs.",
+    "Add the athena-core tests in run/tests.rs: `planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief` (criterion 1) and `the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch` (criterion 3). For the second, first list the real records for job 20261216-154309-22ad in this job's own evidence snapshot (Glob `records/**/*22ad*` and Grep `22ad` and `refused` under it), read the introspection, and build the fixture from the `athena_data::records` type in that shape. Update the comment at tests.rs:1050.",
+    "Edit docs/system-facts.md (the 'Plain copy for readers' fact; its Source line cites reading.rs `agent_spec` and planning.rs `planning_grant`), docs/design/job-planning.md (planner paragraph), CHANGELOG.md, and append D228 to docs/decisions.md (existing form). D228 lists the real snapshot paths from the previous step and its Provenance bullet states the cause, the alternatives, and that Sri's reply left the measurement to the person running Athena (no report, classing rule, check, gate or marker). Say in D228 that D08 was checked and is not touched.",
+    "Run `cargo fmt --all`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-agent`, `cargo test -p athena-context`, `cargo test -p athena-core`, `cargo test -p athena-cli --test budgets` and `cargo test --locked`. Check `git diff --stat` lists only the 13 deliverables."
+  ],
+  "risks": [
+    {
+      "risk": "Planner and critic runs may read many records, which raises their tokens or time.",
+      "mitigation": "The caps (`planner_usd`, `critic_usd`, the timeouts) are unchanged. The change in planning cost per landed job is what the person running Athena is to measure from the records; D228 says so and does not claim a saving."
+    },
+    {
+      "risk": "A plan or critique could quote a record's content or the machine path of the snapshot into stored records.",
+      "mitigation": "The producer and verifier already read the same snapshot, so no new data is exposed. Invocation output is redacted (invocation.rs:156) and plans and critiques are redacted (planning.rs:588, 788). The brief tells both agents to cite snapshot-relative paths, and a test pins that sentence."
+    },
+    {
+      "risk": "The planner cannot read the real 22ad records (records/ is absent from the planning copy), so the fixture shape and the cited paths are not checked at planning time.",
+      "mitigation": "The producer reads the real record in its own evidence snapshot first and builds the fixture from the `athena_data::records` type, so a shape error fails the test at dispatch, not silently. D228 cites only paths the producer listed, and the verifier opens each."
+    },
+    {
+      "risk": "The brief names a path the policy does not allow, which would tell the agent to read what the hook refuses.",
+      "mitigation": "`evidence_for` is used by both the policy and the brief, so they cannot differ; the missing-directory case gives the old behavior; the criterion-1 test asserts the brief path equals the policy path."
+    },
+    {
+      "risk": "Access alone may not make the planner or critic use the records.",
+      "mitigation": "This change gives the roles the information and does not claim to prevent the five rejections. D228 states it as a limit; whether planned jobs are still rejected for not fitting real cases is for the person running Athena to read from the records after the change."
+    },
+    {
+      "risk": "Clippy or fmt fails on the new code (unused import in run/mod.rs, argument-count lint on new functions), which would fail criterion 8.",
+      "mitigation": "The new brief functions take two arguments, and `evidence_for` takes two. The producer runs `cargo fmt --all` and clippy before finishing (step 9), and the import in run/mod.rs is used by planning.rs through `use super::*`."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "Policy::evidence for Role::Planner and Role::Critic (reading.rs:537-546)",
+      "dependent": "crates/athena-cli/src/hooks.rs:67 `pre_tool_use` calls `athena_agent::policy::evaluate` with the policy file `agent_spec` writes, so the planner's and critic's reads are now judged with an evidence root.",
+      "kind": "code",
+      "test": "cargo test -p athena-agent the_evidence_snapshot_may_be_read_by_the_planner_and_the_critic_and_never_written (new); the existing producer and verifier test at policy.rs:1377 stays.",
+      "reason": null
+    },
+    {
+      "name": "HookSpec::read_dirs for the planner and critic (reading.rs:577)",
+      "dependent": "crates/athena-agent/src/claude.rs:125 turns each `HookSpec::read_dirs` entry into `--add-dir`, so the planner and critic processes get the snapshot directory as a readable root.",
+      "kind": "code",
+      "test": "cargo test -p athena-core planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief (new) checks `read_dirs`; the existing claude.rs test that builds `--add-dir` from read_dirs for any role stays.",
+      "reason": null
+    },
+    {
+      "name": "agent_spec evidence for non-producer, non-verifier roles",
+      "dependent": "crates/athena-core/src/run/tests.rs:1051-1059 asserts every role other than Producer and Verifier has evidence None in the dispatch evidence test.",
+      "kind": "code",
+      "test": null,
+      "reason": "That test runs `athena_with` over `repo()`, where planning is off (tests.rs:282: planner and critic are unreachable there), so the only other role is the reader, which still gets no evidence (the helper returns None for Reader). The test still passes; its comment is updated to name the reader."
+    },
+    {
+      "name": "plan_findings policy for demonstration commands",
+      "dependent": "crates/athena-core/src/run/planning.rs:612-623 `plan_findings` builds its own `Policy { role: Verifier, evidence: None }` to check the plan's demonstration commands.",
+      "kind": "code",
+      "test": null,
+      "reason": "It is built in place, not through `agent_spec`, and evaluates the verifier's command list, not the planner's reads; the plan's rules are unchanged."
+    },
+    {
+      "name": "snapshot::evidence_dir and the snapshot contents",
+      "dependent": "crates/athena-core/src/run/producer.rs:731, run/verification.rs:209 and run/records_criteria.rs:735 read `snapshot::evidence_dir` for the producer, verifier and the records-criteria run.",
+      "kind": "code",
+      "test": null,
+      "reason": "The directory, its contents and its lock are not changed; only two more roles read it. `snapshot::write` (run/mod.rs:1313) is still called once per dispatch, before planning."
+    },
+    {
+      "name": "planner_brief and critic_brief signatures and text",
+      "dependent": "The callers of `planner_brief` (planning.rs:520 and the briefs.rs tests) and of `critic_brief` (planning.rs:726 and the briefs.rs tests).",
+      "kind": "code",
+      "test": "cargo test -p athena-context briefs_without_an_evidence_path_for_planning_are_the_briefs_they_were (new, modeled on briefs.rs:4776) asserts `planner_brief_with_evidence(i, None) == planner_brief(i)` and the same for the critic.",
+      "reason": "Both keep their signature and output; with no evidence path the new wrapper functions return exactly the old text."
+    },
+    {
+      "name": "Words the critic brief must not carry",
+      "dependent": "crates/athena-context/src/briefs.rs:3745-3755 `critic_briefs_carry_the_demonstrations_...` bans the words cost, usd, $ and 'commands the verifier may run' in the critic brief.",
+      "kind": "rule",
+      "test": "cargo test -p athena-context critic_briefs_carry_the_demonstrations_and_athenas_findings_and_no_planner_cost_or_commands",
+      "reason": "That test builds the brief without an evidence path, so the new section is not in it; the section's wording also avoids those words."
+    },
+    {
+      "name": "system-facts 'Plain copy for readers' fact and the budget lines",
+      "dependent": "docs/system-facts.md budget lines and `system_facts_budgets_match_computed` (crates/athena-cli/tests/budgets.rs:125) over `SYSTEM_FACTS` (briefs.rs:1793); the banned-word scan (xtask/tests/policy.rs `boundary_words`) and the `[personal_data]` allow-list in athena.toml.",
+      "kind": "rule",
+      "test": "cargo test -p athena-cli --test budgets",
+      "reason": "Budgets count the always-loaded prompt sets, not the briefs or system-facts.md; the prose edit leaves the `budget` lines as computed. The edit writes no machine path, no banned word and no address."
+    },
+    {
+      "name": "Decision gate reconciliation",
+      "dependent": "docs/decision-links.toml [[governs]] D08 (paths crates/athena-git/src/snapshot.rs and crates/athena-core/src/run/candidate.rs) and the gate `decision_gate` (crates/athena-core/src/run/checks.rs:67), `unreconciled` (decision_links.rs:153).",
+      "kind": "rule",
+      "test": null,
+      "reason": "No deliverable path is governed (crates/athena-core/src/snapshot.rs is not the governed athena-git path), so `unreconciled` returns nothing and no [[link]] is needed. D228 is a new entry that edits no older entry."
+    },
+    {
+      "name": "Prompt text parsed by the fake agent and by tests",
+      "dependent": "crates/athena-agent/src/fake.rs:225-343 reads sections of `spec.user_prompt` such as `# Request` and `## Acceptance criteria` for the fake producer and verifier; the helper `evidence_path_in` (tests.rs:967) finds the first `- path:` line.",
+      "kind": "code",
+      "test": null,
+      "reason": "The fake agent answers the planner and critic from the script (tests.rs:282, 1410-1440), not from the prompt text. The new section adds a `- path:` line only to planner and critic prompts; the producer and verifier prompts are unchanged, so `evidence_path_in` on those is unaffected."
+    },
+    {
+      "name": "Machine path in stored plan text",
+      "dependent": "Plans and critiques are redacted (`redacted(raw, ctx.redactor)`, planning.rs:588, 788) and stored in records; a plan could quote the snapshot's machine path.",
+      "kind": "rule",
+      "test": "cargo test -p athena-context (the new brief test pins that sentence)",
+      "reason": "The new section tells the planner and critic to cite files by their path inside the snapshot (`records/...`), not the full path. Whether the redactor removes a machine path is not changed and not relied on."
+    },
+    {
+      "name": "Callers that reach plan_round",
+      "dependent": "crates/athena-core/src/run/pin.rs:191 `read_again_after_misread` and run/mod.rs:1521 (including resumed jobs) reach `plan_round` through `dispatch`.",
+      "kind": "code",
+      "test": null,
+      "reason": "Every path to `plan_round` is in `dispatch` after `snapshot::write` (run/mod.rs:1313 before 1521). A resumed candidate (`resume_candidate`, run/mod.rs:951) does not plan. If the directory is missing, `evidence_for` returns None and the old behavior holds."
+    },
+    {
+      "name": "What the measurement reads",
+      "dependent": "The person running Athena measures planned-job rejections and planning cost per landed job from `records/` (jobs, critiques, invocations); the status code in crates/athena-core/src/status.rs reads job records.",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No record type, field, file or status code is added or changed; the planner and critic invocation records (`Role::Planner`, `Role::Critic`) keep their shape. Their cost can change because they can read more; that is the quantity to be measured."
+    },
+    {
+      "name": "The recorded fmt, clippy and test checks",
+      "dependent": "crates/athena-core/src/checks.rs:605 `run_check` and the athena.toml check specs (fmt :94-95, clippy :100-101) run on the final tree.",
+      "kind": "rule",
+      "test": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "reason": "No check spec, check name or athena.toml line changes; the checks only run on a tree that now holds more code and tests."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "A test in crates/athena-core/src/run/tests.rs, next to `dispatch_writes_a_read_only_evidence_snapshot_named_in_the_producer_and_verifier_briefs` (tests.rs:975). It uses `repo_with_planning(1)` (tests.rs:303), `athena_with` (tests.rs:201) and a script that wraps `planning_script(vec![good_plan()], vec![accepting_critique()], calls)` (tests.rs:1410). For each Planner and Critic call the script records the policy file parsed from `spec.hook.policy_file`, `hook.read_dirs` and `spec.user_prompt`. After `finished_job` (tests.rs:3846) the test asserts for both roles: policy.evidence equals the job's evidence dir, `read_dirs` equals vec![that dir], `policy.writes` is false, the directory existed at call time, and the brief has one `- path: <that dir>` line and contains `records/`, `landings/` and `history.json`. It then runs `athena_agent::policy::evaluate` on the recorded policy: Read, Grep and Glob inside the snapshot give NoObjection; Write, Edit and MultiEdit on a file inside it give Deny.",
+      "command": "cargo test -p athena-core planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief",
+      "observes": "The policy file written for the planner and for the critic names the snapshot as readable and not writable, and both briefs sent to the agents name its path and say it holds records/, landings/ and history.json. The test passes.",
+      "fails_without": "With the old filter in `agent_spec` (`matches!(role, Role::Producer | Role::Verifier)`), `policy.evidence` for the planner and critic is None and `read_dirs` is empty, so the evidence-field assertions fail. If planning.rs did not call the `_with_evidence` brief functions, the briefs would hold no `- path:` line and the brief assertions fail.",
+      "seam": "Production entry point: `Athena::go` -> `dispatch` -> `plan_round` (planning.rs:409) -> `agent_spec` (reading.rs:517). Guards and preconditions: planning enabled (`repo_with_planning`), login gate and preflight pass with the fake driver, snapshot written at run/mod.rs:1313 before planning. Fixture: the fake driver's `Script` closure, injected through `athena_with` (exists, tests.rs:201-226), recording `spec.hook` and `spec.user_prompt`; the same pattern exists today at tests.rs:982-989. `repo_with_planning`, `good_plan` (tests.rs:1355), `accepting_critique` (tests.rs:1381), `planning_script` and `finished_job` exist. The planner and critic are scripted, but the policy file, the brief text and the snapshot are produced by the real code. The seam exists; the new test is added in step 7."
+    },
+    {
+      "criterion": 2,
+      "method": "A new test in crates/athena-agent/src/policy.rs, built on `with_evidence` (policy.rs:1366), for `Role::Planner` and `Role::Critic`. The policy's `commands` map is cleared and `writes` stays false, as `planning_grant` gives them (planning.rs:1091-1098). The test first shows the same reads are Deny when `evidence` is None (the baseline, as at policy.rs:1384-1394), then asserts Read, Grep and Glob inside the snapshot are NoObjection and Write, Edit and MultiEdit on a snapshot file are Deny. Reads of `/etc/hostname`, of a sibling directory sharing the name prefix and of a path outside the working copy are Deny, and a read inside the working copy is NoObjection. The check is a path evaluation by the hook, so it does not depend on file modes or on running as root. The filesystem lock itself is covered by the existing dispatch test (tests.rs:1061-1064) and by `snapshot::write`, which fails dispatch when the lock does not hold (snapshot.rs:140).",
+      "command": "cargo test -p athena-agent the_evidence_snapshot_may_be_read_by_the_planner_and_the_critic_and_never_written",
+      "observes": "For both new roles an in-snapshot read is allowed, a write to the snapshot is refused, and a read outside both the working copy and the snapshot is still refused.",
+      "fails_without": "If `evidence_root` (policy.rs:50) or `confine` stopped honoring the field for these roles, the in-snapshot reads would be Deny. If the policy allowed writes into the snapshot, the Write, Edit and MultiEdit assertions would fail. If the exemption widened, the outside reads would be NoObjection.",
+      "seam": "Production entry point: `athena_agent::policy::evaluate` (policy.rs:90), the function the hook (athena-cli hooks.rs:67) calls. Fixture: the temporary directories and `Policy` struct values of `with_evidence` and `policy()` (exist, policy.rs:992 and 1366); the new test (step 6) only varies the role and clears `commands`. No double."
+    },
+    {
+      "criterion": 3,
+      "method": "The producer first lists the real records for job 20261216-154309-22ad in this job's own evidence snapshot (Glob `records/**/*22ad*`, Grep `22ad` under records/introspections/; path form from records.rs:1426) and reads the introspection that names the refused working branch. It builds a fixture of that shape from the `athena_data::records` introspection type and commits it with `commit_file` (tests.rs:370) at `records/introspections/<month>/<id>.json` before `ask`, so `snapshot::write` copies it at dispatch. The test uses `repo_with_planning(1)` and the same recording script as criterion 1. For the Planner and Critic calls the script takes the snapshot path from the brief's `- path:` line, runs `athena_agent::policy::evaluate(&policy, \"Read\", {file_path}, ...)` on the recorded policy, and reads the file; the test asserts NoObjection and that the text contains the refused-branch wording. docs/decisions.md D228 lists the real snapshot paths the producer found for 22ad. The verifier opens each listed path with Read in this job's evidence snapshot and checks that it says what the entry claims.",
+      "command": "cargo test -p athena-core the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch",
+      "observes": "A test named for job 22ad passes, so the planner and the critic may read, through their real policy file, a record shaped like the one the verifier cited. The paths cited in D228 exist in the snapshot and say what the entry says.",
+      "fails_without": "With the old filter, the recorded policy has no evidence dir, so `evaluate` returns Deny for the Read of the introspection file, and the test fails. If the fixture were not committed, the file would not be in the snapshot.",
+      "seam": "Production entry point: `Athena::go` -> `plan_round`, as in criterion 1. Guards: the fixture must be a valid record file or `Records::load` fails at dispatch, so it is built from the `athena_data::records` type, not hand-written text. Fixture: the committed record in the temporary repository (`commit_file`, tests.rs:370, exists) and the recording `Script` closure injected through `athena_with` (exists). The real 22ad records cannot be read at planning time (records/ is absent from the planner's copy), so reading them is a producer step; the test itself is added in step 7."
+    },
+    {
+      "criterion": 4,
+      "method": "Edit the 'Plain copy for readers' fact (docs/system-facts.md:15): the reader gets a plain copy without git or records/; the planner and critic get the same plain copy and may also read the job's evidence snapshot (records/, landings/, history.json) read-only, outside their working copy, which still has no records/. The source line names `agent_spec` in crates/athena-core/src/reading.rs and `planning_grant` in planning.rs, both read for this plan. Run the budgets test, then `grep -n \"evidence snapshot\" docs/system-facts.md`.",
+      "command": "cargo test -p athena-cli --test budgets",
+      "observes": "The budgets test passes (every prompt set within its budget, budget lines matching) and the fact text names the read-only evidence snapshot for the planner and critic.",
+      "fails_without": "If the edit changed a `budget` line away from the computed value (`system_facts_budgets_match_computed`, budgets.rs:125), the test would fail. A grep shows the old sentence is gone."
+    },
+    {
+      "criterion": 5,
+      "method": "Read the diff of planning.rs: only the two brief calls and the `evidence_for` calls change; `planning_grant` (planning.rs:1091-1098) is unchanged. athena.toml and defaults.toml do not appear. `cargo test -p athena-core planning_grant` also runs the existing grant test (planning.rs:1105).",
+      "command": "git diff -- crates/athena-core/src/run/planning.rs athena.toml defaults.toml",
+      "observes": "The grant is still Read, Grep, Glob with writes false; the diff has no athena.toml or defaults.toml. No reading check is added, so the expected share of newly refused readings is 0%.",
+      "fails_without": "Not a behavior criterion. A diff that added a tool or a write to `planning_grant` would show in the diff and fail `the_planner_and_critic_grant_has_no_bash_no_git_and_no_writes` (planning.rs:1105)."
+    },
+    {
+      "criterion": 6,
+      "method": "Append `## D228 · ...` after D227 in the existing form (Status, Case, Root cause, Decision, Limits, Alternatives, Reversal cost, Provenance). Provenance states: the cause (the planner and critic had no reach to records, so plans and reviews used invented examples); the alternatives (the list in `decisions` above); that Sri's reply left the before-and-after measurement to the person running Athena, so no report, classing rule, check, gate or marker is added; the five job ids as evidence only; and what was read and run. CHANGELOG.md gets an entry under [Unreleased] / Changed with root cause, fix and tests. docs/design/job-planning.md, in the planner paragraph (lines 50-52), gets a sentence that the planner and critic may also read the job's evidence snapshot, read-only, named in their briefs. Check with `grep -n \"D228\" docs/decisions.md`.",
+      "command": "git diff -- docs/decisions.md CHANGELOG.md docs/design/job-planning.md",
+      "observes": "One new entry at the end of decisions.md, no existing entry edited, a Provenance bullet with the cause, the alternatives and the measurement left to the person running Athena, a CHANGELOG line and the design-doc sentence.",
+      "fails_without": "Not a behavior criterion. A diff with an edited older decision entry or with no Provenance bullet would show here."
+    },
+    {
+      "criterion": 7,
+      "method": "Compare `git diff --stat` with the 13-file deliverable list. Run `git diff --stat -- crates/athena-core/src/status.rs crates/athena-core/src/status crates/athena-core/src/reading/ crates/athena-core/src/land.rs crates/athena-core/src/gh crates/athena-cli defaults.toml crates/athena-core/tests/refusal_corpus.rs crates/athena-data`, which must show nothing. `git diff -- crates/athena-core/src/reading.rs` must not contain `separable`, `probe` or `frontier`.",
+      "command": "git diff --stat",
+      "observes": "Only the deliverables changed; none of the dropped candidate work and no status or record-type change is present.",
+      "fails_without": "Not a behavior criterion. Any path outside the 13 deliverables, or any dropped file, would show in the stat."
+    },
+    {
+      "criterion": 8,
+      "method": "Run the three recorded checks on the final candidate tree. The producer also runs the targeted tests while building: `cargo test -p athena-context evidence`, `cargo test -p athena-core planner_and_critic`, `cargo test -p athena-agent evidence`. The verifier runs the same three commands as whole simple commands (cargo fmt only with --check, athena.toml:86).",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "fmt reports no diff, clippy reports no warning under `-D warnings`, and the whole test suite passes, including the existing brief tests that pin the producer and verifier evidence text (briefs.rs:4632-4650, 4776) and the new tests of criteria 1-3.",
+      "fails_without": "A formatting diff in the new code, a clippy lint (for example an unused import of the new brief functions in run/mod.rs, or an unused `evidence_for` argument), or a test that the new brief text breaks, would each fail one of the three commands.",
+      "seam": "Production entry point: Athena's check runner, `run_check` (crates/athena-core/src/checks.rs:605), reached from the check stage at run/checks.rs:208 with the fmt, clippy and test specs from athena.toml (fmt :94-95, clippy :100-101), and, for the verifier, the same cargo commands under its policy (athena.toml:86). Guards and preconditions: the candidate tree is complete, `Cargo.lock` is unchanged (`--locked`), and a toolchain with clippy and rustfmt is installed. Fixture or fake: none. The real cargo runs on the real tree; the test-only `check_seam` fake (run/checks.rs:201, `#[cfg(test)]`) is not used, so no logic under test sits in a double. The seam exists today (read at run/checks.rs:195-219 and checks.rs:605); no plan step adds it."
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "51809d31bd6ec57e41c239a6d0409535fde6f9ea85ad95dd759ba461cd45c9ff"
+}

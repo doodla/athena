@@ -13,8 +13,10 @@ whole. Each fact names its source. Where the source is a request and not code, t
   the report's `no_change` outcome (`already_done`, `blocked` or `gave_up`, with its detail), or says that no
   reason was reported. Source: `no_change_reason` in `crates/athena-core/src/run/candidate.rs`.
 - **Plain copy for readers.** The reader, planner and critic get a plain copy of the files, without git or
-  `records/`. Source: the user's request of 2026-10-25 (BRIEF.md addendum); the code that makes the copy was
-  not checked when this file was written.
+  `records/`. The planner and critic can also read the job's evidence snapshot (`records/`, `landings/`,
+  `history.json`; read-only, outside their working copy, which still has no `records/`); the reader cannot.
+  Source: the user's request of 2026-10-25 (BRIEF.md addendum); `agent_spec` in
+  `crates/athena-core/src/reading.rs` and `planning_grant` in `crates/athena-core/src/run/planning.rs`.
 - **Prompt sets and budgets.** Each role's always-loaded set has a fixed token budget, estimated as
   ⌈bytes / 3⌉. Producer and verifier are the largest across capabilities; the planner is measured against the
   producer budget and the critic against the verifier budget. Their briefs, this file included, sit outside
