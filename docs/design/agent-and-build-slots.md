@@ -410,7 +410,9 @@ Each change is one focused job with its own tests, lands on its own, and reads i
    - The slot is taken after the first-check disk gate and held until the verifier's snapshot is restored. A
      check that had to wait runs the disk gate once more before it starts, since the first reading may be a
      queue wait old.
-   - The slot is per check, not per job. The baseline run and the "fails without" reruns are not wrapped yet.
+   - The slot is per check, not per job. The baseline run and the "fails without" reruns are not wrapped yet. The
+     reruns build in `<job_dir>/target/revert`, which is removed after the run, and never in the verifier's build
+     path `target/verify` (D229).
    - `athena stop` still ends a wait: the kill switch is read on every poll.
    - The hold marker for a slot wait shares the file of the low-disk marker with another shape; `athena status`,
      `athena go` and the drain read either, and the drain reports the outcome `environment: build slot wait`, so

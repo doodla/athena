@@ -7754,3 +7754,67 @@ should replace those estimates with its figures.
   `cargo test -p athena-core planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief`,
   `cargo test -p athena-core the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch`,
   and with the old role filter put back for a moment, both of those core tests failed.
+
+## D229 · The fails-without run builds the reverted copy in its own directory, `target/revert`, so the verifier's build can never take its output as current; D46 is checked and stands
+
+- **Status:** Accepted and built. Files: `crates/athena-core/src/run/checks.rs` (`revert_build_dirs`, `demonstration_runs`,
+  `demonstration_records`), `crates/athena-core/src/run/tests.rs`, `docs/design/agent-and-build-slots.md` and `CHANGELOG.md`.
+- **Case:** Jobs 20261222-074302-h6at and 20261221-171507-ev3j were rejected because the verifier's build ran the reverted
+  code. Job 20261224-213702-bqtv tried to fix it with a `cargo clean` of the workspace crates after the reverted run; its
+  test passed on the producer's machine and printed `base` in the recorded `cargo test --locked` check (the record holds
+  the panic text: left `Some("base")`, right `Some("candidate")`), and the job was rejected.
+- **Root cause:** The reverted run and the verifier's build used one build directory, `<job_dir>/target/verify`. The
+  verifier's snapshot is made before the reverted run (`run/mod.rs`, then `verification_stage`), so the candidate's sources
+  are older than the output the reverted build wrote. A build in the shared directory can take that output as current.
+  Cleaning after the fact depends on cargo's freshness rule and on the environment the clean ran in; neither is under
+  Athena's control.
+- **Decision:** The reverted run builds in `<job_dir>/target/revert`. `revert_build_dirs` points every build-directory
+  variable the Side::Verify environment holds (`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`) at that directory and runs
+  `check_build_dirs` again, so the path stays inside the job directory (D46). A variable the environment does not hold is
+  not added. `demonstration_records` removes `target/revert` before the run (a killed run may have left it) and after it on
+  every path. Nothing is cleaned from `target/verify`, and no `cargo clean` runs on this path. The reverted command starts
+  from the environment `run_check` gives it (cleared, then the job's map), so nothing it inherited can change where it
+  builds. What the tests assert: the new test `the_verifier_builds_the_candidate_after_a_fails_without_run_built_the_reverted_copy`
+  runs the real job path with real cargo and finds that the reverted build ran in `<job_dir>/target/revert` and printed
+  `base`; that a stand-in third-party file placed in `target/verify` is still there when the verifier starts; that no path
+  containing the crate's name is in `target/verify` before the verifier's own build; that `target/revert` is gone; and that
+  the verifier's `cargo run` exits 0 and prints `candidate`. With the redirect taken out the test fails on the reverted
+  build's directory. The unit test `the_fails_without_run_redirects_every_build_directory_variable_it_holds` asserts the
+  override for each variable, for both and for none.
+- **What made the first attempt's test print `base` in the recorded check: not determined.** The record has only the
+  panic line. `.github/workflows/ci.yml` sets no `RUSTC_WRAPPER` or build variable for the test job (the xtask build step
+  sets only `CARGO_TARGET_DIR`), so no inherited setting found there explains it. What is known from the record: the old
+  test's directory assertion looked only at `alpha-*` entries in `deps` and `.fingerprint`, and then ran
+  `debug/alpha` after `cargo build` without checking the build's exit status. A failed verifier-side build, a surviving
+  `debug/alpha` binary and leftover `debug/incremental/alpha-*` output could each print `base` with that assertion
+  passing. This design does not depend on which one it was: the reverted run writes nothing under `target/verify`, and the
+  new test checks the build's exit status, walks the verifier's directory at any depth, and reads the files cargo wrote.
+  The fixture commits `Cargo.lock` and the repository's `rust-toolchain.toml` and uses `--locked --offline` in both builds,
+  and the verifier's cargo starts with `env_clear()` and the verifier's own map, so the test does not read the process
+  environment.
+- **Limits:** The demonstration's cold build no longer warms `target/verify`, so the verifier's first build there compiles
+  dependencies itself when no earlier command built them. No test asserts the cost; the whole workspace's cold build took
+  1m 12s in the fails-without-1 run recorded in `records/jobs/2026-12/20261224-213702-bqtv/verification.json`.
+  The baseline run builds in `target/verify` before the verifier's snapshot is made, and the base re-run drops its slot link
+  after one command. That is read from the code, not asserted by a test, and those stages are unchanged.
+  `clean_workspace_output` still runs `cargo metadata` and `cargo clean -p` with the inherited environment where checks use
+  it (`SnapExec` and the loop replay); it is not on the demonstration path and is not changed here.
+- **Alternatives:** Keep `cargo clean -p` after the run with the job's environment: rejected, it is the design that failed
+  in the recorded check for a cause nobody found, and cargo's freshness rule would still decide the result. Delete the
+  whole `target/verify` after the run: rejected, it forces a full rebuild. Touch the verifier snapshot's files to make them
+  newer: rejected, it rests on file times and the snapshot is write-locked while the verifier runs. A `Side::Revert`
+  variant for the `{side}` template: rejected, a template without `{side}` would silently share the verifier's path.
+  Copying third-party output into `target/revert`: not shown cheap or safe, and not measured.
+- **Reversal cost:** Low. Drop the `revert_build_dirs` call and the two removals in `demonstration_records`, and this entry.
+  No record, config key or file format changes. Expected share of past accepted readings newly refused by the reading
+  rules: 0% (no reading rule changed).
+- **Provenance:** Cause: the reverted build and the verifier's build shared `target/verify` (above). Jobs 20261224-213702-bqtv
+  (the clean-based attempt, rejected; its CI failure is the case above), 20261222-074302-h6at and 20261221-171507-ev3j
+  (rejected with the verifier's build running the reverted code; neither is re-judged here). Read, in this job's evidence
+  snapshot: `records/jobs/2026-12/20261224-213702-bqtv/verification.json`. Read in the code: `run/checks.rs`
+  (`demonstration_records`, `demonstration_runs`, `SnapExec`), `run/mod.rs` and `run/verification.rs` (the order of the
+  snapshot and the demonstration), `athena-agent/src/env.rs` (`BUILD_DIR_VARS`, `check_build_dirs`),
+  `crates/athena-core/src/checks.rs` (`run_check` clears the environment) and `.github/workflows/ci.yml`. D46 was checked
+  and stands: the new directory is inside the job directory. Ran: `cargo test -p athena-core the_verifier_builds_the_candidate`
+  and `cargo test -p athena-core the_fails_without_run_redirects`; with the `revert_build_dirs` call taken out for a
+  moment, the first failed on the directory the reverted build ran in.

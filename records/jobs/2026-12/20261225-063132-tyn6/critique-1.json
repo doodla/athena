@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261225-063132-tyn6",
+  "round": 1,
+  "at": "2026-12-25T06:42:30.017554371Z",
+  "invocation_seq": 3,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "major",
+      "summary": "The fixture has no committed Cargo.lock, but the verifier's `cargo run` runs in a write-locked snapshot and cannot create one",
+      "evidence": "verification.rs:267-277 locks the verifier snapshot around `invoke_and_record`, so the fake verifier's closure runs while it is locked. The lock (`Snapshot::lock`, crates/athena-git/src/snapshot.rs:154-174) clears every write bit and sets the immutable attribute where it can, so it stops root as well. A workspace with no Cargo.lock makes cargo write one in the workspace root, and that write is refused. bqtv's accepted plan said in demonstration step 6 that 'the committed lock avoids it' (records/jobs/2026-12/20261224-213702-bqtv/brief-verifier.md:92). This plan's helper has no lock file, so the criterion 1/2/5 test's verifier build fails and prints nothing, in every environment. Fix: Add a committed `Cargo.lock` to the fixture, in a lock format the CI and local toolchains both read without rewriting it (for example version 3). Say in the plan that the verifier's snapshot is locked while it runs, and that the fixture must not need any write inside `spec.workdir`.",
+      "location": "Plan Step 4 / Decision 2 (the repository helper with `Cargo.toml`, `alpha/Cargo.toml`, `alpha/src/main.rs` only); crates/athena-core/src/run/verification.rs:267-277",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The plan misreads the bqtv evidence and does not show the new test would avoid a repeat of the CI-only failure (criterion 2)",
+      "evidence": "The bqtv test check (records/jobs/2026-12/20261224-213702-bqtv/verification.json) failed at tests.rs:11912 on `base` after its directory assertion at 11907 passed. That assertion only listed `alpha-*` in `debug/deps` and `.fingerprint`, and the test ran `$CARGO_TARGET_DIR/debug/alpha` after `cargo build` (brief-verifier.md:90). The evidence therefore points at a vector outside that listing: the copied binary `debug/alpha`, `debug/incremental/alpha-*`, or a verifier build that failed so an old binary ran. The plan concludes only 'so the new design does not rely on a clean'. It names none of these vectors. Its test does not assert the verifier's cargo exit status or capture stderr, and it lists `alpha*` only in the build directory's top level, not recursively. If the verifier's build fails in CI for an environment reason, the new test fails criterion 2 again with no message naming the cause. Fix: In the plan and in D229, name the vectors the bqtv assertion left open: the copied binary that bqtv ran directly without checking the build, incremental output, and a failed build. Say which ones the separate directory and `cargo run` exclude. `cargo run` never runs an old binary after a failed build. In the test: assert the verifier's `cargo run` succeeded, with its stderr in the message. Walk `target/verify` recursively for any path containing `alpha` before the build. Assert the candidate text in `spec.workdir`, which the Risks section already suggests. A CI failure then names its own cause.",
+      "location": "Plan Approach, Decision 1 and Decision 3, Risks bullet 1; Step 4 test assertions",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Which toolchain the test's cargo uses depends on the machine; the list of inherited settings omits RUSTUP_TOOLCHAIN",
+      "evidence": "`env::build` passes only HOME and PATH, plus RUSTUP_HOME and CARGO_HOME when set (athena.toml:62-68). RUSTUP_TOOLCHAIN is not passed. The fixture repository is a tempdir with no rust-toolchain.toml, so both the reverted build and the verifier's build use rustup's default toolchain. That default can differ between the producer's machine and the CI runner: setup.sh sets no default, and grep finds no `rustup default`. An existing test passes RUSTUP_TOOLCHAIN explicitly for an env_clear'd cargo (tests.rs:459-465, `FmtUnit`). Fix: Add RUSTUP_TOOLCHAIN and the rust-toolchain file to the comment's list of inherited settings. Keep the fixture valid for any recent stable toolchain: a lock format that is not rewritten, and an edition all of them support. Alternatively, write the repository's rust-toolchain.toml into the fixture.",
+      "location": "Plan Demonstration for criterion 3 (the comment list); Step 4",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion 5 check of where the reverted build ran reads an environment variable, not where cargo actually wrote",
+      "evidence": "The script writes `$CARGO_TARGET_DIR` to a file, and the test checks that the value ends in `target/revert`. It never checks that the reverted `alpha` output exists under `target/revert`. A `.cargo/config` or CLI `--target-dir` would change where cargo writes without changing that value; this is unlikely but not ruled out. The marker in `target/verify` is written by the demonstration script itself, so it only shows that nothing deletes `target/verify`. Fix: At the end of the script, after `cargo build`, list `$CARGO_TARGET_DIR` and assert that `alpha` output is there and that the path is inside the job directory.",
+      "location": "Plan Demonstration for criterion 5",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan's design is sound and in scope. The reverted copy builds in `<job_dir>/target/revert`, so nothing from it ever lands in `target/verify`. I confirmed in the snapshot that this reuses `env::build`, `BUILD_DIR_VARS` and `check_build_dirs` (env.rs:45, 65-137) and needs no `cargo clean`. That satisfies criteria 4, 5 and 8. The test seam is real code: `run_demonstration_job` (tests.rs:11582), `demo_seam` (checks.rs:654) and the verifier closure pattern (tests.rs:13170). The fix is placed in `demonstration_runs`, where the fault starts. The plan falls short on the previous round's blocker, criterion 2 (the new test must pass in the recorded CI check). It misreads the bqtv evidence. In the bqtv record (records/jobs/2026-12/20261224-213702-bqtv/verification.json, test check), the check for leftover `alpha-*` files in `debug/deps` and `.fingerprint` passed in CI, yet the program still printed `base`. So those leftovers were not how the old code reached the verifier's build. The plan does not name the vectors that check left open: the copied binary `debug/alpha` that bqtv's test ran directly (brief-verifier.md:90), incremental output, or a failed verifier build. It also leaves the test without diagnostics for them. The fixture also drops the committed `Cargo.lock` that bqtv's plan had for a stated reason. The verifier's snapshot is write-locked while the fake verifier runs (verification.rs:267-277), so `cargo run` there cannot create `Cargo.lock` and fails. Both points are fixable, so the verdict is revise."
+}
