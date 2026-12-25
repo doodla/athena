@@ -1058,4 +1058,80 @@ pub(crate) mod tests {
         drop(held);
         assert!(q.try_acquire().unwrap().is_some());
     }
+
+    /// A real `cargo build` of the workspace at `workspace` into `target`, then the crate `alpha` run, with
+    /// what it printed.
+    fn build_and_run_alpha(workspace: &Path, target: &Path) -> String {
+        let built = std::process::Command::new("cargo")
+            .args(["build", "--offline", "--locked", "-q"])
+            .current_dir(workspace)
+            .env("CARGO_TARGET_DIR", target)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let run = std::process::Command::new(target.join("debug/alpha"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&run.stdout).trim().to_string()
+    }
+
+    /// A real build twice over one source path: first the reverted code, then the candidate's files, which
+    /// are not newer than the first build's output (the verifier's snapshot is made before Athena's
+    /// fails-without run). Cargo reuses the first build, so the second one still runs the reverted code until
+    /// the workspace crates' output is cleaned.
+    #[test]
+    fn a_build_over_older_source_reuses_the_reverted_output_until_the_workspace_output_is_cleaned()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("work");
+        let target = temp.path().join("target");
+        let write = |path: &str, text: &str| {
+            let full = workspace.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\"]\nresolver = \"2\"\n",
+        );
+        write(
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        );
+        write("alpha/src/main.rs", "fn main() { println!(\"base\"); }\n");
+        assert_eq!(build_and_run_alpha(&workspace, &target), "base");
+        // Output of a third-party crate, which the clean keeps.
+        let marker = target.join("debug/deps/libserde-0123abcd.rlib");
+        std::fs::write(&marker, b"x").unwrap();
+
+        // The candidate's source over the same path, dated an hour before the first build.
+        let main = workspace.join("alpha/src/main.rs");
+        std::fs::write(&main, "fn main() { println!(\"candidate\"); }\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(
+            build_and_run_alpha(&workspace, &target),
+            "base",
+            "cargo reuses the reverted output, so a clean is needed"
+        );
+
+        let cleaned = clean_workspace_output(&workspace, &target).unwrap();
+        assert_eq!(cleaned, ["alpha"]);
+        assert_eq!(build_and_run_alpha(&workspace, &target), "candidate");
+        assert!(marker.exists(), "third-party output is kept");
+    }
 }

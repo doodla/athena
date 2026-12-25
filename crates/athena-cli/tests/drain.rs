@@ -8488,7 +8488,8 @@ fn the_plan_lists_an_approved_proposal_in_its_ordered_place_with_priority_from_t
 
     // The standing instruction of the role that raised it can state a default priority.
     let mut steward = athena_data::roles::steward("2026-10-16T00:00:00Z".parse().unwrap());
-    steward.version = 3;
+    // A newer version than the one recorded above: the newest recorded definition gives the instruction.
+    steward.version += 1;
     steward.prompt = format!("{}\nPriority: high", steward.prompt);
     commit_records_to(&fx, &[AnyRecord::Role(Box::new(steward))], "Role priority");
     assert_eq!(entry_of(&steps).priority, Priority::High);

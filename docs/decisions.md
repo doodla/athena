@@ -7597,3 +7597,211 @@ should replace those estimates with its figures.
   20261221-021242-9tde, and a person's close against the existing close tests. Ran: `cargo test -p athena-core --lib hestia`,
   `cargo test -p athena-core --lib scope_guard`, `cargo test -p athena-core --test refusal_corpus` and
   `cargo test -p athena-cli display`. Not measured: how many filings the rule avoids in future.
+
+## D227 · The steward runs a weekly design review: at most three design-level requests, queued as its own, with evidence; D08 and D169 stand
+
+- **Status:** Accepted and built. Files: `crates/athena-data/src/roles.rs`, `crates/athena-data/src/records.rs`,
+  `crates/athena-core/src/steward.rs`, `crates/athena-git/src/lib.rs`, `crates/athena-git/src/snapshot.rs`,
+  `crates/athena-cli/tests/steward.rs`, `docs/design/roles-and-ladder.md`, `docs/decision-links.toml` and
+  `CHANGELOG.md`.
+- **Case:** As stated by Sri in the request (figures not re-measured here): from 14 to 21 December, 51 jobs ran; 21
+  failed or were rejected, $149 of $430; the person running Athena stepped in by hand about 90 times, 35 of them to
+  merge job records back after a landing; restart recovery got seven separate patches; flaky tests sank about five
+  jobs; one failure cause was filed 9 times. Design notes for several of these existed and were never built. Athena's
+  own code-health review saw none of it: it counts landings by a commit tag that squash merges drop (`code_health.rs`
+  greps `Athena-Job:`) and found 0 commits on main since 14 December. The pattern was found by reading the week's
+  history by hand.
+- **Root cause:** Nothing in Athena reads the week as a whole. The steward read job records and the subjects of the
+  last commits, never the files a commit changed, so it could not see that one area was patched again and again; and
+  each failure got its own fix request, so the design fact under a pattern was never asked for.
+- **Decision:** (1) **No new role.** The review is a pass of the steward: the role moves to version 4, with the review
+  in `STEWARD_PROMPT` (one sentence, and some older wording shortened to pay for it, since the steward's prompt set is
+  held to 600 estimated tokens) and in the brief (`crates/athena-core/src/steward.rs`, `brief`, where the detail
+  lives); no record type, prompt file or config key is added. Sri asked that it be part of a named agent, and that it feed into Athena and not to him.
+  (2) **Its requests are the steward's own, on the Implementation rung.** A review request is kind `repeated-failure`
+  with a key starting `review:`, at a rung the role may change, with no brief; it is queued on the `steward` channel
+  and built as any other job under the checks and the verifier. Nobody is asked. Kind is enforced in code: any other
+  kind would be recorded as a proposal, and a proposal with no brief inside the limit is also approved by the drain
+  (`open_proposals`, `in_limit`), which would build one finding twice. (3) **At most three per review**
+  (`MAX_REVIEW_REQUESTS`), counted over the items that could queue: a key already recorded or repeated in the report
+  takes no slot and is rejected with a reason; the fourth is rejected with a reason naming its key and "at most 3". A
+  request cites at least two jobs (the existing floor); Athena writes them into the request as an `Evidence:` line
+  before the 4000-character check, so a finished request is within the limit. A request that says "follow up" or
+  "depends on" a job is refused with a reason, as the reading would refuse it. (4) **Two triggers**, in code constants.
+  Weekly: 7 days since the last review. Area: one area is in at least 8 commits since the last review (at most 7 days),
+  the log holds at least 40 earlier commits, and the area's share of the window's commits is at least 2 times its share
+  of the earlier ones. An area is a production Rust file under `crates/*/src/` or `xtask/src/` (not a test file) or
+  the module directory below `src/` that holds it. The last review's time is a file in the state directory
+  (`steward-last-review`), written when the review is claimed, before the model runs. The first look only writes it.
+  (5) **The source is the log of main with changed files.** `GIT-LOG.txt` lists the last 200 commits on the
+  first-parent chain with commit time, subject and changed paths, from `athena_git::snapshot::visible_history`, the
+  function that now also writes `HISTORY.txt`, so paths hidden from agents (`records/`, `athena-exclude`) stay hidden.
+  The count is of changed files, not of a commit tag. (6) **How it is judged.** Whether repeat patching in the named
+  areas falls afterwards. Each review lists the earlier review requests and asks for the patch count since each, and
+  whether it fell, as a recorded `review-outcome:<area>:<request-date>:<review-date>` item above the limit with no
+  brief, so it queues nothing and is listed nowhere.
+  Exits: the first look on a state directory seeds the time and starts a normal run; a time in the future starts
+  nothing; an unreadable log leaves only the weekly trigger; a failed model call keeps the claimed time, so the review
+  window is lost and `steward-error.txt` says why; a review item whose key is already recorded is rejected; a
+  `review:` key in a run that is not a review is rejected.
+  Amends D08 in prose only: D08 was checked for the `crates/athena-git/src/snapshot.rs` change and stands. The change
+  moves the commit list of `history_text` into `visible_history`, which `history_text` prints as before; the snapshots,
+  their throwaway repositories and the candidate build are untouched, and `HISTORY.txt` is unchanged.
+  Amends D169 in prose only: the steward is now version 4. The brief routing D169 describes (a brief decides first,
+  then the ladder) is unchanged, and a review item takes the no-brief path.
+- **Limits:** The area trigger is a proxy: a pattern that spans files and crates (restart recovery) may never rise in
+  one file or module directory, so the weekly trigger is the backstop and the model groups areas from the file lists. A
+  flat count was rejected because it would fire on the busiest files: on 18 to 24 December `drain.rs` was in 11 of 33
+  commits against 29 of 167 before (read from `HISTORY.txt`), 1.9 times its usual share, so it does not fire. The
+  first review on a state directory comes 7 days after the first finished job there. **Prose-only:** that the model
+  names the right area and design fact, that it counts the patches since an earlier request without error, and that
+  it does not restate a cause the error review already files (the brief lists those causes; no code compares a cause
+  with a design fact). The code-health review's landing count is not fixed here; it is a likely first request the
+  steward queues.
+- **Alternatives:** A new role: rejected, Sri asked for a named agent. A new queue channel: rejected, the drain and
+  the improvement turn read `steward`. A rung above the limit with a brief for Sri: rejected, he asked not to be
+  sent them. A flat count of commits to one file: rejected, above. Counting by commit subject words or the
+  `Athena-Job:` trailer: rejected, squash merges drop it. A time rate against the older log: rejected, the log has a
+  gap between 16 November and 14 December. A prompt-only cap: rejected, prose is not enforced. Config keys for the
+  numbers: rejected, `athena.toml` and `defaults.toml` stay as they are. The raw `git log --name-only`: rejected, it
+  would show hidden path names to the steward.
+- **Reversal cost:** Low. Remove the review section of `brief`, `claim_review`, `validate_items_for`'s review rules
+  and the `visible_history` call for `GIT-LOG.txt`, return the role to version 3 and drop this entry. Requests already
+  queued stay ordinary jobs. Expected share of past accepted readings newly refused by the reading rules: 0% (no
+  reading rule changed).
+- **Provenance:** Sri, 21 December: "build all five"; about this pass, "Can this be part of one of the named agents?";
+  and then "Don't send it to me. It should feed into Athena". The figures in the case are the request's, stated and
+  not re-measured. Read: `crates/athena-core/src/steward.rs`, `crates/athena-data/src/roles.rs`,
+  `crates/athena-git/src/snapshot.rs`, `crates/athena-core/src/reading/topics.rs`, `crates/athena-core/src/hestia.rs`,
+  D08, D169. Ran: `cargo test -p athena-core --lib steward`, `cargo test -p athena-git`,
+  `cargo test -p athena-data` and `cargo test -p athena-cli --test steward`. Not measured: whether repeat patching
+  falls after the requests are built.
+
+## D228 · The planner and the critic may read the job's evidence snapshot, read-only, and their briefs say it is there; D08 is checked and stands
+
+- **Status:** Accepted and built. Files: `crates/athena-core/src/reading.rs` (`evidence_for`, used by `agent_spec`),
+  `crates/athena-core/src/run/planning.rs`, `crates/athena-core/src/run/mod.rs`,
+  `crates/athena-context/src/briefs.rs` and `crates/athena-context/src/briefs/planner.rs`
+  (`planning_evidence_section`, `planner_brief_with_evidence`, `critic_brief_with_evidence`),
+  `crates/athena-agent/src/policy.rs`, `crates/athena-agent/src/lib.rs`, `crates/athena-core/src/snapshot.rs`,
+  `crates/athena-core/src/run/tests.rs`, `docs/system-facts.md`, `docs/design/job-planning.md` and `CHANGELOG.md`.
+- **Case:** Sri asked whether job planning is worth its cost. As the request states (figures not re-measured here): since
+  1 December, 21 planned jobs were rejected at the final review, and in five of them the plan did not fit the real cases
+  the request was about: 20261108-083542-0bkk, 20261216-154309-22ad, 20261219-070243-0nmx, 20261220-154258-6zfy and
+  20261221-162303-2f9c. The verifier found each mismatch by reading Athena's own records. The five jobs are evidence
+  only; none is retried here and none of their candidate work is kept. Job 22ad, read in this job's evidence snapshot:
+  its request cited introspections of the refused landing push to the owner's working branch
+  (`records/introspections/2026-12/20261215-153708-4ptf.json` says the local branch ended up 4 commits ahead and 2859
+  behind the remote, and `records/introspections/2026-12/20261216-154250-j0wq.json` says GitHub refused the landing
+  push to the working branch with HTTP 403). The plan probed the `athena/<job>` branches of stacked jobs instead. The
+  critic's round 1 (`records/jobs/2026-12/20261216-154309-22ad/critique-1.json`, verdict revise) said the plan did not
+  cite the 403 text of the six introspections to show the refusals were credential-wide; the critic accepted the plan in round 3
+  (`records/jobs/2026-12/20261216-154309-22ad/critique-3.json`, verdict accept). The verifier's blocker (`records/jobs/2026-12/20261216-154309-22ad/verification.json`, finding 1) says the introspections
+  name the refused push as the working branch and that the probe would have passed on the recorded landing; its third
+  finding says D198 called the refusals unreadable when they were in the evidence snapshot. The rejection is also
+  recorded as `records/introspections/2026-12/20261217-004300-fbh3.json`, which says the reading was never checked
+  against the recorded failures it was meant to prevent.
+- **Root cause:** `agent_spec` gave the evidence directory (`Policy::evidence` and the hook's read directories) only
+  to the producer and the verifier, and the planner and critic briefs never named it. The snapshot is written at
+  dispatch, before planning runs, so the records existed on disk; the two roles that decide what a job builds could not
+  reach them, and they planned and reviewed on invented examples and agreed with each other.
+- **Decision:** One helper, `Athena::evidence_for(job, role)`, returns the job's evidence directory for the producer,
+  verifier, planner and critic when it exists. `agent_spec` takes both the policy field and the read directories from
+  it, and both planning rounds take the path for the brief from it, so the policy and the brief cannot disagree. A
+  planning-specific brief section (`planning_evidence_section`, after the reading and the system facts) names the path;
+  says it holds `records/`, `landings/` and `history.json`; says to read the real cases before planning (the critic: to
+  check the plan's claims about real cases against them); says the tools are Read, Grep and Glob only, so there is no
+  `status --snapshot` run; says it is read-only and that the working copy still has no `records/`; and says to cite
+  files in it by the path inside it, not the machine path. `planner_brief` and `critic_brief` keep their signature and
+  text; the `_with_evidence` functions with no path return the same text. `planning_grant` is unchanged: Read, Grep
+  and Glob, no writes. Both briefs go to the agent only, and no stored brief for either role exists, so no
+  placeholder is stored. A missing directory gives the old behavior (no field, no read directory, no section).
+  Exits of the planning rounds are unchanged: only the inputs of the two agent calls change. D08 was checked: it
+  governs `crates/athena-git/src/snapshot.rs` and `run/candidate.rs`, and neither is touched.
+- **Limits:** This gives the roles the information; it does not make them use it, and it does not claim to prevent
+  the five rejections. The planner and critic may read a lot, so their tokens and time can rise; the caps
+  (`planner_usd`, `critic_usd` and the timeouts) are unchanged. No saving is claimed. Whether planned jobs are still
+  rejected for not fitting the real cases, and what planning costs per landed job before and after, is for the person
+  running Athena to read from the records (jobs, critiques, invocations); nothing here measures it. The roles'
+  working copy still has no `records/`, so a plan cannot be checked for real cases from the working copy alone.
+  **Prose-only:** that the planner reads the records and plans from them, and that the critic checks the plan's claims
+  against them.
+- **Alternatives:** A separate `plan_evidence` field in `Policy`: rejected, the documented meaning of `evidence` (a
+  directory outside the snapshot that may be read, never written) already fits. Copying the records into the planner's
+  working copy: rejected, it contradicts the system fact that the working copy has no `records/`, makes them
+  writable, and lets them leak into the plan's file list. Adding the section to `planner.md` and `critic.md`:
+  rejected, the planner prompt set has 12 tokens left. Reusing the producer's `evidence_section`: rejected, it tells
+  the reader to run a cargo command that the planning grant refuses. A new field on `PlannerInputs` and
+  `CriticInputs`: rejected, every constructor would change; the wrapper functions avoid that. A status section that
+  counts planned jobs rejected for not fitting real cases, a rule that classes old rejections, a check that refuses a
+  plan that cites no real record, and a gate or marker: all rejected, because Sri's reply left the before-and-after
+  measurement to the person running Athena, and the cause is missing access, not a missing refusal.
+- **Reversal cost:** Low. Make `evidence_for` return the directory for the producer and the verifier only, and drop the
+  two `_with_evidence` calls in `planning.rs` and this entry. No record, config key or file format changes. Expected
+  share of past accepted readings newly refused by the reading rules: 0% (no reading rule changed).
+- **Provenance:** Cause: the planner and critic had no reach to records (above). Sri's reply to the first reading left
+  the before-and-after measurement to the person running Athena, so no report in `athena status`, no rule that classes
+  old rejections, and no new check, gate or marker is added. The request's figures are as stated, not re-measured.
+  Read, in this job's evidence snapshot: `records/jobs/2026-12/20261216-154309-22ad/verification.json`,
+  `records/jobs/2026-12/20261216-154309-22ad/critique-1.json`,
+  `records/jobs/2026-12/20261216-154309-22ad/critique-3.json`,
+  `records/introspections/2026-12/20261217-004300-fbh3.json`,
+  `records/introspections/2026-12/20261217-052134-yebb.json`,
+  `records/introspections/2026-12/20261215-153708-4ptf.json` and
+  `records/introspections/2026-12/20261216-154250-j0wq.json`. Read in the code: `reading.rs` (`agent_spec`),
+  `run/planning.rs`, `run/mod.rs` (the snapshot is written before `plan_round`), `briefs.rs`, `briefs/planner.rs` and
+  `policy.rs`. Ran: `cargo test -p athena-agent evidence`, `cargo test -p athena-context evidence`,
+  `cargo test -p athena-core planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief`,
+  `cargo test -p athena-core the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch`,
+  and with the old role filter put back for a moment, both of those core tests failed.
+
+## D229 · The fails-without run removes the reverted workspace crates' output from the verifier's build path; D188 and the build-path rule stand
+
+- **Status:** Accepted and built. Files: `crates/athena-core/src/run/checks.rs` (`demonstration_runs`,
+  `clean_demonstration_build`), `crates/athena-core/src/run/tests.rs`, `crates/athena-core/src/slots.rs` (a test
+  only), `docs/design/agent-and-build-slots.md` section 11 and `CHANGELOG.md`.
+- **Case:** Athena's "fails without the fix" run builds a reverted copy of the candidate, and it builds in the
+  verifier's build path, `<job>/target/verify` (`CARGO_TARGET_DIR` for the verify side). The verifier then builds the
+  candidate in that same directory. Cargo calls a workspace crate's output fresh when no source file is newer than
+  it, and it does not key that output by the directory the source sits in. The verifier's snapshot is made before the
+  runs, so its files are older than the reverted build, and the verifier built on the reverted crates' output. Seen
+  twice, with CI green on the same change both times: job 20261222-074302-h6at (rejected) had four criteria counted
+  as unmet because the verifier could not exercise them, and job 20261221-171507-ev3j (landed) had a debug build fail
+  on a stale athena-git library, which the verifier worked around with a release build.
+- **Root cause:** The demonstration run takes no build slot, links no warm directory and cleans nothing after it,
+  unlike a check (`SnapExec::exec`, which cleans the slot's workspace output after each command). Its output stayed
+  in the one directory the verifier reads next. Measured in this job: with the new clean call removed, a verifier-side
+  `cargo build` after a demonstration that built the reverted copy printed `base` (the reverted code) and the
+  directory still held the reverted crate's units; with it, the build prints `candidate`.
+- **Decision:** After the demonstration runs, `Athena::demonstration_runs` calls `clean_demonstration_build`, which
+  runs the existing `crate::slots::clean_workspace_output` over the scratch copy with the verify build path as the
+  target. It removes only the workspace crates' output, which is exactly what the reverted run built; third-party
+  output stays, so the verifier does not build everything again. The clean follows every run that built, including
+  one that failed. Only when the clean fails is the whole verify directory deleted, with a `warning:` line, as
+  `SnapExec::clean_slot_target` does for a slot. A problem here never fails the job. No config key, check, record,
+  role, report, refusal or hold reason is added, and the verifier prompt is unchanged. The `CARGO_TARGET_DIR` value in
+  `athena.toml` and the rule that every build path lies inside the job directory stand. The baseline checks and the
+  base re-run go through a build slot with its own clean, so they leave nothing here.
+- **Alternatives:** Running the demonstrations in a build directory of their own: rejected, the verifier would build
+  every third-party crate cold, because the demonstrations are what warm `target/verify` for it today, and it needs a
+  second build-path override. Deleting `target/verify` after the demonstrations: rejected, it forces a full rebuild on
+  the normal path; it stays only as the fallback. Touching the candidate's files so they are newer: rejected, the
+  verifier's snapshot is locked read-only, and it would be a second freshness mechanism. A verifier prompt rule to
+  work around stale builds: rejected, the prompt set has 14 tokens left and the cause is better removed than worked
+  around. Linking a build slot for the demonstrations: rejected, it adds a wait and a disk gate to a stage that has
+  none, and does not warm the verifier's directory.
+- **Reversal cost:** Low. Remove the `clean_demonstration_build` call and function and the tests that name them; no
+  record, config key or file format changes. Expected share of past accepted readings newly refused by the reading
+  rules: 0% (no reading rule changed).
+- **Provenance:** Cause: the two verifier findings above. Read, in this job's evidence snapshot:
+  `records/jobs/2026-12/20261222-074302-h6at/verification.json` (its second major finding: criteria 1, 2, 5 and part
+  of 3 not exercised because the shared target directory held stale artifacts from the fails-without run, with CI
+  green on the same commit) and `records/jobs/2026-12/20261221-171507-ev3j/verification.json` (the debug run failed
+  on a stale athena-git library in the shared target directory; the release run passed). Read in the code:
+  `run/checks.rs` (`demonstration_runs`, `SnapExec::exec`, `clean_slot_target`), `slots.rs`
+  (`clean_workspace_output`) and `docs/design/agent-and-build-slots.md` section 11. Ran:
+  `cargo test -p athena-core the_verifiers_build_after_the_fails_without_run`,
+  `cargo test -p athena-core the_fails_without_run_keeps_third_party_output`,
+  `cargo test -p athena-core a_failed_clean_after_the_fails_without_run` and
+  `cargo test -p athena-core a_build_over_older_source`; with the clean call removed for a moment, the first three
+  failed (the first on its build printing `base`). The two jobs' own work is not retried or changed here.

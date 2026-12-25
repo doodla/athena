@@ -1047,7 +1047,9 @@ mod produce_and_verify_order_tests {
                 .join("evidence")
         );
         assert!(seen.is_dir, "the directory exists when the producer runs");
-        // Only the producer and the verifier may read it, and the host is given the directory to read.
+        // The producer and the verifier may read it, and the host is given the directory to read. This repository
+        // has no planning, so the only other role here is the reader, which gets none; the planner and the
+        // critic are covered by `planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief`.
         assert!(seen.grants.len() >= 3, "{:?}", seen.grants);
         for (role, evidence, read_dirs) in &seen.grants {
             if matches!(role, Role::Producer | Role::Verifier) {
@@ -3841,6 +3843,263 @@ mod produce_and_verify_order_tests {
             1
         );
         assert!(called(&calls, Role::Producer) >= 1);
+    }
+
+    /// What one planner or critic call saw of the evidence snapshot, recorded from inside the call.
+    #[derive(Debug)]
+    struct SeenPlanningCall {
+        role: Role,
+        policy: Policy,
+        read_dirs: Vec<std::path::PathBuf>,
+        brief: String,
+        /// The snapshot directory the brief names (the line `- path: <dir>`), when it names one.
+        named: Option<std::path::PathBuf>,
+        /// Whether that directory existed when the call ran.
+        named_is_dir: bool,
+        /// The recorded policy's answer for each tool on files inside the named directory.
+        decisions: Vec<(&'static str, athena_agent::policy::Decision)>,
+        /// The text of the `read` file of the named directory, when the recorded policy allowed reading it.
+        read_text: Option<String>,
+    }
+
+    /// `inner` with every planner and critic call recorded as a [`SeenPlanningCall`]. The call evaluates the
+    /// policy file Athena wrote for it, as the hook does, on the snapshot the brief names, and reads `read`
+    /// (a path inside the snapshot) when the policy allows it.
+    fn planning_calls_script(
+        seen: Arc<Mutex<Vec<SeenPlanningCall>>>,
+        read: &'static str,
+        inner: athena_agent::fake::Script,
+    ) -> athena_agent::fake::Script {
+        Box::new(move |spec: &AgentInvocation| {
+            if matches!(spec.role, Role::Planner | Role::Critic) {
+                let hook = spec.hook.as_ref().expect("every role runs under the hook");
+                let policy: Policy =
+                    serde_json::from_str(&std::fs::read_to_string(&hook.policy_file).unwrap())
+                        .unwrap();
+                let named = evidence_path_in(&spec.user_prompt);
+                let mut decisions = Vec::new();
+                let mut read_text = None;
+                if let Some(dir) = &named {
+                    let file = dir.join(read).display().to_string();
+                    let folder = dir.display().to_string();
+                    for (tool, input) in [
+                        ("Read", json!({ "file_path": file })),
+                        ("Grep", json!({ "pattern": "x", "path": folder })),
+                        ("Glob", json!({ "pattern": format!("{folder}/**/*") })),
+                        ("Write", json!({ "file_path": file })),
+                        ("Edit", json!({ "file_path": file })),
+                        ("MultiEdit", json!({ "file_path": file })),
+                    ] {
+                        decisions.push((
+                            tool,
+                            athena_agent::policy::evaluate(&policy, tool, &input, None),
+                        ));
+                    }
+                    if decisions[0].1 == athena_agent::policy::Decision::NoObjection {
+                        read_text = std::fs::read_to_string(dir.join(read)).ok();
+                    }
+                }
+                seen.lock().unwrap().push(SeenPlanningCall {
+                    role: spec.role,
+                    policy,
+                    read_dirs: hook.read_dirs.clone(),
+                    brief: spec.user_prompt.clone(),
+                    named_is_dir: named.as_ref().is_some_and(|d| d.is_dir()),
+                    named,
+                    decisions,
+                    read_text,
+                });
+            }
+            inner(spec)
+        })
+    }
+
+    /// Asserts what the planner and the critic of a finished planned job were given: the job's evidence
+    /// snapshot as readable and not writable in the policy file and the read directories, and its path and
+    /// contents in the brief.
+    fn assert_planning_saw_the_snapshot(seen: &[SeenPlanningCall], evidence: &std::path::Path) {
+        for role in [Role::Planner, Role::Critic] {
+            let calls: Vec<&SeenPlanningCall> = seen.iter().filter(|c| c.role == role).collect();
+            assert!(!calls.is_empty(), "the {role:?} ran");
+            for call in calls {
+                // The policy file names the snapshot as readable and writes are off.
+                assert_eq!(call.policy.evidence.as_deref(), Some(evidence), "{role:?}");
+                assert_eq!(call.read_dirs, vec![evidence.to_path_buf()], "{role:?}");
+                assert!(!call.policy.writes, "{role:?}");
+                assert!(call.policy.commands.is_empty(), "{role:?}");
+                // The brief names the same directory, once, and says what it holds.
+                assert_eq!(call.named.as_deref(), Some(evidence), "{role:?} brief");
+                assert!(
+                    call.named_is_dir,
+                    "{role:?}: the snapshot existed at the call"
+                );
+                assert_eq!(
+                    call.brief
+                        .matches(&format!("- path: {}", evidence.display()))
+                        .count(),
+                    1,
+                    "{role:?}"
+                );
+                for held in ["`records/`", "`landings/`", "`history.json`"] {
+                    assert!(call.brief.contains(held), "{role:?} brief omits {held}");
+                }
+                // The policy allows the three read tools there and refuses the three write tools.
+                let answers: Vec<(&str, bool)> = call
+                    .decisions
+                    .iter()
+                    .map(|(tool, d)| (*tool, *d == athena_agent::policy::Decision::NoObjection))
+                    .collect();
+                assert_eq!(
+                    answers,
+                    vec![
+                        ("Read", true),
+                        ("Grep", true),
+                        ("Glob", true),
+                        ("Write", false),
+                        ("Edit", false),
+                        ("MultiEdit", false),
+                    ],
+                    "{role:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn planner_and_critic_get_the_evidence_snapshot_in_policy_and_brief() {
+        let repo = repo_with_planning(1);
+        let state = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = planning_calls_script(
+            seen.clone(),
+            "history.json",
+            planning_script(
+                vec![good_plan()],
+                vec![accepting_critique()],
+                Calls::default(),
+            ),
+        );
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let (id, finished) = finished_job(&athena);
+        assert_eq!(finished.state, OutcomeState::Landed, "{}", finished.reason);
+        let evidence = state
+            .path()
+            .join("repo")
+            .join("jobs")
+            .join(id.as_str())
+            .join("evidence");
+        let seen = seen.lock().unwrap();
+        assert_planning_saw_the_snapshot(&seen, &evidence);
+        // The policy allowed reading the history file, and the call read it.
+        assert!(
+            seen.iter().all(|c| c.read_text.is_some()),
+            "{:?}",
+            seen.iter()
+                .map(|c| (c.role, &c.read_text))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The introspection that job 20261216-154309-22ad was asked to prevent a repeat of: the refused landing
+    /// push, named as the push to the working branch. Its shape is that of the real record
+    /// `records/introspections/2026-12/20261216-154250-j0wq.json`, one of the six the verifier of 22ad
+    /// cited, shortened to the fields that matter here.
+    const INTROSPECTION_22AD_CITED: &str = r#"{
+  "schema": "athena.introspection/1",
+  "id": "20261216-154250-j0wq",
+  "at": "2026-12-16T15:42:51.008269733Z",
+  "trigger": "intervention",
+  "job": "20261216-124855-1ebq",
+  "intervention": "20261216-154242-357m",
+  "class_of_work": "other",
+  "category": "carried-state",
+  "what_happened": "For job 20261216-124855-1ebq, GitHub refused Athena's landing push to the owner/next5 working branch with HTTP 403. This was the 8th landing in a row.",
+  "failure_class": "20261215-153722-ye9n",
+  "new_class": false,
+  "earlier_cases": [
+    "20261216-120943-5w12",
+    "20261216-074248-acjz"
+  ],
+  "decisions_matched": [],
+  "cause": "The landing treats the push as a last step with no protection. It does not check beforehand that the credential can write to the working branch.",
+  "prevention_kind": "design-change",
+  "prevention": "Check before landing that the credential can write to the working branch, and refuse early with a clear permission message if it cannot.",
+  "proposed_request": "Make `athena land` safe against a refused push to the working branch.",
+  "evidence": {
+    "model": "claude-sonnet-5-5",
+    "cost_usd": 0.141408,
+    "input_tokens": 2,
+    "output_tokens": 1384
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
+"#;
+
+    /// Job 20261216-154309-22ad was rejected because its plan and code probed the stacked `athena/<job>`
+    /// branches, while every introspection its request cited names the refused push to the working branch.
+    /// The planner and the critic could not read those introspections. With a record of that shape in the
+    /// dispatch base, both may read it through the policy file Athena writes for them.
+    #[test]
+    fn the_planner_and_critic_may_read_the_22ad_introspection_naming_the_refused_branch() {
+        let path = "records/introspections/2026-12/20261216-154250-j0wq.json";
+        // The fixture is a valid record of its path, as `Records::load` requires at dispatch.
+        assert!(
+            athena_data::records::check_record_file(path, INTROSPECTION_22AD_CITED.as_bytes())
+                .unwrap()
+                .is_some()
+        );
+        let repo = repo_with_planning(1);
+        commit_file(&repo, path, INTROSPECTION_22AD_CITED);
+        let state = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = planning_calls_script(
+            seen.clone(),
+            path,
+            planning_script(
+                vec![good_plan()],
+                vec![accepting_critique()],
+                Calls::default(),
+            ),
+        );
+        let athena = athena_with(
+            &repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let (id, finished) = finished_job(&athena);
+        assert_eq!(finished.state, OutcomeState::Landed, "{}", finished.reason);
+        let evidence = state
+            .path()
+            .join("repo")
+            .join("jobs")
+            .join(id.as_str())
+            .join("evidence");
+        let seen = seen.lock().unwrap();
+        assert_planning_saw_the_snapshot(&seen, &evidence);
+        for role in [Role::Planner, Role::Critic] {
+            let call = seen.iter().find(|c| c.role == role).expect("the role ran");
+            let text = call
+                .read_text
+                .as_deref()
+                .unwrap_or_else(|| panic!("the {role:?} could not read {path}"));
+            assert_eq!(text, INTROSPECTION_22AD_CITED, "{role:?}");
+            assert!(
+                text.contains("refused Athena's landing push to the owner/next5 working branch"),
+                "{role:?}"
+            );
+        }
     }
 
     fn finished_job(athena: &Athena) -> (JobId, Box<Finished>) {
@@ -11505,6 +11764,215 @@ echo '--> src/x.rs:120:9' >&2"#
         );
         assert!(!job.verifier_prompt.contains("fails-without-"));
         assert!(!job.revert_left);
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // What the fails-without run leaves in the verifier's build path
+
+    /// What the fake verifier found in its build path and what its own build printed.
+    #[derive(Default, Clone)]
+    struct VerifierBuild {
+        /// The file names in `debug/deps` and `debug/.fingerprint` of its `CARGO_TARGET_DIR` when it began.
+        before: Vec<String>,
+        /// What `debug/alpha` printed after `cargo build --offline` in its working directory.
+        printed: Option<String>,
+    }
+
+    /// Commits a workspace of one crate, `alpha`, that prints `base`, with its lock file (the verifier's
+    /// snapshot is locked read-only, so cargo cannot write one there).
+    fn commit_alpha_workspace(repo: &tempfile::TempDir) {
+        commit_file(
+            repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\"]\nresolver = \"2\"\n",
+        );
+        commit_file(
+            repo,
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        commit_file(
+            repo,
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        );
+        commit_file(
+            repo,
+            "alpha/src/main.rs",
+            "fn main() { println!(\"base\"); }\n",
+        );
+    }
+
+    /// Runs a job over the `alpha` workspace whose producer changes `alpha` to print `candidate`, whose one
+    /// demonstration runs `sh -c <demo_body>` in the reverted scratch copy, and whose fake verifier looks at
+    /// its build path and, when `build` is set, builds and runs `alpha` there the way a real verifier does
+    /// (its own working directory and environment). Returns the job, the output lines and what the verifier
+    /// saw.
+    fn run_alpha_job(
+        repo: &tempfile::TempDir,
+        demo_body: &str,
+        build: bool,
+    ) -> (Box<Finished>, Vec<String>, VerifierBuild) {
+        let mut plan = demonstration_plan("cargo test --locked demo");
+        plan["files"].as_array_mut().unwrap().push(
+            json!({ "path": "alpha/src/main.rs", "action": "modify", "purpose": "Print the candidate." }),
+        );
+        let state = tempfile::tempdir().unwrap();
+        let calls = Calls::default();
+        let inner = planning_script(vec![plan], vec![accepting_critique()], calls);
+        let seen = Arc::new(Mutex::new(VerifierBuild::default()));
+        let seen_by_script = seen.clone();
+        let script: athena_agent::fake::Script = Box::new(move |spec: &AgentInvocation| {
+            let mut turn = inner(spec);
+            if spec.role == Role::Producer {
+                turn.edits.push((
+                    "alpha/src/main.rs".into(),
+                    Some("fn main() { println!(\"candidate\"); }\n".into()),
+                ));
+                turn.structured.as_mut().unwrap()["files"] =
+                    json!(["README.md", "alpha/src/main.rs"]);
+            }
+            if spec.role == Role::Verifier {
+                let target = std::path::PathBuf::from(&spec.env["CARGO_TARGET_DIR"]);
+                let mut found = seen_by_script.lock().unwrap();
+                for dir in ["debug/deps", "debug/.fingerprint"] {
+                    if let Ok(entries) = std::fs::read_dir(target.join(dir)) {
+                        for e in entries.flatten() {
+                            found
+                                .before
+                                .push(e.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                if build {
+                    let built = std::process::Command::new("cargo")
+                        .args(["build", "--offline", "--locked"])
+                        .current_dir(&spec.workdir)
+                        .env_clear()
+                        .envs(&spec.env)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        built.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&built.stderr)
+                    );
+                    let out = std::process::Command::new(target.join("debug/alpha"))
+                        .output()
+                        .unwrap();
+                    found.printed = Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                }
+            }
+            turn
+        });
+        let athena = athena_with(
+            repo,
+            &state,
+            PASSES,
+            crate::test_support::plenty_of_space,
+            script,
+        );
+        let body = demo_body.to_string();
+        let _seam =
+            crate::run::checks::demo_seam::install(std::rc::Rc::new(move |_argv: &[String]| {
+                vec!["sh".to_string(), "-c".to_string(), body.clone()]
+            }));
+        let proposal = athena.ask("describe the demo", &Quiet).unwrap();
+        let ui = Lines::default();
+        let GoResult::Finished(finished) = athena
+            .go(proposal.job.as_str(), AcceptedBy::User, &ui)
+            .unwrap()
+        else {
+            panic!("expected the job to finish");
+        };
+        let lines = ui.0.lock().unwrap().clone();
+        let seen = seen.lock().unwrap().clone();
+        (finished, lines, seen)
+    }
+
+    #[test]
+    fn the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy()
+     {
+        let repo = repo_with_planning(3);
+        commit_alpha_workspace(&repo);
+        // The demonstration builds the reverted copy, where `alpha` prints `base`, in the verifier's build
+        // path.
+        let (finished, lines, seen) = run_alpha_job(&repo, "cargo build --offline -q", true);
+        assert_eq!(
+            finished.state,
+            OutcomeState::Landed,
+            "{}: {lines:#?}",
+            finished.reason
+        );
+        assert!(
+            !seen.before.iter().any(|n| n.starts_with("alpha-")),
+            "the reverted crate's output is still in the verifier's build path: {:?}",
+            seen.before
+        );
+        assert_eq!(
+            seen.printed.as_deref(),
+            Some("candidate"),
+            "the verifier's build ran the reverted copy"
+        );
+    }
+
+    #[test]
+    fn the_fails_without_run_keeps_third_party_output_in_the_verifiers_build_path_and_removes_the_reverted_crates_output()
+     {
+        let repo = repo_with_planning(3);
+        commit_alpha_workspace(&repo);
+        let body = "cargo build --offline -q && mkdir -p \"$CARGO_TARGET_DIR/debug/deps\" \
+                    && echo x > \"$CARGO_TARGET_DIR/debug/deps/libserde-0123abcd.rlib\"";
+        let (finished, lines, seen) = run_alpha_job(&repo, body, false);
+        assert_eq!(
+            finished.state,
+            OutcomeState::Landed,
+            "{}: {lines:#?}",
+            finished.reason
+        );
+        assert!(
+            seen.before.contains(&"libserde-0123abcd.rlib".to_string()),
+            "third-party output was deleted with the rest: {:?}",
+            seen.before
+        );
+        assert!(
+            !seen.before.iter().any(|n| n.starts_with("alpha-")),
+            "{:?}",
+            seen.before
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("warning:")),
+            "the normal path falls back to nothing: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_clean_after_the_fails_without_run_deletes_the_verifier_build_path_and_does_not_fail_the_job()
+     {
+        let repo = repo_with_planning(3);
+        commit_alpha_workspace(&repo);
+        // A manifest cargo cannot read, so the clean fails.
+        commit_file(&repo, "Cargo.toml", "this is not a manifest\n");
+        let body = "mkdir -p \"$CARGO_TARGET_DIR/debug/deps\" \
+                    && echo x > \"$CARGO_TARGET_DIR/debug/deps/libserde-0123abcd.rlib\"";
+        let (finished, lines, seen) = run_alpha_job(&repo, body, false);
+        assert_eq!(
+            finished.state,
+            OutcomeState::Landed,
+            "{}: {lines:#?}",
+            finished.reason
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("warning: could not clean the fails-without build")),
+            "{lines:#?}"
+        );
+        assert!(
+            seen.before.is_empty(),
+            "the directory it could not trust is gone: {:?}",
+            seen.before
+        );
     }
 
     // -----------------------------------------------------------------------------------------------------

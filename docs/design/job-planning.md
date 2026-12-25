@@ -49,7 +49,13 @@ first build.
 
 **The planner (design)** reads the request, the accepted reading, the checks Athena will run, the commands the
 verifier may run (`describe_commands`), and for each deliverable whether it exists and its size. It works in a
-read-only snapshot of the prediction commit with the reader's grant (Read, Grep, Glob). It writes a plan:
+read-only snapshot of the prediction commit with the reader's grant (Read, Grep, Glob). That snapshot has no
+`records/`. The planner and the critic may also read the job's evidence snapshot (`records/`, `landings/` and
+`history.json`, written at dispatch before planning, read-only), the same one the producer and the verifier
+read; their briefs name its path, say it holds the real cases, and tell them to cite files in it by their path
+inside it. Root cause (D228): plans for five rejected jobs did not fit the real cases the request was about,
+because the planner and the critic could not read the records the verifier used to find the mismatch. The planner writes
+a plan:
 
 - the approach;
 - decisions, each with the choice, the reason and the options rejected with why;

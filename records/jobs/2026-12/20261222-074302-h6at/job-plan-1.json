@@ -1,0 +1,653 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261222-074302-h6at",
+  "round": 1,
+  "at": "2026-12-24T12:47:55.111478523Z",
+  "invocation_seq": 4,
+  "approach": "Make the existing post-C0 switch (`gh::cutover_job_for(git, head)`, already used by `commits::message_for_parent`, commits.rs:75-81) decide where Athena writes records. When it is set, `Committer::commit_records_in` (commits.rs:255-276) no longer builds a commit on the work branch. It computes the files against the records tip, validates them, and publishes them with `RecordsWriter` (records_branch.rs:298 `append`, :401 `append_to_remote`) to origin's `athena/records`, or to the local branch when there is no origin. It then moves a worktree at `athena_data::paths::records_worktree(state)` to that tip. One reader seam, `current_records` in commits.rs, does three things: it moves the worktree to the local branch tip, calls `Records::load_current` (store.rs:409) or `RecordSet::load_current` (gate records.rs:109), and reads the tip tree directly if the worktree cannot be moved. Every `Records::load(&git,&head)` caller listed in design §14.2 calls it. The landing flow (`run/close.rs` `land_or_block`/`retry_landing`) stops putting `records/` files in the code commit. It writes the closing records to the branch, then builds the code-only commit. The pre-merge classifier (`invariant::classify_pre_merge`, used by `land::classify_commit` land.rs:454) and the in-process gate recognise a code commit as a job landing, or as a declared intervention, from the records on the branch. After that a landing's rebuild (land.rs:521) has only code to replay, so nothing is left to merge back by hand. This is the root-cause fix: the writer seam moves, and no step automates the hand merge. Pre-C0 repositories (no cutover job) behave exactly as before, which keeps the existing pre-C0 tests valid. The gate changes in invariant.rs and jobs.rs are not on the brief's deliverable list. I add them with a recorded reason, as criterion 7 allows, because a code commit with no records in it is refused at invariant.rs:164-208.",
+  "decisions": [
+    {
+      "choice": "Switch on `cutover_job_for(git, head).is_some()` and add no config key. Quoted meaning (brief, athena.toml:159-163): `[history] cutover_job` is the id of the job whose landing is the cutover; commits up to and including C0 are judged by the old rules, later commits only by the attribution check. The live value is `20261025-001232-vesh`.",
+      "reason": "The trailer stop already keys on it (commits.rs:75-81, invariant.rs `trailers_stopped` :825-834, which reads athena.toml at the parent). 'After C0' therefore means one thing everywhere. Pre-C0 fixtures keep writing to the work branch, so the existing tests that predate C0 are unaffected. I did not re-read athena.toml in this snapshot; the value is quoted from the brief.",
+      "rejected": [
+        {
+          "option": "A new `[records] on_branch` key",
+          "why": "athena.toml is out of scope (criterion 7), and a second switch could disagree with the trailer stop."
+        },
+        {
+          "option": "Always write to the branch, even before C0",
+          "why": "Repositories with no records branch and no origin would break, and many existing tests assume `records/` on the work branch."
+        }
+      ]
+    },
+    {
+      "choice": "Write order for a landing in records mode: (1) closing records candidate/verification/score go to the branch with no outcome. A job with a verification and no outcome is a state `closing_jobs` already allows (invariant.rs:224-236). (2) Build the code-only commit with `build_commit`, which gates it. (3) Advance the work branch. (4) Write `outcome-landed.json` to the branch.",
+      "reason": "Design §5.2/§5.3 says the landed outcome is written before the merge. The in-process gate for the code commit needs the verification already on the branch, so records must come first. Advance before the outcome so a blocked or stale result never has a 'landed' outcome on the branch. `retry_landing` (close.rs:484-600) already writes a later `outcome-landed.json`, so the outcome-after-code order has precedent.",
+      "rejected": [
+        {
+          "option": "Write the full outcome first, then the code commit",
+          "why": "A LocalEdits refusal (close.rs:402-433) would leave a 'landed' outcome with no code commit. It cannot be corrected, because records are append-only."
+        },
+        {
+          "option": "Keep one combined commit on a records-bearing work branch and strip `records/` at PR time",
+          "why": "This is the current design and the cause: every landing's rebuild (land.rs:521-560) resets the branch, and the by-hand merge is the `carried-state` intervention."
+        }
+      ]
+    },
+    {
+      "choice": "Exit table for the changed `land_or_block` stage. Success: closing records on the branch, code commit advanced, outcome-landed written; `Finished.landed_commit` is the code commit (close.rs:391-399, 466-480), and status and trace read the branch next. Gate refusal of the code commit: close.rs:358-389 writes a `failed` outcome to the branch instead of the work branch; the next reader is the latest outcome. Stale (OtherBranch): close.rs:321-348 writes the stale outcome to the branch; the `holds_job` check (close.rs:306) becomes a lookup in `current_records`, because the job record is no longer on that branch. LocalEdits: close.rs:402-433 writes a `blocked` outcome to the branch, and `retry_landing` later writes `outcome-landed.json`. Branch moved 3 times: close.rs:439-441 bails, with no landed outcome written. Interrupt after the code commit and before the outcome record: the job has a verification and no outcome, so it reads as interrupted. This is the existing hold shape (close.rs:170-176), and `athena retry <job>` resumes it. Records-branch push contended (`RecordsError::Contended`): the error returns from `go` and the job stays dispatched. Hold exits: `commit_hold` (close.rs:261) writes through the same records seam.",
+      "reason": "The brief asks that every exit of a changed stage be tabulated.",
+      "rejected": [
+        {
+          "option": "Do nothing special for interrupt",
+          "why": "An interrupt between steps 3 and 4 is a real window. Reusing the existing interrupted-job state is the smallest handling."
+        }
+      ]
+    },
+    {
+      "choice": "One new bounded writer, `RecordsWriter::append_computed(remote: Option<&str>, message, compute)`. `compute` is called with the base tip on each attempt and returns the changes. It is bounded by `DEFAULT_MAX_ATTEMPTS` (:229) and reports `Contended` rather than looping. A new `RecordsWorktree` in records_branch.rs holds `ensure_at(tip)`: create at a sibling temp path with `git worktree add --detach`, then `git worktree move` into place so the final directory exists only when complete (design §14.1); an existing one gets `checkout --detach -f <tip>` plus `clean -fd`.",
+      "reason": "The old closure form of `commit_records_with` (commits.rs:246) recomputes a score from the head whenever the branch moved (close.rs:132-144). A fixed `Vec<Change>` would score against a stale tip after a lost push. Using the same compare-and-swap, push and retry code as the landing writer (records_branch.rs:413-467) adds no new writer.",
+      "rejected": [
+        {
+          "option": "Call `append_to_remote` with files computed once",
+          "why": "The score can be stale after a retry."
+        },
+        {
+          "option": "A worktree refreshed by deleting and re-exporting the tree",
+          "why": "About 4,000 files per read (design §1)."
+        }
+      ]
+    },
+    {
+      "choice": "The worktree is moved to the LOCAL records tip on every read and every write (a `rev-parse` and a compare, cheap). Only writes also fetch the remote (`sync_from`, :377). If the move fails (lock contention from a parallel drain worker), the reader falls back to `Records::load(git, tip)`, which reads the same tree plus tip landings (store.rs:330-336).",
+      "reason": "Readers are called hundreds of times per drain and must not touch the network. `sync_from` on write already repairs a local branch that is ahead of or behind the remote (records_branch.rs:340-341 and the design table). The next write then pushes. This is criterion 3's interrupted-write repair.",
+      "rejected": [
+        {
+          "option": "Fetch the remote on every read",
+          "why": "Network in `status`."
+        },
+        {
+          "option": "A global lock around reads",
+          "why": "Serialises the parallel drain."
+        }
+      ]
+    },
+    {
+      "choice": "Declared interventions, including `--with-staged`: write the intervention record (and rescore) to the branch first. Then the staged code commit goes through `commit_with_staged` carrying no record file. The gate accepts a staged governed change in records mode only when the local records tip holds an intervention with `with_staged_changes: true` that no earlier code commit has claimed. `classify_pre_merge` uses the same pairing, in PR range order, to label a code-only commit `DeclaredIntervention`. No schema change.",
+      "reason": "`Intervention` (athena-data records.rs:1119-1130) has no commit field and `deny_unknown_fields`. A record written before the commit cannot name it. The landing record already names each commit and kind (design §5.3), which is the durable link.",
+      "rejected": [
+        {
+          "option": "Add `commit: Option<String>` to Intervention",
+          "why": "The record cannot exist before its commit, and athena-data is outside the deliverables."
+        },
+        {
+          "option": "Trailers on the code commit",
+          "why": "Sri: no trailers; D111."
+        }
+      ]
+    },
+    {
+      "choice": "The classification functions that read records from a commit's own tree now take the records from the branch in records mode: `invariant::landing`/`closing_jobs`/`classify_pre_merge`, `pr_check::landing_problem`, and `land::dispatched_from`. A code-only commit is a job landing when the records tip holds a verification whose `verified_fingerprint` equals the commit's governed fingerprint under the parent's rules. The job is then that verification's job. `verification_id(job, sha)` (gh/records.rs:51) is unchanged.",
+      "reason": "Criterion 1 requires 'the job landing and the retry-after-block landing attributed from records on athena/records'. `pr_commits` (land.rs:437) is also what the landing intent calls (gh/records.rs:128). Without this, `land_pr` refuses every post-move PR with `GovernedChange`.",
+      "rejected": [
+        {
+          "option": "Skip classification post-C0",
+          "why": "The landing record must still name each PR commit and kind (design §5.3, tested in trailer_stop.rs:157-168)."
+        }
+      ]
+    },
+    {
+      "choice": "No reading, plan or admission rule is added or changed, so the refusal-corpus step does not apply. The gate rule change (invariant.rs) is covered by its own unit tests plus the fixture. Input forms the new gate rule handles: a code-only governed commit with a matching verification on the branch (accepted); the same with no verification (refused, existing text at invariant.rs:199-208); a staged intervention commit with an unclaimed record (accepted) and with none (refused); a records-only commit on main (unchanged, :143-162); a retry-after-block landing (verification plus a later `outcome-landed.json`).",
+      "reason": "`crates/athena-core/tests/refusal_corpus.rs` covers reading rules. I did not read it, and the plan changes none of the rules it exercises.",
+      "rejected": []
+    },
+    {
+      "choice": "One landing, no split. The writer, worktree and readers ship together.",
+      "reason": "The brief says a writer without moved readers would hide new records from roles. The reader move is mechanical: one helper and about 40 call-site edits.",
+      "rejected": [
+        {
+          "option": "Split writer and readers inside job 7",
+          "why": "Hides records from status, audit and retry carry in between."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-git/src/records_branch.rs",
+      "action": "modify",
+      "purpose": "Add `RecordsWriter::append_computed` (compute-per-attempt, bounded, with a no-remote local mode) and `RecordsWorktree::ensure_at`, with tests for the lost push and the ahead and behind repairs.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/paths.rs",
+      "action": "modify",
+      "purpose": "Add the sibling temp path used to create the worktree complete (`records_worktree_new`). `records_worktree` is unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/commits.rs",
+      "action": "modify",
+      "purpose": "The records-mode writer: `commit_records_in` writes to the branch and gates the new tree. Add `current_records` (move worktree, `load_current`, tip fallback) on `Committer` and `Athena`. Tests for criterion 3(i).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/records.rs",
+      "action": "modify",
+      "purpose": "Add a `RecordSet::load_current_at` helper that reads the worktree or the tip tree consistently. `load_current` itself is unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/store.rs",
+      "action": "modify",
+      "purpose": "A `Records` constructor over `load_current` with the tip fallback; the landings come from the worktree. Tests for criterion 4.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/invariant.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable; recorded reason: invariant.rs:164-208 refuses a code-only commit. Recognise a job landing or a declared intervention from the local records tip in records mode (`landed_on_records`, pairing for staged interventions), and use it in `classify_pre_merge` and `landing`. Add unit tests.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/jobs.rs",
+      "action": "modify",
+      "purpose": "Not a listed deliverable; only if `check_records` (jobs.rs:643) refuses a score or verification with no outcome. Not needed if the existing 'held' shape passes. Recorded reason goes into the D-entry.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/land.rs",
+      "action": "modify",
+      "purpose": "`dispatched_from` and `classify_commit` read records from the branch in records mode; the rebuild is unchanged.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "purpose": "Switch `ask`, `queue`, `set_priority`, `focus`, `read_*`, `retry`, `correct`, `job_records` to `current_records`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/manage.rs",
+      "action": "modify",
+      "purpose": "`intervene` writes the record first, then the staged code commit; `close_with`, `restart`, `check_working` and `check_history` use `current_records`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/status.rs",
+      "action": "modify",
+      "purpose": "`mistakes` and `trace` use `current_records`; `status` already uses `load_current`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "purpose": "`go_job`, `dispatch`, `replay_run`, `loop_replay` read through `current_records`; the prediction commit is a branch commit.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/close.rs",
+      "action": "modify",
+      "purpose": "The landing order (records, code commit, outcome-landed); the `failed`, `stale` and `blocked` outcomes and `commit_hold` go to the branch; `push_closing_records` is skipped in records mode; `retry_landing` follows the same order.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/review.rs",
+      "action": "modify",
+      "purpose": "`Athena::review` reads through `current_records`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/auditor.rs",
+      "action": "modify",
+      "purpose": "`run` loads through `current_records`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/audience.rs",
+      "action": "modify",
+      "purpose": "`run` loads through `current_records`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "The git-backed `records` source and `workspace` copy `records/` from the worktree.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/introspect.rs",
+      "action": "modify",
+      "purpose": "`read_records(root)` is given the worktree path; `GitRecords::load` callers use the new seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/proposals.rs",
+      "action": "modify",
+      "purpose": "`propose`, `reject_proposal`, `accept_proposal`, `check_proposal` read through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/hestia.rs",
+      "action": "modify",
+      "purpose": "The review, sweep and duty functions read through the seam (existing `current_records` at :3441 reused).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/work_decisions.rs",
+      "action": "modify",
+      "purpose": "`approve_work`, `approve_in_limit`, `reject_work` read through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/watcher.rs",
+      "action": "modify",
+      "purpose": "`watch_landing` and `load` read through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/disk.rs",
+      "action": "modify",
+      "purpose": "`reclaim_interrupted`, `measure_build` read through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/evidence_labels.rs",
+      "action": "modify",
+      "purpose": "`derive_labels` reads through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/code_health.rs",
+      "action": "modify",
+      "purpose": "`code_health_check` reads and writes through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/design_surface.rs",
+      "action": "modify",
+      "purpose": "`record_design_surface` reads and writes through the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/scope_guard.rs",
+      "action": "modify",
+      "purpose": "`try_watch_line` reads through the seam; `record_verdict` (:1638) writes through it.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/landing.rs",
+      "action": "modify",
+      "purpose": "Job lookup (:850) uses the seam. After the merge the rebuild keeps only code.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/gh/records.rs",
+      "action": "modify",
+      "purpose": "`pr_commits` use in `commits` (:128) is classified in records mode; verification id unchanged. No writer change.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/reconcile.rs",
+      "action": "modify",
+      "purpose": "Reads of job records at `landing`/catch-up use the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/pr_check.rs",
+      "action": "modify",
+      "purpose": "`landing_problem` reads the job's files from the records tip in records mode.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/attribution.rs",
+      "action": "modify",
+      "purpose": "Only if `walk_since` (:310-340) judges a commit's job from the commit's own tree; otherwise unchanged. Add a test with the fixture.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-gate/src/history.rs",
+      "action": "modify",
+      "purpose": "`check_after_cutover` (:131-195): the records check at the tip is run on the branch tip's records, not the work-branch tree, in records mode.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/test_support.rs",
+      "action": "modify",
+      "purpose": "Extend `CutoverFixture` with the post-C0 builder: staged intervention, records-only commit, job landing, retry-after-block landing. No new fixture.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "purpose": "`checkpoint_after_landing` and the `run` reader calls use the seam.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/src/drain.rs",
+      "action": "modify",
+      "purpose": "The drain's own `records` function (:5317) loads through the seam; `land_with`/`off_branch` use the records tip.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "xtask/src/walltime.rs",
+      "action": "modify",
+      "purpose": "`read_jobs` root defaults to `records_worktree(state)` so it reads job records.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/cutover_fixture.rs",
+      "action": "modify",
+      "purpose": "The realistic-branch tests of criterion 1.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/lifecycle.rs",
+      "action": "modify",
+      "purpose": "The end-to-end post-C0 record test of criterion 2.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/drain.rs",
+      "action": "modify",
+      "purpose": "The two-job drain test of criterion 5.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/common/mod.rs",
+      "action": "modify",
+      "purpose": "A helper that lists `records/` paths added on a branch range.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/trailer_stop.rs",
+      "action": "modify",
+      "purpose": "Update `land_post_c0_job` for code-only commits; keep its assertions.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/retry.rs",
+      "action": "modify",
+      "purpose": "Adjust the retry-after-block tests that assert records on the branch.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/records-history.md",
+      "action": "modify",
+      "purpose": "Section 14: say which writers and readers moved; list none of §14.2 as left, or name each left with its reason (Groups C and D).",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append a new D-entry: the move, alternatives, Provenance quotes, the exit table, and the Outcome check (criterion 9). No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/records.md",
+      "action": "modify",
+      "purpose": "Say that records are written to `athena/records` and read from the worktree after the cutover.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "purpose": "Update the 'Records branch' fact to say writes and reads go to the branch; budget lines stay.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Job records are written to `athena/records`, and a landing no longer resets them.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "1. athena-git records_branch.rs: add `RecordsWriter::append_computed` (remote and local modes, `compute(tip)`, bounded by `max_attempts`) and `RecordsWorktree::ensure_at`. Tests: lost push is retried with recomputed files; the worktree is created complete; ahead and behind are repaired.",
+    "2. athena-data paths.rs: add `records_worktree_new`. Unit test beside `repo_state_dirs_are_keyed_by_repository`.",
+    "3. core commits.rs, store.rs and gate records.rs: add `records_mode(git, head)` (reuses `cutover_job_for`) and `current_records`. In `commit_records_in`: in records mode compute the files against the tip, validate the new tree (the same record and score checks `check_working` runs, manage.rs:524-535, with `scope`), then `append_computed`, then `ensure_at`. Otherwise keep today's path. Tests for criterion 3(i) and (iii).",
+    "4. Read `jobs::check_records` and invariant.rs `landing`. Add `landed_on_records` and the intervention pairing to invariant.rs; use them in `classify_pre_merge` and the `check` landing path; adjust jobs.rs only if the read shows it refuses the 'verification, no outcome' shape. Unit tests for the five input forms.",
+    "5. run/close.rs: in records mode, write the closing records, build and gate the code-only commit, advance, then write the outcome-landed record (`land_or_block`, `retry_landing`); move the `failed`, `stale`, `blocked` outcomes and `commit_hold` to the records seam; skip `push_closing_records`. Replace the `holds_job` check (close.rs:306) with a `current_records` lookup.",
+    "6. manage.rs `intervene`: record first, then `commit_with_staged` with code only in records mode; `close_with`, `restart` and the checks via `current_records`.",
+    "7. Convert the readers to `current_records`, file by file: status, review, run/mod.rs, auditor, audience, evidence_labels, work_decisions, reading, code_health, disk, design_surface, hestia, scope_guard, watcher, steward, proposals, introspect, drain.rs, main.rs. For seam B, pass `records_worktree(state)` as the root (introspect `read_records`, `labeled::read_inputs`, steward workspace, walltime).",
+    "8. land.rs, pr_check.rs, gh/landing.rs, gh/records.rs, reconcile.rs, history.rs, attribution.rs: records-mode classification and tip reads. Re-run the landing and gh tests after each.",
+    "9. Run `cargo test -p athena-core`, `-p athena-gate`, `-p athena-git`, `-p athena-data` after steps 1-8, and fix regressions before adding the new tests.",
+    "10. test_support.rs: extend `CutoverFixture` with the post-C0 builder (intervention, records-only, job landing, blocked-then-retried landing).",
+    "11. Add the tests of criteria 1, 2 and 5; update trailer_stop.rs and retry.rs where they assert records on the work branch; add the criterion-4 reader equivalence tests.",
+    "12. Docs: design section 14, a new appended D-entry (alternatives, Provenance, exit table, Outcome check), records.md, system-facts.md prose, CHANGELOG.",
+    "13. Run fmt, clippy `-D warnings` and the full test suite. Run `git diff --stat -- crates/*/prompts athena.toml defaults.toml .github/workflows` and confirm it is empty."
+  ],
+  "risks": [
+    {
+      "risk": "The change is far larger than one producer run: about 45 files, a gate change and about 40 call-site edits. Gate unit tests, gh landing tests or the retry/lifecycle test fixtures may fail in ways I could not see without running. The deliverable list also omits gate files I judge necessary.",
+      "mitigation": "Steps are ordered so each leaves the suite green: the writer, worktree and seam come first, with no behaviour change until the records-mode branch is on. The gate and landing steps follow behind that branch. The new gate files are named with a recorded reason (criterion 7)."
+    },
+    {
+      "risk": "The staged-intervention pairing rule in `invariant.rs` and `classify_pre_merge` is the weakest part: `Intervention` has no commit field, so a code commit is matched to an unclaimed record by order. A stray record, or two staged commits in one PR, could mismatch.",
+      "mitigation": "Pairing is deterministic (PR range order against intervention ids). The fixture has one intervention, and the producer adds a two-intervention unit test. A mismatch fails closed: the commit is refused, never silently attributed."
+    },
+    {
+      "risk": "The score and verification records written with no outcome might fail `jobs::check_records` (jobs.rs:643 `expected_score`), which I did not read.",
+      "mitigation": "The producer reads `check_records` first. The 'held' shape (candidate only) is allowed (invariant.rs:355-361). If a verification with no outcome is refused, step 4 changes jobs.rs, or the outcome is written in the same records commit as a `pending` state. The reason is recorded in the D-entry."
+    },
+    {
+      "risk": "Concurrent worktree refreshes by drain workers could collide, or leave a half-checked-out directory that `load_current` would then read as-is (store.rs:405).",
+      "mitigation": "A bounded retry, then the read falls back to the tip tree. The worktree is created complete through a sibling temp path and `worktree move`. A test covers a failed refresh."
+    },
+    {
+      "risk": "The real outcome (zero `carried-state` interventions, baseline 35) cannot be shown by tests: records are absent from the snapshot and no real branch is reachable.",
+      "mitigation": "Criterion 9 writes the measure and the later-review statement into the D-entry; the fixture tests check the mechanism only."
+    },
+    {
+      "risk": "`push_closing_records` and `commit_hold` bodies in close.rs were not read, only their call counts.",
+      "mitigation": "The producer reads them before editing. The dependents entry says so."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "`Committer::commit_records*` target (work branch to records branch in records mode)",
+      "dependent": "All callers of `commit_records`/`commit_records_with`/`commit_records_in`: audience.rs:362, auditor.rs:463, code_health.rs:1060, design_surface.rs:802, manage.rs:192 (`close_with`, Scope::CommitLegacyUsage), scope_guard.rs:1638, run/close.rs:132, plus the 39 more in the callers list. All take the same `(files, message)` and return a commit id.",
+      "kind": "code",
+      "test": "The Group-A reader tests in `cargo test -p athena-core`, and `cargo test -p athena-cli --test lifecycle` plus `--test drain`. Return type is unchanged: a records-branch commit id in records mode.",
+      "reason": null
+    },
+    {
+      "name": "Pre-C0 behaviour (no `cutover_job`)",
+      "dependent": "The pre-C0 fixtures behind the many tests in cli tests, run/tests.rs and gh/tests.rs, which keep records on the work branch.",
+      "kind": "code",
+      "test": "Whole suite (`cargo test --locked`). The records-mode branch is taken only when `cutover_job_for` is Some. The `.is_some()` call is already used for the trailer stop (commits.rs:76).",
+      "reason": null
+    },
+    {
+      "name": "Gate rules on a code-only post-C0 commit (invariant.rs:143-208, `trailers_stopped`)",
+      "dependent": "`gate(Scope::Commit)` in `build_commit_in` (commits.rs:202); the hooks `run_git_hook` (cli hooks.rs:43); `athena check --history` (history.rs:50, 195, 270); `pr_check::check_pr_head` (pr_check.rs:72); `land::pr_commits` (land.rs:437).",
+      "kind": "rule",
+      "test": "New unit tests in invariant.rs for the five input forms listed in the decisions, plus cutover_fixture.rs. Pre-C0 and records-bearing commits keep the old path unchanged.",
+      "reason": null
+    },
+    {
+      "name": "Landing records and intents (`landing-intents/`, `landings/`)",
+      "dependent": "`GitLandingRecords` (gh/records.rs:86-164), the attribution walk (attribution.rs:310 `walk_since`, :86 `cutover_commit`), `reconcile.rs:226/339` and `cutover_catch_up`.",
+      "kind": "rule",
+      "test": null,
+      "reason": "These records already live on the branch and are written with `append_to_remote`; their format does not change. Only the `commits` classification changes how the kinds are derived. That is covered by cutover_fixture.rs and the existing gh/tests.rs landing cases (e.g. :3770, :3834)."
+    },
+    {
+      "name": "Worktree path `<state>/records-worktree` (paths.rs:59) and `load_current` semantics (store.rs:409, records.rs:109)",
+      "dependent": "status.rs:1283, gh/landing.rs:850, hestia.rs:3441 and :3685 (the existing callers) plus the converted readers; xtask walltime.rs:83-89 reads `<dir>/records/jobs`.",
+      "kind": "code",
+      "test": "The criterion-4 tests. The meaning is unchanged: a present directory is read as it is. The producer must make `ensure_at` create the directory only when complete (design §14.1).",
+      "reason": null
+    },
+    {
+      "name": "`records/` on main and `[history] exempt`",
+      "dependent": "Job 8 of the design, the frozen legacy rule (legacy.rs, history.rs `check_history_with_exempt`) and the exempt record on the branch.",
+      "kind": "rule",
+      "test": null,
+      "reason": "Unchanged by this plan: `records/` stays frozen on main, and nothing here edits `athena.toml`. The pre-C0 legacy tests in legacy.rs:282-443 stay valid and are rerun."
+    },
+    {
+      "name": "Interventions on the code path: `athena intervene` (manage.rs:313-406, `commit_with_staged` :409-440)",
+      "dependent": "cli main.rs:1362, `introspect_intervention` (introspect.rs:1665), `rescore` (manage.rs:372), and tests introspection.rs:124, auditor.rs:238.",
+      "kind": "code",
+      "test": "The criterion-1 fixture covers the staged commit. Introspection and auditor tests are rerun; they pass the same `Intervened` struct (`commit` is the records commit for a record-only intervention and the code commit with `--with-staged`).",
+      "reason": null
+    },
+    {
+      "name": "`Finished.closing_commit` and `Finished.prediction_commit` (close.rs:156-167, 466-480)",
+      "dependent": "status.rs:1487 `trace` (via `cutover_commit`), drain.rs `land_with` and `off_branch`, display.rs finished report.",
+      "kind": "code",
+      "test": "trailer_stop.rs:202 `post_c0_job_is_read_by_the_trace_and_the_auditor` plus the lifecycle test. The sha now names a records-branch commit for non-landed outcomes.",
+      "reason": null
+    },
+    {
+      "name": "`push_closing_records` and `commit_hold` in run/close.rs",
+      "dependent": "Called inside close.rs (callers list); the early PR head in `gh/early.rs`, whose branch is pushed for CI.",
+      "kind": "code",
+      "test": "The criterion-2 and 5 tests. In records mode the records are not on the work branch, so the push of records to the work branch is skipped. I read the callers only; the producer must read the body at close.rs `push_closing_records` before editing it.",
+      "reason": null
+    },
+    {
+      "name": "Parallel drain `[parallel] max_concurrency` path into landing (drain.rs:3686 `run_parallel`)",
+      "dependent": "Concurrent writers to one records branch; concurrent worktree refresh by several worker processes.",
+      "kind": "code",
+      "test": "Criterion 3(ii) (lost push is retried with recomputed files) and the read fallback to `Records::load(git, tip)` when `ensure_at` is contended. A drain test with two jobs (criterion 5) runs the writers back to back.",
+      "reason": null
+    },
+    {
+      "name": "Host settings on `athena/records` (no force-push, no deletion) and push permission (D119)",
+      "dependent": "`append_to_remote` push (records_branch.rs:439-445) and `host_rules.rs` (read-only rule check).",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "Unchanged: the same push path and permission already used for landing records. Out of scope: host branch rules are set by the user. Tests use a local bare remote, so the production push is not exercised here."
+    },
+    {
+      "name": "`docs/system-facts.md` 'Records branch' fact and the budget lines",
+      "dependent": "`system_facts_budgets_match_computed` in budgets.rs.",
+      "kind": "rule",
+      "test": "`cargo test -p athena-cli --test budgets`. Only the prose fact is edited; budget lines are untouched, and no prompt file changes.",
+      "reason": null
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Extend the shared `CutoverFixture` (core test_support.rs:457-579) with a post-C0 builder `CutoverFixture::add_post_c0(spec)`. It adds a staged intervention commit, a records-only commit (reading and prediction written through `Athena::ask`), a job landing, and a job blocked once then retried (`retry_landing`). It reuses `land_through_pr` (:620) and `FakeHost`, so no new fixture is created. Add tests to cutover_fixture.rs that assert: (a) the diff of every post-C0 work-branch commit lists no `records/` path; (b) `athena check --history` and `athena check --attribution` (helper `athena_check`, common/mod.rs:412) exit 0 with `0 violation(s)` and `0 finding(s)`; (c) the landing record's commit kinds read `[DeclaredIntervention, RecordsOnly.., JobLanding, JobLanding]` (the retry landing is last); (d) pre-C0 commits stay under the legacy rule: a deliberately unattributed pre-C0 commit still fails, and one named in the exempt record passes. The fixture differs from the real repository in that it has one cutover job, a fake host and an empty `[history] exempt`. The real repository has seven exempt entries and about 4,000 records.",
+      "command": "cargo test -p athena-cli --test cutover_fixture",
+      "observes": "Both checks pass on the realistic branch; each commit has the kind listed in (c); no post-C0 commit adds a path under `records/`.",
+      "fails_without": "Without the records-mode writer the intervention, reading and landing commits carry `records/` files, so (a) fails. Without the invariant and `classify_pre_merge` change, `land_pr` refuses the code-only job commit with `GovernedChange`, so `land_through_pr` errors.",
+      "seam": "Production entry points: `Athena::ask`/`go`/`intervene`/`retry`, `land_pr` and the `athena check` binary. The fixture is `CutoverFixture` (core test_support.rs), which exists and is extended in step 10; the bare remote and `FakeHost` are existing doubles (`land_through_pr` :620, `FakeHost` :641-643). No test double contains the logic under test."
+    },
+    {
+      "criterion": 2,
+      "method": "A lifecycle test starts from `cutover_fixture()` (common/mod.rs:369), so the repository is post-C0 with a bare origin. It drives the real `athena` binary through the helpers `athena()`/`script()` (common/mod.rs:197, 696) with the GitHub fakes of `install_github_fakes` (core test_support.rs:760): `ask`, `go`, `land`. It then asserts: `git --git-dir=<bare> ls-tree -r athena/records` holds the job's reading, verification and outcome files; `git diff <base>..main --name-only` has no `records/` path; `git log --diff-filter=A --name-only main..work-branch` has no `records/` path; and `athena status` lists the job with its verdict.",
+      "command": "cargo test -p athena-cli --test lifecycle -- post_c0_job_records_go_to_the_records_branch_only",
+      "observes": "The records are present on the bare remote's `athena/records`, absent from every work-branch commit and from the code commit on main, and visible in `athena status`, which reads the worktree.",
+      "fails_without": "If any record is committed on the work branch, the `--diff-filter=A` listing is non-empty and the test fails. If `status` still read `records/` from the tree, the job would be missing, because its records are only on the branch.",
+      "seam": "Entry point: `main()` of the `athena` binary. Fixtures: `cutover_fixture()` and `script()` (the scripted agent), which exist today. `install_github_fakes` exists (core test_support.rs:760, used at drain.rs:3791). The new test body is added in step 11."
+    },
+    {
+      "criterion": 3,
+      "method": "Three tests in athena-core. (i) commits.rs tests, on `CutoverFixture`: write records for job A, then run `Athena::rebuild_after_merge` (land.rs:500) onto an advanced main while job B's records are written between the plan and the move. Assert every record written before the rebuild is a path at the tip of `athena/records` afterwards. (ii) records_branch.rs tests: `append_computed` with the existing `before_push` hook pattern (:413). The remote moves once, and both records are on the remote tip. The compute closure ran twice, second time on the new tip. (iii) Make the local branch ahead of the remote by a leftover commit, and separately make the worktree behind the branch (the push succeeded but the worktree never moved). Assert the next `commit_records` returns Ok, the remote tip contains its file, the leftover is gone, and the worktree HEAD equals the tip.",
+      "command": "cargo test -p athena-core",
+      "observes": "No record is lost across the rebuild; the rejected push is retried and both records land; the next write after an interruption pushes without error and the worktree is at the tip.",
+      "fails_without": "Without `sync_from` inside the write path, an ahead local branch would push a leftover or fail. Without `ensure_at` after a write, the worktree-HEAD assertion fails. If records stayed on the work branch, (i) fails, because the rebuild would drop them.",
+      "seam": "Entry points: `Athena::commit_records`, `Athena::rebuild_after_merge` and `RecordsWriter::append_computed`. Fixtures: `CutoverFixture` (exists) and the writer's existing test pattern with a hook (records_branch.rs `append_to_remote_with_hook` tests at :886, :939). The `append_computed` hook is added in step 1."
+    },
+    {
+      "criterion": 4,
+      "method": "One test per reader group, in athena-core and athena-gate. Build records at C0 in two places: files committed under `records/` on the work branch, and the same files imported to `athena/records` (the `import_records` path). Call each reader once through its normal entry point with the worktree absent (tree read), and once with the worktree present. Assert equal results. Then write one new record only to the branch and assert the worktree read sees it and the tree read does not. The readers are: `status`, `mistakes`, `trace`, `review`, retry `carry` and `scoring::reference`, the auditor's input load, `audience`, introspection (`read_records` and `GitRecords::load`), `proposals`, the steward workspace copy, `hestia` reviews, `labeled::read_inputs`, `work_decisions`, and the drain's `records`. athena-gate: `RecordSet::load_current` on the same pair. A last assertion calls a reader after moving the branch tip behind its back, and checks that the worktree is brought to the tip first.",
+      "command": "cargo test -p athena-core && cargo test -p athena-gate",
+      "observes": "Same result from worktree and tree at C0; a post-C0 record is seen from the worktree path only; the worktree is at the tip before each read.",
+      "fails_without": "A reader still calling `Records::load(git, head)` returns without the post-C0 record, so its assertion fails by name. A stale worktree fails the move-the-tip assertion.",
+      "seam": "Entry points: each reader's public function, with `Records::load_current` and `RecordSet::load_current` (exist). The new seam `Athena::current_records` and `Committer::current_records` is added in step 3. The fixture is two repository states built by `test_support::CutoverFixture` plus `records_import::import_records`, both existing."
+    },
+    {
+      "criterion": 5,
+      "method": "A drain test in tests/drain.rs uses the cutover fixture and queues two requests. It runs `athena drain` through the real binary, using the scripted agent and the existing GitHub fakes, as the `whole_run`/`guarded_drain` helpers (drain.rs:2621, 2753) do. After the drain it checks: both jobs landed; `landings/` on the bare remote's `athena/records` holds a record for each; `git log main..<work-branch>` adds no `records/` path; the work branch's tree holds no new file under `records/` beyond C0; and no drain step ran `git merge` or an extra commit for records (the reflog of the work branch shows only code commits and rebuilds).",
+      "command": "cargo test -p athena-cli --test drain -- post_c0_drain_of_two_jobs_leaves_no_record_on_the_work_branch",
+      "observes": "Two landed jobs; each landing record on `athena/records`; no job record found only on the work branch.",
+      "fails_without": "If the landing leaves any job record only on the work branch, the `main..work-branch` path scan is non-empty and the test fails.",
+      "seam": "Entry point: `athena drain`, whose code is `drain.rs:3855`. Fixture and fakes: `cutover_fixture()`, `script()`, `install_github_fakes`; all exist. The test body is added in step 11."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the three Athena checks as separate commands, and the budget test explicitly. The docs/system-facts.md edit changes prose only, not the `budget` lines.",
+      "command": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked",
+      "observes": "All three pass, including `system_facts_budgets_match_computed` in crates/athena-cli/tests/budgets.rs.",
+      "fails_without": "A prompt or budget-line change would fail `system_facts_budgets_match_computed`; a missed call-site conversion would fail the reader tests of criterion 4.",
+      "seam": "Entry point: `cargo`. No double is involved."
+    },
+    {
+      "criterion": 7,
+      "method": "Diff the working copy against the base and confirm that no prompt, `athena.toml`, `defaults.toml` or workflow file changed. List the paths changed outside the brief's deliverables, with their recorded reason.",
+      "command": "git diff --stat -- crates/*/prompts athena.toml defaults.toml .github/workflows",
+      "observes": "Empty output. Any gate file added beyond the deliverable list (invariant.rs, jobs.rs) is named in the new D-entry's reason.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "Grep the docs. Section 14 of records-history.md states the moved readers and lists none of the §14.2 groups as still on `records/`. Group C and D readers, which judge a given tip or tree, stay on git tree reads by design and are named with that reason. A new D-entry is appended to docs/decisions.md with Provenance bullets quoting 'build all five' (21 December) and 'keep at it' (18 December). The CHANGELOG states job records are written to `athena/records` and a landing no longer resets them.",
+      "command": "grep -n \"build all five\\|keep at it\" docs/decisions.md",
+      "observes": "Both quotes in the new entry; the CHANGELOG line (`grep -n \"athena/records\" CHANGELOG.md`) present; section 14 headings (`grep -n \"^### 14\" docs/design/records-history.md`) show the moved slices.",
+      "fails_without": null
+    },
+    {
+      "criterion": 9,
+      "method": "The new decisions.md entry carries an Outcome check paragraph. The measure is the count of intervention records with category `carried-state` (`InterventionCategory::CarriedState`) dated after this job lands, read from real records on `athena/records`. Expected range is 0 per week, against the baseline of 35 in the week to 21 December. The baseline comes from the request, not from this job's tests. The paragraph says it is checked by a later review of real records, not by the fixture tests. No loop code computes it.",
+      "command": "grep -n \"carried-state\" docs/decisions.md",
+      "observes": "The paragraph names the category, the range, the baseline source and the later-review statement. The real-record count cannot be verified in this snapshot: records are absent from it (system facts, 'Producer snapshot').",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "c629af1980b0d74fd971d15a7f846c6d5db96dcc84347d25b3ad5d28a64ad897"
+}

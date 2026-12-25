@@ -13,20 +13,22 @@ whole. Each fact names its source. Where the source is a request and not code, t
   the report's `no_change` outcome (`already_done`, `blocked` or `gave_up`, with its detail), or says that no
   reason was reported. Source: `no_change_reason` in `crates/athena-core/src/run/candidate.rs`.
 - **Plain copy for readers.** The reader, planner and critic get a plain copy of the files, without git or
-  `records/`. Source: the user's request of 2026-10-25 (BRIEF.md addendum); the code that makes the copy was
-  not checked when this file was written.
+  `records/`. The planner and critic can also read the job's evidence snapshot (`records/`, `landings/`,
+  `history.json`; read-only, outside their working copy, which still has no `records/`); the reader cannot.
+  Source: the user's request of 2026-10-25 (BRIEF.md addendum); `agent_spec` in
+  `crates/athena-core/src/reading.rs` and `planning_grant` in `crates/athena-core/src/run/planning.rs`.
 - **Prompt sets and budgets.** Each role's always-loaded set has a fixed token budget, estimated as
   ⌈bytes / 3⌉. Producer and verifier are the largest across capabilities; the planner is measured against the
   producer budget and the critic against the verifier budget. Their briefs, this file included, sit outside
   these sets. A test (`system_facts_budgets_match_computed`) fails when a line below differs from the computed
   value; update the line, never the budget, to fix it. Line form: `- budget <set>: <size> of <budget>`.
   Source: `BudgetSet::budget` in `crates/athena-context/src/lib.rs`; `crates/athena-cli/tests/budgets.rs`.
-  - budget contract: 310 of 350
-  - budget reader: 1987 of 2000
-  - budget producer: 1117 of 1200
-  - budget verifier: 1297 of 1300
-  - budget planner: 1188 of 1200
-  - budget critic: 1202 of 1300
+  - budget contract: 299 of 350
+  - budget reader: 1976 of 2000
+  - budget producer: 1106 of 1200
+  - budget verifier: 1286 of 1300
+  - budget planner: 1177 of 1200
+  - budget critic: 1191 of 1300
 - **Banned words.** The boundary scan fails any tracked file naming who runs Athena or the machine it runs
   on. The list is not repeated here, so this file passes the scan. Source: `boundary_words()` in
   `xtask/tests/policy.rs`. Email-like text is checked by the `[personal_data]` allow-list in `athena.toml`;

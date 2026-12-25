@@ -29,9 +29,10 @@ use athena_agent::policy::Policy;
 use athena_context::briefs::{
     AcceptedReading, CandidateView, CheckResultView, CheckView, CriticInputs, DeliverableFact,
     EarlierRound, PlanRevision, PlannerInputs, ProducerInputs, REPLAY_BRIEF_MAX_LISTED, ReplayView,
-    RetryFindings, RetrySeed, VerifierInputs, VerifierPlan, critic_brief, evidence_placeholder,
-    planner_brief, producer_brief_with_evidence, producer_prompt_with_governing,
-    producer_prompt_with_plan, render_plan_section, verifier_brief_with_evidence,
+    RetryFindings, RetrySeed, VerifierInputs, VerifierPlan, critic_brief_with_evidence,
+    evidence_placeholder, planner_brief_with_evidence, producer_brief_with_evidence,
+    producer_prompt_with_governing, producer_prompt_with_plan, render_plan_section,
+    verifier_brief_with_evidence,
 };
 use athena_context::outputs::{
     CriticOutput, CritiqueVerdictOutput, DeliverableActionOutput, DependentKindOutput, PlanOutput,
@@ -1306,7 +1307,8 @@ impl Athena {
         let job = fresh_job.as_ref().unwrap_or(job);
 
         // The evidence snapshot: a read-only copy of records/, landings/ and main's first-parent history,
-        // outside the producer's working copy, so the producer and the verifier can check real records. It is
+        // outside the working copy, so the planner, the critic, the producer and the verifier can check real
+        // records (planning runs after this write, and reads it). It is
         // written before the brief that names it and before anything is committed; when it cannot be locked
         // read-only the dispatch fails here, and nothing was changed.
         let evidence = crate::snapshot::evidence_dir(&self.state, &id);

@@ -554,6 +554,11 @@ goes until the job closes. On a disk that fits one such folder (15 to 24 GB), tw
 push free space under `[disk] min_free_gb`. The check slots do not prevent this: they bound the cargo commands
 that run at one moment, not the folders that exist.
 
+The demonstrations build a reverted copy in `target/verify`, the verifier's own build path. After them
+`Athena::demonstration_runs` removes the workspace crates' output from it (`clean_demonstration_build`, the clean of
+section 5.3, over the scratch copy), so the verifier builds the candidate and not the reverted code on output cargo
+would call fresh, and third-party output stays warm (decision D229).
+
 **Where it is taken and freed.** `Athena::dispatch` (`crates/athena-core/src/run/mod.rs`) takes the slot after
 planning and before the baseline checks, through `take_build_folder_or_hold`; a resumed job takes it before its
 checks. It drops the guard after `finish_dispatched` has closed the job. The guard (`BuildFolder`,

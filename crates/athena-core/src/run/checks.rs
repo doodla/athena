@@ -938,6 +938,10 @@ impl Athena {
     /// record is a check, so the recorded checks still decide the verdict. A nested run, a job with no plan
     /// and a plan with no such demonstration return nothing. In a test build, or one with the `test-support`
     /// feature, it returns nothing unless a test installed [`demo_seam`], so no real cargo runs there.
+    ///
+    /// The runs build in the verifier's build path; the workspace crates' output they leave there is removed
+    /// before this returns, so the verifier builds the candidate and not the reverted copy (see
+    /// [`Self::demonstration_runs`]).
     pub(super) fn demonstration_records(
         &self,
         ctx: &RunContext<'_>,
@@ -980,6 +984,15 @@ impl Athena {
         }
     }
 
+    /// Builds the reverted scratch copy at `dir` and runs each demonstration in it; see
+    /// [`Self::demonstration_records`] for what is run and recorded.
+    ///
+    /// The runs use the verifier's environment, so they build in `<job_dir>/target/verify`, the verifier's
+    /// own build path. A build of the reverted code must not leave fresh output there: cargo takes a
+    /// workspace crate's output as fresh when no source file is newer than it, whatever directory the source
+    /// is in, and the verifier's snapshot is older than the reverted build. The verifier would then build on
+    /// the reverted crates' output and judge old code (jobs 20261222-074302-h6at and 20261221-171507-ev3j).
+    /// After the runs, on every path that built, [`Self::clean_demonstration_build`] removes that output.
     fn demonstration_runs(
         &self,
         ctx: &RunContext<'_>,
@@ -1057,34 +1070,77 @@ impl Athena {
         let registry = self.state.registry();
         let timeout = std::time::Duration::from_secs(jc.config.budget.check_timeout_s);
         let mut ran = to_run.into_iter();
-        for slot in records.iter_mut().filter(|s| s.is_none()) {
-            let Some(g) = ran.next() else { break };
-            let spec = crate::capability::CheckSpec {
-                name: demonstration_name(g),
-                run: mapped_argv(g.argv.as_deref().unwrap_or_default()),
-                kind: athena_data::config::CheckKind::Test,
-                skip_when_only: None,
-            };
-            let run = run_check(
-                &spec,
-                &CheckContext {
-                    dir: snapshot.dir(),
-                    env: &env,
-                    timeout,
-                    registry: &registry,
-                    job: ctx.id().as_str(),
-                    redactor: ctx.redactor,
-                },
-            )?;
-            let mut record = demonstration_view(g, &run, &revert);
-            // The record names the command as the plan wrote it, not the one a test seam mapped it to.
-            if let Some(shown) = record.demonstration.as_mut() {
-                shown.command = g.command.clone();
+        // The runs' result is kept, not returned at once, so the clean below follows every run that built.
+        let result = (|| -> Result<()> {
+            for slot in records.iter_mut().filter(|s| s.is_none()) {
+                let Some(g) = ran.next() else { break };
+                let spec = crate::capability::CheckSpec {
+                    name: demonstration_name(g),
+                    run: mapped_argv(g.argv.as_deref().unwrap_or_default()),
+                    kind: athena_data::config::CheckKind::Test,
+                    skip_when_only: None,
+                };
+                let run = run_check(
+                    &spec,
+                    &CheckContext {
+                        dir: snapshot.dir(),
+                        env: &env,
+                        timeout,
+                        registry: &registry,
+                        job: ctx.id().as_str(),
+                        redactor: ctx.redactor,
+                    },
+                )?;
+                let mut record = demonstration_view(g, &run, &revert);
+                // The record names the command as the plan wrote it, not the one a test seam mapped it to.
+                if let Some(shown) = record.demonstration.as_mut() {
+                    shown.command = g.command.clone();
+                }
+                *slot = Some(record);
+                stored.push(revert_record(g, &run));
             }
-            *slot = Some(record);
-            stored.push(revert_record(g, &run));
-        }
+            Ok(())
+        })();
+        self.clean_demonstration_build(snapshot.dir(), &env, ctx.ui);
+        result?;
         Ok((records.into_iter().flatten().collect(), stored))
+    }
+
+    /// Removes what the fails-without runs built from the verifier's build path, so the verifier's build
+    /// never starts from output of the reverted code.
+    ///
+    /// The runs build the reverted scratch copy with the verifier's environment, so their output lands in
+    /// `<job_dir>/target/verify`, the directory the verifier's own `cargo` uses. Cargo does not key a
+    /// workspace crate's output by the directory its source sits in; it calls that output fresh when no source
+    /// file is newer than it. The verifier's snapshot is made before the runs, so its files are older than the
+    /// reverted build, and without this clean the verifier would link and run the reverted crates instead of
+    /// the candidate. Only the workspace crates are cleaned ([`crate::slots::clean_workspace_output`], the
+    /// clean a build slot gets after a check): third-party output is the same for both trees and is kept, so
+    /// the verifier does not build everything again. `workspace` is the scratch copy, whose members are the
+    /// crates the runs built. When the clean fails the whole directory is deleted instead, as
+    /// [`SnapExec::clean_slot_target`] does; a problem here never fails the job.
+    fn clean_demonstration_build(
+        &self,
+        workspace: &std::path::Path,
+        env: &std::collections::BTreeMap<String, String>,
+        ui: &dyn Ui,
+    ) {
+        let Some(target) = env.get("CARGO_TARGET_DIR").map(std::path::Path::new) else {
+            return;
+        };
+        if !target.exists() {
+            return;
+        }
+        if let Err(e) = crate::slots::clean_workspace_output(workspace, target) {
+            ui.line(&format!(
+                "warning: could not clean the fails-without build, so the verifier's build directory is deleted: {e:#}"
+            ));
+            if let Err(e) = crate::pin::remove_tree(target) {
+                ui.line(&format!(
+                    "warning: could not delete the verifier's build directory: {e:#}"
+                ));
+            }
+        }
     }
 
     /// Looks for a green GitHub run that stands in for the baseline, so the base commit is not tested again

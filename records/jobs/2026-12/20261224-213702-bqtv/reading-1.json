@@ -1,0 +1,206 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261224-213702-bqtv",
+  "n": 1,
+  "at": "2026-12-25T03:05:55.856921201Z",
+  "invocation_seq": 1,
+  "base_commit": "3724126d5d4e4c8f43018ff27833661ce8dc97fa",
+  "config_sha256": "7af9f477038ea675081ed7d9f9b69cea4da484d5da7e5bf4ebf3c42eb81172a0",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Keep fails-without build leftovers out of the verifier's build",
+  "summary": "Athena's own \"fails without the fix\" run builds a reverted copy of the candidate into the same build directory (`<job>/target/verify`) the verifier then builds in, so cargo treats the reverted output as fresh. Change that run so the verifier, the audience here, always compiles the candidate it is judging, without deleting the whole build directory. This follows up jobs 20261222-074302-h6at and 20261221-171507-ev3j, fixing only the stale-build finding each recorded.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "root-cause",
+      "how": "Fix where the reverted build shares fresh output with the verifier's build, not the two jobs that surfaced it and not a verifier workaround."
+    },
+    {
+      "id": "small",
+      "how": "One focused change to the fails-without run; no new check, gate, role, setting or report, as the request says."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria require a test that shows the candidate's code being built after a reverted build, and that fails without the fix."
+    },
+    {
+      "id": "tested",
+      "how": "New tests in athena-core; fmt, clippy and test recorded passing."
+    },
+    {
+      "id": "mechanism",
+      "how": "The rule is enforced in code in the run pipeline, not by prompt text."
+    },
+    {
+      "id": "buy-first",
+      "how": "Reuse cargo's own clean (`clean_workspace_output`) or a separate target directory; build no new freshness tracking."
+    },
+    {
+      "id": "outcome-check",
+      "how": "The first criterion checks the outcome (the verifier's build sees the candidate), not that cleaning code exists."
+    },
+    {
+      "id": "strangers",
+      "how": "Doc comment and changelog entry explain the cause for an outside reader."
+    },
+    {
+      "id": "evidence",
+      "how": "The decision entry cites the two jobs' findings as provenance."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Goal and audience: the verifier role (and through it Sri, who pays for wrongly rejected jobs) always builds the candidate it judges. The request's 'build folder' is the verify-side `CARGO_TARGET_DIR`; 'Athena's own earlier run of the tests against the old code' is the fails-without demonstration run (recorded as `fails-without-N` checks in both jobs).",
+    "Code survey: read crates/athena-core/src/run/checks.rs (`SnapExec::exec` lines 170-231 links a build slot's warm directory at the job's build path for one check and cleans workspace output after; `demonstration_records`/`demonstration_runs` lines 941-1088 make the scratch copy `<job_dir>/revert`, write base versions of changed non-test files, build the env with `Side::Verify` and call `run_check` directly with no slot link and no clean), crates/athena-core/src/slots.rs (`clean_workspace_output` lines 369-428 runs `cargo clean -p <member>` and keeps third-party output), crates/athena-agent/src/env.rs (`BuildLink::create`, `BUILD_DIR_VARS`, `check_build_dirs`), crates/athena-core/src/state.rs (build directory helpers), crates/athena-core/src/run/mod.rs (verifier snapshot at `<job_dir>/verify`, env with `Side::Verify`), and the demonstration tests in crates/athena-core/src/run/tests.rs (from line 11558; they use `demo_seam`). Entry point and order: checks run first (or a CI result stands in), then the fails-without run, then the verifier. No record or data file is added, so the records allow-list (`check_record_file`, `AnyRecord`) is not touched. The property is measured directly by building twice with real cargo and checking which source was compiled.",
+    "Likely root cause, inferred from the code read and the two findings, not reproduced: the reverted copy and the verifier's snapshot are seen by cargo as the same packages (the findings show cargo did not recompile athena-data / athena-git), the reverted build is newer than the candidate's source files, and both use `<job>/target/verify`, so cargo's mtime fingerprints call the reverted output fresh. The planner should confirm this before choosing the fix.",
+    "Cheaper ways that would satisfy the request, for the planner to choose between: run the fails-without demonstrations in a build directory of their own inside the job directory; or remove only the workspace crates' output from the verify directory after them, as `clean_slot_target` already does for checks. Deleting the whole directory is only a fallback when cleaning fails.",
+    "Existing code: crates/athena-core/src/run/checks.rs, crates/athena-core/src/slots.rs and crates/athena-agent/src/env.rs already hold the demonstration run, the workspace-output clean and the build-path rules; the job extends them and creates none of them. docs/design/agent-and-build-slots.md section 5.3 describes the slot clean.",
+    "Field meaning: `CARGO_TARGET_DIR` is reused as documented: athena.toml:90 and :121 set `CARGO_TARGET_DIR = \"{job_dir}/target/{side}\"` (live value), and crates/athena-core/src/state.rs:370 calls it the build directory of a job side. The fix keeps every build path inside the job directory (D46, `check_build_dirs`) and does not change the athena.toml value.",
+    "Environment: the job needs no CI workflow change, push, pull request, records-branch read or history read; tests run locally with cargo offline and write only under temporary directories.",
+    "Job 20261222-074302-h6at (rejected): its second major finding (criteria 1, 2, 5 and part of 3 not exercised because the shared target dir held stale artifacts from the fails-without run) is the defect fixed here. Its other findings (evidence snapshot reading `records/` from the work head, non-atomic landing, the three-month tip scan, the CI `pr-head` job, the rebuild test's ordering, the design doc section order) are about moving records to their own branch; they do not apply to this change and stay with that request's own retry. Its candidate did not land, and none of its work is rebuilt here.",
+    "Job 20261221-171507-ev3j (landed, verdict pass): its nit (stale athena-git library in the shared debug build directory, worked around with a release build) is the same defect and is fixed here. Its three minor findings (area trigger threshold, the cap binding only `review:` keys, the last-review time written before the model runs) are Steward tuning and are not addressed here; its landed work is kept unchanged.",
+    "No prompt changes: the verifier prompt set has 14 tokens left and the request forbids a new rule or report, so the verifier is not told to work around stale builds; the mechanism removes the cause."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "Outcome for the verifier: after Athena's fails-without run has built a reverted copy of a candidate, a build of the candidate at the verifier's build path (`CARGO_TARGET_DIR` for Side::Verify) compiles the candidate's source, not the reverted source. A new test in crates/athena-core (found by `grep` in the diff, run with `cargo test -p athena-core <test name>`) drives the real path `Athena::demonstration_records` / `demonstration_runs` in crates/athena-core/src/run/checks.rs, not a stand-in helper, and asserts that what the reverted run built is not seen by the next build at the verifier's build path. The test fails when the fix in the non-test code is reverted.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The property is measured directly at least once: a test builds a small crate with real `cargo` twice over the same source path (first a reverted version, then the candidate version whose files are not newer than the first build's output, as in the two reported cases) and asserts the second build uses the candidate's code. Run it with `cargo test -p athena-core <test name>`; if the producer shows a real cargo build in a unit test is not workable, the diff says why in a comment at the test and the first criterion's test stands alone.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A verification is not made to rebuild everything: the fix does not delete the whole verifier build directory on the normal path. A test run with `cargo test -p athena-core <test name>` asserts that output in the verifier's build path that did not come from the reverted workspace crates (for example a third-party or marker file) is still there after the fails-without run, or that the reverted run built in a directory of its own inside the job's directory (D46: every build path stays inside the job directory).",
+      "kind": "behavior"
+    },
+    {
+      "text": "The existing fails-without behavior is kept: the tests in crates/athena-core/src/run/tests.rs whose names contain `demonstration` still pass under `cargo test -p athena-core demonstration`, and Athena's recorded `fmt`, `clippy` and `test` checks pass on the final tree.",
+      "kind": "behavior"
+    },
+    {
+      "text": "Scope limit: the diff changes only the deliverables. `git diff --stat` shows no change to athena.toml, defaults.toml, any file under .github/workflows/, or any prompt file under crates/*/prompts/; the diff adds no config key, no new check in the capability's check list, no role, no report and no new refusal or hold reason. CHANGELOG.md gains one entry for this job.",
+      "kind": "content"
+    },
+    {
+      "text": "The diff reuses or extends the existing code in crates/athena-core/src/run/checks.rs (`demonstration_runs`, and where useful `SnapExec::clean_slot_target`, `crate::slots::clean_workspace_output` in crates/athena-core/src/slots.rs, or `athena_agent::env::build`) and adds no second mechanism for running or cleaning builds.",
+      "kind": "content"
+    },
+    {
+      "text": "If the fix changes where a build happens or what is cleaned, a new appended entry in docs/decisions.md records it with a Provenance bullet naming jobs 20261222-074302-h6at and 20261221-171507-ev3j; no existing entry is edited. A doc comment on the changed function in crates/athena-core/src/run/checks.rs states, for an outside reader, why the reverted build must not share fresh output with the verifier's build.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "p": 0.88
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "p": 0.75
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.95
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.55
+    },
+    {
+      "path": "crates/athena-core/src/slots.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-core/src/run/mod.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-agent/src/env.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "crates/athena-core/src/state.rs",
+      "action": "modify",
+      "p": 0.2
+    },
+    {
+      "path": "crates/athena-core/src/run/verification.rs",
+      "action": "modify",
+      "p": 0.15
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "docs/decision-links.toml",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "Governance files: athena.toml, defaults.toml and files under .github/workflows/ are not changed; the `CARGO_TARGET_DIR` template in athena.toml stays as it is and no setting is added.",
+    "Any new check, gate, role, setting, report, refusal or hold reason, and any prompt file change (crates/athena-context/prompts/, crates/athena-cap-change/prompts/, crates/athena-cap-study/prompts/).",
+    "Deleting the whole verifier build directory or forcing a full rebuild on the normal path.",
+    "Re-running or re-judging job 20261222-074302-h6at, and its other findings (evidence snapshot in crates/athena-core/src/snapshot.rs, landing atomicity, TIP_SCAN_MONTHS, CI pr-head, cutover test ordering, design doc order).",
+    "Files job 20261222-074302-h6at's candidate changed that this change drops (that candidate was rejected and is not rebuilt here): crates/athena-cli/src/display.rs, crates/athena-cli/src/drain.rs, crates/athena-cli/src/main.rs, crates/athena-cli/tests/cutover_fixture.rs, crates/athena-cli/tests/drain.rs, crates/athena-cli/tests/lifecycle.rs, crates/athena-cli/tests/trailer_stop.rs, crates/athena-core/src/audience.rs, crates/athena-core/src/auditor.rs, crates/athena-core/src/code_health.rs, crates/athena-core/src/commits.rs, crates/athena-core/src/design_surface.rs, crates/athena-core/src/disk.rs, crates/athena-core/src/evidence_labels.rs, crates/athena-core/src/gh/landing.rs, crates/athena-core/src/gh/tests.rs, crates/athena-core/src/hestia.rs, crates/athena-core/src/introspect.rs, crates/athena-core/src/labeled.rs, crates/athena-core/src/land.rs, crates/athena-core/src/manage.rs, crates/athena-core/src/pr_check.rs, crates/athena-core/src/proposals.rs, crates/athena-core/src/reading.rs, crates/athena-core/src/review.rs, crates/athena-core/src/run/close.rs, crates/athena-core/src/run/pin.rs, and the 17 further files not listed in the brief (including the rest of its recorded scope: crates/athena-git/src/records_branch.rs, crates/athena-core/src/store.rs, crates/athena-gate/src/records.rs, crates/athena-data/src/paths.rs, crates/athena-core/src/status.rs, crates/athena-core/src/steward.rs, crates/athena-core/src/work_decisions.rs, crates/athena-core/src/watcher.rs, crates/athena-core/src/scope_guard.rs, crates/athena-core/src/gh/records.rs, crates/athena-core/src/reconcile.rs, crates/athena-gate/src/attribution.rs, crates/athena-gate/src/history.rs, crates/athena-core/src/test_support.rs, xtask/src/walltime.rs, crates/athena-cli/tests/common/mod.rs, crates/athena-cli/tests/retry.rs, docs/design/records-history.md, docs/records.md, docs/system-facts.md). Of its files, only CHANGELOG.md, docs/decisions.md, crates/athena-core/src/run/mod.rs and crates/athena-core/src/run/tests.rs are deliverables here, for this change's own content.",
+    "Files job 20261221-171507-ev3j's candidate changed that stay as landed and are not touched: crates/athena-cli/tests/drain.rs, crates/athena-cli/tests/steward.rs, crates/athena-core/src/steward.rs, crates/athena-data/src/records.rs, crates/athena-data/src/roles.rs, crates/athena-git/src/lib.rs, crates/athena-git/src/snapshot.rs, docs/design/roles-and-ladder.md. CHANGELOG.md, docs/decisions.md and docs/decision-links.toml are deliverables here only for this change's own new entries. Its three minor Steward findings are not addressed.",
+    "Anything under records/, and edits to existing entries of docs/decisions.md.",
+    "Other stages that build in the verify-side directory (baseline checks, the base re-run) unless the planner shows with evidence that they leave the same leftovers; if so the same fix covers them within the deliverables."
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.66,
+      "p_verification_passes": 0.6,
+      "p_user_intervenes": 0.1,
+      "cost_usd": {
+        "p10": 1.5,
+        "p50": 4.5,
+        "p90": 14.0
+      },
+      "wall_time_s": {
+        "p10": 1500.0,
+        "p50": 3600.0,
+        "p90": 8400.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6876190476190477,
+      "p_verification_passes": 0.6821480406386067,
+      "p_user_intervenes": 0.0898172323759791,
+      "cost_usd": {
+        "p10": 0.5670511049740375,
+        "p50": 1.7712808,
+        "p90": 8.121369561535042
+      },
+      "wall_time_s": {
+        "p10": 642.2136738708653,
+        "p50": 2440.5091061273633,
+        "p90": 6015.115368049734
+      }
+    }
+  },
+  "departures": "Cost and time are above the reference because the job is hard (stronger producer, planner and critic), touches the run pipeline with cold-built athena-core tests, and likely adds a test that runs real cargo. Pass probability is slightly lower because this job's own verification runs a fails-without demonstration and can meet the very defect it fixes.",
+  "urgent_reason": "It cuts rejected attempts and redo-work retries: a $26.60 job (20261222-074302-h6at) was rejected with four criteria counted unmet only because the verifier built on stale output.",
+  "hard_reason": "It changes the run pipeline's verification stage (where Athena's fails-without run builds before the verifier), where a mistake silently gives the verifier wrong build output.",
+  "producer_effort": "high"
+}
