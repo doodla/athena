@@ -1,0 +1,47 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261224-180752-1cgc",
+  "at": "2026-12-24T18:07:52.775713026Z",
+  "trigger": "rejection",
+  "job": "20261222-074302-h6at",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "Job 20261222-074302-h6at was meant to write job records to the `athena/records` branch so that landings stop resetting them. The verifier rejected it at the final verdict with 4 of 9 acceptance criteria unmet and 2 major findings, no blockers. No failed checks are listed.\n\nThe first finding is a real gap in the work. The dispatch evidence snapshot (crates/athena-core/src/snapshot.rs:59-73, called from run/mod.rs:1333) still reads `records/` from the work head only. Once this change landed, no role's evidence snapshot would hold new job records.\n\nThe second finding is about the verifier's environment, not the work. Criteria 1, 2, 5 and part of 3 could not be exercised because the shared target dir held stale artifacts from Athena's fails-without run. The four unmet criteria are the cutover_fixture, lifecycle, athena-core and drain test criteria. The producer had marked all four met, citing passing runs (8, 83, all, and 283 passed).\n\nThe policy hook also denied commands on both sides. The verifier had 3 denied, including its `cargo test ... --test cutover_fixture` run. The producer had 8 denied, including a full `cargo test --locked` and reads of its own background task output.",
+  "failure_class": "20261224-180834-ykmj",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "Nothing in the reading or planning stages requires a job that moves a data store to list every code path that reads the old location and to give each one a criterion. All nine criteria here were about writers, landing and history checks. The evidence snapshot, which reads `records/` at dispatch, had no criterion, so tests could pass while that consumer went blind. Only the verifier's read of the code found it.",
+  "other_causes": [
+    "The verifier shares a cargo target dir with Athena's fails-without run. Stale artifacts left there made criteria 1, 2, 5 and part of 3 impossible to exercise, and nothing cleans or separates the dir, or checks it is usable, before the verifier starts.",
+    "The verdict has no 'could not be judged' state, so criteria the verifier could not exercise were counted as unmet in the same way as criteria shown to be wrong.",
+    "The policy hook denied the verifier's `cargo test --config profile.dev.codegen-units=255 -p athena-cli --test cutover_fixture`, which looks like an attempt to get around the stale artifacts, so it had no fallback.",
+    "The policy hook denied the producer's full `cargo test --locked` run and the reads of its background task output, so it could not confirm the whole suite on the final tree."
+  ],
+  "open_hypotheses": [
+    "Whether the four unmet criteria would pass in a clean target dir; the producer's evidence says so, but the verifier could not confirm it.",
+    "Whether the stale artifacts came from the fails-without run building a different source tree into the same target dir, or from another cause such as an interrupted build.",
+    "Whether the verifier's denied cargo test command would have exercised the criteria if it had been allowed.",
+    "Whether other readers of `records/` on the work head exist besides snapshot.rs; the fields name only this one.",
+    "Whether the request or the accepted reading mentioned the evidence snapshot at all; neither text is in the event."
+  ],
+  "contradictions": [
+    "The four unmet criteria are attributed by the verifier's second finding to an unusable target dir, not to the missed snapshot reader, so the main cause does not explain the unmet-criteria count.",
+    "The producer reported passing runs for every unmet criterion (cutover_fixture 8 passed, lifecycle 83 passed, drain 283 passed), which points to the criteria-level work possibly being correct."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Two protections are needed; the first prevents this class and the second removes the contributing environment fault.\n\n1. **Reader coverage at planning.** When a plan changes where a path or record kind is written, a code check lists every code site that reads the old location (here, every reader of `records/` on the work head, including snapshot.rs). It refuses the plan unless each site is either changed in the plan with its own demonstration or named as intentionally unchanged with a reason.\n\n2. **Clean verifier build dir.** The verifier and the fails-without run each get their own cargo target dir, or the dir is cleaned between them. A criterion the verifier could not exercise for an environment reason is recorded as unjudged and the verification is re-run, instead of being counted as unmet.\n\nNo gate is relaxed: the verifier gate has 186 ends and 0 disagreements.",
+  "proposed_request": "Retry job 20261222-074302-h6at (write job records to `athena/records` so landings stop resetting them), keeping its work and closing the gap the verifier found.\n\nOutcome: after this lands, every role's dispatch evidence snapshot still holds the job records written so far, although those records now live only on `athena/records`.\n\nAcceptance:\n- The evidence snapshot built at dispatch (crates/athena-core/src/snapshot.rs, called from crates/athena-core/src/run/mod.rs) reads post-cutover job records from `athena/records`, not from `records/` on the work head. A test through the real `athena` binary against a local bare remote runs a post-C0 job and asserts that the verifier's evidence snapshot contains that job's reading-1.json. The test fails when the snapshot reads the work head only.\n- The change lists every code site that reads `records/` from the work head or working tree. Each site is either moved to the records branch with a test, or named in the CHANGELOG entry as intentionally unchanged with the reason.\n- All nine criteria of the original job still hold. `cargo test -p athena-cli --test cutover_fixture`, `--test lifecycle`, `--test drain` and `cargo test -p athena-core` pass from a clean target dir.\n- The verifier's cargo target dir is separate from the one the fails-without run uses, or is cleaned before the verifier starts. A test shows that artifacts left by a fails-without run cannot make the verifier's test run use stale binaries.\n- A criterion the verifier cannot exercise for an environment reason is recorded as unjudged with the reason, not as unmet.\n- CHANGELOG.md has an entry. Any decision in docs/decisions.md that describes the evidence snapshot or the records location (including D08 and D111) is amended or confirmed.\n- `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` pass on the final tree.",
+  "evidence": {
+    "model": "claude-fable-5-2",
+    "cost_usd": 0.39476,
+    "input_tokens": 2,
+    "output_tokens": 3686
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
