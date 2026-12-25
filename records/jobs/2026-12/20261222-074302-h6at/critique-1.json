@@ -1,0 +1,90 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-074302-h6at",
+  "round": 1,
+  "at": "2026-12-24T12:50:21.301002168Z",
+  "invocation_seq": 5,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/invariant.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/invariant.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/jobs.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/jobs.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "blocker",
+      "summary": "No catch-up for records written after C0: they live only in records/ on main and the work branch, so every moved reader loses them",
+      "evidence": "trailer_stop.rs:87-168 (`land_post_c0_job`) lands a post-C0 job whose reading is a records-only commit in the pull request, squashed onto main (kinds DeclaredIntervention, RecordsOnly.., JobLanding). So records written since the cutover (2026-10-25) are in records/ on main and the work branch, not on athena/records. `import_records` copies records/ only at C0 and refuses a second import (records_import.rs:130-132). The plan's readers read only the worktree of athena/records once cutover_job is set. Queued and in-flight jobs, retry carry, approvals, status and audit would lose every record from after C0. Criterion 4's equivalence test compares only 'at C0', so it cannot catch this. The reading's claim that records/ on main is frozen does not hold. Fix: Add a step that copies, once and in a bounded, self-checked way, every file under records/ at the work-branch head that is missing from the athena/records tip (append-only, verified like the import, idempotent so it can rerun). Or have the reader seam combine the worktree with records/ at HEAD until job 8. Add a criterion-4 test: a record committed after C0 but before the switch is still returned by status, the queue and retry carry after the switch.",
+      "location": "Approach / Decision 1 / Step 3 (readers switch to the records worktree); crates/athena-core/src/records_import.rs:115-140",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "No commit-shape table for the changed landing, history and attribution classification",
+      "evidence": "The plan has an exit table for land_or_block and a list of gate input forms (Decision 8). It has no table that gives, for each commit shape, the classify_pre_merge kind, the `check --history` verdict and the `check --attribution` verdict. Shapes that need rows: pre-C0 legacy and exempt commits; C0; the post-C0 records-bearing combined landing and the records-only squash already on real main; the new code-only job landing; the staged intervention code commit; the retry-after-block landing; a merge commit in a pull request's range (pr_check judges it against its first parent). Fix: Add a commit-shape table with one row per shape above and three columns: pre-merge kind, history verdict, attribution verdict. Have the criterion-1 test assert each row.",
+      "location": "Decisions 7-8 and Demonstrations, criterion 1",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The criterion-1 fixture contradicts itself and leaves out the transitional history real main has",
+      "evidence": "(a) asserts that no post-C0 work-branch commit lists a records/ path. Yet the fixture adds 'a records-only commit (reading and prediction written through `Athena::ask`)', and (c) expects `[DeclaredIntervention, RecordsOnly.., JobLanding, JobLanding]`. In records mode `ask` writes to athena/records, so no RecordsOnly commit can exist in the pull request's range. Real main also already holds post-C0 commits that carry records (trailer_stop.rs:158-168), and the fixture builds none. Fix: Build the realistic branch in two phases. First, post-C0 commits in today's shape (records-only and combined landings, committed by hand or with the switch off). Then post-switch code-only commits: intervention, job landing, retry-after-block. State the expected kind for every commit, and drop the RecordsOnly expectation for post-switch commits.",
+      "location": "Demonstrations, criterion 1 (a) and (c); test_support.rs `CutoverFixture::add_post_c0`",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "`published_heads`, the gate's landing tests and a second history.rs use also call the changed classify_pre_merge, and none is in the dependents list",
+      "evidence": "land.rs:690 `classify_pre_merge(git, commit)` in `published_heads` (land.rs:647-712) decides which pushed work branches a rebuild keeps, so it is part of the rebuild the plan calls unchanged. history.rs:153 uses classify_pre_merge in `check_after_cutover`. The plan's history.rs entry covers only the records check at the tip. athena-gate/src/landing_tests.rs:318-411 test classify_pre_merge directly. None of these appears in the dependents list with a test. Fix: Add dependents entries for `published_heads` (test: a rebuild after a post-switch code-only landing keeps the other job's pushed work branch), history.rs:153 (covered by the criterion-1 fixture) and landing_tests.rs (rerun, plus code-only cases). Name `cargo test -p athena-gate` and the land.rs tests in athena-core.",
+      "location": "Dependents; Files: crates/athena-core/src/land.rs ('the rebuild is unchanged')",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The gate accepts a staged governed commit when any unclaimed intervention record exists: a heuristic with false positives",
+      "evidence": "Decision 6: 'The gate accepts a staged governed change ... only when the local records tip holds an intervention with `with_staged_changes: true` that no earlier code commit has claimed', paired by order. An intervention whose `commit_with_staged` later failed, for example on LocalEdits, stays unclaimed and would let an unrelated later governed commit through. The plan's own risk notes that two staged commits can mismatch. The design already reserves a declared-intervention record on the records branch for this link (gh/records.rs:394-396 `DECLARED_DIR`, design §5.3). Fix: Tie the intervention to its commit with a record the design already provides: write the declared-intervention record naming the staged commit's tree or fingerprint once the commit is built (the record can carry the fingerprint of the tree to be committed, which is known before the commit). Match on that, not on order or 'unclaimed'.",
+      "location": "Decision 6 (staged-intervention pairing); invariant.rs gate rule",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The work does not fit one producer run, and the plan says so itself; the split it rejects can be done safely in the other order",
+      "evidence": "The plan's risk: 'far larger than one producer run: about 45 files, a gate change and about 40 call-site edits'. Decision 9 rejects a split because a writer without moved readers hides records. That holds only if the writer moves first. Readers that read the worktree combined with records/ at HEAD, with nothing writing the branch yet, hide nothing (design §14 already lets readers move before the worktree exists). Fix: Split inside job 7. Part 1: the reader seam (combined read of worktree and HEAD, worktree refresh, the catch-up copy) plus the criterion-4 tests. Part 2: the writer move, gate and landing changes, and criteria 1-3 and 5. Give evidence that each part fits one producer run.",
+      "location": "Decision 9 and Risks (size)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The gate now depends on the local athena/records tip, but the pr-head CI job never fetches that branch",
+      "evidence": "ci.yml:688-719 (`pr-head`) checks out the pull request head with no fetch of athena/records, unlike the history job (ci.yml:548). With pr_check reading the job's verification from the records tip, every post-switch landing fails `check --pr-head`. The job is continue-on-error today, but the design makes it required at job 7, and workflows are out of scope (criterion 7). The same applies to hooks in a fresh clone. Fix: Name this dependent. Have pr_check report 'records branch not present' rather than a governed-change refusal, and record a follow-up proposal for the workflow fetch, with its reason.",
+      "location": "Decision 7; Dependents entry for gate rules; .github/workflows/ci.yml:688-719",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Write closures now receive the records-branch tip instead of the work-branch head",
+      "evidence": "commits.rs:262-265 passes the work-branch `head` to `files(&head)`. Callers such as the score in close.rs:132-144 read state at that commit. The records-branch tree holds records but not athena.toml or code, so any closure that reads config or code at `head` would read nothing. Fix: Audit every commit_records_with/commit_records_in closure. Pass both the work-branch head and the records tip, or give the closure a records view and keep config reads on the work head.",
+      "location": "Decision 4 (`append_computed` compute(tip)); callers of commit_records_with",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Matching a landing to a verification by fingerprint does not require a passing, unique verification",
+      "evidence": "'A code-only commit is a job landing when the records tip holds a verification whose `verified_fingerprint` equals the commit's governed fingerprint.' A failed verification, or two jobs verified on the same tree, would also match. Fix: Require a passing verification with a later landed or pending outcome. Refuse when more than one job matches, and add that case to the gate unit tests.",
+      "location": "Decision 7 (job landing by fingerprint match)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "The plan reads the request correctly. The files it names exist: commits.rs:75-81, :255-276; land.rs:454, :500; records_branch.rs. Moving the writer seam (`commit_records_in`) to `athena/records` is the right root-cause fix. But the plan rests on the reading's belief that `records/` on main has been frozen since C0. That belief is false. trailer_stop.rs:87-168 shows that records written after C0 (readings, records-only commits) are squash-merged onto main today. The C0 import (records_import.rs:115-140) copies only C0 and refuses a second run. Switching every reader to the worktree would therefore hide about two months of job records from status, the queue, retry carry and audit. That is a blocker. The landing, history and attribution part also has gaps. There is no commit-shape table. The criterion-1 fixture contradicts itself: it expects records-only commits that the new writer can no longer produce, and it leaves out the mixed history real main holds (commits with records after C0, then code-only ones). The dependents list omits `published_heads` (land.rs:647-712) and the gate's `landing_tests.rs`, both of which call `classify_pre_merge`. The staged-intervention pairing is a heuristic where the design already reserves a `declared-interventions/` record. The plan itself admits the work exceeds one producer run. Moving the readers first, with a combined read of the worktree and `records/` at HEAD, would hide nothing and also covers the blocker. The verdict is revise. Athena's two scope findings on `invariant.rs` and `jobs.rs` are not repeated."
+}
