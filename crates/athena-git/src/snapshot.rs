@@ -7,7 +7,7 @@
 
 use crate::attrs::{PathClass, classify};
 use crate::index::{IndexEdit, TempIndex};
-use crate::{DiffEntry, Git, Result, parse_raw_diff};
+use crate::{DiffEntry, Git, HistoryCommit, Result, parse_raw_diff};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -284,12 +284,19 @@ pub fn materialize(
     Ok(visible)
 }
 
-/// The text of the history file: one block per commit, `<short hash> <date> <subject>` then one indented line
-/// per changed path. Paths hidden from agents (`records/`, `athena-exclude`) are dropped, with `rules_commit`'s
-/// rules; a commit left with no visible path is omitted, and one that changed no path at all is listed as
-/// `(no paths)`. The limit counts commits after that omission.
-fn history_text(user: &Git, source_commit: &str, rules_commit: &str) -> Result<String> {
-    let commits = user.log_history(source_commit, HISTORY_SCAN_LIMIT)?;
+/// The newest `limit` commits of `source_commit`'s first-parent chain that show a path visible to agents,
+/// newest first, each with only its visible paths. Paths hidden from agents (`records/`, `athena-exclude`) are
+/// dropped, with `rules_commit`'s rules; a commit left with no visible path is omitted, and one that changed
+/// no path at all is kept with no paths. At most `scan` commits are read before the omission, and `limit`
+/// counts commits after it.
+pub fn visible_history(
+    user: &Git,
+    source_commit: &str,
+    rules_commit: &str,
+    scan: usize,
+    limit: usize,
+) -> Result<Vec<HistoryCommit>> {
+    let commits = user.log_history(source_commit, scan)?;
     let mut all: Vec<String> = commits.iter().flat_map(|c| c.paths.clone()).collect();
     all.sort();
     all.dedup();
@@ -301,29 +308,46 @@ fn history_text(user: &Git, source_commit: &str, rules_commit: &str) -> Result<S
             .unwrap_or(PathClass::Governed)
             .visible_to_agents()
     };
+    let mut listed = Vec::new();
+    for mut c in commits {
+        let paths: Vec<String> = c.paths.iter().filter(|p| visible(p)).cloned().collect();
+        if paths.is_empty() && !c.paths.is_empty() {
+            continue;
+        }
+        if listed.len() == limit {
+            break;
+        }
+        c.paths = paths;
+        listed.push(c);
+    }
+    Ok(listed)
+}
+
+/// The text of the history file: one block per commit, `<short hash> <date> <subject>` then one indented line
+/// per changed path, from [`visible_history`]. A commit that changed no path at all is listed as
+/// `(no paths)`.
+fn history_text(user: &Git, source_commit: &str, rules_commit: &str) -> Result<String> {
+    let commits = visible_history(
+        user,
+        source_commit,
+        rules_commit,
+        HISTORY_SCAN_LIMIT,
+        HISTORY_LIMIT,
+    )?;
     let mut out = format!(
         "# Last {HISTORY_LIMIT} commits (newest first): short hash, date, subject, changed paths.\n\
          # Paths hidden from agents are left out; a commit that changed only such paths is not listed.\n\n"
     );
-    let mut listed = 0;
     for c in &commits {
-        let paths: Vec<&String> = c.paths.iter().filter(|p| visible(p)).collect();
-        if paths.is_empty() && !c.paths.is_empty() {
-            continue;
-        }
-        if listed == HISTORY_LIMIT {
-            break;
-        }
-        listed += 1;
         out.push_str(&format!("{} {} {}\n", c.hash, c.date, c.subject));
-        if paths.is_empty() {
+        if c.paths.is_empty() {
             out.push_str("    (no paths)\n");
         }
-        for p in paths {
+        for p in &c.paths {
             out.push_str(&format!("    {p}\n"));
         }
     }
-    if listed == 0 {
+    if commits.is_empty() {
         out.push_str("(no commits)\n");
     }
     Ok(out)
@@ -902,6 +926,38 @@ mod tests {
         assert_eq!(entries.len(), HISTORY_LIMIT);
         assert!(entries[0].ends_with("change 204"), "{}", entries[0]);
         assert!(!text.contains("records"));
+    }
+
+    #[test]
+    fn visible_history_drops_hidden_paths_and_carries_committer_time() {
+        let (dir, git, _) = user_repo();
+        write_files(dir.path(), &[("records/jobs/z.json", "{}")]);
+        commit_all(&git, "records only");
+        write_files(
+            dir.path(),
+            &[("src/lib.rs", "// lib\n"), ("private/p.md", "p")],
+        );
+        let head = commit_all(&git, "mixed");
+        let commits = visible_history(&git, &head, &head, 100, 100).unwrap();
+        let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects, ["mixed", "exec bit and symlink", "init"]);
+        assert_eq!(commits[0].paths, ["src/lib.rs"]);
+        for c in &commits {
+            assert!(c.committed_at.contains('T'), "{}", c.committed_at);
+            assert_eq!(c.date.len(), 10);
+            assert!(
+                c.paths.iter().all(|p| !p.starts_with("records")
+                    && !p.starts_with("private")
+                    && p != "FRONT.md"),
+                "{:?}",
+                c.paths
+            );
+        }
+        // The limit counts commits after the omission.
+        assert_eq!(
+            visible_history(&git, &head, &head, 100, 1).unwrap().len(),
+            1
+        );
     }
 
     #[test]

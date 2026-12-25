@@ -1,0 +1,83 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-074302-h6at",
+  "round": 5,
+  "at": "2026-12-24T13:24:16.076544732Z",
+  "invocation_seq": 13,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/invariant.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/invariant.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-data/src/records.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-data/src/records.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/pin.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/pin.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/run/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/run/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-core/src/gh/tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-core/src/gh/tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "The D3 source-scan guard cuts each file at its first `#[cfg(test)]`, so it skips production `Records::load(` sites in run/mod.rs and in all of code_health.rs",
+      "evidence": "run/mod.rs has `#[cfg(test)] pub(crate) mod check_seam` at :1772, but the plan's RENAME list includes the production sites run/mod.rs:2526 and :2598, which come after it. code_health.rs contains the text `#[cfg(test)]` in its module doc comment at line 5, so a text cut drops the whole file, including the listed sites :1009 and :1032. status.rs (first cut at :1625, more code after it) and store.rs (:648, :660) have the same shape. The guard therefore passes when exactly these sites are missed. This guard was the answer to round-4 finding 5. Fix: Exclude only the line ranges of top-level `#[cfg(test)]` modules, using the parser that already exists for this (code_health.rs:164, the top-level `#[cfg(test)]` modules as 1-based line ranges), not a cut at the first occurrence. Add a self-test: an unlisted `Records::load(` placed after a `#[cfg(test)] mod x {}` and before production code must fail the scan.",
+      "location": "D3 'Guard: a store.rs test ... cuts each file at its first #[cfg(test)]'; crates/athena-core/src/run/mod.rs:1772, :2526, :2598; crates/athena-core/src/code_health.rs:5, :1009, :1032",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The tree key in `staged_tree` and the job-landing fingerprint key are stable across a rebuild replay only when the merged main holds exactly the work branch's content, but the plan states row (o) unconditionally",
+      "evidence": "`resync_tip_keeping` replays each commit of `landed..head` onto the merged tip (`git.replay(&tip, &from, &prev)`, land.rs:359-360). X' therefore has the tip's tree plus X's diff. `fingerprint` is the SHA-256 of all governed entries of the tree (attrs.rs:137). In the usual stacked case the merged tip equals the work branch up to X, so the keys match. If main carries any content the work branch lacked, though, X' has a new tree and a new fingerprint. The staged intervention and the code-only landing would then be refused as GovernedChange, whereas today's records-bearing commits are classified from their diff and are immune (invariant.rs:327-340). Fix: Bind the staged intervention to a key that survives a replay. For example, store the `git patch-id --stable` of the commit's governed diff (or a fingerprint of the governed diff against its parent) and match on that. State the assumption behind row (o) for job landings. Add a fixture row in which main gains an outside governed commit before the replay, and show the outcome the plan intends.",
+      "location": "D7 (staged hand-commit rule, governed fingerprint match); D10 row (o); crates/athena-core/src/land.rs:322-360; crates/athena-git/src/attrs.rs:135-139",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The gate resolves retry references over its fingerprint index, while core resolves them over all records, so the two can disagree on prefixes",
+      "evidence": "`retried_job` calls `records.resolve(reference)` over all records. The gate's index holds only verified jobs from three months of records. A prefix that is ambiguous over all records can be unique in the index, and the reverse, so `retry_target` and `retried_job` can name different jobs. A retry that is still running (no verification yet) is not in the index at all. The planned agreement test compares only the parse form (`retry_reference`), not the resolution. Fix: Resolve over every job id on the tip (one `ls-tree` of `records/jobs/` per tip, cached together with the index), and extend the reading.rs agreement test to compare resolved job ids, including a prefix that is ambiguous across the full set.",
+      "location": "D7 SUPERSEDED rule ('resolved by exact id or unique prefix over the index'); crates/athena-core/src/reading/retry.rs:201-204",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "An interrupt after `advance` followed by `athena retry` leaves an unattributable code commit on the work branch, and no code path recovers it",
+      "evidence": "`retry_request` allows a retry of a dispatched job (reading.rs:1514). Once B exists, A is superseded, so its advanced code commit matches no eligible job. Every later landing PR whose range contains that commit is then refused as GovernedChange until someone repairs it by hand, which is the kind of hand intervention this job exists to remove. The plan's only mitigation is the advice to run `go A` before `retry`. Fix: In records mode, have `retry_request` refuse to retry a dispatched job with a passing verification when `landed_commit_by_content` finds its commit, and name `athena go <job>` as the step to run. Add that shape to the criterion-3 (vi) tests.",
+      "location": "D8 INTERRUPT exits; Risks ('A job that is interrupted after advance and then retried before go A ...'); crates/athena-core/src/reading.rs:1514-1528",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Round-3 finding 4 (size against the $10 producer cap) is still only partly answered, and this revision makes the work larger",
+      "evidence": "The plan says it 'cannot show by a past landing that it fits' and adds athena-data records.rs, a gate-side retry parser and its agreement test. The fallback of Part 1 (steps 2-7) and Part 2 is stated, and round 4 did not re-raise this. Fix: Order the steps so that Part 1 forms a complete, verifiable change (criterion 4 alone), and state in the decisions entry what is queued if the run stops on the cap.",
+      "location": "D12; Risk 1",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 5. The reading is sound and the plan resolves the round-4 majors. (1) The hand-commit rule no longer reads the commit message. It matches `change.tree` against a new optional `Intervention.staged_tree`, requires `with_staged_changes`, and refuses a tree that a landing record already names. (2) Newest-wins is gone. Superseded jobs are excluded using the retry relation the repository already records; I read `retries_by_job` and `retry_reference` at reading/retry.rs:246-268 and :564-584, and the plan's description of the unrun states and the parse form matches them. Two unrelated eligible jobs are refused. (3) run/pin.rs:179 is renamed, and every non-test load site is classified by file:line. The round-4 minors are also answered: `RecordSet::current` is added, and the landed-commit lookup walks from the merge-base instead of a fixed 50-commit window. Earlier blockers and majors stay resolved: the job's code base comes from `commit_records_based`, the lock rule uses a `&Lock` witness, `landed_commit_by_content` serves `land`, the commit-shape table and the two-phase realistic-branch fixture are present, and the `job_problem` split reuses every existing proof. I found no new blocker or major. I am raising four minor defects on changed parts. (a) The source-scan guard cuts each file at its first `#[cfg(test)]`. That skips the very sites it should catch: run/mod.rs:2526 and :2598 sit after a test-seam module at :1772, and code_health.rs has `#[cfg(test)]` in a doc comment at line 5. (b) The `staged_tree` key, and the claim that a replayed commit X' keeps its tree, hold only when the merged main equals the work branch's content up to that commit. `resync_tip_keeping` replays X onto the merged tip (land.rs:322-360). The governed fingerprint is a hash of the whole tree (attrs.rs:135-139). So outside content on main breaks both keys, where today's records-bearing commits are immune. (c) The gate resolves retry prefixes only over its fingerprint index, while core resolves over all records, so the two can disagree. (d) The interrupt-after-advance-then-retry risk leaves an unattributable commit on the work branch with no recovery path in code. Athena's five out-of-list minors are answered by D1's recorded reasons. The plan still cannot show that it fits under the $10 producer cap, but it keeps a stated Part 1 / Part 2 fallback, and round 4 did not re-raise this."
+}

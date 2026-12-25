@@ -2,8 +2,8 @@
 
 use super::plan::{findings_list, plan_body};
 use super::{
-    AcceptedReading, CheckView, history_section, list, quote, reading_sections, soundness_section,
-    system_facts_section,
+    AcceptedReading, CheckView, history_section, list, planning_evidence_section, quote,
+    reading_sections, soundness_section, system_facts_section,
 };
 use athena_data::JobId;
 use athena_data::records::{
@@ -180,6 +180,18 @@ If it does not hold, give the verdict revise and name what fails.";
 /// verifier's commands and the state of the deliverables; a revision also quotes the previous plan and every
 /// finding on it.
 pub fn planner_brief(inputs: &PlannerInputs) -> String {
+    planner_brief_with_evidence(inputs, None)
+}
+
+/// What the planner does with the evidence snapshot.
+const PLANNER_EVIDENCE_USE: &str = "Before you plan, read the real cases the request is about from it: the records of the jobs the request or the reading cites, their introspections, verdicts and landings, and history.json. Plan from those cases, and where a case cannot be found there, say so in the plan.";
+
+/// What the critic does with the evidence snapshot.
+const CRITIC_EVIDENCE_USE: &str = "Before you review, check the plan's claims about real cases against it: open the records the plan cites, and look for the real cases the request is about that the plan does not cover. A claim about a real case that you cannot check there is a finding.";
+
+/// The planner's brief with the path of the job's evidence snapshot, when it has one. Without a path the text
+/// is exactly [`planner_brief`]'s.
+pub fn planner_brief_with_evidence(inputs: &PlannerInputs, evidence: Option<&str>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -189,6 +201,7 @@ pub fn planner_brief(inputs: &PlannerInputs) -> String {
     let _ = writeln!(out, "## Request (verbatim)\n\n{}\n", quote(&inputs.request));
     reading_sections(&mut out, &inputs.reading);
     system_facts_section(&mut out);
+    planning_evidence_section(&mut out, evidence, PLANNER_EVIDENCE_USE);
     history_section(&mut out);
     let _ = writeln!(out, "## Checks Athena will run on the result\n");
     for check in &inputs.checks {
@@ -559,6 +572,12 @@ fn earlier_rounds_section(out: &mut String, inputs: &CriticInputs) {
 
 /// The critic's brief: the request, the reading, the plan with every demonstration, and Athena's own findings.
 pub fn critic_brief(inputs: &CriticInputs) -> String {
+    critic_brief_with_evidence(inputs, None)
+}
+
+/// The critic's brief with the path of the job's evidence snapshot, when it has one. Without a path the text
+/// is exactly [`critic_brief`]'s.
+pub fn critic_brief_with_evidence(inputs: &CriticInputs, evidence: Option<&str>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -568,6 +587,7 @@ pub fn critic_brief(inputs: &CriticInputs) -> String {
     let _ = writeln!(out, "## Request (verbatim)\n\n{}\n", quote(&inputs.request));
     reading_sections(&mut out, &inputs.reading);
     system_facts_section(&mut out);
+    planning_evidence_section(&mut out, evidence, CRITIC_EVIDENCE_USE);
     history_section(&mut out);
     earlier_rounds_section(&mut out, inputs);
     let _ = writeln!(out, "## Plan under review (round {})\n", inputs.plan.round);

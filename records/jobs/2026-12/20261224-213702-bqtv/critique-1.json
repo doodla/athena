@@ -1,0 +1,41 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261224-213702-bqtv",
+  "round": 1,
+  "at": "2026-12-25T03:37:07.170314473Z",
+  "invocation_seq": 3,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "The reason given for excluding the baseline cites code that does not run it. The baseline does build into target/verify, with no slot link.",
+      "evidence": "The plan says the baseline and the base re-run 'both go through `SnapExec` with a slot link and a clean (run/mod.rs:2311, checks.rs:1431)'. But run/mod.rs:2311 is the candidate's own checks. `baseline_checks` (checks.rs:1315-1338) builds a `Side::Verify` environment and calls `crate::checks::baseline_runs` with a plain `CheckContext`: no SnapExec, no link, no clean. docs/design/agent-and-build-slots.md:552 says 'the baseline checks, the demonstrations and the verifier's `cargo` all leave a real `target/verify`', and tests.rs:13007-13008 relies on that. The conclusion still holds, for a different reason. The baseline runs before the producer (producer.rs:108), so the verifier snapshot's files are newer than its output and cargo recompiles them. Also, when checks run locally, the first `BuildLink::create` (env.rs:157-163) removes whatever is at that path. Fix: Correct the reason in the plan and in the D229 Alternatives text: the baseline builds into target/verify without a link, but before the verifier snapshot exists, so its output is never newer than the candidate's sources. Do not claim it goes through SnapExec.",
+      "location": "Plan, 'Out of scope for the fix' (baseline checks); crates/athena-core/src/run/checks.rs:1300-1338",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "`cargo clean -p` without a profile flag cleans only the dev profile's directory, so a demonstration run with `--release` or `--profile` would leave stale output behind.",
+      "evidence": "slots.rs:412-419 runs `cargo clean --offline --target-dir <t> -p <member>...` with no `--release` or `--profile`. As far as I know (not run here), cargo then cleans only the requested profile's directory, `debug/`. `demonstration_groups` (verify.rs:1070-1095) does not reject flags such as `--release`. A plan whose demonstration is `cargo test --release ...` would leave reverted units in `target/verify/release`. That is the build a verifier falls back to when debug looks broken, as in job ev3j. Fix: Have the producer check cargo's behaviour here. If it holds, also clean each profile directory that exists under the target (for example, a second `cargo clean --release -p ...` when `release/` exists). Or state the limitation in the doc comment.",
+      "location": "Plan Decision 1 / Step 2 (`clean_demonstration_build` via `clean_workspace_output`)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Path dependencies in the repository that are not workspace members are not cleaned.",
+      "evidence": "`clean_workspace_output` lists packages with `cargo metadata --no-deps`, which returns workspace members only. A crate in the repository used as a path dependency but not listed in `members` (or reached through `[patch]`) is not cleaned. The revert can change its source, and its reverted output would be reused just as athena-data's was. I did not check whether Athena's own workspace has such a crate. Fix: Either state in the doc comment that only workspace members are cleaned, or (for the slots too) take the packages from `cargo metadata` without `--no-deps`, keep those with `source == null`, and clean them all.",
+      "location": "Plan Risks ('Workspace members ... `cargo clean -p <name>`'); slots.rs:381-408",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Clearing the environment may drop toolchain variables that cargo needs on the test host.",
+      "evidence": "The existing real-cargo test (tests.rs:8653-8660) keeps the inherited environment and only sets `CARGO_TARGET_DIR` and removes the rustc-wrapper variables. With `env_clear`, the variables rustup needs (for example `RUSTUP_HOME` and `CARGO_HOME`) are present only if `athena_agent::env::build` passes them through. Fix: Follow the existing pattern: inherit the environment, set `CARGO_TARGET_DIR` from `spec.env`, and remove the wrapper variables. Or confirm that `spec.env` carries `PATH` and the rustup variables.",
+      "location": "Plan Demonstration for criterion 1, step 4 (fake verifier runs `cargo build` with `.env_clear().envs(&spec.env)`)",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I read the code at the plan's cited lines and the two jobs' records in the evidence snapshot; I ran nothing. The plan holds up. The fault starts where the plan says. `demonstration_runs` (checks.rs:983-1088) builds the reverted copy with a `Side::Verify` environment, so `CARGO_TARGET_DIR` is `<job>/target/verify`. It calls `run_check` directly, with no slot link and no clean. The verifier snapshot is made earlier, at run/mod.rs:2254, so its files are older than that build's output. The records match this cause, and both jobs' checks were reused from CI. In records/jobs/2026-12/20261222-074302-h6at/verification.json:256-257 the verifier says cargo treated the athena-data unit from the fails-without build as fresh. In records/jobs/2026-12/20261221-171507-ev3j/verification.json:244-245 it found a stale athena-git library and worked around it with `--release`. R14 (docs/design/reviews/athena-v0-review-2.md:145) recorded the same behaviour earlier. The fix reuses the existing `clean_workspace_output` (slots.rs:377) and the warn-then-delete fallback of `clean_slot_target` (checks.rs:322-336). It keeps third-party output, adds no setting, check or record, and stays inside the deliverables. The seams it names exist: `demo_seam` (checks.rs:654), `athena_with` with a fake `Script`, and the test capability's `CARGO_TARGET_DIR = {job_dir}/target/{side}` (tests.rs:167-173), so the first test really builds into `target/verify`. Its check that no `alpha-*` output remains fails without the fix, whatever cargo does. The criterion-2 test sets the candidate's mtime itself, so it does not depend on timing. The dependents list is complete: `verification.rs:166` is the only caller of `demonstration_records`, and the existing demonstration tests have no `Cargo.toml`, so the new step does nothing there. My four findings are minor or nits. The most notable is that the plan's reason for leaving the baseline alone cites the wrong code, although its conclusion still holds."
+}

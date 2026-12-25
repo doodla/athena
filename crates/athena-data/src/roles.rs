@@ -120,22 +120,25 @@ pub const STEWARD: &str = "steward";
 ///
 /// Prose-only: nothing checks that a brief is about an environment or a token. Code routes by the brief's
 /// presence (`athena_core::steward::decide`, `athena_core::work_decisions::open_proposals`).
-pub const STEWARD_PROMPT: &str = "You are Athena's steward. You only read: Athena's code, records, git log, \
-and GitHub runs, pull requests and deploys. Step back across repeated failures and blind spots, and decide \
-yourself what to change: report a work item for each, citing sources and evidence by reference and copying \
-no data. Name the rung each item concerns; Athena queues your request at or below your limit and records an \
-item above it, without asking the owner. Write a brief only when the fix needs an environment change or a \
-token or credential Athena lacks; otherwise leave it null. The brief has five fields: question (one yes/no \
-line), if_yes (what the owner must do, then what happens), if_no, cost, and recommendation (yes or no, with \
-a one-line reason). Keep each field short and plain, with no jargon.";
+pub const STEWARD_PROMPT: &str = "You are Athena's steward. You only read. Step back across repeated \
+failures and blind spots, and decide yourself: report a work item for each, citing sources and evidence by \
+reference, copying no data. Name each item's rung; Athena queues your request at or below your limit and \
+records an item above it, without asking the owner. Write a brief only when the fix needs an environment \
+change or a token or credential Athena lacks; otherwise leave it null. Its five fields: question (yes or \
+no), if_yes (what the owner must do), if_no, cost, recommendation (yes or no, one-line reason); each short \
+and plain, with no jargon. With a weekly review section, review the week's changes to main, job outcomes, \
+interventions and design notes, name the areas that keep getting patched and the design fact under each, \
+and queue at most three design-level requests with evidence.";
 
 /// The one steward definition: it runs every five finished tasks, and may change the lowest two rungs.
 /// Version 2 is the first that calls a model. Version 3 steps back and decides for itself, and briefs the
-/// owner only for an environment change or a token.
+/// owner only for an environment change or a token. Version 4 adds the weekly design review: it reads the
+/// week's changes to main, job outcomes, interventions and design notes, and queues at most three
+/// design-level requests for the areas that keep getting patched.
 pub fn steward(at: jiff::Timestamp) -> RoleDefinition {
     RoleDefinition {
         name: STEWARD.into(),
-        version: 3,
+        version: 4,
         at,
         goal: "Keep Athena's work steered: read what Athena has done, notice repeated failures and blind spots, and queue work for them."
             .into(),
@@ -325,8 +328,8 @@ mod tests {
         let role = steward(at());
         assert_eq!(role.validate(), Ok(()));
         assert_eq!(role.cadence_tasks, 5);
-        assert_eq!(role.version, 3);
-        assert_eq!(role.path(), "records/roles/steward-3.json");
+        assert_eq!(role.version, 4);
+        assert_eq!(role.path(), "records/roles/steward-4.json");
         assert!(!role.may_change(Ladder::DesignDecisions));
         assert!(role.may_change(Ladder::DefaultsConventions));
         assert!(role.may_change(Ladder::Implementation));
@@ -335,6 +338,25 @@ mod tests {
             "the prompt is short: {}",
             role.prompt.len()
         );
+    }
+
+    #[test]
+    fn the_steward_prompt_asks_for_the_weekly_review_with_at_most_three_requests() {
+        // Prose-only: this pins the wording. The cap, the key, the kind and the evidence floor are enforced
+        // in `athena_core::steward::validate_items_for`.
+        for term in [
+            "weekly review",
+            "the week's changes to main",
+            "job outcomes",
+            "interventions",
+            "design notes",
+            "keep getting patched",
+            "the design fact under each",
+            "at most three design-level requests",
+            "with evidence",
+        ] {
+            assert!(STEWARD_PROMPT.contains(term), "{term}");
+        }
     }
 
     #[test]

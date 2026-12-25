@@ -1,0 +1,273 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261225-063132-tyn6",
+  "round": 1,
+  "at": "2026-12-25T06:37:47.017624584Z",
+  "invocation_seq": 2,
+  "approach": "Design the leftovers out instead of cleaning them. In `demonstration_runs` (crates/athena-core/src/run/checks.rs:983), after `athena_agent::env::build` for Side::Verify (checks.rs:1045), point every build-directory variable already in that env (`athena_agent::env::BUILD_DIR_VARS`: CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR) at `<job_dir>/target/revert` and re-run `athena_agent::env::check_build_dirs` (D46) on the result. The reverted copy then builds in a directory of its own inside the job's directory and never writes into `<job_dir>/target/verify`, which the verifier builds in. The fix does not rely on cargo's freshness judgment (source mtime against dep-info mtime), on a `cargo clean`, or on any inherited environment. `demonstration_records` (checks.rs:941) removes `target/revert` next to the scratch copy `revert` (before the run, to clear a crash leftover, and after it, on every path). Nothing is deleted from `target/verify`, so criterion 5 holds: whatever is there stays. The CI-only `base` result of job 20261224-213702-bqtv is not determined from the repository: that test is not in this base, and CI sets no wrapper or build variable I could find (ci.yml has only `CARGO_TARGET_DIR` for the xtask build step, line 100; xtask/src/main.rs:226-229 says CI sets no RUSTC_WRAPPER). The bqtv record shows the clean ran and left no `alpha-*` output, yet the build still printed `base`. So the new design does not rely on a clean at all. The new test observes the verifier's own build at verifier time. A fake verifier in the existing `Script` seam runs `cargo run --offline` in `spec.workdir` with `.env_clear().envs(&spec.env)`, the verifier's real snapshot and environment. It runs after the real `demonstration_runs` has built the reverted copy with real cargo, through the existing `demo_seam` mapper. The test needs no backdating and no outer-environment state. Docs: a doc comment on `demonstration_runs`, an appended D229, a CHANGELOG entry and one sentence in agent-and-build-slots.md say only what that test asserts. No change to slots.rs, env.rs, state.rs, mod.rs, verification.rs or decision-links.toml: they stay unchanged and are listed in the brief only as possible deliverables.",
+  "decisions": [
+    {
+      "choice": "The reverted build gets its own build directory `<job_dir>/target/revert`, removed after the run, and nothing is cleaned from `target/verify`.",
+      "reason": "A cause that cannot be seen cannot be cleaned away. The bqtv record (records/jobs/2026-12/20261224-213702-bqtv/verification.json, blocker finding) shows the clean ran and left no `alpha-*` output, yet CI's build printed `base`. If the reverted build never writes into the verifier's path, the verifier's build cannot see its output whatever the environment or timestamps are. It satisfies the allowance in criterion 5 (own directory inside the job directory) and criterion 4 (no `cargo clean`). It reuses `env::build`, `BUILD_DIR_VARS`, `check_build_dirs` and `remove_tree`. The only added code is an override loop and a remove call; there is no second build or clean mechanism. The cost is that the demonstration's cold build no longer warms `target/verify` for the verifier's first own build. In the bqtv record the fails-without-1 run compiled every dependency in 1m12s. The checks before it use slot directories and leave no warm `target/verify`, because the link is dropped at checks.rs:221-224. So the verifier's directory was cold before demonstrations existed. This is the cost of a cold start, not a forced rebuild of something warm.",
+      "rejected": [
+        {
+          "option": "Keep `cargo clean -p <members>` (`clean_workspace_output`) after the run, now with the job's verify env.",
+          "why": "It is the design that failed in CI for a cause nobody found. It would still depend on cargo's behavior being the same in every environment, and criterion 4's environment finding would only be moved."
+        },
+        {
+          "option": "Delete the whole `target/verify` after the reverted run.",
+          "why": "Forces a full rebuild on the normal path; out of scope and against criterion 5."
+        },
+        {
+          "option": "Touch the verifier snapshot's files so cargo sees them as newer than the reverted output.",
+          "why": "It still rests on cargo's mtime judgment and file-time granularity, the very thing that cannot be trusted. The verifier's snapshot is also locked against edits."
+        },
+        {
+          "option": "Add a `Side::Revert` variant so the `{side}` template gives `target/revert`.",
+          "why": "It would depend on the capability's template containing `{side}`; a fixed path would silently share `target/verify`. The explicit override plus `check_build_dirs` always lands inside the job directory and differs from the verifier's path."
+        },
+        {
+          "option": "Hard-link or copy third-party output from `target/verify` into the revert directory.",
+          "why": "Rustc rewrites hard-linked files in place, which would change the shared inode; a copy costs disk. Neither is cheap or small."
+        }
+      ]
+    },
+    {
+      "choice": "Test seam: the test drives `Athena::go` through `run_demonstration_job`-style set-up (tests.rs:11582) with a real small cargo workspace in the repository. The existing `demo_seam::install` mapper (checks.rs:654, installed at tests.rs:11611) maps the demonstration command to a shell script that writes a stand-in third-party marker and then runs `cargo build --offline`. A fake verifier in the `Script` closure (pattern at tests.rs:13170-13210) builds the candidate with `cargo run --offline` in `spec.workdir`, with `Command::env_clear().envs(&spec.env)`, and records what it sees.",
+      "reason": "The production path (`demonstration_records`, `demonstration_runs`, `revert_plan`, `env::build`, `run_check`) is what builds the reverted copy. The double only supplies the argv and the verifier's turn. The verifier's build is made at the real moment (job directory and `target/verify` still exist), in the verifier's real snapshot and its real environment, which `AgentInvocation.workdir/env` (athena-agent/src/lib.rs:57-81) carry. The test must not look at the job directory after `finished_job`: `clean_job` removes the whole job directory (state.rs:505) and `remove_target` the target directory (state.rs:359), so a later check could pass vacuously. Because `run_check` does `env_clear().envs(ctx.env)` (crates/athena-core/src/checks.rs:626), both the reverted build and the verifier's build get explicit environments, not the outer `cargo test` one (criterion 3).",
+      "rejected": [
+        {
+          "option": "Build the candidate in the test body after `finished_job`.",
+          "why": "The job directory is cleaned on close, so the observation could be vacuous, and the verifier's real environment is not at hand."
+        },
+        {
+          "option": "Call `demonstration_runs` directly with a hand-built context.",
+          "why": "RunContext and the verifier snapshot are heavy to build by hand; `go` with the existing fixtures is the real path and is how every `demonstration` test works (tests.rs:11641)."
+        },
+        {
+          "option": "Backdate the candidate's source to force cargo's reuse.",
+          "why": "Not needed: the verifier snapshot is made before the reverted build (checks.rs:1019 and mod.rs:2254 order), so its sources are already older than the reverted output. It would also hide the very environment effects the criterion asks the test to rule out."
+        }
+      ]
+    },
+    {
+      "choice": "The cause of the CI-only `base` result is recorded as not determined, with what was ruled out (no wrapper in CI per ci.yml and xtask/src/main.rs:226-229) and the reason the new design does not depend on it.",
+      "reason": "Criterion 9 and the evidence default: a claim in docs must be one a test asserts. The earlier test is not in this base, so its cause cannot be reproduced from the repository; saying so is the honest record. The new test makes the property itself observable at verifier time.",
+      "rejected": [
+        {
+          "option": "Name a likely cause (environment variable, file-time granularity) in D229 as the finding.",
+          "why": "Unmeasured; the earlier decision claimed a result CI contradicted."
+        }
+      ]
+    },
+    {
+      "choice": "Exits of the changed flow, `demonstration_records` and `demonstration_runs`. (1) No plan, nested run, no groups, or no seam in a test build: returns at checks.rs:949-955 before anything is made; nothing is left, and the verifier's brief gets no demonstration records. (2) Success: records returned; `revert` and `target/revert` are removed in `demonstration_records` after `demonstration_runs` returns; the verification record and the verifier's brief read the records (verification.rs:166). (3) `Err` from the scratch copy, the revert write, `env::build` or the new `check_build_dirs` call: `demonstration_not_run` records are returned at checks.rs:966-979 and both directories are removed, so no job fails. (4) `run_check` returns `Err` (for example the kill switch): the same arm; the removal still runs. (5) The process is killed mid-run: `target/revert` remains in the job's `target/`, which `remove_target` (state.rs:359), the idle-target sweep (disk.rs:199-213) and `clean_job` remove; the next `demonstration_records` also removes it first. (6) Hold or interrupt: the stage has no hold exit; a resumed job re-runs the verification stage and so the same code. (7) `remove_tree` of `target/revert` failing is ignored with `let _`, as for `revert` today, because nothing reads that path.",
+      "reason": "A core flow changed; each exit is listed with its handler and what reads the state next.",
+      "rejected": []
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/run/checks.rs",
+      "action": "modify",
+      "purpose": "In `demonstration_runs`, redirect the build-directory variables of the Side::Verify env to `<job_dir>/target/revert` and re-check them with `check_build_dirs`; in `demonstration_records`, remove `target/revert` before and after the run next to `revert`. Doc comment on `demonstration_runs` explains why the reverted build must not share fresh output with the verifier's build.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-core/src/run/tests.rs",
+      "action": "modify",
+      "purpose": "A repository helper holding a small cargo workspace, the new test `the_verifier_builds_the_candidate_after_a_fails_without_run_built_the_reverted_copy` (verifier-time build with `env_clear().envs(&spec.env)`, marker and `alpha*` assertions, path assertion) and its environment comment.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "One entry under Unreleased for this change, stating only what the test asserts.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D229 after D228: where the reverted build runs, the Provenance bullet naming jobs 20261224-213702-bqtv, 20261222-074302-h6at and 20261221-171507-ev3j, and the cause of the CI `base` result labelled not determined, with why the design does not depend on it. No existing entry is edited.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/agent-and-build-slots.md",
+      "action": "modify",
+      "purpose": "One sentence (near line 413) saying the fails-without reruns build in `<job_dir>/target/revert`, removed after the run, and never in the verifier's build path.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read demonstration_records and demonstration_runs (checks.rs:941-1088), the demo_seam (checks.rs:649-700) and run_demonstration_job (tests.rs:11582-11632). Copy the verifier-closure pattern from tests.rs:13170-13210.",
+    "In checks.rs `demonstration_runs`, after `env::build` (line 1045) make `env` mutable. For each key in `athena_agent::env::BUILD_DIR_VARS` that `env` holds, set it to `job_dir.join(\"target\").join(\"revert\")` as a string, then call `athena_agent::env::check_build_dirs(&env, job_dir).map_err(anyhow::Error::msg)?`. Do not add a variable the env did not have. Do not change the verifier's own env at mod.rs:2255.",
+    "In `demonstration_records`, before `demonstration_runs` and after it (on every path), `let _ = crate::pin::remove_tree(&job_dir.join(\"target\").join(\"revert\"))`, next to the existing removal of `dir`. Write the doc comment on `demonstration_runs`: cargo calls a build fresh by file times and fingerprints; the verifier's snapshot is made before the reverted run, so its sources are older than the reverted output; two builds that share a directory can therefore reuse the reverted output; the reverted run builds in its own directory so the verifier's build can never see it, in any environment.",
+    "In tests.rs add a helper that makes the test repository hold a cargo workspace (`Cargo.toml`, `alpha/Cargo.toml`, `alpha/src/main.rs` printing `base`) with the same git set-up as `repo_with_planning`. Add the test: the producer edit (the `also_edit` path of `run_demonstration_job`, or an equivalent) makes `alpha/src/main.rs` print `candidate`. The mapper returns a `sh -c` script that writes the marker `libserde-0123abcd.rlib` under `$ATHENA_STATE_DIR/../target/verify/debug/deps/`, writes `$CARGO_TARGET_DIR` to a file, and runs `cargo build --offline`. A Role::Verifier script closure first checks `spec.workdir/alpha/src/main.rs` holds `candidate`, then runs `cargo run --offline -q` with `Command::env_clear().envs(&spec.env)` in `spec.workdir` and stores stdout, the `alpha*` entries and the marker's presence in an `Arc<Mutex<_>>`. Assert after `finished_job`: the job landed, the marker was there, no `alpha*` entry was there, the demonstration's `CARGO_TARGET_DIR` ended in `target/revert` and the verifier's in `target/verify`, and the build printed `candidate`. Put the comment on inherited settings at the test.",
+    "Show the test fails without the fix: temporarily remove the override in checks.rs, run the test, see it fail, restore. Run `cargo test -p athena-core the_verifier_builds_the_candidate_after_a_fails_without_run`, `cargo test -p athena-core demonstration`, then `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.",
+    "Append D229 to docs/decisions.md after D228 (copy the heading and bullet shape of D228): decision, why, the not-determined cause with what was ruled out, the cost to the verifier's first build, a Provenance bullet naming jobs 20261224-213702-bqtv, 20261222-074302-h6at and 20261221-171507-ev3j. No `Amends`/`Supersedes` phrase. Add the CHANGELOG entry under Unreleased and the one sentence in docs/design/agent-and-build-slots.md near line 413, all saying only what the test asserts.",
+    "Check `git diff --stat` lists only the five files above and that no existing line of docs/decisions.md changed."
+  ],
+  "risks": [
+    {
+      "risk": "The CI-only `base` result of bqtv had an unknown cause and could recur in the new test through the same unknown.",
+      "mitigation": "The new test observes the verifier's own build with an empty environment plus `spec.env`, so no outer variable can reach it. It also asserts directly that the verifier path holds no reverted output, so it does not rest on cargo's reuse behavior. If CI still prints `base` with an empty `target/verify`, the cause lies in the test's own set-up (for example which source tree the verifier snapshot holds), not in leftovers. The producer should therefore assert the candidate file's text in `spec.workdir` first, so a failure names its own cause. The cause remains undetermined and is documented as such."
+    },
+    {
+      "risk": "The verifier's own first cargo build in `target/verify` is now cold; before, the demonstration warmed it (about 1m12s for the whole workspace in the bqtv fails-without-1 run, measured there).",
+      "mitigation": "This is the documented cost and is stated in D229. It was cold before demonstrations existed, since checks use slot directories (checks.rs:221-224). Criterion 5 explicitly allows an own directory. The reverted build's cost is unchanged, because it was cold in `target/verify` as well."
+    },
+    {
+      "risk": "A real cargo workspace in the job repository could interact with checks, slot cleaning or toolconfig handling in the test set-up and make the job not land.",
+      "mitigation": "The producer runs the new test and the `demonstration` tests locally. Slot cleaning after each check (checks.rs:221-224) runs real `cargo metadata` and `cargo clean` in a snapshot with a Cargo.toml; a failure there is a warning line and a slot reset, never a job failure (checks.rs:322-336). If the toolconfig step (toolconfig tests mention workspace lints) rewrites the small manifest, the producer adapts the manifest."
+    },
+    {
+      "risk": "Without the fix, cargo may not reuse the output in every environment, so the print assertion alone might not discriminate.",
+      "mitigation": "If the verifier build does not print `base` without the fix, the direct assertion on `alpha*` entries still fails the test, and the producer must show that failure by temporarily removing the override."
+    },
+    {
+      "risk": "The decision gate refuses a new entry with an `Amends` or `Supersedes` phrase and no link.",
+      "mitigation": "D229 is written without those phrases; if it needs one, add the `[[link]]` to docs/decision-links.toml."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "demonstration_records / demonstration_runs behavior (where the reverted build runs, what is removed)",
+      "dependent": "crates/athena-core/src/run/verification.rs:166 `verification_stage`, the only caller of `demonstration_records` (via run/mod.rs:2468 `check_and_verify`); it passes the returned views and stored `CheckRun`s to the verifier's brief and the verification record",
+      "kind": "code",
+      "test": "cargo test -p athena-core demonstration (15 tests with the name, tests.rs:11641 onward) and the new verifier-run test",
+      "reason": "The return type and values are unchanged; only the directory the real cargo writes to differs. The records still come from `demonstration_view` and `revert_record` (verify.rs:1323, and `revert_record`), which read exit code and output, not the build path."
+    },
+    {
+      "name": "CARGO_TARGET_DIR template",
+      "dependent": "athena.toml:90 and :121 `CARGO_TARGET_DIR = \"{job_dir}/target/{side}\"`, read by `env::build` (crates/athena-agent/src/env.rs:101-110) for every agent and check",
+      "kind": "host_setting",
+      "test": "The new test asserts the verifier's `spec.env[\"CARGO_TARGET_DIR\"]` still ends in `target/verify`; athena-agent env tests around env.rs:385 and :485 stay unchanged.",
+      "reason": "Not changed. The override edits only the map `demonstration_runs` got back for its own runs; the verifier's env (mod.rs:2255-2266) and the verifier agent's env are built separately and keep `target/verify`."
+    },
+    {
+      "name": "D46 build-directory rule",
+      "dependent": "crates/athena-agent/src/env.rs `check_build_dirs` (D46: a build directory must lie inside the job directory)",
+      "kind": "rule",
+      "test": "The new test's path assertion; env.rs tests for `check_build_dirs` are unchanged.",
+      "reason": "The new path `<job_dir>/target/revert` is inside the job directory; the override calls `check_build_dirs` on the new env, so a path outside is refused and the demonstration becomes a `not run` record."
+    },
+    {
+      "name": "The job's target/ directory now may hold `revert` for the length of the demonstration run",
+      "dependent": "crates/athena-core/src/state.rs:359 `remove_target`, disk.rs:199-213 `sweep_idle_targets`, disk.rs:245-258 `reclaim_interrupted_targets` and `StateDir::clean_job` (state.rs:505), which remove or count the job's `target/` whole",
+      "kind": "code",
+      "test": "Existing tests at tests.rs:8248-8279 and 13557 (target absent after the sweep or the close) stay as they are.",
+      "reason": "They treat `target/` as one tree and name no subdirectory except `produce` (state.rs:372); `target/revert` is removed by them or by `demonstration_records` itself. Nothing reads it afterwards."
+    },
+    {
+      "name": "clean_workspace_output (slots.rs:377)",
+      "dependent": "crates/athena-core/src/run/checks.rs:221-224 and :319-336 `SnapExec::exec` / `clean_slot_target`, and run/mod.rs:2673 `loop_replay`, which call `crate::slots::clean_workspace_output` (slots.rs:377)",
+      "kind": "code",
+      "test": "slots.rs tests `cleaning_a_slot_drops_workspace_crate_output_and_keeps_third_party_output` (slots.rs:920) and tests.rs:8647 `after_a_command_the_slot_keeps_third_party_output_and_loses_workspace_crate_output`, unchanged.",
+      "reason": "Not changed and not called by the new code. The baseline checks and the base re-run build in a slot's directory linked at `target/verify` for one command and clean it after (checks.rs:221-224); the link is dropped, so they leave nothing in the job's `target/verify`. I did not find leftovers from those stages, so the brief's carve-out does not apply."
+    },
+    {
+      "name": "The `<job_dir>/revert` scratch copy and demonstration output text",
+      "dependent": "crates/athena-core/src/run/tests.rs tests that read demonstration output or the scratch copy: `a_planned_fails_without_demonstration_is_run_on_a_reverted_copy_and_shown_to_the_verifier` (11641), `a_demonstration_that_still_passes_without_the_fix_is_recorded_as_passing` (11676) and the other demonstration tests (11700-12100)",
+      "kind": "code",
+      "test": "cargo test -p athena-core demonstration",
+      "reason": "The scratch copy path and its removal are unchanged, and those tests use `sh -c` scripts that do not print a build path."
+    },
+    {
+      "name": "The decision gate on edits to docs/decisions.md and the governed paths",
+      "dependent": "docs/decision-links.toml and `decision_gate` (checks.rs:67-121), which require a `[[link]]` for each `Amends`/`Supersedes` phrase a new decision-log entry adds and for each decision that governs a changed path",
+      "kind": "rule",
+      "test": "The gate runs on the change as a check; `cargo test -p athena-data` link tests are unchanged.",
+      "reason": "The only `[[governs]]` table in the base (decision-links.toml:306-311, D08) names snapshot.rs and candidate.rs, neither changed. D229 is written without an `Amends` or `Supersedes` phrase, so no link is needed; if the producer writes one it must add the matching `[[link]]` in decision-links.toml in the same change."
+    },
+    {
+      "name": "The design doc's account of where the fails-without reruns build",
+      "dependent": "docs/design/agent-and-build-slots.md:413, 'The baseline run and the \"fails without\" reruns are not wrapped yet', and :31",
+      "kind": "rule",
+      "test": "A grep of the new sentence in the diff; the doc is covered by no code test.",
+      "reason": "The reruns still take no slot, as the line says; one sentence is added to record that they build in `target/revert` and not in the verifier's path. The text before it is not edited."
+    },
+    {
+      "name": "The demonstrations run only when a test installs `demo_seam`",
+      "dependent": "crates/athena-cli and crates/athena-core integration tests that run planned jobs with `test-support` (checks.rs:629-638 `demo_runs_here`)",
+      "kind": "code",
+      "test": "cargo test --locked",
+      "reason": "Unchanged: without the seam no demonstration runs, so those tests never reach the new override."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Run the new test. It runs the real job path with a real cargo workspace (alpha, printing `base` at the base commit and `candidate` in the producer's edit). The mapper maps the planned demonstration command to a shell script; production then reverts alpha's source in `<job>/revert`, builds it with the job's verify env and runs it. At the verifier turn the fake verifier runs `cargo run --offline` in the verifier snapshot with `spec.env` and records stdout, `spec.env[\"CARGO_TARGET_DIR\"]` and the `alpha*` entries found in it before its build.",
+      "command": "cargo test -p athena-core the_verifier_builds_the_candidate_after_a_fails_without_run",
+      "observes": "The verifier's own build, at the verifier's `CARGO_TARGET_DIR` (ending in `target/verify`), prints `candidate`; no `alpha-*` file is in that directory before the build; the job lands (the demonstration run never fails a job).",
+      "fails_without": "Take out the build-directory override in `demonstration_runs`, so the reverted copy builds in `target/verify` as before. Then `alpha-*` output sits in `target/verify` before the verifier's build (the direct assertion fails). The verifier's source is older than that output, so cargo reuses it and the build prints `base`, not `candidate`. The bqtv record's fails-without-1 run shows this output left behind with the fix reverted.",
+      "seam": "Production entry: `Athena::go` (the `finished_job` helper, tests.rs:4105), which reaches `Athena::demonstration_records` (checks.rs:941) from `verification_stage` (verification.rs:166) and then `demonstration_runs`. Fixture: a repository with a small cargo workspace built by a new helper next to `repo_with_planning` (tests.rs:303); the plan from `demonstration_plan` (tests.rs:11558). Injection: `demo_seam::install` with a mapper returning `sh -c <script>` (exists, tests.rs:11611), and a `Script` closure for Role::Verifier (pattern exists, tests.rs:13170-13210). The double only returns argv and a turn; the revert, env, build directory and run are production code. A new step adds the helper and the test."
+    },
+    {
+      "criterion": 2,
+      "method": "Run the verifier-run test by name, then the recorded check command whole. Grep the diff to show the test is neither `#[ignore]`d nor guarded on an environment variable.",
+      "command": "cargo test --locked",
+      "observes": "The whole workspace passes, including the new test, the same command Athena records; CI runs it as `xtask test-shard`, whose shards run the same tests (xtask/src, ci.yml). Also `grep -n \"the_verifier_builds_the_candidate_after_a_fails_without_run\" crates/athena-core/src/run/tests.rs` and `grep -n -B2 \"fn the_verifier_builds_the_candidate_after_a_fails_without_run\" crates/athena-core/src/run/tests.rs` show a plain `#[test]` with no `#[ignore]` and no `if std::env::var` skip.",
+      "fails_without": "A test that read the outer process environment, such as an inherited `CARGO_TARGET_DIR`, would pass in a producer's run and fail in the shard, which is what job bqtv hit; here the verifier's cargo gets `env_clear().envs(&spec.env)`, so that input is gone. With the override removed the test fails in any environment.",
+      "seam": "The same test as criterion 1 inside the full run; its observations are made in the verifier's `spec.env` and the explicit job env, not the outer environment. Exists after the step that adds the test. The producer cannot run CI; the recorded check is read by Athena from CI."
+    },
+    {
+      "criterion": 3,
+      "method": "Read the diff. In tests.rs the verifier's cargo command and any helper cargo command use `env_clear()` with the job's verify env (`spec.env`) or a set the test builds. A comment at the test names the inherited settings that could make a build reuse the reverted output (CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR, RUSTC_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, CARGO_INCREMENTAL, RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_PROFILE_*, `.cargo/config.toml`) and says the test starts from an empty environment. In checks.rs no new process is started by the fix: it only edits the map `athena_agent::env::build` returned.",
+      "command": "grep -n \"env_clear\\|envs(&spec.env)\\|RUSTC_WRAPPER\" crates/athena-core/src/run/tests.rs crates/athena-core/src/run/checks.rs",
+      "observes": "Hits inside the new test and its comment, and none in a new non-test cargo call in checks.rs.",
+      "fails_without": null
+    },
+    {
+      "criterion": 4,
+      "method": "Read the diff of checks.rs: no `clean_workspace_output` or `cargo clean` call is added for the demonstration path; the override edits the `env` built for Side::Verify, the same map the reverted run uses. slots.rs is unchanged.",
+      "command": "git diff -- crates/athena-core/src/run/checks.rs crates/athena-core/src/slots.rs",
+      "observes": "No new cargo process, `clean_workspace_output` calls remain only at checks.rs:324 and run/mod.rs:2673 as before, and the slots.rs diff is empty.",
+      "fails_without": null
+    },
+    {
+      "criterion": 5,
+      "method": "In the same test the mapper's script first writes a stand-in third-party file `libserde-0123abcd.rlib` under `$ATHENA_STATE_DIR/../target/verify/debug/deps/` (ATHENA_STATE_DIR is `<job_dir>/athena-state`, env.rs:98), then builds. The fake verifier records whether the marker is still there and whether the verifier directory holds no `alpha*` entry. A second assertion checks that the revert build went to `<job>/target/revert`: the script writes `$CARGO_TARGET_DIR` to a file the test reads. After the job, `target/revert` is gone from the job directory if the job directory still exists.",
+      "command": "cargo test -p athena-core the_verifier_builds_the_candidate_after_a_fails_without_run",
+      "observes": "The marker is present at verifier time; no `alpha*` entry in `target/verify`; the demonstration's `CARGO_TARGET_DIR` ends in `target/revert` and lies inside the job directory.",
+      "fails_without": "With the override removed the demonstration's `CARGO_TARGET_DIR` is `target/verify`, so the path assertion fails; a fix that deleted `target/verify` whole would remove the marker and fail the marker assertion.",
+      "seam": "Same as criterion 1: production `demonstration_runs`, real cargo in the shell script, the verifier closure for the observation. Exists after the same step; a small second test may cover that the redirect also covers `CARGO_BUILD_TARGET_DIR` (script echoes both) if the producer judges it cheap."
+    },
+    {
+      "criterion": 6,
+      "method": "Run the existing demonstration tests and the recorded fmt and clippy commands. The existing tests use the `sh -c` mapper, which ignores CARGO_TARGET_DIR, and assert the scratch copy is removed (tests.rs:11668).",
+      "command": "cargo test -p athena-core demonstration",
+      "observes": "All tests with `demonstration` in the name pass (15 in the bqtv record); `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` pass.",
+      "fails_without": "A redirect that returned an error for an env with no build directory would turn those records into `not run` and break `a_planned_fails_without_demonstration_is_run_on_a_reverted_copy_and_shown_to_the_verifier` (tests.rs:11641). The override changes only variables the env already holds.",
+      "seam": "The existing tests via `run_demonstration_job` (exists, tests.rs:11582); no new seam."
+    },
+    {
+      "criterion": 7,
+      "method": "Read the stat of the diff against the base.",
+      "command": "git diff --stat",
+      "observes": "Only CHANGELOG.md, docs/decisions.md, docs/design/agent-and-build-slots.md, crates/athena-core/src/run/checks.rs and crates/athena-core/src/run/tests.rs; nothing under .github/workflows/ or crates/*/prompts/, no athena.toml or defaults.toml; one new CHANGELOG entry.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "Read the diff of checks.rs: the change is inside `demonstration_runs` and `demonstration_records`, reuses `athena_agent::env::{BUILD_DIR_VARS, check_build_dirs}` and `crate::pin::remove_tree`, and adds no `Command::new(\"cargo\")`.",
+      "command": "grep -n \"Command::new(\\\"cargo\\\")\\|clean_workspace_output\\|BUILD_DIR_VARS\\|check_build_dirs\\|remove_tree\" crates/athena-core/src/run/checks.rs",
+      "observes": "`BUILD_DIR_VARS`, `check_build_dirs` and `remove_tree` appear in the changed functions; no new `Command::new(\"cargo\")` outside tests.",
+      "fails_without": null
+    },
+    {
+      "criterion": 9,
+      "method": "Read the diff of docs/decisions.md: one new entry D229 after D228 (line 7680 is its heading in the base) and no edit before it. Check the Provenance bullet, the cause statement, and that it contains no `Amends` or `Supersedes` phrase (or, if it does, that decision-links.toml has the matching `[[link]]`). Check the doc comment on `demonstration_runs` and the CHANGELOG entry say only what the test asserts.",
+      "command": "grep -n \"D229\\|20261224-213702-bqtv\\|20261222-074302-h6at\\|20261221-171507-ev3j\\|not determined\" docs/decisions.md CHANGELOG.md crates/athena-core/src/run/checks.rs",
+      "observes": "The three job ids in D229's Provenance; the sentence that the cause of the `base` result in bqtv's recorded check is not determined and that the new design does not depend on it; a doc comment before `demonstration_runs` explaining stale-output reuse (cargo judges a build fresh by file times and fingerprints, and the verifier's snapshot is older than the reverted run's output). Then `git diff -- docs/decisions.md` shows only additions at the end.",
+      "fails_without": null
+    }
+  ],
+  "open_questions": [],
+  "producer_section_sha256": "0a00316da2487d8ed9a07076183407d5c7aff2377b0b2ed32d7da455abaef8ba"
+}

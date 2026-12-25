@@ -1,0 +1,76 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261222-074302-h6at",
+  "round": 3,
+  "at": "2026-12-24T13:07:23.824272468Z",
+  "invocation_seq": 9,
+  "agent_verdict": "revise",
+  "final_verdict": "revise",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "crates/athena-data/src/records.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-data/src/records.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/invariant.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/invariant.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "minor",
+      "summary": "crates/athena-gate/src/landing_tests.rs is not among the reading's deliverables",
+      "evidence": "A change outside the listed deliverables widens the scope.",
+      "location": "files, crates/athena-gate/src/landing_tests.rs",
+      "source": "athena"
+    },
+    {
+      "severity": "major",
+      "summary": "Round-2 finding 7 is not resolved: the size argument relies on a resume path that does not cover the binding limit",
+      "evidence": "D2 point (4) says 'if a run ends early, kept work resumes by athena retry (timeout_seed/resume_candidate)'. `keeps_unfinished_work` (disk.rs:619-627) keeps work only for a TimedOut close or a failure caused by an expired producer login. producer.rs:422-436 says: 'A usage limit and any other failure keep nothing.' With stage time limits at 24 hours (HISTORY.txt:570, checked), the limit that binds is the producer's USD cap: athena.toml:45 `producer_usd = 10.00`. A run that stops on the cap keeps nothing, and the prefix checkpoints do not help, because criteria 1-3, 5, 8 and 9 all need the last stages. The plan still says it cannot show the work fits one run. Fix: Name the USD cap as the binding limit and size the work against it. Either cut the producer's work substantially (for example, one central records-mode branch in the core `Records::load` path for the current head instead of about 95 call-site edits, with tree-judging callers left on an explicit tree loader), or put the split forward in the plan's output as two jobs: Part 1 with criterion 4, Part 2 with the rest, Part 2 depending on Part 1. Do not cite the timeout resume as the mitigation.",
+      "location": "D2 (size and split) and Risk 1; crates/athena-core/src/disk.rs:619-627; crates/athena-core/src/run/producer.rs:419-437; athena.toml:45",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "`athena land` finds a post-C0 landed commit by the outcome.json commit on the work branch, which no longer exists in records mode",
+      "evidence": "`landed_commit_for` (gh/landing.rs:80-86) calls `landed_commit_from_records` after C0. That function runs `git log --diff-filter=A <head> -- <job>/outcome-landed.json|outcome.json` on the work branch and reads verification.json from that commit (:63-72). If none is found it bails with 'job {job} is not landed on this branch'. Callers are gh/landing.rs:808 and :899 (land_pr), the test at :1176 and :1909, and trailer_stop.rs:313. In records mode the code commit adds no records, so land_pr fails for every post-switch job. The plan's gh/landing.rs entry mentions only the job lookup at :850, and the dependents list omits this reader. Criteria 2 and 5 run `land` and would fail. Fix: In records mode, find the landed commit on the work branch by content. Use one helper shared with the D6 resume path: the first-parent commit since the job's base whose governed fingerprint equals `verification.verified_fingerprint`, with the job's records read from the records tip. Add a dependents entry for `landed_commit_for` and its callers. Test it in the gh landing tests, in trailer_stop.rs:313 and in the criterion-2 lifecycle test.",
+      "location": "Files: crates/athena-core/src/gh/landing.rs; Dependents (no entry); gh/landing.rs:57-86, :808, :899",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "A job left with a passing verification and no outcome blocks the landing of its own retry as AmbiguousJobs",
+      "evidence": "In records mode D6 writes the closing records (candidate, verification) before the code commit. Two paths leave that job with a passing verification and no outcome: the branch moved three times (close.rs:439-441, whose message says run `athena go {id}` again), or a reclaim between the records write and `advance`. The plan's resume path applies only when a code commit with the verified fingerprint exists; otherwise 'the normal resume runs'. In the Dispatched arm that is the bail 'interrupted ... `athena retry {id}`' (run/mod.rs:548-550). `retry` makes a new job and leaves the old one dispatched: 'An interrupted job stays dispatched after it is retried' (reading.rs:1514). If governed content did not move, the retry's candidate has the same verified fingerprint. D7 then finds two jobs (the old one passes job_proof and has no outcome), returns AmbiguousJobs, and the retry can never land. Fix: Close this shape explicitly. When the resume path finds no code commit for a dispatched job with a passing verification and no outcome, have it re-run the landing (plan, build_commit, advance, then the outcome, as retry_landing does), so `athena go` finishes the job. Have `retry_request` send such a job to `go` instead of starting a new job. Alternatively, D7 can exclude a job that a later job retries (`retries_by_job`). Add a test: closing records written, landing not advanced, then retry or go, then exactly one landing.",
+      "location": "D6 (MOVED and INTERRUPT exits, resume path) and D7 (AmbiguousJobs); crates/athena-core/src/reading.rs:1514-1528; run/mod.rs:529-550; close.rs:439-441",
+      "source": "critic"
+    },
+    {
+      "severity": "major",
+      "summary": "The records-mode writer takes the repository lock that land_or_block and retry_landing already hold, so a landing would hang",
+      "evidence": "`commit_records_in` takes `lock_repository()` (commits.rs:261), and D4 and step 5 put `ensure_worktree` under the same lock. land_or_block takes it at close.rs:280 and retry_landing at close.rs:580, and both hold it for their whole body. D6 writes the closing records 'before the loop' and the outcome after `advance` inside those bodies, through `append_computed` / the records seam, and the resume path writes the outcome too. The lock is a file lock (state.rs:165-169), and run/mod.rs:430-432 says 'a second hold by one process would never end'. The plan does not say how the in-landing writes avoid taking it again. Fix: Split the records-mode writer into a public locked wrapper and an inner function that takes the held lock guard (or a `&Lock` witness). land_or_block, retry_landing and the D6 resume path call the inner one. State in D4 which entry takes the lock. Name the test that catches a regression: a criterion-2 or criterion-5 run that completes within a time limit.",
+      "location": "D4 ('Creation runs under lock_repository (commits.rs:261)'), D6 (closing records and outcome written in land_or_block and retry_landing), Step 10, Step 18; close.rs:280, :580; run/mod.rs:430-432; state.rs:165-169",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "For jobs in flight at the switch, `introducing_commit` on athena/records returns the catch-up commit, not the commit that recorded the reading",
+      "evidence": "Catch-up copies post-C0 `records/` files onto the branch in one commit. For a job read before the switch and landed after it, `git log --diff-filter=A athena/records -- reading-N.json` (run/mod.rs:416-421) returns that catch-up commit. `Finished.prediction_commit` and the manage.rs:175 lookup would then name a commit made after the work started. Fix: Have `introducing_commit` in records mode fall back to searching the work branch (`HEAD`) when the commit found on the branch is a catch-up commit, or search the work branch first for paths that exist in `records/` at the head. Add a test for one job that spans the switch.",
+      "location": "D1 (catch-up) and D3 (`records_rev` for introducing_commit)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "Every governed code-only commit loads JobFiles for every job in three months of records, and this runs for each commit of each pushed head",
+      "evidence": "D7 loads `JobFiles::load` for each job in the newest three month directories of the records tip to compare fingerprints. `published_heads` (land.rs:690) classifies every commit of every pushed work branch during a rebuild, and `check --history` classifies each of a head's own commits. With hundreds of jobs a month this means many tree reads per commit, inside the repository lock during a rebuild. Fix: Build the fingerprint-to-job index once per records tip (a map from verified_fingerprint to job ids, cached by tip sha) and look each commit up in it. State the cost in the plan.",
+      "location": "D7 (`landed_on_records` scan); land.rs:690 `published_heads`; history.rs:152-167",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "Round 3 fixes most earlier findings. D3 makes dispatch keep the work-branch head as the code base (commit_records_based, records_rev for introducing_commit), which resolves the round-2 blocker. D7 now reuses the landing proofs of job_problem (invariant.rs:615-748) and accepts a blocked newest outcome (round-2 majors 5 and 6). The resume path and the observed base-tree failure in step 3 answer the round-2 minors. Four problems remain. (1) Round-2 major 7 (size) is not resolved. The plan's evidence rests on resuming kept work after an early stop. That resume covers only a time deadline or an expired login (disk.rs:619-627, producer.rs:419-437). The binding limit is the $10 producer cap (athena.toml:45, producer_usd = 10.00), and a run that stops on it keeps nothing. (2) `athena land` finds a post-C0 job's landed commit by searching the work branch for the commit that added outcome.json (gh/landing.rs:57-86, called at :808 and :899). In records mode no such commit exists, so land fails. Neither the plan nor its dependents list names this. (3) A job interrupted after its closing records are written, or one left by the branch-moved-three-times bail, keeps a passing verification and no outcome. `athena retry` leaves it dispatched (reading.rs:1514-1516). The retry job then verifies the same fingerprint, so D7 returns AmbiguousJobs and the retry can never land. (4) The records writer takes lock_repository (commits.rs:261), but land_or_block (close.rs:280) and retry_landing (close.rs:580) already hold it, and a second hold in one process never ends (run/mod.rs:430-432). D6 writes the closing records and the outcome from inside those locked sections."
+}

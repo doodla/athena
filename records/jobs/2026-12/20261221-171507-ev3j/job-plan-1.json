@@ -1,0 +1,395 @@
+{
+  "schema": "athena.job-plan/1",
+  "job": "20261221-171507-ev3j",
+  "round": 1,
+  "at": "2026-12-24T18:21:01.853995266Z",
+  "invocation_seq": 8,
+  "approach": "The Steward's instructions live in code: `STEWARD_PROMPT` and `steward()` in crates/athena-data/src/roles.rs:123-146, and `brief`, `validate_items`, `consult`, `run` and `note_finished` in crates/athena-core/src/steward.rs (:1335, :1181, :1475, :1587, :101). The plan adds a review pass inside that one role. There is no new role, record type, prompt file or config key.\n\n(1) `steward()` becomes version 4, with prompt text for the review.\n\n(2) The `View` trait in steward.rs gets a default method `history()`. `GitView` implements it as `git log -n 200 --date=iso-strict --format=%h %ad %s --name-only`. `GIT-LOG.txt` is written from the same text, so the model reads changed files per commit and Athena parses the same text.\n\n(3) A pure `review_due(last, history, now)` fires on either trigger:\n- It fires when 7 days have passed since the stamp in the new state-directory file `steward-last-review`.\n- It fires when one area was touched by at least 8 commits since max(stamp, now-7d). The area is a production source file, meaning `*.rs` under `crates/*/src/` or `xtask/src/`, excluding `tests.rs` and `*_tests.rs`.\n- With no stamp, the weekly trigger cannot fire, so the stamp is seeded with now and nothing starts.\n\n(4) `claim_review(state, history, now)` takes `lock_repository()`, calls `review_due`, and writes the stamp when it fires or seeds. This is claim-at-start, as `tick` does at :61-71.\n\n(5) `run` keeps its signature. It becomes a thin wrapper over a private `run_pass(.., decided: Option<Option<ReviewDue>>)`. `run` claims inside the `Ok(records)` arm before `consult`. `note_finished` evaluates the trigger on each landed or rejected job, so the review can start without the 5-task count. When either the count or the review is due, it spawns `run_pass` with the decision it already claimed.\n\n(6) `brief()` gets a last parameter `review: Option<&ReviewBrief>`. The review section:\n- lists the sources: `GIT-LOG.txt` with changed file names, `records/jobs` outcomes, `records/interventions`, `records/restarts`, and `docs/design`, which the `code` source already holds;\n- says the owner is not asked and the requests are built like any other;\n- limits the pass to at most 3 requests, each kind `repeated-failure`, rung `implementation`, key `review:<area>:<date>`, citing at least 2 jobs;\n- lists the earlier `review:` keys with their dates and tells the Steward to count, per area an earlier review request named, the patches since that request and to record whether the count fell. That record is an unqueued proposal at rung `design-decisions`, key `review-outcome:<area>:<date>`.\n\n(7) `validate_items` keeps its signature and delegates to `validate_items_for(.., review: bool)`. In a review, a request-bound item (not a blind spot, no brief, rung within the limit) must have a key starting `review:`. It must cite at least 2 distinct Job or Commit references. The fourth and later request-bound items are rejected with a reason. A routine run is unchanged.\n\nThe queued requests reuse REQUEST_CHANNEL, `RequestQueue` and `decide`, so they reach the drain's improvement turn (`improvement_requests`, :378). Review items use kind `repeated-failure`, not `proposal`. An in-limit unbriefed `proposal` would stay an open proposal (work_decisions.rs:51-59) and the drain would approve it into a second job (drain.rs:5629, :5756).\n\nDocs: a new D227 entry, a roles-and-ladder.md section, and a CHANGELOG entry.",
+  "decisions": [
+    {
+      "choice": "The review is a pass inside the Steward: `steward()` goes to version 4, and `run` keeps its signature. `run` decides the pass itself with `claim_review`, and `note_finished` passes its own claimed decision into a private `run_pass`.",
+      "reason": "The request says no new role. `run` has callers outside the deliverables that would break on a signature change (crates/athena-cli/tests/audience.rs:112, cli tests/steward.rs:142,456,491), and the expected deliverables do not include audience.rs. A single entry point also makes criterion 3 literal: the test calls `run`. `role_limit` takes the newest version (work_decisions.rs:67-74) and `run` records the new role file at first use (steward.rs:1613-1667), so no records/ file is created by the job.",
+      "rejected": [
+        {
+          "option": "A new `Pass` argument on `run`",
+          "why": "It breaks audience.rs:112 and every steward test call site, for no behavior gain."
+        },
+        {
+          "option": "A new role or a new prompt file",
+          "why": "Out of scope. Sri asked that this be part of a named agent."
+        },
+        {
+          "option": "A marker file in the state directory to tell `run` which pass to take",
+          "why": "Hidden coupling between `note_finished` and `run`; passing the decision as a private argument is simpler."
+        }
+      ]
+    },
+    {
+      "choice": "Review items are kind `repeated-failure` at rung `implementation`, with key prefix `review:`. They are queued through `decide` and `RequestQueue` on REQUEST_CHANNEL (steward.rs:335), so Sri is not asked and no brief is carried.",
+      "reason": "`decide` applies a briefless in-limit change (steward.rs:957). A queued `repeated-failure` item is recorded with that kind (steward.rs:970-974), so it is not an open proposal. The existing evidence rule for that kind counts distinct Job references (steward.rs:1251-1260), which gives the 'at least 2 jobs' mechanism for free. Implementation is inside the Steward's limit of defaults-conventions (roles.rs:144).",
+      "rejected": [
+        {
+          "option": "Kind `proposal` at rung `implementation`",
+          "why": "An unbriefed in-limit proposal is listed by `open_proposals` (work_decisions.rs:51-59) and approved by the drain (drain.rs:5629, :5756), which builds a duplicate job beside the queued request."
+        },
+        {
+          "option": "A new queue channel for review requests",
+          "why": "DRAINED_CHANNELS (steward.rs:342) and the improvement turn read `steward`. A new channel would need changes in reading.rs:1817, the plan and the drain."
+        },
+        {
+          "option": "A rung above the limit with a brief to the owner",
+          "why": "The request says Sri is not asked."
+        }
+      ]
+    },
+    {
+      "choice": "The cap of 3 and the evidence floor are code in `validate_items_for(.., review = true)`: at most 3 request-bound items, each with at least 2 distinct Job or Commit references and a `review:` key. The 4th and later are dropped with a reason in `Report.rejected`. Trigger constants: REVIEW_DAYS = 7, AREA_PATCHES = 8, MAX_REVIEW_REQUESTS = 3, all in steward.rs, with nothing in athena.toml or defaults.toml.",
+      "reason": "The 'mechanism' default requires rules to be enforced in code. `MAX_ITEMS` (steward.rs:1085) is the model: a count check that rejects the rest with a reason. The `review:` key prefix lets Athena list earlier review requests for the outcome check.",
+      "rejected": [
+        {
+          "option": "A prompt-only cap",
+          "why": "Prose is not enforced."
+        },
+        {
+          "option": "A config key for the thresholds",
+          "why": "The brief says athena.toml and defaults.toml stay untouched; the constants sit beside MAX_ITEMS and MIN_EVIDENCE."
+        }
+      ]
+    },
+    {
+      "choice": "Two triggers share one stamp file `steward-last-review` in the state directory, beside `steward-count` (steward.rs:48-50). The area trigger counts commits after max(stamp, now-7d). The area is the production source file path. With no stamp, the stamp is seeded with now and nothing starts.",
+      "reason": "Counting only after the stamp stops a hot file from re-firing at once. A file path is the one area derivable from changed paths without a model. The model then names the semantic area (for example restart recovery) from the file lists. Seeding keeps existing steward tests and fresh state directories from becoming review runs.",
+      "rejected": [
+        {
+          "option": "Count by commit subject words",
+          "why": "Fragile, and the repository's own subjects carry no failure tag."
+        },
+        {
+          "option": "Count by the commit trailer",
+          "why": "Squash merges drop it (code_health.rs:11 counts `Athena-Job:`). Fixing that is a separate mechanism and out of scope."
+        },
+        {
+          "option": "Start a first review at once when there is no stamp",
+          "why": "It turns every existing fresh-state steward test into a review run."
+        }
+      ]
+    },
+    {
+      "choice": "The stamp is claimed when the pass starts, as `tick` resets its counter (steward.rs:61-71). Exits are listed below, one line each.",
+      "reason": "It prevents two quick landings from starting two reviews while the model runs.\n- claim, no stamp and not area-due: write the stamp, return None, so the routine run is unchanged and no line is printed.\n- claim, stamp 7 or more days old: write the stamp, return Some(Week).\n- claim, fewer than 7 days and an area reaches 8 commits after the stamp: write the stamp, return Some(Area).\n- claim, neither: no write, return None, so a call before 7 days does not start another review.\n- stamp unreadable: treated as no stamp.\n- history None: only the weekly trigger can fire.\n- lock or write error: Err. `note_finished` prints 'steward    not started' as at :151; `run` returns Err, which the spawned closure writes to steward-error.txt (:141-148).\n- run, nested: Report::default() (:1594).\n- run, records unreadable: blind spot only, no claim, no consult (:1633).\n- run, consult Err: Err, the stamp stays claimed, error file written, and the area trigger counts only commits after it.\n- run, consult Ok with no valid items: no commit, Report.rejected only (:1655).\n- run, success: one records commit with the role, work items, requests and invocations (:1662-1700).",
+      "rejected": [
+        {
+          "option": "Write the stamp only after success",
+          "why": "Two spawns could both run the same review before the first finishes; the claim costs at most one lost window, shown in the error file."
+        }
+      ]
+    },
+    {
+      "choice": "The outcome check is prose plus Athena's list, and this is recorded as prose-only. `brief()` lists the earlier `review:` work items (key, title, date) and tells the Steward to count, per area, the patches since that request and to report whether the count fell as an unqueued proposal at rung `design-decisions`. `docs/design/roles-and-ladder.md` says the pass is judged by that count falling, not by the number of requests queued.",
+      "reason": "Criterion 8 needs the Steward to compute a fall in patches per area. Athena's file-level counts are only a proxy for the named semantic area, so the comparison is the model's, but the list of earlier requests and the date window are Athena's. A rung above the limit and no brief mean the report is recorded and no one is asked (work_decisions.rs:44-50).",
+      "rejected": [
+        {
+          "option": "Athena computes the fall per area itself",
+          "why": "The area in a request is semantic (restart recovery), not a file; mapping it needs the model. A bad automatic mapping would report false falls."
+        }
+      ]
+    },
+    {
+      "choice": "GIT-LOG.txt gains changed file names (`--name-only`) and ISO dates. It keeps one file and the source name `git-log`. SOURCES is unchanged. The review section names docs/design, `records/interventions` and `records/restarts` through existing sources (`code`, `events`).",
+      "reason": "The brief wants changed file names added to that file. Adding a SOURCES entry would change the blind-spot names (steward.rs:174-208), `SOURCES[4]` indexing in a test (:3599) and the `reads` fixture. The `code` source '.' already holds docs/design.",
+      "rejected": [
+        {
+          "option": "A second file for the names",
+          "why": "Two files that must agree, and a new source name."
+        },
+        {
+          "option": "Keep `--date=short`",
+          "why": "A day-granular date over-counts commits made on the stamp's day, which were already reviewed."
+        }
+      ]
+    },
+    {
+      "choice": "Docs and records: add D227 to docs/decisions.md with a Provenance bullet quoting Sri's 'Don't send it to me. It should feed into Athena'. D227 uses no 'Amends' or 'Supersedes' phrase, so docs/decision-links.toml needs no link. Add a roles-and-ladder.md section and a CHANGELOG entry. Update the role prompt-length assertion in roles.rs and the steward-4 path assertions in roles.rs and records.rs.",
+      "reason": "The [[governs]] gate in docs/decision-links.toml covers only D08's paths (lines 293-298), so steward.rs is ungoverned. D169 (the Steward decides for itself) is unchanged by this pass. `docs/system-facts.md` budgets cover no Steward set, so STEWARD_PROMPT can grow.",
+      "rejected": [
+        {
+          "option": "Edit D169",
+          "why": "Existing entries are not edited (criterion 6)."
+        },
+        {
+          "option": "Change outputs.rs, fake.rs, drain.rs, run/mod.rs or tests/drain.rs",
+          "why": "They are in the expected-deliverables list but nothing here needs them: the schema already carries the kind, rung and evidence; the fake driver is scripted per test; the drain already works the steward channel; `go_with_stages` calls `note_finished` unchanged (run/mod.rs:465)."
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "crates/athena-core/src/steward.rs",
+      "action": "modify",
+      "purpose": "Add the review constants; history parsing; `review_due`, `claim_review` and the stamp file; `View::history` (default None) with a `GitView` implementation that also feeds GIT-LOG.txt with `--name-only` and ISO dates; `ReviewBrief` and the review section of `brief()`; `validate_items_for` with the cap, evidence floor and key prefix; `run_pass` behind an unchanged `run`; the `note_finished` trigger check. Add the tests listed in the demonstrations.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/roles.rs",
+      "action": "modify",
+      "purpose": "STEWARD_PROMPT gains the review pass wording; `steward()` is version 4 and its doc comment says so; the tests assert version 4, steward-4.json and a raised prompt-length bound, and a new term check for the review wording.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-data/src/records.rs",
+      "action": "modify",
+      "purpose": "Change the single path assertion at line 2760 to `records/roles/steward-4.json`.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "crates/athena-cli/tests/steward.rs",
+      "action": "modify",
+      "purpose": "Add `a_due_review_reads_changed_paths_and_queues_three_requests`, an integration test over the real `GitView`, the fake scenario driver and a seeded stamp.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "purpose": "Add an Unreleased entry for the Steward's weekly and hot-area review pass.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "purpose": "Append D227 after D226: the pass is part of the Steward, with no new role; the Implementation rung; the kind choice and the duplicate-job hazard; the cap of 3; the two triggers and the stamp; the exits; the prose-only outcome comparison; alternatives, reversal cost and a Provenance bullet that quotes Sri's words.",
+      "governance": false,
+      "exists": true
+    },
+    {
+      "path": "docs/design/roles-and-ladder.md",
+      "action": "modify",
+      "purpose": "Say where the Steward's instructions live (roles.rs `STEWARD_PROMPT`; steward.rs `brief`, `validate_items_for`, `run`, `note_finished`); update the version and cadence lines (:14-18) and the GIT-LOG.txt line (:209); add the review-pass section, including that it is judged by the per-area patch count falling and not by the number of requests queued.",
+      "governance": false,
+      "exists": true
+    }
+  ],
+  "steps": [
+    "Read steward.rs (:48-71 tick, :101-153 note_finished, :233-295 GitView, :1085-1304 validation, :1335-1405 brief, :1475-1709 consult and run) and the tests before editing.",
+    "roles.rs: extend STEWARD_PROMPT. It tells the Steward, when its brief has a review section, to read the week's changes to main, job outcomes, interventions and design notes, and to name the repeatedly patched areas and the design fact under each. It queues at most three design-level requests with evidence, key `review:`, no owner brief. Set `steward()` to version 4, update its doc comment, update the tests to version 4 and steward-4.json, raise the length bound, and add a wording test. records.rs:2760: change to steward-4.json. Run `grep -n steward-3` on both files.",
+    "steward.rs, history: add `pub fn git_history(git, head) -> Result<String>` using `log -n GIT_LOG_COMMITS --date=iso-strict --format=%h %ad %s --name-only`. Add `fn history(&self) -> Option<String> { None }` to `View`. Implement it in `GitView`. Have `workspace` write GIT-LOG.txt from `git_history`. Add `parse_history(text) -> Vec<(Timestamp, Vec<String>)>`. A header line is hash-hex then a timestamp that parses; every other non-empty line is a path of the current commit. Add `area_of(path) -> Option<String>`: a `.rs` file under `crates/*/src/` or `xtask/src/`, excluding `tests.rs` and `*_tests.rs`.",
+    "steward.rs, triggers: add `REVIEW_DAYS = 7`, `AREA_PATCHES = 8`, `MAX_REVIEW_REQUESTS = 3`; `last_review_path` (`steward-last-review`); `pub fn last_review(state)` and `pub fn set_last_review(state, at)`; `pub struct ReviewDue { why, since, areas }`; the pure `review_due(last, history, now) -> Option<ReviewDue>`; and `claim_review(state, history, now) -> Result<Option<ReviewDue>>`, which takes `lock_repository()` and writes the stamp when it fires or seeds. A seed returns None.",
+    "steward.rs, validation: add `validate_items_for(items, role, records, review: bool)`; `validate_items` calls it with false. In a review, after `validate_item`, a request-bound change is one that is not a blind spot, has no brief, and has `role.may_change(rung)`. It needs a key starting `review:`, at least 2 distinct Job or Commit refs, and is dropped with a reason once more than MAX_REVIEW_REQUESTS are accepted. A review item carrying a brief is rejected.",
+    "steward.rs, brief: add `pub struct ReviewBrief { why, areas, earlier }` and a final parameter `review: Option<&ReviewBrief>` to `brief()`. When Some, append a `## Weekly review` section. It names each source (the `GIT-LOG.txt` changed file names, `records/jobs`, `records/interventions`, `records/restarts`, `docs/design`) and the trigger and the counted areas; it says the owner is not asked and the requests are built like any other; it sets the item shape, the cap, and the earlier review requests. For each earlier review request it tells the Steward to count the patches to that area since that request and report whether the count fell, as a proposal at `design-decisions` with key `review-outcome:`. Reword the 'recent commit subjects' sentence. Update the two existing callers in tests to pass None.",
+    "steward.rs, run and note_finished: split `run` into `run` (decides by `claim_review` in the `Ok(records)` arm) and a private `run_pass(athena, view, applier, role, now, decided)`. Build the `ReviewBrief` there from `view.history()` and from `records.work_items` whose key starts `review:`, pass it to `consult`, and call `validate_items_for(.., review.is_some())`. In `note_finished`, after `tick`, call `claim_review` with `GitView::history`. Spawn when the count or the review is due, print `(weekly review)` or `(area patched N times)` in the start line, and report a claim error like the tick error at :151.",
+    "Tests in steward.rs (the names are in the demonstrations): the weekly, area and seed tests; `the_git_view_history_lists_changed_paths` on `scratch_repo`; the review-run cap test, with the scripted `FakeAgentDriver` on `athena_in` and a `FakeView`; the one-instance, key-prefix, paths-only and brief tests; the routine-not-capped test; the brief tests for criteria 2 and 8. Add `a_due_review_reads_changed_paths_and_queues_three_requests` to crates/athena-cli/tests/steward.rs.",
+    "Docs: append D227 to docs/decisions.md (Status with files, Case, Root cause, Decision with the exits table, Limits, Alternatives, Reversal cost with the 0% line, and a Provenance bullet quoting Sri's 21 December words 'Don't send it to me. It should feed into Athena' and 'Can this be part of one of the named agents?', and the measured figures from the request labelled as stated by Sri). Do not use 'Amends' or 'Supersedes'. Edit docs/design/roles-and-ladder.md as in `files`. Add the CHANGELOG.md Unreleased entry.",
+    "Run `cargo fmt --all`, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-core steward`, `cargo test -p athena-data`, `cargo test -p athena-cli --test steward`, `cargo test -p athena-core --test refusal_corpus` and `cargo test --locked`. Confirm `grep steward-3` finds nothing in roles.rs and records.rs and that no path under records/ is changed."
+  ],
+  "risks": [
+    {
+      "risk": "The area trigger fires on the hottest files (drain.rs, run/mod.rs) each time they gain 8 commits, or never fires for a spread-out area.",
+      "mitigation": "The area is a file path, so a semantic area such as restart recovery spans several files and may never reach 8 commits in one file. The weekly trigger is the backstop, the model groups files into semantic areas from the log, and the decision records the proxy. Raising or lowering AREA_PATCHES is a one-constant change."
+    },
+    {
+      "risk": "A failed model call forfeits its review window (claim-at-start) and a hot file can fire a review per 8 commits.",
+      "mitigation": "The claim sets the stamp first and the area trigger counts only later commits, so a failed run costs one window and the error file shows it. Spend is limited because the steward already borrows the verifier's budget (steward.rs:1522-1536)."
+    },
+    {
+      "risk": "In the core `run` test the fake `View` cites jobs that exist only in memory, while the committed work items cite them.",
+      "mitigation": "The core test commits through the real `Committer` into a scratch repository. If the records checks cross-reference the cited jobs, the test seeds Request records for them before running. Fall back to the cli integration test, which uses real jobs."
+    },
+    {
+      "risk": "The stored prompt grows past the existing 1000-byte test bound (roles.rs:333-337).",
+      "mitigation": "Raise the existing prompt-length assertion in the roles.rs test to a stated bound (for example 1500 bytes) and keep the prompt to a few added sentences."
+    },
+    {
+      "risk": "`note_finished` now runs `git log --name-only` on every finished job.",
+      "mitigation": "The history call runs git once per landed or rejected job on up to 200 commits; the cost is small against a job. A failure maps to None and only the weekly trigger remains."
+    },
+    {
+      "risk": "The model may name areas poorly, or report a fall without counting.",
+      "mitigation": "The cap and evidence floor are code; the outcome comparison per area is prose-only and recorded as such in D227."
+    }
+  ],
+  "dependents": [
+    {
+      "name": "steward() version and STEWARD_PROMPT length",
+      "dependent": "crates/athena-data/src/roles.rs:329 (test `the_steward_is_valid_and_limited_to_the_lowest_two_rungs`), :328 (version), :333-337 (prompt under 1000 bytes)",
+      "kind": "code",
+      "test": "cargo test -p athena-data roles: the path and version assertions change to steward-4 and 4, and the length bound is raised in the same step.",
+      "reason": null
+    },
+    {
+      "name": "Role record path steward-3 to steward-4",
+      "dependent": "crates/athena-data/src/records.rs:2760 (`roles_and_work_items_have_paths_schemas_and_round_trip`)",
+      "kind": "code",
+      "test": "cargo test -p athena-data records: the path assertion changes to steward-4.json; the round-trip assertions on the same record still run.",
+      "reason": null
+    },
+    {
+      "name": "Role version 4 recorded at the first run",
+      "dependent": "crates/athena-core/src/work_decisions.rs:67-82 (`role_limit` takes the newest version; `in_limit`), steward.rs:1613 (`role_recorded` by name and version)",
+      "kind": "code",
+      "test": "The unchanged `scripted_output_with_a_real_gap_commits_the_work_items_and_a_queued_request` in cli tests/steward.rs:224 asserts the role record is committed.",
+      "reason": "`role_limit` picks the highest version by `max_by_key(version)`, so version 4 with the same `highest_rung` (defaults-conventions) leaves every proposal's in-limit decision unchanged. `run` records the new role file in its first commit because version 4 is not yet recorded (:1664-1668)."
+    },
+    {
+      "name": "STEWARD_PROMPT content",
+      "dependent": "crates/athena-context/src/lib.rs:163,608-609 and crates/athena-cli/tests/steward.rs:116,244",
+      "kind": "code",
+      "test": "cargo test -p athena-context and cargo test -p athena-cli --test steward",
+      "reason": "They compare the composed prompt to the `STEWARD_PROMPT` constant itself, not to its words, so the text can change. The steward is in no budget set of docs/system-facts.md, so the `system_facts_budgets_match_computed` test is unaffected."
+    },
+    {
+      "name": "brief() gains a last parameter `review: Option<&ReviewBrief>`",
+      "dependent": "crates/athena-core/src/steward.rs consult (:1497) and tests at :2677 and :2697, the callers of `brief`",
+      "kind": "code",
+      "test": "Both existing tests pass `None` and still assert their old text. New: `the_review_brief_lists_sources...` and `the_review_brief_asks_for_the_patch_count...`.",
+      "reason": "xtask/src/decisions.rs:493 calls a different `brief` (a card builder), so it is unaffected."
+    },
+    {
+      "name": "validate_items behavior",
+      "dependent": "crates/athena-core/src/steward.rs (17 sites of `validate_items`), including `a_run_queues_at_most_twenty_items` (:2648) and `one_instance_is_not_a_general_weakness` (:2519)",
+      "kind": "code",
+      "test": "The new `a_routine_run_is_not_capped_at_three` pins this; the two existing tests named stay unchanged.",
+      "reason": "The signature is unchanged and it delegates with `review = false`; none of the review checks run, so a routine run keeps MAX_ITEMS = 20 and MIN_EVIDENCE = 2."
+    },
+    {
+      "name": "steward::run signature",
+      "dependent": "crates/athena-cli/tests/audience.rs:112, cli tests/steward.rs:142, :456, :491, and cli tests/drain.rs (calls `decide` at :5146)",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test steward --test audience",
+      "reason": "The signature is unchanged, so these callers compile and behave as before. They use fresh state directories, so `claim_review` only seeds the stamp and returns None; their briefs are unchanged."
+    },
+    {
+      "name": "note_finished now also evaluates the review trigger",
+      "dependent": "crates/athena-core/src/run/mod.rs:465 (`go_with_stages` calls `note_finished`), and crates/athena-core/src/steward.rs:1745 (`note_finished_checks_code_health_after_a_landing_and_only_then`)",
+      "kind": "code",
+      "test": "cli test `the_fifth_finished_task_starts_the_steward_and_the_fourth_does_not` (tests/steward.rs:184) asserts the fourth finished task prints nothing and the fifth prints one line; seeding the stamp prints nothing. `a_nested_run_makes_no_model_call` (:373) still holds.",
+      "reason": "The `Athena::note_finished` signature is unchanged. It returns early for a nested run (:107) and for any state other than Landed or Rejected, before the new check."
+    },
+    {
+      "name": "View trait gains `history()`",
+      "dependent": "crates/athena-cli/tests/steward.rs:437 (`LosesTheGitLog`) and :474 (`Unreadable`), the two other `impl View`",
+      "kind": "code",
+      "test": "`a_source_athena_cannot_write_becomes_a_blind_spot...` (cli tests/steward.rs:451) is unaffected.",
+      "reason": "`history()` is a default method returning None, so both impls compile unchanged. With None, only the weekly trigger can fire."
+    },
+    {
+      "name": "GIT-LOG.txt format (adds changed paths and ISO dates)",
+      "dependent": "docs/design/roles-and-ladder.md:110 and :209 (describe GIT-LOG.txt as subject lines); crates/athena-cli/tests/steward.rs:421,444,466",
+      "kind": "code",
+      "test": "cargo test -p athena-cli --test steward (`the_fake_steward_reads_every_named_source...`)",
+      "reason": "The tests only check the file's existence and a command name; nothing parses its lines. The doc lines are updated in this job. The brief's sentence 'recent commit subjects' (steward.rs:1346) is reworded."
+    },
+    {
+      "name": "Requests on REQUEST_CHANNEL",
+      "dependent": "crates/athena-core/src/plan.rs improvement turn (tests at :2200-2304), `improvement_requests` (steward.rs:378), drain.rs:5636-5654 (`queued_work`, `approved_work`), reading.rs:1817 (`DRAINED_CHANNELS`)",
+      "kind": "code",
+      "test": "Existing plan.rs `improvement_turn_puts_a_steward_request_among_the_first_three_dispatches` and tests/drain.rs; they build such requests directly.",
+      "reason": "A review request is an ordinary `Request` with channel `steward`, built by `RequestQueue::apply` (:910-929) through `StewardRequest::new`, which already refuses text `athena plan` would refuse. It joins the queue the same way a blind-spot request does and gets the improvement turn. The max_concurrency path in the drain treats it as any other item."
+    },
+    {
+      "name": "What counts as an open proposal",
+      "dependent": "crates/athena-core/src/work_decisions.rs:44-90 (`open_proposals`, `split_open`) and crates/athena-cli/src/drain.rs:5629, :5756",
+      "kind": "code",
+      "test": "New `a_review_run_queues_three...` asserts the number of jobs equals the number of queued requests; existing `an_unbriefed_proposal_above_the_limit_is_not_open...` (work_decisions.rs:512).",
+      "reason": "Review requests are kind `repeated-failure` (decide keeps the kind when the change is applied, steward.rs:970-974), so they are never listed as proposals and the drain cannot build a duplicate job. The outcome reports are proposals at rung `design-decisions`, above the Steward's limit and without a brief, so `open_proposals` excludes them (:57-58)."
+    },
+    {
+      "name": "Landing count that squash merges blind",
+      "dependent": "crates/athena-core/src/code_health.rs (`landings`, line 406, greps `Athena-Job:`)",
+      "kind": "code",
+      "test": null,
+      "reason": "Not changed (out of scope). The review counts changed paths from the log itself, not the trailer, so it does not depend on that count. Its fix is a likely first request the Steward queues."
+    },
+    {
+      "name": "Refusal and matching rules on request text",
+      "dependent": "crates/athena-core/tests/refusal_corpus.rs:2165-2167 (`defined_terms_cases`: the steward's blind-spot request built by `blind_spot_change`)",
+      "kind": "rule",
+      "test": "cargo test -p athena-core --test refusal_corpus (run in demonstration 5)",
+      "reason": "No parser, stem list, stop list or reading check is added. Review requests go through the existing `StewardRequest::new`, which the corpus case at :2165 already exercises. The new refusals are validations of the model's report. Input forms: a fourth request-bound item; an item citing one job; an item citing only paths or commits; an item without a `review:` key; an item carrying an owner brief; a blind spot in a review. All are covered by the unit tests named in demonstrations 2-3, so no corpus case is added. Expected share of past accepted readings newly refused by the reading rules: 0%."
+    },
+    {
+      "name": "Decision log gate for a job that edits docs/decisions.md",
+      "dependent": "docs/decisions.md and docs/decision-links.toml ([[governs]] at :293 covers only D08's paths); the decision gate in crates/athena-core/src/run/checks.rs:80 (`decision_gate`)",
+      "kind": "rule",
+      "test": null,
+      "reason": "D227 is appended and uses no 'Amends' or 'Supersedes' phrase, so no [[link]] is added or required, and steward.rs, roles.rs and records.rs are in no [[governs]] entry. docs/decision-links.toml is therefore not changed."
+    },
+    {
+      "name": "Triggers and cap are code constants",
+      "dependent": "athena.toml, defaults.toml, .github/workflows, records/",
+      "kind": "host_setting",
+      "test": null,
+      "reason": "No key is added or read; the stamp is a plain file in the state directory next to `steward-count` and `steward-error.txt`, which `StateDir` already owns. The producer snapshot has no records/ (docs/system-facts.md), and the role record is written by `run` at run time."
+    }
+  ],
+  "demonstrations": [
+    {
+      "criterion": 1,
+      "method": "Static check of the final tree. This grep finds nothing. `grep -n \"version: 4\\|steward-4\\|at most three\" crates/athena-data/src/roles.rs crates/athena-data/src/records.rs` finds the version-4 definition, the path assertions and the prompt wording, and `git status --short` shows no change under records/. Then `cargo test -p athena-data roles` runs the steward tests, with the prompt-length assertion raised in step 2.",
+      "command": "grep -n \"steward-3\" crates/athena-data/src/roles.rs crates/athena-data/src/records.rs",
+      "observes": "No `steward-3` in the two files. `steward()` has `version: 4`. Both path assertions read `records/roles/steward-4.json`. The prompt names the week's changes to main, job outcomes, interventions and design notes, the repeatedly patched areas with the design fact under each, and at most three design-level requests with evidence. No path under records/ is changed.",
+      "fails_without": null
+    },
+    {
+      "criterion": 2,
+      "method": "Static check plus the unit test `the_review_brief_lists_sources_says_the_owner_is_not_asked_and_asks_for_no_owner_brief`. The test calls `brief(.., Some(&ReviewBrief{..}))` and asserts the sources and the 'not asked' text. It also asserts that a plain `brief(.., None)` is unchanged: no 'Weekly review' heading. A second test, `a_review_item_with_a_brief_is_rejected`, passes a review item carrying a brief to `validate_items_for(.., true)` and asserts it is rejected.",
+      "command": "grep -n \"GIT-LOG.txt\\|changed file names\\|records/interventions\\|records/restarts\\|docs/design\\|is not asked\\|at most 3\" crates/athena-core/src/steward.rs",
+      "observes": "The review section names the git log with changed file names, `records/jobs` outcomes, `records/interventions`, `records/restarts` and `docs/design`, and says the owner is not asked. A review item that carries an owner brief is refused with a reason.",
+      "fails_without": null
+    },
+    {
+      "criterion": 3,
+      "method": "Core unit tests in crates/athena-core/src/steward.rs (module tests), run through `run`. `a_review_run_queues_three_of_four_requests_and_rejects_the_fourth`: the Athena comes from the existing `code_health::tests::athena_in` (a scratch git repo with athena.toml and defaults.toml, as `structural_requests` uses). The test then sets `athena.driver = Arc::new(FakeAgentDriver::new(script))`, where the script returns `FakeTurn::output(json!({\"items\": [4 items]}))` for `Role::Steward`. Each item is kind repeated-failure, rung implementation, key `review:a`..`review:d`, with two Job refs and a request with bullets and a `Files:` line. The test seeds `steward-last-review` 8 days before `now` and calls `run(&athena, &FakeView, &RequestQueue, &steward(at), now)`. `FakeView` is a test `View`: `records()` returns `records_with_jobs(..)`, `workspace(dir)` creates the directory and writes a GIT-LOG.txt, and `history()` is None. The test then loads `Records::load(&athena.git, head)` and counts requests on REQUEST_CHANNEL. A second test, `a_review_item_citing_one_instance_is_rejected`, runs one item citing one job through `validate_items_for(.., true)` and through `run`. A third test, `a_routine_run_is_not_capped_at_three`, runs the same four items with the stamp 1 day old and asserts all four queue, so the cap is review-only.",
+      "command": "cargo test -p athena-core steward",
+      "observes": "Four review items reported; Report.queued and applied have 3; Report.rejected has exactly 1 entry that names `review:d` and 'at most 3'; Records has 3 jobs with channel `steward` and 3 work items of kind repeated-failure. The one-instance item is rejected with 'not a general weakness'. The routine run queues 4.",
+      "fails_without": "Delete the check `request_bound > MAX_REVIEW_REQUESTS` in `validate_items_for`: the test then sees four queued requests (`report.applied.len() == 4`) and no rejection, and fails. Remove the review key or Job/Commit check and `a_review_item_citing_one_instance_is_rejected` or the key-prefix test fails.",
+      "seam": "Production entry point: `athena_core::steward::run`, with guards: not nested, `view.records()` Ok, `claim_review` due (stamp 8 days old). Fake: `FakeAgentDriver::new(script)` injected by assigning `athena.driver` on the Athena from `code_health::tests::athena_in`, which exists (code_health.rs:1247 and fake.rs:60). `FakeView` is a small test `View` impl; it carries no logic under test. `View::history` is added in step 3; `athena_in` and `FakeAgentDriver::new` exist."
+    },
+    {
+      "criterion": 4,
+      "method": "Core unit tests on the pure `review_due` and on `claim_review` with a temporary state directory, built like the existing tick test: `StateDir::new(tempdir.path().join(\"repo\"))` (steward.rs:3532-3542). `the_weekly_trigger_fires_after_seven_days_and_not_before`: stamp now-8d with history None gives Some and writes the stamp; an immediate second claim gives None; stamp now-6d gives None and leaves the stamp unchanged. `the_area_trigger_fires_at_eight_patches_to_one_file_since_the_stamp`: stamp now-1d; history text with 8 commits after the stamp touching `crates/x/src/a.rs` gives Some(area), 7 gives None, 8 where one is before the stamp gives None, and 8 touching only tests.rs, docs/ or CHANGELOG.md gives None. `a_first_look_seeds_the_stamp_and_starts_nothing`: no stamp gives None and writes now.",
+      "command": "cargo test -p athena-core steward",
+      "observes": "Weekly: due at 8 days, not at 6, stamp rewritten to `now` after a start, no second start. Area: due at 8, not at 7, only counted after the stamp and only for production source files. Seed: no start, stamp written.",
+      "fails_without": "Disable the weekly branch (`now - last >= 7 days`) and the weekly test fails; the area test still passes. Disable the area branch (`count >= AREA_PATCHES`) and the area test fails; the weekly test still passes. Skip the stamp write in `claim_review` and the 'second call starts nothing' assertion fails.",
+      "seam": "Production entry points: `steward::claim_review` and `steward::review_due`, added in step 4. Fixture: a temporary `StateDir`, which exists (`StateDir::new`, used at steward.rs:3534). The history text is built by a test helper in the same format `GitView::history` writes; a separate test, `the_git_view_history_lists_changed_paths`, uses the existing `scratch_repo` (steward.rs:3545) to check that `GitView::history()` really emits that format, with a parseable header and the changed paths."
+    },
+    {
+      "criterion": 5,
+      "method": "Run the three checks Athena runs on the final tree: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Also run `cargo test -p athena-core --test refusal_corpus` and `cargo test -p athena-cli --test steward`. The existing steward tests in crates/athena-cli/tests/steward.rs use fresh state directories, so they only seed the stamp and stay routine runs. `roles_and_work_items_have_paths_schemas_and_round_trip` (records.rs:2757) passes with version 4.",
+      "command": "cargo test --locked",
+      "observes": "All pass. In crates/athena-cli/tests/steward.rs, `the_fifth_finished_task_starts_the_steward_and_the_fourth_does_not` still sees one 'steward' line on the fifth task and none on the fourth. `scripted_output_with_a_real_gap...` still sees 2 work items and 1 queued request.",
+      "fails_without": "Not applicable: a regression check. The existing steward tests assert the unchanged cadence, validation, blind-spot and queued-request behavior.",
+      "seam": "Production entry points: the whole test suite. Existing fixtures only: `Fixture` and `Scenario` in crates/athena-cli/tests/common. A new cli test, `a_due_review_reads_changed_paths_and_queues_three_requests`, is added in crates/athena-cli/tests/steward.rs. It uses the real `GitView` with a fixture stamp 8 days old, scripts four review items through `steward_scenario`, and checks GIT-LOG.txt in the workspace shows changed file names and that exactly three requests are queued. It also does `steward::wait_for_background`. The `View` default method keeps `LosesTheGitLog` and `Unreadable` (tests/steward.rs:437, 474) compiling."
+    },
+    {
+      "criterion": 6,
+      "method": "Static check. Also `grep -n \"Where the Steward's instructions live\\|review pass\" docs/design/roles-and-ladder.md`, and `git diff docs/decisions.md` shows only appended lines (additions after D226, none removed or edited).",
+      "command": "grep -n \"^## D227\\|Don't send it to me. It should feed into Athena\" docs/decisions.md",
+      "observes": "D227 has a Provenance bullet quoting the words and records no-new-role, the Implementation rung, the cap of 3, both triggers and the kind choice. roles-and-ladder.md states that the Steward's instructions live in roles.rs `STEWARD_PROMPT` and steward.rs `brief`, `validate_items_for`, `run` and `note_finished`, and describes the pass. No existing decisions line changes. The phrase 'Amends'/'Supersedes' is absent from D227, so the decision-link gate needs no link.",
+      "fails_without": null
+    },
+    {
+      "criterion": 7,
+      "method": "Static check. `git diff --stat` lists only the planned deliverables; `grep -n \"review\" CHANGELOG.md | head -5` finds the entry; `git status` shows no change to athena.toml, defaults.toml, .github/workflows or records/.",
+      "command": "git status --short",
+      "observes": "CHANGELOG.md has an Unreleased entry for the Steward's review pass. The changed paths are limited to steward.rs, roles.rs, records.rs, the cli steward test, CHANGELOG.md, docs/decisions.md and docs/design/roles-and-ladder.md.",
+      "fails_without": null
+    },
+    {
+      "criterion": 8,
+      "method": "The test builds `brief(.., Some(&ReviewBrief{ earlier: vec![(\"review:restart-recovery:2026-12-24\", ..)], .. }))` and asserts the section lists the earlier key, tells the Steward to count the patches to that area since that request, to report whether the count fell, and to use key `review-outcome:`. Static check: the grep above on the design note. The `earlier` list is built in `run_pass` from `records.work_items` whose key starts `review:`; a core test with a seeded earlier work item checks that it reaches the brief.",
+      "command": "cargo test -p athena-core steward",
+      "observes": "The brief lists each earlier review request and tells the Steward to count, per area, the patches since that request and report whether the count fell. The design note states the pass is judged by that count, not by requests queued. This is prose-only for the comparison and is marked so in D227; Athena enforces only the list and the `review-outcome:` unqueued rung.",
+      "fails_without": "Remove the 'earlier review requests' lines from `brief` and the test `the_review_brief_asks_for_the_patch_count_since_each_earlier_request` fails. Remove the roles-and-ladder.md sentence and `grep -n \"count falling\\|not by the number of requests\" docs/design/roles-and-ladder.md` finds nothing.",
+      "seam": "Production entry point: `steward::brief`, taking `Option<&ReviewBrief>` (step 6). Fixture: an in-memory `Records` with a `WorkItem` keyed `review:...` via the existing helpers at steward.rs:2251-2293. Both exist today apart from the new parameter."
+    }
+  ],
+  "open_questions": [
+    "User: Is a file in production source (8 commits touching it since the last review) the right first threshold for 'one area keeps getting patched'? It is a constant in steward.rs; lower it if the trigger should fire sooner (large files such as crates/athena-cli/src/drain.rs were touched 40 times in the last 200 commits, so the area trigger will fire in the first week of use)."
+  ],
+  "producer_section_sha256": "8f2b1eb13f85012b3a17b7e5ef3b880f0e8573c27389ca24248897b1b53d6c43"
+}
