@@ -1,0 +1,41 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261225-063417-nq7c",
+  "at": "2026-12-25T06:34:17.292183829Z",
+  "trigger": "intervention",
+  "job": "20261225-050353-4d2a",
+  "intervention": "20261225-063409-fnrj",
+  "class_of_work": "other",
+  "category": "mistake",
+  "what_happened": "The person running Athena queued a retry by hand (20261225-050353-4d2a) for a failed job. They did not know the queue would write its own retry. The queue later wrote one (20261225-063132-tyn6). The hand retry was closed as a duplicate so the same fix would not be paid for twice, and the queue's own retry continues. No job work was judged.",
+  "failure_class": "20261101-102401-ctwt",
+  "new_class": false,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "Hand-run commands are not tied to what Athena itself is about to do. Athena does not show that a failed job has an automatic retry pending or due, and the command that queues a request does not check whether a retry of the same job already exists or will be written. The person running Athena therefore acts from an assumption about the queue's behavior, and the duplicate is found only after both exist.",
+  "other_causes": [
+    "The rule for when the queue writes its own retry of a failed job, and how long that takes, is not written where the person running Athena checks before retrying by hand."
+  ],
+  "open_hypotheses": [
+    "The hand retry was queued about 90 minutes before the queue's own retry appeared (ids 050353 and 063132). The fields do not show whether the automatic retry was delayed, or whether it would have been written at all at the time of the hand retry.",
+    "The fields do not show whether the hand retry had already spent money before it was closed.",
+    "The fields do not show whether the queue's retry was written by the failure review or by another path, or why that path did not see the existing hand retry of the same job."
+  ],
+  "contradictions": [
+    "The queue's own retry was written after the hand retry already existed, so a check only at hand-queue time would not have found a duplicate; the check is also needed where Athena writes its automatic retry."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Add a duplicate-retry check in code on both sides. When a request or retry is queued by hand for a failed job, Athena looks for an open or pending retry of that job and refuses or warns, naming it. When Athena's failure review is about to write its own retry, it looks for an open hand-queued retry of the same job and skips writing a second one. `athena status` shows for each failed job whether an automatic retry is pending or already queued, so the person running Athena can see it before acting.",
+  "proposed_request": "Stop duplicate retries of the same failed job.\n\nBackground: on 2026-12-25 the person running Athena queued retry 20261225-050353-4d2a by hand for a failed job. The queue later wrote its own retry, 20261225-063132-tyn6, for the same job. The hand retry had to be closed by hand so the fix was not paid for twice. This is class 20261101-102401-ctwt.\n\nOutcome wanted: at most one open retry exists for a failed job at any time, whoever writes it, and the person running Athena can see beforehand whether Athena will retry a job itself.\n\nAcceptance criteria:\n- When a retry or follow-up of a failed job is queued by hand and an open retry of that job already exists, the command refuses and names the existing retry's id. An explicit override flag allows it and records the override.\n- When Athena's own failure handling is about to write a retry for a failed job and an open retry of that job already exists (including one queued by hand), it writes no second retry and records which existing retry it deferred to.\n- `athena status` shows, for each failed job, one of: an automatic retry is pending, a retry is queued (with its id), or no retry will be written (with the reason).\n- Tests cover both orders: hand retry first and then the automatic one, and automatic retry first and then the hand one. In each, exactly one open retry remains. The fixtures use the record shapes the real retry writers produce, not hand-built ones.\n- A test shows that a retry of a different failed job is not refused.\n- CHANGELOG.md has an entry for the change.",
+  "evidence": {
+    "model": "claude-fable-5-2",
+    "cost_usd": 0.32331600000000005,
+    "input_tokens": 2,
+    "output_tokens": 1491
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
