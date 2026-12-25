@@ -23,12 +23,12 @@ whole. Each fact names its source. Where the source is a request and not code, t
   these sets. A test (`system_facts_budgets_match_computed`) fails when a line below differs from the computed
   value; update the line, never the budget, to fix it. Line form: `- budget <set>: <size> of <budget>`.
   Source: `BudgetSet::budget` in `crates/athena-context/src/lib.rs`; `crates/athena-cli/tests/budgets.rs`.
-  - budget contract: 299 of 350
-  - budget reader: 1976 of 2000
-  - budget producer: 1106 of 1200
-  - budget verifier: 1286 of 1300
-  - budget planner: 1177 of 1200
-  - budget critic: 1191 of 1300
+  - budget contract: 310 of 350
+  - budget reader: 1987 of 2000
+  - budget producer: 1117 of 1200
+  - budget verifier: 1297 of 1300
+  - budget planner: 1188 of 1200
+  - budget critic: 1202 of 1300
 - **Banned words.** The boundary scan fails any tracked file naming who runs Athena or the machine it runs
   on. The list is not repeated here, so this file passes the scan. Source: `boundary_words()` in
   `xtask/tests/policy.rs`. Email-like text is checked by the `[personal_data]` allow-list in `athena.toml`;
