@@ -531,7 +531,7 @@ mod tests {
     fn the_contract_keeps_one_rule_per_line_as_measured() {
         // The measured 294 tokens were for 977 bytes with one rule per line (design §12, E8); the trimmed
         // wording is pinned exactly so a silent change in either direction fails.
-        assert_eq!(CONTRACT.text.len(), 897);
+        assert_eq!(CONTRACT.text.len(), 930);
         assert_eq!(
             CONTRACT
                 .text
