@@ -1,0 +1,45 @@
+{
+  "schema": "athena.introspection/1",
+  "id": "20261225-050336-3mp7",
+  "at": "2026-12-25T05:03:36.162298582Z",
+  "trigger": "rejection",
+  "job": "20261224-213702-bqtv",
+  "intervention": null,
+  "class_of_work": "code",
+  "category": "rejected",
+  "what_happened": "Job 20261224-213702-bqtv was meant to stop leftovers from the fails-without build (a build of the reverted copy) from reaching the verifier's build. It was rejected at the final verdict with 2 of 7 acceptance criteria unmet, 1 blocker and 2 major findings. One check failed: the recorded `cargo test --locked` check. The failing test is the job's own new outcome test, `the_verifiers_build_after_the_fails_without_run_compiles_the_candidate_not_the_reverted_copy` (run/tests.rs:11912). In the check run it printed `base` where `candidate` was expected, with the fix in place, so the fix in `clean_demonstration_build` does not work in that environment. `xtask test-shard 5 6` did not finish. The producer had marked both criteria met: the same test passed in its own run, and the whole athena-core suite passed in parallel (1806 passed). It left the workspace `cargo test --locked` to Athena's checks. The two major findings say criteria 1 and 4 cite no command that ran (D43). The policy hook denied 5 producer commands, including a `cargo test -p athena-core --lib fails_without` run, and 1 verifier command that looked at CI's sccache and RUSTC_WRAPPER settings.",
+  "failure_class": "20261225-050418-ak15",
+  "new_class": true,
+  "earlier_cases": [],
+  "decisions_matched": [],
+  "cause": "The producer can only prove a build-behavior fix in its own environment. The recorded check runs in a different one, and the first run of the job's new test there is the final verdict, when no producer round is left to react. Nothing tells the producer how the check environment builds (compiler wrapper, cache, build path, environment variables), and nothing runs the tests a diff adds under those conditions earlier. For a job whose whole subject is what cargo rebuilds or reuses, a local pass therefore says little about the check run.",
+  "other_causes": [
+    "The policy hook denied 5 producer commands, including a targeted `cargo test -p athena-core --lib fails_without` run and a read of the env_pass settings in athena.toml, which may have limited how well the producer could check the fix against other environments.",
+    "The producer did not run the workspace `cargo test --locked` and left it to Athena's checks, yet marked the criterion that depends on that check as met."
+  ],
+  "open_hypotheses": [
+    "The check environment uses a compiler cache or wrapper (sccache, RUSTC_WRAPPER) that serves the reverted copy's output even after `clean_demonstration_build` removes the workspace crates' output. The verifier tried to look at this and the command was denied.",
+    "The verifier's build path or the passed-through environment differs in CI, so `clean_demonstration_build` cleans a different directory from the one the test's verifier build uses.",
+    "Cargo's freshness check (file times or fingerprints) treats the reverted output as fresh in CI but not locally, for example because of file-time granularity or checkout times.",
+    "The test fails in CI only alongside other tests that share the build path or slot, a load or ordering effect that the producer's parallel athena-core run did not hit.",
+    "The D43 findings on criteria 1 and 4 may be the evidence rule misfiring on a command that ran and failed (class 20261112-190116-dxaz), not missing evidence. The producer's evidence does name commands."
+  ],
+  "contradictions": [
+    "The producer's evidence for both unmet criteria names commands that ran (`cargo test -p athena-core <test name>`, the whole `cargo test -p athena-core`, fmt and clippy), yet the verifier's major findings say the evidence cites no command that ran (D43).",
+    "The fix and test did work in one real environment: the test passed for the producer and the whole athena-core suite passed in parallel (1806 passed, 0 failed). The fix is therefore not simply wrong, and the specific environment difference is not identified in the given fields."
+  ],
+  "prevention_kind": "code-check",
+  "prevention": "Before the verifier stage, Athena runs every test the diff adds or changes under the recorded check's conditions: the same environment variables, compiler wrapper and cache settings, build path and user. If one fails, the output goes back to the producer while it still has a round left. The producer's brief states those check-environment settings, so a build-behavior fix is designed against them. This would catch the whole class of fixes that hold only in the producer's environment before the final verdict.",
+  "proposed_request": "Run a job's new and changed tests under the recorded check's conditions before the verifier stage, and tell the producer what those conditions are.\n\nBackground: job 20261224-213702-bqtv was rejected because its new outcome test passed for the producer but printed `base` where `candidate` was expected in the recorded `cargo test --locked` check. The failure was seen only at the final verdict.\n\nOutcome: a fix that works only in the producer's environment is found while the producer can still act on it.\n\nAcceptance criteria:\n- After the producer finishes and before the verifier starts, Athena finds the tests the diff adds or changes and runs them with the same environment variables, compiler wrapper and cache settings, build path and user as the recorded `test` check. A test in crates/athena-core drives the real path and shows this run happens.\n- If any of those tests fails, the job goes back to the producer with the failing test name and assertion output, provided a producer round remains. Otherwise the failure is recorded as it is today. A test shows both cases.\n- The producer's brief lists the check environment's settings that affect builds: which environment variables are passed through, any compiler wrapper or cache, and the build path. A test checks the brief against the config values, staying within the prompt set's token budget.\n- A test reproduces the 20261224-213702-bqtv shape: a new test passes under the producer's settings and fails under the check's settings. It shows the early run reports the failure before the verifier stage.\n- The existing recorded checks and the final verdict are unchanged. `fmt`, `clippy` and `test` pass on the final tree.\n- CHANGELOG.md has an entry, and a decision is appended to docs/decisions.md if an earlier decision on check order or the producer's brief is amended.\n\nSeparately, re-ask job 20261224-213702-bqtv once the cause of the `base` result in the check environment is diagnosed with commands that ran there. Check first whether a compiler cache or wrapper serves the reverted copy's output.",
+  "evidence": {
+    "model": "claude-fable-5-2",
+    "cost_usd": 0.385768,
+    "input_tokens": 2,
+    "output_tokens": 3472
+  },
+  "status": "recorded",
+  "failure": null,
+  "flags": [],
+  "dropped_ids": [],
+  "from_jev": false
+}
