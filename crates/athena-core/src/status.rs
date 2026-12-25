@@ -556,7 +556,8 @@ pub struct StatusView {
     pub lines: Vec<crate::scope_guard::LineMark>,
     /// The open repeated causes from Hestia's error review (`crate::hestia::repeated_causes`): causes that
     /// occurred in two or more distinct jobs and whose root-cause request has not landed, each with its count
-    /// and the request that addresses it. Empty when there are none. Causes in a stage that `athena.toml` has
+    /// and the request that addresses it. A cause with a recorded fix is listed only when two or more jobs that
+    /// ran after the fix landed show it again (`fixed_by`, `after_fix`). Empty when there are none. Causes in a stage that `athena.toml` has
     /// switched off are not here; see `dormant_causes`.
     pub repeated_causes: Vec<crate::hestia::RepeatedCause>,
     /// One line per repeated failure class joining it to its addressing request and the outcome of that
@@ -1336,11 +1337,18 @@ impl Athena {
         let (repeated_causes, dormant_causes) =
             crate::hestia::split_dormant(open_causes, &disabled);
         for c in repeated_causes.iter().filter(|c| c.request.is_none()) {
-            next.push(format!(
-                "repeated cause in {} jobs has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
-                c.jobs.len(),
-                c.cause
-            ));
+            match c.fixed_by.as_deref() {
+                Some(fix) => next.push(format!(
+                    "the fix did not work: cause seen in {} jobs that ran after job {fix} landed and has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
+                    c.jobs_after_fix(),
+                    c.cause
+                )),
+                None => next.push(format!(
+                    "repeated cause in {} jobs has no root-cause request   # {} · Athena queues it at the next drain or sweep (athena hestia review --backfill does it now)",
+                    c.jobs.len(),
+                    c.cause
+                )),
+            }
         }
         // A spec that cannot be read or parsed lists nothing here; the sweep's spec pass reports it.
         let spec_gaps = crate::hestia::spec_gaps_at(&self.git, &head).unwrap_or_default();

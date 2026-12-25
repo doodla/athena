@@ -233,22 +233,61 @@ cause shown is the earliest introspection's wording.
 **Repeat.** A cause is a repeat when its introspections are about two or more distinct jobs (`REPEAT_JOBS`).
 Two introspections of one job are one job, so a single job that failed twice is not a repeat.
 
-**Request and dedupe.** When the just-recorded introspection makes its cause a repeat, and no open or landed
-request cites any introspection of that cause, the review queues one request through the shared steward request
-builder (`steward::StewardRequest`). The request is at `Priority: high` (Hestia never queues urgent; that level is for a person), asks for the root cause to be fixed
-where it originates, cites every introspection id of the group with the job and the prevention each proposed,
-and has acceptance bullets that are checked by the builder's own parse. A request cites a cause when its text
-contains one of the group's introspection ids, so a third introspection of a cause finds the open request and
-queues nothing. A request counts while it is open (not closed) or landed. A request that was rejected, failed or
-closed by Hestia itself (to queue it again) does not, so a cause whose fix did not land can get a new request.
-A request a person closed with `athena close` counts until an introspection of the cause is recorded after the
-close, so the review does not queue again what a person turned down. The review does not fix the cause
-itself; the request runs as a job under the usual checks and the independent verifier.
+**Request and dedupe.** When the just-recorded introspection makes its cause a repeat, and no open request cites
+any introspection of that cause and no fix covers it (below), the review queues one request through the shared
+steward request builder (`steward::StewardRequest`). The request is at `Priority: high` (Hestia never queues
+urgent; that level is for a person), asks for the root cause to be fixed where it originates, cites every
+introspection id of the group with the job and the prevention each proposed, and has acceptance bullets that are
+checked by the builder's own parse. A request cites a cause when its text contains one of the group's
+introspection ids, so a third introspection of a cause finds the open request and queues nothing. A request
+holds the cause back while it is open (not closed). A request that was rejected, failed or closed by Hestia
+itself (to queue it again) does not, so a cause whose fix did not land can get a new request. A request a person
+closed with `athena close` holds it back until an introspection of the cause is recorded after the close (after
+the newest sighting once a fix exists), so the review does not queue again what a person turned down. The
+scope guard's own close, "closed: superseded: the work it asks for landed as job ...", is not a person's
+close: it names a fix. The review does not fix the cause itself; the request runs as a job under the usual
+checks and the independent verifier.
+
+**The fix link** (`fixing_job`). A cause's fix is the latest landed job reached from a request that was filed for
+the cause. A request was filed for the cause when it cites at least one of its introspection ids and those ids
+are a strict majority of all the introspection ids it cites; a request that cites one id of the cause among
+several of another was filed for the other, and a tie is not a majority. From such a request the fix is found
+three ways: the request itself when it landed; the jobs that retry it, and the jobs that retry those ("try again
+on <job>", read by `reading::retried_job`), when they landed; and the job that its superseded close names
+(`scope_guard::SUPERSEDED_PREFIX`, `scope_guard::superseded_job`), when that job landed. The landing time is that
+job's own late or final outcome time. A later landing replaces an earlier one, so a request filed because a fix
+failed becomes the new fix once it lands.
+
+**The job-date boundary.** Only a sighting after the fix counts against it. A sighting is an introspection of the
+group about a job that ran after the fix landed. When a job ran is the dispatch time in its job record, else the
+time in its job id (UTC), and the introspection's own time only when neither is known: it is when the failure was
+written up, which can be weeks after the job ran. Fewer than `REPEAT_JOBS` distinct jobs after the fix is not a
+repeat: the cause is fixed, `repeated_causes` holds the fixing job as its landed request, and the status page
+lists nothing.
+
+**The report and the check before filing.** With two or more distinct jobs after the fix, the fix did not work.
+`athena status` says so and names the fixing job, and the review queues one request that names the fixing job
+("the fix did not work"), counts only the sightings after it and cites only their introspections. When the review
+finds a cause that has a fix and fewer than two jobs after it, it queues nothing and prints one `hestia` line
+that names the fixing job. The check reads the records only; Hestia does not build or run tests on the current
+code.
+
+**The case this was built from (request 20261221-021242-9tde).** Five introspections of one cause were about
+five jobs. No request citing them had landed: 20261110-124254-zegf and 20261110-151108-70nx were rejected,
+20261110-163344-3gaa ("try again on" the second) was rejected, and the fix landed as job 20261219-220502-jmrc
+("try again on" 3gaa) on 20 December. The citing request 20261110-174034-7xwj was then closed as "superseded: the
+work it asks for landed as job 20261219-220502-jmrc". Two of the five introspections, 20261214-205158-hn30 and
+20261215-184528-xh9x, were written on 14 and 15 December about early-November jobs (20261108-083542-0bkk and
+20261109-095039-c6ce). The old rule found no landed citing request and counted the write-ups as new, so the
+cause was filed again as 20261221-021242-9tde. With the fix link, at that time, the fix is
+20261219-220502-jmrc, no job ran after it, and nothing is filed. The tests rebuild this shape from those ids (`the_december_case_*` in
+`hestia.rs`).
 
 **Status.** `athena status` lists each open repeated cause (`StatusView::repeated_causes`): the count of
 introspections, the number of distinct jobs, the cause, its class, the introspection ids, and the request that
-addresses it (or "no request yet", which also adds a line to the next steps). A cause drops off the list when its
-request has landed.
+addresses it (or "no request yet", which also adds a line to the next steps). A cause with a fix is listed only
+when the fix did not work, with the line "the fix did not work: job <fix> landed", the count of sightings after it
+and their introspection ids. A cause drops off the list when its request has landed.
 
 **Scope guard counting.** A related change in `scope_guard.rs` makes the guard count attempts per line of work
 instead of per job id. A line joins a request, the request it retries ("try again on <job>", the previous job of

@@ -7528,3 +7528,72 @@ should replace those estimates with its figures.
   `cargo test -p athena-cli --test drain`, `cargo test -p athena-core --lib` on the changed tests and
   `cargo test -p athena-context --lib reader_brief`. Not measured: how often the reader keeps its criteria on a real
   re-read.
+
+## D226 · The error review links a repeated cause to the job that fixed it, counts only the jobs that ran after that fix, and files nothing for a fixed cause with no later job
+
+- **Status:** Accepted and built; files fewer root-cause requests (a fixed cause that a late write-up of an old job
+  used to reopen) and reports a real recurrence as "the fix did not work". Files:
+  `crates/athena-core/src/hestia.rs`, `crates/athena-core/src/scope_guard.rs`, `crates/athena-core/src/status.rs`,
+  `crates/athena-core/src/learning.rs`, `crates/athena-cli/src/display.rs`,
+  `crates/athena-core/tests/refusal_corpus.rs`, `docs/design/hestia.md` and `CHANGELOG.md`.
+- **Case:** Request 20261221-021242-9tde. Five introspections of one cause (about five jobs) had no landed citing
+  request: 20261110-124254-zegf and 20261110-151108-70nx were rejected, 20261110-163344-3gaa ("try again on" the
+  second) was rejected, and the fix landed as retry job 20261219-220502-jmrc ("try again on" 3gaa) on 20 December.
+  The citing request 20261110-174034-7xwj was then closed as "superseded: the work it asks for landed as job
+  20261219-220502-jmrc". Two of the five introspections, 20261214-205158-hn30 and 20261215-184528-xh9x, were written
+  on 14 and 15 December about early-November jobs (20261108-083542-0bkk and 20261109-095039-c6ce). The review found
+  no landed citing request and filed the cause again at 02:12 on 21 December. The user asked why something that was
+  fixed is pointed to again. Job 20261221-162303-2f9c, the first attempt at this change, was rejected: its fix link
+  followed only a landed citing request, compared the time an introspection was written, and one cited id made a
+  request the fix of the whole cause.
+- **Root cause:** `addressing_request` in `crates/athena-core/src/hestia.rs` took any landed request whose text held
+  one id of the cause as the cause's remedy, and compared its landing with the time of the newest introspection. Fixes
+  land through "try again on" retries and the scope guard's superseded close as often as through the citing request,
+  so the link was missing; an introspection's time is when the failure was written up, not when the job ran; and one
+  cited id said nothing about which cause the request was filed for.
+- **Decision:** (1) A request is filed for a cause when it cites at least one of the cause's introspection ids and they
+  are a strict majority of all introspection ids it cites. (2) The fix of a cause is the latest landed job reached from
+  such a request: the request, the jobs that retry it or retry those (`reading::retried_job`), or the job its
+  superseded close names (`scope_guard::SUPERSEDED_PREFIX`; `superseded_why` writes the text and `superseded_job` reads
+  it back, so writer and reader share one format). The landing time is that job's own outcome time; a later landing
+  replaces an earlier one. (3) A sighting counts against the fix only if the job it describes ran after the landing:
+  the job record's dispatch time, else the time in its id, else the introspection's own time. (4) `REPEAT_JOBS` and
+  `is_open` use the distinct jobs of those sightings once a fix exists. (5) The review, run on a recorded
+  introspection of a cause with a fix, queues nothing when fewer than two such jobs show it and prints one `hestia`
+  line naming the fixing job. With two or more, it queues one high request that says the fix did not work, names the
+  fixing job and cites only the later introspections; `athena status` prints the same wording and the fixing job.
+  (6) A request a person closed still blocks filing, now until a sighting after the close; the scope guard's superseded
+  close is not a person's close. The gate review keeps its old walk (`Scope::Gate`).
+  Exits of the changed review: a recorded introspection that is not a case, or whose cause is not yet in two jobs,
+  does nothing as before; a fixed cause with fewer than two jobs after the fix prints the line and writes nothing, and
+  `athena status` does not list it; a fixed cause with a recurrence and an open or person-closed request does nothing;
+  a fixed cause with a recurrence and no request queues one request; records that cannot be read, or a request text the
+  boundary refuses, print "the error review could not run" and write nothing, and the next review or the backfill
+  reaches the same plan. The backfill skips a fixed cause with the reason "request <fix> has landed; it fixed the cause
+  and no job that ran after it shows it".
+- **Limits:** The check reads the records; Hestia does not build or run tests on the current code. The citing rule is a
+  heuristic: a request for one cause that cites more ids of another is not read as that cause's fix. An open retry job
+  is not an open request (its text cites no id), so a filing is still possible while it runs. A job that ran across the
+  landing counts as before it, which files less. The tests rebuild the 21 December shape from the recorded ids and
+  outcome times, with request texts written for the test. One existing assertion changed by design: after a
+  landing, one newer write-up of an older job no longer reopens the cause (`a_landed_request_stops_addressing_a_cause_that_recurs_after_the_landing`
+  now needs two jobs that ran after it). No stage speed-up is claimed: the effect is fewer filed jobs.
+- **Alternatives:** Requiring at least two jobs of the cause among the request's cited ids: rejected, it drops a person's
+  one-id request, which is a real fix. Treating any request that holds one id as the fix (the old rule): rejected, it is
+  the reported fault. Reading the superseded close as a person's close in the cause walk: rejected, it hid the job the
+  close names. Editing `closed_by_person` for every caller: rejected, the gate review has no fix link. Copying the walk
+  into a second function: rejected, two loops drift. A new record for the link: rejected, the links are in the records
+  already and a new record needs schema work. Running a build and the tests in the review: out of scope.
+- **Reversal cost:** Restore the landed-request branch for the cause walk, drop `fixed_by` and `after_fix` and the
+  recurrence text, and drop this entry. Expected share of past accepted readings newly refused by the reading rules: 0%
+  (a new accepted case in `tests/refusal_corpus.rs` holds the new request lines).
+- **Provenance:** Sri's request of 21 December ("build all five") and the question in the request that retried
+  20261221-021242-9tde: if something was fixed, why is it getting pointed to again. Records read: requests and outcomes of
+  20261110-124254-zegf, 20261110-151108-70nx, 20261110-163344-3gaa, 20261110-174034-7xwj, 20261219-220502-jmrc and
+  20261221-021242-9tde, and the verifier's findings on 20261221-162303-2f9c. Each rule was checked against the recorded
+  case: the citing rule against the shape of 20261221-021229-yfvy (one id of this cause among three of another), the
+  retry line against 20261110-163344-3gaa and 20261219-220502-jmrc, the superseded close against 20261110-174034-7xwj,
+  the job-date boundary against 20261214-205158-hn30 and 20261215-184528-xh9x, the pre-filing check against
+  20261221-021242-9tde, and a person's close against the existing close tests. Ran: `cargo test -p athena-core --lib hestia`,
+  `cargo test -p athena-core --lib scope_guard`, `cargo test -p athena-core --test refusal_corpus` and
+  `cargo test -p athena-cli display`. Not measured: how many filings the rule avoids in future.

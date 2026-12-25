@@ -32,9 +32,14 @@
 //! Hestia also reviews errors across jobs (`docs/design/hestia.md`, "Error review"). Every failure gets an
 //! introspection with a cause, but each one is written about one job. After an introspection is recorded,
 //! [`Athena::error_review`] groups it with the earlier ones by cause ([`cause_key`]). A cause that has occurred
-//! in two or more distinct jobs, and that no open or landed request cites, gets one high-priority root-cause request,
-//! built by [`crate::steward::StewardRequest`] and citing the introspection ids. [`repeated_causes`] lists the
-//! repeated causes for `athena status`.
+//! in two or more distinct jobs, and that no open request cites and no fix covers, gets one high-priority
+//! root-cause request, built by [`crate::steward::StewardRequest`] and citing the introspection ids.
+//! [`repeated_causes`] lists the repeated causes for `athena status`.
+//!
+//! A cause that has a fix ([`fixing_job`]: the latest landed job reached from a request filed for the cause,
+//! through its "try again on" retries or a superseded close) is judged only by the jobs that ran after the fix
+//! landed. Fewer than [`REPEAT_JOBS`] such jobs queue nothing and print one line naming the fix; that many
+//! queue one request that says the fix did not work and names the fixing job.
 //!
 //! The review only reacts to a new introspection, so causes that repeated before it existed have no request.
 //! The backfill ([`Athena::error_review_backfill`]) sweeps them. Athena runs it at the start of every drain and in
@@ -48,8 +53,9 @@
 //! `Priority: urgent` line they write). A cause whose request a person closed with `athena close` is not queued
 //! again until a new introspection of that cause is recorded after the close ([`addressing_request`]); a
 //! request Hestia closed to queue it again, or one that was rejected or failed, does not hold the cause back.
-//! A landed request likewise stops addressing a cause once a newer introspection of it is recorded after the
-//! landing, so a failure that recurs after its fix landed is queued again; an open request still addresses it.
+//! A failure that recurs after its fix landed is queued again, once it shows in [`REPEAT_JOBS`] jobs that ran
+//! after the landing (not introspections written after it: a write-up of an old job is not a recurrence); an
+//! open request still addresses it.
 //!
 //! A rule or check can be wrong. An introspection of kind `relax` or `remove` names a gate in its prevention
 //! text (`[gate: NAME] ...`, see [`crate::gate_counts`]) and is accepted only for a gate that a later try overruled
@@ -97,6 +103,7 @@ use crate::commits::{NewFile, message};
 use crate::disk::{CargoBuild, CargoBuilder, GB, cargo_lock_blob};
 use crate::gate_counts::{GateCount, gate_counts, gate_of_prevention, prevention_without_gate};
 use crate::plan::{Improvement, Priority};
+use crate::scope_guard::SUPERSEDED_PREFIX;
 use crate::state::format_bytes;
 use crate::status::{
     Bar, LandedJob, Measure, ReadingRuleStats, StageMinutes, THROUGHPUT_WINDOW, Throughput,
@@ -766,8 +773,22 @@ pub struct RepeatedCause {
     pub introspections: Vec<String>,
     /// The distinct jobs they were about, in order of first occurrence.
     pub jobs: Vec<String>,
-    /// An open or landed request that cites one of the introspections; none when no request addresses it yet.
+    /// An open request that cites one of the introspections, or one a person closed; or, for a fixed cause that
+    /// has not recurred, the job that fixed it (as a landed request). None when no request addresses it yet.
     pub request: Option<AddressingRequest>,
+    /// The job that fixed the cause: the latest landed job reached from a request filed for it ([`fixing_job`]).
+    /// None when no fix is recorded.
+    pub fixed_by: Option<String>,
+    /// The introspections of the group about jobs that ran after the fix landed, oldest first. Empty when there
+    /// is no fix.
+    pub after_fix: Vec<Sighting>,
+}
+
+/// One introspection of a cause and the job it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sighting {
+    pub introspection: String,
+    pub job: String,
 }
 
 impl RepeatedCause {
@@ -776,9 +797,30 @@ impl RepeatedCause {
         self.introspections.len()
     }
 
-    /// Whether the cause still needs work: no request addresses it, or the request has not landed.
+    /// In how many distinct jobs that ran after the fix landed the cause was seen.
+    pub fn jobs_after_fix(&self) -> usize {
+        self.after_fix
+            .iter()
+            .map(|s| s.job.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    /// Whether a fix is recorded and the cause was seen in [`REPEAT_JOBS`] or more distinct jobs that ran after
+    /// it landed: the fix did not work.
+    pub fn fix_did_not_work(&self) -> bool {
+        self.fixed_by.is_some() && self.jobs_after_fix() >= REPEAT_JOBS
+    }
+
+    /// Whether the cause still needs work. Without a fix: no request addresses it, or the request has not
+    /// landed. With a fix: only the sightings after it count, so the cause is open when the fix did not work
+    /// and no request for that has landed.
     pub fn is_open(&self) -> bool {
-        !self.request.as_ref().is_some_and(|r| r.landed)
+        let landed = self.request.as_ref().is_some_and(|r| r.landed);
+        if self.fixed_by.is_some() {
+            return self.fix_did_not_work() && !landed;
+        }
+        !landed
     }
 }
 
@@ -829,20 +871,48 @@ pub fn cause_key(records: &Records, i: &IntrospectionRecord) -> Option<String> {
 /// The request that addresses a group of introspections: an open or landed request job whose text cites one of
 /// their ids. An open one is preferred to a landed one. A request that was rejected, failed or closed does not
 /// address the cause, so the review may queue another. A landed request stops addressing the cause once an
-/// introspection of the cause is recorded after its landing (a recurrence of the failure), so the review may
-/// queue it again; an open request keeps addressing it whatever is recorded later. The exception is a request a person closed with
+/// introspection of the cause is recorded after its landing, so the review may queue it again; an open
+/// request keeps addressing it whatever is recorded later. The exception is a request a person closed with
 /// `athena close` ([`closed_by_person`]): it keeps addressing the cause until an introspection of the cause is
 /// recorded after that close, so the review does not queue again what a person turned down. An open or landed
 /// request is preferred to such a closed one.
+///
+/// This is the walk the gate review reads ([`Scope::Gate`]). The repeated causes read the same walk in
+/// [`Scope::Cause`], where a landed request is not an addressing request at all: it is a fix, found by
+/// [`fixing_job`], and only the sightings after it count.
 fn addressing_request(records: &Records, introspections: &[String]) -> Option<AddressingRequest> {
-    let mut found: Option<AddressingRequest> = None;
-    let mut turned_down: Option<AddressingRequest> = None;
     let newest = records
         .introspections
         .iter()
         .filter(|i| introspections.contains(&i.id.to_string()))
         .map(|i| i.at)
         .max();
+    let (found, turned_down) = addressing_parts(records, introspections, Scope::Gate, newest);
+    found.or(turned_down)
+}
+
+/// Which question [`addressing_parts`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Does a request already address these introspections (the gate review)? A landed request does until a
+    /// newer introspection is recorded, and a superseded close is a person's close.
+    Gate,
+    /// Is a request still open for a repeated cause? A landed request is skipped (the fix link reads it) and a
+    /// superseded close is not a person's close: the scope guard wrote it, and it names the job that landed.
+    Cause,
+}
+
+/// The walk of [`addressing_request`], returning the open or landed request that addresses the introspections
+/// and, apart, the request a person turned down that still blocks a new one. `newest` is the time a person's
+/// close or a landing is compared with.
+fn addressing_parts(
+    records: &Records,
+    introspections: &[String],
+    scope: Scope,
+    newest: Option<Timestamp>,
+) -> (Option<AddressingRequest>, Option<AddressingRequest>) {
+    let mut found: Option<AddressingRequest> = None;
+    let mut turned_down: Option<AddressingRequest> = None;
     for job in records.request_jobs() {
         let state = job.state();
         let landed = state == JobState::Closed(OutcomeState::Landed);
@@ -855,7 +925,12 @@ fn addressing_request(records: &Records, introspections: &[String]) -> Option<Ad
         }
         if matches!(state, JobState::Closed(_)) && !landed {
             let closed_at = job.outcome.as_ref().map(|o| o.at);
+            let superseded = job
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.reason.starts_with(SUPERSEDED_PREFIX));
             if closed_by_person(job)
+                && !(scope == Scope::Cause && superseded)
                 && closed_at.is_some_and(|at| newest.is_none_or(|n| n <= at))
                 && turned_down.is_none()
             {
@@ -869,6 +944,9 @@ fn addressing_request(records: &Records, introspections: &[String]) -> Option<Ad
         }
         // A landed request addressed the cases before its landing; a newer introspection is a recurrence.
         if landed {
+            if scope == Scope::Cause {
+                continue;
+            }
             let landed_at = job.outcome.as_ref().map(|o| o.at);
             if !landed_at.is_some_and(|at| newest.is_none_or(|n| n <= at)) {
                 continue;
@@ -882,7 +960,157 @@ fn addressing_request(records: &Records, introspections: &[String]) -> Option<Ad
             });
         }
     }
-    found.or(turned_down)
+    (found, turned_down)
+}
+
+/// Where the requests of the records link to each other, built once per [`repeated_causes`] call: the
+/// introspection ids each request job's text cites, and for each job the jobs whose "try again on <job>"
+/// requests retry it ([`crate::reading::retried_job`], the one reader of that form).
+struct FixLinks<'a> {
+    cited: Vec<(&'a JobRecords, Vec<&'a str>)>,
+    retries: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> FixLinks<'a> {
+    fn new(records: &'a Records) -> Self {
+        let known: BTreeSet<&'a str> = records
+            .introspections
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        let mut cited = Vec::new();
+        let mut retries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for job in records.request_jobs() {
+            let Some(request) = job.request.as_ref() else {
+                continue;
+            };
+            let ids = cited_ids(&request.text, &known);
+            if !ids.is_empty() {
+                cited.push((job, ids));
+            }
+            if let Some(retried) = crate::reading::retried_job(records, &request.text) {
+                retries
+                    .entry(retried.as_str().to_string())
+                    .or_default()
+                    .push(job.id().as_str().to_string());
+            }
+        }
+        FixLinks { cited, retries }
+    }
+}
+
+/// The introspection ids of `known` that `text` holds. Ids are 20 characters long, so the text is read in
+/// windows of that length; this finds what `str::contains` of each id finds, in one pass.
+fn cited_ids<'a>(text: &str, known: &BTreeSet<&'a str>) -> Vec<&'a str> {
+    let bytes = text.as_bytes();
+    let mut found = BTreeSet::new();
+    for start in 0..bytes.len().saturating_sub(19) {
+        if bytes[start + 8] != b'-' || bytes[start + 15] != b'-' {
+            continue;
+        }
+        if let Some(id) = text.get(start..start + 20).and_then(|w| known.get(w)) {
+            found.insert(*id);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// When a landed job landed: the time of its late outcome, else of its outcome.
+fn landed_at(job: &JobRecords) -> Option<Timestamp> {
+    (job.state() == JobState::Closed(OutcomeState::Landed))
+        .then(|| {
+            job.later_outcome
+                .as_ref()
+                .or(job.outcome.as_ref())
+                .map(|o| o.at)
+        })
+        .flatten()
+}
+
+/// The job that fixed a cause with the introspection ids `ids`, and when it landed. A request is filed for the
+/// cause when it cites at least one of its ids and they are a strict majority of all the introspection ids it
+/// cites: a request that cites one id of the cause and more ids of another was filed for the other. From each
+/// such request the fix is looked for along the links the records hold:
+///
+/// - the request itself, when it landed;
+/// - the jobs that retry it, and the jobs that retry those ("try again on <job>", [`FixLinks`]), when they landed;
+/// - the job a superseded close names ([`crate::scope_guard::superseded_job`]): the scope guard closes an open
+///   request as superseded when the work it asks for landed as another job.
+///
+/// The latest landing is the fix, the larger job id on a tie: a later fix replaces an earlier one.
+fn fixing_job(
+    records: &Records,
+    links: &FixLinks,
+    ids: &BTreeSet<&str>,
+) -> Option<(String, Timestamp)> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut landed: Vec<(Timestamp, String)> = Vec::new();
+    for (request, cited) in &links.cited {
+        let own = cited.iter().filter(|id| ids.contains(**id)).count();
+        if own == 0 || own * 2 <= cited.len() {
+            continue;
+        }
+        let mut todo = vec![request.id().as_str().to_string()];
+        while let Some(job) = todo.pop() {
+            if !visited.insert(job.clone()) {
+                continue;
+            }
+            let Some(known) = records.jobs.get(&job) else {
+                continue;
+            };
+            if let Some(at) = landed_at(known) {
+                landed.push((at, job.clone()));
+            }
+            let closed = known.later_outcome.as_ref().or(known.outcome.as_ref());
+            if let Some(named) = closed.and_then(|o| crate::scope_guard::superseded_job(&o.reason))
+            {
+                todo.push(named.to_string());
+            }
+            if let Some(next) = links.retries.get(&job) {
+                todo.extend(next.iter().cloned());
+            }
+        }
+    }
+    landed.into_iter().max().map(|(at, job)| (job, at))
+}
+
+/// When a job ran, to compare with a landing: the time its record says it was dispatched, else the time in its
+/// id (UTC, see [`RecordId`]), else `fallback`. An introspection's own time is only the fallback: it is when the
+/// failure was written up, which can be weeks after the job ran.
+fn ran_at(records: &Records, job: &str, fallback: Timestamp) -> Timestamp {
+    records
+        .jobs
+        .get(job)
+        .and_then(|j| j.job.as_ref())
+        .and_then(|j| j.dispatched_at)
+        .or_else(|| id_time(job))
+        .unwrap_or(fallback)
+}
+
+/// The time an id `YYYYMMDD-HHMMSS-xxxx` starts with, read as UTC.
+fn id_time(id: &str) -> Option<Timestamp> {
+    let (date, clock) = (id.get(..8)?, id.get(9..15)?);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &date[..4],
+        &date[4..6],
+        &date[6..8],
+        &clock[..2],
+        &clock[2..4],
+        &clock[4..6]
+    )
+    .parse()
+    .ok()
+}
+
+/// What the error review did with one recorded introspection.
+enum Review {
+    /// A root-cause request was queued for the cause.
+    Queued(JobId, RepeatedCause),
+    /// The cause has a fix and no job that ran after it shows the cause again: nothing is queued.
+    Fixed(RepeatedCause),
+    /// Nothing to do: not a case, not yet a repeat, or a request already addresses it.
+    Nothing,
 }
 
 /// The words a reason starts with when Hestia itself closed a request to queue it again ([`Athena::close`] is
@@ -905,7 +1133,14 @@ fn closed_by_person(job: &JobRecords) -> bool {
 
 /// The causes that occurred in [`REPEAT_JOBS`] or more distinct jobs, with their introspections and the
 /// request that addresses each. Ordered by the time of the earliest introspection of each cause.
+///
+/// A cause with a fix ([`fixing_job`]) is judged by the sightings after it: the introspections about jobs that
+/// ran after the fix landed ([`ran_at`], not the time the introspection was written). Only [`REPEAT_JOBS`] or
+/// more distinct such jobs make it a cause again; until then `request` holds the fix as a landed request, so
+/// no reader queues another. A person's close keeps blocking a request only when it was made at or after the
+/// newest sighting after the fix.
 pub fn repeated_causes(records: &Records) -> Vec<RepeatedCause> {
+    let links = FixLinks::new(records);
     let mut groups: Vec<(String, Vec<&IntrospectionRecord>)> = Vec::new();
     for i in &records.introspections {
         let Some(key) = cause_key(records, i) else {
@@ -937,14 +1172,54 @@ pub fn repeated_causes(records: &Records) -> Vec<RepeatedCause> {
                     .map_or("unknown class", |c| c.name.as_str());
                 format!("{name} ({id})")
             });
-            Some(RepeatedCause {
-                request: addressing_request(records, &introspections),
+            let ids: BTreeSet<&str> = members.iter().map(|i| i.id.as_str()).collect();
+            let fix = fixing_job(records, &links, &ids);
+            let late: Vec<&IntrospectionRecord> = match &fix {
+                Some((_, landed)) => members
+                    .iter()
+                    .copied()
+                    .filter(|i| {
+                        i.job
+                            .as_ref()
+                            .is_some_and(|j| ran_at(records, j.as_str(), i.at) > *landed)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let newest = match fix {
+                Some(_) => late.iter().map(|i| i.at).max(),
+                None => members.iter().map(|i| i.at).max(),
+            };
+            let after_fix: Vec<Sighting> = late
+                .iter()
+                .map(|i| Sighting {
+                    introspection: i.id.to_string(),
+                    job: i.job.as_ref().map_or_else(String::new, |j| j.to_string()),
+                })
+                .collect();
+            let mut found = RepeatedCause {
+                request: None,
                 cause: one_line(members[0].cause.as_deref().unwrap_or("")),
                 key,
                 class,
                 introspections,
                 jobs,
-            })
+                fixed_by: fix.map(|(job, _)| job),
+                after_fix,
+            };
+            let (open, turned_down) =
+                addressing_parts(records, &found.introspections, Scope::Cause, newest);
+            let fixed = found
+                .fixed_by
+                .clone()
+                .filter(|_| !found.fix_did_not_work())
+                .map(|job| AddressingRequest {
+                    job,
+                    state: JobState::Closed(OutcomeState::Landed).name().to_string(),
+                    landed: true,
+                });
+            found.request = open.or(fixed).or(turned_down);
+            Some(found)
         })
         .collect()
 }
@@ -1039,12 +1314,43 @@ fn root_cause_request_at(
         body.push_str(&format!("Failure class: {}\n", plain_boundary_text(class)?));
     }
     body.push_str(&format!("Cause: {cause_text}\n"));
-    body.push_str(&format!(
-        "Seen {} time(s) in {} jobs. The introspections that record it:\n",
-        cause.count(),
-        cause.jobs.len()
-    ));
-    for id in &cause.introspections {
+    // A cause whose fix did not work cites only the sightings after the fix: the earlier ones were the
+    // fix's to cure, and the request names the job that landed it.
+    let (listed, fixed_by): (Vec<&str>, Option<&str>) = match cause.fixed_by.as_deref() {
+        Some(fix) if cause.fix_did_not_work() => (
+            cause
+                .after_fix
+                .iter()
+                .map(|s| s.introspection.as_str())
+                .collect(),
+            Some(fix),
+        ),
+        _ => (
+            cause.introspections.iter().map(String::as_str).collect(),
+            None,
+        ),
+    };
+    if let Some(fix) = fixed_by {
+        body.push_str(&format!(
+            "Fixed before: job {fix} landed to fix this cause, but the fix did not work: it was seen again in \
+             {} jobs that ran after it.\n",
+            cause.jobs_after_fix()
+        ));
+        body.push_str(&format!(
+            "Seen {} time(s) in {} jobs after the fix ({} earlier). The introspections that record it after \
+             the fix:\n",
+            listed.len(),
+            cause.jobs_after_fix(),
+            cause.count() - listed.len()
+        ));
+    } else {
+        body.push_str(&format!(
+            "Seen {} time(s) in {} jobs. The introspections that record it:\n",
+            cause.count(),
+            cause.jobs.len()
+        ));
+    }
+    for id in listed {
         let i = records.introspections.iter().find(|i| i.id.as_str() == id);
         let job = i.and_then(|i| i.job.as_ref()).map_or("?", JobId::as_str);
         let prevention = i
@@ -1903,7 +2209,14 @@ fn plan_backfill(records: &Records, disabled: &[Stage]) -> Vec<Planned> {
                 stage.name()
             )
         } else if let Some(r) = cause.request.as_ref().filter(|r| r.landed) {
-            format!("request {} has landed", r.job)
+            if cause.fixed_by.is_some() {
+                format!(
+                    "request {} has landed; it fixed the cause and no job that ran after it shows it",
+                    r.job
+                )
+            } else {
+                format!("request {} has landed", r.job)
+            }
         } else {
             ranked.push((latest_at(records, &cause), cause));
             continue;
@@ -2939,7 +3252,11 @@ impl Athena {
             step,
         } = planned;
         let level = priority.map(|p| p.as_str().to_string());
-        let n = cause.count();
+        let n = if cause.fix_did_not_work() {
+            cause.after_fix.len()
+        } else {
+            cause.count()
+        };
         let mut line = BackfillLine {
             action: BackfillAction::Skipped,
             cause: cause.cause.clone(),
@@ -2989,9 +3306,11 @@ impl Athena {
     }
 
     /// The error review, run after `recorded` was committed as an introspection: groups it with the earlier
-    /// introspections by cause and, when the cause now occurs in two or more distinct jobs and no open or
-    /// landed request cites it, queues one high-priority root-cause request citing the introspection ids. Returns the
-    /// job queued, if any. Never fails: a problem is a line to the user, since the review never blocks a job.
+    /// introspections by cause and, when the cause now occurs in two or more distinct jobs and no open
+    /// request cites it, queues one high-priority root-cause request citing the introspection ids. A cause with a
+    /// fix ([`fixing_job`]) is queued only when two or more jobs that ran after the fix show it; otherwise one
+    /// line names the fix and nothing is queued. Returns the job queued, if any. Never fails: a problem is a line
+    /// to the user, since the review never blocks a job.
     pub fn error_review(&self, recorded: &IntrospectionRecord, ui: &dyn Ui) -> Option<JobId> {
         // A proposal to relax or remove a gate is not a cause: its evidence is the gate's own counts, and it
         // queues a review of that gate instead of a root-cause request.
@@ -3018,15 +3337,31 @@ impl Athena {
             };
         }
         match self.try_error_review(recorded) {
-            Ok(Some((job, cause))) => {
-                ui.line(&format!(
-                    "hestia     repeated cause in {} jobs ({} introspections); root-cause request {job} queued at high priority",
-                    cause.jobs.len(),
-                    cause.count()
-                ));
+            Ok(Review::Queued(job, cause)) => {
+                if let Some(fix) = cause.fixed_by.as_deref() {
+                    ui.line(&format!(
+                        "hestia     the fix did not work: job {fix} landed and the cause was seen in {} later job(s); root-cause request {job} queued at high priority",
+                        cause.jobs_after_fix()
+                    ));
+                } else {
+                    ui.line(&format!(
+                        "hestia     repeated cause in {} jobs ({} introspections); root-cause request {job} queued at high priority",
+                        cause.jobs.len(),
+                        cause.count()
+                    ));
+                }
                 Some(job)
             }
-            Ok(None) => None,
+            Ok(Review::Fixed(cause)) => {
+                ui.line(&format!(
+                    "hestia     repeated cause in {} jobs was fixed by job {}; {} job(s) that ran after it show the cause, fewer than {REPEAT_JOBS}: no request queued",
+                    cause.jobs.len(),
+                    cause.fixed_by.as_deref().unwrap_or("?"),
+                    cause.jobs_after_fix()
+                ));
+                None
+            }
+            Ok(Review::Nothing) => None,
             Err(error) => {
                 ui.line(&format!(
                     "hestia     the error review could not run: {error:#}"
@@ -3074,28 +3409,29 @@ impl Athena {
         Ok(Some((job, count)))
     }
 
-    fn try_error_review(
-        &self,
-        recorded: &IntrospectionRecord,
-    ) -> Result<Option<(JobId, RepeatedCause)>> {
+    fn try_error_review(&self, recorded: &IntrospectionRecord) -> Result<Review> {
         let records = Records::load(&self.git, &self.head()?)?;
         let Some(key) = cause_key(&records, recorded) else {
-            return Ok(None);
+            return Ok(Review::Nothing);
         };
         let Some(cause) = repeated_causes(&records)
             .into_iter()
             .find(|c| c.key == key && c.introspections.contains(&recorded.id.to_string()))
         else {
-            return Ok(None);
+            return Ok(Review::Nothing);
         };
+        // The check before filing: a cause with a fix and no recurrence is not filed again.
+        if cause.fixed_by.is_some() && !cause.fix_did_not_work() {
+            return Ok(Review::Fixed(cause));
+        }
         if cause.request.is_some() {
-            return Ok(None);
+            return Ok(Review::Nothing);
         }
         let text = root_cause_request(&cause, &records)
             .and_then(|text| plain_boundary_text(&text))
             .map_err(|e| anyhow::anyhow!("the root-cause request: {e}"))?;
         let (job, _) = self.queue(&text)?;
-        Ok(Some((job, cause)))
+        Ok(Review::Queued(job, cause))
     }
 
     /// The records as `athena status` reads them: the `athena/records` worktree when it exists, else `records/`
@@ -4927,7 +5263,8 @@ mod tests {
         assert!(found.landed);
         assert_eq!(found.job, job.as_str());
 
-        // A new introspection of the cause, recorded after the landing: the cause recurred.
+        // A new introspection of the cause, recorded after the landing but about a job that ran before it. The
+        // gate walk still reads any newer write-up as a recurrence.
         let class_id = records(&athena).introspections[0].failure_class.clone();
         let mut later = introspection(
             600,
@@ -4940,9 +5277,854 @@ mod tests {
         let mut all = ids.clone();
         all.push(later.id.to_string());
         assert_eq!(addressing_request(&records(&athena), &all), None);
+        // The repeated causes read the job it is about, which ran before the landing: no recurrence, and the
+        // landed request is the cause's fix. This is the assertion that changed with the job-date boundary: the
+        // base code reopened the cause here.
         let causes = repeated_causes(&records(&athena));
         assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].fixed_by.as_deref(), Some(job.as_str()));
+        assert!(causes[0].after_fix.is_empty(), "{:?}", causes[0].after_fix);
+        assert!(!causes[0].is_open());
+        assert!(causes[0].request.as_ref().is_some_and(|r| r.landed));
+
+        // Two introspections about two jobs that ran after the landing: the cause recurred, and the review may
+        // queue it again.
+        for (n, late) in [(610, 1), (620, 2)] {
+            let i = later_introspection(n, late, class_id.as_ref().unwrap(), "Still not read.");
+            put_introspection(dir.path(), &athena, &i);
+        }
+        let causes = repeated_causes(&records(&athena));
+        assert_eq!(causes.len(), 1);
+        assert!(causes[0].fix_did_not_work());
         assert!(causes[0].request.is_none(), "the review may queue it again");
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // The fix link: a cause's fix is found through the request filed for it, its retries and its superseded
+    // close, and only the jobs that ran after the fix count against it.
+
+    fn ts(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn jid(text: &str) -> JobId {
+        JobId::parse(text).unwrap()
+    }
+
+    /// A job that ran on 28 October, after the fixture's landing (27 October, 09:08:20), number `n`.
+    fn late_job(n: u32) -> JobId {
+        jid(&format!("20261028-1000{n:02}-1c{n:02}"))
+    }
+
+    /// A recorded introspection `n` (n of 600 or more is written after the landing) about the late job `late`.
+    fn later_introspection(
+        n: u32,
+        late: u32,
+        class: &RecordId,
+        cause: &str,
+    ) -> IntrospectionRecord {
+        let mut i = introspection(n, 'a', Some(class), cause);
+        i.job = Some(late_job(late));
+        i
+    }
+
+    /// The request job `job` as the records hold it.
+    fn request_of(job: &str, text: &str, when: &str) -> AnyRecord {
+        AnyRecord::Request(Request {
+            job: jid(job),
+            text: text.into(),
+            received_at: ts(when),
+            channel: "cli".into(),
+        })
+    }
+
+    /// The outcome of job `job`.
+    fn outcome_of(job: &str, state: OutcomeState, reason: &str, when: &str) -> AnyRecord {
+        AnyRecord::Outcome(Box::new(Outcome {
+            job: jid(job),
+            state,
+            reason: reason.into(),
+            at: ts(when),
+            totals: Some(crate::scoring::totals(&[], None)),
+            branch: None,
+            base_commit: None,
+            candidate_commit: None,
+            after_blocked: false,
+            through_commit: None,
+        }))
+    }
+
+    /// An introspection with the given id, written at `written`, about the job `of`.
+    fn written_about(
+        id: &str,
+        written: &str,
+        of: &str,
+        class: &RecordId,
+        cause: &str,
+    ) -> IntrospectionRecord {
+        let mut i = introspection(10, 'a', Some(class), cause);
+        i.id = RecordId::parse(id).unwrap();
+        i.at = ts(written);
+        i.job = Some(jid(of));
+        i
+    }
+
+    const RETRY_JOB: &str = "20261219-220502-jmrc";
+    const LATE_WRITE_UP_A: &str = "20261214-205158-hn30";
+    const LATE_WRITE_UP_B: &str = "20261215-184528-xh9x";
+
+    /// The records of 21 December, rebuilt from the stored ids and request texts of the case behind request
+    /// 20261221-021242-9tde: five introspections of one cause (three written on 9 and 10 November, then
+    /// `LATE_WRITE_UP_A` and `LATE_WRITE_UP_B` on 14 and 15 December about jobs of 8 and 9 November); requests
+    /// 20261110-124254-zegf and 20261110-151108-70nx that cite the first three, both rejected;
+    /// 20261110-163344-3gaa, "try again on" the second, rejected; `RETRY_JOB`, "try again on" that retry, landed
+    /// on 20 December at 18:44; and 20261110-174034-7xwj, a third request citing the three, closed by the scope
+    /// guard on 20 December at 20:37 as superseded by the landed job. With `retry_line` false the landed job is
+    /// a plain request no "try again on" line reaches; with `superseded` false the third request is closed by a
+    /// person. The outcome times are the stored ones; the request texts are written for the test.
+    fn december_shape(retry_line: bool, superseded: bool) -> (Vec<AnyRecord>, IntrospectionRecord) {
+        let c = class(1, "Reading ignores the earlier verdict");
+        let cause = "The earlier verdict is never read.";
+        let early = [
+            ("20261109-090744-yxah", "20261109-075120-7zqw"),
+            ("20261110-124233-20rr", "20261029-111121-fzx0"),
+            ("20261110-144807-kchg", "20261110-124307-bn3c"),
+        ];
+        let mut records = vec![AnyRecord::FailureClass(c.clone())];
+        for (id, of) in early {
+            let written = id_time(id).unwrap().to_string();
+            let i = written_about(id, &written, of, &c.id, cause);
+            records.push(AnyRecord::Introspection(Box::new(i)));
+        }
+        records.push(AnyRecord::Introspection(Box::new(written_about(
+            LATE_WRITE_UP_A,
+            "2026-12-14T20:51:58Z",
+            "20261108-083542-0bkk",
+            &c.id,
+            cause,
+        ))));
+        let newest = written_about(
+            LATE_WRITE_UP_B,
+            "2026-12-15T18:45:28Z",
+            "20261109-095039-c6ce",
+            &c.id,
+            cause,
+        );
+        records.push(AnyRecord::Introspection(Box::new(newest.clone())));
+        let citing = format!(
+            "Fix the root cause of a repeated failure: the verdict is not read\n\nIntrospection {} (job {})\nIntrospection {} (job {})\nIntrospection {} (job {})\n",
+            early[0].0, early[0].1, early[1].0, early[1].1, early[2].0, early[2].1
+        );
+        for (job, closed) in [
+            ("20261110-124254-zegf", "2026-11-10T15:09:54Z"),
+            ("20261110-151108-70nx", "2026-11-10T16:33:02Z"),
+        ] {
+            records.push(request_of(job, &citing, "2026-11-10T12:42:54Z"));
+            records.push(outcome_of(job, OutcomeState::Rejected, "rejected", closed));
+        }
+        let landed_text = if retry_line {
+            records.push(request_of(
+                "20261110-163344-3gaa",
+                "try again on 20261110-151108-70nx",
+                "2026-11-10T16:33:44Z",
+            ));
+            records.push(outcome_of(
+                "20261110-163344-3gaa",
+                OutcomeState::Rejected,
+                "rejected",
+                "2026-11-10T16:55:53Z",
+            ));
+            "try again on 20261110-163344-3gaa"
+        } else {
+            "Read the earlier verdict in the reading stage"
+        };
+        records.push(request_of(RETRY_JOB, landed_text, "2026-12-19T22:05:02Z"));
+        records.push(outcome_of(
+            RETRY_JOB,
+            OutcomeState::Landed,
+            "landed",
+            "2026-12-20T18:44:56Z",
+        ));
+        let third = "20261110-174034-7xwj";
+        records.push(request_of(third, &citing, "2026-11-10T17:40:34Z"));
+        let reason = if superseded {
+            format!("closed: {}", crate::scope_guard::superseded_why(RETRY_JOB))
+        } else {
+            "closed: not needed".to_string()
+        };
+        records.push(outcome_of(
+            third,
+            OutcomeState::Dropped,
+            &reason,
+            "2026-12-20T20:37:01Z",
+        ));
+        (records, newest)
+    }
+
+    #[test]
+    fn the_december_case_names_the_retry_job_as_the_fix_and_files_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (shape, newest) = december_shape(true, true);
+        put(dir.path(), &athena, shape);
+        let before = records(&athena).request_jobs().len();
+
+        let causes = repeated_causes(&records(&athena));
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        let cause = &causes[0];
+        assert_eq!(cause.count(), 5);
+        // No citing request landed: the fix is the retry job the chain and the superseded close both reach.
+        assert_eq!(cause.fixed_by.as_deref(), Some(RETRY_JOB));
+        assert!(
+            cause.after_fix.is_empty(),
+            "no job ran after the fix: {:?}",
+            cause.after_fix
+        );
+        assert!(!cause.is_open());
+        let request = cause
+            .request
+            .as_ref()
+            .expect("the fix is held as a landed request");
+        assert_eq!((request.job.as_str(), request.landed), (RETRY_JOB, true));
+
+        let ui = Lines(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(athena.error_review(&newest, &ui), None);
+        assert_eq!(
+            records(&athena).request_jobs().len(),
+            before,
+            "nothing was filed"
+        );
+        let said = ui.0.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("hestia"), "{said:?}");
+        assert!(said[0].contains(RETRY_JOB), "{said:?}");
+    }
+
+    #[test]
+    fn the_fix_is_found_through_the_retry_line_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        // The third request is closed by a person, so only the chain of "try again on" lines reaches the fix.
+        let (shape, _) = december_shape(true, false);
+        put(dir.path(), &athena, shape);
+        let causes = repeated_causes(&records(&athena));
+        assert_eq!(causes[0].fixed_by.as_deref(), Some(RETRY_JOB), "{causes:?}");
+        assert!(!causes[0].is_open());
+    }
+
+    #[test]
+    fn the_fix_is_found_through_the_superseded_close_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        // The landed job is no retry of any request, so only the superseded close names it.
+        let (shape, _) = december_shape(false, true);
+        put(dir.path(), &athena, shape);
+        let causes = repeated_causes(&records(&athena));
+        assert_eq!(causes[0].fixed_by.as_deref(), Some(RETRY_JOB), "{causes:?}");
+        assert!(!causes[0].is_open());
+    }
+
+    #[test]
+    fn without_a_retry_line_or_a_superseded_close_no_fix_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (shape, _) = december_shape(false, false);
+        put(dir.path(), &athena, shape);
+        let causes = repeated_causes(&records(&athena));
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].fixed_by, None);
+        assert!(
+            causes[0].is_open(),
+            "a landed job nothing links is not a fix"
+        );
+        // The person's close of the third request still holds the cause back.
+        let request = causes[0].request.as_ref().expect("a person's close");
+        assert_eq!(request.job, "20261110-174034-7xwj");
+        assert!(!request.landed);
+    }
+
+    #[test]
+    fn the_gate_scope_still_reads_a_superseded_close_as_a_persons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (shape, _) = december_shape(false, true);
+        put(dir.path(), &athena, shape);
+        let known = records(&athena);
+        let ids: Vec<String> = vec!["20261109-090744-yxah".into()];
+        let gate = addressing_request(&known, &ids).expect("the gate walk keeps the base reading");
+        assert_eq!(gate.job, "20261110-174034-7xwj");
+        assert!(!gate.landed);
+        assert_eq!(
+            addressing_parts(&known, &ids, Scope::Cause, None),
+            (None, None),
+            "the cause walk leaves a superseded close to the fix link"
+        );
+    }
+
+    /// The class and the introspections of a second cause whose fix landed on 13 December: two introspections
+    /// from November and a request citing them, landed. Returns the records and the ids.
+    fn fixed_on_13_december(
+        class_name: &str,
+        prefix: &str,
+    ) -> (Vec<AnyRecord>, RecordId, Vec<String>) {
+        let c = class(if prefix == "20261105" { 3 } else { 5 }, class_name);
+        let mut records = vec![AnyRecord::FailureClass(c.clone())];
+        let mut ids = Vec::new();
+        for (k, of) in [(1, "20261105-090000-0c01"), (2, "20261106-090000-0c02")] {
+            let id = format!("{prefix}-100000-d00{k}");
+            let i = written_about(&id, "2026-11-10T10:00:00Z", of, &c.id, class_name);
+            records.push(AnyRecord::Introspection(Box::new(i)));
+            ids.push(id);
+        }
+        let fixer = format!("{prefix}-110000-fe01");
+        records.push(request_of(
+            &fixer,
+            &format!("Fix it\n\nIntrospection {} and {}.\n", ids[0], ids[1]),
+            "2026-11-10T11:00:00Z",
+        ));
+        records.push(outcome_of(
+            &fixer,
+            OutcomeState::Landed,
+            "landed",
+            "2026-12-13T10:00:00Z",
+        ));
+        (records, c.id, ids)
+    }
+
+    #[test]
+    fn old_failures_written_up_after_the_fix_are_not_sightings_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (mut shape, c, _) = fixed_on_13_december("The verdict is never read", "20261105");
+        // Written on 14 and 15 December, after the fix landed on 13 December, about jobs of 8 and 9 November.
+        let late_a = written_about(
+            LATE_WRITE_UP_A,
+            "2026-12-14T20:51:58Z",
+            "20261108-083542-0bkk",
+            &c,
+            "The verdict is never read",
+        );
+        let late_b = written_about(
+            LATE_WRITE_UP_B,
+            "2026-12-15T18:45:28Z",
+            "20261109-095039-c6ce",
+            &c,
+            "The verdict is never read",
+        );
+        shape.push(AnyRecord::Introspection(Box::new(late_a.clone())));
+        shape.push(AnyRecord::Introspection(Box::new(late_b.clone())));
+        // A control cause fixed on the same day, seen again in two jobs that ran on 20 and 21 December.
+        let (mut control, cc, _) = fixed_on_13_december("The footer is cut", "20261106");
+        for (id, written, of) in [
+            (
+                "20261221-070000-aa01",
+                "2026-12-21T07:00:00Z",
+                "20261220-080000-1c0a",
+            ),
+            (
+                "20261221-090000-aa02",
+                "2026-12-21T09:00:00Z",
+                "20261221-080000-1c0b",
+            ),
+        ] {
+            let i = written_about(id, written, of, &cc, "The footer is cut");
+            control.push(AnyRecord::Introspection(Box::new(i)));
+        }
+        shape.extend(control);
+        put(dir.path(), &athena, shape);
+        let before = records(&athena).request_jobs().len();
+
+        let causes = repeated_causes(&records(&athena));
+        let old = causes
+            .iter()
+            .find(|c| c.introspections.iter().any(|i| i == LATE_WRITE_UP_A))
+            .expect("the cause with the late write-ups");
+        assert_eq!(old.count(), 4);
+        assert!(old.fixed_by.is_some());
+        assert!(old.after_fix.is_empty(), "{:?}", old.after_fix);
+        assert!(!old.fix_did_not_work());
+        assert!(!old.is_open());
+        let control = causes
+            .iter()
+            .find(|c| c.introspections.iter().any(|i| i == "20261221-070000-aa01"))
+            .expect("the control cause");
+        assert_eq!(control.after_fix.len(), 2);
+        assert!(control.fix_did_not_work());
+
+        // Reviewing each late write-up files nothing for the old cause.
+        for late in [&late_a, &late_b] {
+            assert_eq!(athena.error_review(late, &crate::Quiet), None);
+        }
+        assert_eq!(records(&athena).request_jobs().len(), before);
+    }
+
+    /// A dispatched job record with `dispatched_at` set, for the in-memory records of the next test.
+    fn dispatched_job(id: &str, at: &str) -> JobRecords {
+        let mut stub: athena_data::records::Job = serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "request", "title": "t", "class_of_work": null,
+            "capability": null, "accepted_reading": null, "accepted_by": null,
+            "owner": { "role": "producer", "capability": null, "model": null, "note": null },
+            "verifier_model": null, "caps": null, "base_commit": null, "config_sha256": null,
+            "defaults_sha256": null, "athena": null, "driver": null, "brief_sha256": null,
+            "dispatched_at": null, "request_path": null, "request_sha256": null, "cost": null,
+            "tokens": null, "note": null, "pin": null
+        }))
+        .unwrap();
+        stub.dispatched_at = Some(ts(at));
+        JobRecords {
+            id: Some(jid(id)),
+            job: Some(stub),
+            ..JobRecords::default()
+        }
+    }
+
+    #[test]
+    fn a_jobs_dispatch_time_decides_before_the_time_in_its_id() {
+        let cause = "The earlier verdict is never read.";
+        let a = written_about(
+            "20261101-100001-1ab1",
+            "2026-11-01T10:00:00Z",
+            "20261101-080000-0a01",
+            &rec_id(1),
+            cause,
+        );
+        let b = written_about(
+            "20261101-100002-1ab2",
+            "2026-11-01T10:00:00Z",
+            "20261101-080001-0a02",
+            &rec_id(1),
+            cause,
+        );
+        // Two jobs whose ids are dated before the fix landed (13 December) but that were dispatched after it,
+        // and two whose ids are dated after it but that were dispatched before it.
+        let dispatched_after = [
+            ("20261201-080000-0d01", "2026-12-14T08:00:00Z"),
+            ("20261201-080001-0d02", "2026-12-14T09:00:00Z"),
+        ];
+        let dispatched_before = [
+            ("20261220-080000-0d03", "2026-12-12T08:00:00Z"),
+            ("20261220-080001-0d04", "2026-12-12T09:00:00Z"),
+        ];
+        for (jobs, counted) in [(dispatched_after, 2), (dispatched_before, 0)] {
+            let mut known = Records::default();
+            let mut seen = vec![a.clone(), b.clone()];
+            for (n, (job, at)) in jobs.iter().enumerate() {
+                let mut i = written_about(
+                    &format!("20261222-1000{n:02}-1ab{n}"),
+                    "2026-12-22T10:00:00Z",
+                    job,
+                    &rec_id(1),
+                    cause,
+                );
+                i.failure_class = None;
+                seen.push(i);
+                known
+                    .jobs
+                    .insert((*job).to_string(), dispatched_job(job, at));
+            }
+            for i in &mut seen {
+                i.failure_class = None;
+            }
+            let fixer = jid("20261110-110000-fe02");
+            known.jobs.insert(
+                fixer.to_string(),
+                JobRecords {
+                    id: Some(fixer.clone()),
+                    request: Some(Request {
+                        job: fixer.clone(),
+                        text: format!("Fix it: {} and {}", a.id, b.id),
+                        received_at: ts("2026-11-10T11:00:00Z"),
+                        channel: "cli".into(),
+                    }),
+                    outcome: match outcome_of(
+                        fixer.as_str(),
+                        OutcomeState::Landed,
+                        "landed",
+                        "2026-12-13T10:00:00Z",
+                    ) {
+                        AnyRecord::Outcome(o) => Some(*o),
+                        _ => unreachable!(),
+                    },
+                    ..JobRecords::default()
+                },
+            );
+            known.introspections = seen;
+            let causes = repeated_causes(&known);
+            assert_eq!(causes.len(), 1, "{causes:?}");
+            assert_eq!(causes[0].fixed_by.as_deref(), Some(fixer.as_str()));
+            assert_eq!(
+                causes[0].after_fix.len(),
+                counted,
+                "{:?}",
+                causes[0].after_fix
+            );
+        }
+    }
+
+    #[test]
+    fn a_recurrence_after_the_fix_is_reported_as_the_fix_did_not_work_and_one_request_cites_the_fix()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (job, ids) = records_with_request_citing_a_cause(dir.path(), &athena);
+        put(dir.path(), &athena, vec![landed(&job)]);
+        let c = records(&athena).introspections[0]
+            .failure_class
+            .clone()
+            .unwrap();
+
+        // The first job that ran after the landing shows the cause: one job is not a recurrence yet.
+        let first = later_introspection(600, 1, &c, "The verdict is still not read.");
+        put_introspection(dir.path(), &athena, &first);
+        let ui = Lines(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(athena.error_review(&first, &ui), None);
+        assert_eq!(
+            records(&athena).request_jobs().len(),
+            1,
+            "nothing filed after one later job"
+        );
+        assert_eq!(ui.0.lock().unwrap().len(), 1);
+
+        // The second distinct job after the landing makes it one: exactly one request is queued.
+        let second = later_introspection(610, 2, &c, "Nothing reads the verdict.");
+        put_introspection(dir.path(), &athena, &second);
+        let queued = athena
+            .error_review(&second, &ui)
+            .expect("two later jobs: the fix did not work");
+        let known = records(&athena);
+        assert_eq!(known.request_jobs().len(), 2, "one new request");
+        let causes = repeated_causes(&known);
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].fixed_by.as_deref(), Some(job.as_str()));
+        assert_eq!(causes[0].after_fix.len(), 2);
+        assert_eq!(causes[0].jobs_after_fix(), 2);
+        assert_eq!(
+            causes[0].count(),
+            4,
+            "the earlier two are not sightings after the fix"
+        );
+        assert!(causes[0].fix_did_not_work());
+        // The queued request now addresses it, so a third later job queues nothing more.
+        assert_eq!(
+            causes[0].request.as_ref().map(|r| r.job.as_str()),
+            Some(queued.as_str())
+        );
+        let text = &known.jobs[queued.as_str()].request.as_ref().unwrap().text;
+        assert!(text.starts_with("Priority: high\n"), "{text}");
+        assert!(text.contains(job.as_str()), "names the fixing job: {text}");
+        assert!(text.contains("the fix did not work"), "{text}");
+        for id in [&first.id, &second.id] {
+            assert!(text.contains(id.as_str()), "{text}");
+        }
+        for id in &ids {
+            assert!(
+                !text.contains(id.as_str()),
+                "the pre-fix ids are left out: {text}"
+            );
+        }
+        assert!(
+            text.contains("Seen 2 time(s) in 2 jobs after the fix (2 earlier)."),
+            "{text}"
+        );
+        assert!(!crate::reading::request_text_acceptance(text).is_empty());
+        assert!(plain_boundary_text(text).is_ok());
+        let said = ui.0.lock().unwrap().clone();
+        assert!(
+            said.iter()
+                .any(|l| l.contains("the fix did not work") && l.contains(job.as_str())),
+            "{said:?}"
+        );
+        let third = later_introspection(620, 3, &c, "The verdict is read nowhere.");
+        put_introspection(dir.path(), &athena, &third);
+        assert_eq!(athena.error_review(&third, &crate::Quiet), None);
+        assert_eq!(records(&athena).request_jobs().len(), 2);
+    }
+
+    #[test]
+    fn a_request_filed_for_another_cause_is_not_this_causes_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let a = class(1, "Reading ignores the earlier verdict");
+        let b = class(3, "The footer is cut");
+        let mut all = vec![
+            AnyRecord::FailureClass(a.clone()),
+            AnyRecord::FailureClass(b.clone()),
+        ];
+        // Cause A: five introspections in five jobs. Cause B: three introspections in two jobs.
+        let mut a_ids = Vec::new();
+        for (n, of) in [(10, 'a'), (11, 'b'), (12, 'c'), (13, 'd'), (14, 'e')] {
+            let i = introspection(n, of, Some(&a.id), "The verdict is not read.");
+            a_ids.push(i.id.to_string());
+            all.push(AnyRecord::Introspection(Box::new(i)));
+        }
+        let mut b_ids = Vec::new();
+        for (n, of) in [(20, 'f'), (21, 'f'), (22, 'g')] {
+            let i = introspection(n, of, Some(&b.id), "The footer is cut.");
+            b_ids.push(i.id.to_string());
+            all.push(AnyRecord::Introspection(Box::new(i)));
+        }
+        // A landed request that cites one id of A and all three of B was filed for B (the 20261221-021229-yfvy
+        // shape: one id of the five-id cause among several of another).
+        let yfvy = "20261028-100000-1f01";
+        all.push(request_of(
+            yfvy,
+            &format!(
+                "Fix the footer. See {}, {}, {} and {}.",
+                a_ids[0], b_ids[0], b_ids[1], b_ids[2]
+            ),
+            "2026-10-27T09:30:00Z",
+        ));
+        all.push(outcome_of(
+            yfvy,
+            OutcomeState::Landed,
+            "landed",
+            "2026-10-27T09:40:00Z",
+        ));
+        put(dir.path(), &athena, all);
+
+        let causes = repeated_causes(&records(&athena));
+        let of_a = causes
+            .iter()
+            .find(|c| c.introspections == a_ids)
+            .expect("cause A");
+        assert_eq!(
+            of_a.fixed_by, None,
+            "one cited id does not make the request A's fix"
+        );
+        assert!(of_a.after_fix.is_empty());
+        assert_eq!(of_a.count(), 5, "its counts are not reset");
+        assert_eq!(of_a.jobs.len(), 5);
+        assert_eq!(of_a.request, None);
+        assert!(of_a.is_open());
+        let of_b = causes
+            .iter()
+            .find(|c| c.introspections == b_ids)
+            .expect("cause B");
+        assert_eq!(
+            of_b.fixed_by.as_deref(),
+            Some(yfvy),
+            "three of its four cited ids are B's"
+        );
+
+        // A request that cites one id of A and nothing else was filed for A: it is the fix.
+        let alone = "20261028-100100-1f02";
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                request_of(
+                    alone,
+                    &format!("Fix the verdict. See {}.", a_ids[1]),
+                    "2026-10-27T09:31:00Z",
+                ),
+                outcome_of(
+                    alone,
+                    OutcomeState::Landed,
+                    "landed",
+                    "2026-10-27T09:41:00Z",
+                ),
+            ],
+        );
+        let causes = repeated_causes(&records(&athena));
+        let of_a = causes.iter().find(|c| c.introspections == a_ids).unwrap();
+        assert_eq!(of_a.fixed_by.as_deref(), Some(alone));
+
+        // One id of A and one of B is a tie: that request is neither cause's fix.
+        let tie = "20261028-100200-1f03";
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                request_of(
+                    tie,
+                    &format!("See {} and {}.", a_ids[2], b_ids[2]),
+                    "2026-10-27T09:32:00Z",
+                ),
+                outcome_of(tie, OutcomeState::Landed, "landed", "2026-10-27T09:59:00Z"),
+            ],
+        );
+        let causes = repeated_causes(&records(&athena));
+        for cause in &causes {
+            assert_ne!(cause.fixed_by.as_deref(), Some(tie), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_cause_with_no_later_job_queues_nothing_and_prints_one_line_naming_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (job, _) = records_with_request_citing_a_cause(dir.path(), &athena);
+        put(dir.path(), &athena, vec![landed(&job)]);
+        let c = records(&athena).introspections[0]
+            .failure_class
+            .clone()
+            .unwrap();
+        let before = records(&athena).request_jobs().len();
+
+        // A write-up of a job that ran before the fix: nothing queued, one line naming the fix.
+        let old = introspection(600, 'c', Some(&c), "The verdict is still not read.");
+        put_introspection(dir.path(), &athena, &old);
+        let ui = Lines(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(athena.error_review(&old, &ui), None);
+        assert_eq!(records(&athena).request_jobs().len(), before);
+        let said = ui.0.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("hestia"), "{said:?}");
+        assert!(said[0].contains(job.as_str()), "{said:?}");
+
+        // One job that ran after the fix is still fewer than two: the same.
+        let once = later_introspection(610, 1, &c, "Not read again.");
+        put_introspection(dir.path(), &athena, &once);
+        let ui = Lines(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(athena.error_review(&once, &ui), None);
+        assert_eq!(records(&athena).request_jobs().len(), before);
+        let said = ui.0.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(job.as_str()), "{said:?}");
+
+        // The backfill skips it and says which job fixed it.
+        let plan = plan_backfill(&records(&athena), &[]);
+        assert_eq!(plan.len(), 1);
+        match &plan[0].step {
+            Step::Skip { reason, .. } => {
+                assert!(
+                    reason.contains("has landed") && reason.contains(job.as_str()),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a skip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_persons_close_after_the_newest_later_sighting_still_blocks_a_new_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (job, _) = records_with_request_citing_a_cause(dir.path(), &athena);
+        put(dir.path(), &athena, vec![landed(&job)]);
+        let c = records(&athena).introspections[0]
+            .failure_class
+            .clone()
+            .unwrap();
+        for (n, late) in [(600, 1), (610, 2)] {
+            put_introspection(
+                dir.path(),
+                &athena,
+                &later_introspection(n, late, &c, "Not read."),
+            );
+        }
+        let known = records(&athena);
+        let newest_id = known
+            .introspections
+            .iter()
+            .find(|i| i.at == at(610))
+            .unwrap()
+            .id
+            .to_string();
+        let person = "20261028-110000-ca01";
+        let ids = format!("See {newest_id}.");
+
+        // Closed before the newest sighting: it does not block, so the cause is open with no request.
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                request_of(person, &ids, "2026-10-27T09:00:00Z"),
+                outcome_of(
+                    person,
+                    OutcomeState::Dropped,
+                    "closed: not wanted",
+                    "2026-10-27T09:10:05Z",
+                ),
+            ],
+        );
+        let causes = repeated_causes(&records(&athena));
+        assert!(causes[0].fix_did_not_work());
+        assert_eq!(causes[0].request, None, "{:?}", causes[0].request);
+
+        // Closed after the newest sighting: the person turned it down, so nothing is queued.
+        let blocker = "20261028-110100-ca02";
+        put(
+            dir.path(),
+            &athena,
+            vec![
+                request_of(blocker, &ids, "2026-10-27T09:00:00Z"),
+                outcome_of(
+                    blocker,
+                    OutcomeState::Dropped,
+                    "closed: not wanted",
+                    "2026-10-27T09:30:00Z",
+                ),
+            ],
+        );
+        let causes = repeated_causes(&records(&athena));
+        let request = causes[0].request.as_ref().expect("a person's close blocks");
+        assert_eq!(request.job, blocker);
+        assert!(!request.landed);
+        assert!(causes[0].is_open());
+        let before = records(&athena).request_jobs().len();
+        let newest = records(&athena)
+            .introspections
+            .iter()
+            .find(|i| i.at == at(610))
+            .unwrap()
+            .clone();
+        assert_eq!(athena.error_review(&newest, &crate::Quiet), None);
+        assert_eq!(records(&athena).request_jobs().len(), before);
+    }
+
+    #[test]
+    fn athena_status_names_the_fixing_job_for_a_cause_the_fix_did_not_cure() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let athena = athena_in(dir.path(), state.path());
+        let (job, _) = records_with_request_citing_a_cause(dir.path(), &athena);
+        put(dir.path(), &athena, vec![landed(&job)]);
+        let c = records(&athena).introspections[0]
+            .failure_class
+            .clone()
+            .unwrap();
+        put_introspection(
+            dir.path(),
+            &athena,
+            &introspection(600, 'c', Some(&c), "Old job."),
+        );
+        let view = athena.status().unwrap();
+        assert!(
+            view.repeated_causes.is_empty(),
+            "a fixed cause with no later job is not listed"
+        );
+        assert!(
+            !view.next.iter().any(|l| l.contains("root-cause request")),
+            "{:?}",
+            view.next
+        );
+        for (n, late) in [(610, 1), (620, 2)] {
+            put_introspection(
+                dir.path(),
+                &athena,
+                &later_introspection(n, late, &c, "Not read."),
+            );
+        }
+        let view = athena.status().unwrap();
+        assert_eq!(view.repeated_causes.len(), 1);
+        let line = view
+            .next
+            .iter()
+            .find(|l| l.contains("the fix did not work"))
+            .unwrap_or_else(|| panic!("{:?}", view.next));
+        assert!(line.contains(job.as_str()), "{line}");
+        assert!(line.contains("2 jobs that ran after"), "{line}");
     }
 
     #[test]
@@ -5246,6 +6428,8 @@ mod tests {
             introspections: vec![rec_id(10).to_string(), rec_id(20).to_string()],
             jobs: vec![job('a').as_str().to_string(), job('b').as_str().to_string()],
             request: None,
+            fixed_by: None,
+            after_fix: Vec::new(),
         };
         // A cause with line breaks and a leading dash is flattened to one line and prefixed, so the builder
         // does not read it as an acceptance bullet.
@@ -5269,6 +6453,8 @@ mod tests {
             introspections: vec![rec_id(10).to_string(), rec_id(20).to_string()],
             jobs: vec![job('a').as_str().to_string(), job('b').as_str().to_string()],
             request: None,
+            fixed_by: None,
+            after_fix: Vec::new(),
         };
         let records = Records {
             introspections: Vec::new(),
@@ -5345,7 +6531,8 @@ mod tests {
                 rec_id(900)
             ))
             .unwrap();
-        // Landed after every introspection of the backlog, so the landed request still addresses its cause.
+        // Landed after every job of the backlog ran, so the landed request is its cause's fix and no job shows
+        // the cause after it.
         let mut done = landed(&footer);
         if let AnyRecord::Outcome(o) = &mut done {
             o.at = at(2000);
@@ -6166,6 +7353,8 @@ mod tests {
             introspections: Vec::new(),
             jobs: Vec::new(),
             request: None,
+            fixed_by: None,
+            after_fix: Vec::new(),
         };
         assert_eq!(
             Stage::of(&cause(None, "The critic approves a plan.")),
