@@ -1,0 +1,183 @@
+{
+  "schema": "athena.reading/1",
+  "job": "20261225-085336-qd5e",
+  "n": 1,
+  "at": "2026-12-25T08:56:22.180308296Z",
+  "invocation_seq": 2,
+  "base_commit": "3ab8d615b91692906d6d0f75a81b7ddaf932257a",
+  "config_sha256": "7af9f477038ea675081ed7d9f9b69cea4da484d5da7e5bf4ebf3c42eb81172a0",
+  "defaults_sha256": "76c247b0d80152ac8c1eeebc9761b648eb6268313d4795965b677f0b358aa4a2",
+  "defaults_version": 1,
+  "title": "Make approve-work --yes queue first; name time-limit risk in help",
+  "summary": "Retry of job 20261104-062100-0mm4, whose goal is that a caller's command time limit cannot kill a job partway. The base has since gained detached workers (`retry --yes` already records a queued job and returns), so this job closes what is left: `approve-work --yes` still reads in the caller's process before it detaches, and neither command's help names the time-limit risk. The audience is people and agents who start these commands from a shell with a command time limit.",
+  "class_of_work": "code",
+  "capability": "change",
+  "decline_reason": null,
+  "producer_model": "claude-sonnet-5-5",
+  "verifier_model": "claude-opus-5-5",
+  "defaults_applied": [
+    {
+      "id": "lazy-requests",
+      "how": "Read the current code and found detached workers already cover retry; narrowed the job to the remaining gap instead of asking."
+    },
+    {
+      "id": "root-cause",
+      "how": "Moves approve-work's reading out of the caller's process, the cause of the remaining exposure, not only the help text."
+    },
+    {
+      "id": "behavior-evidence",
+      "how": "Criteria check the queued state, the commit order and a drain run, not that a function exists."
+    },
+    {
+      "id": "tested",
+      "how": "New tests in detach.rs and main.rs; fmt, clippy and test must pass."
+    },
+    {
+      "id": "small",
+      "how": "No new flag; accept-proposal is left out."
+    },
+    {
+      "id": "outcome-check",
+      "how": "The outcome criterion is that the command returns with the job queued and a drain runs it."
+    },
+    {
+      "id": "changelog",
+      "how": "BRIEF.md asks for tagged releases and a changelog, so the change records itself in CHANGELOG.md."
+    }
+  ],
+  "assumptions": [
+    "Previous result: job 20261104-062100-0mm4 ended dispatched, was never verified, and recorded no findings and no candidate, so there is nothing to fix or keep from it; this job starts from the base. Its plan of a new `--queue` flag no longer applies, because the base now returns at once through detached workers.",
+    "Code survey: read crates/athena-cli/src/main.rs (Cli::foreground help lines 28-34; Command::Retry 56-70; Command::ApproveWork 138-148; detach_queued 1104; go_and_report 1150; show_proposal 1247; the ApproveWork arm 1308-1312), crates/athena-cli/src/commands.rs (retry 34-53; detach_wanted 884), crates/athena-core/src/work_decisions.rs (approve_work 340-368), crates/athena-core/src/reading.rs (ask 1116; queue_to_run 1153; queue_retry 1504), crates/athena-core/src/steward.rs (queued_work 697) and crates/athena-cli/tests/detach.rs. Entry point and order: `retry --yes` calls detach_queued first, which records a queued job with queue_retry (no model call) and then starts a worker. The ApproveWork arm instead calls Athena::approve_work, which runs the reader through `ask` in the caller's process and only then reaches go_and_report, which detaches. So a time limit can still end approve-work during its reading. No new record type or data file is needed: the queued job uses the existing request record and the approval uses the existing WorkDecision record, so the records allow-list is unchanged. The property is measured directly: the job's state read from records (JobState::Queued) and the absence of a reading or dispatch record after the command returns.",
+    "Existing code: detach_queued and start_queued_worker in crates/athena-cli/src/main.rs, queue_to_run and queue_retry in crates/athena-core/src/reading.rs, approve_work in crates/athena-core/src/work_decisions.rs, and the test helpers in crates/athena-cli/tests/detach.rs are reused or extended; no parallel mechanism is built.",
+    "Field meaning: the `--yes` argument of approve-work is reused. Its documented meaning (crates/athena-cli/src/main.rs:143) is \"Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).\" The same argument of retry (main.rs:64-65) already means \"the retry is recorded as a queued job, and a detached worker reads and runs it\". Giving approve-work the retry meaning fits because both run without a prompt; the reading moves from the caller's output to the worker's log. No athena.toml key is involved.",
+    "The non-blocking option the request asks for is the existing default (`--yes` without `--foreground` or `--json`), not a new flag. `--foreground` and `--json` keep running in the caller's process, as detach_wanted decides today; the help says so.",
+    "The approval WorkDecision record is written right after the job is queued, since the job id is known then, so the work item no longer shows as open while the worker reads.",
+    "Tests go in crates/athena-cli/tests/detach.rs (the cli crate reaches core and testkit) and in the unit tests of crates/athena-cli/src/main.rs for help text."
+  ],
+  "question": null,
+  "acceptance_criteria": [
+    {
+      "text": "A test in crates/athena-cli/tests/detach.rs, run with `cargo test -p athena-cli --test detach`, exercises the queue-first path of approve-work (the new core function that `approve-work --yes` calls before any worker starts) on a seeded test repository and asserts: the job's state is JobState::Queued, no reading and no dispatch record exists for it, and the work item's approval WorkDecision record names that job. The test fails if the path calls the reader first.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test run with `cargo test -p athena-cli --test detach` shows the real `athena approve-work <item> --yes` command returns exit 0 with the `worker pid … · job … · log …` line, and that the commit recording the queued request comes before the commit of its reading (as the existing retry test checks with commit subjects). It fails if approve-work reads in the caller's process.",
+      "kind": "behavior"
+    },
+    {
+      "text": "A test run with `cargo test -p athena-cli --test detach` leaves a job queued by the approve-work queue-first path with no worker, asserts `steward::queued_work` lists it, then runs `athena drain --foreground` on the test repository and asserts the job was read and run to a closed state. It fails if the drain does not pick the job up.",
+      "kind": "behavior"
+    },
+    {
+      "text": "In crates/athena-cli/src/main.rs the doc comments of Command::Retry and Command::ApproveWork (or of their `yes` arguments) each say that a caller's command time limit ends a run made in the caller's process and leaves the job interrupted, that `--yes` without `--foreground` or `--json` records the job as queued and returns at once with a detached worker, and where to follow it (`athena status`, the worker log) and resume it (`athena drain` or `athena retry`).",
+      "kind": "content"
+    },
+    {
+      "text": "A unit test in crates/athena-cli/src/main.rs, run with `cargo test -p athena-cli`, renders the clap help of `retry` and of `approve-work` and asserts each contains \"time limit\" and \"detached worker\"; it fails on the current help text. A person reading `athena approve-work --help` or `athena retry --help` sees the risk and the non-blocking option.",
+      "kind": "behavior"
+    },
+    {
+      "text": "The diff shows the ApproveWork arm going through detach_queued (or the same decision), as retry does in crates/athena-cli/src/commands.rs; approve-work without `--yes`, and with `--foreground` or `--json`, keeps its present path and output.",
+      "kind": "content"
+    },
+    {
+      "text": "`cargo test`, `cargo clippy` and `cargo fmt --check` pass on the final tree, shown by the check records Athena made on that tree; existing tests, including every_run_command_starts_a_detached_session_leader_worker_and_returns, still pass.",
+      "kind": "behavior"
+    },
+    {
+      "text": "CHANGELOG.md records the change, and no file other than the deliverables and CHANGELOG.md changes. If docs/decisions.md changes, it is only by a new appended decision with a Provenance bullet.",
+      "kind": "content"
+    }
+  ],
+  "deliverables": [
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-core/src/work_decisions.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "action": "modify",
+      "p": 0.85
+    },
+    {
+      "path": "CHANGELOG.md",
+      "action": "modify",
+      "p": 0.97
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "action": "modify",
+      "p": 0.5
+    },
+    {
+      "path": "crates/athena-core/src/reading.rs",
+      "action": "modify",
+      "p": 0.3
+    },
+    {
+      "path": "crates/athena-cli/src/display.rs",
+      "action": "modify",
+      "p": 0.25
+    },
+    {
+      "path": "docs/decisions.md",
+      "action": "modify",
+      "p": 0.35
+    },
+    {
+      "path": "docs/system-facts.md",
+      "action": "modify",
+      "p": 0.2
+    }
+  ],
+  "out_of_scope": [
+    "A new `--queue` flag: the detached worker default already returns at once",
+    "Changing `accept-proposal --yes`, which has the same read-then-detach order",
+    "Changing how `athena drain` or `athena go` run jobs, or the `--foreground` and `--json` paths",
+    "Relaunching a worker after a container reclaim",
+    "Changes to athena.toml, defaults.toml or workflows",
+    "Recovering the two already-interrupted interventions"
+  ],
+  "forecasts": {
+    "reader": {
+      "p_reading_accepted": 0.6,
+      "p_verification_passes": 0.55,
+      "p_user_intervenes": 0.12,
+      "cost_usd": {
+        "p10": 1.0,
+        "p50": 3.0,
+        "p90": 10.0
+      },
+      "wall_time_s": {
+        "p10": 1200.0,
+        "p50": 3200.0,
+        "p90": 7500.0
+      }
+    },
+    "reference": {
+      "p_reading_accepted": 0.6876190476190477,
+      "p_verification_passes": 0.6816208393632417,
+      "p_user_intervenes": 0.08958333333333333,
+      "cost_usd": {
+        "p10": 0.5684779573158363,
+        "p50": 1.7853538999999996,
+        "p90": 8.135021877722036
+      },
+      "wall_time_s": {
+        "p10": 644.1374972527432,
+        "p50": 2452.5779548815626,
+        "p90": 6028.685867974106
+      }
+    }
+  },
+  "departures": "Hard job with planner and critic, a core change to record order plus process-spawning integration tests in the slow detach suite, so cost and time sit above the reference and the pass rate below. The reading also departs from the earlier accepted one (no `--queue` flag), which lowers acceptance.",
+  "urgent_reason": "Cuts interrupted jobs and the redo-work retries that follow when a caller's time limit kills `approve-work --yes` during its reading.",
+  "hard_reason": "It changes the run pipeline: how the job of an approved work item is recorded and read (queued first, approval record written before any reading).",
+  "producer_effort": "high"
+}
