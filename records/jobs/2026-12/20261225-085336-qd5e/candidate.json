@@ -1,0 +1,168 @@
+{
+  "schema": "athena.candidate/2",
+  "job": "20261225-085336-qd5e",
+  "base_commit": "280fe4f0a56d35254f1b3bc1b644e9411ca8addd",
+  "base_fingerprint": "sha256:bfd820a5ca12e8cf6627c8552859a973592c79589bff4e50476b424afff05775",
+  "previous_job": "20261225-063132-tyn6",
+  "candidate_commit": "be2ce1296e46fa8ff9f2e415876d25fcf15e53b4",
+  "candidate_tree": "6503a856538f97ee22669b04e0aaa5a5d38a2624",
+  "changes": [
+    {
+      "path": "CHANGELOG.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 669916
+    },
+    {
+      "path": "crates/athena-cli/src/commands.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 39142
+    },
+    {
+      "path": "crates/athena-cli/src/main.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 94874
+    },
+    {
+      "path": "crates/athena-cli/tests/detach.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 57591
+    },
+    {
+      "path": "crates/athena-core/src/work_decisions.rs",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 28456
+    },
+    {
+      "path": "docs/decisions.md",
+      "status": "modified",
+      "mode": "100644",
+      "bytes": 705622
+    }
+  ],
+  "fingerprint": "sha256:3e0f476d153ee775b78bc2ca3750cc906c59e74ac4cde39317ab5cae219f4113",
+  "violations": [],
+  "producer_report": {
+    "summary": "`approve-work --yes` now records the work item's request as a queued job and the approval record naming it, then starts a detached worker and returns at once. Before, it read the request in the caller's process first, so a caller's command time limit during the reading left no job to resume. The new core function `Athena::queue_approved_work` makes the same checks as `approve_work`, records the job with `queue_to_run` (no model call), and commits the approval through a helper `approve_work` now shares. `commands::approve_work` calls it through `detach_queued`, as `retry` does. Without `--yes`, and with `--foreground` or `--json`, the old path runs with the same stdout and exit codes; with `--yes` and `--foreground` or `--json`, stderr gains the reading-foreground notice. The help of `retry` and `approve-work` now names the time-limit risk, the non-blocking `--yes` default, how to follow the job and how to resume it. Three new tests in `detach.rs` and one help unit test pass, and so do fmt, clippy and the whole `athena-cli` crate. CHANGELOG.md has a new bullet and docs/decisions.md has an appended D230.",
+    "files": [
+      "crates/athena-core/src/work_decisions.rs",
+      "crates/athena-cli/src/commands.rs",
+      "crates/athena-cli/src/main.rs",
+      "crates/athena-cli/tests/detach.rs",
+      "CHANGELOG.md",
+      "docs/decisions.md"
+    ],
+    "checks_run": [
+      {
+        "command": "cargo fmt --all --check",
+        "result": "pass",
+        "note": "clean after cargo fmt --all"
+      },
+      {
+        "command": "cargo clippy --all-targets --locked -- -D warnings",
+        "result": "pass",
+        "note": null
+      },
+      {
+        "command": "cargo test -p athena-cli --test detach approve_work",
+        "result": "pass",
+        "note": "2 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test detach a_queued_approval",
+        "result": "pass",
+        "note": "1 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli",
+        "result": "pass",
+        "note": "whole crate in parallel, every test result ok, includes every_run_command_starts_a_detached_session_leader_worker_and_returns, run_notice, work_decisions, drain"
+      },
+      {
+        "command": "cargo test -p athena-cli --bin athena",
+        "result": "pass",
+        "note": "27 passed, includes the new help test"
+      },
+      {
+        "command": "cargo test -p xtask --test policy",
+        "result": "pass",
+        "note": "22 passed"
+      },
+      {
+        "command": "cargo test -p athena-cli --test mirrors",
+        "result": "pass",
+        "note": "4 passed"
+      },
+      {
+        "command": "cargo test -p athena-core --lib work_decisions",
+        "result": "pass",
+        "note": "6 passed"
+      },
+      {
+        "command": "cargo test -p xtask",
+        "result": "pass",
+        "note": "all ok"
+      }
+    ],
+    "criteria_check": [
+      {
+        "criterion": "A test in crates/athena-cli/tests/detach.rs, run with `cargo test -p athena-cli --test detach`, exercises the queue-first path of approve-work (the new core function that `approve-work --yes` calls before any worker starts) on a seeded test repository and asserts: the job's state is JobState::Queued, no reading and no dispatch record exists for it, and the work item's approval WorkDecision record names that job. The test fails if the path calls the reader first.",
+        "status": "met",
+        "evidence": "Test approve_work_queue_first_records_a_queued_job_and_its_approval_and_reads_nothing calls Athena::queue_approved_work on seeded(). It asserts state Queued, empty readings and invocations, no job, candidate or outcome, one WorkDecision Approved{job}, and work_proposals empty. Ran `cargo test -p athena-cli --test detach approve_work`: ok. Had the reader run first, readings would be non-empty and the state Proposed."
+      },
+      {
+        "criterion": "A test run with `cargo test -p athena-cli --test detach` shows the real `athena approve-work <item> --yes` command returns exit 0 with the `worker pid … · job … · log …` line, and that the commit recording the queued request comes before the commit of its reading (as the existing retry test checks with commit subjects). It fails if approve-work reads in the caller's process.",
+        "status": "met",
+        "evidence": "Test approve_work_yes_records_the_request_first_and_reads_in_a_detached_worker runs the built binary. It asserts exit 0, the worker_line, no `athena · job` line on stdout, one 'in a detached worker' notice, the request and approval on record at return, and log order start < reading < end. The commit subjects, newest first, must run Read a request, then Approve work item, then Queue a request. Ran `cargo test -p athena-cli --test detach approve_work`: ok."
+      },
+      {
+        "criterion": "A test run with `cargo test -p athena-cli --test detach` leaves a job queued by the approve-work queue-first path with no worker, asserts `steward::queued_work` lists it, then runs `athena drain --foreground` on the test repository and asserts the job was read and run to a closed state. It fails if the drain does not pick the job up.",
+        "status": "met",
+        "evidence": "Test a_queued_approval_is_found_and_run_by_a_foreground_drain calls queue_approved_work on the scratch repository and asserts steward::queued_work lists the job with read==false, its state Queued and no worker log. It then runs `drain --budget 1000 --foreground` and asserts the job is JobState::Closed(_), has a reading, and the item has exactly one decision. Ran `cargo test -p athena-cli --test detach a_queued_approval`: ok."
+      },
+      {
+        "criterion": "In crates/athena-cli/src/main.rs the doc comments of Command::Retry and Command::ApproveWork (or of their `yes` arguments) each say that a caller's command time limit ends a run made in the caller's process and leaves the job interrupted, that `--yes` without `--foreground` or `--json` records the job as queued and returns at once with a detached worker, and where to follow it (`athena status`, the worker log) and resume it (`athena drain` or `athena retry`).",
+        "status": "met",
+        "evidence": "main.rs: the `yes` argument docs of Retry and ApproveWork each have a paragraph saying: a caller's command time limit ends a run made in the caller's process (no `--yes`, `--foreground` or `--json`) and leaves the job interrupted; `--yes` without `--foreground` or `--json` records the job as queued and returns at once with a detached worker; follow it with `athena status` or the worker log; resume it with `athena drain` or `athena retry <job>`. Check with: grep -n -E \"time limit|detached worker\" crates/athena-cli/src/main.rs."
+      },
+      {
+        "criterion": "A unit test in crates/athena-cli/src/main.rs, run with `cargo test -p athena-cli`, renders the clap help of `retry` and of `approve-work` and asserts each contains \"time limit\" and \"detached worker\"; it fails on the current help text. A person reading `athena approve-work --help` or `athena retry --help` sees the risk and the non-blocking option.",
+        "status": "met",
+        "evidence": "Unit test retry_and_approve_work_help_name_the_time_limit_and_the_detached_worker renders render_long_help for both subcommands, flattens whitespace, and asserts time limit, detached worker, athena status, worker log, athena drain and athena retry. Ran `cargo test -p athena-cli --bin athena` (27 passed) and the whole `cargo test -p athena-cli`: ok. The base help of these two commands had neither 'time limit' nor 'detached worker' (read at main.rs lines 56-70 and 138-148 before the edit)."
+      },
+      {
+        "criterion": "The diff shows the ApproveWork arm going through detach_queued (or the same decision), as retry does in crates/athena-cli/src/commands.rs; approve-work without `--yes`, and with `--foreground` or `--json`, keeps its present path and output.",
+        "status": "met",
+        "evidence": "main.rs: the ApproveWork arm is now `commands::approve_work(id, yes, json)`. commands.rs `approve_work` calls detach_queued with a closure calling queue_approved_work, exactly as `retry` does, and otherwise runs athena.approve_work then show_proposal as before. detach_queued returns None without --yes, and detach_wanted is false for --foreground and --json. Stdout and exit codes are unchanged; with --yes and --foreground or --json, stderr gains the existing reading_foreground_notice. Ran `cargo test -p athena-cli` (run_notice, work_decisions, detach): all ok."
+      },
+      {
+        "criterion": "`cargo test`, `cargo clippy` and `cargo fmt --check` pass on the final tree, shown by the check records Athena made on that tree; existing tests, including every_run_command_starts_a_detached_session_leader_worker_and_returns, still pass.",
+        "status": "met",
+        "evidence": "left to Athena's checks. I ran `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test -p athena-cli` (whole crate, parallel), `cargo test -p xtask` and `cargo test -p athena-core --lib work_decisions`: all pass, including every_run_command_starts_a_detached_session_leader_worker_and_returns. I did not run the whole workspace `cargo test`."
+      },
+      {
+        "criterion": "CHANGELOG.md records the change, and no file other than the deliverables and CHANGELOG.md changes. If docs/decisions.md changes, it is only by a new appended decision with a Provenance bullet.",
+        "status": "met",
+        "evidence": "CHANGELOG.md has a new first bullet under Unreleased/Changed. docs/decisions.md only gains D230 appended after D229, with a Provenance bullet. Changed files: main.rs, commands.rs, work_decisions.rs, tests/detach.rs, CHANGELOG.md and docs/decisions.md, all listed deliverables. `cargo test -p xtask --test policy` and `-p athena-cli --test mirrors` pass."
+      }
+    ],
+    "open_issues": [
+      "If the approval commit fails after the request commit, the job stays queued and the item still shows as open, so a person could approve it again and make a second job. The window is the same size as before, and the error names the job.",
+      "`accept-proposal --yes` still reads before it detaches (out of scope).",
+      "I did not run the whole-workspace `cargo test --locked`; it is left to Athena's checks."
+    ],
+    "mistakes": [
+      "Briefly dropped the RecordId import while adding the JobId import; the compiler would have caught it and I restored it at once."
+    ],
+    "learnings": [
+      "`detach_queued` prints reading_foreground_notice on stderr when --yes is set but the run stays in the caller, so approve-work --yes with --foreground or --json now gains that notice.",
+      "The nested marker plus a scratch dir makes the real binary detach in tests; the scratch repo exists after the first nested command that opens with writes (`ask --later` does this).",
+      "Hook policy blocks sed, od and echo for the producer; use Read and Grep."
+    ],
+    "desires": []
+  }
+}

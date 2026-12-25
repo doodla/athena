@@ -1,0 +1,48 @@
+{
+  "schema": "athena.critique/1",
+  "job": "20261225-085336-qd5e",
+  "round": 1,
+  "at": "2026-12-25T09:05:47.926777347Z",
+  "invocation_seq": 5,
+  "agent_verdict": "accept",
+  "final_verdict": "accept",
+  "findings": [
+    {
+      "severity": "minor",
+      "summary": "W3 says the drain reads a reader-failed job again. For an approved job it does not: the drain counts that job as already read.",
+      "evidence": "`approved_work` (steward.rs:1020-1044) lists any approved job in state Proposed with `read: true` and does not check for a stored reading. The drain's queue view (drain.rs:5636-5646) keeps that entry and drops the `queued_work` entry that would say `read: false`. `run_job` (drain.rs:1987-1989) then treats the job as already read. The same thing happens in the base: `ask` returns Ok with `reading: None` and `approve_work` still writes the approval. So this is not a new bug, but the exits table and D230 would record it wrongly. Fix: Correct W3 in the plan and in D230: an approved job whose reader failed is listed by `approved_work` as read, as it is in the base. Name this as an existing gap, outside this job's scope, rather than saying the drain reads the job again.",
+      "location": "Decision 1, exit W3 (reader fails)",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The criterion-2 test's check of the closed state is hedged with an unclear condition, so the producer cannot tell what the test should assert.",
+      "evidence": "The risk says the test asserts `JobState::Closed(_)` and an exit code of 0 'only if the existing approve-work leg already shows a worker end line'. The model retry test (detach.rs:699-702) asserts `Closed(OutcomeState::Landed)` outright. The demonstration itself asserts `Closed(_)`. Fix: Choose one fixed assertion: either the worker's end-line exit code is 0 and the job is `Closed(_)`, or drop the closed-state check. The commit order and the `worker pid` line stay the property under test either way.",
+      "location": "Risks, last bullet; Criterion 2 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "minor",
+      "summary": "The test must start from the `seeded()` fixture so that the scratch copy holds the work item. The plan does not say so.",
+      "evidence": "`nested::prepare` (core nested.rs:23-75) copies only the source fixture's tree into scratch/repo. `queue(fx.root(), …)` with `Fixture::new()` would leave ITEM missing, and `queue_approved_work(ITEM)` would fail with 'unknown id'. The criterion-1 and criterion-2 demonstrations name `seeded()`; this one does not. Fix: State `let fx = seeded();` before `queue(fx.root(), scratch.path(), …)` in the criterion-3 test.",
+      "location": "Criterion 3 demonstration",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "Two doc comments would still name only `ask --yes` and `retry --yes` as the commands that queue first.",
+      "evidence": "main.rs:1099 reads 'a command that reads a request and then runs it (`ask --yes`, `retry --yes`)'. display.rs:390 reads 'when `ask --yes` or `retry --yes` has recorded its request'. The plan updates `Cli::foreground` and `go_and_report` but not these two, and it leaves display.rs unchanged. Fix: Add `approve-work --yes` to both doc comments. Both files are already listed as deliverables.",
+      "location": "Files: main.rs doc of `detach_queued` (main.rs:1099-1103); display.rs `queued_run_notice` doc (display.rs:390-392)",
+      "source": "critic"
+    },
+    {
+      "severity": "nit",
+      "summary": "The approach calls itself a revision answering two earlier findings, but this is round one.",
+      "evidence": "'This revision keeps the round-1 design and answers the two findings by giving criterion 7 its seam…' appears in a round-1 plan, and there are no earlier findings. Fix: Delete the sentence.",
+      "location": "Approach, last sentence",
+      "source": "critic"
+    }
+  ],
+  "request_reading_mismatch": null,
+  "summary": "I checked the plan against the code and the evidence snapshot by reading them; I ran nothing. The plan holds up and I accept it. The root cause is right. In the base, `approve_work` (work_decisions.rs:340-368) calls `ask` in the caller's process, and only after that does `go_and_report` hand the run to a detached worker. The real case matches this: intervention records/interventions/2026-11/20261102-005305-rm74.json is an `approve-work --yes` run that a 5-minute command limit killed. The fix copies what `retry --yes` already does. `detach_queued` (main.rs:1104-1128) takes a closure, so a new `queue_approved_work` can call `queue_to_run` (reading.rs:1153-1187), which records the job and calls no model, and then write the approval. Every function, helper and line the plan cites exists as described: `seeded`, `nested`, `scratch_athena`, `queue`, `commit_subjects`, `worker_line`, the approve-work part of `every_run_command…`, and the reuse logic in `nested::prepare`. The tests in run_notice.rs:152 and :209 keep passing, because `reading_foreground_notice` (display.rs:383-388) does not contain \"runs the whole job\". The work item's approval names the job, so a queued, approved job appears once, through `queued_work`: `approved_work` only counts jobs in state Proposed (steward.rs:1030). Each demonstration names a real entry point and would fail without the change. The change fits one producer run. I found only minor issues and nits: one misstated outcome in the plan's list of exits, a hedged assertion in the criterion-2 test, an unstated fixture in the criterion-3 test, and some doc text and wording left stale."
+}

@@ -9,7 +9,9 @@
 //! `athena approve-work <id>` therefore builds the request from the work item itself ([`approve_request`]): its
 //! title, rung, source and evidence, with the content of every cited record copied into the text. Words the
 //! admission scan rejects are reworded first, so a proposal is never stuck at admission. The request goes
-//! through the usual reading, like `athena accept-proposal`. `athena reject-work <id> --why "..."` records
+//! through the usual reading, like `athena accept-proposal`. With `--yes` the request is recorded as a queued
+//! job first ([`Athena::queue_approved_work`]) and a detached worker reads it, so a caller's command time limit
+//! cannot end the reading. `athena reject-work <id> --why "..."` records
 //! the reason. Work items are never edited, so each decision is an appended `athena.work-decision/1` record
 //! that names the work item; an item with a decision is no longer open ([`open_proposals`]).
 
@@ -18,11 +20,11 @@ use crate::store::Records;
 use crate::{Athena, Ui};
 use anyhow::{Result, bail};
 use athena_context::briefs::plain_boundary_text;
-use athena_data::RecordId;
 use athena_data::records::{
     AnyRecord, RefKind, Reference, WorkDecision, WorkDecisionState, WorkItem, WorkItemKind,
 };
 use athena_data::roles::{Ladder, may_change};
+use athena_data::{JobId, RecordId};
 use athena_git::Git;
 use jiff::Timestamp;
 
@@ -343,10 +345,36 @@ impl Athena {
         let item = find_open(&known, id)?.clone();
         let request = approve_request(&item, &known, &self.git, &head)?;
         let reading = self.ask(&request, ui)?;
+        self.record_approval(&item, &reading.job)?;
+        Ok(reading)
+    }
+
+    /// `athena approve-work --yes`, queue first: makes the checks [`Athena::approve_work`] makes, records the
+    /// request as a queued job with no reading and no model call ([`Athena::queue_to_run`]), and then records
+    /// the work item as approved by that job. A detached worker reads and runs the job afterwards, so a
+    /// caller's command time limit cannot end the reading. Returns the job and the commit of its request.
+    pub fn queue_approved_work(&self, id: &str, _ui: &dyn Ui) -> Result<(JobId, String)> {
+        let head = self.head()?;
+        let known = Records::load(&self.git, &head)?;
+        let item = find_open(&known, id)?.clone();
+        let request = approve_request(&item, &known, &self.git, &head)?;
+        let (job, commit) = self.queue_to_run(&request)?;
+        self.record_approval(&item, &job).map_err(|e| {
+            e.context(format!(
+                "the request for work item {} is recorded as job {job}, but the approval is not; \
+                 `athena go {job}` or `athena drain` carries the job out",
+                item.id
+            ))
+        })?;
+        Ok((job, commit))
+    }
+
+    /// Commits the record that approves `item`, carried out by `job`.
+    fn record_approval(&self, item: &WorkItem, job: &JobId) -> Result<()> {
         let known = Records::load(&self.git, &self.head()?)?;
         let next = approval(
-            &item,
-            reading.job.clone(),
+            item,
+            job.clone(),
             self.fresh_decision_id(&known),
             crate::now(),
         );
@@ -360,11 +388,11 @@ impl Athena {
                  work item's source and evidence.",
                 &[
                     ("Athena-Record", path),
-                    ("Athena-Job", reading.job.as_str().to_string()),
+                    ("Athena-Job", job.as_str().to_string()),
                 ],
             ),
         )?;
-        Ok(reading)
+        Ok(())
     }
 
     /// Approves an open proposal like [`Athena::approve_work`], but only when the role that raised it may

@@ -27,9 +27,10 @@ use std::process::ExitCode;
 struct Cli {
     /// Run a job (or the drain) in this process and wait for it, as a command that runs a job did before it
     /// started a detached worker. Without it, `go`, `ask --yes`, `retry --yes`, `accept-proposal --yes`,
-    /// `approve-work --yes` and `drain` start a worker in its own session and return at once. `ask --yes` and
-    /// `retry --yes` record the request first and the worker reads and runs it; the work of a foreground
-    /// command ends with its launcher, and `athena retry <job>` or `athena drain` resumes it.
+    /// `approve-work --yes` and `drain` start a worker in its own session and return at once. `ask --yes`,
+    /// `retry --yes` and `approve-work --yes` record the request first and the worker reads and runs it; the
+    /// work of a foreground command ends with its launcher (a command time limit ends it), and `athena retry
+    /// <job>` or `athena drain` resumes it.
     #[arg(long, global = true)]
     foreground: bool,
     #[command(subcommand)]
@@ -63,6 +64,12 @@ enum Command {
         job: String,
         /// Run without waiting at the prompt: the retry is recorded as a queued job, and a detached worker
         /// reads and runs it (the reading is in the worker's log; its acceptance stays unresolved).
+        ///
+        /// A caller's command time limit ends a run made in the caller's process (no `--yes`, `--foreground`
+        /// or `--json`) and leaves the job interrupted. `--yes` without `--foreground` or `--json` records
+        /// the job as queued and returns at once with a detached worker, so the limit cannot end it. Follow
+        /// it with `athena status` or the worker log, which this command prints; resume it with `athena
+        /// drain` or `athena retry <job>`.
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -140,7 +147,15 @@ enum Command {
     /// content of each cited record, then read it like any request. Enter runs it.
     ApproveWork {
         id: String,
-        /// Run without waiting at the prompt (the reading is printed, but its acceptance stays unresolved).
+        /// Run without waiting at the prompt: the request is recorded as a queued job that approves the work
+        /// item, and a detached worker reads and runs it (the reading is in the worker's log; its acceptance
+        /// stays unresolved).
+        ///
+        /// A caller's command time limit ends a run made in the caller's process (no `--yes`, `--foreground`
+        /// or `--json`) and leaves the job interrupted. `--yes` without `--foreground` or `--json` records
+        /// the job as queued and returns at once with a detached worker, so the limit cannot end it. Follow
+        /// it with `athena status` or the worker log, which this command prints; resume it with `athena
+        /// drain` or `athena retry <job>`.
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -1145,8 +1160,9 @@ fn queued_job(athena: &Athena, job: &str) -> bool {
 /// Every command that runs a job comes through here (`go`, and `ask`, `retry`, `accept-proposal` and
 /// `approve-work` with `--yes`, and the Enter prompt). A proposed job is handed to a detached worker, so its
 /// lifetime is not the caller's; `--foreground`, `--json` and a worker itself run it in this process. A flag
-/// worker given a queued job (`ask --yes` and `retry --yes` record the request first) reads it and, when the
-/// reading has a capability, runs it in the same process: the reading and the run are one tracked worker.
+/// worker given a queued job (`ask --yes`, `retry --yes` and `approve-work --yes` record the request first)
+/// reads it and, when the reading has a capability, runs it in the same process: the reading and the run are
+/// one tracked worker.
 fn go_and_report(athena: &Athena, job: &str, accepted_by: AcceptedBy, json: bool) -> Result<u8> {
     let worker = commands::worker();
     let accepted_by = worker.unwrap_or(accepted_by);
@@ -1305,11 +1321,7 @@ fn run(cli: Cli) -> Result<u8> {
             show_proposal(&athena, proposal, yes, json)
         }
         Command::RejectProposal { id, why, json } => commands::reject_proposal(id, why, json),
-        Command::ApproveWork { id, yes, json } => {
-            let athena = open(true)?;
-            let proposal = athena.approve_work(&id, &Terminal)?;
-            show_proposal(&athena, proposal, yes, json)
-        }
+        Command::ApproveWork { id, yes, json } => commands::approve_work(id, yes, json),
         Command::RejectWork { id, why, json } => commands::reject_work(id, why, json),
         Command::Audience { url, reader, json } => commands::audience(url, reader, json),
         Command::Audit { job, json } => commands::audit(job, json),
@@ -1720,6 +1732,33 @@ host rules: all required rules are in force
             assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
         }
         assert!(!help.contains("a rejected or failed job again"), "{help}");
+    }
+
+    #[test]
+    fn retry_and_approve_work_help_name_the_time_limit_and_the_detached_worker() {
+        for name in ["retry", "approve-work"] {
+            let mut command = Cli::command();
+            let help = command
+                .find_subcommand_mut(name)
+                .expect("the subcommand")
+                .render_long_help()
+                .to_string();
+            // Wrapping in the rendered help must not matter.
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            for needle in [
+                "time limit",
+                "detached worker",
+                "athena status",
+                "worker log",
+                "athena drain",
+                "athena retry",
+            ] {
+                assert!(
+                    help.contains(needle),
+                    "{needle:?} missing from the {name} help:\n{help}"
+                );
+            }
+        }
     }
 
     /// The long help of `athena drain` as a person reads it.
