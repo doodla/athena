@@ -177,8 +177,10 @@ impl Host for GitHub {
         loop {
             // The first check shows up after a few seconds; after that there is no hurry.
             std::thread::sleep(Duration::from_secs(pause));
-            pause = 15.min(pause * 2);
             let checks = self.checks_of(&version.commit)?;
+            // While a check waits for a machine it may start at any moment, so look more often.
+            let longest = if checks[0]["status"] == "queued" { 5 } else { 15 };
+            pause = longest.min(pause * 2);
             if checks.is_empty() && begun.elapsed() > Duration::from_secs(15 * 60) {
                 bail!("GitHub started no check for {branch} within 15 minutes; does a workflow run on pushes to it?");
             }
