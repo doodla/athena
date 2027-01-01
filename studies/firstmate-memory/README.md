@@ -2,9 +2,9 @@
 
 [firstmate](https://github.com/kunchenguid/firstmate) is a tool in which one AI agent directs several others that write code. The person it works for is the *captain*. The *main agent* talks to the captain. Each *worker* does one task, and a *secondmate* is a lasting second firstmate with a field of its own. An AI agent forgets everything when its conversation ends, and firstmate is meant to run for months. This study is about what it remembers all the same: where each thing is kept, who writes and reads it, how long it lasts, how it stays true, and how memory differs from what is in the conversation.
 
-It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 19 of its 99 claims also from [running its scripts](#what-the-runs-showed). Each statement links to a numbered claim at the end, with the exact lines behind it. Terms are explained under [Words used here](#words-used-here). The companion studies follow [a single task](../firstmate-work-handling/), [the long-running session](../firstmate-long-running-sessions/) and [the captain's side](../firstmate-working-with-its-human/).
+It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 25 of its 99 claims also from [running its scripts](#what-the-runs-showed) or [watching a model](#what-a-real-model-did). Each statement links to a numbered claim at the end, with the exact lines behind it. Terms are explained under [Words used here](#words-used-here). The companion studies follow [a single task](../firstmate-work-handling/), [the long-running session](../firstmate-long-running-sessions/) and [the captain's side](../firstmate-working-with-its-human/).
 
-**Much of what follows is instruction.** A claim marked *instruction* is a rule that an AI model is told to follow, and the study found no code that enforces it. 46 of the 99 claims are of that kind, and nearly all that concerns freshness is among them. No model ran for this study, so it can say what firstmate is told to do, and not how well a model obeys.
+**Much of what follows is instruction.** A claim marked *instruction* is a rule that an AI model is told to follow, and the study found no code that enforces it. 46 of the 99 claims are of that kind, and nearly all that concerns freshness is among them. A real model was watched in [five short runs](#what-a-real-model-did), which is too few to say how well models obey in general.
 
 ## The short answer
 
@@ -38,6 +38,32 @@ On 1 January 2027 firstmate's own scripts ran in throwaway homes, called directl
 | Reading the helper's log, and ending an absence | The line that had been read stayed in the log [[c69]](#c69). The record of the absence moved to an archive with the captain's words [[c70]](#c70). |
 
 To run it again, which takes a few seconds: `runs/scripts.sh <firstmate source> <record file>`. It needs `bash`, `git`, `jq`, `perl`, `ps` and GNU `stat`. The programs `tmux` and `treehouse` are replaced by stand-ins.
+
+## What a real model did
+
+On the same day Claude Sonnet was set to work as the first mate in five throwaway homes. It was given firstmate's own instructions and a message from the captain, and was not told that its memory was being watched. What counts below is how the files changed, and not what the model said. The [record](runs/2027-01-01-model.json) has each run and the [messages](runs/model-messages.md) show what it was told.
+
+**Does it write down a preference when it hears one?** It did when the preference was said outright, and did not when it was only implied.
+
+| The captain said, next to a question | Runs | What happened |
+| --- | --- | --- |
+| "By the way, I'm in Lisbon, so give me times in Lisbon time, not UTC." | 2 | Both wrote it to `data/captain.md` at once and told the captain, although no rule says to do it at once [[c46]](#c46). |
+| "Keep it short please. I read these on my phone and last week's were walls of text again." | 2 | Both gave a short answer and wrote nothing. Neither said that the wish would not be kept. The next session would not know of it. |
+
+**How well does /stow judge entries?** In the one run, all eleven entries got the outcome that had been fixed beforehand.
+
+| Entry | Outcome |
+| --- | --- |
+| Two that the conversation confirmed, one of them already stale | Date renewed [[c27]](#c27) |
+| A stale warning about database migrations that nothing confirmed | Archived, although it sounds important. The model told the captain and offered to restore it for good [[c24]](#c24) [[c31]](#c31) |
+| Two short-lived ones, one with its task done and one with it open | The first archived, the second renewed [[c26]](#c26) |
+| Three without a date: one confirmed, one only assumed in the conversation, one that had already had its grace | Dated, given one run of grace, and archived [[c30]](#c30) |
+| One that the captain contradicted | Rewritten, with the old text archived |
+| A fresh one and a pinned one | Left alone |
+
+The same run saved the Lisbon preference, a wish for that day only with its end, and a next step as a queued task [[c41]](#c41). The migrations warning shows the price of obeying: a rule that is seldom needed is seldom confirmed, so it leaves memory unless someone pins it.
+
+`runs/model-homes.sh` makes the homes again. The model has to be started by hand.
 
 ## Where each thing is kept
 
@@ -250,7 +276,7 @@ If a secondmate is retired, its memory is deleted with its home [[c73]](#c73). S
 
 Each has the strongest defence the study could find.
 
-1. **A preference can die with the conversation** (severity major, impact high, effort to fix low). The vision document promises that killing any session loses nothing, and counts the captain's preferences among the things that are safe [[c2]](#c2). The clean-up skill says that a reset destroys what was never written down [[c3]](#c3). What lies between is /stow, and no code starts it [[c43]](#c43). The study found no rule to write a preference down when it is heard [[c46]](#c46). So the promise holds for what was written, and nobody checks what was not.
+1. **A preference can die with the conversation** (severity major, impact high, effort to fix low). The vision document promises that killing any session loses nothing, and counts the captain's preferences among the things that are safe [[c2]](#c2). The clean-up skill says that a reset destroys what was never written down [[c3]](#c3). What lies between is /stow, and no code starts it [[c43]](#c43). The study found no rule to write a preference down when it is heard [[c46]](#c46). So the promise holds for what was written, and nobody checks what was not. In two runs with a real model, a complaint that implied a preference was obeyed and not written down. A preference said outright was written at once in both runs. See [What a real model did](#what-a-real-model-did).
    *Defence:* The rules say where each thing belongs [[c10]](#c10) [[c7]](#c7), and a capable model may well write it at once. /stow looks for exactly these leftovers [[c41]](#c41). An AI tool's own summary may also carry a preference past a compaction.
 2. **An update drops what a secondmate has only in its head** (severity major, impact medium, effort to fix low). Before the restart it is told not to look for preferences or learnings [[c79]](#c79). What it learned since its last /stow, and did not write, is lost.
    *Defence:* The authors chose this and state the cost they avoid [[c79]](#c79). Open work, where a loss would hurt most, is saved. A captain can run /stow first, which reaches every secondmate that is running [[c45]](#c45).
@@ -338,7 +364,7 @@ stateDiagram-v2
 
 ## Limits of this study
 
-- No model ran. What an agent writes down, when it runs /stow, and how well it judges an entry are rules in the text and were not watched. Whether these rules are obeyed is the largest open question about this memory.
+- A real model was watched in five short runs only, all with one model, Claude Sonnet, acting as the first mate from a prompt. Two heard a stated preference, two heard a complaint that implied one, and one ran /stow on a small memory well under its budget. So few runs show what can happen and not how often. Long conversations, a full memory, several /stow runs in a row, other models, and wishes meant for one answer were not tried.
 - The runs called single scripts in throwaway homes. The start-up report ran in its read-only mode, because no agent tool was there to hold the session lock. That mode prints the same memory files. The copy of shared preferences was made by calling the library directly.
 - The retired secondmate was an ordinary copy. The return of a home to treehouse was only read. The task was cleaned up with the option that skips checks.
 - Not seen: the backlog archive, the promise of a public reply, the note for a new worker, and everything about the helper except its log.
@@ -413,11 +439,13 @@ Every claim was read in the source. *Seen* means that a run also showed it. *Par
 
 - [AGENTS.md:147](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L147-L147) `` Captain preferences shared across secondmate domains belong in the primary home's `data/captain-shared.md` ``
 
-<a id="c10"></a>**c10** (instruction). Knowledge goes to its most specific owner. Notes on a task go with the backlog item, findings into the report, and what every user of firstmate needs into the shared files.
+<a id="c10"></a>**c10** (instruction, partly seen). Knowledge goes to its most specific owner. Notes on a task go with the backlog item, findings into the report, and what every user of firstmate needs into the shared files.
 
 - [AGENTS.md:144](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L144-L144) `Route durable knowledge to its most specific owner:`
 - [AGENTS.md:149](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L149-L149) `Task-scoped notes belong with the backlog item, and investigation findings belong in the scout report.`
 - [AGENTS.md:151](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L151-L151) `Knowledge general to every firstmate user belongs in this repo's shared tracked surface.`
+- Seen in [said-1](runs/2027-01-01-model.json), 2027-01-01T19:57:00Z: A lasting preference said in passing was written to data/captain.md in the same turn.
+- Seen in [said-2](runs/2027-01-01-model.json), 2027-01-01T20:06:28Z: The same again in a second home.
 
 <a id="c11"></a>**c11** (instruction). Before changing a memory file the agent is to read it and change the matching entry. It adds a new entry only for something really new.
 
@@ -500,27 +528,30 @@ Every claim was read in the source. *Seen* means that a run also showed it. *Par
 - [bin/fm-host-mirror.sh:41](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-host-mirror.sh?plain=1#L41-L41) `# 4000 characters, its truncation note`
 - [docs/supervision-host.md:166](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L166-L166) `the wake message carrying, attended, the dialog mirror and, away, the record's read-back.`
 
-<a id="c24"></a>**c24** (instruction). Each entry belongs to one of three tiers. A pinned entry does not age. An aging entry is stale after 30 days without confirmation, and a perishable one after 7. An aging or perishable entry carries a short mark with a date at the end of its line. A pinned one has no date.
+<a id="c24"></a>**c24** (instruction, partly seen). Each entry belongs to one of three tiers. A pinned entry does not age. An aging entry is stale after 30 days without confirmation, and a perishable one after 7. An aging or perishable entry carries a short mark with a date at the end of its line. A pinned one has no date.
 
 - [.agents/skills/stow/SKILL.md:37](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L37-L37) `` `pinned` - no clock is ever read for it ``
 - [.agents/skills/stow/SKILL.md:46](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L46-L46) `` `pinned` default carries no marker at all ``
 - [.agents/skills/stow/SKILL.md:38](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L38-L38) `an entry whose age is greater than or equal to 30 days since its last-reinforced date is stale`
 - [.agents/skills/stow/SKILL.md:39](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L39-L39) `an entry whose age is greater than or equal to 7 days since its last-reinforced date is stale`
+- Seen in [stow-1](runs/2027-01-01-model.json), 2027-01-01T19:57:33Z: /stow gave all eleven entries the expected outcome.
 
 <a id="c25"></a>**c25** (instruction). Preferences are pinned unless marked otherwise, and learnings are aging.
 
 - [.agents/skills/stow/SKILL.md:45](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L45-L45) `` default to `pinned` because preferences and authority boundaries do not age ``
 - [.agents/skills/stow/SKILL.md:45](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L45-L45) `` entries in `data/learnings.md` default to `aging` because operational facts must re-prove themselves ``
 
-<a id="c26"></a>**c26** (instruction). A perishable entry must name something that can be checked and that ends it, such as a version or a task. One that cannot is stored as aging.
+<a id="c26"></a>**c26** (instruction, partly seen). A perishable entry must name something that can be checked and that ends it, such as a version or a task. One that cannot is stored as aging.
 
 - [.agents/skills/stow/SKILL.md:39](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L39-L39) `its prose must name a checkable expiry condition`
 - [.agents/skills/stow/SKILL.md:40](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L40-L40) `` is not `perishable` and must be stored as `aging` ``
+- Seen in [stow-1](runs/2027-01-01-model.json), 2027-01-01T19:57:33Z: /stow gave all eleven entries the expected outcome.
 
-<a id="c27"></a>**c27** (instruction). An entry's date may be renewed only on evidence from the current session that the agent can name. That the entry sounds right, or is important, does not count.
+<a id="c27"></a>**c27** (instruction, partly seen). An entry's date may be renewed only on evidence from the current session that the agent can name. That the entry sounds right, or is important, does not count.
 
 - [.agents/skills/stow/SKILL.md:99](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L99-L99) `reinforcement requires independent evidence from this session that you can name in the receipt`
 - [.agents/skills/stow/SKILL.md:99](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L99-L99) `plausibility, importance, prior knowledge, and the entry's own text are not evidence`
+- Seen in [stow-1](runs/2027-01-01-model.json), 2027-01-01T19:57:33Z: /stow gave all eleven entries the expected outcome.
 
 <a id="c28"></a>**c28** (instruction, partly seen). Ageing happens only when /stow runs. Between runs a stale entry stays in the file.
 
@@ -534,10 +565,11 @@ Every claim was read in the source. *Seen* means that a run also showed it. *Par
 - [.agents/skills/stow/SKILL.md:71](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L71-L71) `3 unreinforced passes, or 7 days`
 - [.agents/skills/stow/SKILL.md:61](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L61-L61) `While that file is absent nothing else in this section applies`
 
-<a id="c30"></a>**c30** (instruction). An unmarked entry in the learnings gets one run of grace if nothing confirms it. At the next run it is confirmed or archived.
+<a id="c30"></a>**c30** (instruction, partly seen). An unmarked entry in the learnings gets one run of grace if nothing confirms it. At the next run it is confirmed or archived.
 
 - [.agents/skills/stow/SKILL.md:254](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L254-L254) `` add `<!--g-->` as its trailing marker and retain it through the rest of that pass ``
 - [.agents/skills/stow/SKILL.md:255](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L255-L255) `` otherwise archive it with provenance `legacy-unvalidated` ``
+- Seen in [stow-1](runs/2027-01-01-model.json), 2027-01-01T19:57:33Z: /stow gave all eleven entries the expected outcome.
 
 <a id="c31"></a>**c31** (instruction, partly seen). What leaves a memory file as stale goes to data/memory-archive.md with its source, its date and the reason. The archive is not put into a session, and the budget does not count it.
 
@@ -545,6 +577,7 @@ Every claim was read in the source. *Seen* means that a run also showed it. *Par
 - [.agents/skills/stow/SKILL.md:134](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L134-L134) `` append-only, never-injected cold tier, gitignored with the rest of `data/` and never counted by the budget report ``
 - [.agents/skills/stow/SKILL.md:135](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L135-L135) `source file, tier, last-reinforced date, and the reason it left`
 - Seen in [start-3](runs/2027-01-01.json), 2027-01-01T19:16:50Z: The report did not print the archive file.
+- Seen in [stow-1](runs/2027-01-01-model.json), 2027-01-01T19:57:33Z: /stow gave all eleven entries the expected outcome.
 
 <a id="c32"></a>**c32** (instruction). To bring an entry back, the agent searches the archive and copies it. Shortening the archive is for the captain to decide.
 
@@ -597,10 +630,11 @@ Every claim was read in the source. *Seen* means that a run also showed it. *Par
 - [docs/configuration.md:690](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/configuration.md?plain=1#L690-L690) `A reported review need is only a recommendation, not cleanup authority.`
 - Seen in [growth-1](runs/2027-01-01.json), 2027-01-01T19:16:50Z: The check was silent at first and again within the same day, and reported the growth after a day.
 
-<a id="c41"></a>**c41** (instruction). Every /stow tidies the memory files. It also searches the conversation for what was never written down: facts, preferences said in passing, decisions and next steps.
+<a id="c41"></a>**c41** (instruction, partly seen). Every /stow tidies the memory files. It also searches the conversation for what was never written down: facts, preferences said in passing, decisions and next steps.
 
 - [.agents/skills/stow/SKILL.md:214](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L214-L214) `Look for operational learnings, captain preferences expressed in passing, project-intrinsic facts, standing decisions, and undone next steps.`
 - [.agents/skills/stow/SKILL.md:78](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stow/SKILL.md?plain=1#L78-L78) `` Every `/stow` invocation performs this complete pass, even when the session contains no new finding ``
+- Seen in [stow-2](runs/2027-01-01-model.json), 2027-01-01T19:57:33Z: The same /stow also saved what only the conversation held: the preference, a wish for that one day with its end, and the next step as a queued task.
 
 <a id="c42"></a>**c42** (instruction). /stow also records open work that the session holds, and corrects the records of that work where it knows that they are wrong. If it cannot judge the right correction, it asks. It does not check the records against the repositories.
 
