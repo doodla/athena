@@ -468,7 +468,8 @@ fn an_undo_that_does_not_fit_any_more_goes_to_the_worker() {
     assert_eq!(world.state(&id), "undone");
 }
 
-/// Stands in for `gh` and GitHub: checks fail while `bad.txt` is in the commit, and pull requests are kept in files.
+/// Stands in for `gh` and GitHub: checks fail while `bad.txt` is in the commit. A pull request is a file named after its
+/// branch, and counts as merged from the second look after its commit has arrived on the target branch.
 const GH: &str = r#"#!/bin/sh
 cd "$(dirname "$0")"; g="git --git-dir=../remote.git"; method=$3; path=$4
 [ "$5" = --input ] && cat > body
@@ -479,60 +480,104 @@ case "$method $path" in
   $g cat-file -e "$sha:bad.txt" 2>/dev/null && end=failure
   echo "{\"check_runs\":[{\"id\":5,\"name\":\"check\",\"status\":\"completed\",\"conclusion\":\"$end\"}]}" ;;
 "GET "*/jobs/5/logs) echo "the log says no" ;;
-"GET "*/pulls\?*) [ -e pull ] && echo "[$(cat pull)]" || echo "[]" ;;
+"GET "*/pulls\?state=open*)
+  branch=${path##*:}; pull=pull-${branch#small/}
+  if [ -e "$pull" ] && $g merge-base --is-ancestor "$branch" target; then
+    [ -e "$pull-arrived" ] && rm "$pull" && echo "merged $branch" >> log
+    touch "$pull-arrived"
+  fi
+  [ -e "$pull" ] && echo '[{"number":7}]' || echo "[]" ;;
 "POST "*/pulls)
-  cp body opened; sha=$($g rev-parse "$(sed 's/.*"head":"\([^"]*\)".*/\1/' body)")
-  echo "{\"number\":7,\"state\":\"open\",\"merged_at\":null,\"head\":{\"sha\":\"$sha\"}}" > pull; cat pull ;;
-"PUT "*/pulls/7/merge)
-  sha=$(sed 's/.*"sha":"\([^"]*\)".*/\1/' body)
-  new=$($g -c user.name=g -c user.email=g@g commit-tree "$sha^{tree}" -p target -m "Merged by GitHub")
-  $g update-ref refs/heads/target "$new"
-  echo "{\"number\":7,\"state\":\"closed\",\"merged_at\":\"now\",\"merge_commit_sha\":\"$new\",\"head\":{\"sha\":\"$sha\"}}" > pull
-  [ -e die ] && rm die && kill -9 $PPID
-  echo "{\"sha\":\"$new\",\"merged\":true}" ;;
+  branch=$(sed 's/.*"head":"\([^"]*\)".*/\1/' body); cp body "pull-${branch#small/}"; cp body "opened-${branch#small/}"
+  # Somebody else pushes at this moment.
+  if [ -e other ]; then
+    rm other; cp ../remote.git/index index 2>/dev/null; export GIT_INDEX_FILE="$PWD/index"
+    $g read-tree target; $g update-index --add --cacheinfo "100644,$(echo o | $g hash-object -w --stdin),other.txt"
+    $g update-ref refs/heads/target "$($g -c user.name=o -c user.email=o@o commit-tree "$($g write-tree)" -p target -m Other)"
+  fi
+  echo '{"number":7}' ;;
+"PATCH "*/pulls/7) echo '{"number":7}' ;;
+"DELETE "*-undo) $g update-ref -d "${path#*/git/}" ;;
 *) echo "refused" >&2; exit 1 ;;
 esac
 "#;
 
+/// A git that lets a push to the target branch through, and then kills the engine before it hears of it.
+const DEADLY_GIT: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+PATH=${PATH#*:}; git "$@"; code=$?
+case "$*" in *" push -q "*:refs/heads/target) [ $code = 0 ] && [ -e "$here/die" ] && rm "$here/die" && kill -9 $PPID ;; esac
+exit $code
+"#;
+
 #[test]
-fn on_github_a_change_lands_by_pull_request() {
+fn on_github_the_tested_commit_itself_lands_and_its_pull_request_counts_as_merged() {
     let fixed = json!({"sh": "rm bad.txt; echo g > good.txt", "reply": done("Good")});
     let world = World::new("github", json!({"worker": [worker("bad.txt", "b"), fixed]}));
     let bin = world.dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    for (name, script) in [("gh", GH), ("gitleaks", "#!/bin/sh\ncat > /dev/null; echo '[]'\n")] {
+    let scanner = "#!/bin/sh\ncat > /dev/null; echo '[]'\n";
+    for (name, script) in [("gh", GH), ("git", DEADLY_GIT), ("gitleaks", scanner)] {
         fs::write(bin.join(name), script).unwrap();
         fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // The merge happens, but the run dies before it hears of it.
-    fs::write(bin.join("die"), "").unwrap();
+    for event in ["other", "die"] {
+        fs::write(bin.join(event), "").unwrap();
+    }
     let owner = world.dir.join("home/owner.toml");
     let text = fs::read_to_string(&owner).unwrap().replace("'local'", "'github'") + "footer = 'The footer'\n";
     let here = format!("{}/remote.git", world.dir.display());
     fs::write(&owner, text.replace(&here, "https://github.com/o/r.git")).unwrap();
-    let run = || {
+    let engine = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
-        command.arg("run").env("SMALL_HOME", world.dir.join("home"));
+        command.args(args).env("SMALL_HOME", world.dir.join("home"));
         command.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
         command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", format!("url.{here}.insteadOf"));
         command.env("GIT_CONFIG_VALUE_0", "https://github.com/o/r.git").output().unwrap()
     };
+    let fine = |args: &[&str]| {
+        let output = engine(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    let target = |format: &str| git(&world.dir.join("remote.git"), &["log", format, "target"]);
+    let log = || fs::read_to_string(bin.join("log")).unwrap();
+    let before = |first: &str, second: &str| {
+        let log = log();
+        let at = |text: &str| log.find(text).unwrap_or_else(|| panic!("no {text} in {log}"));
+        assert!(at(first) < at(second), "{first} should come before {second}: {log}");
+    };
+    let opened = |name: &str| -> Value {
+        serde_json::from_str(&fs::read_to_string(bin.join(format!("opened-{name}"))).unwrap()).unwrap()
+    };
+
     let id = world.ok(&["ask", "be good"]);
-    assert_eq!(run().status.code(), None);
+    assert_eq!(engine(&["run"]).status.code(), None);
     assert_eq!(world.state(&id), "landing");
-    let second = run();
-    assert_eq!(second.status.code(), Some(0), "{}", String::from_utf8_lossy(&second.stderr));
+    fine(&["run"]);
     let job = world.show(&id);
     assert_eq!((&job["state"], &job["round"]), (&json!("landed"), &json!(1)));
     assert!(world.calls_of("worker")[1].contains("the log says no"));
-    let log = git(&world.dir.join("remote.git"), &["log", "--format=%H %s", "target"]);
-    assert_eq!(log.lines().count(), 2, "merged once: {log}");
-    assert!(log.starts_with(&format!("{} Merged by GitHub", job["commit"].as_str().unwrap())));
-    let opened: Value = serde_json::from_str(&fs::read_to_string(bin.join("opened")).unwrap()).unwrap();
-    assert_eq!((&opened["title"], &opened["base"]), (&json!("Good"), &json!("target")));
-    assert!(opened["body"].as_str().unwrap().ends_with("The footer"));
+    assert_eq!(target("--format=%s"), "Good\nOther\nStart", "the other change was kept, and this one landed once");
+    let events = job["events"].as_array().unwrap();
+    let count = |name: &str| events.iter().filter(|event| event["event"] == name).count();
+    assert_eq!(count("target_moved"), 1);
+    let tested = events.iter().rfind(|event| event["event"] == "tested").unwrap();
+    assert_eq!((&job["commit"], &tested["commit"]), (&json!(target("--format=%H").lines().next()), &job["commit"]));
+    assert!(target("--format=%ae %ce").starts_with("small-core@localhost small-core@localhost\n"));
+    let pull = opened(&id);
+    assert_eq!((&pull["title"], &pull["base"]), (&json!("Good"), &json!("target")));
+    assert!(pull["body"].as_str().unwrap().ends_with("The footer"));
+    assert_eq!(log().matches("POST ").count(), 1, "the open pull request was used again");
+    before(&format!("merged small/{id}"), &format!("DELETE repos/o/r/git/refs/heads/small/{id}"));
     // Deleting the branch was refused. That is noted and does no harm.
-    assert!(job["events"].as_array().unwrap().iter().any(|event| event["event"] == "branch_left_behind"));
+    assert_eq!(count("branch_left_behind"), 1);
+
+    fine(&["undo", &id]);
+    let undo = format!("{id}-undo");
+    assert_eq!(world.state(&id), "undone");
+    assert_eq!(target("--format=%s"), "Undo: Good\nGood\nOther\nStart");
+    assert_eq!(opened(&undo)["title"], "Undo: Good");
+    before(&format!("merged small/{undo}"), &format!("DELETE repos/o/r/git/refs/heads/small/{undo}"));
 }
 
 /// Kills the run at the moments when the engine runs git, and lets the next run go on.

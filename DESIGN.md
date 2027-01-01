@@ -75,8 +75,8 @@ lock                       held while a run is in progress; a lock left by a dea
 repo = "https://github.com/doodla/athena.git"   # or a path to a bare repository when host = "local"
 branch = "small-core"                            # the target branch
 notebook_branch = "small-notebook"
-host = "github"                                  # "github": tests run on GitHub and changes land by pull request
-                                                 # "local": tests are local_check commands and changes land by push.
+host = "github"                                  # "github": tests run on GitHub, and a pull request records each change
+                                                 # "local": tests are local_check commands, and there is no record but git.
                                                  # They run outside the sandbox: for tests, and for people who trust
                                                  # what agents write on their own machine
 local_check = ["cargo test --locked"]            # only for host = "local"; run one by one in the clone with sh -c
@@ -147,12 +147,16 @@ a new session, and is told what earlier reviews found.
 
 **Land.** Scan every line the change adds, and all text that will be published, with gitleaks and for `never_publish` strings. A hit is never published. In the
 change, its file names, title or summary, the worker gets one round to remove it. Anywhere else (the user's words, what the worker
-understood, a lesson, a further ask) it is replaced by `[withheld]` and the job goes on. Then one squashed commit on the target branch: by pull request merged through GitHub's REST API, or by push for `host = "local"`.
+understood, a lesson, a further ask) it is replaced by `[withheld]` and the job goes on.
+Then the very commit that passed the check is pushed to the target branch. It holds the whole change. The push is without force, so it is refused if the
+branch has moved. On GitHub a pull request is opened first, for the record. GitHub marks it as merged by itself a few seconds after the push;
+its branch stays until then, or for half a minute at most. GitHub is not asked to merge, because it would make a commit nobody tested,
+with the account owner's private email address in it.
 If the target branch moved and the change no longer applies cleanly, the engine puts its new state in the clone as `origin/<branch>`, and the worker is asked
 to bring the change up to date. That is a round, and it is checked again.
 If it applies cleanly but the branch moved, the tests run again on the combined result. When the job is over its branches are deleted, if the host lets us.
 
-**Undo.** The change is taken out of the target branch as it is now, and lands like any other, without a review. The tests run unless
+**Undo.** The change is taken out of the target branch as it is now, and lands in the same way, without a review. The tests run unless
 the result is exactly what was there before the change.
 
 **Notebook.** Its own branch, so it never touches the code. `NOTEBOOK.md` holds lessons in at most 1,200 words: when a job offers a lesson, one cheap call gets the
