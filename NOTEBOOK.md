@@ -15,7 +15,7 @@
 
 ## GitHub check runs
 - GitHub lists no check runs for the first seconds after a push, so an empty list is the normal first answer.
-- Up to b3782a6, the scripted `gh` in `engine/tests/loop.rs` always answers with a completed check, so passing `on_github_*` tests say nothing about empty, queued or running checks.
+- The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit and a completed one after that. It never shows a queued or running check, so passing `on_github_*` tests say nothing about those.
 
 ## Tests of the engine's own version
 - The engine knows its version only from the directory it was started from. To test how it treats its own version, copy the built `small-engine` into `versions/<name>/` in the test's home.
