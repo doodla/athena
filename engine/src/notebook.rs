@@ -3,7 +3,7 @@
 
 use crate::agent::{self, Call, Role};
 use crate::engine::Engine;
-use crate::git::{Git, command, remote_commit};
+use crate::git::{Git, command, local, remote_commit};
 use crate::home::{append_line, read_lines, remove_dir};
 use crate::job::{self, Ask, Job, Stage, State};
 use crate::outage::Outage;
@@ -103,7 +103,7 @@ impl Engine {
     /// Changes files of the notebook branch and pushes the result, starting over if somebody else was faster.
     fn change_notebook(&self, message: &str, change: impl Fn(&Path) -> Result<()>) -> Result<()> {
         let (url, branch, dir) = (&self.owner.repo, &self.owner.notebook_branch, self.home.notebook());
-        let notebook = Git { dir: dir.join(".git") };
+        let notebook = Git::at(dir.join(".git"));
         let remote = format!("refs/remotes/origin/{branch}");
         for _ in 0..3 {
             if remote_commit(url, branch)?.is_none() {
@@ -111,11 +111,11 @@ impl Engine {
                 remove_dir(&dir)?;
             }
             if !notebook.dir.join("HEAD").exists() {
-                let output = command().args(["init", "-q", "-b", branch]).arg(&dir).output()?;
+                let output = local(command().args(["init", "-q", "-b", branch]).arg(&dir))?;
                 anyhow::ensure!(output.status.success(), "cannot make {}", dir.display());
             }
             let run = |args: &[&str]| -> Result<String> {
-                let output = command().arg("-C").arg(&dir).args(args).output()?;
+                let output = local(command().arg("-C").arg(&dir).args(args))?;
                 let errors = String::from_utf8_lossy(&output.stderr);
                 anyhow::ensure!(output.status.success(), "git {} in the notebook failed: {errors}", args[0]);
                 Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())

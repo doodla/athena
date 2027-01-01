@@ -12,14 +12,6 @@ impl Engine {
     pub fn investigate(&self, job: &mut Job) -> Result<()> {
         let settings = self.settings(job)?;
         let job_dir = self.home.job(&job.id);
-        // What the worker had done when it failed, including what it did not commit.
-        if job.version.is_none()
-            && job_dir.join("repo").is_dir()
-            && let Ok(snapshot) = self.git.snapshot(&job_dir.join("repo"), &job.id)
-        {
-            job.snapshot = Some(snapshot);
-            job.save(&self.home)?;
-        }
         let left = [&job.snapshot, &job.start].into_iter().flatten().next().cloned();
         let commit = match left {
             Some(commit) => commit,

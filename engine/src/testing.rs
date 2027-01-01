@@ -41,6 +41,11 @@ pub fn commit_file(git: &Git, parent: &str, path: &str, text: &str) -> String {
     git.commit_tree(&here(&["write-tree"]), &[parent], &format!("Change {path}")).unwrap()
 }
 
+/// A named pipe that nobody writes to: whoever opens it to read waits for ever.
+pub fn pipe(path: &Path) {
+    assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
 /// The real scanner when this machine has one: `SMALL_TEST_GITLEAKS`, or `gitleaks` in PATH.
 pub fn gitleaks() -> Option<PathBuf> {
     let named = std::env::var_os("SMALL_TEST_GITLEAKS").map(PathBuf::from);

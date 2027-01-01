@@ -830,6 +830,46 @@ fn a_run_killed_at_any_step_is_finished_by_the_next() {
     }
 }
 
+/// What git leaves when it is killed at a bad moment.
+#[test]
+fn lock_files_left_by_a_killed_git_stop_nothing() {
+    let world = World::new("locks", json!({"worker": [worker("a.txt", "a"), worker("b.txt", "b")]}));
+    let run = |words: &str, locks: &dyn Fn(&str) -> Vec<String>| {
+        let id = world.ok(&["ask", words]);
+        for lock in locks(&id) {
+            let path = world.dir.join("home").join(lock);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        world.ok(&["run"]);
+        let job = world.show(&id);
+        assert_eq!((&job["state"], &job["failures"]), (&json!("landed"), &json!(0)), "{job:#}");
+        let recorded = world.file("notebook", "jobs.jsonl").unwrap();
+        assert!(recorded.contains(&id), "{recorded}");
+    };
+    // At first even the mirror itself is only half made.
+    run("first", &|_| ["config", "HEAD"].map(|name| format!("mirror.git/{name}.lock")).into());
+    run("second", &|id| {
+        let in_mirror = ["config", "HEAD", "packed-refs", "refs/heads/target", "refs/small-notebook"];
+        let mut locks: Vec<String> = in_mirror.map(|name| format!("mirror.git/{name}.lock")).into();
+        locks.extend([format!("mirror.git/index-{id}.lock"), format!("mirror.git/refs/small/{id}.lock")]);
+        locks.extend(["index", "HEAD", "refs/heads/notebook"].map(|name| format!("notebook/.git/{name}.lock")));
+        locks
+    });
+}
+
+#[test]
+fn a_scratch_repository_in_the_clone_does_no_harm() {
+    let sh = "git init -q scratch; echo s > scratch/s.txt; echo mine > mine.txt";
+    let world = World::new("scratch", json!({"worker": [{"sh": sh, "reply": done("Mine")}]}));
+    let id = world.ok(&["ask", "mine"]);
+    world.ok(&["run"]);
+    let job = world.show(&id);
+    assert_eq!((&job["state"], &job["failures"]), (&json!("landed"), &json!(0)), "{job:#}");
+    let files = git(&world.dir.join("remote.git"), &["ls-tree", "-r", "--name-only", "target"]);
+    assert_eq!(files, "lines.txt\nmine.txt\nsmall.toml");
+}
+
 #[test]
 fn a_call_that_was_cut_off_is_taken_up_in_its_session() {
     // The agent kills the engine in the middle of its first call.

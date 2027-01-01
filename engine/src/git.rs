@@ -6,10 +6,15 @@
 
 use crate::outage;
 use anyhow::{Context, Result, bail};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
 /// Git runs under this name so that nobody's personal name or address ends up in a commit.
 const NAME: &str = "The small core";
@@ -17,6 +22,12 @@ const EMAIL: &str = "small-core@localhost";
 
 /// The ways git may reach another repository. Others, such as `ext::`, run any command an address names.
 const TRANSPORTS: &str = "file:http:https:ssh";
+
+/// How long a git command may take that talks to no remote. Something planted in a clone, such as a named pipe where git
+/// expects a file, could keep it waiting for ever.
+const LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How long a git command that was told to stop gets to remove its lock files.
+const LAST_WORDS: Duration = Duration::from_secs(10);
 
 /// Claude Code's sandbox puts empty placeholders with these names in the working directory while a command runs,
 /// and leaves them behind when it is killed.
@@ -43,6 +54,8 @@ const PLACEHOLDERS: [&str; 16] = [
 #[derive(Clone)]
 pub struct Git {
     pub dir: PathBuf,
+    /// For each command that talks to no remote.
+    pub limit: Duration,
 }
 
 pub enum Merge {
@@ -94,11 +107,37 @@ fn command_with_user_settings() -> Command {
 }
 
 fn finish(what: &str, output: Output) -> Result<String> {
+    Ok(String::from_utf8_lossy(&succeed(what, output)?).trim_end().to_owned())
+}
+
+fn succeed(what: &str, output: Output) -> Result<Vec<u8>> {
     if !output.status.success() {
         let errors = String::from_utf8_lossy(&output.stderr);
         bail!("git {what} failed: {}", crate::home::tail(errors.trim(), 2000));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+    Ok(output.stdout)
+}
+
+/// Runs a git command that talks to no remote.
+pub fn local(command: &mut Command) -> Result<Output> {
+    feed(command, b"", LIMIT)
+}
+
+/// Deletes the lock files that git commands left behind in a repository when they were killed. Only for a repository that
+/// nobody else is using.
+pub fn remove_locks(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
+        let (path, kind) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))?;
+        if kind.is_dir() {
+            remove_locks(&path)?;
+        } else if path.extension().is_some_and(|end| end == "lock") {
+            fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Every git command that talks to a remote, run with the user's settings in the repository `dir`, if it needs one.
@@ -114,17 +153,15 @@ fn remote(dir: Option<&Path>, command: &str, options: &[&str], url: &str, names:
 }
 
 impl Git {
-    /// The engine's own mirror, made on first use.
+    pub fn at(dir: PathBuf) -> Git {
+        Git { dir, limit: LIMIT }
+    }
+
+    /// The engine's own mirror. What is there already stays, and what an interrupted first use left out is added.
     pub fn mirror(dir: PathBuf) -> Result<Git> {
-        let git = Git { dir };
-        if !git.dir.join("HEAD").exists() {
-            let output = command().args(["init", "-q", "--bare"]).arg(&git.dir).output().context("cannot run git")?;
-            finish("init", output)?;
-        }
-        // Asked first, because another process may be using the mirror.
-        if git.run(&["config", "--get", "uploadpack.allowAnySHA1InWant"]).is_err() {
-            git.run(&["config", "uploadpack.allowAnySHA1InWant", "true"])?;
-        }
+        let git = Git::at(dir);
+        finish("init", local(command().args(["init", "-q", "--bare"]).arg(&git.dir))?)?;
+        git.run(&["config", "uploadpack.allowAnySHA1InWant", "true"])?;
         Ok(git)
     }
 
@@ -135,7 +172,7 @@ impl Git {
     }
 
     pub fn output(&self, args: &[&str]) -> Result<Output> {
-        self.here().args(args).output().context("cannot run git")
+        feed(self.here().args(args), b"", self.limit)
     }
 
     pub fn run(&self, args: &[&str]) -> Result<String> {
@@ -220,32 +257,42 @@ impl Git {
         let name = format!("refs/small/{job}");
         self.run(&["update-ref", &name, &head])?;
         let index = self.dir.join(format!("index-{job}"));
-        let here = |args: &[&str], input: &str| -> Result<String> {
+        let here = |args: &[&str], input: &[u8]| -> Result<Vec<u8>> {
             let mut command = self.here();
             command.arg("--work-tree").arg(clone).env("GIT_INDEX_FILE", &index).current_dir(clone).args(args);
-            let output = feed(&mut command, input.as_bytes())?;
-            finish(args[0], output)
+            succeed(args[0], feed(&mut command, input, self.limit)?)
         };
-        here(&["read-tree", &head], "")?;
+        here(&["read-tree", &head], b"")?;
         // For a submodule in the index, `git add` would start another git inside it, with the settings it finds there.
         // So submodules are out of the index while files are added, and come back as the agent committed them.
-        let staged = here(&["ls-files", "--stage", "-z"], "")?;
-        let submodules: Vec<&str> = staged.split('\0').filter(|entry| entry.starts_with("160000 ")).collect();
-        let without: String =
-            submodules.iter().map(|entry| format!("{}\0", entry.replacen("160000", "0", 1))).collect();
-        here(&["update-index", "-z", "--index-info"], &without)?;
-        let mut add = vec!["add".to_owned(), "--all".into(), "--".into(), ".".into()];
+        let staged = here(&["ls-files", "--stage", "-z"], b"")?;
+        let submodules: Vec<&[u8]> = entries(&staged).filter(|entry| entry.starts_with(b"160000 ")).collect();
+        // So are files that a directory has replaced, because they would hide from the list below what it is.
+        let directory = |entry: &&[u8]| {
+            let name = entry.splitn(2, |byte| *byte == b'\t').nth(1).unwrap_or_default();
+            fs::symlink_metadata(clone.join(OsStr::from_bytes(name))).is_ok_and(|meta| meta.is_dir())
+        };
+        let replaced = entries(&staged).filter(|entry| !entry.starts_with(b"160000 ")).filter(directory);
+        // Mode 0 takes an entry out; the modes of all entries have the same length.
+        let without =
+            submodules.iter().copied().chain(replaced).map(|entry| [b"0", &entry[b"160000".len()..]].concat());
+        here(&["update-index", "-z", "--index-info"], &listed(without))?;
+        // Any other repository in the clone is the agent's scratch work. Git would refuse one without commits, and keep
+        // of one with commits only a name that leads nowhere. Git lists each as one untracked name that ends in a slash.
+        let untracked = here(&["ls-files", "--others", "--exclude-standard", "-z"], b"")?;
+        let nested = entries(&untracked).filter(|name| name.ends_with(b"/"));
+        let mut add = vec![b".".to_vec()];
+        add.extend(nested.map(|name| [b":(exclude,top,literal)", name].concat()));
         for name in PLACEHOLDERS {
             let empty_file = |meta: fs::Metadata| meta.is_file() && meta.len() == 0;
             let left_by_sandbox = fs::symlink_metadata(clone.join(name)).is_ok_and(empty_file);
-            if left_by_sandbox && here(&["ls-files", "--", name], "")?.is_empty() {
-                add.push(format!(":(exclude,top){name}"));
+            if left_by_sandbox && here(&["ls-files", "--", name], b"")?.is_empty() {
+                add.push(format!(":(exclude,top){name}").into_bytes());
             }
         }
-        here(&add.iter().map(String::as_str).collect::<Vec<_>>(), "")?;
-        let back: String = submodules.iter().map(|entry| format!("{entry}\0")).collect();
-        here(&["update-index", "-z", "--index-info"], &back)?;
-        let tree = here(&["write-tree"], "")?;
+        here(&["add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"], &listed(add))?;
+        here(&["update-index", "-z", "--index-info"], &listed(submodules))?;
+        let tree = String::from_utf8(here(&["write-tree"], b"")?)?.trim().to_owned();
         fs::remove_file(&index)?;
         if tree == self.tree(&head)? {
             return Ok(head);
@@ -256,7 +303,7 @@ impl Git {
     }
 
     /// Copies what an agent committed into the mirror, and returns its last commit.
-    fn take_over_head(&self, clone: &Path) -> Result<String> {
+    pub fn take_over_head(&self, clone: &Path) -> Result<String> {
         let head = read_head(clone)?;
         if self.commit(&head).is_ok() {
             return Ok(head);
@@ -273,12 +320,12 @@ impl Git {
         // The clone's objects are only read, as more objects of the mirror.
         pack.args(["pack-objects", "--revs", "--stdout", "-q"]);
         pack.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
-        let pack = feed(&mut pack, wanted.as_bytes())?;
+        let pack = feed(&mut pack, wanted.as_bytes(), self.limit)?;
         if !pack.status.success() {
             finish("pack-objects", pack)?;
             bail!("the commits of the clone could not be read");
         }
-        finish("index-pack", feed(self.here().args(["index-pack", "--stdin"]), &pack.stdout)?)?;
+        finish("index-pack", feed(self.here().args(["index-pack", "--stdin"]), &pack.stdout, self.limit)?)?;
         self.commit(&head)
     }
 
@@ -289,9 +336,9 @@ impl Git {
             fs::create_dir_all(dir)?;
             in_clone(clone, dir.strip_prefix(clone)?)?;
         }
-        let mut pack = self.here();
-        let pack =
-            feed(pack.args(["pack-objects", "--revs", "--stdout", "-q"]), format!("{commit}\n^{known}\n").as_bytes())?;
+        let (mut pack, wanted) = (self.here(), format!("{commit}\n^{known}\n"));
+        pack.args(["pack-objects", "--revs", "--stdout", "-q"]);
+        let pack = feed(&mut pack, wanted.as_bytes(), self.limit)?;
         if !pack.status.success() {
             finish("pack-objects", pack)?;
             bail!("the new commits could not be packed");
@@ -299,7 +346,7 @@ impl Git {
         let mut unpack = self.here();
         unpack.args(["index-pack", "--stdin"]).env("GIT_OBJECT_DIRECTORY", &objects);
         unpack.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", self.dir.join("objects"));
-        finish("index-pack", feed(&mut unpack, &pack.stdout)?)?;
+        finish("index-pack", feed(&mut unpack, &pack.stdout, self.limit)?)?;
         crate::home::write_atomic(&file, format!("{commit}\n").as_bytes())
     }
 
@@ -308,9 +355,8 @@ impl Git {
         let fresh = dir.with_extension("new");
         crate::home::remove_dir(&fresh)?;
         crate::home::remove_dir(dir)?;
-        let output = command().args(["init", "-q", "-b", branch]).arg(&fresh).output().context("cannot run git")?;
-        finish("init", output)?;
-        let clone = Git { dir: fresh.join(".git") };
+        finish("init", local(command().args(["init", "-q", "-b", branch]).arg(&fresh))?)?;
+        let clone = Git::at(fresh.join(".git"));
         clone.run(&["config", "user.name", NAME])?;
         clone.run(&["config", "user.email", EMAIL])?;
         clone.run(&["config", "commit.gpgSign", "false"])?;
@@ -322,21 +368,52 @@ impl Git {
         wanted.extend(others.iter().map(|(name, other)| format!("+{other}:{name}")));
         fetch.extend(wanted.iter().map(String::as_str));
         clone.run(&fetch)?;
-        let output = command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard"]).output()?;
-        finish("reset", output)?;
+        finish("reset", local(command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard"]))?)?;
         fs::rename(&fresh, dir).with_context(|| format!("cannot make {}", dir.display()))
     }
 }
 
-/// Runs a command with `input` on its standard input.
-fn feed(command: &mut Command, input: &[u8]) -> Result<Output> {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+/// Runs a command with `input` on its standard input, and stops it with everything it started when it takes too long.
+fn feed(command: &mut Command, input: &[u8], limit: Duration) -> Result<Output> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    let mut child = command.spawn().context("cannot run git")?;
     let mut stdin = child.stdin.take().expect("piped");
-    Ok(std::thread::scope(|scope| {
+    let group = child.id() as i32;
+    // SAFETY: a plain system call on the process group this child leads; a group that is gone is no problem.
+    let stop = move |signal| unsafe { libc::kill(-group, signal) };
+    let (ended, end) = channel::<()>();
+    let still_running = move |time| end.recv_timeout(time) == Err(RecvTimeoutError::Timeout);
+    std::thread::scope(|scope| {
         // A command that stops reading early shows in how it ends.
         scope.spawn(move || drop(stdin.write_all(input)));
-        child.wait_with_output()
-    })?)
+        let stopped = scope.spawn(move || {
+            let too_long = still_running(limit);
+            if too_long {
+                stop(libc::SIGTERM);
+                if still_running(LAST_WORDS) {
+                    stop(libc::SIGKILL);
+                }
+            }
+            too_long
+        });
+        let output = child.wait_with_output();
+        drop(ended);
+        let (stopped, mut output) = (stopped.join().expect("it only waits"), output?);
+        if stopped {
+            output.stderr.extend(format!("\nit was stopped after {} seconds", limit.as_secs()).bytes());
+        }
+        Ok(output)
+    })
+}
+
+/// The entries of a list in which a NUL follows each. They stay bytes, because a file name need not be text.
+fn entries(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|byte| *byte == 0).filter(|entry| !entry.is_empty())
+}
+
+/// The reverse of `entries`.
+fn listed(entries: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
+    entries.into_iter().flat_map(|entry| [entry.as_ref(), b"\0"].concat()).collect()
 }
 
 /// Where something in an agent's clone lies, or nothing when it is not there. A link planted on the way, or a name that
@@ -403,12 +480,10 @@ pub fn remote_commit(url: &str, branch: &str) -> Result<Option<String>> {
 pub fn fetch_files(url: &str, commit: &str, dir: &Path) -> Result<()> {
     let fresh = dir.with_extension("new");
     crate::home::remove_dir(&fresh)?;
-    let output = command().args(["init", "-q"]).arg(&fresh).output().context("cannot run git")?;
-    finish("init", output)?;
-    let clone = Git { dir: fresh.join(".git") };
+    finish("init", local(command().args(["init", "-q"]).arg(&fresh))?)?;
+    let clone = Git::at(fresh.join(".git"));
     patiently(url, || remote(Some(&clone.dir), "fetch", &["-q", "--no-tags", "--depth=1"], url, &[commit]))?;
-    let output = command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard", "FETCH_HEAD"]).output()?;
-    finish("reset", output)?;
+    finish("reset", local(command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard", "FETCH_HEAD"]))?)?;
     crate::home::remove_dir(&fresh.join(".git"))?;
     crate::home::remove_dir(dir)?;
     Ok(fs::rename(&fresh, dir)?)
@@ -466,6 +541,52 @@ mod tests {
         assert!(git.commit(&commit).is_err(), "only the clone has the commit so far");
         assert_eq!(git.snapshot(&clone, "x").unwrap(), commit);
         assert_eq!(git.commit(&commit).unwrap(), commit);
+    }
+
+    #[test]
+    fn a_git_command_that_waits_for_ever_is_stopped() {
+        let dir = testing::temp("pipe");
+        let (mut git, start) = testing::mirror(&dir);
+        git.limit = Duration::from_secs(1);
+        let clone = dir.join("repo");
+        git.clone_for_agent(&clone, "small/x", &start, &[]).unwrap();
+        testing::pipe(&clone.join(".gitignore"));
+        let begun = std::time::Instant::now();
+        let error = git.snapshot(&clone, "x").unwrap_err().to_string();
+        assert!(error.contains("it was stopped after 1 seconds"), "{error}");
+        assert!(begun.elapsed() < LAST_WORDS, "it did not have to be killed");
+        fs::remove_file(clone.join(".gitignore")).unwrap();
+        assert_eq!(git.snapshot(&clone, "x").unwrap(), start, "and nothing is in the way of the next");
+
+        // One that does not listen is killed, with what it started.
+        let mut deaf = Command::new("sh");
+        deaf.args(["-c", "trap '' TERM; sleep 600 & sleep 600; sleep 600"]);
+        let output = feed(&mut deaf, b"", Duration::from_secs(1)).unwrap();
+        assert!(!output.status.success() && begun.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn repositories_inside_a_clone_are_left_out_and_the_rest_is_kept() {
+        let dir = testing::temp("nested");
+        let (git, start) = testing::mirror(&dir);
+        let start = commit_file(&git, &start, "was-a-file", "f");
+        let clone = dir.join("repo");
+        git.clone_for_agent(&clone, "small/x", &start, &[]).unwrap();
+        fs::remove_file(clone.join("was-a-file")).unwrap();
+        let odd = OsStr::from_bytes(b"*odd [x]\n\xff");
+        for name in ["empty".as_ref(), "was-a-file".as_ref(), "deep/er/used".as_ref(), odd] {
+            let nested = clone.join(name);
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("scratch.txt"), "s").unwrap();
+            assert!(command().args(["init", "-q"]).arg(&nested).status().unwrap().success());
+        }
+        for args in [vec!["add", "--all"], vec!["commit", "-q", "-m", "inner"]] {
+            assert!(command().arg("-C").arg(clone.join("deep/er/used")).args(args).status().unwrap().success());
+        }
+        fs::write(clone.join("deep/kept.txt"), "k").unwrap();
+        let commit = git.snapshot(&clone, "x").unwrap();
+        assert_eq!(git.changed_paths(&start, &commit).unwrap(), ["deep/kept.txt", "was-a-file"]);
+        assert_eq!(git.file(&commit, "was-a-file").unwrap(), None);
     }
 
     /// Everything that could make git run a program, planted in a clone.
