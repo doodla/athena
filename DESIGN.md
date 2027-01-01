@@ -46,7 +46,7 @@ small report [--first N]  the scoreboard: finished without help, cost, minutes, 
 small selftest            one whole loop (ask, land, undo) with a built-in scripted agent in a temporary directory
 ```
 
-Exit codes: 0 fine, also when the daily limit ended a run or an undo went to a worker; 1 the command could not do what was asked
+Exit codes: 0 fine, also when the daily limit ended a run, an undo went to a worker, or the reader of the output closed the pipe early (`| head`); 1 the command could not do what was asked
 (say why on stderr), such as `run` or `undo` while a run is going; 70 the engine itself broke (a bug, or three failed attempts before it landed anything; not a failed job); 75 a new
 engine was installed and the run is not over: start again with the same arguments. `--json` on `status`, `show` and `report` prints the same facts as JSON.
 

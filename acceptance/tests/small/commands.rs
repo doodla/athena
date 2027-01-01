@@ -153,6 +153,43 @@ fn status_show_and_report_tell_what_happened() {
 }
 
 #[test]
+fn output_that_cannot_be_written_does_not_make_the_engine_broken() {
+    let w = World::new();
+    let id = w.ask("water the plants");
+    w.run();
+    for args in [
+        &["status"] as &[&str],
+        &["status", "--json"],
+        &["show", &id],
+        &["show", &id, "--json"],
+        &["report"],
+        &["report", "--json"],
+        &["--help"],
+        &["ask", "feed the cat"],
+        &["undo", &id],
+        &["selftest"],
+    ] {
+        let out = w.small_unread(args);
+        assert_eq!(out.code, 0, "`small {args:?} | head`: {}", out.text());
+        assert!(
+            !out.stderr.contains("roken"),
+            "`small {args:?} | head` ends quietly: {}",
+            out.stderr
+        );
+    }
+    assert_eq!(w.state(&id), "undone", "the work is done all the same");
+    assert_eq!(w.asks_from("user").len(), 2, "the ask is in the queue");
+
+    w.set_owner("daily_usd", "0.0");
+    let out = w.small_unread(&["run"]);
+    assert_eq!(out.code, 0, "a run ended by the limit: {}", out.text());
+
+    let full = std::fs::File::create("/dev/full").expect("open");
+    let out = w.small_into(&["status"], full.into());
+    assert_eq!(out.code, 1, "a full disk is an error: {}", out.text());
+}
+
+#[test]
 fn help_from_a_person_shows_in_the_report() {
     let w = World::new();
     let id = w.ask("first");

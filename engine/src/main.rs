@@ -1,5 +1,13 @@
 //! `small-engine`: everything the small core does. See DESIGN.md.
 
+/// Prints a line of a command's output. Unlike `println!` it does not panic when that fails, because a panic means that
+/// the engine is broken.
+macro_rules! say {
+    ($($words:tt)*) => {
+        $crate::unless_closed(std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($words)*))))
+    };
+}
+
 mod agent;
 mod commands;
 mod config;
@@ -21,6 +29,8 @@ mod testing;
 mod undo;
 mod versions;
 
+use anyhow::{Context, Result};
+use std::io::{self, ErrorKind};
 use std::process::ExitCode;
 
 /// The engine itself is broken, as opposed to a job that failed.
@@ -46,6 +56,14 @@ impl std::error::Error for Stop {}
 
 const COULD_NOT: u8 = 1;
 const ENGINE_BROKE: u8 = 70;
+
+/// The result of writing output. When the reader has gone, as `head` does, it has all it wanted, and nothing is wrong.
+fn unless_closed(written: io::Result<()>) -> Result<()> {
+    match written {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        written => written.context("cannot write the output"),
+    }
+}
 
 fn main() -> ExitCode {
     // The scripted agent is this same program under another name, so that a selftest needs nothing else.

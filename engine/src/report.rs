@@ -51,39 +51,39 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
             "calls_of_unknown_cost": unknown,
             "waiting": waiting.iter().map(|(id, waiting)| json!({"id": id, "since": waiting.since, "again": waiting.again,
                 "what": waiting.what})).collect::<Vec<_>>()});
-        println!("{facts:#}");
+        say!("{facts:#}")?;
         return Ok(());
     }
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    println!("Open jobs: {}", if open.is_empty() { "none" } else { "" });
+    say!("Open jobs: {}", if open.is_empty() { "none" } else { "" })?;
     for job in &open {
         let waits = job["waits_for"].as_str().map_or(String::new(), |id| format!(" (waits for {id})"));
-        println!(
+        say!(
             "  {}  {}{waits}  {}",
             text(&job["id"]),
             text(&job["state"]).replace('_', " "),
             short(&text(&job["words"]))
-        );
+        )?;
         if job["state"] == "needs_you" {
-            println!("      {}", short(&text(&job["note"])));
+            say!("      {}", short(&text(&job["note"])))?;
         }
     }
     for (id, waiting) in waiting {
-        println!("{id} could not reach a service. {}", explain(waiting));
+        say!("{id} could not reach a service. {}", explain(waiting))?;
     }
-    println!("Newest landed: {}", if landed.is_empty() { "none" } else { "" });
+    say!("Newest landed: {}", if landed.is_empty() { "none" } else { "" })?;
     for job in &landed {
-        println!("  {}  {}", text(&job["id"]), short(&text(&job["words"])));
+        say!("  {}  {}", text(&job["id"]), short(&text(&job["words"])))?;
     }
     for job in &dropped {
-        println!("  {}  dropped  {}", text(&job["id"]), short(&text(&job["words"])));
+        say!("  {}  dropped  {}", text(&job["id"]), short(&text(&job["words"])))?;
     }
     match limit {
-        Some(limit) => println!("Spent today: ${spent:.2} of ${limit:.2}"),
-        None => println!("Spent today: unknown, because owner.toml cannot be read"),
+        Some(limit) => say!("Spent today: ${spent:.2} of ${limit:.2}")?,
+        None => say!("Spent today: unknown, because owner.toml cannot be read")?,
     }
     if unknown > 0 {
-        println!("  {unknown} calls were cut off, or are going on, and have not said what they cost.");
+        say!("  {unknown} calls were cut off, or are going on, and have not said what they cost.")?;
     }
     Ok(())
 }
@@ -107,41 +107,44 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
         facts["minutes"] = json!(job.minutes());
         facts["events"] = json!(events);
         facts["calls"] = json!(calls);
-        println!("{facts:#}");
+        say!("{facts:#}")?;
         return Ok(());
     }
-    println!("{id}: {}", job.state.name());
+    say!("{id}: {}", job.state.name())?;
     let from = serde_json::to_value(ask.from)?;
-    println!("Asked by {}: {}", from.as_str().unwrap_or_default(), ask.words);
+    say!("Asked by {}: {}", from.as_str().unwrap_or_default(), ask.words)?;
     let part = |name: &str, text: &str| {
         if !text.trim().is_empty() {
-            println!("{name}: {}", text.trim());
+            say!("{name}: {}", text.trim())?;
         }
+        anyhow::Ok(())
     };
-    part("Note", &job.note);
+    part("Note", &job.note)?;
     if let Some(reply) = &job.reply {
-        part("Understood as", &reply.understood);
-        part("What was done", &reply.summary);
-        part("How to tell it worked", &reply.how_to_tell);
-        part("Not sure about", &reply.unsure);
+        part("Understood as", &reply.understood)?;
+        part("What was done", &reply.summary)?;
+        part("How to tell it worked", &reply.how_to_tell)?;
+        part("Not sure about", &reply.unsure)?;
     }
     if let Some(review) = &job.review {
-        println!("Review: {}. {}", if review.passes() { "passed" } else { "not passed" }, review.evidence);
-        part("Could not be checked", &review.could_not_check);
-        review.notes.iter().for_each(|note| println!("  - {note}"));
+        say!("Review: {}. {}", if review.passes() { "passed" } else { "not passed" }, review.evidence)?;
+        part("Could not be checked", &review.could_not_check)?;
+        for note in &review.notes {
+            say!("  - {note}")?;
+        }
     }
     if let Some(failure) = &job.failure {
-        println!("Last failure, at the step \"{}\": {}", failure.stage, failure.what);
+        say!("Last failure, at the step \"{}\": {}", failure.stage, failure.what)?;
     }
     if let Some(finding) = &job.finding {
-        println!("Investigated: {} Answer: {:?}", finding.cause, finding.answer);
+        say!("Investigated: {} Answer: {:?}", finding.cause, finding.answer)?;
     }
-    part("Service", &job.waiting.as_ref().map_or(String::new(), explain));
-    part("Waits for", job.waits_for.as_deref().unwrap_or_default());
-    part("Commit", job.commit.as_deref().unwrap_or_default());
-    part("Undone by", job.undo_commit.as_deref().unwrap_or_default());
-    println!("Attempt {}, {} extra rounds, ${total:.2}", job.attempt, job.round);
-    println!("\nWhat happened:");
+    part("Service", &job.waiting.as_ref().map_or(String::new(), explain))?;
+    part("Waits for", job.waits_for.as_deref().unwrap_or_default())?;
+    part("Commit", job.commit.as_deref().unwrap_or_default())?;
+    part("Undone by", job.undo_commit.as_deref().unwrap_or_default())?;
+    say!("Attempt {}, {} extra rounds, ${total:.2}", job.attempt, job.round)?;
+    say!("\nWhat happened:")?;
     for event in &events {
         let details: Vec<String> = event
             .as_object()
@@ -151,16 +154,16 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
             .map(|(key, value)| format!("{key}: {}", value.as_str().map_or(value.to_string(), str::to_owned)))
             .collect();
         let name = event["event"].as_str().unwrap_or_default().replace('_', " ");
-        println!("  {} {name} {}", event["at"].as_str().unwrap_or_default(), details.join(", "));
+        say!("  {} {name} {}", event["at"].as_str().unwrap_or_default(), details.join(", "))?;
     }
-    println!("\nAgent calls (the transcripts hold everything they did):");
+    say!("\nAgent calls (the transcripts hold everything they did):")?;
     for call in &calls {
         let cost = call["cost_usd"].as_f64().map_or("unknown cost".into(), |cost| format!("${cost:.2}"));
-        println!(
+        say!(
             "  {} {} {cost}",
             call["role"].as_str().unwrap_or_default(),
             call["transcript"].as_str().unwrap_or_default()
-        );
+        )?;
     }
     Ok(())
 }
@@ -200,12 +203,12 @@ pub fn report(home: &Home, first: Option<usize>, as_json: bool) -> Result<()> {
         let facts = json!({"asks": rows.len(), "without_help": alone, "cost_usd": sum(&rows, "cost_usd"),
             "repair_cost_usd": sum(&repairs, "cost_usd"), "minutes": sum(&rows, "minutes"), "repairs_landed": landed,
             "repairs_held": held, "jobs": rows, "repairs": repairs});
-        println!("{facts:#}");
+        say!("{facts:#}")?;
         return Ok(());
     }
-    println!("{alone} of {} asks finished without help.", rows.len());
-    println!("They cost ${:.2} and took {:.0} minutes.", sum(&rows, "cost_usd"), sum(&rows, "minutes"));
-    println!("{landed} repairs landed, {held} of them held. All repairs cost ${:.2}.", sum(&repairs, "cost_usd"));
+    say!("{alone} of {} asks finished without help.", rows.len())?;
+    say!("They cost ${:.2} and took {:.0} minutes.", sum(&rows, "cost_usd"), sum(&rows, "minutes"))?;
+    say!("{landed} repairs landed, {held} of them held. All repairs cost ${:.2}.", sum(&repairs, "cost_usd"))?;
     for row in rows.iter().chain(&repairs) {
         let note = match (&row["without_help"], &row["held"]) {
             (Value::Bool(true), _) => "without help",
@@ -215,12 +218,12 @@ pub fn report(home: &Home, first: Option<usize>, as_json: bool) -> Result<()> {
         };
         let text = |name: &str| row[name].as_str().unwrap_or_default();
         let state = text("state").replace('_', " ");
-        println!(
+        say!(
             "  {}  {state:<9} {note:<12} ${:<6.2} {}",
             text("id"),
             row["cost_usd"].as_f64().unwrap_or(0.0),
             short(text("words"))
-        );
+        )?;
     }
     Ok(())
 }

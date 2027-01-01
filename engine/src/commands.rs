@@ -72,7 +72,7 @@ pub fn main() -> Result<u8> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            error.print()?;
+            crate::unless_closed(error.print())?;
             return Ok(if error.use_stderr() { crate::COULD_NOT } else { FINE });
         }
     };
@@ -90,7 +90,7 @@ pub fn main() -> Result<u8> {
                     .with_context(|| format!("cannot read the context {}", path.display()))?,
                 None => String::new(),
             };
-            println!("{}", job::create(&home, Ask::new(&words, from, &context), |_| ())?);
+            say!("{}", job::create(&home, Ask::new(&words, from, &context), |_| ())?)?;
         }
         Command::Run { once } => return run(home, once),
         Command::Status { json } => report::status(&home, json)?,
@@ -118,7 +118,7 @@ fn run(home: Home, once: bool) -> Result<u8> {
         Ok(Ran::NewEngine) => Ok(NEW_ENGINE),
         // Reaching the limit is what the user asked for, not a failure.
         Err(error) if error.is::<Stop>() => {
-            println!("Stopped: {error}");
+            say!("Stopped: {error}")?;
             Ok(FINE)
         }
         Err(error) => Err(error),
@@ -167,15 +167,12 @@ fn undo(home: Home, id: &str) -> Result<u8> {
     let mut job = engine.request_undo(id)?;
     engine.advance(&mut job)?;
     if job.undo_queued {
-        println!("{}", job.note);
+        say!("{}", job.note)?;
         return Ok(FINE);
     }
     if job.state != State::Undone {
         bail!("{id} is not undone yet. {}", job.note);
     }
-    println!(
-        "{id} is undone{}",
-        job.undo_commit.as_ref().map_or(String::new(), |commit| format!(" by commit {commit}"))
-    );
+    say!("{id} is undone{}", job.undo_commit.as_ref().map_or(String::new(), |commit| format!(" by commit {commit}")))?;
     Ok(FINE)
 }

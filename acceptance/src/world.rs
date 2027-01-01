@@ -357,6 +357,30 @@ impl World {
         self.start(args).finish()
     }
 
+    /// Runs `small` with its standard output going to a pipe that nobody reads any more.
+    #[track_caller]
+    pub fn small_unread(&self, args: &[&str]) -> Out {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        self.small_into(args, writer.into())
+    }
+
+    /// Runs `small` with its standard output going somewhere else than to a file.
+    #[track_caller]
+    pub fn small_into(&self, args: &[&str], stdout: Stdio) -> Out {
+        let out = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .output()
+            .expect("start small");
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::new(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
     /// Runs until the queue is empty.
     #[track_caller]
     pub fn run(&self) -> Out {

@@ -16,7 +16,7 @@ pub fn run() -> Result<()> {
     let result = whole_loop(&dir);
     crate::home::remove_dir(&dir)?;
     result.context("the selftest failed")?;
-    println!("The selftest passed: a request landed and was undone.");
+    say!("The selftest passed: a request landed and was undone.")?;
     Ok(())
 }
 
