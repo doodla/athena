@@ -204,8 +204,11 @@ fn perform(step: &Step) -> Result<()> {
             }
             Ok(fs::write(path, text)?)
         }
+        // As a real agent can, it copes with what an interrupted turn left: git's lock files, or the work already
+        // committed.
         Step::Commit(message) => sh(
-            "git add -A && git -c user.name=worker -c user.email=worker@agent.invalid commit -qm \"$1\"",
+            "find .git -name '*.lock' -delete && git add -A && { git diff --cached --quiet || \
+             git -c user.name=worker -c user.email=worker@agent.invalid commit -qm \"$1\"; }",
             message,
         ),
         Step::Sh(command) => sh(command, ""),

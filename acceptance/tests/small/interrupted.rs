@@ -251,8 +251,8 @@ fn killed_at_any_moment_over_and_over() {
     assert_eq!(w.file("work.txt").as_deref(), Some("done"));
     assert!(
         w.failures().is_empty(),
-        "being interrupted after {cuts:?} is not a failure: {:#?}",
-        w.failures()
+        "being interrupted after {cuts:?} is not a failure:\n{}",
+        w.story(&id)
     );
 }
 

@@ -693,30 +693,43 @@ impl World {
         done().expect("call")
     }
 
-    /// What a power cut does: every process of this world is gone at once.
+    /// What a power cut does: every process of this world is gone at once. The remote stands for a server elsewhere, which
+    /// has power and does not keep the lock of a push that broke off.
     #[track_caller]
     pub fn power_cut(&self) {
-        wait_for("every process of this world to be gone", || {
-            let processes = self.processes();
-            for (pid, _) in &processes {
-                kill(*pid, "KILL");
-            }
-            processes.is_empty()
-        });
+        self.kill_those(|_| true);
+        let _ = Command::new("find")
+            .arg(self.path("remote.git"))
+            .args(["-name", "*.lock", "-delete"])
+            .stderr(Stdio::null())
+            .status();
     }
 
     /// Kills the launcher and the engine, and nothing they started.
+    #[track_caller]
     pub fn kill_small_only(&self) {
         let root = self.root.path().display().to_string();
         let small = [
             format!("{root}/bin/small"),
             format!("{root}/home/versions/"),
         ];
-        for (pid, program) in self.processes() {
-            if small.iter().any(|s| program.contains(s)) {
-                kill(pid, "KILL");
+        self.kill_those(|program| small.iter().any(|s| program.contains(s)));
+    }
+
+    /// Returns when they have ended. A process loses its name before it lets go of its files, and so of the lock.
+    #[track_caller]
+    fn kill_those(&self, chosen: impl Fn(&str) -> bool) {
+        wait_for("the killed processes to be gone", || {
+            let mut processes = self.processes();
+            processes.retain(|(_, program)| chosen(program));
+            for (pid, _) in &processes {
+                kill(*pid, "KILL");
             }
-        }
+            for (pid, _) in &processes {
+                wait_for("a killed process to end", || !is_running(*pid));
+            }
+            processes.is_empty()
+        });
     }
 
     /// Process ids, and the program and arguments, of everything that runs a program from this world or in it.
