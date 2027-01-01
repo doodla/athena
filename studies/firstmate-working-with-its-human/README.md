@@ -2,7 +2,7 @@
 
 [firstmate](https://github.com/kunchenguid/firstmate) is a tool in which one AI agent directs several others that write code. The person it works for is the *captain*. The *main agent*, which this study also calls firstmate, talks to the captain. Each *worker* does one task in its own copy of a project. This study is about the captain's side: what they do and when, what happens when a request is unclear, how much firstmate decides alone, how it reports back, and when it asks for help.
 
-It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 13 of its 107 claims also from [running its scripts](#what-the-runs-showed). Each statement links to a numbered claim at the end, with the exact lines behind it. Terms are explained under [Words used here](#words-used-here). The companion studies follow [a single task](../firstmate-work-handling/) and [the long-running session](../firstmate-long-running-sessions/).
+It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 17 of its 107 claims also from [running its scripts](#what-the-runs-showed). Each statement links to a numbered claim at the end, with the exact lines behind it. Terms are explained under [Words used here](#words-used-here). The companion studies follow [a single task](../firstmate-work-handling/) and [the long-running session](../firstmate-long-running-sessions/).
 
 **Most of what follows is instruction.** Firstmate is mainly a set of written rules that an AI model is told to follow. A claim marked *instruction* is such a rule. Code may support a part of it, but does not enforce it. 68 of the 107 claims are of that kind. No model ran for this study, so it can say what firstmate is told to do, and not how well a model obeys.
 
@@ -18,7 +18,7 @@ The clearest gap is that the rule about merging is not checked. The scripts merg
 
 ## What the runs showed
 
-On 1 January 2027 firstmate's own scripts ran in throwaway homes, called directly and without a model. So the runs show what the code allows, and not what an agent would choose. The [record](runs/2027-01-01.json) holds 14 observations, each with its time and evidence.
+On 1 January 2027 firstmate's own scripts ran in throwaway homes, called directly and without a model. So the runs show what the code allows, and not what an agent would choose. Two records, [one of the landing, leaving and starting scripts](runs/2027-01-01.json) and [one of held questions](runs/2027-01-01-holds.json), hold 27 observations, each with its time and evidence.
 
 | Tried | What happened |
 | --- | --- |
@@ -30,8 +30,17 @@ On 1 January 2027 firstmate's own scripts ran in throwaway homes, called directl
 | Leaving with words that include a forbidden order | The record was written at once with the words as given [[c57]](#c57) [[c58]](#c58). |
 | Landing a branch while the catch-up after a return was still open | It landed [[c69]](#c69). |
 | Starting a worker with blanks in its instructions, or without saying whether yolo is on | Both were refused [[c26]](#c26) [[c36]](#c36). |
+| Merging or landing a task that is held for the captain | Refused, also while away with parting words that asked for the merge. After an answer that released the hold, it went through [[c41]](#c41) [[c61]](#c61). |
+| Answering a held task with a no | The branch landed afterwards, both when the answer was given with the option to release and when it closed the task. The script stores the words and does not read them [[c92]](#c92) [[c41]](#c41). |
+| Lifting a hold with the general backlog command, without an answer | Firstmate's wrapper added no check. With the stand-in described below, the hold was lifted and the branch landed [[c41]](#c41). |
+| Answering a question with no file, an empty one or one over 8192 bytes, or closing it on evidence when the captain had asked for no check | All were refused, and the question stayed open [[c92]](#c92). |
+| A status that says "answered" while the backlog still holds the question | Firstmate was shown the contradiction, and the question stayed open [[c98]](#c98). |
 
-GitHub was a stand-in from firstmate's own tests, and the homes for these merges had no backlog. To run it again, which takes a few seconds: `runs/scripts.sh <firstmate source> <record file>`. It needs `bash`, `git`, `jq` and `ps`.
+GitHub was a stand-in from firstmate's own tests, and the homes for the first record had no backlog.
+
+**The backlog was a stand-in too.** Holds live in a separate tool, tasks-axi, which could not be installed here. This repository's [lab](../../lab/src/backlog.rs) stood in for it, written from what firstmate's scripts and tests expect. So the second record shows what firstmate's own scripts do with a hold, and nothing about the real tool.
+
+To run them again, which takes under a minute: `runs/scripts.sh <firstmate source> <record file>` and `runs/holds.sh <firstmate source> <record file> [<lab>]`. They need `bash`, `git`, `jq` and `ps`. The second also needs `perl`, and uses the installed tasks-axi, or the lab if its program is named (`cargo build -p lab` makes `target/debug/lab`).
 
 ## What the person does, and when
 
@@ -139,7 +148,7 @@ A problem climbs one step at a time.
 
 A request for help must make sense alone. It gives the evidence, what follows from it, the options and a recommendation [[c86]](#c86). A pipeline question also has to name the smallest alternative that needs no extension of the request [[c87]](#c87).
 
-**The question is kept.** It becomes a task that is held for the captain [[c89]](#c89). An agent and not a script decides that something is a question for them [[c90]](#c90). An investigation cannot be cleaned up until firstmate has recorded which of its questions are held, or that there are none [[c91]](#c91), and clean-up never closes a question [[c95]](#c95). The captain's own words are recorded as the answer [[c92]](#c92). If two records disagree about whether it was answered, firstmate is shown this and nothing is closed [[c98]](#c98).
+**The question is kept.** It becomes a task that is held for the captain [[c89]](#c89). An agent and not a script decides that something is a question for them [[c90]](#c90). An investigation cannot be cleaned up until firstmate has recorded which of its questions are held, or that there are none [[c91]](#c91), and clean-up never closes a question [[c95]](#c95). The captain's own words are recorded as the answer [[c92]](#c92). If a status log says that it was answered and the backlog still holds it, firstmate is shown this and nothing is closed [[c98]](#c98).
 
 **Then it waits.** There is no deadline, and nothing decides in the captain's place. Open questions from workers are listed each time firstmate reads its queue [[c105]](#c105). A worker whose question was handed to the captain is also looked at every four hours, but only while the captain is there [[c96]](#c96). After 14 days a question without a date moves from the list of what needs the captain to the list of what comes next [[c97]](#c97).
 
@@ -237,7 +246,7 @@ A request for help must make sense alone. It gives the evidence, what follows fr
 
 Each has the strongest defence the study could find.
 
-1. **The captain's word to merge is not checked** (severity major, impact high, effort to fix moderate). With yolo off, the scripts merged a pull request and landed a local branch with no approval recorded [[c40]](#c40) [[c39]](#c39). They stop a task that is held for the captain [[c41]](#c41). The only authority they know is whether the captain is there or away [[c43]](#c43). Firstmate has to create the hold, and the study found no instruction to do so for every finished change. What it found are steps for lifting a hold that exists [[c45]](#c45) [[c41]](#c41). So the first promise to the captain rests on a model obeying a rule.
+1. **The captain's word to merge is not checked** (severity major, impact high, effort to fix moderate). With yolo off, the scripts merged a pull request and landed a local branch with no approval recorded [[c40]](#c40) [[c39]](#c39). They stop a task that is held for the captain, but the words of the answer do not matter: in the runs the branch landed after a no, whether that no released the task or closed it. It also landed after the hold was lifted by a command that records no answer [[c41]](#c41) [[c92]](#c92). The only authority they know is whether the captain is there or away [[c43]](#c43). Firstmate has to create the hold, and the study found no instruction to do so for every finished change. What it found are steps for lifting a hold that exists [[c45]](#c45) [[c41]](#c41). So the first promise to the captain rests on a model obeying a rule.
    *Defence:* Where the code can see that a person's approval would be faked, on the Gerrit forge, it refuses [[c44]](#c44). A general rule says to hold pending decisions that are worth tracking [[c107]](#c107). The rule about merging is short, comes second among the hard rules and is repeated where merging is explained [[c33]](#c33) [[c34]](#c34). Code does stop the helper, which acts while nobody is looking [[c52]](#c52), and a failing check [[c42]](#c42). A script could not tell a real approval from one that the same agent wrote down.
 2. **A wrong reading of a request shows late** (severity major, impact medium, effort to fix low). Firstmate goes ahead on one confident reading and names only the project [[c17]](#c17). The captain is not shown what it wrote down as their request, so a confident mistake is found in the finished change. The words given with /afk are said back [[c59]](#c59), which shows that the authors know the technique.
    *Defence:* Nothing lands without the captain's word by default [[c33]](#c33), so a mistake costs work and not damage. The request is kept in the captain's own words [[c26]](#c26) [[c27]](#c27). Asking for approval of every plan would bring back the interruptions that firstmate is meant to end. Saying the reading in one line, without waiting, would avoid that.
@@ -245,7 +254,7 @@ Each has the strongest defence the study could find.
    *Defence:* The captain hears this when they leave [[c66]](#c66), and can answer expected questions in advance [[c60]](#c60). Other work goes on meanwhile [[c30]](#c30). Waiting is safer than guessing.
 4. **Old questions drop off the list** (severity minor, impact medium, effort to fix low). After 14 days a question without a date is no longer among the things that need the captain [[c97]](#c97). That is the list a busy person reads.
    *Defence:* It is not lost. The report still shows it further down with the reason, and an option brings back all of them [[c97]](#c97). A captain who says "later" should have got a date [[c93]](#c93).
-5. **While away, one judgement stands between the words and a merge** (severity major, impact high, effort to fix moderate). The record allows every change with passing checks that is not held, including those of projects with yolo off [[c61]](#c61). In the run the parting words were about something else. Whether a sentence covers a merge is for the model to judge, and the captain sees its reading only if they stay to read it [[c59]](#c59).
+5. **While away, one judgement stands between the words and a merge** (severity major, impact high, effort to fix moderate). The record allows every change with passing checks that is not held, including those of projects with yolo off [[c61]](#c61). In the run that merged a change without a hold, the parting words were about something else. Whether a sentence covers a merge is for the model to judge, and the captain sees its reading only if they stay to read it [[c59]](#c59).
    *Defence:* The authors chose this and say so in the code and its tests [[c61]](#c61). The instructions forbid acting by analogy and tell the agent to wait when in doubt [[c63]](#c63). Failing checks always stop a merge while the captain is away [[c42]](#c42), and each action is accounted for afterwards [[c64]](#c64).
 6. **The catch-up after a return is hardly enforced** (severity minor, impact low, effort to fix low). Other work is meant to wait until blockers are cleared, but the study found only two scripts that look at the gate, and a branch landed while it was shut [[c69]](#c69).
    *Defence:* The captain is back by then and can see what happens. The report names each open blocker [[c68]](#c68).
@@ -326,7 +335,7 @@ stateDiagram-v2
 ## Limits of this study
 
 - No AI model ran for this study. Firstmate's scripts were run directly, so what an agent is told to do was read and was never seen. Most rules about how firstmate talks, asks and decides are of that kind.
-- The tool tasks-axi, which keeps the backlog, could not be installed, because the package registry was out of reach. So holds were only read. The merges ran in homes without a backlog, where no hold can exist, and GitHub was a stand-in from firstmate's own tests.
+- The tool tasks-axi, which keeps the backlog, could not be installed, because the package registry was out of reach. A stand-in from this repository's lab took its place in the runs of held questions, so they show firstmate's scripts and not the real tool. Holding again with a date, the list of what needs the captain and the four-hour check were only read, and so were closing on evidence after a request and the routes that carry answers from chat and the board to the script. GitHub was a stand-in from firstmate's own tests.
 - The states follow one request. A real message can hold several, and each then has its own state. The captain can also act at any time, for example by typing to a worker, and the table does not show that.
 - Some statements are about something not found, and no line can prove them: that firstmate is not told to show its reading of an ordinary request before work starts, that no code enforces a rule where the table says "none found", that the merge scripts do not look at yolo or at a record of approval other than a hold, that no instruction says to hold every finished change for the captain, that only two scripts consult the return gate, and that by default nothing reminds the captain outside the session. They rest on searches of the source, outside its tests, for words such as restate, read-back and confirm, for every mention of yolo and of the gate, and for the names of notification services.
 - The source here has no version history, so the study cannot say when or why a rule changed unless a comment or document says it. Claims that rest on a script's own description or on a document say what the authors wrote.
@@ -555,18 +564,27 @@ Every claim was read in the source. *Partly seen* means that a run also showed w
 - [bin/fm-merge-local.sh:118](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-merge-local.sh?plain=1#L118-L118) `is not a fast-forward of $DEFAULT (it has diverged).`
 - [bin/fm-merge-local.sh:129](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-merge-local.sh?plain=1#L129-L129) `is still held for the captain; release it before merging`
 - [merge-1](runs/2027-01-01.json), 16:44 UTC: With yolo off, no hold and no approval recorded anywhere, the script put the branch on main.
+- [hold-2](runs/2027-01-01-holds.json), 19:35 UTC: The script that lands a local branch refused a held task.
+- [release-1](runs/2027-01-01-holds.json), 19:35 UTC: An answer with the option to release lifted the hold and left the task open. The same branch then landed.
 
 <a id="c40"></a>**c40** (code or document; read, and partly seen in a run). The script that merges a pull request on GitHub reads the forge at that moment and refuses unless the request is open, free of conflicts and passing its checks. It also refuses a task that is still held for the captain. In a run it merged a request with yolo off and no approval recorded.
 
 - [bin/fm-pr-merge.sh:17-19](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L17-L19) `A GitHub merge is refused unless every pre-merge condition holds, each read live at merge time rather than taken from recorded metadata: the pull request is open, not a draft, mergeable, free of conflicts, every unwaived check`
 - [bin/fm-pr-merge.sh:1331](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L1331-L1331) `is still held for the captain; release it before merging`
 - [pr-1](runs/2027-01-01.json), 16:44 UTC: With yolo off and no approval recorded, a pull request with a passing check was merged.
+- [hold-3](runs/2027-01-01-holds.json), 19:35 UTC: A pull request with a passing check was not merged while its task was held, and was merged after the release.
 
-<a id="c41"></a>**c41** (code or document). The merge scripts refuse a task with an open hold for the captain. A task that was never held looks to them the same as an approved one. Both descriptions say that an approval must be recorded by lifting the hold before they run.
+<a id="c41"></a>**c41** (code or document; read, and partly seen in a run). The merge scripts refuse a task with an open hold for the captain. A task that was never held looks to them the same as an approved one. Both descriptions say that an approval must be recorded by lifting the hold before they run. In runs they let a branch land after the hold was lifted by an answer that said no, and after it was lifted with no answer recorded. They let it land as well after such a no had closed the task.
 
 - [bin/fm-pr-merge.sh:1334](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L1334-L1334) `1|3) return 0 ;;`
 - [bin/fm-pr-merge.sh:134-135](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L134-L135) `` so a captain approval must be recorded as an `answer --release` before this entrypoint is invoked. ``
 - [bin/fm-merge-local.sh:15-16](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-merge-local.sh?plain=1#L15-L16) `` so a captain approval must be recorded as an `answer --release` before this entrypoint is invoked. ``
+- [hold-2](runs/2027-01-01-holds.json), 19:35 UTC: The script that lands a local branch refused a held task.
+- [release-1](runs/2027-01-01-holds.json), 19:35 UTC: An answer with the option to release lifted the hold and left the task open. The same branch then landed.
+- [release-2](runs/2027-01-01-holds.json), 19:35 UTC: An answer that said no, given with the option to release, lifted the hold as well, and the branch landed. The script did not read the words.
+- [release-4](runs/2027-01-01-holds.json), 19:35 UTC: The same no without the option to release closed the task. A closed task does not count as held, so its branch landed.
+- [release-3](runs/2027-01-01-holds.json), 19:35 UTC: The hold was lifted with firstmate's general backlog command, with no answer recorded, and the branch landed.
+- [hold-3](runs/2027-01-01-holds.json), 19:35 UTC: A pull request with a passing check was not merged while its task was held, and was merged after the release.
 
 <a id="c42"></a>**c42** (code or document; read, and partly seen in a run). A failing check blocks a GitHub merge. An option lets one named check be ignored, for use on the captain's explicit instruction. The script refuses that option while the captain is away.
 
@@ -687,6 +705,7 @@ Every claim was read in the source. *Partly seen* means that a run also showed w
 - [tests/fm-pr-merge.test.sh:3568-3569](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/tests/fm-pr-merge.test.sh?plain=1#L3568-L3569) `No yolo, no per-task grant: the record's presence is the whole mechanical fact, so a green merge proceeds and the ledger tags it away.`
 - [bin/fm-pr-merge.sh:147](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L147-L147) `queued paths are refused while away.`
 - [pr-2](runs/2027-01-01.json), 16:44 UTC: With an away record whose words did not mention it, the same pull request was merged.
+- [hold-4](runs/2027-01-01-holds.json), 19:35 UTC: While the captain was away the same happened, although their parting words asked for the merge.
 
 <a id="c62"></a>**c62** (instruction). The away instructions say that a merge keeps its usual authority, and also that a merge which the parting words do not call for waits for the return. They do not say which holds for a project with yolo on.
 
@@ -856,10 +875,11 @@ Every claim was read in the source. *Partly seen* means that a run also showed w
 - [.agents/skills/stuck-crewmate-recovery/SKILL.md:82](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stuck-crewmate-recovery/SKILL.md?plain=1#L82-L82) `` 5. If a second relaunch fails too, write `failed` to the backlog and tell the captain the plain failure ``
 - [.agents/skills/stuck-crewmate-recovery/SKILL.md:68](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stuck-crewmate-recovery/SKILL.md?plain=1#L68-L68) `Only positive socket refusal or absence is a daemon-down finding; escalate that finding`
 
-<a id="c89"></a>**c89** (instruction). An open question for the captain is stored as a task in the backlog that is held for them. The question and its options go into the reason for the hold.
+<a id="c89"></a>**c89** (instruction; read, and partly seen in a run). An open question for the captain is stored as a task in the backlog that is held for them. The question and its options go into the reason for the hold.
 
 - [AGENTS.md:365](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L365-L365) `A decision is simply a task held for the captain`
 - [.agents/skills/captain-hold-lifecycle/SKILL.md:23](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/captain-hold-lifecycle/SKILL.md?plain=1#L23-L23) `Put the question and its options in the hold reason, and keep one held task per genuine gate`
+- [hold-1](runs/2027-01-01-holds.json), 19:35 UTC: A question with no task of its own became a task in the backlog, held for the captain, and its two options read back from the reason unchanged.
 
 <a id="c90"></a>**c90** (code or document). The script that holds tasks never reads prose to guess whether the captain owes an answer. The agent decides that.
 
@@ -873,12 +893,18 @@ Every claim was read in the source. *Partly seen* means that a run also showed w
 - [bin/fm-captain-hold.sh:138-139](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-captain-hold.sh?plain=1#L138-L139) `` `--none` is an explicit semantic attestation that the just-reviewed surface has no unresolved captain call ``
 - [bin/fm-teardown.sh:3458](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-teardown.sh?plain=1#L3458-L3458) `REFUSED: scout task $ID has no report at $REPORT.`
 
-<a id="c92"></a>**c92** (code or document). The direct command for recording an answer needs a file with the captain's words, of at most 8192 bytes. Another command takes answers from chat and the board. The agent is told to close a held question only with those words, or with evidence. Closing on evidence is refused unless the captain asked for a check on the board.
+<a id="c92"></a>**c92** (code or document; read, and partly seen in a run). The direct command for recording an answer needs a file with the captain's words, of at most 8192 bytes. Another command takes answers from chat and the board. The agent is told to close a held question only with those words, or with evidence. Closing on evidence is refused unless the captain asked for a check on the board. The command cannot tell whose words the file holds, and it does not read them: in a run an answer that said no, given with the option to release, lifted the hold.
 
 - [bin/fm-captain-hold.sh:60-61](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-captain-hold.sh?plain=1#L60-L61) `` `answer` records the captain's exact words and resolves the call in the same act. It requires a non-empty captain decision file of at most 8192 bytes ``
 - [.agents/skills/captain-hold-lifecycle/SKILL.md:30](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/captain-hold-lifecycle/SKILL.md?plain=1#L30-L30) `` Only `answer` with the captain's words or an evidence-backed `reconcile close` may resolve it. ``
 - [.agents/skills/captain-hold-lifecycle/SKILL.md:44](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/captain-hold-lifecycle/SKILL.md?plain=1#L44-L44) `Both outcomes refuse unless that task still has the pending request created by the captain's board selection`
 - [bin/fm-captain-hold.sh:83](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-captain-hold.sh?plain=1#L83-L83) `identically no matter which channel the answer arrived on.`
+- [answer-1](runs/2027-01-01-holds.json), 19:35 UTC: An answer without a file, with an empty one and with one of 8193 bytes was refused, and the question stayed open.
+- [answer-2](runs/2027-01-01-holds.json), 19:35 UTC: Closing the question on evidence was refused, because the captain had not asked for a check on the board.
+- [answer-3](runs/2027-01-01-holds.json), 19:35 UTC: An answer closed the question, and the words are in the task as given.
+- [answer-4](runs/2027-01-01-holds.json), 19:35 UTC: The command for answers from chat closed a question from one line with its name and the answer. No file was given.
+- [release-2](runs/2027-01-01-holds.json), 19:35 UTC: An answer that said no, given with the option to release, lifted the hold as well, and the branch landed. The script did not read the words.
+- [release-4](runs/2027-01-01-holds.json), 19:35 UTC: The same no without the option to release closed the task. A closed task does not count as held, so its branch landed.
 
 <a id="c93"></a>**c93** (instruction). The agent is told that "later" counts as an answer: it holds the question again with a date. The status script then keeps it off the list of what needs the captain until that date.
 
@@ -909,10 +935,11 @@ Every claim was read in the source. *Partly seen* means that a run also showed w
 - [bin/fm-fleet-snapshot.sh:45-47](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-fleet-snapshot.sh?plain=1#L45-L47) `Renderers keep every non-live bucket out of the default Captain's Call, project it as a Charted Next gate stating why, and disclose it in omitted[]; --all-decisions reveals every captain hold`
 - [.agents/skills/bearings/SKILL.md:54](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/bearings/SKILL.md?plain=1#L54-L54) `` Aging is only a presentation safety net, and re-holding with `--until` remains the durable deferral. ``
 
-<a id="c98"></a>**c98** (code or document). If one record says that a question is answered and the other still holds it for the captain, firstmate is shown the contradiction and nothing is closed automatically.
+<a id="c98"></a>**c98** (code or document; read, and partly seen in a run). If a status log says that a question is resolved and the backlog still holds it for the captain, firstmate is shown the contradiction and nothing is closed automatically.
 
 - [bin/fm-wake-drain.sh:563](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-drain.sh?plain=1#L563-L563) `RECORD DIVERGENCE (answered in the status log, still held in the backlog - nothing was closed automatically)`
 - [.agents/skills/captain-hold-lifecycle/SKILL.md:54](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/captain-hold-lifecycle/SKILL.md?plain=1#L54-L54) `it closes nothing, because a captain call closed wrongly leaves review entirely, which is worse than the noise.`
+- [differ-1](runs/2027-01-01-holds.json), 19:35 UTC: A worker's status said that the question was answered while the backlog still held it. Reading the queue showed this, and the question stayed open.
 
 <a id="c99"></a>**c99** (code or document). One alarm can reach the captain outside the terminal. It fires when the away-mode daemon cannot deliver its messages. By default it shows a banner on macOS and nothing outside the terminal elsewhere, and the captain can set a command that reaches a phone. During an absence that daemon does not run on Pi, nor on Claude with default settings.
 
