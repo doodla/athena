@@ -234,6 +234,15 @@ pub struct Exchange {
     pub answer: String,
 }
 
+/// The job's step could not reach a service, and is tried again after a pause.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Waiting {
+    pub since: Timestamp,
+    pub pause_s: i64,
+    pub again: Timestamp,
+    pub what: String,
+}
+
 /// `job.json`. Fields that are not set yet are left out of the file.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Job {
@@ -287,6 +296,8 @@ pub struct Job {
     pub ahead: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
     /// Set on the job that stands for a broken version of the engine, which has nothing to work on by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken_version: Option<String>,

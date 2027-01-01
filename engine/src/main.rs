@@ -10,6 +10,7 @@ mod host;
 mod investigate;
 mod job;
 mod notebook;
+mod outage;
 mod prompts;
 mod publish;
 mod report;

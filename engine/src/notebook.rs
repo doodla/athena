@@ -6,6 +6,7 @@ use crate::engine::Engine;
 use crate::git::{Git, command, remote_commit};
 use crate::home::{append_line, read_lines, remove_dir};
 use crate::job::{self, Ask, Job, Stage};
+use crate::outage::Outage;
 use crate::publish::Outgoing;
 use crate::{Bug, Stop, prompts};
 use anyhow::{Context, Result, bail};
@@ -70,7 +71,7 @@ impl Engine {
             return Ok(());
         }
         match self.rewrite_notebook(job, lesson) {
-            Err(error) if error.is::<Stop>() || error.is::<Bug>() => Err(error),
+            Err(error) if error.is::<Stop>() || error.is::<Bug>() || error.is::<Outage>() => Err(error),
             Err(error) => self.event(job, "lesson_not_kept", json!({"lesson": lesson, "what": format!("{error:#}")})),
             Ok(()) => self.event(job, "lesson_kept", json!({"lesson": lesson})),
         }

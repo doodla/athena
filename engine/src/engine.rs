@@ -9,6 +9,7 @@ use crate::git::{Git, Merge};
 use crate::home::{Home, remove_dir};
 use crate::host::{GitHub, Host, Landing, Local, Place};
 use crate::job::{self, Ask, Failure, From, Job, Stage, State, Version, WorkReply, WorkStatus, event};
+use crate::outage::Outage;
 use crate::publish::{Leak, Outgoing, Publisher, added_by, lines};
 use crate::{Bug, Stop, prompts, versions};
 use anyhow::{Context, Result, bail};
@@ -96,19 +97,12 @@ impl Engine {
 
     /// Takes a job through its steps until it rests.
     pub fn advance(&self, job: &mut Job) -> Result<()> {
-        if job.state == State::Queued {
-            // Before anything is written: settings the engine refuses leave the queue as it is.
-            if job.stage == Stage::Clone {
-                let tip = self.place().fetch_target()?;
-                self.settings_at(&tip)?;
-                job.start = Some(tip);
-                job.attempt += 1;
-                (job.round, job.turn, job.version) = (0, job.turn + 1, None);
+        // Kept apart from the job, so that what a step saves no longer says that it waits.
+        let mut last_wait = job.waiting.take();
+        while job.state == State::Queued {
+            if let Err(error) = self.begin(job) {
+                self.wait_out(job, &mut last_wait, error)?;
             }
-            job.state = State::Working;
-            job.started.get_or_insert_with(Timestamp::now);
-            self.event(job, "started", json!({"attempt": job.attempt}))?;
-            job.save(&self.home)?;
         }
         while !job.rests() {
             let stage = job.stage;
@@ -124,7 +118,11 @@ impl Engine {
                 Stage::Upgrade => versions::upgrade(self, job),
                 Stage::Done => Ok(()),
             };
-            let Err(error) = done else { continue };
+            let Err(error) = done else {
+                last_wait = None;
+                continue;
+            };
+            let Err(error) = self.wait_out(job, &mut last_wait, error) else { continue };
             if error.is::<Stop>() || error.is::<Bug>() {
                 return Err(error);
             }
@@ -147,6 +145,21 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn begin(&self, job: &mut Job) -> Result<()> {
+        // Before anything is written: settings the engine refuses leave the queue as it is.
+        if job.stage == Stage::Clone {
+            let tip = self.place().fetch_target()?;
+            self.settings_at(&tip)?;
+            job.start = Some(tip);
+            job.attempt += 1;
+            (job.round, job.turn, job.version) = (0, job.turn + 1, None);
+        }
+        job.state = State::Working;
+        job.started.get_or_insert_with(Timestamp::now);
+        self.event(job, "started", json!({"attempt": job.attempt}))?;
+        job.save(&self.home)
     }
 
     pub fn settings_at(&self, commit: &str) -> Result<Settings> {
@@ -511,8 +524,12 @@ impl Engine {
     /// again. Everything else stays.
     pub fn clear_away(&self, job: &Job) -> Result<()> {
         for branch in [format!("small/{}", job.id), format!("small/{}-undo", job.id), format!("wip/{}", job.id)] {
-            if let Err(error) = self.host.delete_branch(&self.place(), &branch) {
-                self.event(job, "branch_left_behind", json!({"branch": branch, "what": format!("{error:#}")}))?;
+            match self.host.delete_branch(&self.place(), &branch) {
+                Ok(()) => (),
+                Err(error) if error.is::<Outage>() => return Err(error),
+                Err(error) => {
+                    self.event(job, "branch_left_behind", json!({"branch": branch, "what": format!("{error:#}")}))?;
+                }
             }
         }
         for clone in ["repo", "review", "tests", "investigation", "lesson"] {

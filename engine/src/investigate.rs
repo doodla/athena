@@ -23,7 +23,12 @@ impl Engine {
         let left = [&job.snapshot, &job.start].into_iter().flatten().next().cloned();
         let commit = match left {
             Some(commit) => commit,
-            None => self.place().fetch_target()?,
+            // The source of a broken engine may have landed after the mirror was last brought up to date.
+            None => {
+                let tip = self.place().fetch_target()?;
+                let broken = job.broken_version.as_ref().and_then(|version| self.git.commit(version).ok());
+                broken.unwrap_or(tip)
+            }
         };
         let dir = job_dir.join("investigation");
         self.git.clone_for_agent(&dir, "investigation", &commit, &[])?;
