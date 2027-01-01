@@ -2,7 +2,7 @@
 
 [firstmate](https://github.com/kunchenguid/firstmate) is a tool in which one AI agent directs several others that write code. The person it works for is the *captain*. The *main agent* talks to the captain, and each *worker* does one task in its own copy of a project. A *secondmate* is a second, lasting firstmate with its own records. This kind of work goes on for days, so the main agent's session will end, crash, fill up or fall out of date while tasks are still open. This study explains what firstmate does about that.
 
-It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 46 of its 102 claims also from [running it](#what-the-runs-showed). Each statement links to a numbered claim at the end, with the exact lines behind it. A claim marked *instruction* is something the agent is told to do and no code enforces. Terms are explained under [Words used here](#words-used-here). The companion study, [how firstmate handles work](../firstmate-work-handling/), follows a single task.
+It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 59 of its 102 claims also from [running it](#what-the-runs-showed). Each statement links to a numbered claim at the end, with the exact lines behind it. A claim marked *instruction* is something the agent is told to do and no code enforces. Terms are explained under [Words used here](#words-used-here). The companion study, [how firstmate handles work](../firstmate-work-handling/), follows a single task.
 
 ## The short answer
 
@@ -20,7 +20,7 @@ The clearest gap is that nothing restarts a dead main session, and nothing limit
 
 ## What the runs showed
 
-On 1 January 2027 firstmate ran in throwaway homes, with real Claude Code sessions (2.1.358) and its own hooks and scripts. The model was replaced by a program that answers by fixed rules. So the runs show what code does, and not what a model would decide. The [record](runs/2027-01-01.json) holds 61 observations, each with its time and evidence.
+On 1 January 2027 firstmate ran in throwaway homes, with real Claude Code sessions (2.1.358) and its own hooks and scripts. The model was replaced by a program that answers by fixed rules. So the runs show what code does, and not what a model would decide. The [first record](runs/2027-01-01.json) holds 61 observations of the main session, in homes without tmux. The [second](runs/2027-01-01-with-tmux.json) holds 29 of workers, secondmates and the daemon, which ran in the windows of a real tmux. Each observation has its time and evidence.
 
 | Event | What happened |
 | --- | --- |
@@ -28,17 +28,21 @@ On 1 January 2027 firstmate ran in throwaway homes, with real Claude Code sessio
 | Restart | A new session took the dead one's lock, and its report held the waiting event and the task [[c7]](#c7) [[c11]](#c11). |
 | Compaction | The hook printed the lighter report, with the waiting event in it [[c21]](#c21) [[c23]](#c23). |
 | Absence | A question for the captain went to a separate Claude process, and the main conversation was not woken [[c57]](#c57). A session opened during the absence was told of it [[c74]](#c74). |
-| Update | The main copy moved forward and the same main session went on [[c77]](#c77) [[c82]](#c82). A main copy in any of five unsafe conditions was left alone. |
+| Update | The main copy moved forward and the same main session went on [[c77]](#c77) [[c82]](#c82). A main copy in any of five unsafe conditions was left alone. A secondmate was restarted after it had answered that its open work was written down, and was left running when it did not answer [[c81]](#c81). |
+| A worker dies | No code started it again in the 90 seconds watched, and the main agent was told of it [[c44]](#c44). The relaunch command put a new agent in the same window and working copy, with the brief and the note [[c46]](#c46). |
+| A secondmate dies | The watcher started it again within about a minute, three times. After the fourth death it gave up. The next session start started it all the same [[c41]](#c41) [[c43]](#c43). |
+| Absence with the daemon | It handled a progress line by itself, and sent a question and a blocker to the main agent in one message [[c66]](#c66). With a half-typed line in the way it kept the question for 300 seconds and then left a marker [[c68]](#c68). |
 
-**Five things were not as the source had suggested:**
+**Six things were not as the source had suggested:**
 
 - **The report does not arrive whole.** Claude Code sent the agent the first 2 KB of about 13 KB, and the name of a file with the rest. Waiting events were in that part and live tasks were not [[c15]](#c15). An instruction tells the agent to read the file ([AGENTS.md:76](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L76-L76)).
 - **A hard kill leaves the watcher running**, with no session to wake. It queues the next event and then ends [[c36]](#c36).
 - **A watcher that cannot start wakes the agent again and again.** The warning that should come after three failures had not come after more than ten [[c39]](#c39).
 - **A changed AGENTS.md does reach a running agent.** Claude Code itself sends the changed lines with the next message [[c79]](#c79).
 - **A secondmate in a separate clone is not moved at start-up** if that clone lacks the new version [[c83]](#c83).
+- **The daemon does not slow down when its watcher keeps crashing.** The long pause needs more crashes in a minute than the default settings allow [[c67]](#c67).
 
-To run it again, which takes about two minutes and makes no paid request: `cargo build -p lab`, then `target/debug/lab run <firstmate source> <record file>`. It needs Linux, `claude`, `git`, `jq`, `node` and `script`.
+To run it again, which takes about ten minutes and makes no paid request: `cargo build -p lab`, then `target/debug/lab run <firstmate source> <record file>`. It needs Linux, `claude`, `git`, `jq`, `node`, `script` and `tmux`. Names of scenes after the record file run only those; the second record holds the scenes from `worker` to `heartbeat`.
 
 ## State
 
@@ -101,7 +105,7 @@ One of three helpers does the routine work while the captain is away [[c57]](#c5
 
 The first two are not only for absences. On Pi, and on Claude and Cursor with the host on, they also take routine wakes while the captain is present [[c58]](#c58). So that the main agent and its helper do not change the same task at once, a small file says which one has it [[c59]](#c59).
 
-The host does not take its AI's word for success. The process must end cleanly, file a report and acknowledge every row [[c62]](#c62). Otherwise the wake goes to the main conversation [[c63]](#c63). After two engine errors in a row, the host pauses [[c64]](#c64). It also ends its own wait before Claude's time limit for hooks, because Claude would otherwise drop the message that wakes the agent [[c65]](#c65). The daemon restarts a crashed watcher and slows down if the crashes continue [[c67]](#c67). If it cannot deliver its messages, it leaves a marker file and, where an alert is available, raises one [[c68]](#c68). A timer scans the status logs in case an event was wrongly ignored [[c69]](#c69).
+The host does not take its AI's word for success. The process must end cleanly, file a report and acknowledge every row [[c62]](#c62). Otherwise the wake goes to the main conversation [[c63]](#c63). After two engine errors in a row, the host pauses [[c64]](#c64). It also ends its own wait before Claude's time limit for hooks, because Claude would otherwise drop the message that wakes the agent [[c65]](#c65). The daemon restarts a crashed watcher. It is meant to slow down if the crashes continue, but with the default settings it never does [[c67]](#c67). If it cannot deliver its messages, it leaves a marker file and, where an alert is available, raises one [[c68]](#c68). A timer scans the status logs in case an event was wrongly ignored [[c69]](#c69).
 
 The captain's first ordinary message ends the absence [[c70]](#c70). They get an account built from records on disk [[c71]](#c71), and the agent is told to settle open blockers before new requests [[c72]](#c72). A crash during the return leaves the catch-up still to be done [[c73]](#c73). *Quiet mode* is for a captain who stays; it starts the daemon only where no helper already keeps routine events away [[c75]](#c75).
 
@@ -238,6 +242,8 @@ Each has the strongest defence the study could find.
    *Defence:* Waiting events come early enough to arrive. The cut text names the file, and AGENTS.md says to read it.
 9. **A wake that is not settled repeats without a limit** (severity minor, impact medium, effort to fix low). An agent that ignored a wake was woken again each time it ended a turn [[c34]](#c34), and so was one whose watcher could not start [[c39]](#c39). Each time costs a model request and makes the conversation longer. The study found no limit in the runs, which were short.
    *Defence:* Repeating is safer than losing an event. A real model would probably act on the message, and the lab's was made to ignore it.
+10. **The daemon's brake on a crashing watcher never acts** (severity minor, impact low, effort to fix low). It needs more than 10 crashes in 60 seconds, and the daemon's own pauses allow at most 10 [[c67]](#c67). So a watcher that always fails is started about every 6 seconds for as long as the daemon runs, and the log never says that it keeps crashing.
+   *Defence:* One start every 6 seconds is cheap and asks no AI anything. Each single failure is logged, and the daemon still scans the status logs by itself [[c69]](#c69).
 
 ## The session as a set of states
 
@@ -307,7 +313,7 @@ Failures that nothing in the model handles:
 
 ## Limits of this study
 
-- The runs covered Claude only, in short scenes, with a scripted model. No tmux could run there, so no worker, no secondmate's agent and no daemon ran, and task records and status lines were written by hand. Claims about those, about other AI tools, and about what an agent decides are only read. An observation covers what its sentence says and no more, and most claims were seen only in part. Several claims rest on firstmate's own script headers and documents, so they say what the authors wrote.
+- The runs covered Claude only, in short scenes, with a scripted model. In the first record no tmux ran and task records were written by hand; in the second, firstmate's own script started the workers and secondmates in five of the ten scenes. In both the lab wrote the status lines. In the second record's sandbox, tmux's two halves spoke through a local network port, and a stand-in for treehouse made the working copies. The supervision host was turned off in nearly all scenes of the second record, so the daemon was watched on Claude. It was not watched on the AI tools that use it by default. Claims about other AI tools, other terminal programs and remote machines, and about what an agent decides, are only read. An observation covers what its sentence says and no more, and most claims were seen only in part. Several claims rest on firstmate's own script headers and documents, so they say what the authors wrote.
 - The states follow one home and its main session. There is no final state, because a home is meant to run for as long as it is used. A session that ends returns to no-session.
 - The states simplify the differences between AI tools. The step t8 is mostly written for Claude. The steps t8 and t21 are marked code, but on Codex and Grok the model takes them. A step marked code can still be set off by the captain, as t5 can, or by an accident, as t17 can. The steps t12 and t13 describe a home that runs the supervision host; Pi uses its branch and other homes use the daemon, as claims [[c57]](#c57), [[c66]](#c66) and [[c67]](#c67) say.
 - Four statements are about something not found, and no line can prove them: that nothing opens a new top-level main session, that nothing measures or resets the main conversation, that the clean-up /stow is never started automatically, and that the scripts for starting, steering, merging and reading the queue do not check the session lock. They rest on searches of the whole source, outside its tests, for service managers and schedulers (systemd, launchd, cron), for context-size fields and compaction calls, for every mention of /stow, and for every script that reads the lock file. Two libraries that those scripts load do read the lock file, but to judge per-task claims and the health of the watcher, and not to refuse a session that does not hold the lock. The matches for the first three were about other things: a worker on a secondmate's remote Mac, cost records, and the hooks that react to a compaction.
@@ -640,56 +646,73 @@ Every claim was read in the source. Where a run also bears on a claim, the entry
 - [bin/fm-turnend-guard.sh:157-160](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L157-L160) `fail open, not noisy.`
 - [turn-end-2](runs/2027-01-01.json), 16:19 UTC: The same check, in the same turn and without jq, allowed the end and printed nothing.
 
-<a id="c41"></a>**c41** (code or document). A secondmate whose agent has died is started again by code. Each full session start that holds the lock checks, and the watcher checks every 60 seconds by default.
+<a id="c41"></a>**c41** (code or document; read, and partly seen in a run). A secondmate whose agent has died is started again by code. Each full session start that holds the lock checks, and the watcher checks every 60 seconds by default.
 
 - [docs/architecture.md:508](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/architecture.md?plain=1#L508-L508) `confirmed-dead secondmate agent endpoints are closed and relaunched through the same secondmate spawn path`
 - [bin/fm-watch.sh:357-358](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L357-L358) `SECONDMATE_LIVENESS_SECS=60`
 - [bin/fm-watch.sh:1066-1069](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L1066-L1069) `secondmate_liveness_tick()`
+- [secondmate-1](runs/2027-01-01-with-tmux.json), 17:34 UTC: A secondmate's agent was killed while no main session was open. The next session start started another one, in a window of the same name, before any watcher ran.
+- [secondmate-3](runs/2027-01-01-with-tmux.json), 17:38 UTC: The program that ran in the dead agent's window was stopped, so that only a shell was left. The watcher then started another agent.
+- [dying-secondmate-1](runs/2027-01-01-with-tmux.json), 17:37 UTC: A secondmate's agent was killed three times while the main session was open. Each time the watcher started another one and woke the main agent.
 
 <a id="c42"></a>**c42** (code or document; read, and partly seen in a run). Only proof that the agent is not running allows that restart. If the check cannot tell, the secondmate is left alone, because a restart could create a second copy beside a live one.
 
 - [bin/fm-secondmate-liveness-lib.sh:22-27](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-liveness-lib.sh?plain=1#L22-L27) `` Only `dead` and `missing` are recovery-authorizing states ``
 - [bin/fm-secondmate-liveness-lib.sh:22-27](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-liveness-lib.sh?plain=1#L22-L27) `relaunching on inconclusive evidence could create a second endpoint beside a`
 - [update-10](runs/2027-01-01.json), 16:18 UTC: A start could not tell whether the secondmate's agent was running, because the lab has no tmux. It left the secondmate alone.
+- [secondmate-2](runs/2027-01-01-with-tmux.json), 17:37 UTC: The agent was killed and another program ran in its window. In 130 seconds the watcher started no agent there, because it could not tell whether that program was one.
+- [secondmate-3](runs/2027-01-01-with-tmux.json), 17:38 UTC: The program that ran in the dead agent's window was stopped, so that only a shell was left. The watcher then started another agent.
 
-<a id="c43"></a>**c43** (code or document). By default the watcher makes at most 3 such attempts in 3600 seconds for one secondmate. After that it sends one wake and stops trying until it next sees the secondmate alive. The start-up repair does not check that limit.
+<a id="c43"></a>**c43** (code or document; read, and partly seen in a run). By default the watcher makes at most 3 such attempts in 3600 seconds for one secondmate. After that it sends one wake and stops trying until it next sees the secondmate alive. The start-up repair does not check that limit.
 
 - [bin/fm-watch.sh:366-369](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L366-L369) `SECONDMATE_LIVENESS_MAX_ATTEMPTS=3`
 - [bin/fm-watch.sh:366-369](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L366-L369) `SECONDMATE_LIVENESS_WINDOW_SECS=3600`
 - [bin/fm-watch.sh:1085-1092](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L1085-L1092) `relaunch it manually or retire the route`
 - [bin/fm-watch.sh:1106-1115](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L1106-L1115) `fm_secondmate_liveness_ledger_add "$id" rearmed`
 - [bin/fm-bootstrap.sh:761-762](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-bootstrap.sh?plain=1#L761-L762) `if fm_secondmate_liveness_relaunch`
+- [dying-secondmate-2](runs/2027-01-01-with-tmux.json), 17:40 UTC: It was killed a fourth time. The watcher sent one wake and left the dead secondmate alone for 130 seconds more.
+- [dying-secondmate-3](runs/2027-01-01-with-tmux.json), 17:40 UTC: A new session start started the secondmate's agent all the same, before any watcher ran.
+- [dying-secondmate-4](runs/2027-01-01-with-tmux.json), 17:40 UTC: When the watcher next saw the agent alive, it wrote down that it may try again.
 
-<a id="c44"></a>**c44** (instruction). An ordinary worker that has died is recovered by the agent, following a skill. The agent must first prove that no live agent owns the task. Then it resumes or relaunches the worker in the same working copy, with the same brief and a short progress note. Whether and when to do this is the agent's choice.
+<a id="c44"></a>**c44** (instruction; read, and partly seen in a run). An ordinary worker that has died is recovered by the agent, following a skill. The agent must first prove that no live agent owns the task. Then it resumes or relaunches the worker in the same working copy, with the same brief and a short progress note. Whether and when to do this is the agent's choice.
 
 - [AGENTS.md:121](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L121-L121) `` For an ordinary direct report whose endpoint is dead or metadata has no window, load `stuck-crewmate-recovery` ``
 - [.agents/skills/stuck-crewmate-recovery/SKILL.md:41-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stuck-crewmate-recovery/SKILL.md?plain=1#L41-L42) `prove that no live agent still owns the recorded task`
 - [.agents/skills/stuck-crewmate-recovery/SKILL.md:41-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stuck-crewmate-recovery/SKILL.md?plain=1#L41-L42) `in that existing worktree with the same brief plus a concise progress note`
+- [worker-1](runs/2027-01-01-with-tmux.json), 17:36 UTC: A worker's agent was killed. The main agent was woken about that window. In 90 seconds no code started the worker again.
+- [worker-4](runs/2027-01-01-with-tmux.json), 17:36 UTC: With a note, a new agent started in the same window and the same working copy, where an uncommitted file still was. It was a new conversation, and it was sent the brief with the note added.
 
-<a id="c45"></a>**c45** (code or document). Firstmate has no command to resume a worker's old conversation. A relaunch starts from the brief on disk, because resuming does not work the same way on every AI tool. There is one exception: for Pi on the Herdr backend, a relaunch passes Pi's recorded session back to it.
+<a id="c45"></a>**c45** (code or document; read, and partly seen in a run). Firstmate has no command to resume a worker's old conversation. A relaunch starts from the brief on disk, because resuming does not work the same way on every AI tool. There is one exception: for Pi on the Herdr backend, a relaunch passes Pi's recorded session back to it.
 
 - [docs/agent-control.md:61-63](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L61-L63) `` `resume` is not a verb. ``
 - [docs/agent-control.md:61-63](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L61-L63) `It is not deterministic across the verified adapters`
 - [docs/agent-control.md:61-63](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L61-L63) `` `relaunch` uses the brief on disk - not a harness-private session ``
 - [docs/herdr-backend.md:741](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/herdr-backend.md?plain=1#L741-L741) `` passes it back as Pi's own `--session <path-or-id>` ``
 - [bin/fm-control-lib.sh:266-273](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-control-lib.sh?plain=1#L266-L273) `pi|pi-signed)`
+- [worker-2](runs/2027-01-01-with-tmux.json), 17:36 UTC: The control script was asked to resume the worker. It knows no such command.
+- [worker-4](runs/2027-01-01-with-tmux.json), 17:36 UTC: With a note, a new agent started in the same window and the same working copy, where an uncommitted file still was. It was a new conversation, and it was sent the brief with the note added.
 
-<a id="c46"></a>**c46** (code or document). Relaunching an ordinary worker needs a progress note. The authors' reason is that the new one inherits the files but none of the conversation.
+<a id="c46"></a>**c46** (code or document; read, and partly seen in a run). Relaunching an ordinary worker needs a progress note. The authors' reason is that the new one inherits the files but none of the conversation.
 
 - [docs/agent-control.md:83](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L83-L83) `because the replacement inherits the local copy but none of the conversation`
+- [worker-3](runs/2027-01-01-with-tmux.json), 17:36 UTC: A relaunch without a progress note was refused, and nothing changed.
+- [worker-4](runs/2027-01-01-with-tmux.json), 17:36 UTC: With a note, a new agent started in the same window and the same working copy, where an uncommitted file still was. It was a new conversation, and it was sent the brief with the note added.
 
-<a id="c47"></a>**c47** (code or document). A relaunch keeps a journal and the earlier record. If the new agent fails to launch after the old one was stopped, the earlier record stays and the command reports that no agent is running. If the new record had already been published, that one stays, and the command reports that no running agent could be confirmed.
+<a id="c47"></a>**c47** (code or document; read, and partly seen in a run). A relaunch keeps a journal and the earlier record. If the new agent fails to launch after the old one was stopped, the earlier record stays and the command reports that no agent is running. If the new record had already been published, that one stays, and the command reports that no running agent could be confirmed.
 
 - [docs/agent-control.md:68](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L68-L68) `` it runs as a transaction with a journal at `state/<id>.control-relaunch` ``
 - [docs/agent-control.md:150](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L150-L150) `restores the prior durable record`
 - [docs/agent-control.md:150](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L150-L150) `reports plainly that no agent is running`
 - [docs/agent-control.md:151](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L151-L151) `the new record is kept`
 - [bin/fm-control.sh:864-873](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-control.sh?plain=1#L864-L873) `no running agent could be confirmed`
+- [worker-5](runs/2027-01-01-with-tmux.json), 17:36 UTC: The lab killed the agent and moved the window's shell to another directory. The next relaunch therefore failed before it launched a new agent. The task's record was unchanged, and the command said that no agent was running.
+- [worker-6](runs/2027-01-01-with-tmux.json), 17:37 UTC: A running worker was relaunched while the program `claude` was broken. The old agent was stopped, the new record stayed, and the command said that no running agent could be confirmed.
 
-<a id="c48"></a>**c48** (code or document). If a worker's terminal itself has vanished, only the Herdr backend can prove it and relaunch. On tmux the command refuses, because a missing window may be on a tmux server it cannot see.
+<a id="c48"></a>**c48** (code or document; read, and partly seen in a run). If a worker's terminal itself has vanished, only the Herdr backend can prove it and relaunch. On tmux the command refuses, because a missing window may be on a tmux server it cannot see.
 
 - [docs/agent-control.md:100](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L100-L100) `` **Reclaim is Herdr-only.** On tmux, both verbs refuse a `missing` endpoint ``
 - [docs/agent-control.md:115-117](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/agent-control.md?plain=1#L115-L117) `so a server-wide read cannot tell a destroyed window from one on a server this process cannot address`
+- [worker-7](runs/2027-01-01-with-tmux.json), 17:37 UTC: The worker's tmux window was closed. A relaunch was refused.
 
 <a id="c49"></a>**c49** (instruction). If a second relaunch of a stuck worker also fails, the agent is told to record the task as failed and tell the captain.
 
@@ -798,26 +821,36 @@ Every claim was read in the source. Where a run also bears on a claim, the entry
 - [docs/supervision-host.md:283-291](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L283-L291) `28,800`
 - [docs/supervision-host.md:296-301](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L296-L301) `Main drains and acknowledges, and the owner starts the next park`
 
-<a id="c66"></a>**c66** (code or document). The daemon is plain shell code. It handles routine wakes without an AI turn and sends the rest to the agent's terminal in batches, only while the file state/.afk exists. What it cannot confidently call routine it sends on.
+<a id="c66"></a>**c66** (code or document; read, and partly seen in a run). The daemon is plain shell code. It handles routine wakes without an AI turn and sends the rest to the agent's terminal in batches, only while the file state/.afk exists. What it cannot confidently call routine it sends on.
 
 - [bin/fm-supervise-daemon.sh:4-10](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L4-L10) `either SELF-HANDLES the routine majority in bash (no firstmate turn) or`
 - [bin/fm-supervise-daemon.sh:17-21](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L17-L21) `injects ONLY when the durable away-mode flag state/.afk is present`
 - [bin/fm-supervise-daemon.sh:49-50](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L49-L50) `Fail-safe-to-escalate: any wake the classifier cannot confidently mark`
+- [daemon-1](runs/2027-01-01-with-tmux.json), 17:37 UTC: A worker reported progress while the captain was away. The daemon handled it alone, and no agent was asked anything.
+- [daemon-2](runs/2027-01-01-with-tmux.json), 17:38 UTC: A question and, 20 seconds later, a blocker were sent to the main agent's terminal together, in one message.
+- [daemon-4](runs/2027-01-01-with-tmux.json), 17:41 UTC: With the file state/.afk removed, the next question was kept in a file and not sent, for 130 seconds.
 
-<a id="c67"></a>**c67** (code or document). If the daemon's watcher crashes, the daemon starts it again after 5 seconds. After more than 10 crashes in 60 seconds it waits 60 seconds.
+<a id="c67"></a>**c67** (code or document; read, and a run differed). If the daemon's watcher crashes, the daemon starts it again after 5 seconds. After more than 10 crashes in 60 seconds it is meant to wait 60 seconds. With the default settings, and a clock that is not set back, that wait cannot be reached: the loop also sleeps 1 second in each round, so a round takes at least 6 seconds and ten of them already fill the 60. In a run with a watcher that always failed, the daemon went on about every 6 seconds. With 2 seconds instead of 5, the long wait did come.
 
 - [bin/fm-supervise-daemon.sh:239-242](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L239-L242) `CRASH_THRESHOLD_DEFAULT=10`
 - [bin/fm-supervise-daemon.sh:239-242](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L239-L242) `CRASH_NORMAL_SLEEP_DEFAULT=5`
 - [bin/fm-supervise-daemon.sh:1891-1908](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L1891-L1908) `if [ "${#crash_times[@]}" -gt "$CRASH_THRESHOLD" ]; then`
 - [bin/fm-supervise-daemon.sh:1945-1951](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L1945-L1951) `record_crash`
+- [bin/fm-supervise-daemon.sh:1971-1976](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L1971-L1976) `sleep 1`
+- [daemon-3](runs/2027-01-01-with-tmux.json), 17:38 UTC: The daemon's watcher was killed. The daemon started another one after 5 seconds.
+- [daemon-crashes-1](runs/2027-01-01-with-tmux.json), 17:39 UTC, **differed**: The watcher was made to fail at every start, with the default settings. In 130 seconds the daemon started it again about every 6 seconds and never waited longer.
+- [daemon-fast-crashes-1](runs/2027-01-01-with-tmux.json), 17:39 UTC: The same with a pause of 2 seconds before each restart instead of 5. After the eleventh crash the daemon waited 60 seconds.
 
-<a id="c68"></a>**c68** (code or document). If the daemon cannot deliver a batch for 300 seconds by default, it makes another attempt. If that fails too, it writes a marker file and attempts an alert. On macOS the alert is a notification by default; elsewhere one has to be configured.
+<a id="c68"></a>**c68** (code or document; read, and partly seen in a run). If the daemon cannot deliver a batch for 300 seconds by default, it makes another attempt. If that fails too, it writes a marker file and attempts an alert. On macOS the alert is a notification by default; elsewhere one has to be configured.
 
 - [bin/fm-supervise-daemon.sh:219-222](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L219-L222) `MAX_DEFER_SECS_DEFAULT=300`
 - [bin/fm-supervise-daemon.sh:64-67](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L64-L67) `writes state/.subsuper-inject-wedged and attempts a configurable active`
 - [docs/wedge-alarm.md:15-21](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/wedge-alarm.md?plain=1#L15-L21) `Other platforms have no built-in OS channel`
+- [stuck-daemon-1](runs/2027-01-01-with-tmux.json), 17:40 UTC: A half-typed line stood in the main agent's terminal, so the daemon could not deliver a question. After 300 seconds it wrote a marker file. No alert was configured, and none was sent.
+- [stuck-daemon-3](runs/2027-01-01-with-tmux.json), 17:40 UTC: The half-typed line was removed. The daemon then delivered the question.
+- [stuck-daemon-alert-1](runs/2027-01-01-with-tmux.json), 17:37 UTC: The same with a limit of 60 seconds and a command configured as the alert. The daemon ran the command.
 
-<a id="c69"></a>**c69** (code or document). The watcher also scans the status logs of all tasks on a timer, in case it wrongly ignored something. The gap starts at 600 seconds and doubles while nothing changes, up to 7200. While the daemon is in charge, it makes its own scan instead, every 300 seconds by default.
+<a id="c69"></a>**c69** (code or document; read, and partly seen in a run). The watcher also scans the status logs of all tasks on a timer, in case it wrongly ignored something. The gap starts at 600 seconds and doubles while nothing changes, up to 7200. While the daemon is in charge, it makes its own scan instead, every 300 seconds by default.
 
 - [bin/fm-watch.sh:283-284](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L283-L284) `HEARTBEAT=${FM_HEARTBEAT:-600}`
 - [bin/fm-watch.sh:283-284](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L283-L284) `HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}`
@@ -825,6 +858,8 @@ Every claim was read in the source. Where a run also bears on a claim, the entry
 - [bin/fm-watch.sh:3287-3288](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L3287-L3288) `Backstop: a captain-relevant event the per-wake path absorbed by mistake.`
 - [bin/fm-watch.sh:3281-3287](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L3281-L3287) `wants`
 - [bin/fm-supervise-daemon.sh:217](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervise-daemon.sh?plain=1#L217-L217) `HEARTBEAT_SCAN_SECS_DEFAULT=300`
+- [stuck-daemon-2](runs/2027-01-01-with-tmux.json), 17:40 UTC: The daemon wrote down the time of its scan of the status logs. Two scans were a little over 300 seconds apart.
+- [heartbeat-1](runs/2027-01-01-with-tmux.json), 17:39 UTC: With a first gap of 5 seconds and a longest one of 20, the watcher doubled the gap while nothing changed and then kept it.
 
 <a id="c70"></a>**c70** (instruction). The captain's first ordinary message counts as their return. The agent must run the return script before acting on that message.
 
@@ -894,17 +929,21 @@ Every claim was read in the source. Where a run also bears on a claim, the entry
 - [compaction-1](runs/2027-01-01.json), 16:18 UTC, **differed**: A line was added to AGENTS.md on disk. With the next message Claude Code told the running agent, unasked, that the file had changed and showed it the line.
 - [update-4](runs/2027-01-01.json), 16:18 UTC, **differed**: Before the agent had read anything again, Claude Code itself had sent it the changed lines of AGENTS.md.
 
-<a id="c80"></a>**c80** (code or document). So the update script lists for restart every live secondmate that is now on the new version, even one that already had it, because launch settings cannot be seen in a file comparison. One whose AI tool cannot prove a restart is listed for a message to re-read instead. The agent is told to act on both lists.
+<a id="c80"></a>**c80** (code or document; read, and partly seen in a run). So the update script lists for restart every live secondmate that is now on the new version, even one that already had it, because launch settings cannot be seen in a file comparison. One whose AI tool cannot prove a restart is listed for a message to re-read instead. The agent is told to act on both lists.
 
 - [bin/fm-update.sh:37-43](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-update.sh?plain=1#L37-L43) `current behavior, so an ALREADY-CURRENT home restarts too.`
 - [bin/fm-update.sh:51-53](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-update.sh?plain=1#L51-L53) `honest re-read steer and is reported as a nudge, never as a reload.`
 - [.agents/skills/updatefirstmate/SKILL.md:60-67](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/updatefirstmate/SKILL.md?plain=1#L60-L67) `**Restart every second mate the updater named.**`
+- [secondmate-restart-1](runs/2027-01-01-with-tmux.json), 17:34 UTC: The update found nothing new. It listed the running secondmate for a restart all the same.
+- [secondmate-restart-2](runs/2027-01-01-with-tmux.json), 17:34 UTC: With an AI tool on record that firstmate cannot restart a secondmate on, the same secondmate was listed for a message instead.
 
-<a id="c81"></a>**c81** (code or document). The restart script first asks each secondmate to write down the open work that exists only in its conversation. It restarts one only after it answers. If no answer comes in 900 seconds, by default, that secondmate is not restarted and is asked to re-read its instructions.
+<a id="c81"></a>**c81** (code or document; read, and partly seen in a run). The restart script first asks each secondmate to write down the open work that exists only in its conversation. It restarts one only after it answers. If no answer comes in 900 seconds, by default, that secondmate is not restarted and is asked to re-read its instructions.
 
 - [bin/fm-secondmate-restart.sh:22-34](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-restart.sh?plain=1#L22-L34) `The gate is that answer, never a wall clock`
 - [bin/fm-secondmate-restart.sh:98](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-restart.sh?plain=1#L98-L98) `PERSIST_WAIT=${FM_SECONDMATE_PERSIST_WAIT:-900}`
 - [bin/fm-secondmate-restart.sh:353-364](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-restart.sh?plain=1#L353-L364) `so its conversation was not spent`
+- [secondmate-restart-3](runs/2027-01-01-with-tmux.json), 17:35 UTC: The secondmate was asked to write down its open work. It did not answer, and the limit was set to 20 seconds. It was not restarted and was sent a message to read its instructions again.
+- [secondmate-restart-4](runs/2027-01-01-with-tmux.json), 17:35 UTC: The next time it answered after 20 seconds. It was restarted then, and not before.
 
 <a id="c82"></a>**c82** (instruction; read, and partly seen in a run). The main agent is not restarted. When AGENTS.md, bin/ or its skills changed, the update script says so and the agent is told to read AGENTS.md again.
 

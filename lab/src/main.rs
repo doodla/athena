@@ -1,7 +1,8 @@
 //! The lab: runs the pinned firstmate for real in a throwaway place and records what happens.
 //!
-//! `lab run <firstmate tree> <record>` is the one command. The same program also plays the scripted model and, under
-//! the names `ps` and `tmux`, two small translators; see [`model`] and [`proc`].
+//! `lab run <firstmate tree> <record> [<scene> ...]` is the one command. The same program also plays the scripted model
+//! and, under their names, stands in for `ps`, `tmux` and `treehouse`; see [`model`], [`proc`] and [`tools`]. Build the
+//! whole package first (`cargo build -p lab`): tmux may need its library.
 
 mod handle;
 mod home;
@@ -9,6 +10,8 @@ mod model;
 mod proc;
 mod record;
 mod scenes;
+mod tools;
+mod workers;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,8 @@ fn main() -> Result<()> {
     let words: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     match (name.as_str(), words.as_slice()) {
         ("ps", _) => proc::ps(&args[1..]),
+        ("tmux", _) => tools::tmux(&args[1..]),
+        ("treehouse", words) => tools::treehouse(words),
         (_, ["model", dir]) => model::serve(Path::new(dir)),
         (_, ["handle"]) => handle::wake(),
         (_, ["run", tree, out, only @ ..]) => run(Path::new(tree), Path::new(out), only),
@@ -34,15 +39,27 @@ fn main() -> Result<()> {
 }
 
 /// What was not as in ordinary use, for the record.
-const SETTINGS: [&str; 7] = [
-    "The model is a program that answers by fixed rules. No request left the machine and nothing was spent.",
-    "No tmux ran, so no worker and no secondmate ran. Task records were written by hand.",
-    "Status lines that a worker would write were written by the lab.",
-    "`ps` was replaced by a stand-in that translates process numbers, which a nested sandbox needs.",
-    "Claude Code ran without permission prompts, with an empty home directory and its own settings.",
-    "FM_POLL was 3 and FM_SIGNAL_GRACE was 2, except in the scene `watcher`, which kept the defaults of 15 and 30.",
-    "The programs treehouse, no-mistakes, tasks-axi, gh-axi, quota-axi, lavish-axi and chrome-devtools-axi were absent.",
-];
+fn settings(tmux: bool, no_tmux: bool) -> Vec<&'static str> {
+    let mut all = vec![
+        "The model is a program that answers by fixed rules. No request left the machine and nothing was spent.",
+        "`ps` was replaced by a stand-in that translates process numbers, which a nested sandbox needs.",
+        "Claude Code ran without permission prompts, with an empty home directory and its own settings.",
+        "FM_POLL was 3 and FM_SIGNAL_GRACE was 2, except in the scene `watcher`, which kept the defaults of 15 and 30, and in `heartbeat`, whose observation gives its settings.",
+        "The programs no-mistakes, tasks-axi, gh-axi, quota-axi, lavish-axi and chrome-devtools-axi were absent.",
+    ];
+    if no_tmux {
+        all.push("In the scenes from `restart` to `left-idle` no tmux ran, so no worker and no secondmate ran. Task records were written by hand.");
+    }
+    if tmux {
+        all.push("In the scenes from `worker` to `heartbeat` tmux was the real one. In the scenes `worker`, `secondmate`, `dying-secondmate`, `secondmate-restart` and `daemon` firstmate's own script started the agents; in the others one task record was written by hand or there was none. In `worker`, `secondmate`, `dying-secondmate` and the scenes with a daemon the supervision host was turned off.");
+        all.push("treehouse, which gives a worker its copy of the project, was replaced by a stand-in that only makes a new git worktree.");
+    }
+    if tmux && tools::needs_loopback() {
+        all.push("The sandbox refuses Unix sockets, so tmux's client and server spoke through a local network port, by a small library loaded into tmux.");
+    }
+    all.push("Status lines that a worker would write were written by the lab.");
+    all
+}
 
 /// Each scene keeps a Claude Code and many short scripts busy. With more at once the time limits stop meaning much.
 const AT_ONCE: usize = 6;
@@ -51,20 +68,22 @@ const AT_ONCE: usize = 6;
 fn run(tree: &Path, out: &Path, only: &[&str]) -> Result<()> {
     let start = Instant::now();
     let root = PathBuf::from(format!("/tmp/firstmate-lab-{}", std::process::id()));
-    let wanted: Vec<_> = scenes::ALL.into_iter().filter(|(name, _)| only.is_empty() || only.contains(name)).collect();
+    let without = scenes::ALL.into_iter().map(|(name, scene)| (name, scene, false));
+    let with = workers::ALL.into_iter().map(|(name, scene)| (name, scene, true));
+    let wanted: Vec<_> = without.chain(with).filter(|(name, ..)| only.is_empty() || only.contains(name)).collect();
     let (next, played) = (AtomicUsize::new(0), Mutex::new(vec![]));
     thread::scope(|scope| {
         for _ in 0..AT_ONCE {
             scope.spawn(|| {
-                while let Some(&(name, scene)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let result = play(name, scene, &root.join(name), tree);
+                while let Some(&(name, scene, tmux)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let result = play(name, scene, &root.join(name), tree, tmux);
                     played.lock().unwrap().push((name, result));
                 }
             });
         }
     });
     let mut played = played.into_inner().unwrap();
-    played.sort_by_key(|(name, _)| wanted.iter().position(|(other, _)| other == name));
+    played.sort_by_key(|(name, _)| wanted.iter().position(|(other, ..)| other == name));
     let (mut seen, mut broken) = (Vec::<Value>::new(), vec![]);
     for (name, (observations, result)) in played {
         seen.extend(observations);
@@ -72,8 +91,9 @@ fn run(tree: &Path, out: &Path, only: &[&str]) -> Result<()> {
             broken.push(format!("{name}: {error:#}"));
         }
     }
+    let settings = settings(wanted.iter().any(|w| w.2), wanted.iter().any(|w| !w.2));
     let record =
-        json!({"schema": "study.run/1", "claude_code": version()?, "settings": SETTINGS, "observations": seen});
+        json!({"schema": "study.run/1", "claude_code": version()?, "settings": settings, "observations": seen});
     fs::write(out, serde_json::to_string_pretty(&record)? + "\n")?;
     eprintln!(
         "{} observations in {} s",
@@ -89,9 +109,9 @@ fn run(tree: &Path, out: &Path, only: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn play(name: &'static str, scene: scenes::Scene, root: &Path, tree: &Path) -> (Vec<Value>, Result<()>) {
+fn play(name: &'static str, scene: scenes::Scene, root: &Path, tree: &Path, tmux: bool) -> (Vec<Value>, Result<()>) {
     let record = record::Record::new(name, root);
-    let result = home::Home::new(root, tree).and_then(|mut home| scene(&mut home, &record));
+    let result = home::Home::new(root, tree, tmux).and_then(|mut home| scene(&mut home, &record));
     (record.done(), result)
 }
 

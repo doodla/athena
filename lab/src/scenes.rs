@@ -42,7 +42,7 @@ const STAGES: [&str; 9] = [
     "NEXT STEP",
 ];
 const REPRINT: &str = "SESSION START (CONTEXT RE-EMIT)";
-const WAKE: &str = "Stop hook blocking error";
+pub const WAKE: &str = "Stop hook blocking error";
 
 fn pause(seconds: u64) {
     sleep(Duration::from_secs(seconds));

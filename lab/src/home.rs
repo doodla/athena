@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use crate::proc::processes;
+use crate::tools::NO_TMUX;
 
 /// Not a key. Claude Code wants one to be set, and nothing but the scripted model ever sees it.
 const NOT_A_KEY: &str = "lab-not-a-real-key-at-all";
@@ -26,6 +27,8 @@ pub struct Home {
     /// Seconds between two looks of the watcher, and seconds it waits for more events after one. Firstmate's defaults
     /// are 15 and 30; most scenes shorten them.
     pub pace: (u32, u32),
+    /// Does firstmate find a tmux here?
+    tmux: bool,
 }
 
 pub struct Session {
@@ -38,20 +41,22 @@ pub struct Session {
 }
 
 impl Home {
-    pub fn new(root: &Path, tree: &Path) -> Result<Self> {
+    pub fn new(root: &Path, tree: &Path, tmux: bool) -> Result<Self> {
         let program = std::env::current_exe()?;
-        for dir in ["bin", "model", "claude", "user"] {
+        for dir in ["bin", "model", "claude", "user", "tmux"] {
             fs::create_dir_all(root.join(dir))?;
         }
-        for name in ["ps", "lab"] {
+        for name in ["ps", "lab", "tmux", "treehouse"] {
             symlink(&program, root.join("bin").join(name))?;
         }
         let errors = File::create(root.join("model/errors"))?;
         let model = Command::new(&program).arg("model").arg(root.join("model")).stderr(errors).spawn()?;
-        let home = Self { root: root.into(), dir: root.join("home"), model, opened: 0, pace: (3, 2) };
+        let home = Self { root: root.into(), dir: root.join("home"), model, opened: 0, pace: (3, 2), tmux };
         let address = root.join("model/address");
         home.wait("the model to listen", 10, |_| address.exists())?;
         home.settings()?;
+        // tmux opens login shells, and the machine's own profile sets another path.
+        fs::write(root.join("user/.bash_profile"), format!("PATH={}:$PATH\n", root.join("bin").display()))?;
         home.rules(json!([{"when": "Stop hook blocking error", "run": "lab handle"}]))?;
         let official = root.join("official");
         run(Command::new("cp").arg("-r").arg(tree).arg(&official))?;
@@ -113,6 +118,10 @@ impl Home {
         command.env("ANTHROPIC_BASE_URL", address).env("CLAUDE_CONFIG_DIR", self.root.join("claude"));
         command.env("FM_HOME", &self.dir).env("FM_POLL", self.pace.0.to_string());
         command.env("FM_SIGNAL_GRACE", self.pace.1.to_string());
+        command.env("TMUX_TMPDIR", self.root.join("tmux"));
+        if !self.tmux {
+            command.env(NO_TMUX, "1");
+        }
         command
     }
 
@@ -176,7 +185,7 @@ impl Home {
         let all = self.requests();
         all.iter()
             .skip(since)
-            .filter(|r| r["tools"] != 0)
+            .filter(|r| r["tools"].as_array().is_some_and(|tools| !tools.is_empty()))
             .filter_map(|r| r["said"].as_str())
             .collect::<Vec<_>>()
             .join("\n")
@@ -255,7 +264,7 @@ impl Home {
         Ok(())
     }
 
-    /// Writes down a worker the way firstmate's spawn script does. No worker runs: this lab has no tmux.
+    /// Writes down a worker the way firstmate's spawn script does, without starting one.
     pub fn task(&self, id: &str) -> Result<()> {
         let (project, copy) = (self.root.join("project"), self.root.join("copy"));
         fs::create_dir_all(&project)?;
@@ -274,6 +283,7 @@ impl Drop for Home {
         for p in processes().iter().filter(|p| p.args.contains(&root) && p.pid != i64::from(std::process::id())) {
             kill("KILL", p.pid);
         }
+        let _ = self.sh("tmux kill-server");
         let _ = self.model.kill();
         let _ = self.model.wait();
     }

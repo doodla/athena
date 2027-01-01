@@ -14,7 +14,7 @@ pub struct Process {
     pub ppid: i64,
     pgid: i64,
     tpgid: i64,
-    tty: String,
+    pub tty: String,
     pub state: String,
     pub comm: String,
     pub args: String,
