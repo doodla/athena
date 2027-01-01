@@ -39,30 +39,33 @@ small run [--once]        works through the queue; --once stops after one job. E
 small status              one line per open job, newest landed jobs, today's spend
 small show <id>           everything about one job in plain words, including where its transcripts are
 small answer <id> "<words>"   answers a question the worker asked, and puts the job back in the queue
-small undo <id>           takes one landed change back out. One step; no agent involved unless the revert conflicts
+small undo <id>           takes one landed change back out. One step; if it conflicts, a worker is asked to do it
 small retry <id>          puts a failed job back in the queue
 small helped <id> "<why>" records that a person had to step in
 small report [--first N]  the scoreboard: finished without help, cost, minutes, repairs and whether they held
 small selftest            one whole loop (ask, land, undo) with a built-in scripted agent in a temporary directory
 ```
 
-Exit codes: 0 fine; 1 the command could not do what was asked (say why on stderr); 70 the engine itself broke (a bug,
-not a failed job); 75 a new engine was installed, start again. `--json` on `status`, `show` and `report` prints the same facts as JSON.
+Exit codes: 0 fine, also when the daily limit ended a run or an undo went to a worker; 1 the command could not do what was asked
+(say why on stderr), such as `run` or `undo` while a run is going; 70 the engine itself broke (a bug, not a failed job); 75 a new
+engine was installed and the run is not over: start again with the same arguments. `--json` on `status`, `show` and `report` prints the same facts as JSON.
 
 ## Files in home
 
 ```
 owner.toml                 the user's walls; written by a person, only ever read by the engine
-jobs/<id>/ask.json         {"id","words","from","context","at","repairs"?,"failing_case"?,"origin"?}
+mirror.git/                the engine's own copy of the repository; the only place where it runs git on agents' work
+jobs/<id>/ask.json         {"id","words","from","context","at","repairs"?,"failing_case"?,"origin"?}   "at" to the nanosecond
 jobs/<id>/job.json         {"id","state","round","stage",...}   rewritten atomically at every step
 jobs/<id>/events.jsonl     what happened, in order: {"at","event",...}
 jobs/<id>/calls/NN-<role>.jsonl   the full transcript of one agent call, exactly as streamed
 jobs/<id>/calls/NN-<role>.json    {"role","model","effort","session","started","ended","cost_usd","result"|"error"}
 jobs/<id>/repo/            the worker's clone           jobs/<id>/review/  the reviewer's clone
-failures.jsonl             one line per failure: {"id","job","at","stage","what","cause","answer","expect","case","repair_job"?}
+failures.jsonl             one line per failure ("job" is null for a broken engine): {"id","job","at","stage","what","cause","answer","expect","case","repair_job"?}
 sources/<name>/            read-only source trees
 versions/<sha>/small-engine    versions/current, versions/good (symlinks)    versions/broken.jsonl
 notebook/                  clone of the notebook branch
+instructions/, gitleaks.toml   what the engine hands to the agent program and to the scanner; written anew each time
 lock                       held while a run is in progress; a lock left by a dead process is taken over
 ```
 
@@ -73,7 +76,9 @@ repo = "https://github.com/doodla/athena.git"   # or a path to a bare repository
 branch = "small-core"                            # the target branch
 notebook_branch = "small-notebook"
 host = "github"                                  # "github": tests run on GitHub and changes land by pull request
-                                                 # "local": tests are local_check commands and changes land by push
+                                                 # "local": tests are local_check commands and changes land by push.
+                                                 # They run outside the sandbox: for tests, and for people who trust
+                                                 # what agents write on their own machine
 local_check = ["cargo test --locked"]            # only for host = "local"; run one by one in the clone with sh -c
 daily_usd = 100.0
 day_starts_in = "America/Los_Angeles"
@@ -91,11 +96,12 @@ The engine refuses to run if the worker's and the reviewer's model are the same.
 
 `queued → working → checking → landing → landed`, and from there `undone`.
 Other ends: `failed` (waits for the investigator, then for its answer), `needs_you` (the worker asked a question, or three
-attempts at the same ask failed), `dropped`.
+attempts at the same ask failed), `dropped` (nothing needed to change, and the reviewer agrees). An ask that is tried again keeps
+its job id; `job.json` counts the attempts.
 
 Every step is written to disk before it starts, so a run that dies continues from that step next time. An interrupted agent
 call is resumed by its session id with "You were interrupted. Carry on."; if that session cannot be resumed it is started again.
-Work already committed is never thrown away.
+Work already committed is never thrown away: the next attempt finds it on a branch of its clone. What the engine starts dies with it.
 
 ## The steps
 
@@ -114,15 +120,16 @@ the notebook text, the list of sources, and for a repair the failing case. The w
  "lesson": "one thing a later worker would want to know, or empty"}
 ```
 
-The engine commits anything left uncommitted. `question` → `needs_you`. `stuck` → a failure. `done` with no change at all is a failure
-unless the reviewer agrees that nothing needed to change. While the worker runs, its commits are pushed every few minutes to
+The engine takes over what was committed and what was not. `question` → `needs_you`. `stuck` → a failure. `done` with no change at all
+ends as `dropped` if the reviewer agrees that nothing needed to change, and goes back like any failed review if not. While the worker runs, its commits are pushed every few minutes to
 `wip/<id>` (after the scan), so a lost machine loses little.
 
 **Check.** Two things run at the same time and both must pass.
 - *Tests*, once per version of the change, on GitHub: push `small/<id>`, wait for the commit's check runs. With `host = "local"`: `local_check`.
 - *Review*, in a clone the worker never touched. First call: the request and context only, no change applied, reply
   `{"meant": "...", "expects": ["what the user would expect to see"]}`. Second call, same session, with the change now applied:
-  the base commit to compare with and, for a repair, the failing case. Reply:
+  its clone holds two commits without history, `base` and `change`, so that no word of the worker's is in it. For a repair it
+  gets the failing case too. Reply:
 
 ```json
 {"verdict": "pass" | "fail",
@@ -134,17 +141,24 @@ unless the reviewer agrees that nothing needed to change. While the worker runs,
 ```
 
 A `pass` with `is_what_they_meant: false` or with any problem counts as a fail. On a failure of either, the worker's session is resumed with the
-problems and the failed tests' output, and that is one more round. After `rounds` rounds the job has failed. A new review starts
+problems and the failed tests' output, and that is one more round. `round` starts at 0, and the worker may fix `rounds` times:
+with 2 it is called up to three times. After that the job has failed. A new review starts
 a new session, and is told what earlier reviews found.
 
-**Land.** Scan every line the change adds, and all text that will be published, with gitleaks and for `never_publish` strings. A hit is never published: the
-worker gets one round to remove it. Then one squashed commit on the target branch: by pull request merged through GitHub's REST API, or by push for `host = "local"`.
-If the target branch moved and the change no longer applies cleanly, the worker is asked to bring it up to date and it is checked again.
-If it applies cleanly but the branch moved, the tests run again on the combined result.
+**Land.** Scan every line the change adds, and all text that will be published, with gitleaks and for `never_publish` strings. A hit is never published. In the
+change, its file names, title or summary, the worker gets one round to remove it. Anywhere else (the user's words, what the worker
+understood, a lesson, a further ask) it is replaced by `[withheld]` and the job goes on. Then one squashed commit on the target branch: by pull request merged through GitHub's REST API, or by push for `host = "local"`.
+If the target branch moved and the change no longer applies cleanly, the engine puts its new state in the clone as `origin/<branch>`, and the worker is asked
+to bring the change up to date. That is a round, and it is checked again.
+If it applies cleanly but the branch moved, the tests run again on the combined result. When the job is over its branches are deleted, if the host lets us.
+
+**Undo.** The change is taken out of the target branch as it is now, and lands like any other, without a review. The tests run unless
+the result is exactly what was there before the change.
 
 **Notebook.** Its own branch, so it never touches the code. `NOTEBOOK.md` holds lessons in at most 1,200 words: when a job offers a lesson, one cheap call gets the
-current notebook and the lesson and returns the whole new notebook, merging or replacing. `jobs.jsonl` gets one public line per finished job:
-`{"id","from","words","understood","outcome","commit","cost_usd","minutes","rounds","at"}`. Both pass the scan; a string from `never_publish` in the words is replaced by `[withheld]`. Context and transcripts never
+current notebook and the lesson and returns the whole new notebook, `{"notebook": "..."}`, merging or replacing. `jobs.jsonl` gets one public line per outcome
+`landed`, `dropped` or `undone`; an undo adds a line, and no line is ever changed:
+`{"id","from","words","understood","outcome","commit","cost_usd","minutes","rounds","at"}`. Both pass the scan. Context and transcripts never
 leave home.
 
 **Investigator.** Runs right after a job fails, before the next ask. It works in a copy of the failed clone, can read that job's directory, and is given all earlier entries of `failures.jsonl`, the landed repairs and the notebook.
@@ -166,10 +180,11 @@ leave home.
 - `wait`: recorded. The original ask gets one more attempt.
 - `retry`: the original ask is queued again with the guidance.
 - `remove`, `fix`: a `repair` ask is queued ahead of everything else, and the original ask waits for it and then runs again.
-- `undo`: that repair is undone, then the original ask runs again.
+- `undo`: that repair is undone, then the original ask runs again. Anything but a landed repair cannot be named; that counts as `wait`.
 
-Three failed attempts at the same ask → `needs_you`, with a plain account of what was tried. A failed repair does not start another
-investigation of itself more than once; then it is `needs_you` too, and the original ask runs again without it.
+Three failed attempts at the same ask → `needs_you`, with a plain account of what was tried. A repair gets two attempts. Its first failure is
+investigated, and `remove` or `fix` is then advice for its second attempt, not one more repair. After the second it is `needs_you` too, and the
+original ask runs again without it. An investigation that itself fails counts as `wait`.
 
 ## The walls
 
@@ -177,17 +192,24 @@ They judge nothing about wording, and no agent can reach them.
 
 1. **Sandbox.** Every agent call runs Claude Code with its sandbox required (`sandbox.enabled`, `failIfUnavailable`, no unsandboxed commands):
    writes only in its own clone, network only to `allow_domains`, home and the user's files unreadable. The process starts
-   from an empty environment plus `HOME`, `PATH`, proxy and certificate variables. No tokens.
+   from an empty environment plus `HOME`, `PATH`, proxy and certificate variables. No tokens. Each clone has its own places for
+   temporary files and downloaded crates, so that agents leave nothing for each other.
+   The engine never runs git in a clone an agent has touched, because hooks, filters and settings planted there would run outside
+   the sandbox. It reads the clone's commits as plain objects and its files through an index of `mirror.git`.
 2. **Scan** for secrets and private strings before anything is pushed: changes, branch names, pull request text, notebook, wip.
+   gitleaks runs with its own rules only: no file or comment in a change can switch it off, and file names and binary files are read too.
 3. **Daily limit.** Before each call the engine adds up today's recorded cost; the call gets at most what is left. With nothing left the run stops, and says so.
+   A call that was killed never says what it cost; `small status` counts such calls.
 4. **Different eyes.** The reviewer is a different model and never sees the worker's reasoning or its reply.
 
 ## When the core changes itself
 
 The engine's own source is in the repository it works on. After a landed change that touches `engine/`, `launcher/`, `prompts/` or `Cargo.*`, the engine
 builds the landed commit in a clean clone, and runs the new binary's `selftest`. If it passes, `versions/current` points to it and the engine exits 75, so that
-the launcher starts the new one. If not, `current` stays and the failure goes to the investigator.
+the launcher starts the new one. If not, `current` stays and the failure goes to the investigator. No ask waits for that; only the
+investigator's repair, if any, follows. In home it is a job with `"from": "engine"`.
 
+With no `versions/` yet, the launcher installs the `small-engine` beside itself as version `first`, which is both `current` and `good`.
 A version becomes `good` when it has landed a real job. If `current` exits 70, panics or is killed by a signal it gave itself, and `good` is a different version, the
 launcher writes a line to `versions/broken.jsonl`, points `current` back at `good`, and starts that. The good engine, on its next run, turns the line into a failure for
 the investigator. So a broken engine is repaired by one that works.
@@ -199,7 +221,7 @@ Prompts are compiled into the engine, so a version is one file.
 `agent_program` is run with `-p`, the prompt on standard input, `--output-format stream-json --verbose`, `--append-system-prompt-file`, `--json-schema`, `--model`, `--effort`, `--settings`,
 `--setting-sources ""`, `--strict-mcp-config`, `--disable-slash-commands`, `--permission-mode acceptEdits`, `--permission-prompts none`, `--max-budget-usd`, and `--resume <session>` when continuing.
 The engine also sets `SMALL_ROLE` to `worker`, `intent`, `reviewer`, `investigator` or `notebook`, for scripted agents in tests.
-The last line of the stream with `"type":"result"` holds `structured_output`, `total_cost_usd`, `session_id` and `subtype`. On a resumed session `total_cost_usd` may include earlier calls; the recorded cost must be this call's alone.
+The last line of the stream with `"type":"result"` holds `structured_output`, `total_cost_usd`, `session_id` and `subtype`. On a resumed session `total_cost_usd` includes the earlier calls that ended; the recorded cost is this call's alone. `--max-budget-usd` counts only this call.
 
 An agent with no output for 60 minutes is stopped and resumed once. There is no other time limit.
 
