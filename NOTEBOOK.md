@@ -12,6 +12,7 @@
 - Check the corrections too: in one study they brought new errors.
 - Before stating that a source "does not define" something, search the whole source, including script header comments. One study made such statements after reading only the cited lines, and all five were wrong.
 - Check a run against the study's model and summaries too, not only its claims. One observation fitted claim c16 yet showed that step t7 of the model was wrong.
+- Before handing in a study, run `cargo run -p checker -- <source> studies/*/`. It also rewrites `validation.json`.
 
 ## Printing command output in the engine
 - Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
@@ -49,6 +50,7 @@
 
 ## Running tests in the worker's sandbox
 - No test needs to be skipped. `cargo test --workspace --locked` takes about a minute and a half once built.
+- In a fresh `target`, run `cargo build -p lab` first. `cargo test` does not build `libloopback.so`, so the lab's tmux test fails with "no libloopback.so".
 - `/proc` shows process numbers of an outer namespace, so tests must not pass numbers from `/proc` or `ps` to `kill`. Use `World::processes`, or the engine's id in the `lock` file.
 - Tests that need gitleaks skip themselves in the sandbox and are really run only on GitHub.
 
