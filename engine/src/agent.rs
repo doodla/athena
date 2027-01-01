@@ -18,7 +18,9 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_secs(60 * 60);
-const INTERRUPTED: &str = "You were interrupted. Carry on.";
+/// Sent only when the earlier call is over. Each command of an agent runs in a sandbox that dies with the agent program.
+/// The agent cannot see that itself, and without knowing it would not dare to delete a lock file that a killed git left.
+const INTERRUPTED: &str = "You were interrupted. Carry on. Nothing you had started is still running.";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

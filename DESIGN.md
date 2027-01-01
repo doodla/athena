@@ -101,10 +101,15 @@ attempts at the same ask failed, or it is too many steps from a request), `dropp
 its job id; `job.json` counts the attempts.
 
 Every step is written to disk before it starts, so a run that dies continues from that step next time. An interrupted agent
-call is resumed by its session id with "You were interrupted. Carry on."; if that session cannot be resumed it is started again.
+call is resumed by its session id with "You were interrupted. Carry on. Nothing you had started is still running."; if that
+session cannot be resumed it is started again.
 Work already committed is never thrown away: the next attempt finds it on a branch of its clone, also when the rest of the clone
 cannot be read. What the engine starts dies with it. Lock files that a killed git left in `mirror.git` or `notebook/` are deleted when a run
 starts: it holds home's lock, so nobody else can be using them.
+Lock files in an agent's clone are left alone. They cannot stop the engine, which never runs git there and takes over committed and
+uncommitted work past them. They only stop the agent's own git, which names the file in its error, and the agent can delete it inside its
+sandbox. It is told that nothing it had started is still running, because it cannot see that and would rightly hesitate. For the engine to delete
+them would mean deleting files outside the sandbox along paths the agent controls.
 
 **An end.** Work the system makes for itself ends after three steps from one request. Every `repair` and every `follow-up` is a step from the
 job in its `origin`; a job for a broken engine, whose origin is the job that made that version, is not a step itself. A fourth step is written

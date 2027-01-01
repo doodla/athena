@@ -124,7 +124,7 @@ pub fn local(command: &mut Command) -> Result<Output> {
 }
 
 /// Deletes the lock files that git commands left behind in a repository when they were killed. Only for a repository that
-/// nobody else is using.
+/// nobody else is using, and never for an agent's clone: `locks_left_in_a_clone_do_not_stop_the_engine` says why.
 pub fn remove_locks(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -541,6 +541,32 @@ mod tests {
         assert!(git.commit(&commit).is_err(), "only the clone has the commit so far");
         assert_eq!(git.snapshot(&clone, "x").unwrap(), commit);
         assert_eq!(git.commit(&commit).unwrap(), commit);
+    }
+
+    /// So the engine has no reason to delete them there. They are in the way of the agent alone, which can do that itself.
+    #[test]
+    fn locks_left_in_a_clone_do_not_stop_the_engine() {
+        let dir = testing::temp("clone-locks");
+        let (git, start) = testing::mirror(&dir);
+        let clone = dir.join("repo");
+        let target = "refs/remotes/origin/target";
+        git.clone_for_agent(&clone, "small/x", &start, &[(target.to_owned(), &start)]).unwrap();
+        let agent = |args: &[&str]| command().arg("-C").arg(&clone).args(args).output().unwrap();
+        fs::write(clone.join("committed.txt"), "c").unwrap();
+        for args in [vec!["add", "--all"], vec!["commit", "-q", "-m", "Agent's own"]] {
+            assert!(agent(&args).status.success());
+        }
+        fs::write(clone.join("loose.txt"), "l").unwrap();
+        for name in ["index", "HEAD", "config", "packed-refs", "refs/heads/small/x", target] {
+            fs::write(clone.join(".git").join(format!("{name}.lock")), "").unwrap();
+        }
+        assert!(!agent(&["add", "--all"]).status.success(), "the locks are real to an ordinary git");
+
+        let commit = git.snapshot(&clone, "x").unwrap();
+        assert_eq!(git.changed_paths(&start, &commit).unwrap(), ["committed.txt", "loose.txt"]);
+        let newer = commit_file(&git, &start, "newer.txt", "n");
+        git.hand_over(&clone, &newer, &start, target).unwrap();
+        assert!(agent(&["cat-file", "-e", "origin/target:newer.txt"]).status.success());
     }
 
     #[test]

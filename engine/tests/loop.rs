@@ -955,7 +955,11 @@ fn a_call_that_was_cut_off_is_taken_up_in_its_session() {
     world.ok(&["run"]);
     assert!(world.file("target", "half.txt").is_some() && world.file("target", "rest.txt").is_some());
     let second = &world.calls()[1].1;
-    assert!(second.contains("--resume session-1") && second.ends_with("You were interrupted. Carry on."), "{second}");
+    assert!(
+        second.contains("--resume session-1")
+            && second.ends_with("You were interrupted. Carry on. Nothing you had started is still running."),
+        "{second}"
+    );
 }
 
 #[test]
