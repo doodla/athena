@@ -670,17 +670,15 @@ impl World {
     }
 
     /// What a power cut does: every process of this world is gone at once.
+    #[track_caller]
     pub fn power_cut(&self) {
-        loop {
+        wait_for("every process of this world to be gone", || {
             let processes = self.processes();
-            if processes.is_empty() {
-                return;
+            for (pid, _) in &processes {
+                kill(*pid, "KILL");
             }
-            for (pid, _) in processes {
-                kill(pid, "KILL");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            processes.is_empty()
+        });
     }
 
     /// Kills the launcher and the engine, and nothing they started.
@@ -701,16 +699,9 @@ impl World {
     pub fn processes(&self) -> Vec<(u32, String)> {
         let root = self.root.path();
         let mut found = vec![];
-        for entry in fs::read_dir("/proc").expect("/proc").flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let link = |name| fs::read_link(entry.path().join(name)).unwrap_or_default();
-            let line = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        for (pid, shown) in visible_processes() {
+            let link = |name| fs::read_link(shown.join(name)).unwrap_or_default();
+            let line = fs::read(shown.join("cmdline")).unwrap_or_default();
             let line = String::from_utf8_lossy(&line).replace('\0', " ");
             let ours = link("exe").starts_with(root)
                 || link("cwd").starts_with(root)
@@ -739,6 +730,37 @@ impl Drop for World {
             .arg(self.root.path())
             .output();
     }
+}
+
+/// The processes in `/proc`: the id by which this process can signal each, and its directory there. That directory has
+/// another number where `/proc` belongs to an outer process namespace, as it does in the sandbox of Claude Code.
+fn visible_processes() -> Vec<(u32, PathBuf)> {
+    // One id for each namespace from that of `/proc` inwards.
+    let ids = |shown: &Path| -> Vec<u32> {
+        let status = fs::read_to_string(shown.join("status")).unwrap_or_default();
+        let line = status.lines().find_map(|line| line.strip_prefix("NSpid:"));
+        line.unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|id| id.parse().ok())
+            .collect()
+    };
+    let outer = ids(Path::new("/proc/self"))
+        .len()
+        .checked_sub(1)
+        .expect("/proc shows this process");
+    fs::read_dir("/proc")
+        .expect("/proc")
+        .flatten()
+        .filter_map(|entry| Some((*ids(&entry.path()).get(outer)?, entry.path())))
+        .collect()
+}
+
+/// Whether a process is still at work. One that has ended and was not yet waited for is not.
+pub fn is_running(pid: u32) -> bool {
+    visible_processes().into_iter().any(|(id, shown)| {
+        let stat = fs::read_to_string(shown.join("stat"));
+        id == pid && stat.is_ok_and(|stat| !stat.contains(") Z "))
+    })
 }
 
 #[track_caller]

@@ -941,8 +941,8 @@ fn a_scratch_repository_in_the_clone_does_no_harm() {
 
 #[test]
 fn a_call_that_was_cut_off_is_taken_up_in_its_session() {
-    // The agent kills the engine in the middle of its first call.
-    let cut = json!({"sh": "echo half > half.txt; kill -9 $(ps -o ppid= -p $PPID)", "reply": done("never said")});
+    // The agent kills the engine, whose process id is in the lock, in the middle of its first call.
+    let cut = json!({"sh": "echo half > half.txt; kill -9 $(cat ../../../lock)", "reply": done("never said")});
     let world = World::new("cut", json!({"worker": [cut, worker("rest.txt", "r")]}));
     let id = world.ok(&["ask", "two parts"]);
     assert_eq!(world.engine(&["run"]).status.code(), None);

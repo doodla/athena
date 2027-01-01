@@ -2,6 +2,7 @@
 //! almost nothing in their environment, and streams what Claude Code streams: an init event, ordinary messages, a result.
 
 use acceptance::script::{CALLS, Call, End, SCRIPT, Step, Turn};
+use acceptance::world::is_running;
 use serde_json::{Map, Value, json};
 use std::error::Error;
 use std::fs::{self, File};
@@ -252,10 +253,6 @@ fn record(file: &Path, call: &Call) -> Result<()> {
     let draft = file.with_extension("draft");
     fs::write(&draft, serde_json::to_vec_pretty(call)?)?;
     Ok(fs::rename(draft, file)?)
-}
-
-fn is_running(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
 }
 
 fn git(args: &[&str]) -> String {
