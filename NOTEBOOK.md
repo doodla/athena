@@ -34,5 +34,8 @@
 - `/proc` shows process numbers of an outer namespace, so tests must not pass numbers from `/proc` or `ps` to `kill`. Use `World::processes`, or the engine's id in the `lock` file.
 - Tests that need gitleaks skip themselves in the sandbox and are really run only on GitHub.
 
+## Flaky `interrupted::` tests
+- If an `interrupted::` test fails on a change that cannot affect it, run just that test in 6 to 8 parallel loops for about a minute. This has reproduced a failure that three full runs missed, and the job's story then showed the cause.
+
 ## Observing real Claude Code in an outage
 - Run it with `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`. This works in the worker's sandbox and costs nothing.
