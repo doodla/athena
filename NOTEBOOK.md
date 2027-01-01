@@ -8,6 +8,7 @@
 
 ## Checking claims before handing in
 - A quote that matches its cited line does not make the claim true. Readers who opened the code around each quote found missing conditions in about three claims out of ten, so wait for that read before handing in.
+- Before stating that a source "does not define" something, search the whole source, including script header comments. One study made such statements after reading only the cited lines, and all five were wrong.
 
 ## Printing command output in the engine
 - Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
