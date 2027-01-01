@@ -188,9 +188,13 @@ impl Host for GitHub {
                 seen = if complete { checks.len() } else { 0 };
                 continue;
             }
-            let good = |check: &&Value| matches!(check["conclusion"].as_str(), Some("success" | "neutral" | "skipped"));
-            let failed = checks.iter().filter(|check| !good(check));
-            let output = failed.map(|check| self.log_of(check)).collect::<Result<String>>()?;
+            let ended =
+                |check: &Value, ways: &[&str]| check["conclusion"].as_str().is_some_and(|end| ways.contains(&end));
+            let failed = checks.iter().filter(|check| !ended(check, &["success", "neutral", "skipped"]));
+            let mut output = failed.map(|check| self.log_of(check)).collect::<Result<String>>()?;
+            if output.is_empty() && !checks.iter().any(|check| ended(check, &["success"])) {
+                output = "No check succeeded: all were skipped or ended as neutral, so nothing was tested.".into();
+            }
             return Ok(Tests { passed: output.is_empty(), output });
         }
     }

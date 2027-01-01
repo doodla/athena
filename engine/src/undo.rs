@@ -1,9 +1,9 @@
 //! Taking a landed change back out: a plain revert made by the engine, or a job for the worker when that is not enough.
 
-use crate::Bug;
 use crate::engine::Engine;
 use crate::git::Merge;
 use crate::job::{self, Ask, From, Job, Stage, State};
+use crate::{Bug, prompts};
 use anyhow::{Result, bail};
 use serde_json::json;
 
@@ -99,11 +99,18 @@ impl Engine {
             None => {
                 let original = job.ask(&self.home)?;
                 let words = format!(
-                    "Take the change of job {} back out (commit {landed}), and keep what landed after it working. It was made for \
-                     this request: {}",
-                    job.id, original.words
+                    "Take the change of job {} back out (commit {landed}), and keep what landed after it working.",
+                    job.id
                 );
-                let mut ask = Ask::new(&words, From::User, &format!("A plain revert was not enough. {why}"));
+                // Only the user can have anything but a repair undone.
+                let from = if original.from == From::Repair { From::FollowUp } else { From::User };
+                let context = format!(
+                    "The change was made for this request, which {} wrote:\n\n{}\n\nA plain revert was not enough:\n\n{}",
+                    if original.from == From::User && original.undoes.is_none() { "the user" } else { "an agent" },
+                    prompts::quote(&original.words),
+                    prompts::quote(why)
+                );
+                let mut ask = Ask::new(&words, from, &context);
                 ask.origin = Some(job.id.clone());
                 ask.undoes = Some(job.id.clone());
                 job::create(&self.home, ask, |new| new.ahead = true)?

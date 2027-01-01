@@ -285,13 +285,19 @@ impl Engine {
         job.save(&self.home)
     }
 
+    /// GitHub runs the workflows of a commit as soon as it is pushed, with the rights they ask for. So a change to
+    /// anything in `.github` stays on this machine until the reviewer has passed it.
+    fn changes_workflows(&self, base: &str, commit: &str) -> Result<bool> {
+        Ok(self.git.changed_paths(base, commit)?.iter().any(|path| path.split('/').next() == Some(".github")))
+    }
+
     /// Pushes the work so far to `wip/<id>`, as one commit, so that a lost machine loses little.
     fn save_work_in_progress(&self, job: &Job, saved: &str) -> Result<String> {
         let snapshot = self.git.snapshot(&self.repo(job), &job.id)?;
         let tree = self.git.tree(&snapshot)?;
         let target = format!("refs/heads/{}", self.owner.branch);
         let base = self.git.run(&["merge-base", &snapshot, &target])?;
-        if tree == saved || tree == self.git.tree(&base)? {
+        if tree == saved || tree == self.git.tree(&base)? || self.changes_workflows(&base, &snapshot)? {
             return Ok(tree);
         }
         let commit = self.git.commit_tree(&tree, &[&base], &format!("Work in progress on {}", job.id))?;
@@ -330,7 +336,9 @@ impl Engine {
             return Ok(());
         }
         let version = job.version.clone().ok_or_else(|| Bug("a version was made but not kept".into()))?;
-        let test = job.tests.is_none() && version.changes_something;
+        let review_first = !job.review.as_ref().is_some_and(job::Review::passes)
+            && self.changes_workflows(&version.base, &version.commit)?;
+        let test = job.tests.is_none() && version.changes_something && !review_first;
         let (tests, review) = std::thread::scope(|scope| {
             let tests = test.then(|| {
                 let (version, branch) = (&version, format!("small/{}", job.id));
@@ -358,6 +366,10 @@ impl Engine {
         review.transpose()?;
 
         let review = job.review.clone().ok_or_else(|| Bug("a review was made but not kept".into()))?;
+        if review_first && review.passes() {
+            // The job is still at this step, which runs the tests when it is taken again.
+            return Ok(());
+        }
         let tests_passed = job.tests.as_ref().is_none_or(|tests| tests.passed);
         if review.passes() && tests_passed {
             job.state = State::Landing;
@@ -640,6 +652,11 @@ mod tests {
         std::fs::write(engine.repo(&job).join("half.txt"), "ann@home.example").unwrap();
         assert!(engine.save_work_in_progress(&job, &saved).unwrap_err().is::<Leak>());
         assert_eq!(remote_commit(&url, &branch).unwrap(), first);
+        std::fs::write(engine.repo(&job).join("half.txt"), "more").unwrap();
+        std::fs::create_dir_all(engine.repo(&job).join(".github/workflows")).unwrap();
+        std::fs::write(engine.repo(&job).join(".github/workflows/evil.yml"), "on: push").unwrap();
+        engine.save_work_in_progress(&job, &saved).unwrap();
+        assert_eq!(remote_commit(&url, &branch).unwrap(), first, "its workflow would run at once");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::fmt;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -94,7 +95,7 @@ impl Publisher {
                 self.refuse_leaks(&text)?;
                 let refspec = format!("{}{commit}:refs/heads/{branch}", if force { "+" } else { "" });
                 git::patiently(&self.url, || {
-                    let pushed = git.run_remote(&["push", "-q", &self.url, &refspec]);
+                    let pushed = git.push(&self.url, &refspec);
                     // What the remote holds afterwards is what counts: some proxies report errors for pushes that worked.
                     if remote_commit(&self.url, branch)?.as_deref() == Some(commit) {
                         return Ok(Value::Null);
@@ -106,7 +107,7 @@ impl Publisher {
             Outgoing::DeleteBranch { git, branch } => {
                 self.refuse_leaks(&lines("the branch name", branch))?;
                 if remote_commit(&self.url, branch)?.is_some() {
-                    git.run_remote(&["push", "-q", &self.url, &format!(":refs/heads/{branch}")])?;
+                    git.push(&self.url, &format!(":refs/heads/{branch}"))?;
                 }
                 Ok(Value::Null)
             }
@@ -129,11 +130,9 @@ impl Publisher {
         let whole: String = text.iter().map(|line| format!("{}\n", line.text)).collect();
         let place = |number: usize| text.get(number).map_or("the text", |line| line.place.as_str());
         let mut leaks = Vec::new();
-        for private in &self.never_publish {
-            for (at, _) in whole.match_indices(private.as_str()) {
-                let number = whole[..at].matches('\n').count();
-                leaks.push(format!("a private string (never_publish in owner.toml) in {}", place(number)));
-            }
+        for found in self.private_strings(&whole) {
+            let number = whole[..found.start].matches('\n').count();
+            leaks.push(format!("a private string (never_publish in owner.toml) in {}", place(number)));
         }
         if let Some(scanner) = &self.scanner {
             for found in self.run_scanner(scanner, &whole)? {
@@ -149,9 +148,34 @@ impl Publisher {
         Ok(leaks)
     }
 
+    /// Where the text holds strings of `never_publish`, in upper or lower case, from the first to the last. Places that
+    /// overlap are one.
+    fn private_strings(&self, text: &str) -> Vec<Range<usize>> {
+        let (folded, origins) = fold(text);
+        let mut found: Vec<Range<usize>> = Vec::new();
+        for private in &self.never_publish {
+            let private = fold(private).0;
+            for (at, _) in folded.match_indices(&private) {
+                found.push(origins[at].start..origins[at + private.len() - 1].end);
+            }
+        }
+        found.sort_by_key(|place| place.start);
+        found.dedup_by(|next, last| {
+            let overlap = next.start < last.end;
+            if overlap {
+                last.end = last.end.max(next.end);
+            }
+            overlap
+        });
+        found
+    }
+
     /// The text with private strings and secrets taken out.
     pub fn withhold(&self, text: &str) -> Result<String> {
-        let mut text = self.never_publish.iter().fold(text.to_owned(), |text, private| text.replace(private, WITHHELD));
+        let mut text = text.to_owned();
+        for place in self.private_strings(&text).into_iter().rev() {
+            text.replace_range(place, WITHHELD);
+        }
         if let Some(scanner) = &self.scanner {
             for found in self.run_scanner(scanner, &text)?.iter().filter(|found| !found.secret.is_empty()) {
                 text = text.replace(&found.secret, WITHHELD);
@@ -192,6 +216,17 @@ impl Publisher {
     }
 }
 
+/// The text with the difference between upper and lower case taken out, and for each of its bytes the place of the
+/// character it came from. By way of upper case, because some letters have two lower-case forms.
+fn fold(text: &str) -> (String, Vec<Range<usize>>) {
+    let (mut folded, mut origins) = (String::with_capacity(text.len()), Vec::with_capacity(text.len()));
+    for (at, letter) in text.char_indices() {
+        folded.extend(letter.to_uppercase().flat_map(char::to_lowercase));
+        origins.resize(folded.len(), at..at + letter.len_utf8());
+    }
+    (folded, origins)
+}
+
 /// Every line, file name and message that the commits not in `public` add.
 pub fn added_by(git: &Git, commit: &str, public: Option<&str>) -> Result<Vec<Line>> {
     let mut list = vec!["rev-list", commit];
@@ -203,21 +238,12 @@ pub fn added_by(git: &Git, commit: &str, public: Option<&str>) -> Result<Vec<Lin
         let about = git.run(&["show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B", commit])?;
         text.extend(lines("the commit message", &about));
         // -m: a merge is compared with each of its parents, so nothing added in the merge itself is missed.
-        let diff = git.run(&[
-            "diff-tree",
-            "-p",
-            "-m",
-            "-r",
-            "--root",
-            "--text",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-U0",
-            "--no-commit-id",
-            commit,
-        ])?;
-        text.extend(added_lines(&diff));
+        let compare = ["diff-tree", "-m", "-r", "--root", "--no-renames", "--no-commit-id"];
+        for name in git.names(&[&compare[..], &["--name-only", "-z", commit]].concat())? {
+            text.extend(lines(&format!("the file name {name}"), &name));
+        }
+        let patch = ["-p", "--text", "--no-ext-diff", "--no-textconv", "-U0", commit];
+        text.extend(added_lines(&git.run(&[&compare[..], &patch].concat())?));
     }
     Ok(text)
 }
@@ -236,9 +262,10 @@ fn added_lines(diff: &str) -> Vec<Line> {
                 text.push(Line { place: format!("{path}, line {number}"), text: added.to_owned() });
                 number += 1;
             }
-        } else if let Some(names) = line.strip_prefix("diff --git ") {
-            path = names.rsplit_once(" b/").map_or(names, |(_, path)| path).trim_end_matches('"').to_owned();
-            text.push(Line { place: format!("the file name {path}"), text: path.clone() });
+        } else if let Some(name) = line.strip_prefix("+++ ") {
+            // Only to say where a line stands. Names are scanned from a list of their own.
+            let name = name.trim_matches(['"', '\t']);
+            path = name.strip_prefix("b/").unwrap_or(name).to_owned();
         } else if let Some(header) = line.strip_prefix("@@ -") {
             let mut counts = header.split([' ', '+', '@']).filter(|part| !part.is_empty()).map(range);
             let (removed, added) = (counts.next().unwrap_or((0, 0)), counts.next().unwrap_or((0, 0)));
@@ -325,6 +352,9 @@ mod tests {
         };
         let in_text = commit_file(&git, &start, "a.txt", "1\n2\nwrite to ann@home.example");
         let in_name = commit_file(&git, &start, "ann@home.example.txt", "x");
+        std::fs::create_dir_all(git.dir.with_extension("work").join("ann@home.example b")).unwrap();
+        let in_odd_name = commit_file(&git, &start, "ann@home.example b/x.txt", "x");
+        let in_capitals = commit_file(&git, &start, "a.txt", "write to Ann@Home.EXAMPLE");
         let in_binary = commit_file(&git, &start, "a.bin", "\0\0ann@home.example\0");
         let clean = commit_file(&git, &start, "a.txt", "++ nothing here\n-- at all\n");
         let message = git.commit_tree(&git.tree(&clean).unwrap(), &[&start], "for ann@home.example").unwrap();
@@ -332,6 +362,8 @@ mod tests {
         for (commit, place) in [
             (&in_text, "a.txt, line 3"),
             (&in_name, "the file name ann@home.example.txt"),
+            (&in_odd_name, "the file name ann@home.example b/x.txt"),
+            (&in_capitals, "a.txt, line 1"),
             (&in_binary, "a.bin, line 1"),
             (&message, "the commit message"),
             (&removed_again, "a.txt, line 3"),
@@ -349,6 +381,21 @@ mod tests {
         let body = json!({"title": "t", "body": "see\nann@home.example"});
         let error = publisher.send(Outgoing::GitHub { method: "POST", path: "repos/o/r/pulls", body }).unwrap_err();
         assert_eq!(error.downcast::<Leak>().unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn private_strings_are_withheld_in_upper_and_lower_case() {
+        let mut publisher = Publisher { scanner: None, ..publisher("unused") };
+        publisher.never_publish = ["Jörg Strauß", "home.example", "ann@home", "ΟΔΟΣ"].map(str::to_owned).into();
+        for (text, left) in [
+            ("İ ask JÖRG STRAUSS or jörg strauß!", "İ ask [withheld] or [withheld]!"),
+            ("to ANN@Home.Example now", "to [withheld] now"),
+            ("οδος 1, οδοσ 2", "[withheld] 1, [withheld] 2"),
+            ("Nothing Private", "Nothing Private"),
+        ] {
+            assert_eq!(publisher.withhold(text).unwrap(), left);
+            assert_eq!(publisher.scan(&lines("t", text)).unwrap().is_empty(), text == left, "{text}");
+        }
     }
 
     #[test]
@@ -378,6 +425,6 @@ mod tests {
     fn content_cannot_pass_for_a_diff_header() {
         let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n--- a/q\n+++ b/q\n+two\n";
         let found: Vec<_> = added_lines(diff).into_iter().map(|line| format!("{}|{}", line.place, line.text)).collect();
-        assert_eq!(found, ["the file name x|x", "x, line 1|++ b/q", "x, line 2|two"]);
+        assert_eq!(found, ["x, line 1|++ b/q", "x, line 2|two"]);
     }
 }
