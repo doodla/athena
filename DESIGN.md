@@ -102,7 +102,9 @@ its job id; `job.json` counts the attempts.
 
 Every step is written to disk before it starts, so a run that dies continues from that step next time. An interrupted agent
 call is resumed by its session id with "You were interrupted. Carry on."; if that session cannot be resumed it is started again.
-Work already committed is never thrown away: the next attempt finds it on a branch of its clone. What the engine starts dies with it.
+Work already committed is never thrown away: the next attempt finds it on a branch of its clone, also when the rest of the clone
+cannot be read. What the engine starts dies with it. Lock files that a killed git left in `mirror.git` or `notebook/` are deleted when a run
+starts: it holds home's lock, so nobody else can be using them.
 
 **Outages.** When GitHub or the model service cannot be reached, the job stays at its step, nothing counts as failed, and the same step is
 tried again after 5 seconds, then after twice as long each time, up to half an hour, for as long as it takes. Each wait is an event
@@ -126,7 +128,7 @@ the notebook text, the list of sources, and for a repair the failing case. The w
  "lesson": "one thing a later worker would want to know, or empty"}
 ```
 
-The engine takes over what was committed and what was not. `question` → `needs_you`. `stuck` → a failure. `done` with no change at all
+The engine takes over what was committed and what was not, except for untracked directories that are git repositories of their own. `question` → `needs_you`. `stuck` → a failure. `done` with no change at all
 ends as `dropped` if the reviewer agrees that nothing needed to change, and goes back like any failed review if not. While the worker runs, its commits are pushed every few minutes to
 `wip/<id>` (after the scan), so a lost machine loses little. Work that changes anything in `.github/` is not.
 
@@ -241,7 +243,9 @@ Prompts are compiled into the engine, so a version is one file.
 The engine also sets `SMALL_ROLE` to `worker`, `intent`, `reviewer`, `investigator` or `notebook`, for scripted agents in tests.
 The last line of the stream with `"type":"result"` holds `structured_output`, `total_cost_usd`, `session_id` and `subtype`. On a resumed session `total_cost_usd` includes the earlier calls that ended; the recorded cost is this call's alone. `--max-budget-usd` counts only this call.
 
-An agent with no output for 60 minutes is stopped and resumed once. There is no other time limit.
+An agent with no output for 60 minutes is stopped and resumed once. A git command of the engine's own that talks to no
+remote is stopped after 10 minutes, and that is an ordinary failure: something left in a clone, such as a named pipe, could keep it waiting for
+ever. There is no other time limit.
 
 ## What is deliberately not here
 

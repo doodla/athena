@@ -5,7 +5,7 @@
 
 use crate::agent::{self, Call, Role};
 use crate::config::{HostKind, Owner, Settings};
-use crate::git::{Git, Merge};
+use crate::git::{Git, Merge, remove_locks};
 use crate::home::{Home, remove_dir};
 use crate::host::{GitHub, Host, Landing, Local, Place};
 use crate::job::{self, Ask, Failure, From, Job, Stage, State, Version, WorkReply, WorkStatus, event};
@@ -41,12 +41,16 @@ pub enum Ran {
 }
 
 impl Engine {
+    /// The caller holds the lock of `home`, so nobody else is using the repositories in it.
     pub fn open(home: Home) -> Result<Engine> {
         let owner = Owner::load(&home)?;
         let host: Box<dyn Host> = match owner.host {
             HostKind::Github => Box::new(GitHub::new(&owner.repo)?),
             HostKind::Local => Box::new(Local { checks: owner.local_check.clone() }),
         };
+        for repository in [home.mirror(), home.notebook().join(".git")] {
+            remove_locks(&repository)?;
+        }
         let git = Git::mirror(home.mirror())?;
         let publisher = Publisher::new(&home, &owner)?;
         Ok(Engine { home, owner, git, publisher, host, new_engine: AtomicBool::new(false) })
@@ -190,6 +194,9 @@ impl Engine {
 
     /// Ends this attempt. The investigator looks at it next, except that a repair is investigated only once.
     pub fn fail(&self, job: &mut Job, what: &str) -> Result<()> {
+        if job.stage == Stage::Work {
+            self.keep_work(job);
+        }
         let stage = serde_json::to_value(job.stage)?.as_str().unwrap_or_default().to_owned();
         self.event(job, "failed", json!({"step": stage, "what": what}))?;
         job.failures += 1;
@@ -198,6 +205,16 @@ impl Engine {
         job.finding = None;
         job.stage = if job.is_repair(&self.home)? && job.failures > 1 { Stage::Act } else { Stage::Investigate };
         job.save(&self.home)
+    }
+
+    /// What the worker had done when it failed: everything if possible, or else what it committed, or else what was seen
+    /// last, which may be from before this step.
+    fn keep_work(&self, job: &mut Job) {
+        let repo = self.repo(job);
+        let kept = self.git.snapshot(&repo, &job.id).or_else(|_| self.git.take_over_head(&repo));
+        if let Ok(commit) = kept.or_else(|_| self.git.commit(&format!("refs/small/{}", job.id))) {
+            job.snapshot = Some(commit);
+        }
     }
 
     fn repo(&self, job: &Job) -> PathBuf {
@@ -211,8 +228,8 @@ impl Engine {
     fn clone_repo(&self, job: &mut Job) -> Result<()> {
         let start = job.start.clone().ok_or_else(|| Bug("a job was started without a commit to start from".into()))?;
         // Work from an attempt that failed stays within reach of the next.
-        if let Some(snapshot) = job.snapshot.take() {
-            self.git.run(&["update-ref", &format!("refs/small/{}-attempt-{}", job.id, job.attempt - 1), &snapshot])?;
+        if let Some(snapshot) = &job.snapshot {
+            self.git.run(&["update-ref", &format!("refs/small/{}-attempt-{}", job.id, job.attempt - 1), snapshot])?;
         }
         let mut others = vec![(self.origin(), start.as_str())];
         let kept: Vec<(String, String)> = (1..job.attempt)
@@ -223,7 +240,9 @@ impl Engine {
             .collect();
         others.extend(kept.iter().map(|(name, commit)| (name.clone(), commit.as_str())));
         self.git.clone_for_agent(&self.repo(job), &format!("small/{}", job.id), &start, &others)?;
-        (job.session, job.message, job.reply) = (None, None, None);
+        // What was seen of the attempt before does not count as seen of this one.
+        self.git.run(&["update-ref", &format!("refs/small/{}", job.id), &start])?;
+        (job.snapshot, job.session, job.message, job.reply) = (None, None, None, None);
         job.asked_to_remove_secret = false;
         job.stage = Stage::Work;
         job.save(&self.home)
@@ -657,6 +676,51 @@ mod tests {
         std::fs::write(engine.repo(&job).join(".github/workflows/evil.yml"), "on: push").unwrap();
         engine.save_work_in_progress(&job, &saved).unwrap();
         assert_eq!(remote_commit(&url, &branch).unwrap(), first, "its workflow would run at once");
+    }
+
+    /// Whatever the worker leaves in its clone, the attempt fails in the ordinary way, and the next one finds what was
+    /// committed.
+    #[test]
+    fn committed_work_reaches_the_next_attempt_whatever_became_of_the_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testing::temp("kept");
+        let agent = dir.join("program");
+        let reply = |reply: Value| json!({"type": "result", "session_id": "s", "structured_output": reply}).to_string();
+        let finding = json!({"what": "w", "cause": "c", "reproduced": "yes", "how": "h", "answer": "retry"});
+        let (worked, looked) = (reply(json!({"status": "done", "title": "t"})), reply(finding));
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\nif [ $SMALL_ROLE = investigator ]; then echo '{looked}'; exit; fi\n\
+             . {}/spoil\necho '{worked}'\n",
+            dir.display()
+        );
+        std::fs::write(&agent, script).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::selftest::prepare(&dir, &agent, "{}", "true").unwrap();
+        let mut engine = Engine::open(Home(dir.join("home"))).unwrap();
+        engine.git.limit = std::time::Duration::from_secs(1);
+
+        let commit = "echo mine > mine.txt; git add mine.txt; git commit -qm Mine";
+        // The last one makes the clone unreadable as a whole, after the engine has looked at it once.
+        for (spoil, seen) in [("mkfifo .gitignore", false), ("rm -r .git", true)] {
+            let id = job::create(&engine.home, Ask::new(spoil, From::User, ""), |_| ()).unwrap();
+            let mut job = Job::load(&engine.home, &id).unwrap();
+            engine.begin(&mut job).unwrap();
+            engine.clone_repo(&mut job).unwrap();
+            if seen {
+                let mut sh = std::process::Command::new("sh");
+                assert!(sh.args(["-c", commit]).current_dir(engine.repo(&job)).status().unwrap().success());
+                engine.save_work_in_progress(&job, "").unwrap();
+                std::fs::write(dir.join("spoil"), spoil).unwrap();
+            } else {
+                std::fs::write(dir.join("spoil"), format!("{commit}\n{spoil}")).unwrap();
+            }
+            engine.advance(&mut job).unwrap();
+            assert_eq!((job.state, job.failures), (State::Queued, 1), "{spoil}");
+            engine.begin(&mut job).unwrap();
+            engine.clone_repo(&mut job).unwrap();
+            let clone = crate::git::Git::at(engine.repo(&job).join(".git"));
+            assert_eq!(clone.file("attempt-1", "mine.txt").unwrap().as_deref(), Some("mine"), "{spoil}");
+        }
     }
 
     #[test]

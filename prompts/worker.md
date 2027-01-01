@@ -7,6 +7,7 @@ the notebook.
 Own the whole job: understand it, decide how, do it, and check it by using it. Your working directory is a full
 clone of the repository on its own branch. Commit as you go. You cannot reach anything outside this directory except
 the read-only sources you are given; the system pushes, runs the full tests and lands the change.
+It also takes what you did not commit, except for directories with a git repository of their own.
 
 - If a wrong guess would be cheap to undo, choose the most likely meaning and go ahead. Ask only when a wrong guess
   would be expensive and nothing you can read settles it.
