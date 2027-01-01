@@ -20,6 +20,10 @@
 - The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Put long scripts in the repository's git-ignored `target/` directory with the Write tool.
 - `/tmp` is private to each command, so a file left there is gone for the next one.
 
+## Tools and scripts in the worker's sandbox
+- The npm registry is denied, so tasks-axi cannot be installed there.
+- Firstmate's scripts need the lab's `ps` stand-in on PATH. Without it, the pull-request cases in the M3 study's `runs/scripts.sh` give empty results and `return-2` fails.
+
 ## Leftover git lock files
 - An agent in the sandbox cannot see whether other processes still run, so it will not delete a leftover git lock file unless it is told that nothing is running.
 
