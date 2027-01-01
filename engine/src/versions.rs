@@ -1,8 +1,9 @@
 //! Versions of the engine itself. `versions/current` is the one the launcher starts, `versions/good` the last one that
 //! landed a real job.
 
-use crate::engine::Engine;
-use crate::home::{Home, read_lines, tail};
+use crate::Bug;
+use crate::engine::{ATTEMPTS, Engine};
+use crate::home::{Home, append_line, read_lines, tail};
 use crate::job::{Job, Stage};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -41,6 +42,33 @@ fn point(home: &Home, name: &str, version: &str) -> Result<()> {
 /// The running version has landed a real job, so it is one to go back to.
 pub fn mark_good(home: &Home) -> Result<()> {
     running(home).map_or(Ok(()), |version| point(home, "good", &version))
+}
+
+/// Counts a failed attempt against the running version as long as it has landed nothing. After `ATTEMPTS` of them it
+/// counts as broken, which makes the launcher go back to the last good version.
+pub fn in_doubt(home: &Home, job: &str, what: &str) -> Result<Option<Bug>> {
+    let (Some(version), Ok(good)) = (running(home), home.versions().join("good").canonicalize()) else {
+        return Ok(None);
+    };
+    if good.ends_with(&version) {
+        return Ok(None);
+    }
+    let failed = home.versions().join(version).join("failed.jsonl");
+    append_line(&failed, &json!({"at": jiff::Timestamp::now(), "job": job, "what": what}))?;
+    let failed = read_lines(&failed)?;
+    if failed.len() < ATTEMPTS as usize {
+        return Ok(None);
+    }
+    // One line each: the launcher passes only the last lines on to the investigation.
+    let list = failed.iter().map(|line| {
+        let what: String = line["what"].as_str().unwrap_or_default().replace('\n', " ").chars().take(1000).collect();
+        format!("\n- {}: {what}", line["job"].as_str().unwrap_or_default())
+    });
+    Ok(Some(Bug(format!(
+        "it has landed nothing yet, and {} attempts failed:{}",
+        failed.len(),
+        list.collect::<String>()
+    ))))
 }
 
 /// Builds and installs the engine again when a job that is over changed it.

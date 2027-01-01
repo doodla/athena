@@ -47,7 +47,7 @@ small selftest            one whole loop (ask, land, undo) with a built-in scrip
 ```
 
 Exit codes: 0 fine, also when the daily limit ended a run or an undo went to a worker; 1 the command could not do what was asked
-(say why on stderr), such as `run` or `undo` while a run is going; 70 the engine itself broke (a bug, not a failed job); 75 a new
+(say why on stderr), such as `run` or `undo` while a run is going; 70 the engine itself broke (a bug, or three failed attempts before it landed anything; not a failed job); 75 a new
 engine was installed and the run is not over: start again with the same arguments. `--json` on `status`, `show` and `report` prints the same facts as JSON.
 
 ## Files in home
@@ -63,7 +63,7 @@ jobs/<id>/calls/NN-<role>.json    {"role","model","effort","session","started","
 jobs/<id>/repo/            the worker's clone           jobs/<id>/review/  the reviewer's clone
 failures.jsonl             one line per failure ("job" is null for a broken engine): {"id","job","at","stage","what","cause","answer","expect","case","repair_job"?}
 sources/<name>/            read-only source trees
-versions/<sha>/small-engine    versions/current, versions/good (symlinks)    versions/broken.jsonl
+versions/<sha>/small-engine    versions/<sha>/failed.jsonl (attempts that failed before it was good)    versions/current, versions/good (symlinks)    versions/broken.jsonl
 notebook/                  clone of the notebook branch
 instructions/, gitleaks.toml   what the engine hands to the agent program and to the scanner; written anew each time
 lock                       held while a run is in progress; a lock left by a dead process is taken over
@@ -97,7 +97,7 @@ A source is fetched outside the sandbox. So git reaches every remote only by fil
 
 `queued → working → checking → landing → landed`, and from there `undone`.
 Other ends: `failed` (waits for the investigator, then for its answer), `needs_you` (the worker asked a question, or three
-attempts at the same ask failed), `dropped` (nothing needed to change, and the reviewer agrees). An ask that is tried again keeps
+attempts at the same ask failed, or it is too many steps from a request), `dropped` (nothing needed to change, and the reviewer agrees). An ask that is tried again keeps
 its job id; `job.json` counts the attempts.
 
 Every step is written to disk before it starts, so a run that dies continues from that step next time. An interrupted agent
@@ -105,6 +105,10 @@ call is resumed by its session id with "You were interrupted. Carry on."; if tha
 Work already committed is never thrown away: the next attempt finds it on a branch of its clone, also when the rest of the clone
 cannot be read. What the engine starts dies with it. Lock files that a killed git left in `mirror.git` or `notebook/` are deleted when a run
 starts: it holds home's lock, so nobody else can be using them.
+
+**An end.** Work the system makes for itself ends after three steps from one request. Every `repair` and every `follow-up` is a step from the
+job in its `origin`; a job for a broken engine, whose origin is the job that made that version, is not a step itself. A fourth step is written
+down but not started: it is `needs_you`, and `small retry` starts it. Taking out what was asked to be undone is never held back.
 
 **Outages.** When GitHub or the model service cannot be reached, the job stays at its step, nothing counts as failed, and the same step is
 tried again after 5 seconds, then after twice as long each time, up to half an hour, for as long as it takes. Each wait is an event
@@ -233,6 +237,9 @@ With no `versions/` yet, the launcher installs the `small-engine` beside itself 
 A version becomes `good` when it has landed a real job. If `current` exits 70, panics or is killed by a signal it gave itself, and `good` is a different version, the
 launcher writes a line to `versions/broken.jsonl`, points `current` back at `good`, and starts that. The good engine, on its next run, turns the line into a failure for
 the investigator. So a broken engine is repaired by one that works.
+
+An engine can also be broken without crashing, so that every job fails. So a version that is not `good` yet and sees its third failed attempt,
+of any jobs together, exits 70 too. That last attempt is not counted against its ask, which runs again under the good engine.
 
 Prompts are compiled into the engine, so a version is one file.
 

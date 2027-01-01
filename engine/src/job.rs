@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
 
+/// So many steps the system goes on by itself from one request. Work it makes beyond that waits for a person.
+const STEPS: usize = 3;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum From {
@@ -57,6 +60,23 @@ impl Ask {
             origin: None,
             undoes: None,
         }
+    }
+
+    /// Work the system made for itself. Looking into a broken engine, and taking out what was asked to be undone,
+    /// only finish what is there.
+    fn is_own_work(&self) -> bool {
+        matches!(self.from, From::Repair | From::FollowUp) && self.undoes.is_none()
+    }
+
+    /// How many pieces of work the system has made for itself, one out of the other, from a request up to this ask.
+    fn steps(&self, home: &Home) -> Result<usize> {
+        let mut steps = usize::from(self.is_own_work());
+        let mut ask = self.clone();
+        while let Some(origin) = ask.origin.filter(|_| ask.from != From::User) {
+            ask = read_json(&home.job(&origin).join("ask.json"))?;
+            steps += usize::from(ask.is_own_work());
+        }
+        Ok(steps)
     }
 }
 
@@ -356,17 +376,28 @@ impl Job {
     }
 }
 
-/// Puts an ask in the queue. The job appears as a whole or not at all.
+/// Puts an ask in the queue, or before the user when it is too many steps from a request: work the system makes for
+/// itself has to end. The job appears as a whole or not at all.
 pub fn create(home: &Home, mut ask: Ask, prepare: impl FnOnce(&mut Job)) -> Result<String> {
     let id = new_id(ask.at)?;
     ask.id = id.clone();
     let mut job = Job::new(&id);
     prepare(&mut job);
+    let too_far = ask.is_own_work() && ask.steps(home)? > STEPS;
+    if too_far {
+        job.state = State::NeedsYou;
+        job.note = format!(
+            "Not started by itself: {STEPS} steps in a row came before it.\n`small retry {id}` starts it; to leave it, do nothing."
+        );
+    }
     let hidden = home.jobs().join(format!(".{id}"));
     write_json(&hidden.join("ask.json"), &ask)?;
     write_json(&hidden.join("job.json"), &job)?;
     std::fs::rename(&hidden, home.job(&id))?;
     event(home, &id, "asked", json!({"from": ask.from, "words": ask.words}))?;
+    if too_far {
+        event(home, &id, "needs_you", json!({"why": job.note}))?;
+    }
     Ok(id)
 }
 
@@ -429,6 +460,30 @@ mod tests {
         let ask: Value = read_json(&home.job(&first).join("ask.json")).unwrap();
         assert_eq!((ask["id"].as_str(), ask["from"].as_str()), (Some(first.as_str()), Some("user")));
         assert!(Job::load(&home, "../jobs").is_err());
+    }
+
+    #[test]
+    fn work_the_system_makes_for_itself_waits_after_three_steps() {
+        let home = Home(crate::testing::temp("steps"));
+        let after = |origin: &str, from, undoes: bool| {
+            let mut ask = Ask::new("x", from, "");
+            ask.origin = Some(origin.to_owned());
+            ask.undoes = undoes.then(|| origin.to_owned());
+            let id = create(&home, ask, |_| ()).unwrap();
+            let state = Job::load(&home, &id).unwrap().state;
+            (id, state)
+        };
+        let mut last = create(&home, Ask::new("x", From::User, ""), |_| ()).unwrap();
+        for from in [From::Repair, From::Engine, From::FollowUp, From::Engine, From::Repair] {
+            let (id, state) = after(&last, from, false);
+            assert_eq!(state, State::Queued, "{from:?}");
+            last = id;
+        }
+        let (fourth, state) = after(&last, From::Repair, false);
+        assert_eq!(state, State::NeedsYou);
+        assert_eq!(after(&fourth, From::FollowUp, true).1, State::Queued, "what is to be taken out is taken out");
+        let (new_request, _) = after(&fourth, From::User, true);
+        assert_eq!(after(&new_request, From::FollowUp, false).1, State::Queued, "counted from the newest request");
     }
 
     #[test]

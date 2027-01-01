@@ -201,13 +201,17 @@ impl Engine {
     /// Hands a broken version of the engine to the investigator, as a job with nothing to do but be looked into.
     /// `name` tells one breakdown from another, so that each is reported once.
     pub fn report_engine_failure(&self, name: &str, version: &str, what: &str) -> Result<()> {
-        let known = job::all(&self.home)?.iter().any(|(ask, _)| ask.repairs.as_deref() == Some(name));
-        if known {
+        let jobs = job::all(&self.home)?;
+        if jobs.iter().any(|(ask, _)| ask.repairs.as_deref() == Some(name)) {
             return Ok(());
         }
+        let made = |commit: &Option<String>| commit.as_deref() == Some(version);
         let words = format!("Version {version} of the engine does not work. Find out why.");
         let mut ask = Ask::new(&words, From::Engine, "");
         ask.repairs = Some(name.to_owned());
+        // The job that made this version, so that repairs of it are counted from the same request.
+        ask.origin =
+            jobs.iter().find(|(_, job)| made(&job.commit) || made(&job.undo_commit)).map(|(_, job)| job.id.clone());
         let failure = job::Failure { stage: "engine".into(), what: what.to_owned(), at: ask.at };
         let start = self.git.commit(version).ok();
         job::create(&self.home, ask, |job| {
