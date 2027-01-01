@@ -43,5 +43,7 @@
 ## Flaky `interrupted::` tests
 - If an `interrupted::` test fails on a change that cannot affect it, run just that test in 6 to 8 parallel loops for about a minute. This has reproduced a failure that three full runs missed, and the job's story then showed the cause.
 
-## Observing real Claude Code in an outage
-- Run it with `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`. This works in the worker's sandbox and costs nothing.
+## Running real Claude Code in the worker's sandbox
+Both ways below cost nothing.
+- **Interactive, with firstmate's hooks:** run it against a local scripted model (see `lab/`). Unix sockets are blocked, so tmux cannot run. Running more than about six scenes at once gives false results on this machine.
+- **In an outage:** set `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`.
