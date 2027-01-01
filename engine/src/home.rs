@@ -168,6 +168,8 @@ pub fn tail(text: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_line_cut_short_by_a_crash_does_not_spoil_the_next() {
@@ -188,7 +190,12 @@ mod tests {
         assert!(held.is_some(), "a lock file left by a dead process is no obstacle");
         assert!(home.lock().unwrap().is_none());
         drop(held);
-        assert!(home.lock().unwrap().is_some());
+        // A process that another test is starting holds a copy of every open file until it runs its program.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while home.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the lock goes with its holder");
+            sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
