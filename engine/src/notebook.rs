@@ -5,15 +5,13 @@ use crate::agent::{self, Call, Role};
 use crate::engine::Engine;
 use crate::git::{Git, command, remote_commit};
 use crate::home::{append_line, read_lines, remove_dir};
-use crate::job::{self, Ask, Job, Stage};
+use crate::job::{self, Ask, Job, Stage, State};
 use crate::outage::Outage;
 use crate::publish::Outgoing;
 use crate::{Bug, Stop, prompts};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
-
-const WORDS: usize = 1200;
 
 impl Engine {
     /// The lessons as they are now, or nothing when there are none yet.
@@ -27,7 +25,8 @@ impl Engine {
     }
 
     pub fn write_notebook(&self, job: &mut Job) -> Result<()> {
-        if let Some(reply) = &job.reply {
+        // An undone job comes here a second time. Its lesson was taken in when it landed.
+        if let Some(reply) = job.reply.as_ref().filter(|_| job.state != State::Undone) {
             self.keep_lesson(job, &reply.lesson)?;
         }
         self.change_notebook("Record finished jobs", |dir| {
@@ -82,38 +81,23 @@ impl Engine {
         let current = self.notebook_text()?;
         let dir = self.home.job(&job.id).join("lesson");
         std::fs::create_dir_all(&dir)?;
-        let mut prompt = prompts::notebook(&current, lesson, WORDS);
-        for length in ["any", "shorter"] {
-            let call = Call {
-                job: &job.id,
-                role: Role::Notebook,
-                step: format!(
-                    "{}-{}-{length}",
-                    job.turn,
-                    serde_json::to_value(job.stage)?.as_str().unwrap_or_default()
-                ),
-                dir: &dir,
-                prompt: prompt.clone(),
-                resume: None,
-                schema: prompts::notebook_reply(),
-                readable: Vec::new(),
-            };
-            let (reply, _): (Value, String) = self.ask_agent(&settings, call, &mut || ())?;
-            let text = reply["notebook"].as_str().context("the reply holds no notebook")?.trim().to_owned();
-            let text = self.publisher.withhold(&text)?;
-            let count = text.split_whitespace().count();
-            if count == 0 {
-                bail!("the new notebook would be empty");
-            }
-            if count <= WORDS {
-                let write = |dir: &Path| Ok(std::fs::write(dir.join("NOTEBOOK.md"), format!("{text}\n"))?);
-                return self.change_notebook("Keep a lesson", write);
-            }
-            prompt = format!(
-                "{prompt}\n\nAn earlier answer had {count} words, which is too many. Keep only what matters most."
-            );
+        let call = Call {
+            job: &job.id,
+            role: Role::Notebook,
+            step: format!("{}-{}", job.turn, serde_json::to_value(job.stage)?.as_str().unwrap_or_default()),
+            dir: &dir,
+            prompt: prompts::notebook(&current, lesson),
+            resume: None,
+            schema: prompts::notebook_reply(),
+            readable: Vec::new(),
+        };
+        let (reply, _): (Value, String) = self.ask_agent(&settings, call, &mut || ())?;
+        let text = reply["notebook"].as_str().context("the reply holds no notebook")?.trim();
+        let text = self.publisher.withhold(text)?;
+        if text.is_empty() {
+            bail!("the new notebook would be empty");
         }
-        bail!("the new notebook was over {WORDS} words twice")
+        self.change_notebook("Keep a lesson", |dir| Ok(std::fs::write(dir.join("NOTEBOOK.md"), format!("{text}\n"))?))
     }
 
     /// Changes files of the notebook branch and pushes the result, starting over if somebody else was faster.

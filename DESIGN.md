@@ -164,8 +164,9 @@ If it applies cleanly but the branch moved, the tests run again on the combined 
 **Undo.** The change is taken out of the target branch as it is now, and lands in the same way, without a review. The tests run unless
 the result is exactly what was there before the change.
 
-**Notebook.** Its own branch, so it never touches the code. `NOTEBOOK.md` holds lessons in at most 1,200 words: when a job offers a lesson, one cheap call gets the
-current notebook and the lesson and returns the whole new notebook, `{"notebook": "..."}`, merging or replacing. `jobs.jsonl` gets one public line per outcome
+**Notebook.** Its own branch, so it never touches the code. `NOTEBOOK.md` holds lessons: when a job offers a lesson, one cheap call gets the
+current notebook and the lesson and returns the whole new notebook, `{"notebook": "..."}`, merging or replacing. The call is asked for under 1,200 words,
+and its answer is taken whatever its length. An undo leaves the lessons as they are. `jobs.jsonl` gets one public line per outcome
 `landed`, `dropped` or `undone`; an undo adds a line, and no line is ever changed:
 `{"id","from","words","understood","outcome","commit","cost_usd","minutes","rounds","at"}`. Both pass the scan. Context and transcripts never
 leave home.

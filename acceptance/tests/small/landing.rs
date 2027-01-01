@@ -185,26 +185,20 @@ fn a_lesson_updates_the_notebook_and_the_next_worker_reads_it() {
 }
 
 #[test]
-fn the_notebook_stays_under_its_limit() {
+fn the_first_notebook_is_taken_whatever_its_length() {
     let w = World::new();
+    let long = "- many words that go on and on\n".repeat(400);
     w.script([
         Turn::worker()
             .write("a.txt", "a")
             .set("lesson", "Be brief."),
-        Turn::notebook(&"- many words that go on and on\n".repeat(400)).forever(),
+        Turn::notebook(&long).forever(),
     ]);
     let id = w.ask("first");
     w.run();
     w.assert_landed(&id, 1);
-    let words = w
-        .public_file(NOTEBOOK, "NOTEBOOK.md")
-        .unwrap_or_default()
-        .split_whitespace()
-        .count();
-    assert!(
-        words <= 1200,
-        "NOTEBOOK.md holds at most 1,200 words, not {words}"
-    );
+    assert_eq!(w.calls("notebook").len(), 1, "no second call to shorten it");
+    assert_eq!(w.public_file(NOTEBOOK, "NOTEBOOK.md"), Some(long));
 }
 
 #[test]
