@@ -1,5 +1,8 @@
 # Lessons
 
+## Starting on a leftover request
+- A leftover request can already have been done by the job that wrote it down. Look at the latest commits on `small-core` before starting.
+
 ## Printing command output in the engine
 - Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
