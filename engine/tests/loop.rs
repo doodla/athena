@@ -411,8 +411,76 @@ fn a_secret_never_leaves() {
     assert_eq!(git(&world.dir.join("remote.git"), &["log", "--all", "--format=%s"]), "Start");
 }
 
+#[test]
+fn follow_ups_of_follow_ups_end_with_the_user() {
+    let mut more = worker("lines.txt", "");
+    more["sh"] = json!("date +%N >> lines.txt");
+    more["write"] = json!({});
+    more["reply"]["next"] = json!(["and one more thing"]);
+    let world = World::new("follow-ups", json!({"worker": [more]}));
+    world.ok(&["ask", "one thing"]);
+    world.ok(&["run"]);
+    world.ok(&["run"]);
+    assert_eq!(world.calls_of("worker").len(), 4, "the request and three steps from it");
+    let status: Value = serde_json::from_str(&world.ok(&["status", "--json"])).unwrap();
+    let open = status["open"].as_array().unwrap();
+    assert_eq!((open.len(), &open[0]["state"]), (1, &json!("needs_you")));
+    assert!(world.ok(&["status"]).contains("Not started by itself"));
+    world.ok(&["retry", open[0]["id"].as_str().unwrap()]);
+    world.ok(&["run"]);
+    assert_eq!(world.calls_of("worker").len(), 5, "the user can have it done, and it goes one step at a time");
+}
+
+#[test]
+fn repairs_of_an_engine_that_never_passes_its_selftest_end_with_the_user() {
+    let (world, _, output) = change_the_engine_and("hopeless-engine", "panic!(\"no good\")", |script| {
+        let again = json!({"sh": "date +'// %N' >> engine/src/main.rs", "reply": done("Repair the engine")});
+        script["worker"].as_array_mut().unwrap().push(again);
+        script["investigator"] = json!([finding("fix")]);
+    });
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut repairs = world.repairs();
+    repairs.sort_by_key(|ask| ask["at"].as_str().unwrap().to_owned());
+    let states: Vec<String> = repairs.iter().map(|ask| world.state(ask["id"].as_str().unwrap())).collect();
+    assert_eq!(states, ["landed", "landed", "landed", "needs_you"]);
+}
+
+/// A new version that has landed nothing yet, beside an older one that is good.
+#[test]
+fn an_engine_under_which_every_attempt_fails_gives_up_its_place() {
+    let script =
+        json!({"worker": [stuck(), stuck(), stuck(), worker("a.txt", "a")], "investigator": [finding("wait")]});
+    let world = World::new("in-doubt", script);
+    let versions = world.dir.join("home/versions");
+    for version in ["old", "new"] {
+        fs::create_dir_all(versions.join(version)).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_small-engine"), versions.join(version).join("small-engine")).unwrap();
+    }
+    symlink("old", versions.join("good")).unwrap();
+    let run = |version: &str| {
+        let mut command = Command::new(versions.join(version).join("small-engine"));
+        command.args(["run", "--once"]).env("SMALL_HOME", world.dir.join("home")).output().unwrap()
+    };
+    let id = world.ok(&["ask", "the ask"]);
+    // The count outlives the run.
+    assert_eq!(run("new").status.code(), Some(0));
+    assert_eq!(run("new").status.code(), Some(0));
+    let third = run("new");
+    let errors = String::from_utf8(third.stderr).unwrap();
+    assert_eq!(third.status.code(), Some(70), "{errors}");
+    assert_eq!(errors.matches(&format!("- {id}: the worker is stuck")).count(), 3, "{errors}");
+    let job = world.show(&id);
+    assert_eq!((&job["state"], &job["failures"]), (&json!("queued"), &json!(2)), "the ask keeps its last attempt");
+    assert_eq!(run("old").status.code(), Some(0));
+    assert_eq!(world.state(&id), "landed");
+}
+
 /// A change to the engine itself: here a tiny crate that passes for it, whose selftest ends as told.
 fn change_the_engine(name: &str, selftest: &str) -> (World, String, Output) {
+    change_the_engine_and(name, selftest, |_| ())
+}
+
+fn change_the_engine_and(name: &str, selftest: &str, more: impl FnOnce(&mut Value)) -> (World, String, Output) {
     let manifest = "[package]\nname = \"small-engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     let lock = "version = 4\n\n[[package]]\nname = \"small-engine\"\nversion = \"0.1.0\"\n";
     let work = json!({"reply": done("A new engine")});
@@ -425,6 +493,7 @@ fn change_the_engine(name: &str, selftest: &str) -> (World, String, Output) {
     ];
     let writes: Vec<String> = sources.iter().map(|(path, text)| format!("cat > {path} <<'EOF'\n{text}EOF\n")).collect();
     files["worker"][0]["sh"] = json!(format!("mkdir -p engine/src\n{}", writes.concat()));
+    more(&mut files);
     let world = World::new(name, files);
     let id = world.ok(&["ask", "a better engine"]);
     let output = world.engine(&["run"]);

@@ -84,6 +84,40 @@ fn an_engine_that_crashes_is_replaced() {
     the_good_engine_takes_over("kill -ABRT $$");
 }
 
+/// The new engine does not crash. It fails three attempts in the ordinary way before it has landed anything.
+#[test]
+fn an_engine_under_which_every_job_fails_is_replaced() {
+    let w = World::new();
+    w.install(
+        BROKEN,
+        &w.home("versions").join(FIRST_VERSION).join("small-engine"),
+    );
+    w.point("current", BROKEN);
+    w.script([
+        Turn::worker().when("the ask").stuck(),
+        Turn::worker().when("the ask").stuck(),
+        Turn::worker().when("the ask").stuck(),
+    ]);
+    let (id, other) = (w.ask("the ask"), w.ask("something unrelated"));
+    w.run();
+    assert_eq!(
+        w.version("current"),
+        FIRST_VERSION,
+        "the last good engine has taken over"
+    );
+    assert_eq!(broken_lines(&w), 1);
+    w.assert_landed(&id, 2);
+    w.assert_landed(&other, 2);
+    let calls = w.calls("investigator");
+    assert_eq!(calls.len(), 3, "two failed attempts, and the engine");
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.prompt.contains(BROKEN) && call.prompt.contains("3 attempts failed")),
+        "the good engine has the other one looked into, and says what was seen"
+    );
+}
+
 #[test]
 fn a_program_that_cannot_even_start_is_replaced() {
     let w = World::new();

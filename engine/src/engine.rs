@@ -193,12 +193,19 @@ impl Engine {
     }
 
     /// Ends this attempt. The investigator looks at it next, except that a repair is investigated only once.
+    /// When the engine itself is in doubt, it gives up its place, and the ask runs again under the last good one.
     pub fn fail(&self, job: &mut Job, what: &str) -> Result<()> {
         if job.stage == Stage::Work {
             self.keep_work(job);
         }
         let stage = serde_json::to_value(job.stage)?.as_str().unwrap_or_default().to_owned();
         self.event(job, "failed", json!({"step": stage, "what": what}))?;
+        if let Some(doubt) = versions::in_doubt(&self.home, &job.id, what)? {
+            job.state = State::Queued;
+            job.stage = Stage::Clone;
+            job.save(&self.home)?;
+            return Err(doubt.into());
+        }
         job.failures += 1;
         job.state = State::Failed;
         job.failure = Some(Failure { stage, what: what.to_owned(), at: Timestamp::now() });
