@@ -16,6 +16,9 @@
 ## Tests that kill a run
 - The scripted agent's own record (`wait_for_agent`) can appear before the engine has written the session to `calls/NN-<role>.json`. A test that kills the run and expects the session to be resumed must wait for the engine's record.
 
+## File locks in unit tests
+- A lock can stay held for a moment after it is dropped: a process another test is starting holds copies of all open files until it runs its program. A test that expects a lock to be free must retry for a while.
+
 ## Running tests in the worker's sandbox
 - No test needs to be skipped. `cargo test --workspace --locked` takes about a minute and a half once built.
 - `/proc` shows process numbers of an outer namespace, so tests must not pass numbers from `/proc` or `ps` to `kill`. Use `World::processes`, or the engine's id in the `lock` file.
