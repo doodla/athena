@@ -14,10 +14,7 @@ use std::{env, fs};
 pub const NAME: &str = "scripted-agent";
 
 pub fn called_as_agent() -> Option<PathBuf> {
-    env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .filter(|program| program.file_name().is_some_and(|name| name == NAME))
+    env::args_os().next().map(PathBuf::from).filter(|program| program.file_name().is_some_and(|name| name == NAME))
 }
 
 pub fn main(program: &Path) -> ExitCode {
@@ -35,45 +32,25 @@ fn play(dir: &Path) -> anyhow::Result<()> {
     let mut prompt = String::new();
     std::io::stdin().read_to_string(&mut prompt)?;
     let args: Vec<String> = env::args().skip(1).collect();
-    let seen = fs::read_dir(dir)?
-        .flatten()
-        .filter(|file| file.file_name().to_string_lossy().starts_with("call-"))
-        .count();
-    let before = (1..=seen)
-        .filter(|number| dir.join(format!("call-{number}-{role}")).exists())
-        .count();
-    fs::write(
-        dir.join(format!("call-{}-{role}", seen + 1)),
-        format!("{}\n\n{prompt}", args.join(" ")),
-    )?;
+    let seen =
+        fs::read_dir(dir)?.flatten().filter(|file| file.file_name().to_string_lossy().starts_with("call-")).count();
+    let before = (1..=seen).filter(|number| dir.join(format!("call-{number}-{role}")).exists()).count();
+    fs::write(dir.join(format!("call-{}-{role}", seen + 1)), format!("{}\n\n{prompt}", args.join(" ")))?;
 
     let script: Value = serde_json::from_str(&fs::read_to_string(dir.join("script.json"))?)?;
-    let entries = script[&role]
-        .as_array()
-        .filter(|entries| !entries.is_empty());
-    let entries =
-        entries.ok_or_else(|| anyhow::anyhow!("the script has nothing for the {role}"))?;
+    let entries = script[&role].as_array().filter(|entries| !entries.is_empty());
+    let entries = entries.ok_or_else(|| anyhow::anyhow!("the script has nothing for the {role}"))?;
     let entry = &entries[before.min(entries.len() - 1)];
 
-    let resumed = args
-        .iter()
-        .position(|arg| arg == "--resume")
-        .and_then(|at| args.get(at + 1))
-        .cloned();
+    let resumed = args.iter().position(|arg| arg == "--resume").and_then(|at| args.get(at + 1)).cloned();
     let session = resumed.unwrap_or_else(|| format!("session-{}", seen + 1));
-    println!(
-        "{}",
-        json!({"type": "system", "subtype": "init", "session_id": session})
-    );
+    println!("{}", json!({"type": "system", "subtype": "init", "session_id": session}));
     println!("{}", json!({"type": "assistant", "session_id": session}));
     for (path, text) in entry["write"].as_object().into_iter().flatten() {
         fs::write(path, text.as_str().unwrap_or_default())?;
     }
     if let Some(command) = entry["sh"].as_str() {
-        anyhow::ensure!(
-            Command::new("sh").args(["-c", command]).status()?.success(),
-            "{command} failed"
-        );
+        anyhow::ensure!(Command::new("sh").args(["-c", command]).status()?.success(), "{command} failed");
     }
     println!(
         "{}",

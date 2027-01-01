@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -16,10 +16,8 @@ impl Home {
     pub fn find() -> Result<Home> {
         let path = match std::env::var_os("SMALL_HOME") {
             Some(path) => PathBuf::from(path),
-            None => PathBuf::from(
-                std::env::var_os("HOME").context("neither SMALL_HOME nor HOME is set")?,
-            )
-            .join(".local/state/small"),
+            None => PathBuf::from(std::env::var_os("HOME").context("neither SMALL_HOME nor HOME is set")?)
+                .join(".local/state/small"),
         };
         fs::create_dir_all(&path).with_context(|| format!("cannot create {}", path.display()))?;
         // Real paths, because the sandbox compares paths after following symbolic links.
@@ -55,12 +53,7 @@ impl Home {
     /// by a dead process never has to be recognised.
     pub fn lock(&self) -> Result<Option<File>> {
         let path = self.0.join("lock");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
         match file.try_lock() {
             Ok(()) => {
                 file.set_len(0)?;
@@ -68,9 +61,7 @@ impl Home {
                 Ok(Some(file))
             }
             Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => {
-                Err(error).with_context(|| format!("cannot lock {}", path.display()))
-            }
+            Err(TryLockError::Error(error)) => Err(error).with_context(|| format!("cannot lock {}", path.display())),
         }
     }
 }
@@ -79,10 +70,7 @@ impl Home {
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let write = || -> std::io::Result<()> {
         fs::create_dir_all(path.parent().expect("files in home have a parent"))?;
-        let mut name = path
-            .file_name()
-            .expect("files in home have a name")
-            .to_owned();
+        let mut name = path.file_name().expect("files in home have a name").to_owned();
         name.push(".tmp");
         let temporary = path.with_file_name(name);
         let mut file = File::create(&temporary)?;
@@ -94,35 +82,22 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    write_atomic(
-        path,
-        format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes(),
-    )
+    write_atomic(path, format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes())
 }
 
 /// State this engine cannot read is the engine's own fault, and a reason for the launcher to go back to the last
 /// good version, so it is reported as a bug.
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    serde_json::from_str(&text).map_err(|error| {
-        Bug(format!(
-            "{} does not hold what this engine expects: {error}",
-            path.display()
-        ))
-        .into()
-    })
+    let text = fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|error| Bug(format!("{} does not hold what this engine expects: {error}", path.display())).into())
 }
 
 /// Adds one line. A line cut short by a crash is closed first, so that it cannot spoil the new one.
 pub fn append_line(path: &Path, value: &impl Serialize) -> Result<()> {
     let append = || -> Result<()> {
         fs::create_dir_all(path.parent().expect("files in home have a parent"))?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(path)?;
+        let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
         let mut line = String::new();
         if file.seek(SeekFrom::End(0))? > 0 {
             let mut last = [0];
@@ -144,33 +119,34 @@ pub fn append_line(path: &Path, value: &impl Serialize) -> Result<()> {
 pub fn read_lines(path: &Path) -> Result<Vec<Value>> {
     let text = match fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
     };
     let mut values = Vec::new();
-    for (number, line) in text
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-    {
+    for (number, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
         match serde_json::from_str(line) {
             Ok(value) => values.push(value),
-            Err(error) => eprintln!(
-                "skipping line {} of {}: {error}",
-                number + 1,
-                path.display()
-            ),
+            Err(error) => eprintln!("skipping line {} of {}: {error}", number + 1, path.display()),
         }
     }
     Ok(values)
 }
 
+/// Removes a directory if it is there. What an interrupted run started may still be writing into it for a moment.
 pub fn remove_dir(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("cannot remove {}", path.display()))
+    let mut tries = 0;
+    loop {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot remove {}", path.display()));
+            }
         }
-        _ => Ok(()),
     }
 }
 
@@ -196,17 +172,9 @@ mod tests {
         let dir = crate::testing::temp("lines");
         let path = dir.join("x.jsonl");
         append_line(&path, &serde_json::json!({"n": 1})).unwrap();
-        fs::write(
-            &path,
-            [fs::read(&path).unwrap(), b"{\"n\": ".to_vec()].concat(),
-        )
-        .unwrap();
+        fs::write(&path, [fs::read(&path).unwrap(), b"{\"n\": ".to_vec()].concat()).unwrap();
         append_line(&path, &serde_json::json!({"n": 3})).unwrap();
-        let numbers: Vec<_> = read_lines(&path)
-            .unwrap()
-            .iter()
-            .map(|v| v["n"].as_i64().unwrap())
-            .collect();
+        let numbers: Vec<_> = read_lines(&path).unwrap().iter().map(|v| v["n"].as_i64().unwrap()).collect();
         assert_eq!(numbers, [1, 3]);
     }
 
@@ -215,10 +183,7 @@ mod tests {
         let home = Home(crate::testing::temp("lock"));
         fs::write(home.0.join("lock"), "999999").unwrap();
         let held = home.lock().unwrap();
-        assert!(
-            held.is_some(),
-            "a lock file left by a dead process is no obstacle"
-        );
+        assert!(held.is_some(), "a lock file left by a dead process is no obstacle");
         assert!(home.lock().unwrap().is_none());
         drop(held);
         assert!(home.lock().unwrap().is_some());

@@ -43,30 +43,19 @@ impl Owner {
     pub fn load(home: &Home) -> Result<Owner> {
         let path = home.owner();
         let text = std::fs::read_to_string(&path).with_context(|| {
-            format!(
-                "cannot read {}; write it first, as shown under \"Files in home\" in DESIGN.md",
-                path.display()
-            )
+            format!("cannot read {}; write it first, as shown under \"Files in home\" in DESIGN.md", path.display())
         })?;
-        let owner: Owner =
-            toml::from_str(&text).with_context(|| format!("{} is not right", path.display()))?;
+        let owner: Owner = toml::from_str(&text).with_context(|| format!("{} is not right", path.display()))?;
         owner.time_zone()?;
         if owner.branch == owner.notebook_branch {
-            bail!(
-                "branch and notebook_branch in {} must differ",
-                path.display()
-            );
+            bail!("branch and notebook_branch in {} must differ", path.display());
         }
         Ok(owner)
     }
 
     pub fn time_zone(&self) -> Result<jiff::tz::TimeZone> {
-        jiff::tz::TimeZone::get(&self.day_starts_in).with_context(|| {
-            format!(
-                "day_starts_in = {:?} in owner.toml is not a time zone",
-                self.day_starts_in
-            )
-        })
+        jiff::tz::TimeZone::get(&self.day_starts_in)
+            .with_context(|| format!("day_starts_in = {:?} in owner.toml is not a time zone", self.day_starts_in))
     }
 
     /// The secret scanner. Only a local host that does not name one may do without it.
@@ -86,9 +75,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         return Some(PathBuf::from(name)).filter(|path| path.is_file());
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(name)).find(|path| path.is_file())
 }
 
 /// Unknown keys are accepted here, so that the last good engine can still read settings written for a newer one.
@@ -143,10 +130,7 @@ impl Settings {
                 || source.name.starts_with('.')
                 || Path::new(&source.name).components().count() != 1
             {
-                bail!(
-                    "small.toml: {:?} cannot be the name of a source",
-                    source.name
-                );
+                bail!("small.toml: {:?} cannot be the name of a source", source.name);
             }
         }
         Ok(settings)

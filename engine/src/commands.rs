@@ -74,11 +74,7 @@ pub fn main() -> Result<u8> {
         Ok(cli) => cli,
         Err(error) => {
             error.print()?;
-            return Ok(if error.use_stderr() {
-                crate::COULD_NOT
-            } else {
-                FINE
-            });
+            return Ok(if error.use_stderr() { crate::COULD_NOT } else { FINE });
         }
     };
     if let Command::Selftest = cli.command {
@@ -86,11 +82,7 @@ pub fn main() -> Result<u8> {
     }
     let home = Home::find()?;
     match cli.command {
-        Command::Ask {
-            words,
-            context,
-            from,
-        } => {
+        Command::Ask { words, context, from } => {
             if words.trim().is_empty() {
                 bail!("the request is empty");
             }
@@ -99,10 +91,7 @@ pub fn main() -> Result<u8> {
                     .with_context(|| format!("cannot read the context {}", path.display()))?,
                 None => String::new(),
             };
-            println!(
-                "{}",
-                job::create(&home, Ask::new(&words, from, &context), |_| ())?
-            );
+            println!("{}", job::create(&home, Ask::new(&words, from, &context), |_| ())?);
         }
         Command::Run { once } => return run(home, once),
         Command::Status { json } => report::status(&home, json)?,
@@ -136,19 +125,9 @@ fn answer(home: &Home, id: &str, words: String) -> Result<()> {
     let (State::NeedsYou, Some(question)) = (job.state, job.question.take()) else {
         bail!("{id} has not asked anything (it is {})", job.state.name());
     };
-    event(
-        home,
-        id,
-        "answered",
-        json!({"question": question, "answer": words}),
-    )?;
-    job.message = Some(format!(
-        "You asked: {question}\n\nThe user answers: {words}"
-    ));
-    job.exchanges.push(Exchange {
-        question,
-        answer: words,
-    });
+    event(home, id, "answered", json!({"question": question, "answer": words}))?;
+    job.message = Some(format!("You asked: {question}\n\nThe user answers: {words}"));
+    job.exchanges.push(Exchange { question, answer: words });
     job.turn += 1;
     job.note = String::new();
     job.state = State::Queued;
@@ -163,9 +142,7 @@ fn retry(home: &Home, id: &str) -> Result<()> {
     // A run may be looking into the failure at this moment, and it would write over the change.
     let lock = home.lock()?;
     if job.state == State::Failed && lock.is_none() {
-        bail!(
-            "{id} is being investigated by a run in progress, which will decide about another attempt"
-        );
+        bail!("{id} is being investigated by a run in progress, which will decide about another attempt");
     }
     event(home, id, "retried_by_hand", json!({}))?;
     job.failures = 0;
@@ -191,13 +168,7 @@ fn undo(home: Home, id: &str) -> Result<u8> {
     }
     println!(
         "{id} is undone{}",
-        job.undo_commit
-            .as_ref()
-            .map_or(String::new(), |commit| format!(" by commit {commit}"))
+        job.undo_commit.as_ref().map_or(String::new(), |commit| format!(" by commit {commit}"))
     );
-    Ok(if engine.new_engine.load(Ordering::Relaxed) {
-        NEW_ENGINE
-    } else {
-        FINE
-    })
+    Ok(if engine.new_engine.load(Ordering::Relaxed) { NEW_ENGINE } else { FINE })
 }

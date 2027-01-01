@@ -68,20 +68,16 @@ pub fn command() -> Command {
     ] {
         command.args(["-c", setting]);
     }
+    crate::agent::dies_with_the_engine(&mut command);
     command
 }
 
 fn finish(what: &str, output: Output) -> Result<String> {
     if !output.status.success() {
         let errors = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "git {what} failed: {}",
-            crate::home::tail(errors.trim(), 2000)
-        );
+        bail!("git {what} failed: {}", crate::home::tail(errors.trim(), 2000));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .trim_end()
-        .to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
 }
 
 impl Git {
@@ -89,14 +85,13 @@ impl Git {
     pub fn mirror(dir: PathBuf) -> Result<Git> {
         let git = Git { dir };
         if !git.dir.join("HEAD").exists() {
-            let output = command()
-                .args(["init", "-q", "--bare"])
-                .arg(&git.dir)
-                .output()
-                .context("cannot run git")?;
+            let output = command().args(["init", "-q", "--bare"]).arg(&git.dir).output().context("cannot run git")?;
             finish("init", output)?;
         }
-        git.run(&["config", "uploadpack.allowAnySHA1InWant", "true"])?;
+        // Asked first, because another process may be using the mirror.
+        if git.run(&["config", "--get", "uploadpack.allowAnySHA1InWant"]).is_err() {
+            git.run(&["config", "uploadpack.allowAnySHA1InWant", "true"])?;
+        }
         Ok(git)
     }
 
@@ -119,15 +114,7 @@ impl Git {
         if remote_commit(url, branch)?.is_none() {
             return Ok(None);
         }
-        patiently(url, || {
-            self.run(&[
-                "fetch",
-                "-q",
-                "--no-tags",
-                url,
-                &format!("+refs/heads/{branch}:{to}"),
-            ])
-        })?;
+        patiently(url, || self.run(&["fetch", "-q", "--no-tags", url, &format!("+refs/heads/{branch}:{to}")]))?;
         self.commit(to).map(Some)
     }
 
@@ -141,10 +128,7 @@ impl Git {
     }
 
     pub fn file(&self, commit: &str, path: &str) -> Result<Option<String>> {
-        if self
-            .run(&["ls-tree", "--name-only", commit, "--", path])?
-            .is_empty()
-        {
+        if self.run(&["ls-tree", "--name-only", commit, "--", path])?.is_empty() {
             return Ok(None);
         }
         self.run(&["show", &format!("{commit}:{path}")]).map(Some)
@@ -161,11 +145,7 @@ impl Git {
 
     pub fn changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>> {
         let list = self.run(&["diff", "--name-only", "--no-renames", "-z", from, to])?;
-        Ok(list
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect())
+        Ok(list.split('\0').filter(|path| !path.is_empty()).map(str::to_owned).collect())
     }
 
     pub fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String> {
@@ -187,9 +167,7 @@ impl Git {
         let mut lines = text.lines().map(str::to_owned);
         match (output.status.code(), lines.next()) {
             (Some(0), Some(tree)) => Ok(Merge::Clean(tree)),
-            (Some(1), Some(_)) => Ok(Merge::Conflict(
-                lines.filter(|line| !line.is_empty()).collect(),
-            )),
+            (Some(1), Some(_)) => Ok(Merge::Conflict(lines.filter(|line| !line.is_empty()).collect())),
             _ => finish("merge-tree", output).map(|_| Merge::Conflict(Vec::new())),
         }
     }
@@ -197,23 +175,12 @@ impl Git {
     /// The state of a clone as one commit: everything committed there, and everything that was not.
     pub fn snapshot(&self, clone: &Path, job: &str) -> Result<String> {
         let name = format!("refs/small/{job}");
-        self.run(&[
-            "fetch",
-            "-q",
-            "--no-tags",
-            path_text(clone)?,
-            &format!("+HEAD:{name}"),
-        ])?;
+        self.run(&["fetch", "-q", "--no-tags", path_text(clone)?, &format!("+HEAD:{name}")])?;
         let head = self.commit(&name)?;
         let index = self.dir.join(format!("index-{job}"));
         let here = |args: &[&str]| -> Result<String> {
             let mut command = self.here();
-            command
-                .arg("--work-tree")
-                .arg(clone)
-                .env("GIT_INDEX_FILE", &index)
-                .current_dir(clone)
-                .args(args);
+            command.arg("--work-tree").arg(clone).env("GIT_INDEX_FILE", &index).current_dir(clone).args(args);
             finish(args[0], command.output().context("cannot run git")?)
         };
         here(&["read-tree", &head])?;
@@ -237,43 +204,24 @@ impl Git {
     }
 
     /// A clone for an agent: one branch at `commit`, the target branch for comparison, and no remote to push to.
-    pub fn clone_for_agent(
-        &self,
-        dir: &Path,
-        branch: &str,
-        commit: &str,
-        others: &[(String, &str)],
-    ) -> Result<()> {
+    pub fn clone_for_agent(&self, dir: &Path, branch: &str, commit: &str, others: &[(String, &str)]) -> Result<()> {
         let fresh = dir.with_extension("new");
         crate::home::remove_dir(&fresh)?;
         crate::home::remove_dir(dir)?;
-        let output = command()
-            .args(["init", "-q", "-b", branch])
-            .arg(&fresh)
-            .output()
-            .context("cannot run git")?;
+        let output = command().args(["init", "-q", "-b", branch]).arg(&fresh).output().context("cannot run git")?;
         finish("init", output)?;
-        let clone = Git {
-            dir: fresh.join(".git"),
-        };
+        let clone = Git { dir: fresh.join(".git") };
         clone.run(&["config", "user.name", NAME])?;
         clone.run(&["config", "user.email", EMAIL])?;
         clone.run(&["config", "commit.gpgSign", "false"])?;
         std::fs::create_dir_all(fresh.join(".git/info"))?;
-        let ignored: Vec<String> = PLACEHOLDERS
-            .iter()
-            .map(|name| format!("/{name}\n"))
-            .collect();
+        let ignored: Vec<String> = PLACEHOLDERS.iter().map(|name| format!("/{name}\n")).collect();
         std::fs::write(fresh.join(".git/info/exclude"), ignored.concat())?;
         self.give(&clone, commit, &format!("refs/heads/{branch}"))?;
         for (name, other) in others {
             self.give(&clone, other, name)?;
         }
-        let output = command()
-            .arg("-C")
-            .arg(&fresh)
-            .args(["reset", "-q", "--hard"])
-            .output()?;
+        let output = command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard"]).output()?;
         finish("reset", output)?;
         std::fs::rename(&fresh, dir).with_context(|| format!("cannot make {}", dir.display()))
     }
@@ -296,23 +244,16 @@ impl Git {
 }
 
 fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .with_context(|| format!("{} is not plain text", path.display()))
+    path.to_str().with_context(|| format!("{} is not plain text", path.display()))
 }
 
 pub fn remote_commit(url: &str, branch: &str) -> Result<Option<String>> {
     let name = format!("refs/heads/{branch}");
     let list = patiently(url, || {
-        let output = command()
-            .args(["ls-remote", url, &name])
-            .output()
-            .context("cannot run git")?;
+        let output = command().args(["ls-remote", url, &name]).output().context("cannot run git")?;
         finish("ls-remote", output)
     })?;
-    let found = list
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(_, found)| *found == name);
+    let found = list.lines().filter_map(|line| line.split_once('\t')).find(|(_, found)| *found == name);
     Ok(found.map(|(commit, _)| commit.to_owned()))
 }
 
@@ -320,22 +261,11 @@ pub fn remote_commit(url: &str, branch: &str) -> Result<Option<String>> {
 pub fn fetch_files(url: &str, commit: &str, dir: &Path) -> Result<()> {
     let fresh = dir.with_extension("new");
     crate::home::remove_dir(&fresh)?;
-    let output = command()
-        .args(["init", "-q"])
-        .arg(&fresh)
-        .output()
-        .context("cannot run git")?;
+    let output = command().args(["init", "-q"]).arg(&fresh).output().context("cannot run git")?;
     finish("init", output)?;
-    for args in [
-        &["fetch", "-q", "--no-tags", "--depth=1", url, commit][..],
-        &["reset", "-q", "--hard", "FETCH_HEAD"],
-    ] {
-        patiently(url, || {
-            finish(
-                args[0],
-                command().arg("-C").arg(&fresh).args(args).output()?,
-            )
-        })?;
+    for args in [&["fetch", "-q", "--no-tags", "--depth=1", url, commit][..], &["reset", "-q", "--hard", "FETCH_HEAD"]]
+    {
+        patiently(url, || finish(args[0], command().arg("-C").arg(&fresh).args(args).output()?))?;
     }
     crate::home::remove_dir(&fresh.join(".git"))?;
     crate::home::remove_dir(dir)?;
@@ -368,11 +298,7 @@ mod tests {
         let (git, start) = testing::mirror(&dir);
         let clone = dir.join("repo");
         git.clone_for_agent(&clone, "small/x", &start, &[]).unwrap();
-        assert_eq!(
-            git.snapshot(&clone, "x").unwrap(),
-            start,
-            "nothing was done yet"
-        );
+        assert_eq!(git.snapshot(&clone, "x").unwrap(), start, "nothing was done yet");
         fs::write(clone.join("new.txt"), "new").unwrap();
         fs::write(clone.join(".bashrc"), "").unwrap();
         fs::create_dir(clone.join(".vscode")).unwrap();
@@ -380,10 +306,7 @@ mod tests {
         // A filter in the agent's own configuration must not run.
         fs::write(clone.join(".gitattributes"), "* filter=evil\n").unwrap();
         let marker = dir.join("ran");
-        let evil = format!(
-            "\n[filter \"evil\"]\n\tclean = touch {} && cat\n",
-            marker.display()
-        );
+        let evil = format!("\n[filter \"evil\"]\n\tclean = touch {} && cat\n", marker.display());
         let config = clone.join(".git/config");
         fs::write(&config, fs::read_to_string(&config).unwrap() + &evil).unwrap();
         let commit = git.snapshot(&clone, "x").unwrap();
@@ -398,18 +321,11 @@ mod tests {
         let (git, start) = testing::mirror(&dir);
         let a = commit_file(&git, &start, "a.txt", "a");
         let b = commit_file(&git, &start, "b.txt", "b");
-        let Merge::Clean(tree) = git.merge(&a, &b, None).unwrap() else {
-            panic!("different files fit")
-        };
+        let Merge::Clean(tree) = git.merge(&a, &b, None).unwrap() else { panic!("different files fit") };
         let both = git.commit_tree(&tree, &[&a], "both").unwrap();
-        assert_eq!(
-            git.changed_paths(&start, &both).unwrap(),
-            ["a.txt", "b.txt"]
-        );
+        assert_eq!(git.changed_paths(&start, &both).unwrap(), ["a.txt", "b.txt"]);
         let c = commit_file(&git, &start, "a.txt", "c");
-        let Merge::Conflict(files) = git.merge(&a, &c, None).unwrap() else {
-            panic!("the same line cannot fit")
-        };
+        let Merge::Conflict(files) = git.merge(&a, &c, None).unwrap() else { panic!("the same line cannot fit") };
         assert_eq!(files, ["a.txt"]);
     }
 }

@@ -18,10 +18,7 @@ impl Engine {
     /// The lessons as they are now, or nothing when there are none yet.
     pub fn notebook_text(&self) -> Result<String> {
         let name = "refs/small-notebook";
-        let text = match self
-            .git
-            .fetch(&self.owner.repo, &self.owner.notebook_branch, name)?
-        {
+        let text = match self.git.fetch(&self.owner.repo, &self.owner.notebook_branch, name)? {
             Some(commit) => self.git.file(&commit, "NOTEBOOK.md")?,
             None => None,
         };
@@ -36,14 +33,9 @@ impl Engine {
             let path = dir.join("jobs.jsonl");
             let known = read_lines(&path)?;
             // All that are missing, so that a line that could not be pushed once is made up for later.
-            for (ask, job) in job::all(&self.home)?
-                .iter()
-                .filter(|(_, job)| job.state.is_over())
-            {
+            for (ask, job) in job::all(&self.home)?.iter().filter(|(_, job)| job.state.is_over()) {
                 let line = self.public_line(ask, job)?;
-                let same = |known: &Value| {
-                    known["id"] == line["id"] && known["outcome"] == line["outcome"]
-                };
+                let same = |known: &Value| known["id"] == line["id"] && known["outcome"] == line["outcome"];
                 if job.broken_version.is_none() && !known.iter().any(same) {
                     append_line(&path, &line)?;
                 }
@@ -56,10 +48,7 @@ impl Engine {
 
     fn public_line(&self, ask: &Ask, job: &Job) -> Result<Value> {
         let understood = job.reply.as_ref().map_or("", |reply| &reply.understood);
-        let cost: f64 = agent::records(&self.home, &job.id)?
-            .iter()
-            .filter_map(|(_, record)| record.cost_usd)
-            .sum();
+        let cost: f64 = agent::records(&self.home, &job.id)?.iter().filter_map(|(_, record)| record.cost_usd).sum();
         Ok(json!({
             "id": job.id,
             "from": ask.from,
@@ -70,7 +59,7 @@ impl Engine {
             "cost_usd": (cost * 10_000.0).round() / 10_000.0,
             "minutes": job.minutes(),
             "rounds": job.round,
-            "at": job.ended,
+            "at": job.undone.or(job.ended),
         }))
     }
 
@@ -82,11 +71,7 @@ impl Engine {
         }
         match self.rewrite_notebook(job, lesson) {
             Err(error) if error.is::<Stop>() || error.is::<Bug>() => Err(error),
-            Err(error) => self.event(
-                job,
-                "lesson_not_kept",
-                json!({"lesson": lesson, "what": format!("{error:#}")}),
-            ),
+            Err(error) => self.event(job, "lesson_not_kept", json!({"lesson": lesson, "what": format!("{error:#}")})),
             Ok(()) => self.event(job, "lesson_kept", json!({"lesson": lesson})),
         }
     }
@@ -104,9 +89,7 @@ impl Engine {
                 step: format!(
                     "{}-{}-{length}",
                     job.turn,
-                    serde_json::to_value(job.stage)?
-                        .as_str()
-                        .unwrap_or_default()
+                    serde_json::to_value(job.stage)?.as_str().unwrap_or_default()
                 ),
                 dir: &dir,
                 prompt: prompt.clone(),
@@ -115,22 +98,13 @@ impl Engine {
                 readable: Vec::new(),
             };
             let (reply, _): (Value, String) = self.ask_agent(&settings, call, &mut || ())?;
-            let text = reply["notebook"]
-                .as_str()
-                .context("the reply holds no notebook")?
-                .trim()
-                .to_owned();
+            let text = reply["notebook"].as_str().context("the reply holds no notebook")?.trim().to_owned();
             let count = text.split_whitespace().count();
             if count == 0 {
                 bail!("the new notebook would be empty");
             }
             if count <= WORDS {
-                let write = |dir: &Path| {
-                    Ok(std::fs::write(
-                        dir.join("NOTEBOOK.md"),
-                        format!("{text}\n"),
-                    )?)
-                };
+                let write = |dir: &Path| Ok(std::fs::write(dir.join("NOTEBOOK.md"), format!("{text}\n"))?);
                 return self.change_notebook("Keep a lesson", write);
             }
             prompt = format!(
@@ -142,31 +116,18 @@ impl Engine {
 
     /// Changes files of the notebook branch and pushes the result, starting over if somebody else was faster.
     fn change_notebook(&self, message: &str, change: impl Fn(&Path) -> Result<()>) -> Result<()> {
-        let (url, branch, dir) = (
-            &self.owner.repo,
-            &self.owner.notebook_branch,
-            self.home.notebook(),
-        );
-        let notebook = Git {
-            dir: dir.join(".git"),
-        };
+        let (url, branch, dir) = (&self.owner.repo, &self.owner.notebook_branch, self.home.notebook());
+        let notebook = Git { dir: dir.join(".git") };
         let remote = format!("refs/remotes/origin/{branch}");
         for _ in 0..3 {
             if !notebook.dir.join("HEAD").exists() {
-                let output = command()
-                    .args(["init", "-q", "-b", branch])
-                    .arg(&dir)
-                    .output()?;
+                let output = command().args(["init", "-q", "-b", branch]).arg(&dir).output()?;
                 anyhow::ensure!(output.status.success(), "cannot make {}", dir.display());
             }
             let run = |args: &[&str]| -> Result<String> {
                 let output = command().arg("-C").arg(&dir).args(args).output()?;
                 let errors = String::from_utf8_lossy(&output.stderr);
-                anyhow::ensure!(
-                    output.status.success(),
-                    "git {} in the notebook failed: {errors}",
-                    args[0]
-                );
+                anyhow::ensure!(output.status.success(), "git {} in the notebook failed: {errors}", args[0]);
                 Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
             };
             let tip = notebook.fetch(url, branch, &remote)?;
@@ -183,13 +144,7 @@ impl Engine {
             }
             run(&["commit", "-q", "-m", self.with_trailers(message).as_str()])?;
             let commit = notebook.commit("HEAD")?;
-            let push = Outgoing::Push {
-                git: &notebook,
-                commit: &commit,
-                public: tip.as_deref(),
-                branch,
-                force: false,
-            };
+            let push = Outgoing::Push { git: &notebook, commit: &commit, public: tip.as_deref(), branch, force: false };
             match self.publisher.send(push) {
                 Ok(_) => return Ok(()),
                 Err(_) if remote_commit(url, branch)? != tip => continue,

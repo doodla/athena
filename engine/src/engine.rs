@@ -6,11 +6,9 @@
 use crate::agent::{self, Call, Role};
 use crate::config::{HostKind, Owner, Settings};
 use crate::git::{Git, Merge};
-use crate::home::Home;
+use crate::home::{Home, remove_dir};
 use crate::host::{GitHub, Host, Landing, Local, Place};
-use crate::job::{
-    self, Ask, Failure, From, Job, Stage, State, Version, WorkReply, WorkStatus, event,
-};
+use crate::job::{self, Ask, Failure, From, Job, Stage, State, Version, WorkReply, WorkStatus, event};
 use crate::publish::{Leak, Outgoing, Publisher, added_by, lines};
 use crate::{Bug, Stop, prompts, versions};
 use anyhow::{Context, Result, bail};
@@ -46,29 +44,15 @@ impl Engine {
         let owner = Owner::load(&home)?;
         let host: Box<dyn Host> = match owner.host {
             HostKind::Github => Box::new(GitHub::new(&owner.repo)?),
-            HostKind::Local => Box::new(Local {
-                checks: owner.local_check.clone(),
-            }),
+            HostKind::Local => Box::new(Local { checks: owner.local_check.clone() }),
         };
         let git = Git::mirror(home.mirror())?;
         let publisher = Publisher::new(&owner)?;
-        Ok(Engine {
-            home,
-            owner,
-            git,
-            publisher,
-            host,
-            new_engine: AtomicBool::new(false),
-        })
+        Ok(Engine { home, owner, git, publisher, host, new_engine: AtomicBool::new(false) })
     }
 
     pub fn place(&self) -> Place<'_> {
-        Place {
-            git: &self.git,
-            publisher: &self.publisher,
-            url: &self.owner.repo,
-            target: &self.owner.branch,
-        }
+        Place { git: &self.git, publisher: &self.publisher, url: &self.owner.repo, target: &self.owner.branch }
     }
 
     pub fn event(&self, job: &Job, name: &str, details: Value) -> Result<()> {
@@ -94,10 +78,8 @@ impl Engine {
     /// Unfinished steps first, then repairs made by the investigator, then the user's asks, then the rest.
     fn next(&self) -> Result<Option<Job>> {
         let jobs = job::all(&self.home)?;
-        let at_rest = |id: &String| {
-            jobs.iter()
-                .all(|(_, job)| job.id != *id || job.rests() && job.state != State::Queued)
-        };
+        let at_rest =
+            |id: &String| jobs.iter().all(|(_, job)| job.id != *id || job.rests() && job.state != State::Queued);
         let rank = |ask: &Ask, job: &Job| match job.state {
             _ if job.state.is_over() && !job.rests() => Some(0),
             _ if !job.rests() => Some(1),
@@ -107,13 +89,9 @@ impl Engine {
             State::Queued => Some(4),
             _ => None,
         };
-        let ready = jobs
-            .iter()
-            .filter_map(|(ask, job)| Some((rank(ask, job)?, job)));
+        let ready = jobs.iter().filter_map(|(ask, job)| Some((rank(ask, job)?, job)));
         // `min_by_key` takes the first of equals, and the list is oldest first.
-        Ok(ready
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, job)| job.clone()))
+        Ok(ready.min_by_key(|(rank, _)| *rank).map(|(_, job)| job.clone()))
     }
 
     /// Takes a job through its steps until it rests.
@@ -152,23 +130,18 @@ impl Engine {
             }
             let what = format!("{error:#}");
             match stage {
+                // Nothing but this machine is in the way. The next run tries the same step again.
+                Stage::Act => return Err(error.context(format!("cannot follow the investigation of {}", job.id))),
+                Stage::Land if job.commit.is_some() => {
+                    return Err(error.context(format!("{} has landed, but that could not be written down", job.id)));
+                }
                 Stage::Clone | Stage::Work | Stage::Check | Stage::Land => self.fail(job, &what)?,
                 // Whatever goes wrong after the work is done must not undo it. It is written down, and the job goes on.
                 Stage::Investigate => self.investigated_without_result(job, &what)?,
-                Stage::Act => {
-                    return Err(error.context(format!(
-                        "cannot carry out the investigator's answer on {}",
-                        job.id
-                    )));
-                }
                 Stage::Undo => self.cannot_undo(job, &what)?,
                 Stage::Notebook | Stage::Upgrade | Stage::Done => {
                     self.event(job, "problem", json!({"step": stage, "what": what}))?;
-                    job.stage = if stage == Stage::Notebook {
-                        Stage::Upgrade
-                    } else {
-                        Stage::Done
-                    };
+                    job.stage = if stage == Stage::Notebook { Stage::Upgrade } else { Stage::Done };
                     job.save(&self.home)?;
                 }
             }
@@ -178,9 +151,7 @@ impl Engine {
 
     pub fn settings_at(&self, commit: &str) -> Result<Settings> {
         let text = self.git.file(commit, "small.toml")?;
-        Settings::parse(
-            &text.with_context(|| format!("there is no small.toml on {}", self.owner.branch))?,
-        )
+        Settings::parse(&text.with_context(|| format!("there is no small.toml on {}", self.owner.branch))?)
     }
 
     pub fn settings(&self, job: &Job) -> Result<Settings> {
@@ -206,24 +177,13 @@ impl Engine {
 
     /// Ends this attempt. The investigator looks at it next, except that a repair is investigated only once.
     pub fn fail(&self, job: &mut Job, what: &str) -> Result<()> {
-        let stage = serde_json::to_value(job.stage)?
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let stage = serde_json::to_value(job.stage)?.as_str().unwrap_or_default().to_owned();
         self.event(job, "failed", json!({"step": stage, "what": what}))?;
         job.failures += 1;
         job.state = State::Failed;
-        job.failure = Some(Failure {
-            stage,
-            what: what.to_owned(),
-            at: Timestamp::now(),
-        });
+        job.failure = Some(Failure { stage, what: what.to_owned(), at: Timestamp::now() });
         job.finding = None;
-        job.stage = if job.is_repair(&self.home)? && job.failures > 1 {
-            Stage::Act
-        } else {
-            Stage::Investigate
-        };
+        job.stage = if job.is_repair(&self.home)? && job.failures > 1 { Stage::Act } else { Stage::Investigate };
         job.save(&self.home)
     }
 
@@ -236,38 +196,20 @@ impl Engine {
     }
 
     fn clone_repo(&self, job: &mut Job) -> Result<()> {
-        let start = job
-            .start
-            .clone()
-            .ok_or_else(|| Bug("a job was started without a commit to start from".into()))?;
+        let start = job.start.clone().ok_or_else(|| Bug("a job was started without a commit to start from".into()))?;
         // Work from an attempt that failed stays within reach of the next.
         if let Some(snapshot) = job.snapshot.take() {
-            self.git.run(&[
-                "update-ref",
-                &format!("refs/small/{}-attempt-{}", job.id, job.attempt - 1),
-                &snapshot,
-            ])?;
+            self.git.run(&["update-ref", &format!("refs/small/{}-attempt-{}", job.id, job.attempt - 1), &snapshot])?;
         }
         let mut others = vec![(self.origin(), start.as_str())];
         let kept: Vec<(String, String)> = (1..job.attempt)
             .filter_map(|n| {
-                let commit = self
-                    .git
-                    .commit(&format!("refs/small/{}-attempt-{n}", job.id))
-                    .ok()?;
+                let commit = self.git.commit(&format!("refs/small/{}-attempt-{n}", job.id)).ok()?;
                 Some((format!("refs/heads/attempt-{n}"), commit))
             })
             .collect();
-        others.extend(
-            kept.iter()
-                .map(|(name, commit)| (name.clone(), commit.as_str())),
-        );
-        self.git.clone_for_agent(
-            &self.repo(job),
-            &format!("small/{}", job.id),
-            &start,
-            &others,
-        )?;
+        others.extend(kept.iter().map(|(name, commit)| (name.clone(), commit.as_str())));
+        self.git.clone_for_agent(&self.repo(job), &format!("small/{}", job.id), &start, &others)?;
         (job.session, job.message, job.reply) = (None, None, None);
         job.asked_to_remove_secret = false;
         job.stage = Stage::Work;
@@ -339,9 +281,7 @@ impl Engine {
         if tree == saved || tree == self.git.tree(&base)? {
             return Ok(tree);
         }
-        let commit =
-            self.git
-                .commit_tree(&tree, &[&base], &format!("Work in progress on {}", job.id))?;
+        let commit = self.git.commit_tree(&tree, &[&base], &format!("Work in progress on {}", job.id))?;
         let branch = format!("wip/{}", job.id);
         self.publisher.send(Outgoing::Push {
             git: &self.git,
@@ -376,10 +316,7 @@ impl Engine {
         if job.version.is_none() && !self.make_version(job)? {
             return Ok(());
         }
-        let version = job
-            .version
-            .clone()
-            .ok_or_else(|| Bug("a version was made but not kept".into()))?;
+        let version = job.version.clone().ok_or_else(|| Bug("a version was made but not kept".into()))?;
         let test = job.tests.is_none() && version.changes_something;
         let (tests, review) = std::thread::scope(|scope| {
             let tests = test.then(|| {
@@ -388,22 +325,11 @@ impl Engine {
                 scope.spawn(move || self.host.test(&self.place(), version, &branch, &dir))
             });
             let review = job.review.is_none().then(|| self.review(job, &version));
-            (
-                tests.map(|thread| {
-                    thread
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                }),
-                review,
-            )
+            (tests.map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))), review)
         });
         // What did finish is kept even when the other did not.
         if let Some(Ok(tests)) = &tests {
-            self.event(
-                job,
-                "tested",
-                json!({"passed": tests.passed, "commit": version.commit}),
-            )?;
+            self.event(job, "tested", json!({"passed": tests.passed, "commit": version.commit}))?;
             job.tests = Some(tests.clone());
         }
         if let Some(Ok(review)) = &review {
@@ -418,10 +344,7 @@ impl Engine {
         tests.transpose().context("the tests could not be run")?;
         review.transpose()?;
 
-        let review = job
-            .review
-            .clone()
-            .ok_or_else(|| Bug("a review was made but not kept".into()))?;
+        let review = job.review.clone().ok_or_else(|| Bug("a review was made but not kept".into()))?;
         let tests_passed = job.tests.as_ref().is_none_or(|tests| tests.passed);
         if review.passes() && tests_passed {
             job.state = State::Landing;
@@ -445,18 +368,13 @@ impl Engine {
 
     /// Makes the one commit that is tested, reviewed and landed. False when the worker has to do something first.
     fn make_version(&self, job: &mut Job) -> Result<bool> {
-        let snapshot = job
-            .snapshot
-            .clone()
-            .ok_or_else(|| Bug("the work was finished but not kept".into()))?;
+        let snapshot = job.snapshot.clone().ok_or_else(|| Bug("the work was finished but not kept".into()))?;
         let reply = job.reply.clone().unwrap_or_default();
         let tip = self.place().fetch_target()?;
         let tree = match self.git.merge(&tip, &snapshot, None)? {
             Merge::Clean(tree) => tree,
             Merge::Conflict(files) => {
-                let clone = Git {
-                    dir: self.repo(job).join(".git"),
-                };
+                let clone = Git { dir: self.repo(job).join(".git") };
                 self.git.give(&clone, &tip, &self.origin())?;
                 let why = format!("{} moved and the change no longer fits", self.owner.branch);
                 self.another_round(job, &why, prompts::conflict(&self.owner.branch, &files))?;
@@ -464,20 +382,11 @@ impl Engine {
             }
         };
         let changes_something = tree != self.git.tree(&tip)?;
-        let version = self.version(
-            &tree,
-            &tip,
-            &title(&reply),
-            &reply.summary,
-            &pull_text(&reply),
-            changes_something,
-        )?;
+        let version =
+            self.version(&tree, &tip, &title(&reply), &reply.summary, &pull_text(&reply), changes_something)?;
         if changes_something {
             let mut text = added_by(&self.git, &version.commit, Some(&tip))?;
-            text.extend(lines(
-                "the pull request text",
-                &format!("{}\n{}", version.title, version.pull_text),
-            ));
+            text.extend(lines("the pull request text", &format!("{}\n{}", version.title, version.pull_text)));
             let leaks = self.publisher.scan(&text)?;
             if !leaks.is_empty() {
                 if job.asked_to_remove_secret {
@@ -513,40 +422,24 @@ impl Engine {
         changes_something: bool,
     ) -> Result<Version> {
         let message = self.with_trailers(summary);
-        let commit =
-            self.git
-                .commit_tree(tree, &[base], format!("{title}\n\n{message}").trim_end())?;
-        let pull_text = format!("{}\n\n{}", pull_text.trim_end(), self.owner.footer)
-            .trim_end()
-            .to_owned();
-        Ok(Version {
-            commit,
-            base: base.into(),
-            title: title.into(),
-            message,
-            pull_text,
-            changes_something,
-        })
+        let commit = self.git.commit_tree(tree, &[base], format!("{title}\n\n{message}").trim_end())?;
+        let pull_text = format!("{}\n\n{}", pull_text.trim_end(), self.owner.footer).trim_end().to_owned();
+        Ok(Version { commit, base: base.into(), title: title.into(), message, pull_text, changes_something })
     }
 
     pub fn with_trailers(&self, text: &str) -> String {
-        format!(
-            "{}\n\n{}",
-            text.trim_end(),
-            self.owner.commit_trailers.join("\n")
-        )
-        .trim()
-        .to_owned()
+        format!("{}\n\n{}", text.trim_end(), self.owner.commit_trailers.join("\n")).trim().to_owned()
     }
 
     fn land(&self, job: &mut Job) -> Result<()> {
-        let version = job
-            .version
-            .clone()
-            .ok_or_else(|| Bug("a job came to land without a version".into()))?;
+        let version = job.version.clone().ok_or_else(|| Bug("a job came to land without a version".into()))?;
         if version.changes_something {
             match self.land_version(job, &version, &format!("small/{}", job.id))? {
-                Some(commit) => job.commit = Some(commit),
+                Some(commit) => {
+                    // From here on the job cannot fail any more.
+                    job.commit = Some(commit);
+                    job.save(&self.home)?;
+                }
                 None => {
                     // The review still holds; the combined result only has to pass the tests.
                     (job.version, job.tests) = (None, None);
@@ -559,11 +452,7 @@ impl Engine {
         } else {
             job.note = "Nothing needed to change, and the reviewer agrees.".into();
         }
-        self.event(
-            job,
-            "landed",
-            json!({"commit": job.commit, "title": version.title}),
-        )?;
+        self.event(job, "landed", json!({"commit": job.commit, "title": version.title}))?;
         let ask = job.ask(&self.home)?;
         if let Some(undone) = &ask.undoes {
             self.mark_undone(undone, job.commit.clone())?;
@@ -574,12 +463,7 @@ impl Engine {
             .filter(|(other, _)| other.origin.as_ref() == Some(&job.id))
             .map(|(other, _)| other.words)
             .collect();
-        for words in job
-            .reply
-            .iter()
-            .flat_map(|reply| &reply.next)
-            .filter(|words| !asked.contains(words))
-        {
+        for words in job.reply.iter().flat_map(|reply| &reply.next).filter(|words| !asked.contains(words)) {
             let mut next = Ask::new(words, From::FollowUp, &ask.context);
             next.origin = Some(job.id.clone());
             job::create(&self.home, next, |_| ())?;
@@ -588,56 +472,39 @@ impl Engine {
     }
 
     /// Lands a version and clears away the branches it needed. Nothing when the target branch has moved.
-    pub fn land_version(
-        &self,
-        job: &Job,
-        version: &Version,
-        branch: &str,
-    ) -> Result<Option<String>> {
+    pub fn land_version(&self, job: &Job, version: &Version, branch: &str) -> Result<Option<String>> {
         let Landing::Landed(commit) = self.host.land(&self.place(), version, branch)? else {
             self.event(job, "target_moved", json!({"from": version.base}))?;
             return Ok(None);
         };
         for branch in [branch, &format!("wip/{}", job.id)] {
-            if let Err(error) = self.publisher.send(Outgoing::DeleteBranch {
-                git: &self.git,
-                branch,
-            }) {
-                self.event(
-                    job,
-                    "branch_left_behind",
-                    json!({"branch": branch, "what": format!("{error:#}")}),
-                )?;
+            if let Err(error) = self.host.delete_branch(&self.place(), branch) {
+                self.event(job, "branch_left_behind", json!({"branch": branch, "what": format!("{error:#}")}))?;
             }
         }
         Ok(Some(commit))
     }
 
-    pub fn test_version(
-        &self,
-        job: &Job,
-        version: &Version,
-        branch: &str,
-    ) -> Result<crate::job::Tests> {
-        self.host.test(
-            &self.place(),
-            version,
-            branch,
-            &self.home.job(&job.id).join("tests"),
-        )
+    pub fn test_version(&self, job: &Job, version: &Version, branch: &str) -> Result<crate::job::Tests> {
+        self.host.test(&self.place(), version, branch, &self.home.job(&job.id).join("tests"))
     }
 
     /// The job is over, apart from telling the notebook and, perhaps, installing the engine.
     pub fn finish(&self, job: &mut Job, state: State) -> Result<()> {
         job.state = state;
         job.stage = Stage::Notebook;
-        job.ended = Some(Timestamp::now());
-        job.save(&self.home)?;
-        // Build output and downloads are large and can be made again; everything else stays.
-        for clone in ["repo", "review", "tests", "investigation"] {
+        let ended = if state == State::Undone { &mut job.undone } else { &mut job.ended };
+        *ended = Some(Timestamp::now());
+        job.save(&self.home)
+    }
+
+    /// Build output and downloads are large and can be made again; everything else stays.
+    pub fn clear_away(&self, job: &Job) -> Result<()> {
+        for clone in ["repo", "review", "tests", "investigation", "lesson"] {
             let dir = self.home.job(&job.id).join(clone);
-            crate::home::remove_dir(&dir.join("target"))?;
-            crate::home::remove_dir(&dir.with_extension("cargo"))?;
+            for large in [dir.join("target"), dir.with_extension("cargo"), dir.with_extension("tmp")] {
+                remove_dir(&large)?;
+            }
         }
         Ok(())
     }
@@ -655,24 +522,12 @@ impl Engine {
                     crate::home::write_atomic(&mark, source.rev.as_bytes())
                 };
                 if let Err(error) = copy() {
-                    self.event(
-                        job,
-                        "source_missing",
-                        json!({"source": source.name, "what": format!("{error:#}")}),
-                    )?;
-                    described.push(format!(
-                        "{} could not be fetched and is not there",
-                        source.name
-                    ));
+                    self.event(job, "source_missing", json!({"source": source.name, "what": format!("{error:#}")}))?;
+                    described.push(format!("{} could not be fetched and is not there", source.name));
                     continue;
                 }
             }
-            described.push(format!(
-                "{} ({} at {})",
-                dir.display(),
-                source.url,
-                source.rev
-            ));
+            described.push(format!("{} ({} at {})", dir.display(), source.url, source.rev));
         }
         Ok(described)
     }
@@ -684,13 +539,10 @@ impl Engine {
         let step = job.turn.to_string();
         let branch = format!("small/{}", job.id);
         let base = [(self.origin(), version.base.as_str())];
-        let begun = |role| {
-            Ok::<_, anyhow::Error>(agent::last_for(&self.home, &job.id, role, &step)?.is_some())
-        };
+        let begun = |role| Ok::<_, anyhow::Error>(agent::last_for(&self.home, &job.id, role, &step)?.is_some());
 
         if !begun(Role::Intent)? {
-            self.git
-                .clone_for_agent(&dir, &branch, &version.base, &base)?;
+            self.git.clone_for_agent(&dir, &branch, &version.base, &base)?;
         }
         let call = |role, prompt, resume, schema| Call {
             job: &job.id,
@@ -707,18 +559,11 @@ impl Engine {
         let (meant, session): (Value, String) = self.ask_agent(&settings, intent, &mut || ())?;
 
         if !begun(Role::Reviewer)? {
-            self.git
-                .clone_for_agent(&dir, &branch, &version.commit, &base)?;
+            self.git.clone_for_agent(&dir, &branch, &version.commit, &base)?;
         }
         let change = prompts::review(&ask, job, version, &self.sources(job, &settings)?);
-        let whole =
-            format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{change}");
-        let review = call(
-            Role::Reviewer,
-            whole,
-            Some((session, change)),
-            prompts::review_reply(),
-        );
+        let whole = format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{change}");
+        let review = call(Role::Reviewer, whole, Some((session, change)), prompts::review_reply());
         Ok(self.ask_agent(&settings, review, &mut || ())?.0)
     }
 }
@@ -728,20 +573,12 @@ fn title(reply: &WorkReply) -> String {
         .into_iter()
         .find_map(|text| text.lines().find(|line| !line.trim().is_empty()));
     let line = line.unwrap_or("A change by the small core").trim();
-    if line.chars().count() <= 72 {
-        line.to_owned()
-    } else {
-        line.chars().take(71).chain(['…']).collect()
-    }
+    if line.chars().count() <= 72 { line.to_owned() } else { line.chars().take(71).chain(['…']).collect() }
 }
 
 fn pull_text(reply: &WorkReply) -> String {
     let part = |title: &str, text: &str| {
-        if text.trim().is_empty() {
-            String::new()
-        } else {
-            format!("**{title}** {text}\n\n")
-        }
+        if text.trim().is_empty() { String::new() } else { format!("**{title}** {text}\n\n") }
     };
     [
         part("Understood as:", &reply.understood),
@@ -750,4 +587,45 @@ fn pull_text(reply: &WorkReply) -> String {
         part("Not sure about:", &reply.unsure),
     ]
     .concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::remote_commit;
+    use std::path::Path;
+
+    #[test]
+    fn work_in_progress_is_saved_as_one_scanned_commit() {
+        let dir = crate::testing::temp("wip");
+        let remote = crate::selftest::prepare(&dir, Path::new("/bin/false"), "{}", "true").unwrap();
+        let url = remote.display().to_string();
+        let engine = Engine::open(Home(dir.join("home"))).unwrap();
+        let id = job::create(&engine.home, Ask::new("x", From::User, ""), |_| ()).unwrap();
+        let mut job = Job::load(&engine.home, &id).unwrap();
+        job.start = Some(engine.place().fetch_target().unwrap());
+        job.attempt = 1;
+        engine.clone_repo(&mut job).unwrap();
+        let branch = format!("wip/{id}");
+
+        let unchanged = engine.save_work_in_progress(&job, "").unwrap();
+        assert_eq!(remote_commit(&url, &branch).unwrap(), None, "there is nothing to save yet");
+        std::fs::write(engine.repo(&job).join("half.txt"), "half").unwrap();
+        let saved = engine.save_work_in_progress(&job, &unchanged).unwrap();
+        let first = remote_commit(&url, &branch).unwrap();
+        assert!(first.is_some());
+        engine.save_work_in_progress(&job, &saved).unwrap();
+        assert_eq!(remote_commit(&url, &branch).unwrap(), first, "saved once as long as nothing changes");
+        std::fs::write(engine.repo(&job).join("half.txt"), "ann@home.example").unwrap();
+        assert!(engine.save_work_in_progress(&job, &saved).unwrap_err().is::<Leak>());
+        assert_eq!(remote_commit(&url, &branch).unwrap(), first);
+    }
+
+    #[test]
+    fn a_title_fits_one_line() {
+        let reply = |title: &str| WorkReply { title: title.into(), understood: "u".into(), ..WorkReply::default() };
+        assert_eq!(title(&reply("Short\nmore")), "Short");
+        assert_eq!(title(&reply("")), "u");
+        assert_eq!(title(&reply(&"ä".repeat(100))).chars().count(), 72);
+    }
 }

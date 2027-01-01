@@ -48,8 +48,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         let Some(why) = broken(&end) else {
             let end = end?;
             // The command itself is done. Only a run that had more to do goes on, with the new engine.
-            let goes_on = args.first().is_some_and(|arg| arg == "run")
-                && !args.iter().any(|arg| arg == "--once");
+            let goes_on = args.first().is_some_and(|arg| arg == "run") && !args.iter().any(|arg| arg == "--once");
             match end.code {
                 Some(NEW_ENGINE) if goes_on => continue,
                 Some(NEW_ENGINE) => return Ok(0),
@@ -60,15 +59,11 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         let good = versions.join("good");
         let (bad_dir, good_dir) = (current.canonicalize(), good.canonicalize());
         let Ok(good_dir) = good_dir else {
-            eprintln!(
-                "small: the engine is broken ({why}), and there is no earlier version that is known to work"
-            );
+            eprintln!("small: the engine is broken ({why}), and there is no earlier version that is known to work");
             return Ok(BROKE as u8);
         };
         if bad_dir.as_ref().is_ok_and(|bad| *bad == good_dir) {
-            eprintln!(
-                "small: the engine is broken ({why}), and it is the last version known to work"
-            );
+            eprintln!("small: the engine is broken ({why}), and it is the last version known to work");
             return Ok(BROKE as u8);
         }
         let bad = bad_dir.or_else(|_| fs::read_link(&current))?;
@@ -83,16 +78,12 @@ fn home() -> io::Result<PathBuf> {
     if let Some(home) = env::var_os("SMALL_HOME") {
         return Ok(PathBuf::from(home));
     }
-    let user = env::var_os("HOME")
-        .ok_or_else(|| io::Error::other("neither SMALL_HOME nor HOME is set"))?;
+    let user = env::var_os("HOME").ok_or_else(|| io::Error::other("neither SMALL_HOME nor HOME is set"))?;
     Ok(PathBuf::from(user).join(".local/state/small"))
 }
 
 fn name(dir: &Path) -> String {
-    dir.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+    dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 fn install_first(versions: &Path) -> io::Result<()> {
@@ -100,12 +91,8 @@ fn install_first(versions: &Path) -> io::Result<()> {
     let first = versions.join("first");
     fs::create_dir_all(&first)?;
     let fresh = first.join(".small-engine");
-    fs::copy(&built, &fresh).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot install {}: {error}", built.display()),
-        )
-    })?;
+    fs::copy(&built, &fresh)
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot install {}: {error}", built.display())))?;
     fs::rename(&fresh, first.join("small-engine"))?;
     point(versions, "current", "first")
 }
@@ -128,11 +115,7 @@ struct End {
 fn start(version: &Path, args: &[OsString]) -> io::Result<End> {
     // By its real path, so that the engine can tell which version it is.
     let program = version.join("small-engine").canonicalize()?;
-    let mut child = Command::new(program)
-        .args(args)
-        .env("SMALL_LAUNCHED", "1")
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = Command::new(program).args(args).env("SMALL_LAUNCHED", "1").stderr(Stdio::piped()).spawn()?;
     let mut last = VecDeque::new();
     for line in BufReader::new(child.stderr.take().expect("piped")).split(b'\n') {
         let line = line?;
@@ -144,38 +127,21 @@ fn start(version: &Path, args: &[OsString]) -> io::Result<End> {
     }
     let status = child.wait()?;
     let errors = Vec::from(last).join("\n");
-    Ok(End {
-        code: status.code(),
-        signal: status.signal().unwrap_or_default(),
-        errors,
-    })
+    Ok(End { code: status.code(), signal: status.signal().unwrap_or_default(), errors })
 }
 
 /// Says what is wrong when the engine itself broke. A command or a job that failed is not that.
 fn broken(end: &io::Result<End>) -> Option<String> {
     match end {
         Err(error) => Some(format!("it cannot be started: {error}")),
-        Ok(End {
-            code: Some(code @ (BROKE | PANIC)),
-            ..
-        }) => Some(format!("exit code {code}")),
-        Ok(End {
-            code: None, signal, ..
-        }) if OWN_SIGNALS.contains(signal) => Some(format!("signal {signal}")),
+        Ok(End { code: Some(code @ (BROKE | PANIC)), .. }) => Some(format!("exit code {code}")),
+        Ok(End { code: None, signal, .. }) if OWN_SIGNALS.contains(signal) => Some(format!("signal {signal}")),
         Ok(_) => None,
     }
 }
 
-fn write_down(
-    versions: &Path,
-    version: &str,
-    good: &str,
-    why: &str,
-    errors: &str,
-) -> io::Result<()> {
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
+fn write_down(versions: &Path, version: &str, good: &str, why: &str, errors: &str) -> io::Result<()> {
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
     let line = format!(
         "{{\"at_unix\":{at},\"version\":{},\"good\":{},\"why\":{},\"errors\":{}}}\n",
         quoted(version),
@@ -183,11 +149,7 @@ fn write_down(
         quoted(why),
         quoted(errors)
     );
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(versions.join("broken.jsonl"))?
-        .write_all(line.as_bytes())
+    fs::OpenOptions::new().create(true).append(true).open(versions.join("broken.jsonl"))?.write_all(line.as_bytes())
 }
 
 /// The text as a JSON string.
@@ -211,22 +173,9 @@ mod tests {
 
     #[test]
     fn only_an_engine_that_broke_by_itself_is_broken() {
-        let end = |code, signal| {
-            broken(&Ok(End {
-                code,
-                signal,
-                errors: String::new(),
-            }))
-            .is_some()
-        };
+        let end = |code, signal| broken(&Ok(End { code, signal, errors: String::new() })).is_some();
         assert!(end(Some(70), 0) && end(Some(101), 0) && end(None, 6) && end(None, 11));
-        assert!(
-            !end(Some(0), 0)
-                && !end(Some(1), 0)
-                && !end(Some(75), 0)
-                && !end(None, 9)
-                && !end(None, 15)
-        );
+        assert!(!end(Some(0), 0) && !end(Some(1), 0) && !end(Some(75), 0) && !end(None, 9) && !end(None, 15));
         assert!(broken(&Err(io::Error::other("no such file"))).is_some());
     }
 

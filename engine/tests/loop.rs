@@ -12,23 +12,12 @@ struct World {
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@localhost",
-            "-c",
-            "commit.gpgSign=false",
-        ])
+        .args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgSign=false"])
         .current_dir(dir)
         .args(args)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
@@ -79,24 +68,11 @@ impl World {
                 script[role] = entries.clone();
             }
         }
-        symlink(
-            env!("CARGO_BIN_EXE_small-engine"),
-            dir.join("agent/scripted-agent"),
-        )
-        .unwrap();
+        symlink(env!("CARGO_BIN_EXE_small-engine"), dir.join("agent/scripted-agent")).unwrap();
         fs::write(dir.join("agent/script.json"), script.to_string()).unwrap();
         let role = |name: &str, model: &str| format!("[{name}]\nmodel='{model}'\neffort='low'\n");
-        let roles = [
-            role("worker", "a"),
-            role("reviewer", "b"),
-            role("investigator", "a"),
-            role("notebook", "c"),
-        ];
-        fs::write(
-            dir.join("seed/small.toml"),
-            format!("rounds = 2\n{}", roles.concat()),
-        )
-        .unwrap();
+        let roles = [role("worker", "a"), role("reviewer", "b"), role("investigator", "a"), role("notebook", "c")];
+        fs::write(dir.join("seed/small.toml"), format!("rounds = 2\n{}", roles.concat())).unwrap();
         fs::write(dir.join("seed/lines.txt"), "one\ntwo\nthree\n").unwrap();
         git(&dir, &["init", "-q", "--bare", "remote.git"]);
         let world = World { dir };
@@ -126,21 +102,12 @@ impl World {
 
     fn engine(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
-        command
-            .args(args)
-            .env("SMALL_HOME", self.dir.join("home"))
-            .output()
-            .unwrap()
+        command.args(args).env("SMALL_HOME", self.dir.join("home")).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
         let output = self.engine(args);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
@@ -165,17 +132,12 @@ impl World {
             .args(["show", &format!("{branch}:{path}")])
             .output()
             .unwrap();
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8(output.stdout).unwrap())
+        output.status.success().then(|| String::from_utf8(output.stdout).unwrap())
     }
 
     fn lines(&self, path: &str) -> Vec<Value> {
         let text = fs::read_to_string(self.dir.join("home").join(path)).unwrap_or_default();
-        text.lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
     /// What the agent was given in its calls, in order, with the role of each.
@@ -184,9 +146,7 @@ impl World {
             .map_while(|number| {
                 let start = format!("call-{number}-");
                 let files = fs::read_dir(self.dir.join("agent")).unwrap().flatten();
-                let name = files
-                    .map(|f| f.file_name().into_string().unwrap())
-                    .find(|name| name.starts_with(&start))?;
+                let name = files.map(|f| f.file_name().into_string().unwrap()).find(|name| name.starts_with(&start))?;
                 let text = fs::read_to_string(self.dir.join("agent").join(&name)).unwrap();
                 Some((name[start.len()..].to_owned(), text))
             })
@@ -194,19 +154,13 @@ impl World {
     }
 
     fn calls_of(&self, wanted: &str) -> Vec<String> {
-        self.calls()
-            .into_iter()
-            .filter(|(role, _)| role == wanted)
-            .map(|(_, text)| text)
-            .collect()
+        self.calls().into_iter().filter(|(role, _)| role == wanted).map(|(_, text)| text).collect()
     }
 
     fn repairs(&self) -> Vec<Value> {
         let jobs = fs::read_dir(self.dir.join("home/jobs")).unwrap().flatten();
         let asks = jobs.map(|job| fs::read_to_string(job.path().join("ask.json")).unwrap());
-        asks.map(|ask| serde_json::from_str(&ask).unwrap())
-            .filter(|ask: &Value| ask["from"] == "repair")
-            .collect()
+        asks.map(|ask| serde_json::from_str(&ask).unwrap()).filter(|ask: &Value| ask["from"] == "repair").collect()
     }
 }
 
@@ -218,124 +172,62 @@ fn a_request_lands_and_can_be_undone() {
     let world = World::new("lands", json!({"worker": [work, worker("other.txt", "x")]}));
     fs::write(world.dir.join("chat.txt"), "what we said before").unwrap();
     let chat = world.dir.join("chat.txt").display().to_string();
-    let id = world.ok(&[
-        "ask",
-        "write something, ann@home.example",
-        "--context",
-        &chat,
-    ]);
+    let id = world.ok(&["ask", "write something, ann@home.example", "--context", &chat]);
     world.ok(&["run", "--once"]);
     assert_eq!(world.state(&id), "landed");
     assert_eq!(world.file("target", "new.txt").as_deref(), Some("new\n"));
-    let message = git(
-        &world.dir.join("remote.git"),
-        &["show", "-s", "--format=%B", "target"],
-    );
-    assert_eq!(
-        message,
-        "Write new.txt\n\nWrite new.txt.\n\nMade-by: a test"
-    );
+    let message = git(&world.dir.join("remote.git"), &["show", "-s", "--format=%B", "target"]);
+    assert_eq!(message, "Write new.txt\n\nWrite new.txt.\n\nMade-by: a test");
 
     let calls = world.calls();
     let roles: Vec<&str> = calls.iter().map(|(role, _)| role.as_str()).collect();
     assert_eq!(roles, ["worker", "intent", "reviewer", "notebook"]);
-    assert!(
-        calls[0].1.contains("what we said before") && calls[1].1.contains("what we said before")
-    );
-    assert!(
-        calls[2].1.contains("--resume session-2"),
-        "the review goes on in the session of the first call"
-    );
-    assert!(
-        !calls[1].1.contains("Write new.txt") && !calls[2].1.contains("Write new.txt"),
-        "no word of the worker"
-    );
+    assert!(calls[0].1.contains("what we said before") && calls[1].1.contains("what we said before"));
+    assert!(calls[2].1.contains("--resume session-2"), "the review goes on in the session of the first call");
+    assert!(!calls[1].1.contains("Write new.txt") && !calls[2].1.contains("Write new.txt"), "no word of the worker");
 
-    assert_eq!(
-        world.file("notebook", "NOTEBOOK.md").as_deref(),
-        Some("- a lesson\n")
-    );
+    assert_eq!(world.file("notebook", "NOTEBOOK.md").as_deref(), Some("- a lesson\n"));
     let line: Value = serde_json::from_str(&world.file("notebook", "jobs.jsonl").unwrap()).unwrap();
     assert_eq!(line["words"], "write something, [withheld]");
-    assert_eq!(
-        (&line["outcome"], &line["cost_usd"]),
-        (&json!("landed"), &json!(0.04))
-    );
+    assert_eq!((&line["outcome"], &line["cost_usd"]), (&json!("landed"), &json!(0.04)));
 
     world.ok(&["undo", &id]);
     assert_eq!(world.state(&id), "undone");
     assert_eq!(world.file("target", "new.txt"), None);
     assert!(world.refused(&["undo", &id]).contains("already"));
     world.ok(&["run"]);
-    assert!(
-        world.file("target", "other.txt").is_some(),
-        "the follow-up ran as well"
-    );
-    assert_eq!(
-        git(
-            &world.dir.join("remote.git"),
-            &["branch", "--format=%(refname:short)"]
-        ),
-        "notebook\ntarget"
-    );
+    assert!(world.file("target", "other.txt").is_some(), "the follow-up ran as well");
+    assert_eq!(git(&world.dir.join("remote.git"), &["branch", "--format=%(refname:short)"]), "notebook\ntarget");
 }
 
 #[test]
 fn what_the_checks_find_goes_back_to_the_worker() {
     let script = json!({
-        "worker": [worker("broken.txt", "x"), {"sh": "rm broken.txt; echo y > fine.txt", "reply": done("Fix")}],
+        "worker": [worker("broken.txt", "x"), {"sh": "rm broken.txt; echo y > fine.txt", "reply": done("Fix"), "cost": 0.03}],
         "reviewer": [refuse("the greeting is rude"), pass()],
     });
     let world = World::new("back", script);
     let id = world.ok(&["ask", "be nice"]);
     world.ok(&["run"]);
     let job = world.show(&id);
-    assert_eq!(
-        (&job["state"], &job["round"]),
-        (&json!("landed"), &json!(1))
-    );
+    assert_eq!((&job["state"], &job["round"]), (&json!("landed"), &json!(1)));
     let calls = world.calls();
-    assert!(
-        calls[3].1.contains("--resume session-1") && calls[3].1.contains("the greeting is rude")
-    );
-    assert!(
-        calls[3].1.contains("test ! -e broken.txt"),
-        "the failed test is named: {}",
-        calls[3].1
-    );
-    assert!(
-        !calls[4].1.contains("--resume"),
-        "a new review starts a new session"
-    );
-    assert!(
-        calls[5].1.contains("the greeting is rude"),
-        "and is told what was found before"
-    );
-    // The scripted agent reports 0.01 for every call; that is this call's own cost.
-    assert_eq!(
-        job["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|call| call["cost_usd"] == 0.01)
-            .count(),
-        6
-    );
+    assert!(calls[3].1.contains("--resume session-1") && calls[3].1.contains("the greeting is rude"));
+    assert!(calls[3].1.contains("test ! -e broken.txt"), "the failed test is named: {}", calls[3].1);
+    assert!(!calls[4].1.contains("--resume"), "a new review starts a new session");
+    assert!(calls[5].1.contains("the greeting is rude"), "and is told what was found before");
+    // The worker's session has cost 0.03 by its second call, 0.01 of it in the first.
+    let second = job["calls"][3]["cost_usd"].as_f64().unwrap();
+    assert!((second - 0.02).abs() < 1e-9, "{second}");
 }
 
 #[test]
 fn an_ask_that_keeps_failing_ends_with_the_user() {
-    let world = World::new(
-        "gives-up",
-        json!({"worker": [stuck()], "investigator": [finding("wait")]}),
-    );
+    let world = World::new("gives-up", json!({"worker": [stuck()], "investigator": [finding("wait")]}));
     let id = world.ok(&["ask", "the impossible"]);
     world.ok(&["run"]);
     let job = world.show(&id);
-    assert_eq!(
-        (&job["state"], &job["attempt"]),
-        (&json!("needs_you"), &json!(3))
-    );
+    assert_eq!((&job["state"], &job["attempt"]), (&json!("needs_you"), &json!(3)));
     assert!(job["note"].as_str().unwrap().contains("it broke"));
     assert_eq!(world.lines("failures.jsonl").len(), 3);
     let second = &world.calls_of("worker")[1];
@@ -356,24 +248,15 @@ fn a_repair_goes_first_and_the_ask_runs_again_after_it() {
         world.ok(&["ask", "second"]);
         world.ok(&["run"]);
         assert_eq!(world.state(&id), "landed");
-        let log = git(
-            &world.dir.join("remote.git"),
-            &["log", "--format=%s", "--reverse", "target"],
-        );
-        assert_eq!(
-            log,
-            "Start\nWrite repair.txt\nWrite asked.txt\nWrite later.txt"
-        );
+        let log = git(&world.dir.join("remote.git"), &["log", "--format=%s", "--reverse", "target"]);
+        assert_eq!(log, "Start\nWrite repair.txt\nWrite asked.txt\nWrite later.txt");
         let (failures, repairs) = (world.lines("failures.jsonl"), world.repairs());
         assert_eq!(failures[0]["repair_job"], repairs[0]["id"]);
         assert_eq!(repairs[0]["repairs"], failures[0]["id"]);
         assert_eq!(repairs[0]["failing_case"], "the exact case");
         assert!(world.calls_of("reviewer")[0].contains("the exact case"));
         let report: Value = serde_json::from_str(&world.ok(&["report", "--json"])).unwrap();
-        assert_eq!(
-            (&report["repairs_held"], &report["without_help"]),
-            (&json!(1), &json!(2))
-        );
+        assert_eq!((&report["repairs_held"], &report["without_help"]), (&json!(1), &json!(2)));
     }
 }
 
@@ -410,20 +293,14 @@ fn the_investigator_can_have_a_repair_undone() {
     script["investigator"][1]["reply"]["undo"] = json!(repair);
     fs::write(&path, script.to_string()).unwrap();
     world.ok(&["run"]);
-    assert_eq!(
-        (world.state(&repair).as_str(), world.state(&id).as_str()),
-        ("undone", "landed")
-    );
+    assert_eq!((world.state(&repair).as_str(), world.state(&id).as_str()), ("undone", "landed"));
     assert_eq!(world.file("target", "repair.txt"), None);
 }
 
 #[test]
 fn a_question_waits_for_its_answer() {
     let question = json!({"reply": {"status": "question", "question": "red or blue?"}});
-    let world = World::new(
-        "question",
-        json!({"worker": [question, worker("blue.txt", "b")]}),
-    );
+    let world = World::new("question", json!({"worker": [question, worker("blue.txt", "b")]}));
     let id = world.ok(&["ask", "paint it"]);
     world.ok(&["run"]);
     assert_eq!(world.state(&id), "needs_you");
@@ -432,34 +309,19 @@ fn a_question_waits_for_its_answer() {
     world.ok(&["run"]);
     assert_eq!(world.state(&id), "landed");
     let calls = world.calls();
-    assert!(
-        calls[1].1.contains("--resume session-1") && calls[1].1.contains("The user answers: blue")
-    );
-    assert!(
-        calls[2].1.contains("red or blue?"),
-        "the reviewer knows what was asked and answered"
-    );
-    assert!(
-        world
-            .refused(&["answer", &id, "red"])
-            .contains("has not asked")
-    );
+    assert!(calls[1].1.contains("--resume session-1") && calls[1].1.contains("The user answers: blue"));
+    assert!(calls[2].1.contains("red or blue?"), "the reviewer knows what was asked and answered");
+    assert!(world.refused(&["answer", &id, "red"]).contains("has not asked"));
 }
 
 #[test]
 fn nothing_changed_needs_the_reviewer_to_agree() {
     let nothing = json!({"reply": done("Nothing to do")});
-    let world = World::new(
-        "nothing",
-        json!({"worker": [nothing], "reviewer": [refuse("it is not there"), pass()]}),
-    );
+    let world = World::new("nothing", json!({"worker": [nothing], "reviewer": [refuse("it is not there"), pass()]}));
     let id = world.ok(&["ask", "check that it is there"]);
     world.ok(&["run"]);
     let job = world.show(&id);
-    assert_eq!(
-        (&job["state"], &job["round"], &job["commit"]),
-        (&json!("landed"), &json!(1), &Value::Null)
-    );
+    assert_eq!((&job["state"], &job["round"], &job["commit"]), (&json!("landed"), &json!(1), &Value::Null));
 }
 
 #[test]
@@ -490,11 +352,72 @@ fn the_daily_limit_stops_the_run_and_the_work_goes_on_later() {
     world.ok(&["run"]);
     assert_eq!(world.state(&id), "landed");
     let roles: Vec<String> = world.calls().into_iter().map(|(role, _)| role).collect();
-    assert_eq!(
-        roles,
-        ["worker", "intent", "reviewer"],
-        "nothing was done twice"
-    );
+    assert_eq!(roles, ["worker", "intent", "reviewer"], "nothing was done twice");
+}
+
+#[test]
+fn a_secret_never_leaves() {
+    let Ok(scanner) = std::env::var("SMALL_TEST_GITLEAKS").or_else(|_| {
+        let found = Command::new("sh").args(["-c", "command -v gitleaks"]).output().unwrap().stdout;
+        String::from_utf8(found).ok().filter(|path| !path.is_empty()).ok_or(())
+    }) else {
+        return eprintln!("not checked: gitleaks is not installed");
+    };
+    // Put together here so that no scanner takes this file for a leak.
+    let key = ["AKIA", "Z7QK3MPLX4NV2RTB"].concat();
+    let leak = worker("key.txt", &format!("id = {key}\n"));
+    let mut in_text = json!({"sh": "echo none > key.txt", "reply": done("No key")});
+    in_text["reply"]["summary"] = json!(format!("Took out {key}"));
+    let world = World::new("secret", json!({"worker": [leak, in_text], "investigator": [finding("wait")]}));
+    let owner = world.dir.join("home/owner.toml");
+    let text = fs::read_to_string(&owner).unwrap();
+    fs::write(&owner, format!("gitleaks = '{}'\n{text}", scanner.trim())).unwrap();
+    let id = world.ok(&["ask", "keep a key"]);
+    world.ok(&["run", "--once"]);
+    let job = world.show(&id);
+    let what = job["failure"]["what"].as_str().unwrap();
+    assert!(what.contains("aws-access-token") && what.contains("the commit message") && !what.contains(&key), "{what}");
+    assert!(world.calls_of("worker")[1].contains("what looks like a secret (aws-access-token) in key.txt, line 1"));
+    assert_eq!(git(&world.dir.join("remote.git"), &["log", "--all", "--format=%s"]), "Start");
+}
+
+/// A change to the engine itself: here a tiny crate that passes for it, whose selftest ends as told.
+fn change_the_engine(name: &str, selftest: &str) -> (World, String, Output) {
+    let manifest = "[package]\nname = \"small-engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let lock = "version = 4\n\n[[package]]\nname = \"small-engine\"\nversion = \"0.1.0\"\n";
+    let work = json!({"reply": done("A new engine")});
+    let mut files = json!({"worker": [work], "investigator": [finding("wait")]});
+    let sources = [
+        ("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"engine\"]\n".to_owned()),
+        ("Cargo.lock", lock.to_owned()),
+        ("engine/Cargo.toml", manifest.to_owned()),
+        ("engine/src/main.rs", format!("fn main() {{ {selftest} }}\n")),
+    ];
+    let writes: Vec<String> = sources.iter().map(|(path, text)| format!("cat > {path} <<'EOF'\n{text}EOF\n")).collect();
+    files["worker"][0]["sh"] = json!(format!("mkdir -p engine/src\n{}", writes.concat()));
+    let world = World::new(name, files);
+    let id = world.ok(&["ask", "a better engine"]);
+    let output = world.engine(&["run"]);
+    (world, id, output)
+}
+
+#[test]
+fn a_change_to_the_engine_is_built_tried_and_installed() {
+    let (world, id, output) = change_the_engine("new-engine", "");
+    assert_eq!(output.status.code(), Some(75), "{}", String::from_utf8_lossy(&output.stderr));
+    let commit = world.show(&id)["commit"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read_link(world.dir.join("home/versions/current")).unwrap(), Path::new(&commit));
+    assert!(world.dir.join("home/versions").join(commit).join("small-engine").is_file());
+}
+
+#[test]
+fn a_new_engine_that_fails_its_selftest_is_not_installed_but_investigated() {
+    let (world, id, output) = change_the_engine("bad-engine", "panic!(\"no good\")");
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(world.state(&id), "landed");
+    assert!(!world.dir.join("home/versions/current").exists());
+    assert_eq!(world.lines("failures.jsonl")[0]["stage"], "engine");
+    assert!(world.calls_of("investigator")[0].contains("no good"));
 }
 
 /// A test command that, once, pushes something else to the target branch, as somebody else might in that moment.
@@ -515,25 +438,15 @@ fn a_change_that_still_fits_after_the_target_moved_is_tested_again() {
     world.ok(&["run"]);
     let job = world.show(&id);
     assert_eq!(job["state"], "landed");
-    assert!(
-        world.file("target", "mine.txt").is_some() && world.file("target", "theirs.txt").is_some()
-    );
-    let count = |name: &str| {
-        job["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|event| event["event"] == name)
-            .count()
-    };
+    assert!(world.file("target", "mine.txt").is_some() && world.file("target", "theirs.txt").is_some());
+    let count = |name: &str| job["events"].as_array().unwrap().iter().filter(|event| event["event"] == name).count();
     assert_eq!((count("tested"), count("reviewed")), (2, 1));
 }
 
 #[test]
 fn a_change_that_no_longer_fits_goes_back_to_the_worker() {
     let merge = "git merge -q origin/target || (echo both > lines.txt && git add lines.txt && git commit -qm Merge)";
-    let script =
-        json!({"worker": [worker("lines.txt", "mine\n"), {"sh": merge, "reply": done("Both")}]});
+    let script = json!({"worker": [worker("lines.txt", "mine\n"), {"sh": merge, "reply": done("Both")}]});
     let world = World::new("conflict", script);
     world.owner(&push_by_another(&world, "lines.txt"), 1.0);
     let id = world.ok(&["ask", "mine"]);
@@ -546,16 +459,80 @@ fn a_change_that_no_longer_fits_goes_back_to_the_worker() {
 #[test]
 fn an_undo_that_does_not_fit_any_more_goes_to_the_worker() {
     let lines = |text: &str| worker("lines.txt", text);
-    let world = World::new(
-        "undo-conflict",
-        json!({"worker": [lines("first\n"), lines("second\n"), lines("x\n")]}),
-    );
+    let world = World::new("undo-conflict", json!({"worker": [lines("first\n"), lines("second\n"), lines("x\n")]}));
     let id = world.ok(&["ask", "first"]);
     world.ok(&["ask", "second"]);
     world.ok(&["run"]);
     assert!(world.refused(&["undo", &id]).contains("is queued to do it"));
     world.ok(&["run"]);
     assert_eq!(world.state(&id), "undone");
+}
+
+/// Stands in for `gh` and GitHub: checks fail while `bad.txt` is in the commit, and pull requests are kept in files.
+const GH: &str = r#"#!/bin/sh
+cd "$(dirname "$0")"; g="git --git-dir=../remote.git"; method=$3; path=$4
+[ "$5" = --input ] && cat > body
+echo "$method $path" >> log
+case "$method $path" in
+"GET "*check-runs*)
+  sha=${path#*commits/}; sha=${sha%%/*}; end=success
+  $g cat-file -e "$sha:bad.txt" 2>/dev/null && end=failure
+  echo "{\"check_runs\":[{\"id\":5,\"name\":\"check\",\"status\":\"completed\",\"conclusion\":\"$end\"}]}" ;;
+"GET "*/jobs/5/logs) echo "the log says no" ;;
+"GET "*/pulls\?*) [ -e pull ] && echo "[$(cat pull)]" || echo "[]" ;;
+"POST "*/pulls)
+  cp body opened; sha=$($g rev-parse "$(sed 's/.*"head":"\([^"]*\)".*/\1/' body)")
+  echo "{\"number\":7,\"state\":\"open\",\"merged_at\":null,\"head\":{\"sha\":\"$sha\"}}" > pull; cat pull ;;
+"PUT "*/pulls/7/merge)
+  sha=$(sed 's/.*"sha":"\([^"]*\)".*/\1/' body)
+  new=$($g -c user.name=g -c user.email=g@g commit-tree "$sha^{tree}" -p target -m "Merged by GitHub")
+  $g update-ref refs/heads/target "$new"
+  echo "{\"number\":7,\"state\":\"closed\",\"merged_at\":\"now\",\"merge_commit_sha\":\"$new\",\"head\":{\"sha\":\"$sha\"}}" > pull
+  [ -e die ] && rm die && kill -9 $PPID
+  echo "{\"sha\":\"$new\",\"merged\":true}" ;;
+*) echo "refused" >&2; exit 1 ;;
+esac
+"#;
+
+#[test]
+fn on_github_a_change_lands_by_pull_request() {
+    let fixed = json!({"sh": "rm bad.txt; echo g > good.txt", "reply": done("Good")});
+    let world = World::new("github", json!({"worker": [worker("bad.txt", "b"), fixed]}));
+    let bin = world.dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for (name, script) in [("gh", GH), ("gitleaks", "#!/bin/sh\ncat > /dev/null; echo '[]'\n")] {
+        fs::write(bin.join(name), script).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The merge happens, but the run dies before it hears of it.
+    fs::write(bin.join("die"), "").unwrap();
+    let owner = world.dir.join("home/owner.toml");
+    let text = fs::read_to_string(&owner).unwrap().replace("'local'", "'github'") + "footer = 'The footer'\n";
+    let here = format!("{}/remote.git", world.dir.display());
+    fs::write(&owner, text.replace(&here, "https://github.com/o/r.git")).unwrap();
+    let run = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
+        command.arg("run").env("SMALL_HOME", world.dir.join("home"));
+        command.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", format!("url.{here}.insteadOf"));
+        command.env("GIT_CONFIG_VALUE_0", "https://github.com/o/r.git").output().unwrap()
+    };
+    let id = world.ok(&["ask", "be good"]);
+    assert_eq!(run().status.code(), None);
+    assert_eq!(world.state(&id), "landing");
+    let second = run();
+    assert_eq!(second.status.code(), Some(0), "{}", String::from_utf8_lossy(&second.stderr));
+    let job = world.show(&id);
+    assert_eq!((&job["state"], &job["round"]), (&json!("landed"), &json!(1)));
+    assert!(world.calls_of("worker")[1].contains("the log says no"));
+    let log = git(&world.dir.join("remote.git"), &["log", "--format=%H %s", "target"]);
+    assert_eq!(log.lines().count(), 2, "merged once: {log}");
+    assert!(log.starts_with(&format!("{} Merged by GitHub", job["commit"].as_str().unwrap())));
+    let opened: Value = serde_json::from_str(&fs::read_to_string(bin.join("opened")).unwrap()).unwrap();
+    assert_eq!((&opened["title"], &opened["base"]), (&json!("Good"), &json!("target")));
+    assert!(opened["body"].as_str().unwrap().ends_with("The footer"));
+    // Deleting the branch was refused. That is noted and does no harm.
+    assert!(job["events"].as_array().unwrap().iter().any(|event| event["event"] == "branch_left_behind"));
 }
 
 /// Kills the run at the moments when the engine runs git, and lets the next run go on.
@@ -567,18 +544,11 @@ fn a_run_killed_at_any_step_is_finished_by_the_next() {
     // A git that kills the engine at its n-th call, before or after doing what was asked.
     let bin = world.dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let real = String::from_utf8(
-        Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
     let real = real.trim();
     let count = world.dir.join("count").display().to_string();
     let script = format!(
-        "#!/bin/sh\nn=$(($(cat {count}) + 1)); echo $n > {count}\n\
+        "#!/bin/sh\nexec 9> {count}.lock; flock 9; n=$(($(cat {count}) + 1)); echo $n > {count}; exec 9>&-\n\
          if [ $n = \"$KILL_AT\" ] && [ \"$KILL_WHEN\" = before ]; then kill -9 $PPID; exit 1; fi\n\
          {real} \"$@\"; code=$?\n\
          if [ $n = \"$KILL_AT\" ]; then kill -9 $PPID; fi\nexit $code\n"
@@ -589,15 +559,8 @@ fn a_run_killed_at_any_step_is_finished_by_the_next() {
     let run = |kill_at: usize, when: &str| {
         fs::write(&count, "0").unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
-        command
-            .arg("run")
-            .env("SMALL_HOME", world.dir.join("home"))
-            .env("PATH", &path);
-        command
-            .env("KILL_AT", kill_at.to_string())
-            .env("KILL_WHEN", when)
-            .output()
-            .unwrap()
+        command.arg("run").env("SMALL_HOME", world.dir.join("home")).env("PATH", &path);
+        command.env("KILL_AT", kill_at.to_string()).env("KILL_WHEN", when).output().unwrap()
     };
     // One job whose every run is killed a little later than the one before, until a run gets through.
     for (when, step) in [("before", 2), ("after", 1)] {
@@ -614,27 +577,15 @@ fn a_run_killed_at_any_step_is_finished_by_the_next() {
             if output.status.success() {
                 break;
             }
-            assert_eq!(
-                output.status.code(),
-                None,
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(output.status.code(), None, "{}", String::from_utf8_lossy(&output.stderr));
             kills += 1;
             assert!(kills < 200, "it never gets through");
         }
         assert!(kills > 10, "it was killed only {kills} times");
         let job = world.show(&id);
-        assert_eq!(
-            (&job["state"], &job["attempt"]),
-            (&json!("landed"), &json!(1)),
-            "{job:#}"
-        );
+        assert_eq!((&job["state"], &job["attempt"]), (&json!("landed"), &json!(1)), "{job:#}");
         assert_eq!(world.file("target", "new.txt").as_deref(), Some("new\n"));
-        let log = git(
-            &world.dir.join("remote.git"),
-            &["log", "--format=%s", "target", "-2"],
-        );
+        let log = git(&world.dir.join("remote.git"), &["log", "--format=%s", "target", "-2"]);
         assert_eq!(log, "Write new.txt\nAgain", "it landed once");
         let lines = world.file("notebook", "jobs.jsonl").unwrap();
         assert_eq!(lines.lines().filter(|line| line.contains(&id)).count(), 1);
@@ -650,26 +601,16 @@ fn a_call_that_was_cut_off_is_taken_up_in_its_session() {
     assert_eq!(world.engine(&["run"]).status.code(), None);
     assert_eq!(world.state(&id), "working");
     world.ok(&["run"]);
-    assert!(
-        world.file("target", "half.txt").is_some() && world.file("target", "rest.txt").is_some()
-    );
+    assert!(world.file("target", "half.txt").is_some() && world.file("target", "rest.txt").is_some());
     let second = &world.calls()[1].1;
-    assert!(
-        second.contains("--resume session-1")
-            && second.ends_with("You were interrupted. Carry on."),
-        "{second}"
-    );
+    assert!(second.contains("--resume session-1") && second.ends_with("You were interrupted. Carry on."), "{second}");
 }
 
 #[test]
 fn settings_with_one_model_for_both_are_refused() {
     let world = World::new("same-model", json!({"worker": [worker("a.txt", "a")]}));
     let path = world.dir.join("seed/small.toml");
-    fs::write(
-        &path,
-        fs::read_to_string(&path).unwrap().replace("'b'", "'a'"),
-    )
-    .unwrap();
+    fs::write(&path, fs::read_to_string(&path).unwrap().replace("'b'", "'a'")).unwrap();
     world.push_to_target("Same model");
     let id = world.ok(&["ask", "a"]);
     assert!(world.refused(&["run"]).contains("must differ"));
@@ -687,10 +628,7 @@ fn a_broken_version_the_launcher_wrote_down_is_investigated_once() {
     world.ok(&["run"]);
     world.ok(&["run"]);
     let failures = world.lines("failures.jsonl");
-    assert_eq!(
-        (failures.len(), &failures[0]["stage"]),
-        (1, &json!("engine"))
-    );
+    assert_eq!((failures.len(), &failures[0]["stage"]), (1, &json!("engine")));
     let looked = world.calls_of("investigator");
     assert!(looked.len() == 1 && looked[0].contains("boom"));
     assert!(world.file("target", "repair.txt").is_some());

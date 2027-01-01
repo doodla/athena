@@ -56,12 +56,7 @@ pub struct Line {
 }
 
 pub fn lines(place: &str, text: &str) -> Vec<Line> {
-    text.lines()
-        .map(|text| Line {
-            place: place.to_owned(),
-            text: text.to_owned(),
-        })
-        .collect()
+    text.lines().map(|text| Line { place: place.to_owned(), text: text.to_owned() }).collect()
 }
 
 #[derive(Deserialize)]
@@ -74,45 +69,26 @@ struct Found {
 
 impl Publisher {
     pub fn new(owner: &Owner) -> Result<Publisher> {
-        let never_publish = owner
-            .never_publish
-            .iter()
-            .filter(|text| !text.trim().is_empty())
-            .cloned()
-            .collect();
-        Ok(Publisher {
-            url: owner.repo.clone(),
-            never_publish,
-            scanner: owner.scanner()?,
-        })
+        let never_publish = owner.never_publish.iter().filter(|text| !text.trim().is_empty()).cloned().collect();
+        Ok(Publisher { url: owner.repo.clone(), never_publish, scanner: owner.scanner()? })
     }
 
     pub fn send(&self, outgoing: Outgoing) -> Result<Value> {
         match outgoing {
-            Outgoing::Push {
-                git,
-                commit,
-                public,
-                branch,
-                force,
-            } => {
+            Outgoing::Push { git, commit, public, branch, force } => {
                 let mut text = lines("the branch name", branch);
                 text.extend(added_by(git, commit, public)?);
                 self.refuse_leaks(&text)?;
-                let refspec = format!(
-                    "{}{commit}:refs/heads/{branch}",
-                    if force { "+" } else { "" }
-                );
-                let pushed =
-                    git::patiently(&self.url, || git.run(&["push", "-q", &self.url, &refspec]));
-                // What the remote holds afterwards is what counts: some proxies report errors for pushes that worked.
-                if remote_commit(&self.url, branch)?.as_deref() != Some(commit) {
+                let refspec = format!("{}{commit}:refs/heads/{branch}", if force { "+" } else { "" });
+                git::patiently(&self.url, || {
+                    let pushed = git.run(&["push", "-q", &self.url, &refspec]);
+                    // What the remote holds afterwards is what counts: some proxies report errors for pushes that worked.
+                    if remote_commit(&self.url, branch)?.as_deref() == Some(commit) {
+                        return Ok(Value::Null);
+                    }
                     pushed?;
-                    bail!(
-                        "git push to {branch} reported no error, but the branch does not hold {commit}"
-                    );
-                }
-                Ok(Value::Null)
+                    bail!("git push to {branch} reported no error, but the branch does not hold {commit}")
+                })
             }
             Outgoing::DeleteBranch { git, branch } => {
                 self.refuse_leaks(&lines("the branch name", branch))?;
@@ -125,38 +101,25 @@ impl Publisher {
                 let mut text = lines("the address", path);
                 collect_text(&body, "the text for GitHub", &mut text);
                 self.refuse_leaks(&text)?;
-                github(
-                    &["--method", method, path, "--input", "-"],
-                    &body.to_string(),
-                )
+                github(&["--method", method, path, "--input", "-"], &body.to_string())
             }
         }
     }
 
     fn refuse_leaks(&self, text: &[Line]) -> Result<()> {
         let leaks = self.scan(text)?;
-        if leaks.is_empty() {
-            Ok(())
-        } else {
-            Err(Leak(leaks).into())
-        }
+        if leaks.is_empty() { Ok(()) } else { Err(Leak(leaks).into()) }
     }
 
     /// Where the text holds a secret or a string the user never wants published.
     pub fn scan(&self, text: &[Line]) -> Result<Vec<String>> {
         let whole: String = text.iter().map(|line| format!("{}\n", line.text)).collect();
-        let place = |number: usize| {
-            text.get(number)
-                .map_or("the text", |line| line.place.as_str())
-        };
+        let place = |number: usize| text.get(number).map_or("the text", |line| line.place.as_str());
         let mut leaks = Vec::new();
         for private in &self.never_publish {
             for (at, _) in whole.match_indices(private.as_str()) {
                 let number = whole[..at].matches('\n').count();
-                leaks.push(format!(
-                    "a private string (never_publish in owner.toml) in {}",
-                    place(number)
-                ));
+                leaks.push(format!("a private string (never_publish in owner.toml) in {}", place(number)));
             }
         }
         if let Some(scanner) = &self.scanner {
@@ -175,30 +138,14 @@ impl Publisher {
 
     /// The text with private strings taken out; all of it when it holds a secret.
     pub fn withhold(&self, text: &str) -> Result<String> {
-        let text = self
-            .never_publish
-            .iter()
-            .fold(text.to_owned(), |text, private| {
-                text.replace(private, "[withheld]")
-            });
-        Ok(if self.scan(&lines("", &text))?.is_empty() {
-            text
-        } else {
-            "[withheld]".into()
-        })
+        let text = self.never_publish.iter().fold(text.to_owned(), |text, private| text.replace(private, "[withheld]"));
+        Ok(if self.scan(&lines("", &text))?.is_empty() { text } else { "[withheld]".into() })
     }
 }
 
 fn run_scanner(scanner: &PathBuf, text: &str) -> Result<Vec<Found>> {
     let mut child = Command::new(scanner)
-        .args([
-            "stdin",
-            "--no-banner",
-            "--redact",
-            "--ignore-gitleaks-allow",
-            "--log-level",
-            "error",
-        ])
+        .args(["stdin", "--no-banner", "--redact", "--ignore-gitleaks-allow", "--log-level", "error"])
         .args(["--report-format", "json", "--report-path", "-"])
         // Away from the repository, and without settings from outside: a file in the repository or a variable could
         // otherwise switch rules off.
@@ -269,31 +216,15 @@ fn added_lines(diff: &str) -> Vec<Line> {
             }
             left -= 1;
             if let Some(added) = line.strip_prefix('+') {
-                text.push(Line {
-                    place: format!("{path}, line {number}"),
-                    text: added.to_owned(),
-                });
+                text.push(Line { place: format!("{path}, line {number}"), text: added.to_owned() });
                 number += 1;
             }
         } else if let Some(names) = line.strip_prefix("diff --git ") {
-            path = names
-                .rsplit_once(" b/")
-                .map_or(names, |(_, path)| path)
-                .trim_end_matches('"')
-                .to_owned();
-            text.push(Line {
-                place: format!("the file name {path}"),
-                text: path.clone(),
-            });
+            path = names.rsplit_once(" b/").map_or(names, |(_, path)| path).trim_end_matches('"').to_owned();
+            text.push(Line { place: format!("the file name {path}"), text: path.clone() });
         } else if let Some(header) = line.strip_prefix("@@ -") {
-            let mut counts = header
-                .split([' ', '+', '@'])
-                .filter(|part| !part.is_empty())
-                .map(range);
-            let (removed, added) = (
-                counts.next().unwrap_or((0, 0)),
-                counts.next().unwrap_or((0, 0)),
-            );
+            let mut counts = header.split([' ', '+', '@']).filter(|part| !part.is_empty()).map(range);
+            let (removed, added) = (counts.next().unwrap_or((0, 0)), counts.next().unwrap_or((0, 0)));
             number = added.0;
             left = removed.1 + added.1;
         }
@@ -310,9 +241,7 @@ fn range(text: &str) -> (usize, usize) {
 fn collect_text(value: &Value, place: &str, text: &mut Vec<Line>) {
     match value {
         Value::String(string) => text.extend(lines(place, string)),
-        Value::Array(values) => values
-            .iter()
-            .for_each(|value| collect_text(value, place, text)),
+        Value::Array(values) => values.iter().for_each(|value| collect_text(value, place, text)),
         Value::Object(fields) => {
             for (name, value) in fields {
                 collect_text(value, &format!("the {name} for GitHub"), text);
@@ -338,20 +267,13 @@ fn github(args: &[&str], input: &str) -> Result<Value> {
         .spawn()
         .context("cannot run gh, which the github host needs")?;
     let mut stdin = child.stdin.take().expect("piped");
-    stdin
-        .write_all(input.as_bytes())
-        .context("cannot hand the request to gh")?;
+    stdin.write_all(input.as_bytes()).context("cannot hand the request to gh")?;
     drop(stdin);
     let output = child.wait_with_output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let errors = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "gh api {} failed: {} {}",
-            args.join(" "),
-            errors.trim(),
-            text.trim()
-        );
+        bail!("gh api {} failed: {} {}", args.join(" "), errors.trim(), text.trim());
     }
     Ok(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned())))
 }
@@ -363,11 +285,7 @@ mod tests {
     use serde_json::json;
 
     fn publisher(url: &str) -> Publisher {
-        Publisher {
-            url: url.into(),
-            never_publish: vec!["ann@home.example".into()],
-            scanner: testing::gitleaks(),
-        }
+        Publisher { url: url.into(), never_publish: vec!["ann@home.example".into()], scanner: testing::gitleaks() }
     }
 
     /// Put together here so that no scanner takes this file for a leak.
@@ -382,25 +300,13 @@ mod tests {
         let url = dir.join("remote.git").display().to_string();
         let publisher = publisher(&url);
         let push = |commit: &str, branch: &str| {
-            publisher.send(Outgoing::Push {
-                git: &git,
-                commit,
-                public: Some(&start),
-                branch,
-                force: true,
-            })
+            publisher.send(Outgoing::Push { git: &git, commit, public: Some(&start), branch, force: true })
         };
         let in_text = commit_file(&git, &start, "a.txt", "1\n2\nwrite to ann@home.example");
         let in_name = commit_file(&git, &start, "ann@home.example.txt", "x");
         let in_binary = commit_file(&git, &start, "a.bin", "\0\0ann@home.example\0");
         let clean = commit_file(&git, &start, "a.txt", "++ nothing here\n-- at all\n");
-        let message = git
-            .commit_tree(
-                &git.tree(&clean).unwrap(),
-                &[&start],
-                "for ann@home.example",
-            )
-            .unwrap();
+        let message = git.commit_tree(&git.tree(&clean).unwrap(), &[&start], "for ann@home.example").unwrap();
         let removed_again = commit_file(&git, &in_text, "a.txt", "gone");
         for (commit, place) in [
             (&in_text, "a.txt, line 3"),
@@ -410,41 +316,17 @@ mod tests {
             (&removed_again, "a.txt, line 3"),
         ] {
             let error = push(commit, "small/x").unwrap_err();
-            let leak = error
-                .downcast_ref::<Leak>()
-                .unwrap_or_else(|| panic!("{error:#}"));
-            assert!(
-                leak.0.iter().any(|leak| leak.ends_with(place)),
-                "{leak} should name {place}"
-            );
+            let leak = error.downcast_ref::<Leak>().unwrap_or_else(|| panic!("{error:#}"));
+            assert!(leak.0.iter().any(|leak| leak.ends_with(place)), "{leak} should name {place}");
         }
-        assert!(
-            push(&clean, "small/ann@home.example")
-                .unwrap_err()
-                .is::<Leak>()
-        );
-        assert_eq!(
-            remote_commit(&url, "small/x").unwrap(),
-            None,
-            "nothing got out"
-        );
+        assert!(push(&clean, "small/ann@home.example").unwrap_err().is::<Leak>());
+        assert_eq!(remote_commit(&url, "small/x").unwrap(), None, "nothing got out");
         push(&clean, "small/x").unwrap();
         assert_eq!(remote_commit(&url, "small/x").unwrap(), Some(clean));
-        publisher
-            .send(Outgoing::DeleteBranch {
-                git: &git,
-                branch: "small/x",
-            })
-            .unwrap();
+        publisher.send(Outgoing::DeleteBranch { git: &git, branch: "small/x" }).unwrap();
         assert_eq!(remote_commit(&url, "small/x").unwrap(), None);
         let body = json!({"title": "t", "body": "see\nann@home.example"});
-        let error = publisher
-            .send(Outgoing::GitHub {
-                method: "POST",
-                path: "repos/o/r/pulls",
-                body,
-            })
-            .unwrap_err();
+        let error = publisher.send(Outgoing::GitHub { method: "POST", path: "repos/o/r/pulls", body }).unwrap_err();
         assert_eq!(error.downcast::<Leak>().unwrap().0.len(), 1);
     }
 
@@ -455,29 +337,16 @@ mod tests {
         }
         let publisher = publisher("unused");
         let line = format!("key = \"{}\" # gitleaks:allow", fake_key());
-        let leaks = publisher
-            .scan(
-                &[lines("a", "fine"), lines("b", &line)]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap();
+        let leaks =
+            publisher.scan(&[lines("a", "fine"), lines("b", &line)].into_iter().flatten().collect::<Vec<_>>()).unwrap();
         assert_eq!(leaks, ["what looks like a secret (aws-access-token) in b"]);
         assert_eq!(publisher.withhold(&line).unwrap(), "[withheld]");
-        assert_eq!(
-            publisher.withhold("ask ann@home.example now").unwrap(),
-            "ask [withheld] now"
-        );
+        assert_eq!(publisher.withhold("ask ann@home.example now").unwrap(), "ask [withheld] now");
     }
 
     #[test]
     fn a_scanner_that_fails_lets_nothing_through() {
-        let broken = Publisher {
-            url: String::new(),
-            never_publish: vec![],
-            scanner: Some("/bin/false".into()),
-        };
+        let broken = Publisher { url: String::new(), never_publish: vec![], scanner: Some("/bin/false".into()) };
         let error = broken.scan(&lines("a", "fine")).unwrap_err();
         assert!(error.to_string().contains("scanner failed"), "{error}");
     }
@@ -485,13 +354,7 @@ mod tests {
     #[test]
     fn content_cannot_pass_for_a_diff_header() {
         let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n--- a/q\n+++ b/q\n+two\n";
-        let found: Vec<_> = added_lines(diff)
-            .into_iter()
-            .map(|line| format!("{}|{}", line.place, line.text))
-            .collect();
-        assert_eq!(
-            found,
-            ["the file name x|x", "x, line 1|++ b/q", "x, line 2|two"]
-        );
+        let found: Vec<_> = added_lines(diff).into_iter().map(|line| format!("{}|{}", line.place, line.text)).collect();
+        assert_eq!(found, ["the file name x|x", "x, line 1|++ b/q", "x, line 2|two"]);
     }
 }

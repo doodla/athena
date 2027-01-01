@@ -127,13 +127,9 @@ pub fn records(home: &Home, job: &str) -> Result<Vec<(u32, Record)>> {
     if dir.exists() {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
-            let number = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.split('-').next()?.parse().ok());
-            if let (Some(number), Some("json")) =
-                (number, path.extension().and_then(|end| end.to_str()))
-            {
+            let number =
+                path.file_name().and_then(|name| name.to_str()).and_then(|name| name.split('-').next()?.parse().ok());
+            if let (Some(number), Some("json")) = (number, path.extension().and_then(|end| end.to_str())) {
                 records.push((number, read_json(&path)?));
             }
         }
@@ -145,10 +141,7 @@ pub fn records(home: &Home, job: &str) -> Result<Vec<(u32, Record)>> {
 /// The last call made for a step, if the step got that far before.
 pub fn last_for(home: &Home, job: &str, role: Role, step: &str) -> Result<Option<Record>> {
     let records = records(home, job)?;
-    Ok(records
-        .into_iter()
-        .map(|(_, record)| record)
-        .rfind(|record| record.role == role && record.step == step))
+    Ok(records.into_iter().map(|(_, record)| record).rfind(|record| record.role == role && record.step == step))
 }
 
 /// What was spent since the user's day began, and how many calls ended without saying what they cost.
@@ -169,13 +162,7 @@ pub fn spent_today(home: &Home, owner: &Owner) -> Result<(f64, usize)> {
 
 /// Gets the agent's reply for one step of a job. A reply that was already given is not asked for again, and a call
 /// that was cut off is taken up where it stopped.
-pub fn call(
-    home: &Home,
-    owner: &Owner,
-    settings: &Settings,
-    mut call: Call,
-    tick: &mut dyn FnMut(),
-) -> Result<Reply> {
+pub fn call(home: &Home, owner: &Owner, settings: &Settings, mut call: Call, tick: &mut dyn FnMut()) -> Result<Reply> {
     if let Some(record) = last_for(home, call.job, call.role, &call.step)? {
         match (record.result, record.error, record.session) {
             (Some(value), _, Some(session)) => return Ok(Reply { value, session }),
@@ -193,10 +180,7 @@ pub fn call(
                 silences += 1;
                 call.resume = Some((session, INTERRUPTED.into()));
             }
-            End::Silent(_) => bail!(
-                "the {} gave no sign of life for 60 minutes and was stopped",
-                call.role.name()
-            ),
+            End::Silent(_) => bail!("the {} gave no sign of life for 60 minutes and was stopped", call.role.name()),
             End::OutOfBudget => return Err(nothing_left(owner)),
             End::Failed(error) => bail!("the {} call failed: {error}", call.role.name()),
         }
@@ -212,13 +196,7 @@ fn nothing_left(owner: &Owner) -> anyhow::Error {
     .into()
 }
 
-fn run(
-    home: &Home,
-    owner: &Owner,
-    settings: &Settings,
-    call: &Call,
-    tick: &mut dyn FnMut(),
-) -> Result<End> {
+fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call, tick: &mut dyn FnMut()) -> Result<End> {
     let left = owner.daily_usd - spent_today(home, owner)?.0;
     if left < 0.01 {
         return Err(nothing_left(owner));
@@ -248,58 +226,35 @@ fn run(
     let mut command = Command::new(&owner.agent_program);
     command.args(["-p", "--output-format", "stream-json", "--verbose"]);
     if let Some(text) = call.role.instructions() {
-        let file = home
-            .0
-            .join("instructions")
-            .join(format!("{}.md", call.role.name()));
+        let file = home.0.join("instructions").join(format!("{}.md", call.role.name()));
         write_atomic(&file, text.as_bytes())?;
         command.arg("--append-system-prompt-file").arg(file);
     }
-    command.args([
-        "--json-schema",
-        &call.schema.to_string(),
-        "--model",
-        &role.model,
-        "--effort",
-        &role.effort,
-    ]);
-    command.args([
-        "--settings",
-        &sandbox(home, settings, call)?.to_string(),
-        "--setting-sources",
-        "",
-    ]);
-    command.args([
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "--permission-mode",
-        "acceptEdits",
-    ]);
+    command.args(["--json-schema", &call.schema.to_string(), "--model", &role.model, "--effort", &role.effort]);
+    command.args(["--settings", &sandbox(home, settings, call)?.to_string(), "--setting-sources", ""]);
+    command.args(["--strict-mcp-config", "--disable-slash-commands", "--permission-mode", "acceptEdits"]);
     command.args(["--permission-prompts", "none", "--tools", call.role.tools()]);
     command.args(["--max-budget-usd", &format!("{left:.2}")]);
     if let Some((session, _)) = &call.resume {
         command.args(["--resume", session]);
     }
     only_harmless_environment(&mut command);
-    command
-        .env("SMALL_ROLE", call.role.name())
-        .env("CARGO_HOME", cargo_home(call.dir));
-    command
-        .current_dir(call.dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.env("SMALL_ROLE", call.role.name()).env("CARGO_HOME", cargo_home(call.dir));
+    // All three: without `CLAUDE_TMPDIR` the sandbox lets commands read and write /tmp/claude-<user>, where every
+    // other session of Claude Code on this machine keeps its files.
+    for name in ["CLAUDE_TMPDIR", "CLAUDE_CODE_TMPDIR", "TMPDIR"] {
+        command.env(name, temporary(call.dir));
+    }
+    command.current_dir(call.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // In a group of its own, so that it can be stopped with everything it started.
+    command.process_group(0);
     dies_with_the_engine(&mut command);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start the agent program {:?}", owner.agent_program))?;
+    let mut child =
+        command.spawn().with_context(|| format!("cannot start the agent program {:?}", owner.agent_program))?;
 
-    let prompt = call
-        .resume
-        .as_ref()
-        .map_or(&call.prompt, |(_, prompt)| prompt);
+    let prompt = call.resume.as_ref().map_or(&call.prompt, |(_, prompt)| prompt);
     let transcript = calls.join(format!("{name}.jsonl"));
-    let heard = listen(&mut child, prompt, &transcript, tick, |session| {
+    let heard = listen(&mut child, prompt, &transcript, SILENCE, tick, |session| {
         record.session = Some(session.to_owned());
         write_json(&path, &record)
     })?;
@@ -307,31 +262,19 @@ fn run(
     let result = heard.result.unwrap_or(Value::Null);
     record.ended = Some(Timestamp::now());
     if let Some(total) = result["total_cost_usd"].as_f64() {
-        let same_session =
-            |record: &&Record| record.session.is_some() && record.session == heard.session;
-        let before = earlier
-            .iter()
-            .map(|(_, record)| record)
-            .filter(same_session)
-            .map(|r| r.session_cost_usd);
+        let same_session = |record: &&Record| record.session.is_some() && record.session == heard.session;
+        let before = earlier.iter().map(|(_, record)| record).filter(same_session).map(|r| r.session_cost_usd);
         // A resumed session reports what it cost from its beginning.
         let before = before.fold(0.0, f64::max);
-        record.cost_usd = Some(if total > before {
-            total - before
-        } else {
-            total
-        });
+        record.cost_usd = Some(if total > before { total - before } else { total });
         record.session_cost_usd = total.max(before);
     }
     let subtype = result["subtype"].as_str().unwrap_or_default();
-    let reply = result
-        .get("structured_output")
-        .filter(|value| !value.is_null());
+    let reply = result.get("structured_output").filter(|value| !value.is_null());
     let end = match (reply, heard.session) {
-        (Some(value), Some(session)) if result["is_error"] != json!(true) => End::Replied(Reply {
-            value: value.clone(),
-            session,
-        }),
+        (Some(value), Some(session)) if result["is_error"] != json!(true) => {
+            End::Replied(Reply { value: value.clone(), session })
+        }
         (_, session) if heard.silent => End::Silent(session),
         _ if subtype == "error_max_budget_usd" => End::OutOfBudget,
         _ if call.resume.is_some() && !heard.agent_spoke => End::NoSuchSession,
@@ -343,13 +286,9 @@ fn run(
             record.error = Some("the session could not be resumed".into());
             record.session = None;
         }
-        End::Silent(_) => {
-            record.error = Some("stopped after 60 minutes without a sign of life".into())
-        }
+        End::Silent(_) => record.error = Some("stopped after 60 minutes without a sign of life".into()),
         End::OutOfBudget => record.error = Some("stopped at the daily limit".into()),
-        End::Failed(error) => {
-            record.error = Some(format!("the {} call failed: {error}", call.role.name()))
-        }
+        End::Failed(error) => record.error = Some(format!("the {} call failed: {error}", call.role.name())),
     }
     record.unfinished = !matches!(end, End::Replied(_) | End::Failed(_));
     write_json(&path, &record)?;
@@ -359,18 +298,8 @@ fn run(
 fn explain(result: &Value, status: ExitStatus, errors: &str) -> String {
     let mut parts = vec![status.to_string()];
     parts.extend(result["subtype"].as_str().map(str::to_owned));
-    parts.extend(
-        result["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|error| error.to_string()),
-    );
-    parts.extend(
-        result["result"]
-            .as_str()
-            .map(|text| tail(text, 1000).to_owned()),
-    );
+    parts.extend(result["errors"].as_array().into_iter().flatten().map(|error| error.to_string()));
+    parts.extend(result["result"].as_str().map(|text| tail(text, 1000).to_owned()));
     if result.is_null() {
         parts.push("it ended without a result".into());
     } else if result["structured_output"].is_null() {
@@ -395,6 +324,7 @@ fn listen(
     child: &mut Child,
     prompt: &str,
     transcript: &Path,
+    silence: Duration,
     tick: &mut dyn FnMut(),
     mut session_known: impl FnMut(&str) -> Result<()>,
 ) -> Result<Heard> {
@@ -418,12 +348,11 @@ fn listen(
         }
     });
 
-    let mut file = fs::File::create(transcript)
-        .with_context(|| format!("cannot write {}", transcript.display()))?;
+    let mut file = fs::File::create(transcript).with_context(|| format!("cannot write {}", transcript.display()))?;
     let (mut result, mut session, mut agent_spoke, mut silent) = (None, None, false, false);
     let (mut last_line, mut last_tick) = (Instant::now(), Instant::now());
     loop {
-        match receiver.recv_timeout(Duration::from_secs(5)) {
+        match receiver.recv_timeout(silence.min(Duration::from_secs(5))) {
             Ok(line) => {
                 last_line = Instant::now();
                 file.write_all(&line)?;
@@ -443,7 +372,7 @@ fn listen(
                     _ => (),
                 }
             }
-            Err(RecvTimeoutError::Timeout) if last_line.elapsed() > SILENCE => {
+            Err(RecvTimeoutError::Timeout) if last_line.elapsed() > silence => {
                 silent = true;
                 stop_all(child);
                 break;
@@ -460,14 +389,7 @@ fn listen(
     }
     let status = child.wait()?;
     stop_all(child);
-    Ok(Heard {
-        result,
-        session,
-        agent_spoke,
-        silent,
-        errors: errors.join().unwrap_or_default(),
-        status,
-    })
+    Ok(Heard { result, session, agent_spoke, silent, errors: errors.join().unwrap_or_default(), status })
 }
 
 /// Stops the agent program and whatever it started.
@@ -476,18 +398,15 @@ fn stop_all(child: &Child) {
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
 }
 
-/// The agent program must not go on changing files when nobody is listening any more, so it is killed when the
-/// engine dies, however that happens.
+/// What the engine starts must not go on changing files when nobody is listening any more, so it is killed when
+/// the engine dies, however that happens.
 pub fn dies_with_the_engine(command: &mut Command) {
-    command.process_group(0);
     // SAFETY: prctl is async-signal-safe and touches nothing of the parent.
     unsafe {
-        command.pre_exec(
-            || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            },
-        );
+        command.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
     }
 }
 
@@ -507,39 +426,30 @@ const PASSED_ON: [&str; 11] = [
 
 /// Starts from nothing, so that no token can be passed on by accident.
 pub fn only_harmless_environment(command: &mut Command) {
-    let kept: Vec<(&str, OsString)> = PASSED_ON
-        .iter()
-        .filter_map(|name| Some((*name, std::env::var_os(name)?)))
-        .collect();
+    let kept: Vec<(&str, OsString)> =
+        PASSED_ON.iter().filter_map(|name| Some((*name, std::env::var_os(name)?))).collect();
     command.env_clear().envs(kept);
 }
 
-/// Crates an agent downloads. Each clone has its own place for them: a shared one would let one agent change the
-/// code that another, or the engine's own build, compiles.
+/// Where an agent's downloaded crates and temporary files go. Each clone has places of its own: shared ones would let
+/// one agent change what another, or the engine's own build, compiles, and leave it notes.
 fn cargo_home(dir: &Path) -> PathBuf {
     dir.with_extension("cargo")
+}
+fn temporary(dir: &Path) -> PathBuf {
+    dir.with_extension("tmp")
 }
 
 /// Settings that hold the agent in its clone. Reading the user's home directory, other users' files and this system's
 /// own state is denied as a whole, and the few things needed are allowed again one by one.
 fn sandbox(home: &Home, settings: &Settings, call: &Call) -> Result<Value> {
     let user = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-    let cargo = cargo_home(call.dir);
-    if call.role != Role::Notebook {
-        fs::create_dir_all(&cargo)?;
-    }
-    let mut allow_read = vec![
-        call.dir.to_owned(),
-        cargo.clone(),
-        user.join(".cargo/bin"),
-        user.join(".rustup"),
-    ];
-    allow_read.extend(
-        ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from),
-    );
+    let (cargo, temporary) = (cargo_home(call.dir), temporary(call.dir));
+    fs::create_dir_all(&cargo)?;
+    fs::create_dir_all(&temporary)?;
+    let mut allow_read =
+        vec![call.dir.to_owned(), cargo.clone(), temporary.clone(), user.join(".cargo/bin"), user.join(".rustup")];
+    allow_read.extend(["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"].iter().filter_map(std::env::var_os).map(PathBuf::from));
     let mut allow_tools = vec!["Bash".to_owned()];
     for dir in &call.readable {
         allow_read.push(dir.clone());
@@ -554,21 +464,49 @@ fn sandbox(home: &Home, settings: &Settings, call: &Call) -> Result<Value> {
             "allowUnsandboxedCommands": false,
             "network": {"allowedDomains": settings.sandbox.allow_domains},
             "filesystem": {
-                "denyRead": [user, Path::new("/home"), Path::new("/mnt"), home.0],
+                "denyRead": [user, "/home", "/mnt", "/tmp", home.0],
                 "allowRead": allow_read,
-                "allowWrite": [cargo],
+                "allowWrite": [cargo, temporary],
             },
         },
         "permissions": {"allow": allow_tools},
+        // The engine writes the commits that are published.
+        "attribution": {"commit": "", "pr": ""},
     }))
 }
 
 /// A JSON schema for an object in which every field must be given.
 pub fn object(fields: Value) -> Value {
-    let names: Vec<&String> = fields
-        .as_object()
-        .expect("an object of fields")
-        .keys()
-        .collect();
+    let names: Vec<&String> = fields.as_object().expect("an object of fields").keys().collect();
     json!({"type": "object", "required": names, "additionalProperties": false, "properties": fields})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_without_a_sign_of_life_is_stopped_and_its_session_kept() {
+        let dir = crate::testing::temp("silent");
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo '{\"session_id\": \"abc\"}'; sleep 600 & sleep 600"]).process_group(0);
+        let mut child =
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("sh runs");
+        let begun = Instant::now();
+        let silence = Duration::from_millis(300);
+        let heard = listen(&mut child, "prompt", &dir.join("x.jsonl"), silence, &mut || (), |_| Ok(())).unwrap();
+        assert!(heard.silent && heard.result.is_none() && heard.session.as_deref() == Some("abc"));
+        assert!(begun.elapsed() < Duration::from_secs(60));
+        assert_eq!(fs::read_to_string(dir.join("x.jsonl")).unwrap(), "{\"session_id\": \"abc\"}\n");
+    }
+
+    #[test]
+    fn an_agent_gets_no_variable_that_could_hold_a_token() {
+        let mut command = Command::new("env");
+        only_harmless_environment(&mut command);
+        let output = String::from_utf8(command.output().unwrap().stdout).unwrap();
+        let names = output.lines().filter_map(|line| line.split_once('=')).map(|(name, _)| name);
+        assert!(names.clone().any(|name| name == "PATH"));
+        assert!(names.clone().all(|name| PASSED_ON.contains(&name)), "{:?}", names.collect::<Vec<_>>());
+    }
 }

@@ -73,11 +73,7 @@ pub enum State {
 
 impl State {
     pub fn name(self) -> String {
-        serde_json::to_value(self)
-            .expect("a plain enum")
-            .as_str()
-            .expect("a string")
-            .replace('_', " ")
+        serde_json::to_value(self).expect("a plain enum").as_str().expect("a string").replace('_', " ")
     }
     pub fn is_over(self) -> bool {
         matches!(self, State::Landed | State::Undone | State::Dropped)
@@ -298,6 +294,8 @@ pub struct Job {
     pub started: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone: Option<Timestamp>,
     /// Why the job is where it is, in plain words.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
@@ -350,22 +348,15 @@ pub fn create(home: &Home, mut ask: Ask, prepare: impl FnOnce(&mut Job)) -> Resu
     write_json(&hidden.join("ask.json"), &ask)?;
     write_json(&hidden.join("job.json"), &job)?;
     std::fs::rename(&hidden, home.job(&id))?;
-    event(
-        home,
-        &id,
-        "asked",
-        json!({"from": ask.from, "words": ask.words}),
-    )?;
+    event(home, &id, "asked", json!({"from": ask.from, "words": ask.words}))?;
     Ok(id)
 }
 
 fn new_id(at: Timestamp) -> Result<String> {
     let mut random = [0u8; 4];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let letters: String = random
-        .iter()
-        .map(|byte| b"abcdefghijklmnopqrstuvwxyz234567"[usize::from(byte % 32)] as char)
-        .collect();
+    let letters: String =
+        random.iter().map(|byte| b"abcdefghijklmnopqrstuvwxyz234567"[usize::from(byte % 32)] as char).collect();
     Ok(format!("{}-{letters}", at.strftime("%Y%m%d-%H%M%S")))
 }
 
@@ -397,19 +388,9 @@ pub fn event(home: &Home, id: &str, name: &str, details: Value) -> Result<()> {
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(key, value)| {
-            format!(
-                "{key}: {}",
-                value.as_str().map_or(value.to_string(), str::to_owned)
-            )
-        })
+        .map(|(key, value)| format!("{key}: {}", value.as_str().map_or(value.to_string(), str::to_owned)))
         .collect();
-    let text: String = words
-        .join(", ")
-        .replace('\n', " ")
-        .chars()
-        .take(300)
-        .collect();
+    let text: String = words.join(", ").replace('\n', " ").chars().take(300).collect();
     eprintln!("{id} {} {text}", name.replace('_', " "));
     Ok(())
 }
@@ -422,43 +403,22 @@ mod tests {
     fn a_created_job_reads_back_and_the_order_is_by_time() {
         let home = Home(crate::testing::temp("jobs"));
         let first = create(&home, Ask::new("one", From::User, "chat"), |_| ()).unwrap();
-        let second = create(&home, Ask::new("two", From::FollowUp, ""), |job| {
-            job.ahead = true
-        })
-        .unwrap();
-        let ids: Vec<String> = all(&home)
-            .unwrap()
-            .into_iter()
-            .map(|(_, job)| job.id)
-            .collect();
+        let second = create(&home, Ask::new("two", From::FollowUp, ""), |job| job.ahead = true).unwrap();
+        let ids: Vec<String> = all(&home).unwrap().into_iter().map(|(_, job)| job.id).collect();
         assert_eq!(ids, [first.clone(), second]);
         let file: Value = read_json(&home.job(&first).join("job.json")).unwrap();
-        assert_eq!(
-            (file["state"].as_str(), file["stage"].as_str()),
-            (Some("queued"), Some("clone"))
-        );
+        assert_eq!((file["state"].as_str(), file["stage"].as_str()), (Some("queued"), Some("clone")));
         let ask: Value = read_json(&home.job(&first).join("ask.json")).unwrap();
-        assert_eq!(
-            (ask["id"].as_str(), ask["from"].as_str()),
-            (Some(first.as_str()), Some("user"))
-        );
+        assert_eq!((ask["id"].as_str(), ask["from"].as_str()), (Some(first.as_str()), Some("user")));
         assert!(Job::load(&home, "../jobs").is_err());
     }
 
     #[test]
     fn a_pass_with_any_doubt_is_a_fail() {
         let review = |text: &str| serde_json::from_str::<Review>(text).unwrap().passes();
-        assert!(review(
-            r#"{"verdict":"pass","is_what_they_meant":true,"problems":[]}"#
-        ));
-        assert!(!review(
-            r#"{"verdict":"pass","is_what_they_meant":false,"problems":[]}"#
-        ));
-        assert!(!review(
-            r#"{"verdict":"pass","is_what_they_meant":true,"problems":[{"what":"x"}]}"#
-        ));
-        assert!(!review(
-            r#"{"verdict":"fail","is_what_they_meant":true,"problems":[]}"#
-        ));
+        assert!(review(r#"{"verdict":"pass","is_what_they_meant":true,"problems":[]}"#));
+        assert!(!review(r#"{"verdict":"pass","is_what_they_meant":false,"problems":[]}"#));
+        assert!(!review(r#"{"verdict":"pass","is_what_they_meant":true,"problems":[{"what":"x"}]}"#));
+        assert!(!review(r#"{"verdict":"fail","is_what_they_meant":true,"problems":[]}"#));
     }
 }

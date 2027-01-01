@@ -26,9 +26,7 @@ pub fn die_with_the_launcher() {
 fn running(home: &Home) -> Option<String> {
     let program = std::env::current_exe().ok()?;
     let dir = program.parent()?;
-    (dir.parent()? == home.versions())
-        .then(|| dir.file_name()?.to_str().map(str::to_owned))
-        .flatten()
+    (dir.parent()? == home.versions()).then(|| dir.file_name()?.to_str().map(str::to_owned)).flatten()
 }
 
 fn point(home: &Home, name: &str, version: &str) -> Result<()> {
@@ -47,6 +45,7 @@ pub fn mark_good(home: &Home) -> Result<()> {
 
 /// Builds and installs the engine again when a job that is over changed it.
 pub fn upgrade(engine: &Engine, job: &mut Job) -> Result<()> {
+    engine.clear_away(job)?;
     if let Some(commit) = job.undo_commit.as_ref().or(job.commit.as_ref())
         && touches_engine(engine, commit)?
     {
@@ -58,11 +57,7 @@ pub fn upgrade(engine: &Engine, job: &mut Job) -> Result<()> {
             }
             Err(error) => {
                 let what = format!("{error:#}");
-                engine.event(
-                    job,
-                    "engine_not_installed",
-                    json!({"version": commit, "what": what}),
-                )?;
+                engine.event(job, "engine_not_installed", json!({"version": commit, "what": what}))?;
                 engine.report_engine_failure(&format!("engine-{commit}"), commit, &what)?;
             }
         }
@@ -73,9 +68,7 @@ pub fn upgrade(engine: &Engine, job: &mut Job) -> Result<()> {
 
 fn touches_engine(engine: &Engine, commit: &str) -> Result<bool> {
     let changed = engine.git.changed_paths(&format!("{commit}^"), commit)?;
-    let touched = changed
-        .iter()
-        .any(|path| SOURCES.iter().any(|source| path.starts_with(source)));
+    let touched = changed.iter().any(|path| SOURCES.iter().any(|source| path.starts_with(source)));
     // In any other repository these names mean nothing.
     Ok(touched && engine.git.file(commit, "engine/Cargo.toml")?.is_some())
 }
@@ -87,30 +80,13 @@ fn install(engine: &Engine, job: &Job, commit: &str) -> Result<()> {
         let build = engine.home.job(&job.id).join("build");
         engine.git.clone_for_agent(&build, "build", commit, &[])?;
         let mut cargo = Command::new("cargo");
-        cargo.args([
-            "build",
-            "--release",
-            "--locked",
-            "--package",
-            "small-engine",
-        ]);
-        succeed(
-            cargo
-                .current_dir(&build)
-                .env("CARGO_TARGET_DIR", build.join("target")),
-            "building the new engine",
-        )?;
+        cargo.args(["build", "--release", "--locked", "--package", "small-engine"]);
+        succeed(cargo.current_dir(&build).env("CARGO_TARGET_DIR", build.join("target")), "building the new engine")?;
         let fresh = versions.join(format!(".{commit}"));
         crate::home::remove_dir(&fresh)?;
         fs::create_dir_all(&fresh)?;
-        fs::copy(
-            build.join("target/release/small-engine"),
-            fresh.join("small-engine"),
-        )?;
-        succeed(
-            Command::new(fresh.join("small-engine")).arg("selftest"),
-            "the selftest of the new engine",
-        )?;
+        fs::copy(build.join("target/release/small-engine"), fresh.join("small-engine"))?;
+        succeed(Command::new(fresh.join("small-engine")).arg("selftest"), "the selftest of the new engine")?;
         crate::home::remove_dir(&versions.join(commit))?;
         fs::rename(&fresh, versions.join(commit))?;
         crate::home::remove_dir(&build)?;
@@ -120,16 +96,10 @@ fn install(engine: &Engine, job: &Job, commit: &str) -> Result<()> {
 
 fn succeed(command: &mut Command, what: &str) -> Result<()> {
     crate::agent::dies_with_the_engine(command);
-    let output = command
-        .output()
-        .with_context(|| format!("{what} could not be started"))?;
+    let output = command.output().with_context(|| format!("{what} could not be started"))?;
     if !output.status.success() {
         let text = [output.stdout, output.stderr].concat();
-        bail!(
-            "{what} failed ({}):\n{}",
-            output.status,
-            tail(&String::from_utf8_lossy(&text), 8000)
-        );
+        bail!("{what} failed ({}):\n{}", output.status, tail(&String::from_utf8_lossy(&text), 8000));
     }
     Ok(())
 }
@@ -143,9 +113,7 @@ pub fn report_broken(engine: &Engine) -> Result<()> {
     }
     for (number, line) in lines.iter().enumerate() {
         let version = line["version"].as_str().unwrap_or("unknown");
-        let what = format!(
-            "The launcher replaced version {version} with the last good one. What it saw: {line}"
-        );
+        let what = format!("The launcher replaced version {version} with the last good one. What it saw: {line}");
         engine.report_engine_failure(&format!("broken-{}", number + 1), version, &what)?;
     }
     Ok(())

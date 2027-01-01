@@ -20,18 +20,13 @@ impl Engine {
             job.snapshot = Some(snapshot);
             job.save(&self.home)?;
         }
-        let left = [&job.snapshot, &job.start]
-            .into_iter()
-            .flatten()
-            .next()
-            .cloned();
+        let left = [&job.snapshot, &job.start].into_iter().flatten().next().cloned();
         let commit = match left {
             Some(commit) => commit,
             None => self.place().fetch_target()?,
         };
         let dir = job_dir.join("investigation");
-        self.git
-            .clone_for_agent(&dir, "investigation", &commit, &[])?;
+        self.git.clone_for_agent(&dir, "investigation", &commit, &[])?;
 
         let ask = job.ask(&self.home)?;
         let notebook = self.notebook_text()?;
@@ -63,9 +58,8 @@ impl Engine {
     }
 
     fn landed_repairs(&self) -> Result<Vec<String>> {
-        let landed = job::all(&self.home)?
-            .into_iter()
-            .filter(|(ask, job)| ask.from == From::Repair && job.commit.is_some());
+        let landed =
+            job::all(&self.home)?.into_iter().filter(|(ask, job)| ask.from == From::Repair && job.commit.is_some());
         Ok(landed
             .map(|(ask, job)| {
                 let expect = ask.expect.unwrap_or_default();
@@ -83,10 +77,7 @@ impl Engine {
     /// No finding is not a reason to stop: it is noted, and the ask gets its next attempt as after "wait".
     pub fn investigated_without_result(&self, job: &mut Job, what: &str) -> Result<()> {
         self.event(job, "investigation_failed", json!({"what": what}))?;
-        let failed = job
-            .failure
-            .as_ref()
-            .map_or_else(String::new, |failure| failure.what.clone());
+        let failed = job.failure.as_ref().map_or_else(String::new, |failure| failure.what.clone());
         job.finding = Some(Finding {
             what: failed,
             cause: format!("unknown; the investigation itself failed: {what}"),
@@ -106,10 +97,7 @@ impl Engine {
 
     /// Can be begun again after a crash: what was created is found by the failure it belongs to.
     pub fn act(&self, job: &mut Job) -> Result<()> {
-        let failure = job
-            .failure
-            .clone()
-            .ok_or_else(|| Bug("there is an answer but no failure".into()))?;
+        let failure = job.failure.clone().ok_or_else(|| Bug("there is an answer but no failure".into()))?;
         let id = format!("{}-{}", job.id, job.failures);
         let is_repair = job.is_repair(&self.home)?;
         let mut line = json!({"id": id, "job": job.id, "at": failure.at, "stage": failure.stage, "what": failure.what,
@@ -122,11 +110,7 @@ impl Engine {
             line["answer"] = json!(finding.answer);
             line["expect"] = json!(finding.expect);
             line["case"] = json!(finding.case);
-            job.guidance = [&finding.cause, &finding.guidance]
-                .map(|text| text.trim())
-                .join("\n\n")
-                .trim()
-                .to_owned();
+            job.guidance = [&finding.cause, &finding.guidance].map(|text| text.trim()).join("\n\n").trim().to_owned();
             match finding.answer {
                 Answer::Wait | Answer::Retry => (),
                 // A repair of a repair of a repair would never end, so a repair takes this as advice for itself.
@@ -140,18 +124,13 @@ impl Engine {
                 }
                 Answer::Undo => match self.undo_repair(&finding.undo) {
                     Ok(()) => line["repair_job"] = json!(finding.undo),
-                    Err(error) => self.event(
-                        job,
-                        "problem",
-                        json!({"what": format!("nothing was undone: {error:#}")}),
-                    )?,
+                    Err(error) => {
+                        self.event(job, "problem", json!({"what": format!("nothing was undone: {error:#}")}))?
+                    }
                 },
             }
         }
-        if !read_lines(&self.home.failures())?
-            .iter()
-            .any(|known| known["id"] == id.as_str())
-        {
+        if !read_lines(&self.home.failures())?.iter().any(|known| known["id"] == id.as_str()) {
             append_line(&self.home.failures(), &line)?;
         }
         if let Some(finding) = &job.finding {
@@ -168,11 +147,7 @@ impl Engine {
         if job.failures >= limit {
             job.note = self.account(job)?;
             job.state = State::NeedsYou;
-            self.event(
-                job,
-                "needs_you",
-                json!({"why": format!("{} attempts failed", job.failures)}),
-            )?;
+            self.event(job, "needs_you", json!({"why": format!("{} attempts failed", job.failures)}))?;
         } else {
             job.state = State::Queued;
             self.event(job, "queued_again", json!({"after": job.waits_for}))?;
@@ -182,9 +157,7 @@ impl Engine {
     }
 
     fn repair(&self, job: &Job, failure: &str, finding: &Finding) -> Result<String> {
-        let made = job::all(&self.home)?
-            .into_iter()
-            .find(|(ask, _)| ask.repairs.as_deref() == Some(failure));
+        let made = job::all(&self.home)?.into_iter().find(|(ask, _)| ask.repairs.as_deref() == Some(failure));
         if let Some((_, repair)) = made {
             return Ok(repair.id);
         }
@@ -205,23 +178,14 @@ impl Engine {
         if !job.is_repair(&self.home)? {
             bail!("{id} is not a repair; only the user can have other changes undone");
         }
-        // Begun again after a crash: it is undone, or about to be.
-        if job.state != State::Undone && job.stage != Stage::Undo {
-            self.request_undo(id)?;
-        }
-        Ok(())
+        // Begun again after a crash, it may be undone already.
+        if job.state == State::Undone { Ok(()) } else { self.request_undo(id).map(drop) }
     }
 
     /// What was tried, for the person who now has to decide.
     fn account(&self, job: &Job) -> Result<String> {
-        let mut text = format!(
-            "{} attempts failed. `small retry {}` tries again.\n",
-            job.failures, job.id
-        );
-        for line in read_lines(&self.home.failures())?
-            .iter()
-            .filter(|line| line["job"] == job.id.as_str())
-        {
+        let mut text = format!("{} attempts failed. `small retry {}` tries again.\n", job.failures, job.id);
+        for line in read_lines(&self.home.failures())?.iter().filter(|line| line["job"] == job.id.as_str()) {
             let field = |name: &str| line[name].as_str().unwrap_or_default();
             text += &format!(
                 "- At the step \"{}\": {} Cause: {} Answer: {}.\n",
@@ -237,20 +201,14 @@ impl Engine {
     /// Hands a broken version of the engine to the investigator, as a job with nothing to do but be looked into.
     /// `name` tells one breakdown from another, so that each is reported once.
     pub fn report_engine_failure(&self, name: &str, version: &str, what: &str) -> Result<()> {
-        let known = job::all(&self.home)?
-            .iter()
-            .any(|(ask, _)| ask.repairs.as_deref() == Some(name));
+        let known = job::all(&self.home)?.iter().any(|(ask, _)| ask.repairs.as_deref() == Some(name));
         if known {
             return Ok(());
         }
         let words = format!("Version {version} of the engine does not work. Find out why.");
         let mut ask = Ask::new(&words, From::Repair, "");
         ask.repairs = Some(name.to_owned());
-        let failure = job::Failure {
-            stage: "engine".into(),
-            what: what.to_owned(),
-            at: ask.at,
-        };
+        let failure = job::Failure { stage: "engine".into(), what: what.to_owned(), at: ask.at };
         let start = self.git.commit(version).ok();
         job::create(&self.home, ask, |job| {
             job.broken_version = Some(version.to_owned());

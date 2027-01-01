@@ -56,11 +56,7 @@ fn main() -> ExitCode {
         Ok(Ok(code)) => ExitCode::from(code),
         Ok(Err(error)) => {
             eprintln!("small: {error:#}");
-            ExitCode::from(if error.is::<Bug>() {
-                ENGINE_BROKE
-            } else {
-                COULD_NOT
-            })
+            ExitCode::from(if error.is::<Bug>() { ENGINE_BROKE } else { COULD_NOT })
         }
         // The panic has already printed what happened and where.
         Err(_) => ExitCode::from(ENGINE_BROKE),

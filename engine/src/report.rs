@@ -10,19 +10,12 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 fn cost(home: &Home, id: &str) -> Result<f64> {
-    Ok(records(home, id)?
-        .iter()
-        .filter_map(|(_, record)| record.cost_usd)
-        .sum())
+    Ok(records(home, id)?.iter().filter_map(|(_, record)| record.cost_usd).sum())
 }
 
 fn short(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
-    if line.chars().count() <= 80 {
-        line.into()
-    } else {
-        line.chars().take(79).chain(['…']).collect()
-    }
+    if line.chars().count() <= 80 { line.into() } else { line.chars().take(79).chain(['…']).collect() }
 }
 
 pub fn status(home: &Home, as_json: bool) -> Result<()> {
@@ -31,22 +24,13 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
         json!({"id": job.id, "state": job.state, "stage": job.stage, "round": job.round, "from": ask.from,
             "words": ask.words, "commit": job.commit, "waits_for": job.waits_for, "note": job.note})
     };
-    let open: Vec<Value> = jobs
-        .iter()
-        .filter(|(_, job)| !job.state.is_over())
-        .map(line)
-        .collect();
-    let mut landed: Vec<&(Ask, Job)> = jobs
-        .iter()
-        .filter(|(_, job)| job.state == State::Landed)
-        .collect();
+    let open: Vec<Value> = jobs.iter().filter(|(_, job)| !job.state.is_over()).map(line).collect();
+    let mut landed: Vec<&(Ask, Job)> = jobs.iter().filter(|(_, job)| job.state == State::Landed).collect();
     landed.sort_by_key(|(_, job)| std::cmp::Reverse(job.ended));
     let landed: Vec<Value> = landed.into_iter().take(10).map(line).collect();
     // Asking works before owner.toml is written, and so does looking.
     let owner = Owner::load(home);
-    let (spent, unknown) = owner
-        .as_ref()
-        .map_or(Ok((0.0, 0)), |owner| spent_today(home, owner))?;
+    let (spent, unknown) = owner.as_ref().map_or(Ok((0.0, 0)), |owner| spent_today(home, owner))?;
     let limit = owner.as_ref().ok().map(|owner| owner.daily_usd);
     if as_json {
         let facts = json!({"open": open, "landed": landed, "spent_today_usd": spent, "daily_usd": limit,
@@ -57,9 +41,7 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     println!("Open jobs: {}", if open.is_empty() { "none" } else { "" });
     for job in &open {
-        let waits = job["waits_for"]
-            .as_str()
-            .map_or(String::new(), |id| format!(" (waits for {id})"));
+        let waits = job["waits_for"].as_str().map_or(String::new(), |id| format!(" (waits for {id})"));
         println!(
             "  {}  {}{waits}  {}",
             text(&job["id"]),
@@ -70,10 +52,7 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
             println!("      {}", short(&text(&job["note"])));
         }
     }
-    println!(
-        "Newest landed: {}",
-        if landed.is_empty() { "none" } else { "" }
-    );
+    println!("Newest landed: {}", if landed.is_empty() { "none" } else { "" });
     for job in &landed {
         println!("  {}  {}", text(&job["id"]), short(&text(&job["words"])));
     }
@@ -82,9 +61,7 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
         None => println!("Spent today: unknown, because owner.toml cannot be read"),
     }
     if unknown > 0 {
-        println!(
-            "  {unknown} calls were cut off, or are going on, and have not said what they cost."
-        );
+        println!("  {unknown} calls were cut off, or are going on, and have not said what they cost.");
     }
     Ok(())
 }
@@ -96,8 +73,7 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
     let mut calls = Vec::new();
     for (number, record) in records(home, id)? {
         let mut call = serde_json::to_value(&record)?;
-        call["transcript"] =
-            json!(calls_dir.join(format!("{number:02}-{}.jsonl", record.role.name())));
+        call["transcript"] = json!(calls_dir.join(format!("{number:02}-{}.jsonl", record.role.name())));
         calls.push(call);
     }
     let events = read_lines(&home.job(id).join("events.jsonl"))?;
@@ -114,11 +90,7 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
     }
     println!("{id}: {}", job.state.name());
     let from = serde_json::to_value(ask.from)?;
-    println!(
-        "Asked by {}: {}",
-        from.as_str().unwrap_or_default(),
-        ask.words
-    );
+    println!("Asked by {}: {}", from.as_str().unwrap_or_default(), ask.words);
     let part = |name: &str, text: &str| {
         if !text.trim().is_empty() {
             println!("{name}: {}", text.trim());
@@ -132,37 +104,20 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
         part("Not sure about", &reply.unsure);
     }
     if let Some(review) = &job.review {
-        println!(
-            "Review: {}. {}",
-            if review.passes() {
-                "passed"
-            } else {
-                "not passed"
-            },
-            review.evidence
-        );
+        println!("Review: {}. {}", if review.passes() { "passed" } else { "not passed" }, review.evidence);
         part("Could not be checked", &review.could_not_check);
         review.notes.iter().for_each(|note| println!("  - {note}"));
     }
     if let Some(failure) = &job.failure {
-        println!(
-            "Last failure, at the step \"{}\": {}",
-            failure.stage, failure.what
-        );
+        println!("Last failure, at the step \"{}\": {}", failure.stage, failure.what);
     }
     if let Some(finding) = &job.finding {
-        println!(
-            "Investigated: {} Answer: {:?}",
-            finding.cause, finding.answer
-        );
+        println!("Investigated: {} Answer: {:?}", finding.cause, finding.answer);
     }
     part("Waits for", job.waits_for.as_deref().unwrap_or_default());
     part("Commit", job.commit.as_deref().unwrap_or_default());
     part("Undone by", job.undo_commit.as_deref().unwrap_or_default());
-    println!(
-        "Attempt {}, {} extra rounds, ${total:.2}",
-        job.attempt, job.round
-    );
+    println!("Attempt {}, {} extra rounds, ${total:.2}", job.attempt, job.round);
     println!("\nWhat happened:");
     for event in &events {
         let details: Vec<String> = event
@@ -170,28 +125,14 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
             .into_iter()
             .flatten()
             .filter(|(key, _)| *key != "at" && *key != "event")
-            .map(|(key, value)| {
-                format!(
-                    "{key}: {}",
-                    value.as_str().map_or(value.to_string(), str::to_owned)
-                )
-            })
+            .map(|(key, value)| format!("{key}: {}", value.as_str().map_or(value.to_string(), str::to_owned)))
             .collect();
-        let name = event["event"]
-            .as_str()
-            .unwrap_or_default()
-            .replace('_', " ");
-        println!(
-            "  {} {name} {}",
-            event["at"].as_str().unwrap_or_default(),
-            details.join(", ")
-        );
+        let name = event["event"].as_str().unwrap_or_default().replace('_', " ");
+        println!("  {} {name} {}", event["at"].as_str().unwrap_or_default(), details.join(", "));
     }
     println!("\nAgent calls (the transcripts hold everything they did):");
     for call in &calls {
-        let cost = call["cost_usd"]
-            .as_f64()
-            .map_or("unknown cost".into(), |cost| format!("${cost:.2}"));
+        let cost = call["cost_usd"].as_f64().map_or("unknown cost".into(), |cost| format!("${cost:.2}"));
         println!(
             "  {} {} {cost}",
             call["role"].as_str().unwrap_or_default(),
@@ -206,62 +147,32 @@ pub fn report(home: &Home, first: Option<usize>, as_json: bool) -> Result<()> {
     let mut helped: HashMap<&str, bool> = HashMap::new();
     for (_, job) in &jobs {
         let events = read_lines(&home.job(&job.id).join("events.jsonl"))?;
-        let by_person =
-            |event: &Value| event["event"] == "helped" || event["event"] == "retried_by_hand";
+        let by_person = |event: &Value| event["event"] == "helped" || event["event"] == "retried_by_hand";
         helped.insert(&job.id, events.iter().any(by_person));
     }
-    let asks: Vec<&(Ask, Job)> = jobs
-        .iter()
-        .filter(|(ask, _)| ask.from == From::User)
-        .take(first.unwrap_or(usize::MAX))
-        .collect();
+    let asks: Vec<&(Ask, Job)> =
+        jobs.iter().filter(|(ask, _)| ask.from == From::User).take(first.unwrap_or(usize::MAX)).collect();
     let mut rows = Vec::new();
     for (ask, job) in &asks {
         let alone = job.state == State::Landed && !helped[job.id.as_str()];
-        rows.push(
-            json!({"id": job.id, "words": ask.words, "state": job.state, "without_help": alone,
-            "cost_usd": cost(home, &job.id)?, "minutes": job.minutes(), "rounds": job.round, "attempts": job.attempt}),
-        );
+        rows.push(json!({"id": job.id, "words": ask.words, "state": job.state, "without_help": alone,
+            "cost_usd": cost(home, &job.id)?, "minutes": job.minutes(), "rounds": job.round, "attempts": job.attempt}));
     }
     let mut repairs = Vec::new();
-    for (ask, job) in jobs
-        .iter()
-        .filter(|(ask, job)| ask.from == From::Repair && job.broken_version.is_none())
-    {
+    for (ask, job) in jobs.iter().filter(|(ask, job)| ask.from == From::Repair && job.broken_version.is_none()) {
         // It held if it is still in, and what it was made for has not failed since.
-        let origin = jobs
-            .iter()
-            .find(|(_, other)| ask.origin.as_ref() == Some(&other.id))
-            .map(|(_, other)| other);
+        let origin = jobs.iter().find(|(_, other)| ask.origin.as_ref() == Some(&other.id)).map(|(_, other)| other);
         let failed_since = origin
             .and_then(|origin| origin.failure.as_ref())
             .is_some_and(|failure| job.ended.is_some_and(|ended| failure.at > ended));
-        let held = job
-            .commit
-            .is_some()
-            .then_some(job.state == State::Landed && !failed_since);
-        repairs.push(
-            json!({"id": job.id, "words": ask.words, "state": job.state, "for": ask.origin, "held": held,
-            "cost_usd": cost(home, &job.id)?}),
-        );
+        let held = job.commit.is_some().then_some(job.state == State::Landed && !failed_since);
+        repairs.push(json!({"id": job.id, "words": ask.words, "state": job.state, "for": ask.origin, "held": held,
+            "cost_usd": cost(home, &job.id)?}));
     }
-    let alone = rows
-        .iter()
-        .filter(|row| row["without_help"] == true)
-        .count();
-    let sum = |rows: &[Value], name: &str| {
-        rows.iter()
-            .filter_map(|row| row[name].as_f64())
-            .sum::<f64>()
-    };
-    let held = repairs
-        .iter()
-        .filter(|repair| repair["held"] == true)
-        .count();
-    let landed = repairs
-        .iter()
-        .filter(|repair| !repair["held"].is_null())
-        .count();
+    let alone = rows.iter().filter(|row| row["without_help"] == true).count();
+    let sum = |rows: &[Value], name: &str| rows.iter().filter_map(|row| row[name].as_f64()).sum::<f64>();
+    let held = repairs.iter().filter(|repair| repair["held"] == true).count();
+    let landed = repairs.iter().filter(|repair| !repair["held"].is_null()).count();
     if as_json {
         let facts = json!({"asks": rows.len(), "without_help": alone, "cost_usd": sum(&rows, "cost_usd"),
             "repair_cost_usd": sum(&repairs, "cost_usd"), "minutes": sum(&rows, "minutes"), "repairs_landed": landed,
@@ -270,15 +181,8 @@ pub fn report(home: &Home, first: Option<usize>, as_json: bool) -> Result<()> {
         return Ok(());
     }
     println!("{alone} of {} asks finished without help.", rows.len());
-    println!(
-        "They cost ${:.2} and took {:.0} minutes.",
-        sum(&rows, "cost_usd"),
-        sum(&rows, "minutes")
-    );
-    println!(
-        "{landed} repairs landed, {held} of them held. All repairs cost ${:.2}.",
-        sum(&repairs, "cost_usd")
-    );
+    println!("They cost ${:.2} and took {:.0} minutes.", sum(&rows, "cost_usd"), sum(&rows, "minutes"));
+    println!("{landed} repairs landed, {held} of them held. All repairs cost ${:.2}.", sum(&repairs, "cost_usd"));
     for row in rows.iter().chain(&repairs) {
         let note = match (&row["without_help"], &row["held"]) {
             (Value::Bool(true), _) => "without help",

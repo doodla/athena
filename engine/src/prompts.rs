@@ -5,11 +5,7 @@ use crate::job::{Ask, Job, Review, Tests, Version};
 use serde_json::{Value, json};
 
 fn section(title: &str, text: &str) -> String {
-    if text.trim().is_empty() {
-        String::new()
-    } else {
-        format!("## {title}\n\n{}\n\n", text.trim_end())
-    }
+    if text.trim().is_empty() { String::new() } else { format!("## {title}\n\n{}\n\n", text.trim_end()) }
 }
 
 fn list(items: &[String]) -> String {
@@ -26,25 +22,14 @@ fn request(ask: &Ask, job: &Job) -> String {
     let asked: String = job
         .exchanges
         .iter()
-        .map(|said| {
-            format!(
-                "Asked: {}\nThe user answered: {}\n\n",
-                said.question, said.answer
-            )
-        })
+        .map(|said| format!("Asked: {}\nThe user answered: {}\n\n", said.question, said.answer))
         .collect();
     [
         section(who, &ask.words),
         section("The conversation around it", &ask.context),
         section("Questions since then", &asked),
-        section(
-            "The exact case that failed",
-            ask.failing_case.as_deref().unwrap_or_default(),
-        ),
-        section(
-            "What should change",
-            ask.expect.as_deref().unwrap_or_default(),
-        ),
+        section("The exact case that failed", ask.failing_case.as_deref().unwrap_or_default()),
+        section("What should change", ask.expect.as_deref().unwrap_or_default()),
     ]
     .concat()
 }
@@ -65,7 +50,8 @@ pub fn worker(ask: &Ask, job: &Job, target: &str, notebook: &str, sources: &[Str
         section("Sources you may read", &list(sources)),
         section(
             "Where you are",
-            &format!("Your clone is on branch small/{}. The change will land on {target}; origin/{target} is where it was when you began.", job.id),
+            &format!("Your clone is on branch small/{}. The change will land on {target}; origin/{target} is where it was when you began. \
+                 Empty files such as .bashrc in it belong to the sandbox; git ignores them.", job.id),
         ),
     ]
     .concat()
@@ -148,14 +134,8 @@ pub fn review(ask: &Ask, job: &Job, version: &Version, sources: &[String]) -> St
     };
     [
         section("The change", &change),
-        section(
-            "The case that failed, which this should repair",
-            ask.failing_case.as_deref().unwrap_or_default(),
-        ),
-        section(
-            "What earlier reviews of this job found",
-            &job.earlier_findings.join("\n\n"),
-        ),
+        section("The case that failed, which this should repair", ask.failing_case.as_deref().unwrap_or_default()),
+        section("What earlier reviews of this job found", &job.earlier_findings.join("\n\n")),
         section("Sources you may read", &list(sources)),
         "The project's full tests run elsewhere at the same time.".into(),
     ]
@@ -183,23 +163,11 @@ pub struct Evidence<'a> {
 
 pub fn investigator(ask: &Ask, job: &Job, evidence: &Evidence) -> String {
     let failure = job.failure.as_ref();
-    let (stage, what) = failure.map_or(("", ""), |failure| {
-        (failure.stage.as_str(), failure.what.as_str())
-    });
+    let (stage, what) = failure.map_or(("", ""), |failure| (failure.stage.as_str(), failure.what.as_str()));
     let dir = &evidence.job_dir;
-    let failures: String = evidence
-        .failures
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect();
+    let failures: String = evidence.failures.iter().map(|line| format!("{line}\n")).collect();
     [
-        section(
-            "What failed",
-            &format!(
-                "Job {}, attempt {}, at the step \"{stage}\":\n{what}",
-                job.id, job.attempt
-            ),
-        ),
+        section("What failed", &format!("Job {}, attempt {}, at the step \"{stage}\":\n{what}", job.id, job.attempt)),
         request(ask, job),
         section(
             "Where to look",

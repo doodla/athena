@@ -14,11 +14,12 @@ impl Engine {
         match (job.state, &job.commit) {
             (State::Undone, _) => bail!("{id} has been undone already"),
             (State::Landed, None) => bail!("{id} changed nothing, so there is nothing to undo"),
+            // Asked before, and not done yet.
+            (State::Landed, Some(_)) if job.stage == Stage::Undo => return Ok(job),
+            // A run that is finishing the job would write over the mark.
+            (State::Landed, Some(_)) if !job.rests() => bail!("{id} has only just landed; try again in a moment"),
             (State::Landed, Some(_)) => (),
-            (state, _) => bail!(
-                "{id} has not landed (it is {}), so there is nothing to undo",
-                state.name()
-            ),
+            (state, _) => bail!("{id} has not landed (it is {}), so there is nothing to undo", state.name()),
         }
         job.stage = Stage::Undo;
         (job.version, job.tests) = (None, None);
@@ -29,10 +30,7 @@ impl Engine {
     }
 
     pub fn undo(&self, job: &mut Job) -> Result<()> {
-        let landed = job
-            .commit
-            .clone()
-            .ok_or_else(|| Bug("a job without a commit is to be undone".into()))?;
+        let landed = job.commit.clone().ok_or_else(|| Bug("a job without a commit is to be undone".into()))?;
         let branch = format!("small/{}-undo", job.id);
         let before = format!("{landed}^");
         if job.version.is_none() {
@@ -40,10 +38,7 @@ impl Engine {
             let tree = match self.git.merge(&tip, &before, Some(&landed))? {
                 Merge::Clean(tree) => tree,
                 Merge::Conflict(files) => {
-                    let why = format!(
-                        "Later changes touch the same lines in {}.",
-                        files.join(", ")
-                    );
+                    let why = format!("Later changes touch the same lines in {}.", files.join(", "));
                     return self.undo_by_worker(job, &landed, &why);
                 }
             };
@@ -52,31 +47,18 @@ impl Engine {
                 return self.undone(job, None);
             }
             let title = self.git.run(&["show", "-s", "--format=%s", &landed])?;
-            let text = format!(
-                "This takes back out what job {} landed in {landed}.",
-                job.id
-            );
+            let text = format!("This takes back out what job {} landed in {landed}.", job.id);
             let title: String = format!("Undo: {title}").chars().take(72).collect();
             job.version = Some(self.version(&tree, &tip, &title, &text, &text, true)?);
             job.save(&self.home)?;
         }
-        let version = job
-            .version
-            .clone()
-            .ok_or_else(|| Bug("an undo was made but not kept".into()))?;
+        let version = job.version.clone().ok_or_else(|| Bug("an undo was made but not kept".into()))?;
         // When nothing landed since, the result is what was tested before the change came in.
         if self.git.tree(&version.commit)? != self.git.tree(&before)? && job.tests.is_none() {
             let tests = self.test_version(job, &version, &branch)?;
-            self.event(
-                job,
-                "tested",
-                json!({"passed": tests.passed, "commit": version.commit}),
-            )?;
+            self.event(job, "tested", json!({"passed": tests.passed, "commit": version.commit}))?;
             if !tests.passed {
-                let why = format!(
-                    "The tests fail when it is simply taken out:\n\n{}",
-                    tests.output
-                );
+                let why = format!("The tests fail when it is simply taken out:\n\n{}", tests.output);
                 return self.undo_by_worker(job, &landed, &why);
             }
             job.tests = Some(tests);
@@ -120,11 +102,7 @@ impl Engine {
                      this request: {}",
                     job.id, original.words
                 );
-                let mut ask = Ask::new(
-                    &words,
-                    From::User,
-                    &format!("A plain revert was not enough. {why}"),
-                );
+                let mut ask = Ask::new(&words, From::User, &format!("A plain revert was not enough. {why}"));
                 ask.origin = Some(job.id.clone());
                 ask.undoes = Some(job.id.clone());
                 job::create(&self.home, ask, |new| new.ahead = true)?

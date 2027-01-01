@@ -30,10 +30,7 @@ fn whole_loop(dir: &Path) -> Result<()> {
     });
     let remote = prepare(dir, &program, &script.to_string(), "test -f small.toml")?;
     let small = |args: &[&str]| -> Result<String> {
-        let output = Command::new(&program)
-            .args(args)
-            .env("SMALL_HOME", dir.join("home"))
-            .output()?;
+        let output = Command::new(&program).args(args).env("SMALL_HOME", dir.join("home")).output()?;
         if !output.status.success() {
             bail!(
                 "small {} ended with {}:\n{}",
@@ -45,56 +42,29 @@ fn whole_loop(dir: &Path) -> Result<()> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
     let on_target = || -> Result<bool> {
-        let output = crate::git::command()
-            .arg("--git-dir")
-            .arg(&remote)
-            .args(["ls-tree", "target", "hello.txt"])
-            .output()?;
+        let output =
+            crate::git::command().arg("--git-dir").arg(&remote).args(["ls-tree", "target", "hello.txt"]).output()?;
         Ok(!output.stdout.is_empty())
     };
     let id = small(&["ask", "say hello"])?;
     small(&["run"])?;
-    ensure!(
-        on_target()?,
-        "the change did not land:\n{}",
-        small(&["show", &id])?
-    );
+    ensure!(on_target()?, "the change did not land:\n{}", small(&["show", &id])?);
     small(&["undo", &id])?;
-    ensure!(
-        !on_target()?,
-        "the change was not undone:\n{}",
-        small(&["show", &id])?
-    );
+    ensure!(!on_target()?, "the change was not undone:\n{}", small(&["show", &id])?);
     Ok(())
 }
 
 /// A bare repository with a branch to land on, a home for the engine, and a scripted agent. Returns the repository.
-pub fn prepare(
-    dir: &Path,
-    program: &Path,
-    script: &str,
-    check: &str,
-) -> Result<std::path::PathBuf> {
-    let (remote, seed, home, agent) = (
-        dir.join("remote.git"),
-        dir.join("seed"),
-        dir.join("home"),
-        dir.join("agent"),
-    );
+pub fn prepare(dir: &Path, program: &Path, script: &str, check: &str) -> Result<std::path::PathBuf> {
+    let (remote, seed, home, agent) = (dir.join("remote.git"), dir.join("seed"), dir.join("home"), dir.join("agent"));
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&agent)?;
     fs::create_dir_all(&seed)?;
     symlink(program, agent.join(NAME))?;
     fs::write(agent.join("script.json"), script)?;
-    let role =
-        |name: &str, model: &str| format!("[{name}]\nmodel = \"{model}\"\neffort = \"low\"\n");
-    let settings = [
-        role("worker", "a"),
-        role("reviewer", "b"),
-        role("investigator", "a"),
-        role("notebook", "c"),
-    ]
-    .concat();
+    let role = |name: &str, model: &str| format!("[{name}]\nmodel = \"{model}\"\neffort = \"low\"\n");
+    let settings =
+        [role("worker", "a"), role("reviewer", "b"), role("investigator", "a"), role("notebook", "c")].concat();
     fs::write(seed.join("small.toml"), format!("rounds = 2\n{settings}"))?;
     fs::write(seed.join("lines.txt"), "one\ntwo\nthree\n")?;
     let remote_text = remote.display().to_string();
@@ -105,15 +75,8 @@ pub fn prepare(
         &["commit", "-q", "-m", "Start"],
         &["push", "-q", &remote_text, "target"],
     ] {
-        let output = crate::git::command()
-            .current_dir(&seed)
-            .args(args)
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = crate::git::command().current_dir(&seed).args(args).output()?;
+        ensure!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
     }
     let owner = json!({
         "repo": remote_text, "branch": "target", "notebook_branch": "notebook", "host": "local",
