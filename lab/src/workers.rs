@@ -30,7 +30,7 @@ pub const ALL: [(&str, Scene); 10] = [
 const DOORBELL: &str = "Firstmate operational input waiting";
 
 /// The Claude Code in the foreground of a tmux window.
-fn agent(home: &Home, window: &str) -> Option<i64> {
+pub fn agent(home: &Home, window: &str) -> Option<i64> {
     let tty = home.sh(&format!("tmux list-panes -t '={window}' -F '#{{pane_tty}}'")).ok()?.1;
     let tty = tty.trim().strip_prefix("/dev/")?;
     processes().iter().find(|p| p.comm == "claude" && p.tty == tty && p.state != "Z").map(|p| p.pid)
@@ -50,7 +50,7 @@ fn screen(home: &Home, window: &str) -> String {
     home.sh(&format!("tmux capture-pane -p -t {window}")).map(|r| r.1).unwrap_or_default()
 }
 
-fn ready(home: &Home, window: &str) -> Result<()> {
+pub fn ready(home: &Home, window: &str) -> Result<()> {
     home.wait(&format!("the prompt in {window}"), 60, |h| screen(h, window).contains("bypass permissions"))?;
     sleep(Duration::from_secs(3));
     Ok(())
@@ -101,7 +101,7 @@ fn start_worker(home: &Home, id: &str) -> Result<()> {
     ready(home, &format!("firstmate:fm-{id}"))
 }
 
-fn field(home: &Home, id: &str, name: &str) -> String {
+pub fn field(home: &Home, id: &str, name: &str) -> String {
     let meta = home.state(&format!("{id}.meta"));
     meta.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_owned()
 }

@@ -1,9 +1,11 @@
 //! The lab: runs the pinned firstmate for real in a throwaway place and records what happens.
 //!
 //! `lab run <firstmate tree> <record> [<scene> ...]` is the one command. The same program also plays the scripted model
-//! and, under their names, stands in for `ps`, `tmux` and `treehouse`; see [`model`], [`proc`] and [`tools`]. Build the
-//! whole package first (`cargo build -p lab`): tmux may need its library.
+//! and, under their names, stands in for `ps`, `lsof`, `tmux`, `treehouse` and `tasks-axi`;
+//! see [`model`], [`proc`], [`tools`] and [`backlog`]. Build the whole package first (`cargo build -p lab`): tmux may
+//! need its library.
 
+mod backlog;
 mod handle;
 mod home;
 mod model;
@@ -11,6 +13,7 @@ mod proc;
 mod record;
 mod scenes;
 mod tools;
+mod work;
 mod workers;
 
 use std::fs;
@@ -31,6 +34,8 @@ fn main() -> Result<()> {
         ("ps", _) => proc::ps(&args[1..]),
         ("tmux", _) => tools::tmux(&args[1..]),
         ("treehouse", words) => tools::treehouse(words),
+        ("tasks-axi", words) => backlog::run(words),
+        ("lsof", words) => proc::lsof(words),
         (_, ["model", dir]) => model::serve(Path::new(dir)),
         (_, ["handle"]) => handle::wake(),
         (_, ["run", tree, out, only @ ..]) => run(Path::new(tree), Path::new(out), only),
@@ -38,23 +43,35 @@ fn main() -> Result<()> {
     }
 }
 
-/// What was not as in ordinary use, for the record.
-fn settings(tmux: bool, no_tmux: bool) -> Vec<&'static str> {
+/// What was not as in ordinary use, for the record of the scenes that `played` says yes to.
+fn settings(played: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    let any = |scenes: &[(&str, scenes::Scene)]| scenes.iter().any(|(name, _)| played(name));
+    let (without, workers, work) = (any(&scenes::ALL), any(&workers::ALL), any(&work::ALL));
     let mut all = vec![
         "The model is a program that answers by fixed rules. No request left the machine and nothing was spent.",
         "`ps` was replaced by a stand-in that translates process numbers, which a nested sandbox needs.",
         "Claude Code ran without permission prompts, with an empty home directory and its own settings.",
-        "FM_POLL was 3 and FM_SIGNAL_GRACE was 2, except in the scene `watcher`, which kept the defaults of 15 and 30, and in `heartbeat`, whose observation gives its settings.",
-        "The programs no-mistakes, tasks-axi, gh-axi, quota-axi, lavish-axi and chrome-devtools-axi were absent.",
+        "The programs no-mistakes, gh-axi, quota-axi, lavish-axi, chrome-devtools-axi and tasks-axi were absent, except where another line here names a stand-in.",
     ];
-    if no_tmux {
+    if without || workers {
+        all.push("FM_POLL was 3 and FM_SIGNAL_GRACE was 2, except in the scene `watcher`, which kept the defaults of 15 and 30, and in `heartbeat`, whose observation gives its settings.");
+    }
+    if without {
         all.push("In the scenes from `restart` to `left-idle` no tmux ran, so no worker and no secondmate ran. Task records were written by hand.");
     }
-    if tmux {
+    if workers {
         all.push("In the scenes from `worker` to `heartbeat` tmux was the real one. In the scenes `worker`, `secondmate`, `dying-secondmate`, `secondmate-restart` and `daemon` firstmate's own script started the agents; in the others one task record was written by hand or there was none. In `worker`, `secondmate`, `dying-secondmate` and the scenes with a daemon the supervision host was turned off.");
-        all.push("treehouse, which gives a worker its copy of the project, was replaced by a stand-in that only makes a new git worktree.");
     }
-    if tmux && tools::needs_loopback() {
+    if work {
+        all.push("In the scenes from `dispatch` to `replaced` tmux was the real one and firstmate's own script started every agent, except in `merge-gates`, where none ran. The lab called firstmate's scripts itself, as the main agent would. A main session ran only where an observation names a session start, with the supervision host turned off.");
+        all.push("In those scenes, but not in `merge-gates`, tasks-axi, which keeps the backlog, was a stand-in written from what firstmate's scripts and tests expect of it. `lsof` was a stand-in for the same reason as `ps`.");
+        all.push("GitHub was a stand-in. In `capacity`, `kept-places` and `pull-request` it was a bare repository and two small programs in place of gh and gh-axi; in `merge-gates` it came from firstmate's own merge tests.");
+        all.push("The commits, branches and reports of the workers were made by the lab.");
+    }
+    if workers || work {
+        all.push("treehouse, which gives a worker its copy of the project, was replaced by a stand-in that only hands out, empties and takes back git worktrees.");
+    }
+    if (workers || work) && tools::needs_loopback() {
         all.push("The sandbox refuses Unix sockets, so tmux's client and server spoke through a local network port, by a small library loaded into tmux.");
     }
     all.push("Status lines that a worker would write were written by the lab.");
@@ -69,7 +86,7 @@ fn run(tree: &Path, out: &Path, only: &[&str]) -> Result<()> {
     let start = Instant::now();
     let root = PathBuf::from(format!("/tmp/firstmate-lab-{}", std::process::id()));
     let without = scenes::ALL.into_iter().map(|(name, scene)| (name, scene, false));
-    let with = workers::ALL.into_iter().map(|(name, scene)| (name, scene, true));
+    let with = workers::ALL.into_iter().chain(work::ALL).map(|(name, scene)| (name, scene, true));
     let wanted: Vec<_> = without.chain(with).filter(|(name, ..)| only.is_empty() || only.contains(name)).collect();
     let (next, played) = (AtomicUsize::new(0), Mutex::new(vec![]));
     thread::scope(|scope| {
@@ -91,7 +108,7 @@ fn run(tree: &Path, out: &Path, only: &[&str]) -> Result<()> {
             broken.push(format!("{name}: {error:#}"));
         }
     }
-    let settings = settings(wanted.iter().any(|w| w.2), wanted.iter().any(|w| !w.2));
+    let settings = settings(|name| wanted.iter().any(|w| w.0 == name));
     let record =
         json!({"schema": "study.run/1", "claude_code": version()?, "settings": settings, "observations": seen});
     fs::write(out, serde_json::to_string_pretty(&record)? + "\n")?;

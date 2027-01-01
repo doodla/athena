@@ -154,6 +154,26 @@ pub fn ps(args: &[String]) -> ! {
     exit(i32::from(!found))
 }
 
+/// The two questions firstmate's cleanup asks of `lsof`: in which directory each process is, and who has a file open.
+pub fn lsof(args: &[&str]) -> ! {
+    match args {
+        ["-a", "-d", "cwd", "-Fpn"] => {
+            for p in processes() {
+                if let Ok(dir) = fs::read_link(format!("/proc/{}/cwd", p.outer)) {
+                    println!("p{}\nfcwd\nn{}", p.pid, dir.display());
+                }
+            }
+            exit(0)
+        }
+        // No scene leaves a process that holds a git lock file.
+        ["--", _] => exit(1),
+        _ => {
+            eprintln!("lab lsof: unknown question {args:?}");
+            exit(2)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
