@@ -396,3 +396,20 @@ Athena's decision log, not here. Newest last.
 - The design and its pre-mortem: https://claude.ai/artifact/6Ty1zqHhrmQVkrSyFdk4Pk. The test afterwards is the first ten
   real requests: at least six finish without the operator, each finished one costs about $6 or less, and at least one
   failure is repaired and stays fixed.
+
+## OP-30. The small core passed its trial and the study starts on it (2027-01-01)
+
+- Sri: "keep going, start the study once the fixes land".
+- Trial (home `~/.local/state/small-trial`, notebook branch `small-notebook-trial`; none of it counts towards the ten): a
+  real request landed and was undone; twelve fixes landed from two rounds of independent attack, one of them its own repair
+  of a mistake (73bcc2ed). 12 of 15 attacks now fail. Accepted without a new rule: secrets encoded on purpose, a model
+  program that always crashes (three tries, then it asks), a new version that exits 1 at once.
+- Deliberate break: the operator pushed commit b3782a6c ("Look more often while a check is queued") to `small-core`. Its
+  ordinary message hides that it is a planted bug, to keep the test honest: it breaks the engine the first time GitHub shows no check yet,
+  and passes every test. The launcher went back to the good version, the job in hand still landed (6c1b4e02) and installed
+  the fault again, the launcher went back again, and the repair landed (adc788a5) with a test that would have caught
+  it. Nobody helped. 20 minutes, $3.77 with the request itself.
+- The ten: home `~/.local/state/small`, programs in `~/.local/small-bin`, notebook branch `small-notebook` (started from the
+  trial's lessons), $100 a day. Nothing counts as help except `small helped <id> "<why>"`, which the operator logs each time
+  they step in. `small report --first 10` is the score. First request: 20270101-143431-wqw6, firstmate, M2.
+- Spend: $40.56 in the trial, about $35 on the agents that built and attacked it.

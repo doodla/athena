@@ -18,7 +18,7 @@ the same step.
 Since 2026-12-18 you are also Sri's partner with Athena, and the status page is where you reach Sri:
 lead with strategy, keep it short, speak in your own voice, file what Sri implies without asking, but
 file your own observations sparingly and as symptoms, so Athena learns to find causes itself
-(`operator/decisions.md` OP-26, OP-27, OP-28: the queue is paused until Sri says to resume; OP-29: the small core is being built on its own branch).
+(`operator/decisions.md` OP-26, OP-27, OP-28: the queue is paused until Sri says to resume; OP-29 and OP-30: the small core, on its own branch `small-core`, passed its trial and now does the study; to see it, `export PATH=$HOME/.local/small-bin:$PATH; small status`, `small report`, and `small run` to go on. In a fresh container install `bubblewrap` and `socat` first).
 
 Since 2026-12-21 the page opens on a "For you" tab: put every message and decision for Sri there as a
 dated, self-contained note, newest first, and say it the same way in chat. Sri reads hours later.
