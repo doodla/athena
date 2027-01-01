@@ -201,6 +201,36 @@ fn a_request_lands_and_can_be_undone() {
 }
 
 #[test]
+fn an_undo_leaves_the_lessons_as_they_are() {
+    let work = |path: &str, lesson: &str| {
+        let mut work = worker(path, lesson);
+        work["reply"]["lesson"] = json!(lesson);
+        work
+    };
+    let notebooks = ["- 1", "- 1 2", "- 1 2 3", "- 1 2 3 4"].map(|text| json!({"reply": {"notebook": text}}));
+    let script = json!({
+        "worker": [work("a.txt", "one"), work("lines.txt", "two"), work("lines.txt", "three"), work("lines.txt", "four")],
+        "notebook": notebooks,
+    });
+    let world = World::new("undo-lessons", script);
+    let ids = ["first", "second", "third"].map(|words| world.ok(&["ask", words]));
+    world.ok(&["run"]);
+    let lessons = || world.file("notebook", "NOTEBOOK.md").unwrap();
+    assert_eq!(lessons(), "- 1 2 3\n");
+
+    world.ok(&["undo", &ids[0]]);
+    assert_eq!((world.state(&ids[0]).as_str(), lessons().as_str()), ("undone", "- 1 2 3\n"));
+
+    // This one takes a worker, whose own lesson is a new one.
+    world.ok(&["undo", &ids[1]]);
+    world.ok(&["run"]);
+    assert_eq!((world.state(&ids[1]).as_str(), lessons().as_str()), ("undone", "- 1 2 3 4\n"));
+    assert_eq!(world.calls_of("notebook").len(), 4);
+    let outcomes = world.file("notebook", "jobs.jsonl").unwrap();
+    assert_eq!(outcomes.matches(r#""outcome":"undone""#).count(), 2, "the undos are still recorded: {outcomes}");
+}
+
+#[test]
 fn what_the_checks_find_goes_back_to_the_worker() {
     let script = json!({
         "worker": [worker("broken.txt", "x"), {"sh": "rm broken.txt; echo y > fine.txt", "reply": done("Fix"), "cost": 0.03}],
