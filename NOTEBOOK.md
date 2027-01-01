@@ -3,8 +3,13 @@
 ## Running `small`
 - Do not pipe `small show` into `head`. The closed pipe makes the engine panic with exit code 70, which the launcher treats as a broken engine.
 
-## Running acceptance tests
-- In the worker's sandbox, `/proc/<pid>/cwd` and `ps` do not work, so acceptance tests that use `power_cut` hang there. These include most of `interrupted`, `too_many_rounds` and `it_can_vanish_or_hang`. Skip them and leave them to GitHub.
+## Running tests in the worker's sandbox
+Skip the tests listed here as failing or hanging, and leave them to GitHub.
+
+- `/proc/<pid>/cwd` and `ps` do not work, so acceptance tests that use `power_cut` hang. These include most of `interrupted`, `too_many_rounds` and `it_can_vanish_or_hang`.
+- These also fail or hang without any change to the code:
+  - Engine loop tests: `a_call_that_was_cut_off_is_taken_up_in_its_session`
+  - Acceptance, `changing_itself`: `a_new_engine_that_fails_its_selftest_is_not_installed` and `an_engine_that_merely_fails_or_is_killed_from_outside_is_not_blamed`
 - Run test groups that kill processes in separate commands. In one command, they kill each other's processes.
 
 ## Observing real Claude Code in an outage
