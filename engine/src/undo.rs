@@ -24,6 +24,7 @@ impl Engine {
         job.stage = Stage::Undo;
         (job.version, job.tests) = (None, None);
         job.note = String::new();
+        job.undo_queued = false;
         job.save(&self.home)?;
         self.event(&job, "undo_asked", json!({}))?;
         Ok(job)
@@ -111,6 +112,7 @@ impl Engine {
         self.event(job, "undo_needs_a_worker", json!({"job": id, "why": why}))?;
         job.note = format!("It could not simply be taken out. Job {id} is queued to do it.");
         job.stage = Stage::Done;
+        job.undo_queued = true;
         job.save(&self.home)
     }
 

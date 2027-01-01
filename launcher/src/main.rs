@@ -6,8 +6,8 @@
 //! - `versions/current` and `versions/good`, links to directories that hold a `small-engine`;
 //! - `versions/broken.jsonl`, where it writes down each version it had to replace.
 //!
-//! Before any version is installed it installs the `small-engine` that lies next to it, as version `first`. To
-//! start over from a newly built one by hand, remove `versions/current`.
+//! Before any version is installed it installs the `small-engine` that lies next to it, as version `first`,
+//! and takes it to be good. To start over from a newly built one by hand, remove `versions/current`.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -94,6 +94,7 @@ fn install_first(versions: &Path) -> io::Result<()> {
     fs::copy(&built, &fresh)
         .map_err(|error| io::Error::new(error.kind(), format!("cannot install {}: {error}", built.display())))?;
     fs::rename(&fresh, first.join("small-engine"))?;
+    point(versions, "good", "first")?;
     point(versions, "current", "first")
 }
 

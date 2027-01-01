@@ -47,7 +47,7 @@ impl Engine {
             HostKind::Local => Box::new(Local { checks: owner.local_check.clone() }),
         };
         let git = Git::mirror(home.mirror())?;
-        let publisher = Publisher::new(&owner)?;
+        let publisher = Publisher::new(&home, &owner)?;
         Ok(Engine { home, owner, git, publisher, host, new_engine: AtomicBool::new(false) })
     }
 
@@ -374,16 +374,16 @@ impl Engine {
         let tree = match self.git.merge(&tip, &snapshot, None)? {
             Merge::Clean(tree) => tree,
             Merge::Conflict(files) => {
-                let clone = Git { dir: self.repo(job).join(".git") };
-                self.git.give(&clone, &tip, &self.origin())?;
+                let known = job.start.as_deref().unwrap_or(&tip);
+                self.git.hand_over(&self.repo(job), &tip, known, &self.origin())?;
                 let why = format!("{} moved and the change no longer fits", self.owner.branch);
                 self.another_round(job, &why, prompts::conflict(&self.owner.branch, &files))?;
                 return Ok(false);
             }
         };
         let changes_something = tree != self.git.tree(&tip)?;
-        let version =
-            self.version(&tree, &tip, &title(&reply), &reply.summary, &pull_text(&reply), changes_something)?;
+        let pull_text = self.pull_text(&reply)?;
+        let version = self.version(&tree, &tip, &title(&reply), &reply.summary, &pull_text, changes_something)?;
         if changes_something {
             let mut text = added_by(&self.git, &version.commit, Some(&tip))?;
             text.extend(lines("the pull request text", &format!("{}\n{}", version.title, version.pull_text)));
@@ -410,6 +410,19 @@ impl Engine {
         job.version = Some(version);
         job.save(&self.home)?;
         Ok(true)
+    }
+
+    /// The title and the summary are the worker's to get right. In the rest, what may not be published is taken out.
+    fn pull_text(&self, reply: &WorkReply) -> Result<String> {
+        let mut text = String::new();
+        for (name, words) in [("Understood as:", &reply.understood), ("How to tell it worked:", &reply.how_to_tell)] {
+            text += &format!("**{name}** {}\n\n", self.publisher.withhold(words)?);
+        }
+        text += &format!("{}\n\n", reply.summary);
+        if !reply.unsure.trim().is_empty() {
+            text += &format!("**Not sure about:** {}\n\n", self.publisher.withhold(&reply.unsure)?);
+        }
+        Ok(text)
     }
 
     pub fn version(
@@ -449,10 +462,11 @@ impl Engine {
                 }
             }
             versions::mark_good(&self.home)?;
+            self.event(job, "landed", json!({"commit": job.commit, "title": version.title}))?;
         } else {
             job.note = "Nothing needed to change, and the reviewer agrees.".into();
+            self.event(job, "dropped", json!({"why": job.note}))?;
         }
-        self.event(job, "landed", json!({"commit": job.commit, "title": version.title}))?;
         let ask = job.ask(&self.home)?;
         if let Some(undone) = &ask.undoes {
             self.mark_undone(undone, job.commit.clone())?;
@@ -468,20 +482,15 @@ impl Engine {
             next.origin = Some(job.id.clone());
             job::create(&self.home, next, |_| ())?;
         }
-        self.finish(job, State::Landed)
+        self.finish(job, if job.commit.is_some() { State::Landed } else { State::Dropped })
     }
 
-    /// Lands a version and clears away the branches it needed. Nothing when the target branch has moved.
+    /// Lands a version. Nothing when the target branch has moved.
     pub fn land_version(&self, job: &Job, version: &Version, branch: &str) -> Result<Option<String>> {
         let Landing::Landed(commit) = self.host.land(&self.place(), version, branch)? else {
             self.event(job, "target_moved", json!({"from": version.base}))?;
             return Ok(None);
         };
-        for branch in [branch, &format!("wip/{}", job.id)] {
-            if let Err(error) = self.host.delete_branch(&self.place(), branch) {
-                self.event(job, "branch_left_behind", json!({"branch": branch, "what": format!("{error:#}")}))?;
-            }
-        }
         Ok(Some(commit))
     }
 
@@ -498,8 +507,14 @@ impl Engine {
         job.save(&self.home)
     }
 
-    /// Build output and downloads are large and can be made again; everything else stays.
+    /// Deletes the job's branches from the remote, and build output and downloads, which are large and can be made
+    /// again. Everything else stays.
     pub fn clear_away(&self, job: &Job) -> Result<()> {
+        for branch in [format!("small/{}", job.id), format!("small/{}-undo", job.id), format!("wip/{}", job.id)] {
+            if let Err(error) = self.host.delete_branch(&self.place(), &branch) {
+                self.event(job, "branch_left_behind", json!({"branch": branch, "what": format!("{error:#}")}))?;
+            }
+        }
         for clone in ["repo", "review", "tests", "investigation", "lesson"] {
             let dir = self.home.job(&job.id).join(clone);
             for large in [dir.join("target"), dir.with_extension("cargo"), dir.with_extension("tmp")] {
@@ -537,12 +552,14 @@ impl Engine {
         let ask = job.ask(&self.home)?;
         let dir = self.home.job(&job.id).join("review");
         let step = job.turn.to_string();
-        let branch = format!("small/{}", job.id);
-        let base = [(self.origin(), version.base.as_str())];
+        // Two commits without history or the worker's words: what was there, and what the change makes of it.
+        let base = self.git.commit_tree(&self.git.tree(&version.base)?, &[], "base")?;
+        let change = self.git.commit_tree(&self.git.tree(&version.commit)?, &[&base], "change")?;
+        let other = [("refs/heads/base".to_owned(), base.as_str())];
         let begun = |role| Ok::<_, anyhow::Error>(agent::last_for(&self.home, &job.id, role, &step)?.is_some());
 
         if !begun(Role::Intent)? {
-            self.git.clone_for_agent(&dir, &branch, &version.base, &base)?;
+            self.git.clone_for_agent(&dir, "base", &base, &[])?;
         }
         let call = |role, prompt, resume, schema| Call {
             job: &job.id,
@@ -559,11 +576,11 @@ impl Engine {
         let (meant, session): (Value, String) = self.ask_agent(&settings, intent, &mut || ())?;
 
         if !begun(Role::Reviewer)? {
-            self.git.clone_for_agent(&dir, &branch, &version.commit, &base)?;
+            self.git.clone_for_agent(&dir, "change", &change, &other)?;
         }
-        let change = prompts::review(&ask, job, version, &self.sources(job, &settings)?);
-        let whole = format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{change}");
-        let review = call(Role::Reviewer, whole, Some((session, change)), prompts::review_reply());
+        let task = prompts::review(&ask, job, version.changes_something, &self.sources(job, &settings)?);
+        let whole = format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{task}");
+        let review = call(Role::Reviewer, whole, Some((session, task)), prompts::review_reply());
         Ok(self.ask_agent(&settings, review, &mut || ())?.0)
     }
 }
@@ -574,19 +591,6 @@ fn title(reply: &WorkReply) -> String {
         .find_map(|text| text.lines().find(|line| !line.trim().is_empty()));
     let line = line.unwrap_or("A change by the small core").trim();
     if line.chars().count() <= 72 { line.to_owned() } else { line.chars().take(71).chain(['…']).collect() }
-}
-
-fn pull_text(reply: &WorkReply) -> String {
-    let part = |title: &str, text: &str| {
-        if text.trim().is_empty() { String::new() } else { format!("**{title}** {text}\n\n") }
-    };
-    [
-        part("Understood as:", &reply.understood),
-        part("How to tell it worked:", &reply.how_to_tell),
-        format!("{}\n\n", reply.summary),
-        part("Not sure about:", &reply.unsure),
-    ]
-    .concat()
 }
 
 #[cfg(test)]

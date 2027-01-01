@@ -3,7 +3,7 @@
 use crate::engine::{Engine, Ran};
 use crate::home::Home;
 use crate::job::{self, Ask, Exchange, From, Job, Stage, State, event};
-use crate::{report, selftest};
+use crate::{Stop, report, selftest};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -114,10 +114,16 @@ fn run(home: Home, once: bool) -> Result<u8> {
         let holder = std::fs::read_to_string(home.0.join("lock")).unwrap_or_default();
         bail!("another run is in progress (process {holder}); it takes up new asks by itself");
     };
-    Ok(match Engine::open(home)?.run(once)? {
-        Ran::QueueEmpty | Ran::OneJob => FINE,
-        Ran::NewEngine => NEW_ENGINE,
-    })
+    match Engine::open(home)?.run(once) {
+        Ok(Ran::QueueEmpty | Ran::OneJob) => Ok(FINE),
+        Ok(Ran::NewEngine) => Ok(NEW_ENGINE),
+        // Reaching the limit is what the user asked for, not a failure.
+        Err(error) if error.is::<Stop>() => {
+            println!("Stopped: {error}");
+            Ok(FINE)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn answer(home: &Home, id: &str, words: String) -> Result<()> {
@@ -155,14 +161,16 @@ fn retry(home: &Home, id: &str) -> Result<()> {
 }
 
 fn undo(home: Home, id: &str) -> Result<u8> {
-    let lock = home.lock()?;
+    let Some(_lock) = home.lock()? else {
+        bail!("a run is in progress; undo {id} again when it is finished");
+    };
     let engine = Engine::open(home)?;
     let mut job = engine.request_undo(id)?;
-    if lock.is_none() {
-        println!("A run is in progress; it undoes {id} as soon as its current job rests.");
+    engine.advance(&mut job)?;
+    if job.undo_queued {
+        println!("{}", job.note);
         return Ok(FINE);
     }
-    engine.advance(&mut job)?;
     if job.state != State::Undone {
         bail!("{id} is not undone yet. {}", job.note);
     }

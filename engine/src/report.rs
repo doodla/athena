@@ -28,12 +28,14 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
     let mut landed: Vec<&(Ask, Job)> = jobs.iter().filter(|(_, job)| job.state == State::Landed).collect();
     landed.sort_by_key(|(_, job)| std::cmp::Reverse(job.ended));
     let landed: Vec<Value> = landed.into_iter().take(10).map(line).collect();
+    let dropped = jobs.iter().rev().filter(|(_, job)| job.state == State::Dropped && job.broken_version.is_none());
+    let dropped: Vec<Value> = dropped.take(5).map(line).collect();
     // Asking works before owner.toml is written, and so does looking.
     let owner = Owner::load(home);
     let (spent, unknown) = owner.as_ref().map_or(Ok((0.0, 0)), |owner| spent_today(home, owner))?;
     let limit = owner.as_ref().ok().map(|owner| owner.daily_usd);
     if as_json {
-        let facts = json!({"open": open, "landed": landed, "spent_today_usd": spent, "daily_usd": limit,
+        let facts = json!({"open": open, "landed": landed, "dropped": dropped, "spent_today_usd": spent, "daily_usd": limit,
             "calls_of_unknown_cost": unknown});
         println!("{facts:#}");
         return Ok(());
@@ -55,6 +57,9 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
     println!("Newest landed: {}", if landed.is_empty() { "none" } else { "" });
     for job in &landed {
         println!("  {}  {}", text(&job["id"]), short(&text(&job["words"])));
+    }
+    for job in &dropped {
+        println!("  {}  dropped  {}", text(&job["id"]), short(&text(&job["words"])));
     }
     match limit {
         Some(limit) => println!("Spent today: ${spent:.2} of ${limit:.2}"),
@@ -154,7 +159,7 @@ pub fn report(home: &Home, first: Option<usize>, as_json: bool) -> Result<()> {
         jobs.iter().filter(|(ask, _)| ask.from == From::User).take(first.unwrap_or(usize::MAX)).collect();
     let mut rows = Vec::new();
     for (ask, job) in &asks {
-        let alone = job.state == State::Landed && !helped[job.id.as_str()];
+        let alone = matches!(job.state, State::Landed | State::Dropped) && !helped[job.id.as_str()];
         rows.push(json!({"id": job.id, "words": ask.words, "state": job.state, "without_help": alone,
             "cost_usd": cost(home, &job.id)?, "minutes": job.minutes(), "rounds": job.round, "attempts": job.attempt}));
     }

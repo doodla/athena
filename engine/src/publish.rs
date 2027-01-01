@@ -2,18 +2,22 @@
 
 use crate::config::Owner;
 use crate::git::{self, Git, remote_commit};
+use crate::home::{Home, write_atomic};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+const WITHHELD: &str = "[withheld]";
 
 pub struct Publisher {
     url: String,
     never_publish: Vec<String>,
     scanner: Option<PathBuf>,
+    scanner_settings: PathBuf,
 }
 
 pub enum Outgoing<'a> {
@@ -65,12 +69,20 @@ struct Found {
     #[serde(rename = "RuleID")]
     rule: String,
     start_line: usize,
+    /// Never to be printed or kept.
+    #[serde(default)]
+    secret: String,
 }
 
+/// The scanner's settings are its own rules and nothing else. Given by name, so that it looks for no other.
+const SCANNER_SETTINGS: &str = "[extend]\nuseDefault = true\n";
+
 impl Publisher {
-    pub fn new(owner: &Owner) -> Result<Publisher> {
+    pub fn new(home: &Home, owner: &Owner) -> Result<Publisher> {
+        let scanner_settings = home.0.join("gitleaks.toml");
+        write_atomic(&scanner_settings, SCANNER_SETTINGS.as_bytes())?;
         let never_publish = owner.never_publish.iter().filter(|text| !text.trim().is_empty()).cloned().collect();
-        Ok(Publisher { url: owner.repo.clone(), never_publish, scanner: owner.scanner()? })
+        Ok(Publisher { url: owner.repo.clone(), never_publish, scanner: owner.scanner()?, scanner_settings })
     }
 
     pub fn send(&self, outgoing: Outgoing) -> Result<Value> {
@@ -81,7 +93,7 @@ impl Publisher {
                 self.refuse_leaks(&text)?;
                 let refspec = format!("{}{commit}:refs/heads/{branch}", if force { "+" } else { "" });
                 git::patiently(&self.url, || {
-                    let pushed = git.run(&["push", "-q", &self.url, &refspec]);
+                    let pushed = git.run_remote(&["push", "-q", &self.url, &refspec]);
                     // What the remote holds afterwards is what counts: some proxies report errors for pushes that worked.
                     if remote_commit(&self.url, branch)?.as_deref() == Some(commit) {
                         return Ok(Value::Null);
@@ -93,7 +105,7 @@ impl Publisher {
             Outgoing::DeleteBranch { git, branch } => {
                 self.refuse_leaks(&lines("the branch name", branch))?;
                 if remote_commit(&self.url, branch)?.is_some() {
-                    git.run(&["push", "-q", &self.url, &format!(":refs/heads/{branch}")])?;
+                    git.run_remote(&["push", "-q", &self.url, &format!(":refs/heads/{branch}")])?;
                 }
                 Ok(Value::Null)
             }
@@ -123,7 +135,7 @@ impl Publisher {
             }
         }
         if let Some(scanner) = &self.scanner {
-            for found in run_scanner(scanner, &whole)? {
+            for found in self.run_scanner(scanner, &whole)? {
                 leaks.push(format!(
                     "what looks like a secret ({}) in {}",
                     found.rule,
@@ -136,42 +148,46 @@ impl Publisher {
         Ok(leaks)
     }
 
-    /// The text with private strings taken out; all of it when it holds a secret.
+    /// The text with private strings and secrets taken out.
     pub fn withhold(&self, text: &str) -> Result<String> {
-        let text = self.never_publish.iter().fold(text.to_owned(), |text, private| text.replace(private, "[withheld]"));
-        Ok(if self.scan(&lines("", &text))?.is_empty() { text } else { "[withheld]".into() })
+        let mut text = self.never_publish.iter().fold(text.to_owned(), |text, private| text.replace(private, WITHHELD));
+        if let Some(scanner) = &self.scanner {
+            for found in self.run_scanner(scanner, &text)?.iter().filter(|found| !found.secret.is_empty()) {
+                text = text.replace(&found.secret, WITHHELD);
+            }
+        }
+        // A secret that is still found, perhaps because it was encoded, takes the whole text with it.
+        Ok(if self.scan(&lines("", &text))?.is_empty() { text } else { WITHHELD.into() })
     }
-}
 
-fn run_scanner(scanner: &PathBuf, text: &str) -> Result<Vec<Found>> {
-    let mut child = Command::new(scanner)
-        .args(["stdin", "--no-banner", "--redact", "--ignore-gitleaks-allow", "--log-level", "error"])
-        .args(["--report-format", "json", "--report-path", "-"])
-        // Away from the repository, and without settings from outside: a file in the repository or a variable could
-        // otherwise switch rules off.
-        .current_dir("/")
-        .env_remove("GITLEAKS_CONFIG")
-        .env_remove("GITLEAKS_CONFIG_TOML")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("cannot run the secret scanner {}", scanner.display()))?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let output = std::thread::scope(|scope| {
-        // A scanner that stops reading early shows in its exit code.
-        scope.spawn(move || drop(stdin.write_all(text.as_bytes())));
-        child.wait_with_output()
-    })?;
-    let report: Option<Vec<Found>> = serde_json::from_slice(&output.stdout).ok();
-    match (output.status.code(), report) {
-        (Some(0), found) => Ok(found.unwrap_or_default()),
-        (Some(_), Some(found)) if !found.is_empty() => Ok(found),
-        (code, _) => bail!(
-            "the secret scanner failed ({}), so nothing was published: {}",
-            code.map_or("killed".into(), |code| format!("exit {code}")),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
+    fn run_scanner(&self, scanner: &Path, text: &str) -> Result<Vec<Found>> {
+        let mut child = Command::new(scanner)
+            .args(["stdin", "--no-banner", "--ignore-gitleaks-allow", "--log-level", "error"])
+            .args(["--report-format", "json", "--report-path", "-", "--config"])
+            .arg(&self.scanner_settings)
+            // Away from the repository, where a .gitleaksignore could lie.
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("cannot run the secret scanner {}", scanner.display()))?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let output = std::thread::scope(|scope| {
+            // A scanner that stops reading early shows in its exit code.
+            scope.spawn(move || drop(stdin.write_all(text.as_bytes())));
+            child.wait_with_output()
+        })?;
+        let report: Option<Vec<Found>> = serde_json::from_slice(&output.stdout).ok();
+        match (output.status.code(), report) {
+            (Some(0), found) => Ok(found.unwrap_or_default()),
+            (Some(_), Some(found)) if !found.is_empty() => Ok(found),
+            (code, _) => bail!(
+                "the secret scanner failed ({}), so nothing was published: {}",
+                code.map_or("killed".into(), |code| format!("exit {code}")),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
     }
 }
 
@@ -285,7 +301,10 @@ mod tests {
     use serde_json::json;
 
     fn publisher(url: &str) -> Publisher {
-        Publisher { url: url.into(), never_publish: vec!["ann@home.example".into()], scanner: testing::gitleaks() }
+        let settings = testing::temp("scanner").join("gitleaks.toml");
+        std::fs::write(&settings, SCANNER_SETTINGS).unwrap();
+        let never_publish = vec!["ann@home.example".into()];
+        Publisher { url: url.into(), never_publish, scanner: testing::gitleaks(), scanner_settings: settings }
     }
 
     /// Put together here so that no scanner takes this file for a leak.
@@ -340,13 +359,15 @@ mod tests {
         let leaks =
             publisher.scan(&[lines("a", "fine"), lines("b", &line)].into_iter().flatten().collect::<Vec<_>>()).unwrap();
         assert_eq!(leaks, ["what looks like a secret (aws-access-token) in b"]);
-        assert_eq!(publisher.withhold(&line).unwrap(), "[withheld]");
+        assert_eq!(publisher.withhold(&line).unwrap(), "key = \"[withheld]\" # gitleaks:allow");
+        let binary = format!("\0\u{1}ELF\0{}\0", fake_key());
+        assert_eq!(publisher.scan(&lines("c", &binary)).unwrap().len(), 1);
         assert_eq!(publisher.withhold("ask ann@home.example now").unwrap(), "ask [withheld] now");
     }
 
     #[test]
     fn a_scanner_that_fails_lets_nothing_through() {
-        let broken = Publisher { url: String::new(), never_publish: vec![], scanner: Some("/bin/false".into()) };
+        let broken = Publisher { scanner: Some("/bin/false".into()), ..publisher("unused") };
         let error = broken.scan(&lines("a", "fine")).unwrap_err();
         assert!(error.to_string().contains("scanner failed"), "{error}");
     }

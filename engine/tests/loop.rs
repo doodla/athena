@@ -321,7 +321,7 @@ fn nothing_changed_needs_the_reviewer_to_agree() {
     let id = world.ok(&["ask", "check that it is there"]);
     world.ok(&["run"]);
     let job = world.show(&id);
-    assert_eq!((&job["state"], &job["round"], &job["commit"]), (&json!("landed"), &json!(1), &Value::Null));
+    assert_eq!((&job["state"], &job["round"], &job["commit"]), (&json!("dropped"), &json!(1), &Value::Null));
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn the_daily_limit_stops_the_run_and_the_work_goes_on_later() {
     let world = World::new("limit", json!({"worker": [worker("a.txt", "a")]}));
     world.owner("true", 0.02);
     let id = world.ok(&["ask", "a"]);
-    assert!(world.refused(&["run"]).contains("daily limit"));
+    assert!(world.ok(&["run"]).contains("daily limit"));
     assert_eq!(world.state(&id), "checking");
     world.owner("true", 1.0);
     world.ok(&["run"]);
@@ -463,7 +463,7 @@ fn an_undo_that_does_not_fit_any_more_goes_to_the_worker() {
     let id = world.ok(&["ask", "first"]);
     world.ok(&["ask", "second"]);
     world.ok(&["run"]);
-    assert!(world.refused(&["undo", &id]).contains("is queued to do it"));
+    assert!(world.ok(&["undo", &id]).contains("is queued to do it"));
     world.ok(&["run"]);
     assert_eq!(world.state(&id), "undone");
 }
@@ -628,7 +628,7 @@ fn a_broken_version_the_launcher_wrote_down_is_investigated_once() {
     world.ok(&["run"]);
     world.ok(&["run"]);
     let failures = world.lines("failures.jsonl");
-    assert_eq!((failures.len(), &failures[0]["stage"]), (1, &json!("engine")));
+    assert_eq!((failures.len(), &failures[0]["stage"], &failures[0]["job"]), (1, &json!("engine"), &Value::Null));
     let looked = world.calls_of("investigator");
     assert!(looked.len() == 1 && looked[0].contains("boom"));
     assert!(world.file("target", "repair.txt").is_some());

@@ -296,6 +296,9 @@ pub struct Job {
     pub ended: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone: Option<Timestamp>,
+    /// A plain revert was not enough, and a worker has been asked to take the change out.
+    #[serde(default)]
+    pub undo_queued: bool,
     /// Why the job is where it is, in plain words.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,

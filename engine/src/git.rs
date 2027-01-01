@@ -1,10 +1,14 @@
-//! Git. The engine works in its own bare mirror of the repository and never runs git with the configuration of a
-//! clone an agent could write to: hooks or filters planted there would run outside the sandbox. An agent's work is
-//! read from its files and its commits; what is published is made here.
+//! Git. Nothing an agent wrote may run outside its sandbox, and a git repository offers many places for that: hooks,
+//! filters, a file system monitor, included configuration, and others in versions to come. So the engine never runs git
+//! in a clone that an agent has touched. It owns a bare mirror and runs git only there, without the user's settings
+//! unless it talks to a remote. An agent's commits are taken over as plain objects, whose names are worked out again,
+//! and its other files through an index of the mirror. What is scanned, tested and published is made in the mirror.
 
 use anyhow::{Context, Result, bail};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// Git runs under this name so that nobody's personal name or address ends up in a commit.
 const NAME: &str = "The small core";
@@ -42,7 +46,18 @@ pub enum Merge {
     Conflict(Vec<String>),
 }
 
+/// Git without any settings but the repository's own.
 pub fn command() -> Command {
+    let mut command = command_with_user_settings();
+    for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        command.env_remove(name);
+    }
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+    command
+}
+
+/// For talking to a remote, which may need the user's proxy or credentials.
+fn command_with_user_settings() -> Command {
     let mut command = Command::new("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         command.env_remove(name);
@@ -61,6 +76,7 @@ pub fn command() -> Command {
     // No hooks, no signing with the user's key, and plain file names in output.
     for setting in [
         "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
         "commit.gpgSign=false",
         "core.quotePath=false",
         "push.negotiate=false",
@@ -109,12 +125,18 @@ impl Git {
         finish(args[0], self.output(args)?)
     }
 
+    /// Runs git with the user's settings, to fetch from a remote or push to it.
+    pub fn run_remote(&self, args: &[&str]) -> Result<String> {
+        let output = command_with_user_settings().arg("--git-dir").arg(&self.dir).args(args).output();
+        finish(args[0], output.context("cannot run git")?)
+    }
+
     /// Copies a remote branch to `to`. Returns its commit, or nothing when the remote has no such branch.
     pub fn fetch(&self, url: &str, branch: &str, to: &str) -> Result<Option<String>> {
         if remote_commit(url, branch)?.is_none() {
             return Ok(None);
         }
-        patiently(url, || self.run(&["fetch", "-q", "--no-tags", url, &format!("+refs/heads/{branch}:{to}")]))?;
+        patiently(url, || self.run_remote(&["fetch", "-q", "--no-tags", url, &format!("+refs/heads/{branch}:{to}")]))?;
         self.commit(to).map(Some)
     }
 
@@ -174,33 +196,88 @@ impl Git {
 
     /// The state of a clone as one commit: everything committed there, and everything that was not.
     pub fn snapshot(&self, clone: &Path, job: &str) -> Result<String> {
+        let head = self.take_over_head(clone)?;
         let name = format!("refs/small/{job}");
-        self.run(&["fetch", "-q", "--no-tags", path_text(clone)?, &format!("+HEAD:{name}")])?;
-        let head = self.commit(&name)?;
+        self.run(&["update-ref", &name, &head])?;
         let index = self.dir.join(format!("index-{job}"));
-        let here = |args: &[&str]| -> Result<String> {
+        let here = |args: &[&str], input: &str| -> Result<String> {
             let mut command = self.here();
             command.arg("--work-tree").arg(clone).env("GIT_INDEX_FILE", &index).current_dir(clone).args(args);
-            finish(args[0], command.output().context("cannot run git")?)
+            let output = feed(&mut command, input.as_bytes())?;
+            finish(args[0], output)
         };
-        here(&["read-tree", &head])?;
+        here(&["read-tree", &head], "")?;
+        // For a submodule in the index, `git add` would start another git inside it, with the settings it finds there.
+        // So submodules are out of the index while files are added, and come back as the agent committed them.
+        let staged = here(&["ls-files", "--stage", "-z"], "")?;
+        let submodules: Vec<&str> = staged.split('\0').filter(|entry| entry.starts_with("160000 ")).collect();
+        let without: String =
+            submodules.iter().map(|entry| format!("{}\0", entry.replacen("160000", "0", 1))).collect();
+        here(&["update-index", "-z", "--index-info"], &without)?;
         let mut add = vec!["add".to_owned(), "--all".into(), "--".into(), ".".into()];
         for name in PLACEHOLDERS {
-            let empty_file = |meta: std::fs::Metadata| meta.is_file() && meta.len() == 0;
-            let left_by_sandbox = std::fs::symlink_metadata(clone.join(name)).is_ok_and(empty_file);
-            if left_by_sandbox && here(&["ls-files", "--", name])?.is_empty() {
+            let empty_file = |meta: fs::Metadata| meta.is_file() && meta.len() == 0;
+            let left_by_sandbox = fs::symlink_metadata(clone.join(name)).is_ok_and(empty_file);
+            if left_by_sandbox && here(&["ls-files", "--", name], "")?.is_empty() {
                 add.push(format!(":(exclude,top){name}"));
             }
         }
-        here(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let tree = here(&["write-tree"])?;
-        std::fs::remove_file(&index)?;
+        here(&add.iter().map(String::as_str).collect::<Vec<_>>(), "")?;
+        let back: String = submodules.iter().map(|entry| format!("{entry}\0")).collect();
+        here(&["update-index", "-z", "--index-info"], &back)?;
+        let tree = here(&["write-tree"], "")?;
+        fs::remove_file(&index)?;
         if tree == self.tree(&head)? {
             return Ok(head);
         }
         let commit = self.commit_tree(&tree, &[&head], "Work that was not committed")?;
         self.run(&["update-ref", &name, &commit])?;
         Ok(commit)
+    }
+
+    /// Copies what an agent committed into the mirror, and returns its last commit.
+    fn take_over_head(&self, clone: &Path) -> Result<String> {
+        let head = read_head(&clone.join(".git"))?;
+        if self.commit(&head).is_ok() {
+            return Ok(head);
+        }
+        let known = self.run(&["rev-parse", "--branches"])?;
+        let wanted: String = known.lines().fold(format!("{head}\n"), |list, known| list + &format!("^{known}\n"));
+        let mut pack = self.here();
+        // The clone's objects are only read, as more objects of the mirror.
+        pack.args(["pack-objects", "--revs", "--stdout", "-q"]);
+        pack.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", clone.join(".git/objects"));
+        let pack = feed(&mut pack, wanted.as_bytes())?;
+        if !pack.status.success() {
+            finish("pack-objects", pack)?;
+            bail!("the commits of the clone could not be read");
+        }
+        finish("index-pack", feed(self.here().args(["index-pack", "--stdin"]), &pack.stdout)?)?;
+        self.commit(&head)
+    }
+
+    /// Shows a clone where the target branch is now. `known` is a commit it was made with.
+    pub fn hand_over(&self, clone: &Path, commit: &str, known: &str, name: &str) -> Result<()> {
+        let (objects, file) = (clone.join(".git/objects"), clone.join(".git").join(name));
+        for dir in [&objects.join("pack"), file.parent().context("a reference has a name")?] {
+            // A link planted there would have the engine write somewhere else.
+            fs::create_dir_all(dir)?;
+            if dir.canonicalize()? != dir {
+                bail!("{} in the clone is not where it should be", dir.display());
+            }
+        }
+        let mut pack = self.here();
+        let pack =
+            feed(pack.args(["pack-objects", "--revs", "--stdout", "-q"]), format!("{commit}\n^{known}\n").as_bytes())?;
+        if !pack.status.success() {
+            finish("pack-objects", pack)?;
+            bail!("the new commits could not be packed");
+        }
+        let mut unpack = self.here();
+        unpack.args(["index-pack", "--stdin"]).env("GIT_OBJECT_DIRECTORY", &objects);
+        unpack.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", self.dir.join("objects"));
+        finish("index-pack", feed(&mut unpack, &pack.stdout)?)?;
+        crate::home::write_atomic(&file, format!("{commit}\n").as_bytes())
     }
 
     /// A clone for an agent: one branch at `commit`, the target branch for comparison, and no remote to push to.
@@ -214,33 +291,47 @@ impl Git {
         clone.run(&["config", "user.name", NAME])?;
         clone.run(&["config", "user.email", EMAIL])?;
         clone.run(&["config", "commit.gpgSign", "false"])?;
-        std::fs::create_dir_all(fresh.join(".git/info"))?;
+        fs::create_dir_all(fresh.join(".git/info"))?;
         let ignored: Vec<String> = PLACEHOLDERS.iter().map(|name| format!("/{name}\n")).collect();
-        std::fs::write(fresh.join(".git/info/exclude"), ignored.concat())?;
-        self.give(&clone, commit, &format!("refs/heads/{branch}"))?;
-        for (name, other) in others {
-            self.give(&clone, other, name)?;
-        }
+        fs::write(fresh.join(".git/info/exclude"), ignored.concat())?;
+        let mut fetch = vec!["fetch", "-q", "--no-tags", "--update-head-ok", path_text(&self.dir)?];
+        let mut wanted = vec![format!("+{commit}:refs/heads/{branch}")];
+        wanted.extend(others.iter().map(|(name, other)| format!("+{other}:{name}")));
+        fetch.extend(wanted.iter().map(String::as_str));
+        clone.run(&fetch)?;
         let output = command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard"]).output()?;
         finish("reset", output)?;
-        std::fs::rename(&fresh, dir).with_context(|| format!("cannot make {}", dir.display()))
+        fs::rename(&fresh, dir).with_context(|| format!("cannot make {}", dir.display()))
     }
+}
 
-    /// Puts a commit of this repository into another one under `name`.
-    pub fn give(&self, other: &Git, commit: &str, name: &str) -> Result<()> {
-        let refspec = format!("+{commit}:{name}");
-        other
-            .run(&[
-                "fetch",
-                "-q",
-                "--no-tags",
-                "--update-head-ok",
-                "--no-recurse-submodules",
-                path_text(&self.dir)?,
-                &refspec,
-            ])
-            .map(drop)
+/// Runs a command with `input` on its standard input.
+fn feed(command: &mut Command, input: &[u8]) -> Result<Output> {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    Ok(std::thread::scope(|scope| {
+        // A command that stops reading early shows in how it ends.
+        scope.spawn(move || drop(stdin.write_all(input)));
+        child.wait_with_output()
+    })?)
+}
+
+/// The commit a repository's HEAD stands for, read from its files.
+fn read_head(git_dir: &Path) -> Result<String> {
+    let text = |path: &str| fs::read_to_string(git_dir.join(path)).unwrap_or_default();
+    let mut commit = text("HEAD").trim().to_owned();
+    if let Some(name) = commit.strip_prefix("ref: ") {
+        let packed = text("packed-refs");
+        let packed = packed.lines().find_map(|line| line.strip_suffix(name)?.strip_suffix(' '));
+        commit = Some(text(name).trim().to_owned())
+            .filter(|own| !own.is_empty())
+            .or(packed.map(str::to_owned))
+            .unwrap_or_default();
     }
+    if commit.len() < 40 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("{} does not say which commit it is at", git_dir.display());
+    }
+    Ok(commit)
 }
 
 fn path_text(path: &Path) -> Result<&str> {
@@ -250,7 +341,7 @@ fn path_text(path: &Path) -> Result<&str> {
 pub fn remote_commit(url: &str, branch: &str) -> Result<Option<String>> {
     let name = format!("refs/heads/{branch}");
     let list = patiently(url, || {
-        let output = command().args(["ls-remote", url, &name]).output().context("cannot run git")?;
+        let output = command_with_user_settings().args(["ls-remote", url, &name]).output().context("cannot run git")?;
         finish("ls-remote", output)
     })?;
     let found = list.lines().filter_map(|line| line.split_once('\t')).find(|(_, found)| *found == name);
@@ -263,13 +354,13 @@ pub fn fetch_files(url: &str, commit: &str, dir: &Path) -> Result<()> {
     crate::home::remove_dir(&fresh)?;
     let output = command().args(["init", "-q"]).arg(&fresh).output().context("cannot run git")?;
     finish("init", output)?;
-    for args in [&["fetch", "-q", "--no-tags", "--depth=1", url, commit][..], &["reset", "-q", "--hard", "FETCH_HEAD"]]
-    {
-        patiently(url, || finish(args[0], command().arg("-C").arg(&fresh).args(args).output()?))?;
-    }
+    let clone = Git { dir: fresh.join(".git") };
+    patiently(url, || clone.run_remote(&["fetch", "-q", "--no-tags", "--depth=1", url, commit]))?;
+    let output = command().arg("-C").arg(&fresh).args(["reset", "-q", "--hard", "FETCH_HEAD"]).output()?;
+    finish("reset", output)?;
     crate::home::remove_dir(&fresh.join(".git"))?;
     crate::home::remove_dir(dir)?;
-    Ok(std::fs::rename(&fresh, dir)?)
+    Ok(fs::rename(&fresh, dir)?)
 }
 
 /// Networks fail for a moment and come back; a local path does not.
@@ -290,7 +381,6 @@ pub fn patiently<T>(url: &str, mut attempt: impl FnMut() -> Result<T>) -> Result
 mod tests {
     use super::*;
     use crate::testing::{self, commit_file};
-    use std::fs;
 
     #[test]
     fn a_snapshot_holds_uncommitted_work_but_not_what_the_sandbox_left() {
@@ -303,16 +393,73 @@ mod tests {
         fs::write(clone.join(".bashrc"), "").unwrap();
         fs::create_dir(clone.join(".vscode")).unwrap();
         fs::write(clone.join(".vscode/real.json"), "{}").unwrap();
-        // A filter in the agent's own configuration must not run.
-        fs::write(clone.join(".gitattributes"), "* filter=evil\n").unwrap();
-        let marker = dir.join("ran");
-        let evil = format!("\n[filter \"evil\"]\n\tclean = touch {} && cat\n", marker.display());
-        let config = clone.join(".git/config");
-        fs::write(&config, fs::read_to_string(&config).unwrap() + &evil).unwrap();
         let commit = git.snapshot(&clone, "x").unwrap();
-        let paths = git.changed_paths(&start, &commit).unwrap();
-        assert_eq!(paths, [".gitattributes", ".vscode/real.json", "new.txt"]);
-        assert!(!marker.exists());
+        assert_eq!(git.changed_paths(&start, &commit).unwrap(), [".vscode/real.json", "new.txt"]);
+    }
+
+    /// Everything that could make git run a program, planted in a clone.
+    #[test]
+    fn nothing_planted_in_a_clone_runs() {
+        let dir = testing::temp("planted");
+        let (git, start) = testing::mirror(&dir);
+        let clone = dir.join("repo");
+        git.clone_for_agent(&clone, "small/x", &start, &[]).unwrap();
+        let marker = dir.join("ran");
+        let evil = format!("touch {}", marker.display());
+        let run = |dir: &Path, args: &[&str]| {
+            let output = command().arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        // A submodule with settings of its own, which the agent has committed.
+        let sub = clone.join("sub");
+        fs::create_dir(&sub).unwrap();
+        run(&sub, &["init", "-q"]);
+        fs::write(sub.join("inner.txt"), "one").unwrap();
+        run(&sub, &["add", "--all"]);
+        run(&sub, &["commit", "-q", "-m", "inner"]);
+        fs::write(clone.join("committed.txt"), "c").unwrap();
+        run(&clone, &["add", "--all"]);
+        run(&clone, &["commit", "-q", "-m", "Agent's own"]);
+        fs::write(clone.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = sub\n\turl = x\n\tignore = none\n")
+            .unwrap();
+        fs::write(clone.join(".gitattributes"), "* filter=evil diff=evil merge=evil\n").unwrap();
+        let config = format!(
+            "\n[core]\n\tfsmonitor = {evil}\n\talternateRefsCommand = {evil}\n\tsshCommand = {evil}\n\
+             [uploadpack]\n\tpackObjectsHook = {evil}\n[filter \"evil\"]\n\tclean = {evil}\n\tsmudge = {evil}\n\
+             [diff \"evil\"]\n\ttextconv = {evil}\n\tcommand = {evil}\n[merge \"evil\"]\n\tdriver = {evil}\n"
+        );
+        for repository in [&clone, &sub] {
+            let path = repository.join(".git/config");
+            fs::write(&path, fs::read_to_string(&path).unwrap() + &config).unwrap();
+            fs::create_dir_all(repository.join(".git/hooks")).unwrap();
+            for hook in ["reference-transaction", "post-index-change", "pre-commit", "post-checkout"] {
+                use std::os::unix::fs::PermissionsExt;
+                let path = repository.join(".git/hooks").join(hook);
+                fs::write(&path, format!("#!/bin/sh\n{evil}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        fs::write(clone.join("loose.txt"), "l").unwrap();
+        fs::write(sub.join("inner.txt"), "two").unwrap();
+        fs::write(sub.join(".gitattributes"), "* filter=evil\n").unwrap();
+
+        let commit = git.snapshot(&clone, "x").unwrap();
+        let expected = [".gitattributes", ".gitmodules", "committed.txt", "loose.txt", "sub"];
+        assert_eq!(git.changed_paths(&start, &commit).unwrap(), expected);
+        let newer = commit_file(&git, &start, "newer.txt", "n");
+        git.hand_over(&clone, &newer, &start, "refs/remotes/origin/target").unwrap();
+        assert!(!marker.exists(), "something the agent planted ran outside the sandbox");
+        // An ordinary git in that clone does spring the trap, so the test means something.
+        drop(Command::new("git").arg("-C").arg(&clone).arg("status").output().unwrap());
+        assert!(marker.exists());
+        // The agent can use what it was handed.
+        fs::remove_file(clone.join(".git/config")).unwrap();
+        run(&clone, &["cat-file", "-e", "origin/target:newer.txt"]);
+
+        fs::remove_dir_all(clone.join(".git/refs/remotes/origin")).unwrap();
+        std::os::unix::fs::symlink(&dir, clone.join(".git/refs/remotes/origin")).unwrap();
+        assert!(git.hand_over(&clone, &newer, &start, "refs/remotes/origin/target").is_err());
+        assert!(!dir.join("target").exists());
     }
 
     #[test]

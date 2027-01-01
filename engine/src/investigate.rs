@@ -100,7 +100,9 @@ impl Engine {
         let failure = job.failure.clone().ok_or_else(|| Bug("there is an answer but no failure".into()))?;
         let id = format!("{}-{}", job.id, job.failures);
         let is_repair = job.is_repair(&self.home)?;
-        let mut line = json!({"id": id, "job": job.id, "at": failure.at, "stage": failure.stage, "what": failure.what,
+        // A broken engine is no job's failure.
+        let failed = job.broken_version.is_none().then_some(&job.id);
+        let mut line = json!({"id": id, "job": failed, "at": failure.at, "stage": failure.stage, "what": failure.what,
             "cause": "not investigated: this repair failed before", "answer": "needs_you", "expect": "", "case": ""});
         job.waits_for = None;
         job.guidance = String::new();
@@ -125,7 +127,8 @@ impl Engine {
                 Answer::Undo => match self.undo_repair(&finding.undo) {
                     Ok(()) => line["repair_job"] = json!(finding.undo),
                     Err(error) => {
-                        self.event(job, "problem", json!({"what": format!("nothing was undone: {error:#}")}))?
+                        line["answer"] = json!(Answer::Wait);
+                        self.event(job, "nothing_undone", json!({"what": format!("{error:#}")}))?;
                     }
                 },
             }

@@ -66,7 +66,8 @@ impl Engine {
     /// Works a lesson into the notebook. A lesson is worth little next to the job it came from, so when this fails it is
     /// written down and the job goes on.
     pub fn keep_lesson(&self, job: &Job, lesson: &str) -> Result<()> {
-        if lesson.trim().is_empty() {
+        let lesson = &self.publisher.withhold(lesson.trim())?;
+        if lesson.is_empty() {
             return Ok(());
         }
         match self.rewrite_notebook(job, lesson) {

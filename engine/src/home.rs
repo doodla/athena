@@ -73,7 +73,9 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         let mut name = path.file_name().expect("files in home have a name").to_owned();
         name.push(".tmp");
         let temporary = path.with_file_name(name);
-        let mut file = File::create(&temporary)?;
+        // What an interrupted run left, or a link somebody put there, is replaced and not written through.
+        drop(fs::remove_file(&temporary));
+        let mut file = File::create_new(&temporary)?;
         file.write_all(content)?;
         file.sync_all()?;
         fs::rename(&temporary, path)
