@@ -3,6 +3,9 @@
 ## Starting on a leftover request
 - A leftover request can already have been done by the job that wrote it down. Look at the latest commits on `small-core` before starting.
 
+## When a job needs something only the owner can give
+- If a job cannot go on without it, such as network access or a program that cannot be downloaded, reply `question` and name the choices. `stuck` counts as a failure and the same job is tried again.
+
 ## A second broken engine version soon after the first
 - A job already begun on a broken engine version can still land and install a version with the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and run `git blame` on that line.
 
@@ -22,7 +25,7 @@
 - `/tmp` is private to each command, so a file left there is gone for the next one.
 
 ## Tools and scripts in the worker's sandbox
-- The npm registry is denied, so tasks-axi cannot be installed there.
+- The sandbox refuses the npm registry, github.com, api.github.com, kunchenguid.github.io and proxy.golang.org, so neither tasks-axi nor treehouse can be fetched or installed there.
 - Firstmate's scripts need the lab's `ps` stand-in on PATH. Without it, the pull-request cases in the M3 study's `runs/scripts.sh` give empty results and `return-2` fails.
 
 ## Leftover git lock files
