@@ -20,6 +20,7 @@ Skip the tests listed here as failing or hanging, and leave them to GitHub.
 - These also fail or hang without any change to the code:
   - Engine loop tests: `a_call_that_was_cut_off_is_taken_up_in_its_session`
   - Acceptance, `changing_itself`: `a_new_engine_that_fails_its_selftest_is_not_installed` and `an_engine_that_merely_fails_or_is_killed_from_outside_is_not_blamed`
+- Acceptance tests can run in parallel groups. From `acceptance/`, run the built binary `target/debug/deps/small-<hash>` with module names as filters (such as `investigating landing`). Take the path from `cargo test -p acceptance --no-run`, because the launcher's binary has a similar name.
 - Run test groups that kill processes in separate commands. In one command, they kill each other's processes.
 
 ## Observing real Claude Code in an outage
