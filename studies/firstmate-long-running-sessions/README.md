@@ -2,7 +2,7 @@
 
 [firstmate](https://github.com/kunchenguid/firstmate) is a tool in which one AI agent directs several others that write code. The person it works for is the *captain*. The *main agent* talks to the captain, and each *worker* does one task in its own copy of a project. A *secondmate* is a second, lasting firstmate with its own records. This kind of work goes on for days, so the main agent's session will end, crash, fill up or fall out of date while tasks are still open. This study explains what firstmate does about that.
 
-It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and **nothing was run**. Each statement links to a numbered claim at the end, with the exact lines behind it. A claim marked *instruction* is something the agent is told to do and no code enforces. Terms are explained under [Words used here](#words-used-here). The companion study, [how firstmate handles work](../firstmate-work-handling/), follows a single task.
+It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source, and for 46 of its 102 claims also from [running it](#what-the-runs-showed). Each statement links to a numbered claim at the end, with the exact lines behind it. A claim marked *instruction* is something the agent is told to do and no code enforces. Terms are explained under [Words used here](#words-used-here). The companion study, [how firstmate handles work](../firstmate-work-handling/), follows a single task.
 
 ## The short answer
 
@@ -18,6 +18,28 @@ Firstmate does not try to keep a session alive. It makes losing one cheap.
 
 The clearest gap is that nothing restarts a dead main session, and nothing limits a long one. See [Weak points](#weak-points).
 
+## What the runs showed
+
+On 1 January 2027 firstmate ran in throwaway homes, with real Claude Code sessions (2.1.358) and its own hooks and scripts. The model was replaced by a program that answers by fixed rules. So the runs show what code does, and not what a model would decide. The [record](runs/2027-01-01.json) holds 61 observations, each with its time and evidence.
+
+| Event | What happened |
+| --- | --- |
+| Crash | The waiting event and the task record were still on disk [[c29]](#c29). In the ten seconds watched, nothing opened a new session. |
+| Restart | A new session took the dead one's lock, and its report held the waiting event and the task [[c7]](#c7) [[c11]](#c11). |
+| Compaction | The hook printed the lighter report, with the waiting event in it [[c21]](#c21) [[c23]](#c23). |
+| Absence | A question for the captain went to a separate Claude process, and the main conversation was not woken [[c57]](#c57). A session opened during the absence was told of it [[c74]](#c74). |
+| Update | The main copy moved forward and the same main session went on [[c77]](#c77) [[c82]](#c82). A main copy in any of five unsafe conditions was left alone. |
+
+**Five things were not as the source had suggested:**
+
+- **The report does not arrive whole.** Claude Code sent the agent the first 2 KB of about 13 KB, and the name of a file with the rest. Waiting events were in that part and live tasks were not [[c15]](#c15). An instruction tells the agent to read the file ([AGENTS.md:76](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L76-L76)).
+- **A hard kill leaves the watcher running**, with no session to wake. It queues the next event and then ends [[c36]](#c36).
+- **A watcher that cannot start wakes the agent again and again.** The warning that should come after three failures had not come after more than ten [[c39]](#c39).
+- **A changed AGENTS.md does reach a running agent.** Claude Code itself sends the changed lines with the next message [[c79]](#c79).
+- **A secondmate in a separate clone is not moved at start-up** if that clone lacks the new version [[c83]](#c83).
+
+To run it again, which takes about two minutes and makes no paid request: `cargo build -p lab`, then `target/debug/lab run <firstmate source> <record file>`. It needs Linux, `claude`, `git`, `jq`, `node` and `script`.
+
 ## State
 
 Each kind of record has its own directory, and git ignores them all, so an update cannot overwrite them [[c2]](#c2).
@@ -32,7 +54,7 @@ One script prints one report in nine stages [[c11]](#c11) [[c12]](#c12). Four de
 
 - **The lock comes first.** In an older order, a second session could change things before it learned that it should not [[c13]](#c13).
 - **The report has a time limit.** If it runs out, a banner names the stages that are missing [[c14]](#c14).
-- **Live tasks come before memory.** AI tools cut long output from the end, and that once cut a report just before the list of live tasks [[c15]](#c15).
+- **Live tasks come before memory.** AI tools cut long output from the end, and that once cut a report just before the list of live tasks. In the runs Claude Code cut it earlier still, so this order did not help [[c15]](#c15).
 - **Nothing waits for the network.** Those checks run on the side, and an unfinished check is never shown as passed [[c16]](#c16) [[c17]](#c17).
 
 The report is kept short [[c18]](#c18), gives a quick check of each worker's terminal [[c19]](#c19), and tells the agent not to read the same files again [[c20]](#c20).
@@ -53,7 +75,7 @@ None of this reaches every AI tool equally. On most of them a hook runs the scri
 
 **Events.** A background script, the *watcher*, notices changes in the workers. An event that needs attention becomes a *wake*: a row in a queue on disk [[c27]](#c27). For a status change, the watcher writes the row before it marks the change as seen [[c28]](#c28), and the row stays until the agent acknowledges it, or the task is cleaned up [[c29]](#c29). So a crash in between repeats the work and does not lose it.
 
-**The watcher.** It exits after each wake [[c30]](#c30), so something must start it again. On five AI tools a hook or an extension does that; on Codex and Grok the model does it, following written steps [[c31]](#c31). On Claude it is a hook at the end of each turn [[c34]](#c34), which tries twice by default before it reports failure [[c35]](#c35). A watcher that is alive but stuck is found by the age of a file it should keep touching, and replaced [[c32]](#c32) [[c33]](#c33). As a last check, a second hook objects when a turn is about to end while nothing is watching; on Claude, Codex, omp and current Grok it can hold the turn open [[c38]](#c38). Codex and Grok do this once per turn. Claude goes on until the watcher runs, or until its start is recorded as having failed [[c39]](#c39).
+**The watcher.** It exits after each wake [[c30]](#c30), so something must start it again. On five AI tools a hook or an extension does that; on Codex and Grok the model does it, following written steps [[c31]](#c31). On Claude it is a hook at the end of each turn [[c34]](#c34), which tries twice by default before it reports failure [[c35]](#c35). A watcher that is alive but stuck is found by the age of a file it should keep touching, and replaced [[c32]](#c32) [[c33]](#c33). As a last check, a second hook objects when a turn is about to end while nothing is watching; on Claude, Codex, omp and current Grok it can hold the turn open [[c38]](#c38). Codex and Grok do this once per turn. Claude goes on until the watcher runs, or until its start is recorded as having failed. With a broken watcher, in a run, it did not stop even then [[c39]](#c39).
 
 **Secondmates.** Code starts a dead secondmate again [[c41]](#c41), but only on proof that it is dead [[c42]](#c42), and the watcher tries only a few times an hour [[c43]](#c43).
 
@@ -87,11 +109,11 @@ The captain's first ordinary message ends the absence [[c70]](#c70). They get an
 
 Firstmate updates when the captain asks [[c76]](#c76). The main copy only moves forward along the official history, and a copy with local changes is skipped and reported [[c77]](#c77). A secondmate's copy that has gone its own way is moved only if its changes are already in the official version [[c78]](#c78).
 
-New files do not change the instructions an agent has already loaded [[c79]](#c79). So every secondmate that is now on the new version is listed for a restart, even if it already had it, or for a message to re-read where a restart cannot be proved [[c80]](#c80). First it is asked to write down the open work that only its conversation holds. No answer means no restart [[c81]](#c81).
+By firstmate's own account, new files do not change the instructions an agent has already loaded, though in the runs Claude Code did pass on changed lines of AGENTS.md [[c79]](#c79). So every secondmate that is now on the new version is listed for a restart, even if it already had it, or for a message to re-read where a restart cannot be proved [[c80]](#c80). First it is asked to write down the open work that only its conversation holds. No answer means no restart [[c81]](#c81).
 
 The main agent is treated differently: it is told to read its instructions again [[c82]](#c82).
 
-Between updates, each full session start that holds the lock moves secondmates to the version the main copy is on, where that is safe [[c83]](#c83). An optional check reports new versions of other tools and installs nothing [[c84]](#c84).
+Between updates, each full session start that holds the lock moves secondmates to the version the main copy is on, where that is safe and their clone already holds it [[c83]](#c83). An optional check reports new versions of other tools and installs nothing [[c84]](#c84).
 
 ## Drift
 
@@ -200,9 +222,9 @@ Each has the strongest defence the study could find.
 
 1. **Nothing limits the main conversation** (severity major, impact high, effort to fix moderate). The supervision host changes its conversation after 20 turns [[c93]](#c93), but the study found nothing that measures the main conversation or starts a new one. The same is true of secondmates, whose conversations last until an update or a relaunch, and of Pi's branch, which lasts as long as the main session [[c92]](#c92).
    *Defence:* Routine events are kept out of it [[c91]](#c91) [[c58]](#c58), a compaction triggers a fresh report where a hook exists [[c21]](#c21), and everything important is meant to be on disk [[c1]](#c1).
-2. **The main agent misses what an update changes** (severity major, impact medium, effort to fix moderate). The update skill says that reading instructions again cannot replace a restart [[c79]](#c79), and then tells the main agent to do exactly that [[c82]](#c82). Skills it has already loaded, and its launch settings, stay old until somebody restarts it. Secondmates get the same treatment when an ordinary session start moves them forward [[c83]](#c83).
+2. **The main agent misses what an update changes** (severity major, impact medium, effort to fix moderate). The update skill says that reading instructions again cannot replace a restart [[c79]](#c79), and then tells the main agent to do exactly that [[c82]](#c82). In the runs Claude Code sent it the changed lines of AGENTS.md, which makes this milder. Skills it has already loaded, and its launch settings, stay old until somebody restarts it. Secondmates get the same treatment when an ordinary session start moves them forward [[c83]](#c83).
    *Defence:* The main agent is in conversation with the captain, and a running session cannot easily restart itself. The authors do not give this reason; it is inferred.
-3. **A dead main session stays dead** (severity major, impact high, effort to fix moderate). The study found nothing that opens a new top-level main session when the old one dies. On Claude, ending the session also ends the watcher that its hook waits on [[c36]](#c36). So a crash during a night away can leave the workers unsupervised until somebody returns.
+3. **A dead main session stays dead** (severity major, impact high, effort to fix moderate). The study found nothing that opens a new top-level main session when the old one dies. On Claude, ending the session also ends the watcher that its hook waits on. After a hard kill the watcher lasts until the next event, but there is nobody to wake [[c36]](#c36). So a crash during a night away can leave the workers unsupervised until somebody returns.
    *Defence:* Records survive: wakes, records and the away state are on disk [[c29]](#c29) [[c74]](#c74). Workers run in their own terminals, which the next session checks [[c19]](#c19). Where a daemon runs, it is a separate script and can raise an alert [[c66]](#c66) [[c68]](#c68). Secondmates have sessions of their own [[c5]](#c5).
 4. **A read-only session is held back by instruction** (severity minor, impact high, effort to fix low). A session that is refused the lock is told not to start workers, merge or take wakes [[c9]](#c9). The study found no check of the session lock in the scripts that do those things, so a confused agent could still run them.
    *Defence:* The start-up script and the hooks that start the watcher do check the lock [[c8]](#c8) [[c37]](#c37), and a large banner states the rule at each start. Another check, the per-task file, covers the main agent and its helper [[c59]](#c59).
@@ -212,6 +234,10 @@ Each has the strongest defence the study could find.
    *Defence:* The documents name most of these gaps openly. The limits belong to the other tools, and refusing is safer than guessing.
 7. **The last guard can be silently off** (severity minor, impact low, effort to fix low). Without the jq program the end-of-turn guard allows everything and prints nothing [[c40]](#c40).
    *Defence:* A guard that blocks on input it cannot read could trap a session for good.
+8. **On Claude the start-up report arrives cut** (severity major, impact medium, effort to fix moderate). A hook runs the report so that the agent cannot put it off [[c24]](#c24), but the agent is sent only the first 2 KB [[c15]](#c15). Whether it learns of live tasks depends on its opening a file, which is an instruction again.
+   *Defence:* Waiting events come early enough to arrive. The cut text names the file, and AGENTS.md says to read it.
+9. **A wake that is not settled repeats without a limit** (severity minor, impact medium, effort to fix low). An agent that ignored a wake was woken again each time it ended a turn [[c34]](#c34), and so was one whose watcher could not start [[c39]](#c39). Each time costs a model request and makes the conversation longer. The study found no limit in the runs, which were short.
+   *Defence:* Repeating is safer than losing an event. A real model would probably act on the message, and the lab's was made to ignore it.
 
 ## The session as a set of states
 
@@ -281,7 +307,7 @@ Failures that nothing in the model handles:
 
 ## Limits of this study
 
-- This study read the pinned source and did not run firstmate, because this job has no access to a place where it may run. No crash, restart, compaction, absence or update was observed. Every claim is marked read. Several claims rest on firstmate's own script headers and documents, so they say what the authors wrote and not what a run has shown.
+- The runs covered Claude only, in short scenes, with a scripted model. No tmux could run there, so no worker, no secondmate's agent and no daemon ran, and task records and status lines were written by hand. Claims about those, about other AI tools, and about what an agent decides are only read. An observation covers what its sentence says and no more, and most claims were seen only in part. Several claims rest on firstmate's own script headers and documents, so they say what the authors wrote.
 - The states follow one home and its main session. There is no final state, because a home is meant to run for as long as it is used. A session that ends returns to no-session.
 - The states simplify the differences between AI tools. The step t8 is mostly written for Claude. The steps t8 and t21 are marked code, but on Codex and Grok the model takes them. A step marked code can still be set off by the captain, as t5 can, or by an accident, as t17 can. The steps t12 and t13 describe a home that runs the supervision host; Pi uses its branch and other homes use the daemon, as claims [[c57]](#c57), [[c66]](#c66) and [[c67]](#c67) say.
 - Four statements are about something not found, and no line can prove them: that nothing opens a new top-level main session, that nothing measures or resets the main conversation, that the clean-up /stow is never started automatically, and that the scripts for starting, steering, merging and reading the queue do not check the session lock. They rest on searches of the whole source, outside its tests, for service managers and schedulers (systemd, launchd, cron), for context-size fields and compaction calls, for every mention of /stow, and for every script that reads the lock file. Two libraries that those scripts load do read the lock file, but to judge per-task claims and the health of the watcher, and not to refuse a session that does not hold the lock. The matches for the first three were about other things: a worker on a secondmate's remote Mac, cost records, and the hooks that react to a compaction.
@@ -311,18 +337,19 @@ Failures that nothing in the model handles:
 
 ## Claims
 
-Every claim was read in the source and none was observed in a run. *Code or document* means that the cited lines are code, a script's own description of itself, or firstmate's documentation.
+Every claim was read in the source. Where a run also bears on a claim, the entry says so: *seen* means all of it, *partly seen* means only what the listed observations say, and *differed* means that a run showed something else, which the claim now states. *Code or document* means that the cited lines are code, a script's own description of itself, or firstmate's documentation.
 
 <a id="c1"></a>**c1** (instruction). Firstmate's instructions say a restart must be a non-event, because files and the live list of worker terminals are the authority, not what the conversation remembers.
 
 - [AGENTS.md:127](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L127-L127) `A restart must be a non-event because durable state and live backend inventory, not conversation memory, are authoritative.`
 
-<a id="c2"></a>**c2** (code or document). Each kind of state has its own directory: data/ for durable private records, state/ for runtime records and append-only status events, config/ for local choices. Git ignores all three, so updating the tracked files does not touch them.
+<a id="c2"></a>**c2** (code or document; read, and partly seen in a run). Each kind of state has its own directory: data/ for durable private records, state/ for runtime records and append-only status events, config/ for local choices. Git ignores all three, so updating the tracked files does not touch them.
 
 - [AGENTS.md:60](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L60-L60) `` `data/` holds durable private fleet records; `state/` holds runtime records and append-only status events; `config/` holds local operating choices ``
 - [.gitignore:2-3](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.gitignore?plain=1#L2-L3) `state/`
 - [.gitignore:13](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.gitignore?plain=1#L13-L13) `config/`
 - [bin/fm-update.sh:13-15](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-update.sh?plain=1#L13-L15) `A tracked-files update never touches the gitignored operational`
+- [update-3](runs/2027-01-01.json), 16:18 UTC: A private file under data/ was untouched.
 
 <a id="c3"></a>**c3** (code or document). The state a new session needs is spread over the terminal backend that hosts each worker, the run records of the no-mistakes pipeline, the status logs, markdown files under data/, and the homes of secondmates.
 
@@ -338,61 +365,73 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 
 - [AGENTS.md:57](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L57-L57) `` Each secondmate has a persistent isolated `FM_HOME`, including its own state, backlog, projects, and session lock. ``
 
-<a id="c6"></a>**c6** (code or document). One session at a time owns a home. The first line of state/.lock is the process id of the owning session's AI tool, which lives as long as the session does.
+<a id="c6"></a>**c6** (code or document; read, and partly seen in a run). One session at a time owns a home. The first line of state/.lock is the process id of the owning session's AI tool, which lives as long as the session does.
 
 - [bin/fm-lock.sh:4-8](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-lock.sh?plain=1#L4-L8) `Line 1 of state/.lock is the owning session's anchor pid`
 - [bin/fm-lock.sh:4-8](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-lock.sh?plain=1#L4-L8) `process found by walking the shell's ancestry, which lives as long as the`
+- [restart-1](runs/2027-01-01.json), 16:18 UTC: Before a word was typed, the hook had run the start-up script and the lock named Claude Code's own process.
 
-<a id="c7"></a>**c7** (code or document). If the recorded process is alive, is a known AI tool and belongs to another session, the lock script refuses. If that process is dead or is not a known AI tool, the script writes the new session's process id in its place.
+<a id="c7"></a>**c7** (code or document; read, and partly seen in a run). If the recorded process is alive, is a known AI tool and belongs to another session, the lock script refuses. If that process is dead or is not a known AI tool, the script writes the new session's process id in its place.
 
 - [bin/fm-lock.sh:182-190](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-lock.sh?plain=1#L182-L190) `operate read-only until resolved`
 - [bin/fm-lock.sh:198-200](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-lock.sh?plain=1#L198-L200) `if fm_harness_pid_alive "$old"; then`
 - [bin/fm-lock.sh:222-229](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-lock.sh?plain=1#L222-L229) `refuse_live_owner "$old"`
 - [bin/fm-lock.sh:248](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-lock.sh?plain=1#L248-L248) `printf '%s\n' "$me" > "$LOCK"`
 - [bin/fm-session-lock-lib.sh:166-173](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-lock-lib.sh?plain=1#L166-L173) `True if $1 is a live process that looks like a verified harness.`
+- [restart-5](runs/2027-01-01.json), 16:18 UTC: A second session in the same home was refused the lock. It still got the report, with a read-only banner.
+- [restart-10](runs/2027-01-01.json), 16:18 UTC: A new session took the dead session's lock. Its report held the waiting event and the task.
 
-<a id="c8"></a>**c8** (code or document). A session that does not get the lock still receives the start-up report, but the startup script skips every step that changes shared state and prints a banner telling the agent to stay read-only.
+<a id="c8"></a>**c8** (code or document; read, and partly seen in a run). A session that does not get the lock still receives the start-up report, but the startup script skips every step that changes shared state and prints a banner telling the agent to stay read-only.
 
 - [bin/fm-session-start.sh:687-701](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L687-L701) `READ-ONLY SESSION - FLEET LOCK OWNERSHIP WAS NOT VERIFIED`
 - [bin/fm-session-start.sh:687-701](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L687-L701) `Skipping every mutating step`
 - [bin/fm-session-start.sh:126-137](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L126-L137) `must not`
+- [restart-5](runs/2027-01-01.json), 16:18 UTC: A second session in the same home was refused the lock. It still got the report, with a read-only banner.
 
 <a id="c9"></a>**c9** (instruction). The agent is told that a session refused the lock must not start work, steer workers, merge, or take wakes from the queue.
 
 - [AGENTS.md:81](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L81-L81) `A lock-refused session must not spawn, steer, merge, drain the wake queue`
 
-<a id="c10"></a>**c10** (code or document). Firstmate's general lock uses the same idea: a lock whose holder is alive is left alone, and one whose holder is dead is taken over. Taking over the watcher's lock also records that the watcher was down. A watcher that is alive but stuck is the exception: claim [[c33]](#c33).
+<a id="c10"></a>**c10** (code or document; read, and partly seen in a run). Firstmate's general lock uses the same idea: a lock whose holder is alive is left alone, and one whose holder is dead is taken over. Taking over the watcher's lock also records that the watcher was down. A watcher that is alive but stuck is the exception: claim [[c33]](#c33).
 
 - [bin/fm-wake-lib.sh:1193-1196](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L1193-L1196) `if fm_pid_alive "$pid"; then`
 - [bin/fm-wake-lib.sh:1242-1255](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L1242-L1255) `_fm_recovery_marker_publish "$STATE/.watcher-down" downtime`
 - [bin/fm-wake-lib.sh:1242-1255](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L1242-L1255) `FM_LOCK_RECOVERED_PID=$cur`
+- [watcher-2](runs/2027-01-01.json), 16:18 UTC: The watcher was killed. Code started another one, with no command from the model.
 
-<a id="c11"></a>**c11** (code or document). Starting a session runs one script that prints one ordered report, in place of six or more separate reads by the agent.
+<a id="c11"></a>**c11** (code or document; read, and partly seen in a run). Starting a session runs one script that prints one ordered report, in place of six or more separate reads by the agent.
 
 - [bin/fm-session-start.sh:4-12](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L4-L12) `producing ONE ordered digest, so a session starts in one or two turns`
 - [bin/fm-session-start.sh:4-12](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L4-L12) `instead of the six-plus separate reads the old docs required`
+- [restart-2](runs/2027-01-01.json), 16:18 UTC: One script printed one report with nine parts in this order.
+- [restart-10](runs/2027-01-01.json), 16:18 UTC: A new session took the dead session's lock. Its report held the waiting event and the task.
 
-<a id="c12"></a>**c12** (code or document). The report is built in nine stages, in this order: lock, bootstrap, wake queue, supervision instructions, read-once rule, fleet state, network checks, context files, next step.
+<a id="c12"></a>**c12** (code or document; read, and seen in a run). The report is built in nine stages, in this order: lock, bootstrap, wake queue, supervision instructions, read-once rule, fleet state, network checks, context files, next step.
 
 - [bin/fm-session-start.sh:69-70](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L69-L70) `Those nine names are also the runtime-bound stage list below`
 - [bin/fm-session-start.sh:278](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L278-L278) `lock bootstrap wake-queue supervision-instructions read-once fleet-state network-checks context next-step`
+- [restart-2](runs/2027-01-01.json), 16:18 UTC: One script printed one report with nine parts in this order.
 
 <a id="c13"></a>**c13** (code or document). The lock is taken before anything that changes shared state. In the older order a second session could run those changes before it found that the home was taken.
 
 - [bin/fm-session-start.sh:117-124](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L117-L124) `SECOND concurrent session run bootstrap's mutating sweeps`
 - [bin/fm-session-start.sh:117-124](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L117-L124) `hole outright: only the session that actually wins the lock ever touches`
 
-<a id="c14"></a>**c14** (code or document). The whole report has a time limit, 120 seconds by default. If the script hits the limit or dies, a banner names the stage that stopped and every stage after it. The command still exits 0, so the agent sees the partial report.
+<a id="c14"></a>**c14** (code or document; read, and partly seen in a run). The whole report has a time limit, 120 seconds by default. If the script hits the limit or dies, a banner names the stage that stopped and every stage after it. The command still exits 0, so the agent sees the partial report.
 
 - [bin/fm-session-start.sh:291-296](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L291-L296) `SESSION_START_BUDGET=${FM_SESSION_START_TIMEOUT:-120}`
 - [bin/fm-session-start.sh:327-345](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L327-L345) `STARTUP TRUNCATED - SESSION START HIT ITS %ss RUNTIME BOUND`
 - [bin/fm-session-start.sh:327-345](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L327-L345) `STARTUP TRUNCATED - SESSION START DIED UNEXPECTEDLY`
 - [bin/fm-session-start.sh:357](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L357-L357) `exit 0`
+- [stuck-watcher-3](runs/2027-01-01.json), 16:19 UTC: With the limit set to one second, the report ended in a banner that named every missing part, and the command still gave 0.
 
-<a id="c15"></a>**c15** (code or document). Live tasks are printed before the memory files, because the AI tool cuts an oversized report from the end. The authors record a report of 578 lines that arrived cut at line 435.
+<a id="c15"></a>**c15** (code or document; read, and a run differed). Live tasks are printed before the memory files, because the AI tool cuts an oversized report from the end. The authors record a report of 578 lines that arrived cut at line 435. In the runs, with Claude Code 2.1.358, the cut came much earlier. The agent was sent the first 2 KB of a report of about 13 KB, which ended before the live tasks, and the name of a file with the rest.
 
 - [bin/fm-session-start.sh:96-106](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L96-L106) `1-435 of 578, cutting off eight lines before the live-task inventory.`
 - [bin/fm-session-start.sh:96-106](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L96-L106) `recovery depends on. So fleet state goes first and the memory files absorb the`
+- [restart-3](runs/2027-01-01.json), 16:18 UTC, **differed**: Claude Code gave the agent only the first 2 KB of the report and the name of a file with the rest. The live tasks were not in those 2 KB.
+- [compaction-4](runs/2027-01-01.json), 16:18 UTC, **differed**: After /compact the agent was again sent only the first 2 KB. The waiting event was in them and the part with live tasks was not.
+- [compaction-7](runs/2027-01-01.json), 16:18 UTC, **differed**: After /clear the agent was again sent only the first 2 KB. The waiting event was in them and the part with live tasks was not.
 
 <a id="c16"></a>**c16** (code or document). No step of the report waits for the network. In a session that holds the lock, network checks run in a separate background process with its own limit, 120 seconds by default, and the report names any check that has not finished.
 
@@ -413,7 +452,7 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-session-start.sh:386-389](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L386-L389) `STATUS_TAIL=${FM_SESSION_START_STATUS_TAIL:-5}`
 - [bin/fm-session-start.sh:386-389](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L386-L389) `QUEUED_LIMIT=${FM_SESSION_START_QUEUED_LIMIT:-20}`
 
-<a id="c19"></a>**c19** (code or document). For every task record, the report gives the result of one quick check of the worker's terminal: alive, dead, error if the check timed out or crashed, or unknown if no terminal was recorded. Dead here means only that the check failed; it is not proof. One bad check does not stop the rest.
+<a id="c19"></a>**c19** (code or document; read, and partly seen in a run). For every task record, the report gives the result of one quick check of the worker's terminal: alive, dead, error if the check timed out or crashed, or unknown if no terminal was recorded. Dead here means only that the check failed; it is not proof. One bad check does not stop the rest.
 
 - [bin/fm-session-start.sh:888-916](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L888-L916) `endpoint: alive (backend=%s window=%s)`
 - [bin/fm-session-start.sh:888-916](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L888-L916) `endpoint: dead (backend=%s window=%s)`
@@ -421,37 +460,49 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-session-start.sh:903-912](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L903-L912) `is the probe's own verdict that the endpoint is gone.`
 - [bin/fm-session-start.sh:914-916](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L914-L916) `endpoint: unknown (no window recorded)`
 - [.agents/skills/stuck-crewmate-recovery/SKILL.md:33](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/stuck-crewmate-recovery/SKILL.md?plain=1#L33-L33) `as a presence signal, not proof`
+- [restart-11](runs/2027-01-01.json), 16:18 UTC: The report called the worker's terminal dead. The lab has no tmux at all, so this was a failed check and no proof.
 
 <a id="c20"></a>**c20** (instruction). The report tells the agent not to read those files again in full, except in listed cases such as a file reported absent or a report that was cut short.
 
 - [bin/fm-session-start.sh:859-878](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L859-L878) `Do NOT re-read any of them after reading this digest`
 - [bin/fm-session-start.sh:859-878](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L859-L878) `or a STARTUP TRUNCATED banner named the stage that would have printed it`
 
-<a id="c21"></a>**c21** (code or document). How the session opened decides what runs, where the AI tool reports it. A new session gets the full report. A cleared or compacted one gets a lighter re-print, if its full start-up completed, and otherwise the full report. A resumed, reloaded or forked one gets at most a short instruction, because its earlier context was restored. Cursor does not report how the session opened, so a resumed Cursor session gets the full report; omp treats a resume or fork inside the running program as a clear.
+<a id="c21"></a>**c21** (code or document; read, and partly seen in a run). How the session opened decides what runs, where the AI tool reports it. A new session gets the full report. A cleared or compacted one gets a lighter re-print, if its full start-up completed, and otherwise the full report. A resumed, reloaded or forked one gets at most a short instruction, because its earlier context was restored. Cursor does not report how the session opened, so a resumed Cursor session gets the full report; omp treats a resume or fork inside the running program as a clear.
 
 - [bin/fm-sessionstart-run.sh:27-35](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-sessionstart-run.sh?plain=1#L27-L35) `a completed full startup; otherwise a full digest,`
 - [bin/fm-sessionstart-run.sh:27-35](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-sessionstart-run.sh?plain=1#L27-L35) `restored on these, so re-running is redundant when`
 - [bin/fm-sessionstart-run.sh:140-154](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-sessionstart-run.sh?plain=1#L140-L154) `--reemit --source "$SOURCE"`
 - [docs/sessionstart-nudge.md:344-345](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/sessionstart-nudge.md?plain=1#L344-L345) `So a resume re-runs the full digest.`
 - [docs/sessionstart-nudge.md:359-363](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/sessionstart-nudge.md?plain=1#L359-L363) `` A later in-process start (`/new`, `/resume`, `/fork`) ``
+- [compaction-2](runs/2027-01-01.json), 16:18 UTC: After /compact the hook printed the lighter report. It checked the lock again and delivered the waiting event.
+- [compaction-5](runs/2027-01-01.json), 16:18 UTC: After /clear the hook printed the lighter report. It checked the lock again and delivered the waiting event.
+- [compaction-8](runs/2027-01-01.json), 16:18 UTC: With the proof of a finished start removed, a compaction ran the full report again.
+- [compaction-9](runs/2027-01-01.json), 16:19 UTC: A resumed conversation got one instruction to run the script and no report. Until the agent did so, the lock named the dead session.
 
-<a id="c22"></a>**c22** (code or document). "Completed" is proved by a file: the script records the lock owner's process id after the last stage, and the lighter path is used only when that id matches the current lock.
+<a id="c22"></a>**c22** (code or document; read, and partly seen in a run). "Completed" is proved by a file: the script records the lock owner's process id after the last stage, and the lighter path is used only when that id matches the current lock.
 
 - [bin/fm-session-start.sh:1065-1079](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L1065-L1079) `COMPLETION_RECORDED=1`
 - [bin/fm-sessionstart-run.sh:102-111](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-sessionstart-run.sh?plain=1#L102-L111) `[ "$completion_pid" = "$lock_pid" ]`
+- [restart-4](runs/2027-01-01.json), 16:18 UTC: After the last part, the script had written the lock owner's process id to a file.
+- [compaction-2](runs/2027-01-01.json), 16:18 UTC: After /compact the hook printed the lighter report. It checked the lock again and delivered the waiting event.
+- [compaction-5](runs/2027-01-01.json), 16:18 UTC: After /clear the hook printed the lighter report. It checked the lock again and delivered the waiting event.
+- [compaction-8](runs/2027-01-01.json), 16:18 UTC: With the proof of a finished start removed, a compaction ran the full report again.
 
-<a id="c23"></a>**c23** (code or document). The lighter re-print skips the clean-up steps the first start already did, but it checks the lock again and still delivers waiting wakes.
+<a id="c23"></a>**c23** (code or document; read, and partly seen in a run). The lighter re-print skips the clean-up steps the first start already did, but it checks the lock again and still delivers waiting wakes.
 
 - [bin/fm-session-start.sh:207-222](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L207-L222) `only lost its context (a /clear or a compaction). Skip the`
 - [bin/fm-session-start.sh:207-222](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L207-L222) `Wake-queue presentation is NOT skipped`
 - [bin/fm-session-start.sh:207-222](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L207-L222) `ownership must be re-verified rather than assumed`
+- [compaction-2](runs/2027-01-01.json), 16:18 UTC: After /compact the hook printed the lighter report. It checked the lock again and delivered the waiting event.
+- [compaction-5](runs/2027-01-01.json), 16:18 UTC: After /clear the hook printed the lighter report. It checked the lock again and delivered the waiting event.
 
-<a id="c24"></a>**c24** (code or document). How the report reaches the agent depends on the AI tool. On Claude, codex exec, Pi, omp and Cursor a hook runs it. On Grok and OpenCode a hook only asks the agent to run it. Codex's interactive screen has neither, only the general instruction in AGENTS.md.
+<a id="c24"></a>**c24** (code or document; read, and partly seen in a run). How the report reaches the agent depends on the AI tool. On Claude, codex exec, Pi, omp and Cursor a hook runs it. On Grok and OpenCode a hook only asks the agent to run it. Codex's interactive screen has neither, only the general instruction in AGENTS.md.
 
 - [docs/sessionstart-nudge.md:29-32](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/sessionstart-nudge.md?plain=1#L29-L32) `` Claude, `codex exec`, Pi / pi-signed, omp, Cursor ``
 - [docs/sessionstart-nudge.md:29-32](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/sessionstart-nudge.md?plain=1#L29-L32) `Grok, OpenCode, and run-tier sources routed to the nudge`
 - [docs/sessionstart-nudge.md:29-32](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/sessionstart-nudge.md?plain=1#L29-L32) `Codex's interactive TUI has no tracked session-open, compaction, or re-emit channel`
 - [AGENTS.md:73](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L73-L73) `run it yourself when it is not`
+- [restart-1](runs/2027-01-01.json), 16:18 UTC: Before a word was typed, the hook had run the start-up script and the lock named Claude Code's own process.
 
 <a id="c25"></a>**c25** (code or document). A Cursor session that is compacted does not get the report again; it keeps whatever context survived.
 
@@ -464,12 +515,13 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [.opencode/plugins/fm-primary-sessionstart-nudge.js:40](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.opencode/plugins/fm-primary-sessionstart-nudge.js?plain=1#L40-L40) `if (event.type !== "session.created") return;`
 - [.grok/hooks/fm-primary-sessionstart-nudge.json:3-9](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.grok/hooks/fm-primary-sessionstart-nudge.json?plain=1#L3-L9) `fm-sessionstart-nudge.sh`
 
-<a id="c27"></a>**c27** (code or document). A wake is appended, under a lock and with an increasing sequence number, to the file state/.wake-queue. The same step marks that there is work to recover.
+<a id="c27"></a>**c27** (code or document; read, and partly seen in a run). A wake is appended, under a lock and with an increasing sequence number, to the file state/.wake-queue. The same step marks that there is work to recover.
 
 - [bin/fm-wake-lib.sh:2133-2139](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L2133-L2139) `fm_wake_append_locked "$@" || status=$?`
 - [bin/fm-wake-lib.sh:2158-2173](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L2158-L2173) `_fm_recovery_marker_publish "$recovery_marker" downtime`
 - [bin/fm-wake-lib.sh:2158-2173](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L2158-L2173) `seq=$((seq + 1))`
 - [bin/fm-wake-lib.sh:2158-2173](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L2158-L2173) `>> "$FM_WAKE_QUEUE"`
+- [restart-6](runs/2027-01-01.json), 16:18 UTC: The watcher put the event in the queue file and ended.
 
 <a id="c28"></a>**c28** (code or document). For a status change that needs attention, the watcher writes the wake to the queue before it marks the change as seen. A crash between the two repeats the wake and does not lose it.
 
@@ -477,20 +529,26 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-watch.sh:2985-3009](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L2985-L3009) `fm_wake_append signal "$(basename "$f")" "$file_reason" || exit 1`
 - [bin/fm-watch.sh:2985-3009](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L2985-L3009) `fm_wake_status_reported_commit`
 
-<a id="c29"></a>**c29** (code or document). Reading the queue does not empty it. The agent removes rows by acknowledging them by sequence number, and is told to do so only after handling them. Cleaning up a finished task also removes that task's waiting rows.
+<a id="c29"></a>**c29** (code or document; read, and partly seen in a run). Reading the queue does not empty it. The agent removes rows by acknowledging them by sequence number, and is told to do so only after handling them. Cleaning up a finished task also removes that task's waiting rows.
 
 - [bin/fm-wake-drain.sh:1072-1073](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-drain.sh?plain=1#L1072-L1073) `WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through %s`
 - [bin/fm-wake-drain.sh:908-911](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-drain.sh?plain=1#L908-L911) `$2 > cutoff || !($2 in owned) { print }`
 - [AGENTS.md:269](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L269-L269) `interruption before that acknowledgement deliberately leaves the work durable for idempotent re-handling`
 - [bin/fm-wake-lib.sh:2314-2318](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L2314-L2318) `Prune pending durable wakes for <task-id>`
 - [bin/fm-teardown.sh:3377](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-teardown.sh?plain=1#L3377-L3377) `fm_wake_queue_prune_task`
+- [restart-7](runs/2027-01-01.json), 16:18 UTC: Claude Code was killed before the agent had acknowledged the event. The event and the task record were still on disk.
+- [restart-10](runs/2027-01-01.json), 16:18 UTC: A new session took the dead session's lock. Its report held the waiting event and the task.
+- [restart-12](runs/2027-01-01.json), 16:18 UTC: The event left the queue when the agent acknowledged it, and not before.
+- [ignored-wake-1](runs/2027-01-01.json), 16:19 UTC: The agent was made to ignore a wake. The row stayed in the queue, and the hook woke the agent again each time it ended its turn.
+- [killed-idle-2](runs/2027-01-01.json), 16:19 UTC: A worker's event came after that. The left-over watcher put it in the queue, then it and the host ended. Nobody was told.
 
-<a id="c30"></a>**c30** (code or document). The watcher exits after one wake that needs attention. Something outside it must start it again, and that is meant to be the surrounding code, not the model's memory.
+<a id="c30"></a>**c30** (code or document; read, and partly seen in a run). The watcher exits after one wake that needs attention. Something outside it must start it again, and that is meant to be the surrounding code, not the model's memory.
 
 - [docs/watcher-continuity.md:6-7](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/watcher-continuity.md?plain=1#L6-L7) `one actionable reason closes one watcher cycle`
 - [docs/watcher-continuity.md:6-7](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/watcher-continuity.md?plain=1#L6-L7) `instead of depending on the model remembering a re-arm step`
+- [restart-6](runs/2027-01-01.json), 16:18 UTC: The watcher put the event in the queue file and ended.
 
-<a id="c31"></a>**c31** (code or document). On Pi, omp, OpenCode, Cursor and Claude, a hook or extension starts the watcher again. On Codex and Grok the model still does it, following written steps: Codex waits in the foreground for a limited time, and Grok runs the wait as a background task that notifies it.
+<a id="c31"></a>**c31** (code or document; read, and partly seen in a run). On Pi, omp, OpenCode, Cursor and Claude, a hook or extension starts the watcher again. On Codex and Grok the model still does it, following written steps: Codex waits in the foreground for a limited time, and Grok runs the wait as a background task that notifies it.
 
 - [docs/watcher-continuity.md:22-31](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/watcher-continuity.md?plain=1#L22-L31) `On Pi, omp, OpenCode, Cursor, and Claude primaries, one component owns re-arming the watcher.`
 - [docs/watcher-continuity.md:199-204](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/watcher-continuity.md?plain=1#L199-L204) `The model no longer re-arms after ordinary wakes.`
@@ -498,49 +556,61 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [docs/watcher-continuity.md:199-204](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/watcher-continuity.md?plain=1#L199-L204) `Grok retains its tracked background-task notification protocol.`
 - [docs/supervision-protocols/codex.md:7-9](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-protocols/codex.md?plain=1#L7-L9) `handle that wake, then start the next checkpoint.`
 - [docs/supervision-protocols/grok.md:28](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-protocols/grok.md?plain=1#L28-L28) `Ordinary wake: re-arm the next cycle`
+- [watcher-2](runs/2027-01-01.json), 16:18 UTC: The watcher was killed. Code started another one, with no command from the model.
 
-<a id="c32"></a>**c32** (code or document). The watcher loops every 15 seconds by default and touches a file on each pass, so other scripts can tell a working watcher from one that is merely alive.
+<a id="c32"></a>**c32** (code or document; read, and seen in a run). The watcher loops every 15 seconds by default and touches a file on each pass, so other scripts can tell a working watcher from one that is merely alive.
 
 - [bin/fm-watch.sh:266-269](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L266-L269) `POLL=${FM_POLL:-15}`
 - [bin/fm-watch.sh:2715-2717](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L2715-L2717) `touch "$STATE/.last-watcher-beat"`
+- [watcher-1](runs/2027-01-01.json), 16:18 UTC: With the default setting, the watcher touched its file about every 15 seconds.
 
-<a id="c33"></a>**c33** (code or document). A watcher that is alive but stuck is replaced. When that file is older than three times the allowed age, the next watcher checks the stuck one's identity, asks it to stop, and takes its place once it has exited. If it does not exit, the new one stops with an error. The allowed age is 300 seconds by default, or more if the loop is slow.
+<a id="c33"></a>**c33** (code or document; read, and partly seen in a run). A watcher that is alive but stuck is replaced. When that file is older than three times the allowed age, the next watcher checks the stuck one's identity, asks it to stop, and takes its place once it has exited. If it does not exit, the new one stops with an error. The allowed age is 300 seconds by default, or more if the loop is slow.
 
 - [bin/fm-wake-lib.sh:136-154](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L136-L154) `${FM_WATCHER_STALL_BOUND:-$((grace * 3))}`
 - [bin/fm-wake-lib.sh:136-154](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-wake-lib.sh?plain=1#L136-L154) `derived=300`
 - [bin/fm-watch.sh:2441-2456](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L2441-L2456) `is never touched; TERM only, never KILL`
 - [bin/fm-watch.sh:2465-2474](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L2465-L2474) `evict_stalled_holder "$FM_LOCK_HELD_PID"`
 - [bin/fm-watch.sh:2475-2476](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L2475-L2476) `inspect or stop that watcher before re-arming`
+- [stuck-watcher-1](runs/2027-01-01.json), 16:18 UTC: The watcher's file was made 20 minutes old and a second watcher was started. The first one could still answer a request to stop, and it was replaced.
+- [stuck-watcher-2](runs/2027-01-01.json), 16:19 UTC: The watcher's file was made 20 minutes old and a second watcher was started. The first one was frozen, and the second one stopped with an error.
 
-<a id="c34"></a>**c34** (code or document). On Claude, a hook that runs each time the agent ends a turn starts the watcher, waits on it, and wakes the agent when it exits with something to act on. In a home that runs the supervision host, which is the default on Claude ([[c60]](#c60)), the hook runs the host in its place. The hook may run for 28800 seconds.
+<a id="c34"></a>**c34** (code or document; read, and partly seen in a run). On Claude, a hook that runs each time the agent ends a turn starts the watcher, waits on it, and wakes the agent when it exits with something to act on. In a home that runs the supervision host, which is the default on Claude ([[c60]](#c60)), the hook runs the host in its place. The hook may run for 28800 seconds.
 
 - [docs/configuration.md:314](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/configuration.md?plain=1#L314-L314) `the primary's arm owner runs it in place of the watcher arm`
 - [.claude/settings.json:57-60](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.claude/settings.json?plain=1#L57-L60) `"asyncRewake": true`
 - [.claude/settings.json:57-60](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.claude/settings.json?plain=1#L57-L60) `"timeout": 28800`
 - [bin/fm-claude-stop-autoarm.sh:39-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L39-L42) `Foreground arm: the owner runs bin/fm-watch-arm.sh as a tracked child it`
+- [watcher-2](runs/2027-01-01.json), 16:18 UTC: The watcher was killed. Code started another one, with no command from the model.
+- [ignored-wake-1](runs/2027-01-01.json), 16:19 UTC: The agent was made to ignore a wake. The row stayed in the queue, and the hook woke the agent again each time it ended its turn.
 
-<a id="c35"></a>**c35** (code or document). That hook tries 2 times by default, and at most 3, before it reports that it could not start the watcher.
+<a id="c35"></a>**c35** (code or document; read, and partly seen in a run). That hook tries 2 times by default, and at most 3, before it reports that it could not start the watcher.
 
 - [bin/fm-claude-stop-autoarm.sh:144-148](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L144-L148) `AUTOARM_ATTEMPTS=${FM_CLAUDE_AUTOARM_ATTEMPTS:-2}`
 - [bin/fm-claude-stop-autoarm.sh:144-148](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L144-L148) `1|2|3) : ;;`
 - [docs/turnend-guard.md:387](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/turnend-guard.md?plain=1#L387-L387) `retries a bounded number of times before reporting a genuine failure`
+- [broken-watcher-1](runs/2027-01-01.json), 16:18 UTC: The watcher was made unable to start. The hook tried twice and then told the agent.
 
-<a id="c36"></a>**c36** (code or document). Claude owns that hook's processes, so ending the Claude session also ends the watcher that the hook is waiting on. To cover the time while the agent handles a wake, a separate watcher can be started that outlives the hook. Without the supervision host the hook starts it; with the host, the host does.
+<a id="c36"></a>**c36** (code or document; read, and a run differed). Claude owns that hook's processes, so ending the Claude session also ends the watcher that the hook is waiting on. To cover the time while the agent handles a wake, a separate watcher can be started that outlives the hook. Without the supervision host the hook starts it; with the host, the host does. In the runs the first sentence held for /exit and for a closed terminal. When Claude Code was killed outright while it was idle, the watcher and the host were still running half a minute later. They queued the next event and then ended.
 
 - [bin/fm-claude-stop-autoarm.sh:39-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L39-L42) `shell &); Claude owns the process group, so its timeout/session teardown`
 - [bin/fm-claude-stop-autoarm.sh:39-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L39-L42) `kills arm and watcher together`
 - [bin/fm-claude-stop-autoarm.sh:51-60](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L51-L60) `this hook cannot outlive the exit-2 rewake, so the successor is launched`
 - [bin/fm-claude-stop-autoarm.sh:519](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L519-L519) `if [ "$HOST_MODE" -eq 0 ]; then`
 - [docs/supervision-host.md:110-111](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L110-L111) `does not stop it`
+- [handling-a-wake-1](runs/2027-01-01.json), 16:19 UTC: While the agent handled a wake, a watcher ran without the hook and the host that usually wait on it.
+- [killed-idle-1](runs/2027-01-01.json), 16:19 UTC, **differed**: Claude Code was killed outright while it was idle. Half a minute later the watcher and the host were still running, with no session to wake.
+- [closed-idle-1](runs/2027-01-01.json), 16:19 UTC: Claude Code was sent the signal of a closed terminal while it was idle. The watcher and the host ended too.
+- [left-idle-1](runs/2027-01-01.json), 16:19 UTC: The session was ended with /exit while it was idle. The watcher and the host ended too.
 
-<a id="c37"></a>**c37** (code or document). If the lock names a dead session, the same hook takes the lock for the current one, but only when the file state/.afk is absent and there is work to watch. Cursor's hook takes over a dead session's lock too. The lines cited take the lock and do not run the start-up report.
+<a id="c37"></a>**c37** (code or document; read, and partly seen in a run). If the lock names a dead session, the same hook takes the lock for the current one, but only when the file state/.afk is absent and there is work to watch. Cursor's hook takes over a dead session's lock too. The lines cited take the lock and do not run the start-up report.
 
 - [bin/fm-claude-stop-autoarm.sh:207-232](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L207-L232) `fm_harness_pid_alive "$LOCK_PID" && exit 0`
 - [bin/fm-claude-stop-autoarm.sh:207-232](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L207-L232) `"$SCRIPT_DIR/fm-lock.sh" >/dev/null 2>&1 || exit 0`
 - [bin/fm-claude-stop-autoarm.sh:207-232](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-claude-stop-autoarm.sh?plain=1#L207-L232) `[ -e "$STATE/.afk" ] && exit 0`
 - [bin/fm-turnend-guard-cursor.sh:265-274](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard-cursor.sh?plain=1#L265-L274) `case, delegated to bin/fm-lock.sh so acquisition keeps its single owner.`
+- [restart-9](runs/2027-01-01.json), 16:18 UTC: When the second session next ended a turn, its hook took the dead session's lock. No start-up report came with it.
 
-<a id="c38"></a>**c38** (code or document). A second hook checks each end of turn. If there is something to watch, no healthy watcher, and no sign that recovery is under way or is another session's job, it exits with a refusal and prints TURN WOULD END BLIND. Claude, Codex, omp and current versions of Grok then keep the turn open. OpenCode, Pi and Cursor, which cannot be blocked, get one follow-up message.
+<a id="c38"></a>**c38** (code or document; read, and partly seen in a run). A second hook checks each end of turn. If there is something to watch, no healthy watcher, and no sign that recovery is under way or is another session's job, it exits with a refusal and prints TURN WOULD END BLIND. Claude, Codex, omp and current versions of Grok then keep the turn open. OpenCode, Pi and Cursor, which cannot be blocked, get one follow-up message.
 
 - [bin/fm-turnend-guard.sh:13-16](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L13-L16) `Claude and codex can block directly by preserving exit status 2 and stderr.`
 - [bin/fm-turnend-guard.sh:13-16](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L13-L16) `follow-up because their turn-end events are passive.`
@@ -551,8 +621,9 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [docs/turnend-guard.md:258-264](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/turnend-guard.md?plain=1#L258-L264) `Blocking hook that compels one continuation`
 - [docs/turnend-guard.md:258-264](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/turnend-guard.md?plain=1#L258-L264) `Cannot block, so it parks and returns at most one follow-up`
 - [bin/fm-turnend-guard.sh:67-79](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L67-L79) `diagnostic instead of blocking a session that cannot repair supervision`
+- [turn-end-1](runs/2027-01-01.json), 16:19 UTC: There was work and no watcher. The check for the end of a turn refused.
 
-<a id="c39"></a>**c39** (code or document). On Codex and Grok there is at most one refusal per turn. On Claude, after 3 in a row by default, one turn may end with a loud warning, but only if starting the watcher is recorded as having failed. Otherwise the guard keeps refusing.
+<a id="c39"></a>**c39** (code or document; read, and a run differed). On Codex and Grok there is at most one refusal per turn. On Claude, after 3 in a row by default, one turn may end with a loud warning, but only if starting the watcher is recorded as having failed. Otherwise the guard keeps refusing. In a run where the watcher could not start, the hook woke the agent again after every failure, more than ten times in a row, and the loud warning did not come.
 
 - [bin/fm-turnend-guard.sh:82-91](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L82-L91) `(default 3) consecutive blocks per session`
 - [bin/fm-turnend-guard.sh:82-91](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L82-L91) `fail-open only for an already verified failure episode.`
@@ -561,11 +632,13 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-turnend-guard.sh:469-475](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L469-L475) `! failure_episode_verified`
 - [bin/fm-turnend-guard.sh:505-514](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L505-L514) `failed|failed-suppressed) return 0 ;;`
 - [bin/fm-turnend-guard.sh:552-553](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L552-L553) `block_stop`
+- [broken-watcher-2](runs/2027-01-01.json), 16:19 UTC, **differed**: The start of the watcher went on failing for 30 seconds more. Each failure woke the agent again, well past three, and the turn that may end with a loud warning did not come.
 
-<a id="c40"></a>**c40** (code or document). The guard needs the jq program to read its input. Without jq it lets every turn end and prints nothing.
+<a id="c40"></a>**c40** (code or document; read, and seen in a run). The guard needs the jq program to read its input. Without jq it lets every turn end and prints nothing.
 
 - [bin/fm-turnend-guard.sh:157-160](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L157-L160) `command -v jq >/dev/null 2>&1 || exit 0`
 - [bin/fm-turnend-guard.sh:157-160](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-turnend-guard.sh?plain=1#L157-L160) `fail open, not noisy.`
+- [turn-end-2](runs/2027-01-01.json), 16:19 UTC: The same check, in the same turn and without jq, allowed the end and printed nothing.
 
 <a id="c41"></a>**c41** (code or document). A secondmate whose agent has died is started again by code. Each full session start that holds the lock checks, and the watcher checks every 60 seconds by default.
 
@@ -573,10 +646,11 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-watch.sh:357-358](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L357-L358) `SECONDMATE_LIVENESS_SECS=60`
 - [bin/fm-watch.sh:1066-1069](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-watch.sh?plain=1#L1066-L1069) `secondmate_liveness_tick()`
 
-<a id="c42"></a>**c42** (code or document). Only proof that the agent is not running allows that restart. If the check cannot tell, the secondmate is left alone, because a restart could create a second copy beside a live one.
+<a id="c42"></a>**c42** (code or document; read, and partly seen in a run). Only proof that the agent is not running allows that restart. If the check cannot tell, the secondmate is left alone, because a restart could create a second copy beside a live one.
 
 - [bin/fm-secondmate-liveness-lib.sh:22-27](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-liveness-lib.sh?plain=1#L22-L27) `` Only `dead` and `missing` are recovery-authorizing states ``
 - [bin/fm-secondmate-liveness-lib.sh:22-27](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-liveness-lib.sh?plain=1#L22-L27) `relaunching on inconclusive evidence could create a second endpoint beside a`
+- [update-10](runs/2027-01-01.json), 16:18 UTC: A start could not tell whether the secondmate's agent was running, because the lab has no tmux. It left the secondmate alone.
 
 <a id="c43"></a>**c43** (code or document). By default the watcher makes at most 3 such attempts in 3600 seconds for one secondmate. After that it sends one wake and stops trying until it next sees the secondmate alive. The start-up repair does not check that limit.
 
@@ -627,16 +701,18 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-bootstrap.sh:89-100](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-bootstrap.sh?plain=1#L89-L100) `item this home already owns a worker for.`
 - [bin/fm-bootstrap.sh:1295-1299](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-bootstrap.sh?plain=1#L1295-L1299) `if [ "$row" = "queued no no" ]; then`
 
-<a id="c51"></a>**c51** (code or document). When the captain leaves, /afk writes a file, state/.afk-contract, and firstmate reads the away state from that file. Nothing infers it from chat. Typing /afk is the go-ahead; the script asks for no confirmation.
+<a id="c51"></a>**c51** (code or document; read, and partly seen in a run). When the captain leaves, /afk writes a file, state/.afk-contract, and firstmate reads the away state from that file. Nothing infers it from chat. Typing /afk is the go-ahead; the script asks for no confirmation.
 
 - [bin/fm-afk-contract.sh:6-8](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-contract.sh?plain=1#L6-L8) `state/.afk-contract and never inferred from chat.`
 - [bin/fm-afk-contract.sh:27-31](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-contract.sh?plain=1#L27-L31) `ENTRY IS THE GO.`
 - [bin/fm-afk-contract.sh:27-31](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-contract.sh?plain=1#L27-L31) `never waits for a further human`
+- [absence-2](runs/2027-01-01.json), 16:18 UTC: The away command wrote the file at once and asked nothing.
 
-<a id="c52"></a>**c52** (code or document). The captain's parting words are stored exactly as written. No script interprets them; the supervising agent reads them and judges when they apply.
+<a id="c52"></a>**c52** (code or document; read, and partly seen in a run). The captain's parting words are stored exactly as written. No script interprets them; the supervising agent reads them and judges when they apply.
 
 - [bin/fm-afk-contract.sh:33-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-contract.sh?plain=1#L33-L42) `NO PARSER, TOKENIZER, CLASSIFIER, OR GRAMMAR READS THE WORDS`
 - [bin/fm-afk-contract.sh:33-42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-contract.sh?plain=1#L33-L42) `and acted on by the supervision session's own judgment`
+- [absence-3](runs/2027-01-01.json), 16:18 UTC: Parting words with quotes, a dollar sign, a blank line and double spaces came back unchanged.
 
 <a id="c53"></a>**c53** (instruction). Whatever those words say, the agent may not treat destructive, irreversible or security-sensitive actions as approved in advance.
 
@@ -653,13 +729,14 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-pr-merge.sh:135-143](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L135-L143) `an away record exists (a quiet-mode record is a present captain`
 - [bin/fm-pr-merge.sh:135-143](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-pr-merge.sh?plain=1#L135-L143) `captain's away words meant is the supervision session's reading`
 
-<a id="c56"></a>**c56** (code or document). The away file sets a limit on ordinary workers, 4 by default. The script that starts workers refuses a new one once that many are on record. A relaunch is not refused, and secondmates do not count.
+<a id="c56"></a>**c56** (code or document; read, and partly seen in a run). The away file sets a limit on ordinary workers, 4 by default. The script that starts workers refuses a new one once that many are on record. A relaunch is not refused, and secondmates do not count.
 
 - [bin/fm-afk-contract.sh:140](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-contract.sh?plain=1#L140-L140) `FM_AFK_CONTRACT_SPEND_DEFAULT=4`
 - [bin/fm-spawn.sh:1646-1667](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-spawn.sh?plain=1#L1646-L1667) `[ "$KIND" != secondmate ] || return 0`
 - [bin/fm-spawn.sh:1646-1667](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-spawn.sh?plain=1#L1646-L1667) `the away-posture record caps concurrent workers at $cap`
+- [absence-4](runs/2027-01-01.json), 16:18 UTC: With the limit set to one worker and one on record, the script refused to start another.
 
-<a id="c57"></a>**c57** (code or document). While the captain is away, something other than the main conversation takes wakes first. On Pi it is a second conversation inside the same program, called the branch. In a home that runs the supervision host it is that host. Elsewhere it is a background script, the daemon. What these cannot handle still reaches the main conversation.
+<a id="c57"></a>**c57** (code or document; read, and partly seen in a run). While the captain is away, something other than the main conversation takes wakes first. On Pi it is a second conversation inside the same program, called the branch. In a home that runs the supervision host it is that host. Elsewhere it is a background script, the daemon. What these cannot handle still reaches the main conversation.
 
 - [.agents/skills/afk/SKILL.md:31-46](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L31-L46) `With the record present main is parked: the supervision branch takes every safe actionable wake`
 - [.agents/skills/afk/SKILL.md:31-46](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L31-L46) `` The supervision host (`docs/supervision-host.md`) is the away session there ``
@@ -667,13 +744,15 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [docs/configuration.md:311](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/configuration.md?plain=1#L311-L311) `a Pi primary keeps its in-process supervision branch`
 - [docs/supervision-host.md:230](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L230-L230) `hands that wake to main`
 - [.agents/skills/afk/SKILL.md:33](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L33-L33) `only a wake the branch declines`
+- [absence-5](runs/2027-01-01.json), 16:18 UTC: A question for the captain came while they were away. The host gave it to a separate Claude conversation, and the main one was not woken.
 
-<a id="c58"></a>**c58** (code or document). The helper also works while the captain is present. On Pi, on Claude with the host on, and on Cursor if it is switched on, it takes most routine wakes. A wake goes to the main conversation if it needs a decision, comes from a check, or cannot be safely matched to a task. On OpenCode, omp, Grok and Codex the host passes every wake on while the captain is present.
+<a id="c58"></a>**c58** (code or document; read, and partly seen in a run). The helper also works while the captain is present. On Pi, on Claude with the host on, and on Cursor if it is switched on, it takes most routine wakes. A wake goes to the main conversation if it needs a decision, comes from a check, or cannot be safely matched to a task. On OpenCode, omp, Grok and Codex the host passes every wake on while the captain is present.
 
 - [docs/supervision-host.md:29-31](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L29-L31) `never wakes main for a routine outcome`
 - [docs/supervision-host.md:29-31](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L29-L31) `the host is a pass-through`
 - [docs/supervision-host.md:109](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L109-L109) `a check trigger, a decision-owned signal or stale trigger, and a scan that is unsafe`
 - [docs/pi-supervision-branch.md:32-35](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/pi-supervision-branch.md?plain=1#L32-L35) `Supervision is default-on.`
+- [absence-1](runs/2027-01-01.json), 16:18 UTC: The captain was present. The host gave a routine event to its helper, and the main conversation was not woken.
 
 <a id="c59"></a>**c59** (code or document). The main agent and its helper could both act on the same worker. A small file per task says which of them is changing it, and the scripts for steering, stopping and cleaning up refuse the other one.
 
@@ -684,28 +763,33 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-supervision-engine-lib.sh:67-77](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-engine-lib.sh?plain=1#L67-L77) `Claude primary runs the host at its default engine and every other primary`
 - [docs/supervision-host.md:23-25](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L23-L25) `Today it runs beside a Claude, Cursor, OpenCode, omp, Grok, or Codex primary`
 
-<a id="c61"></a>**c61** (code or document). For each wake that it takes, the host runs a turn in a separate Claude process with no screen. By default it uses the sonnet model and is stopped after 1200 seconds. It may use only the Bash and Read tools.
+<a id="c61"></a>**c61** (code or document; read, and partly seen in a run). For each wake that it takes, the host runs a turn in a separate Claude process with no screen. By default it uses the sonnet model and is stopped after 1200 seconds. It may use only the Bash and Read tools.
 
 - [bin/fm-supervision-engine-lib.sh:86-91](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-engine-lib.sh?plain=1#L86-L91) `claude) printf 'sonnet\n' ;;`
 - [bin/fm-supervision-engine-lib.sh:352-354](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-engine-lib.sh?plain=1#L352-L354) `--tools Bash,Read --permission-mode dontAsk --allowedTools Bash Read`
 - [bin/fm-supervision-host.sh:218](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-host.sh?plain=1#L218-L218) `FM_SUPERVISION_HOST_TURN_TIMEOUT:-}" 1200`
+- [absence-5](runs/2027-01-01.json), 16:18 UTC: A question for the captain came while they were away. The host gave it to a separate Claude conversation, and the main one was not woken.
 
-<a id="c62"></a>**c62** (code or document). The host accepts a wake that it gave to its AI as handled only if the process ended cleanly, recorded at least one report and acknowledged every queue row it was given.
+<a id="c62"></a>**c62** (code or document; read, and partly seen in a run). The host accepts a wake that it gave to its AI as handled only if the process ended cleanly, recorded at least one report and acknowledged every queue row it was given.
 
 - [bin/fm-supervision-host.sh:987-998](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-host.sh?plain=1#L987-L998) `if [ "$ENGINE_ERROR" -eq 0 ] && [ "${receipts:-0}" -gt 0 ] && [ -z "$unacked" ]; then`
 - [docs/supervision-host.md:172-176](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L172-L176) `The turn left none of its granted rows in the wake queue.`
+- [absence-6](runs/2027-01-01.json), 16:18 UTC: That conversation filed a report and acknowledged the event, and the host logged it as handled.
+- [absence-7](runs/2027-01-01.json), 16:18 UTC: Next time the helper only said that it was done. The host did not accept that and woke the main conversation.
 
-<a id="c63"></a>**c63** (code or document). If it was not handled, the wake goes to the main conversation. Rows that were not yet acknowledged stay in the queue.
+<a id="c63"></a>**c63** (code or document; read, and partly seen in a run). If it was not handled, the wake goes to the main conversation. Rows that were not yet acknowledged stay in the queue.
 
 - [docs/supervision-host.md:230-235](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L230-L235) `Every path that cannot finish a wake the engine took hands that wake to main`
 - [docs/supervision-host.md:230-235](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L230-L235) `the wake stays durable in the queue`
 - [bin/fm-supervision-host.sh:1014-1017](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-host.sh?plain=1#L1014-L1017) `the engine turn recorded no outcome for its wake`
+- [absence-7](runs/2027-01-01.json), 16:18 UTC: Next time the helper only said that it was done. The host did not accept that and woke the main conversation.
 
-<a id="c64"></a>**c64** (code or document). After two engine errors in a row, every wake goes to the main conversation for five minutes. Then one wake tests the engine again. Each test that ends in an engine error doubles the pause, up to one hour. The cited text sets no limit on the number of tests.
+<a id="c64"></a>**c64** (code or document; read, and partly seen in a run). After two engine errors in a row, every wake goes to the main conversation for five minutes. Then one wake tests the engine again. Each test that ends in an engine error doubles the pause, up to one hour. The cited text sets no limit on the number of tests.
 
 - [docs/supervision-host.md:257](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L257-L257) `Two consecutive engine errors latch the session: every wake reaches main for a five-minute cooldown`
 - [docs/supervision-host.md:257](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/docs/supervision-host.md?plain=1#L257-L257) `doubles the cooldown up to one hour`
 - [bin/fm-supervision-host.sh:222-223](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-supervision-host.sh?plain=1#L222-L223) `COOLDOWN_MAX=3600`
+- [away-restart-2](runs/2027-01-01.json), 16:18 UTC: After two errors from the helper's model in a row, the host paused for 300 seconds.
 
 <a id="c65"></a>**c65** (code or document). Claude does not deliver a wake from a hook that it stopped for running too long. So the host ends its own wait at 27000 seconds, before the hook's limit of 28800, and wakes the agent once to start again.
 
@@ -747,25 +831,28 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [.agents/skills/afk/SKILL.md:69-72](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L69-L72) `The first genuine message is the return signal`
 - [.agents/skills/afk/SKILL.md:69-72](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L69-L72) `` Run `bin/fm-afk-return.sh` before acting on the message that brought the captain back. ``
 
-<a id="c71"></a>**c71** (code or document). The return script builds its account of the absence from records on disk, never from the conversation.
+<a id="c71"></a>**c71** (code or document; read, and partly seen in a run). The return script builds its account of the absence from records on disk, never from the conversation.
 
 - [bin/fm-afk-return.sh:13-17](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-return.sh?plain=1#L13-L17) `records, never from conversation memory`
 - [bin/fm-afk-return.sh:33-38](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-return.sh?plain=1#L33-L38) `durable reason, before an ordinary captain request may proceed.`
+- [away-restart-3](runs/2027-01-01.json), 16:18 UTC: The return script printed the captain's words and the open blocker, which were written before this session existed.
 
 <a id="c72"></a>**c72** (instruction). The agent is told to hold ordinary requests until the return script reports that every open blocker is closed or reclassified. A question about the overall status may still be answered.
 
 - [bin/fm-afk-return.sh:33-38](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-return.sh?plain=1#L33-L38) `durable reason, before an ordinary captain request may proceed.`
 - [.agents/skills/afk/SKILL.md:79](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L79-L79) `still waits until the check exits successfully.`
 
-<a id="c73"></a>**c73** (code or document). The return script writes its catch-up file before it stops the daemon, so a crash during the return leaves the catch-up pending.
+<a id="c73"></a>**c73** (code or document; read, and partly seen in a run). The return script writes its catch-up file before it stops the daemon, so a crash during the return leaves the catch-up pending.
 
 - [bin/fm-afk-return.sh:47-51](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-return.sh?plain=1#L47-L51) `The durable state/.afk-return-catchup file is written BEFORE daemon shutdown,`
 - [bin/fm-afk-return.sh:47-51](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-afk-return.sh?plain=1#L47-L51) `so a crash between stopping, wake presentation, and blocker handling fails`
+- [away-restart-4](runs/2027-01-01.json), 16:18 UTC: The session was killed before the blocker was settled. The catch-up was still pending.
 
-<a id="c74"></a>**c74** (code or document). If a session restarts while the captain is away, the start-up report says so from the file, so the new session continues as away.
+<a id="c74"></a>**c74** (code or document; read, and partly seen in a run). If a session restarts while the captain is away, the start-up report says so from the file, so the new session continues as away.
 
 - [bin/fm-session-start.sh:944-960](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L944-L960) `present - away posture recorded at %s`
 - [.agents/skills/afk/SKILL.md:65](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/afk/SKILL.md?plain=1#L65-L65) `so a restart re-enters the posture from the record, not from memory`
+- [away-restart-1](runs/2027-01-01.json), 16:18 UTC: A session opened while the captain was away. Its report said so.
 
 <a id="c75"></a>**c75** (instruction). Quiet mode is for a captain who stays and wants fewer interruptions. On Pi, and where the host already works while the captain is present, /quiet starts nothing because routine wakes are already kept away. Elsewhere it starts the daemon. Ordinary chat does not end it; the captain has to say so, for example with /quiet off.
 
@@ -778,24 +865,34 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 
 - [AGENTS.md:401](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L401-L401) `` When the captain invokes `/updatefirstmate` or asks to update firstmate, load the `/updatefirstmate` skill. ``
 
-<a id="c77"></a>**c77** (code or document). The update of the main copy only moves forward along the official history. It skips, and reports, a copy that has no remote, cannot fetch, is on another branch or has uncommitted changes.
+<a id="c77"></a>**c77** (code or document; read, and seen in a run). The update of the main copy only moves forward along the official history. It skips, and reports, a copy that has no remote, cannot fetch, is on another branch or has uncommitted changes.
 
 - [bin/fm-ff-lib.sh:406-438](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L406-L438) `skipped: no origin remote`
 - [bin/fm-ff-lib.sh:406-438](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L406-L438) `skipped: fetch failed`
 - [bin/fm-ff-lib.sh:406-438](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L406-L438) `skipped: on $cur, expected $default`
 - [bin/fm-ff-lib.sh:406-438](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L406-L438) `skipped: dirty working tree`
 - [bin/fm-ff-lib.sh:489](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L489-L489) `merge --ff-only "$base"`
+- [update-1](runs/2027-01-01.json), 16:18 UTC: The update moved the main copy forward and told the agent to read its instructions again.
+- [update-5](runs/2027-01-01.json), 16:18 UTC: A main copy with uncommitted changes was skipped and reported.
+- [update-6](runs/2027-01-01.json), 16:18 UTC: A main copy with another branch was skipped and reported.
+- [update-7](runs/2027-01-01.json), 16:18 UTC: A main copy with a commit of its own was skipped and reported.
+- [update-8](runs/2027-01-01.json), 16:18 UTC: A main copy with an unreachable remote was skipped and reported.
+- [update-9](runs/2027-01-01.json), 16:18 UTC: A main copy with no remote was skipped and reported.
 
-<a id="c78"></a>**c78** (code or document). A secondmate's copy that has gone its own way is moved only when a check shows that its changes are already in the official version. If they are not, it is skipped and the script tries to leave a record that the copies need reconciling.
+<a id="c78"></a>**c78** (code or document; read, and seen in a run). A secondmate's copy that has gone its own way is moved only when a check shows that its changes are already in the official version. If they are not, it is skipped and the script tries to leave a record that the copies need reconciling.
 
 - [bin/fm-ff-lib.sh:454-484](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L454-L484) `divergence_is_redundant "$dir" "$local_rev" "$base_rev"`
 - [bin/fm-ff-lib.sh:454-484](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L454-L484) `reset --keep "$base"`
 - [bin/fm-ff-lib.sh:454-484](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-ff-lib.sh?plain=1#L454-L484) `reconciliation required (record: $marker)`
+- [update-13](runs/2027-01-01.json), 16:18 UTC: A secondmate's copy with a commit of its own was skipped, and a record was left.
+- [update-14](runs/2027-01-01.json), 16:18 UTC: Once the official version held the same change, the copy was moved.
 
-<a id="c79"></a>**c79** (code or document). New files on disk do not change the instructions that a running agent has already loaded. The update skill says that AGENTS.md and loaded skills are frozen at launch, and that none of the supported AI tools can reload them.
+<a id="c79"></a>**c79** (code or document; read, and a run differed). New files on disk do not change the instructions that a running agent has already loaded. The update skill says that AGENTS.md and loaded skills are frozen at launch, and that none of the supported AI tools can reload them. In the runs, Claude Code 2.1.358 did send the running agent the changed lines of AGENTS.md with its next message. Loaded skills were not tested.
 
 - [.agents/skills/updatefirstmate/SKILL.md:20](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/updatefirstmate/SKILL.md?plain=1#L20-L20) `frozen from the moment it launched, and no verified harness offers a reload`
 - [.agents/skills/updatefirstmate/SKILL.md:21-22](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/updatefirstmate/SKILL.md?plain=1#L21-L22) `A re-read cannot substitute`
+- [compaction-1](runs/2027-01-01.json), 16:18 UTC, **differed**: A line was added to AGENTS.md on disk. With the next message Claude Code told the running agent, unasked, that the file had changed and showed it the line.
+- [update-4](runs/2027-01-01.json), 16:18 UTC, **differed**: Before the agent had read anything again, Claude Code itself had sent it the changed lines of AGENTS.md.
 
 <a id="c80"></a>**c80** (code or document). So the update script lists for restart every live secondmate that is now on the new version, even one that already had it, because launch settings cannot be seen in a file comparison. One whose AI tool cannot prove a restart is listed for a message to re-read instead. The agent is told to act on both lists.
 
@@ -809,16 +906,20 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-secondmate-restart.sh:98](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-restart.sh?plain=1#L98-L98) `PERSIST_WAIT=${FM_SECONDMATE_PERSIST_WAIT:-900}`
 - [bin/fm-secondmate-restart.sh:353-364](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-secondmate-restart.sh?plain=1#L353-L364) `so its conversation was not spent`
 
-<a id="c82"></a>**c82** (instruction). The main agent is not restarted. When AGENTS.md, bin/ or its skills changed, the update script says so and the agent is told to read AGENTS.md again.
+<a id="c82"></a>**c82** (instruction; read, and partly seen in a run). The main agent is not restarted. When AGENTS.md, bin/ or its skills changed, the update script says so and the agent is told to read AGENTS.md again.
 
 - [.agents/skills/updatefirstmate/SKILL.md:55-57](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/updatefirstmate/SKILL.md?plain=1#L55-L57) `**Re-read AGENTS.md if your own instructions changed.**`
 - [.agents/skills/updatefirstmate/SKILL.md:55-57](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/updatefirstmate/SKILL.md?plain=1#L55-L57) `` **Read `AGENTS.md` now** ``
 - [bin/fm-update.sh:244-246](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-update.sh?plain=1#L244-L246) `echo "reread-firstmate: $reread_firstmate"`
+- [update-1](runs/2027-01-01.json), 16:18 UTC: The update moved the main copy forward and told the agent to read its instructions again.
+- [update-2](runs/2027-01-01.json), 16:18 UTC: The main session was not restarted: the same process still owned the home.
 
-<a id="c83"></a>**c83** (code or document). At each full session start that holds the lock, and where it is safe, the secondmates' copies are moved to the version the main copy is on, without contacting the official source. A running secondmate whose instructions changed is asked to re-read them.
+<a id="c83"></a>**c83** (code or document; read, and a run differed). At each full session start that holds the lock, and where it is safe, the secondmates' copies are moved to the version the main copy is on, without contacting the official source. A running secondmate whose instructions changed is asked to re-read them. In a run, a secondmate whose home was a separate clone was skipped, because the new version was not in that clone.
 
 - [bin/fm-bootstrap.sh:377-386](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-bootstrap.sh?plain=1#L377-L386) `primary checkout's current default-branch commit. The local path is purely`
 - [bin/fm-bootstrap.sh:377-386](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-bootstrap.sh?plain=1#L377-L386) `Startup sends reread nudges only for RUNNING secondmates whose instruction`
+- [update-11](runs/2027-01-01.json), 16:18 UTC, **differed**: The secondmate's home was a separate clone, as firstmate's own script makes one at a given path. The start could not move it, because the new version was not in that clone, and said so.
+- [update-12](runs/2027-01-01.json), 16:18 UTC: With the new version fetched into that clone by hand, the next start moved its copy to it.
 
 <a id="c84"></a>**c84** (code or document). For its other tools, firstmate has an optional check that reports available updates. It installs nothing.
 
@@ -836,10 +937,12 @@ Every claim was read in the source and none was observed in a run. *Code or docu
 - [bin/fm-session-start.sh:625-646](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L625-L646) `current_hash=$(hash_file_sha256 "$FM_ROOT/AGENTS.md"`
 - [bin/fm-session-start.sh:651-658](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L651-L658) `The complete on-disk AGENTS.md below supersedes the instruction copy this session`
 
-<a id="c87"></a>**c87** (code or document). The other AI tools do not get that refresh. A comment says Claude reads the file afresh on a reset and that Codex has no way to deliver it in its interactive screen.
+<a id="c87"></a>**c87** (code or document; read, and partly seen in a run). The other AI tools do not get that refresh. A comment says Claude reads the file afresh on a reset and that Codex has no way to deliver it in its interactive screen.
 
 - [bin/fm-session-start.sh:636-646](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L636-L646) `working Firstmate delivery path arrive here. Claude fresh-reads on reset, and`
 - [bin/fm-session-start.sh:636-646](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L636-L646) `*) return 1 ;;`
+- [compaction-3](runs/2027-01-01.json), 16:18 UTC: After /compact Claude Code sent the agent AGENTS.md as it was on disk, with the new line.
+- [compaction-6](runs/2027-01-01.json), 16:18 UTC: After /clear Claude Code sent the agent AGENTS.md as it was on disk, with the new line.
 
 <a id="c88"></a>**c88** (code or document). Copies of projects are refreshed from their remotes at session start and after merges. A copy with local changes or its own commits is reported as STUCK and left alone.
 
