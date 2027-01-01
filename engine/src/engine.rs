@@ -1,0 +1,753 @@
+//! The loop that takes jobs from the queue and brings each one, step by step, to an end.
+//!
+//! Every step follows the same pattern: the step to do is in `job.json` before it begins; it can be begun again
+//! after a crash at any point; and only when it is through is the next step written down.
+
+use crate::agent::{self, Call, Role};
+use crate::config::{HostKind, Owner, Settings};
+use crate::git::{Git, Merge};
+use crate::home::Home;
+use crate::host::{GitHub, Host, Landing, Local, Place};
+use crate::job::{
+    self, Ask, Failure, From, Job, Stage, State, Version, WorkReply, WorkStatus, event,
+};
+use crate::publish::{Leak, Outgoing, Publisher, added_by, lines};
+use crate::{Bug, Stop, prompts, versions};
+use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// So many failed attempts at one ask, and a person is asked.
+pub const ATTEMPTS: u32 = 3;
+
+pub struct Engine {
+    pub home: Home,
+    pub owner: Owner,
+    pub git: Git,
+    pub publisher: Publisher,
+    host: Box<dyn Host>,
+    /// Set when this run has installed an engine that should take over.
+    pub new_engine: AtomicBool,
+}
+
+/// How a run ended.
+pub enum Ran {
+    QueueEmpty,
+    OneJob,
+    /// A new engine was installed and should take over.
+    NewEngine,
+}
+
+impl Engine {
+    pub fn open(home: Home) -> Result<Engine> {
+        let owner = Owner::load(&home)?;
+        let host: Box<dyn Host> = match owner.host {
+            HostKind::Github => Box::new(GitHub::new(&owner.repo)?),
+            HostKind::Local => Box::new(Local {
+                checks: owner.local_check.clone(),
+            }),
+        };
+        let git = Git::mirror(home.mirror())?;
+        let publisher = Publisher::new(&owner)?;
+        Ok(Engine {
+            home,
+            owner,
+            git,
+            publisher,
+            host,
+            new_engine: AtomicBool::new(false),
+        })
+    }
+
+    pub fn place(&self) -> Place<'_> {
+        Place {
+            git: &self.git,
+            publisher: &self.publisher,
+            url: &self.owner.repo,
+            target: &self.owner.branch,
+        }
+    }
+
+    pub fn event(&self, job: &Job, name: &str, details: Value) -> Result<()> {
+        event(&self.home, &job.id, name, details)
+    }
+
+    pub fn run(&self, once: bool) -> Result<Ran> {
+        versions::report_broken(self)?;
+        while let Some(mut job) = self.next()? {
+            // Finishing off what has already landed does not count as working on a job.
+            let counts = !job.state.is_over();
+            self.advance(&mut job)?;
+            if self.new_engine.load(Ordering::Relaxed) {
+                return Ok(Ran::NewEngine);
+            }
+            if once && counts {
+                return Ok(Ran::OneJob);
+            }
+        }
+        Ok(Ran::QueueEmpty)
+    }
+
+    /// Unfinished steps first, then repairs made by the investigator, then the user's asks, then the rest.
+    fn next(&self) -> Result<Option<Job>> {
+        let jobs = job::all(&self.home)?;
+        let at_rest = |id: &String| {
+            jobs.iter()
+                .all(|(_, job)| job.id != *id || job.rests() && job.state != State::Queued)
+        };
+        let rank = |ask: &Ask, job: &Job| match job.state {
+            _ if job.state.is_over() && !job.rests() => Some(0),
+            _ if !job.rests() => Some(1),
+            State::Queued if !job.waits_for.as_ref().is_none_or(at_rest) => None,
+            State::Queued if job.ahead => Some(2),
+            State::Queued if ask.from == From::User => Some(3),
+            State::Queued => Some(4),
+            _ => None,
+        };
+        let ready = jobs
+            .iter()
+            .filter_map(|(ask, job)| Some((rank(ask, job)?, job)));
+        // `min_by_key` takes the first of equals, and the list is oldest first.
+        Ok(ready
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, job)| job.clone()))
+    }
+
+    /// Takes a job through its steps until it rests.
+    pub fn advance(&self, job: &mut Job) -> Result<()> {
+        if job.state == State::Queued {
+            // Before anything is written: settings the engine refuses leave the queue as it is.
+            if job.stage == Stage::Clone {
+                let tip = self.place().fetch_target()?;
+                self.settings_at(&tip)?;
+                job.start = Some(tip);
+                job.attempt += 1;
+                (job.round, job.turn, job.version) = (0, job.turn + 1, None);
+            }
+            job.state = State::Working;
+            job.started.get_or_insert_with(Timestamp::now);
+            self.event(job, "started", json!({"attempt": job.attempt}))?;
+            job.save(&self.home)?;
+        }
+        while !job.rests() {
+            let stage = job.stage;
+            let done = match stage {
+                Stage::Clone => self.clone_repo(job),
+                Stage::Work => self.work(job),
+                Stage::Check => self.check(job),
+                Stage::Land => self.land(job),
+                Stage::Investigate => self.investigate(job),
+                Stage::Act => self.act(job),
+                Stage::Undo => self.undo(job),
+                Stage::Notebook => self.write_notebook(job),
+                Stage::Upgrade => versions::upgrade(self, job),
+                Stage::Done => Ok(()),
+            };
+            let Err(error) = done else { continue };
+            if error.is::<Stop>() || error.is::<Bug>() {
+                return Err(error);
+            }
+            let what = format!("{error:#}");
+            match stage {
+                Stage::Clone | Stage::Work | Stage::Check | Stage::Land => self.fail(job, &what)?,
+                // Whatever goes wrong after the work is done must not undo it. It is written down, and the job goes on.
+                Stage::Investigate => self.investigated_without_result(job, &what)?,
+                Stage::Act => {
+                    return Err(error.context(format!(
+                        "cannot carry out the investigator's answer on {}",
+                        job.id
+                    )));
+                }
+                Stage::Undo => self.cannot_undo(job, &what)?,
+                Stage::Notebook | Stage::Upgrade | Stage::Done => {
+                    self.event(job, "problem", json!({"step": stage, "what": what}))?;
+                    job.stage = if stage == Stage::Notebook {
+                        Stage::Upgrade
+                    } else {
+                        Stage::Done
+                    };
+                    job.save(&self.home)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn settings_at(&self, commit: &str) -> Result<Settings> {
+        let text = self.git.file(commit, "small.toml")?;
+        Settings::parse(
+            &text.with_context(|| format!("there is no small.toml on {}", self.owner.branch))?,
+        )
+    }
+
+    pub fn settings(&self, job: &Job) -> Result<Settings> {
+        match &job.start {
+            Some(start) => self.settings_at(start),
+            None => self.settings_at(&self.place().fetch_target()?),
+        }
+    }
+
+    /// One agent call, with its reply read into the form the engine expects.
+    pub fn ask_agent<T: DeserializeOwned>(
+        &self,
+        settings: &Settings,
+        call: Call,
+        tick: &mut dyn FnMut(),
+    ) -> Result<(T, String)> {
+        let role = call.role;
+        let reply = agent::call(&self.home, &self.owner, settings, call, tick)?;
+        let value = serde_json::from_value(reply.value)
+            .with_context(|| format!("the {} replied in a form nobody agreed on", role.name()))?;
+        Ok((value, reply.session))
+    }
+
+    /// Ends this attempt. The investigator looks at it next, except that a repair is investigated only once.
+    pub fn fail(&self, job: &mut Job, what: &str) -> Result<()> {
+        let stage = serde_json::to_value(job.stage)?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        self.event(job, "failed", json!({"step": stage, "what": what}))?;
+        job.failures += 1;
+        job.state = State::Failed;
+        job.failure = Some(Failure {
+            stage,
+            what: what.to_owned(),
+            at: Timestamp::now(),
+        });
+        job.finding = None;
+        job.stage = if job.is_repair(&self.home)? && job.failures > 1 {
+            Stage::Act
+        } else {
+            Stage::Investigate
+        };
+        job.save(&self.home)
+    }
+
+    fn repo(&self, job: &Job) -> PathBuf {
+        self.home.job(&job.id).join("repo")
+    }
+
+    pub fn origin(&self) -> String {
+        format!("refs/remotes/origin/{}", self.owner.branch)
+    }
+
+    fn clone_repo(&self, job: &mut Job) -> Result<()> {
+        let start = job
+            .start
+            .clone()
+            .ok_or_else(|| Bug("a job was started without a commit to start from".into()))?;
+        // Work from an attempt that failed stays within reach of the next.
+        if let Some(snapshot) = job.snapshot.take() {
+            self.git.run(&[
+                "update-ref",
+                &format!("refs/small/{}-attempt-{}", job.id, job.attempt - 1),
+                &snapshot,
+            ])?;
+        }
+        let mut others = vec![(self.origin(), start.as_str())];
+        let kept: Vec<(String, String)> = (1..job.attempt)
+            .filter_map(|n| {
+                let commit = self
+                    .git
+                    .commit(&format!("refs/small/{}-attempt-{n}", job.id))
+                    .ok()?;
+                Some((format!("refs/heads/attempt-{n}"), commit))
+            })
+            .collect();
+        others.extend(
+            kept.iter()
+                .map(|(name, commit)| (name.clone(), commit.as_str())),
+        );
+        self.git.clone_for_agent(
+            &self.repo(job),
+            &format!("small/{}", job.id),
+            &start,
+            &others,
+        )?;
+        (job.session, job.message, job.reply) = (None, None, None);
+        job.asked_to_remove_secret = false;
+        job.stage = Stage::Work;
+        job.save(&self.home)
+    }
+
+    fn work(&self, job: &mut Job) -> Result<()> {
+        let settings = self.settings(job)?;
+        let ask = job.ask(&self.home)?;
+        let sources = self.sources(job, &settings)?;
+        let notebook = self.notebook_text()?;
+        let mut prompt = prompts::worker(&ask, job, &self.owner.branch, &notebook, &sources);
+        if let Some(message) = &job.message {
+            prompt += &format!(
+                "\n## Where the work stands\n\nYou have worked on this before; your clone holds the work.\n\n{message}\n"
+            );
+        }
+        let repo = self.repo(job);
+        let call = Call {
+            job: &job.id,
+            role: Role::Worker,
+            step: job.turn.to_string(),
+            dir: &repo,
+            prompt,
+            resume: job.session.clone().zip(job.message.clone()),
+            schema: prompts::worker_reply(),
+            readable: vec![self.home.sources()],
+        };
+        let mut saved = String::new();
+        let mut save = || match self.save_work_in_progress(job, &saved) {
+            Ok(commit) => saved = commit,
+            Err(error) => {
+                let note = json!({"what": format!("{error:#}")});
+                drop(self.event(job, "work_in_progress_not_pushed", note));
+            }
+        };
+        let (reply, session): (WorkReply, String) = self.ask_agent(&settings, call, &mut save)?;
+        job.snapshot = Some(self.git.snapshot(&repo, &job.id)?);
+        job.session = Some(session);
+        job.message = None;
+        job.reply = Some(reply.clone());
+        self.event(
+            job,
+            "worked",
+            json!({"status": reply.status, "understood": reply.understood, "summary": reply.summary}),
+        )?;
+        match reply.status {
+            WorkStatus::Stuck => bail!("the worker is stuck: {} {}", reply.summary, reply.unsure),
+            WorkStatus::Question => {
+                job.state = State::NeedsYou;
+                job.note = format!("It asks: {}", reply.question);
+                job.question = Some(reply.question);
+            }
+            WorkStatus::Done => {
+                job.state = State::Checking;
+                job.stage = Stage::Check;
+                (job.version, job.tests, job.review) = (None, None, None);
+            }
+        }
+        job.save(&self.home)
+    }
+
+    /// Pushes the work so far to `wip/<id>`, as one commit, so that a lost machine loses little.
+    fn save_work_in_progress(&self, job: &Job, saved: &str) -> Result<String> {
+        let snapshot = self.git.snapshot(&self.repo(job), &job.id)?;
+        let tree = self.git.tree(&snapshot)?;
+        let target = format!("refs/heads/{}", self.owner.branch);
+        let base = self.git.run(&["merge-base", &snapshot, &target])?;
+        if tree == saved || tree == self.git.tree(&base)? {
+            return Ok(tree);
+        }
+        let commit =
+            self.git
+                .commit_tree(&tree, &[&base], &format!("Work in progress on {}", job.id))?;
+        let branch = format!("wip/{}", job.id);
+        self.publisher.send(Outgoing::Push {
+            git: &self.git,
+            commit: &commit,
+            public: Some(&base),
+            branch: &branch,
+            force: true,
+        })?;
+        Ok(tree)
+    }
+
+    /// Sends the worker back to its open session with something to put right. That is one more round.
+    fn another_round(&self, job: &mut Job, why: &str, message: String) -> Result<()> {
+        let rounds = self.settings(job)?.rounds;
+        if job.round >= rounds {
+            bail!("still not right after {rounds} more rounds: {why}\n\n{message}");
+        }
+        job.round += 1;
+        self.back_to_work(job, why, message)
+    }
+
+    fn back_to_work(&self, job: &mut Job, why: &str, message: String) -> Result<()> {
+        self.event(job, "sent_back", json!({"round": job.round, "why": why}))?;
+        job.turn += 1;
+        job.message = Some(message);
+        job.state = State::Working;
+        job.stage = Stage::Work;
+        job.save(&self.home)
+    }
+
+    fn check(&self, job: &mut Job) -> Result<()> {
+        if job.version.is_none() && !self.make_version(job)? {
+            return Ok(());
+        }
+        let version = job
+            .version
+            .clone()
+            .ok_or_else(|| Bug("a version was made but not kept".into()))?;
+        let test = job.tests.is_none() && version.changes_something;
+        let (tests, review) = std::thread::scope(|scope| {
+            let tests = test.then(|| {
+                let (version, branch) = (&version, format!("small/{}", job.id));
+                let dir = self.home.job(&job.id).join("tests");
+                scope.spawn(move || self.host.test(&self.place(), version, &branch, &dir))
+            });
+            let review = job.review.is_none().then(|| self.review(job, &version));
+            (
+                tests.map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }),
+                review,
+            )
+        });
+        // What did finish is kept even when the other did not.
+        if let Some(Ok(tests)) = &tests {
+            self.event(
+                job,
+                "tested",
+                json!({"passed": tests.passed, "commit": version.commit}),
+            )?;
+            job.tests = Some(tests.clone());
+        }
+        if let Some(Ok(review)) = &review {
+            self.event(
+                job,
+                "reviewed",
+                json!({"passed": review.passes(), "evidence": review.evidence, "notes": review.notes}),
+            )?;
+            job.review = Some(review.clone());
+        }
+        job.save(&self.home)?;
+        tests.transpose().context("the tests could not be run")?;
+        review.transpose()?;
+
+        let review = job
+            .review
+            .clone()
+            .ok_or_else(|| Bug("a review was made but not kept".into()))?;
+        let tests_passed = job.tests.as_ref().is_none_or(|tests| tests.passed);
+        if review.passes() && tests_passed {
+            job.state = State::Landing;
+            job.stage = Stage::Land;
+            return job.save(&self.home);
+        }
+        if !review.passes() {
+            job.earlier_findings.push(prompts::findings(&review));
+        }
+        let why = match (tests_passed, review.passes()) {
+            (false, false) => "the tests and the review failed",
+            (false, true) => "the tests failed",
+            _ if !version.changes_something => {
+                "nothing was changed, and the reviewer does not agree that nothing had to be"
+            }
+            _ => "the review failed",
+        };
+        let message = prompts::problems(job.tests.as_ref(), job.review.as_ref());
+        self.another_round(job, why, message)
+    }
+
+    /// Makes the one commit that is tested, reviewed and landed. False when the worker has to do something first.
+    fn make_version(&self, job: &mut Job) -> Result<bool> {
+        let snapshot = job
+            .snapshot
+            .clone()
+            .ok_or_else(|| Bug("the work was finished but not kept".into()))?;
+        let reply = job.reply.clone().unwrap_or_default();
+        let tip = self.place().fetch_target()?;
+        let tree = match self.git.merge(&tip, &snapshot, None)? {
+            Merge::Clean(tree) => tree,
+            Merge::Conflict(files) => {
+                let clone = Git {
+                    dir: self.repo(job).join(".git"),
+                };
+                self.git.give(&clone, &tip, &self.origin())?;
+                let why = format!("{} moved and the change no longer fits", self.owner.branch);
+                self.another_round(job, &why, prompts::conflict(&self.owner.branch, &files))?;
+                return Ok(false);
+            }
+        };
+        let changes_something = tree != self.git.tree(&tip)?;
+        let version = self.version(
+            &tree,
+            &tip,
+            &title(&reply),
+            &reply.summary,
+            &pull_text(&reply),
+            changes_something,
+        )?;
+        if changes_something {
+            let mut text = added_by(&self.git, &version.commit, Some(&tip))?;
+            text.extend(lines(
+                "the pull request text",
+                &format!("{}\n{}", version.title, version.pull_text),
+            ));
+            let leaks = self.publisher.scan(&text)?;
+            if !leaks.is_empty() {
+                if job.asked_to_remove_secret {
+                    return Err(Leak(leaks).into());
+                }
+                job.asked_to_remove_secret = true;
+                let why = Leak(leaks.clone()).to_string();
+                self.back_to_work(job, &why, prompts::leak(&leaks))?;
+                return Ok(false);
+            }
+            // Landed like this, they would stop the engine from working at all.
+            if let Err(error) = self.settings_at(&version.commit) {
+                self.another_round(
+                    job,
+                    "small.toml is not right",
+                    format!("The engine would refuse to run: {error:#}"),
+                )?;
+                return Ok(false);
+            }
+        }
+        job.version = Some(version);
+        job.save(&self.home)?;
+        Ok(true)
+    }
+
+    pub fn version(
+        &self,
+        tree: &str,
+        base: &str,
+        title: &str,
+        summary: &str,
+        pull_text: &str,
+        changes_something: bool,
+    ) -> Result<Version> {
+        let message = self.with_trailers(summary);
+        let commit =
+            self.git
+                .commit_tree(tree, &[base], format!("{title}\n\n{message}").trim_end())?;
+        let pull_text = format!("{}\n\n{}", pull_text.trim_end(), self.owner.footer)
+            .trim_end()
+            .to_owned();
+        Ok(Version {
+            commit,
+            base: base.into(),
+            title: title.into(),
+            message,
+            pull_text,
+            changes_something,
+        })
+    }
+
+    pub fn with_trailers(&self, text: &str) -> String {
+        format!(
+            "{}\n\n{}",
+            text.trim_end(),
+            self.owner.commit_trailers.join("\n")
+        )
+        .trim()
+        .to_owned()
+    }
+
+    fn land(&self, job: &mut Job) -> Result<()> {
+        let version = job
+            .version
+            .clone()
+            .ok_or_else(|| Bug("a job came to land without a version".into()))?;
+        if version.changes_something {
+            match self.land_version(job, &version, &format!("small/{}", job.id))? {
+                Some(commit) => job.commit = Some(commit),
+                None => {
+                    // The review still holds; the combined result only has to pass the tests.
+                    (job.version, job.tests) = (None, None);
+                    job.state = State::Checking;
+                    job.stage = Stage::Check;
+                    return job.save(&self.home);
+                }
+            }
+            versions::mark_good(&self.home)?;
+        } else {
+            job.note = "Nothing needed to change, and the reviewer agrees.".into();
+        }
+        self.event(
+            job,
+            "landed",
+            json!({"commit": job.commit, "title": version.title}),
+        )?;
+        let ask = job.ask(&self.home)?;
+        if let Some(undone) = &ask.undoes {
+            self.mark_undone(undone, job.commit.clone())?;
+        }
+        // Found again by their words after a crash, so that none is asked twice.
+        let asked: Vec<String> = job::all(&self.home)?
+            .into_iter()
+            .filter(|(other, _)| other.origin.as_ref() == Some(&job.id))
+            .map(|(other, _)| other.words)
+            .collect();
+        for words in job
+            .reply
+            .iter()
+            .flat_map(|reply| &reply.next)
+            .filter(|words| !asked.contains(words))
+        {
+            let mut next = Ask::new(words, From::FollowUp, &ask.context);
+            next.origin = Some(job.id.clone());
+            job::create(&self.home, next, |_| ())?;
+        }
+        self.finish(job, State::Landed)
+    }
+
+    /// Lands a version and clears away the branches it needed. Nothing when the target branch has moved.
+    pub fn land_version(
+        &self,
+        job: &Job,
+        version: &Version,
+        branch: &str,
+    ) -> Result<Option<String>> {
+        let Landing::Landed(commit) = self.host.land(&self.place(), version, branch)? else {
+            self.event(job, "target_moved", json!({"from": version.base}))?;
+            return Ok(None);
+        };
+        for branch in [branch, &format!("wip/{}", job.id)] {
+            if let Err(error) = self.publisher.send(Outgoing::DeleteBranch {
+                git: &self.git,
+                branch,
+            }) {
+                self.event(
+                    job,
+                    "branch_left_behind",
+                    json!({"branch": branch, "what": format!("{error:#}")}),
+                )?;
+            }
+        }
+        Ok(Some(commit))
+    }
+
+    pub fn test_version(
+        &self,
+        job: &Job,
+        version: &Version,
+        branch: &str,
+    ) -> Result<crate::job::Tests> {
+        self.host.test(
+            &self.place(),
+            version,
+            branch,
+            &self.home.job(&job.id).join("tests"),
+        )
+    }
+
+    /// The job is over, apart from telling the notebook and, perhaps, installing the engine.
+    pub fn finish(&self, job: &mut Job, state: State) -> Result<()> {
+        job.state = state;
+        job.stage = Stage::Notebook;
+        job.ended = Some(Timestamp::now());
+        job.save(&self.home)?;
+        // Build output and downloads are large and can be made again; everything else stays.
+        for clone in ["repo", "review", "tests", "investigation"] {
+            let dir = self.home.job(&job.id).join(clone);
+            crate::home::remove_dir(&dir.join("target"))?;
+            crate::home::remove_dir(&dir.with_extension("cargo"))?;
+        }
+        Ok(())
+    }
+
+    /// Fetches each source once at its pinned commit, and describes them for the agent.
+    pub fn sources(&self, job: &Job, settings: &Settings) -> Result<Vec<String>> {
+        let mut described = Vec::new();
+        std::fs::create_dir_all(self.home.sources())?;
+        for source in &settings.sources {
+            let dir = self.home.sources().join(&source.name);
+            let mark = self.home.sources().join(format!(".{}", source.name));
+            if std::fs::read_to_string(&mark).ok().as_ref() != Some(&source.rev) {
+                let copy = || -> Result<()> {
+                    crate::git::fetch_files(&source.url, &source.rev, &dir)?;
+                    crate::home::write_atomic(&mark, source.rev.as_bytes())
+                };
+                if let Err(error) = copy() {
+                    self.event(
+                        job,
+                        "source_missing",
+                        json!({"source": source.name, "what": format!("{error:#}")}),
+                    )?;
+                    described.push(format!(
+                        "{} could not be fetched and is not there",
+                        source.name
+                    ));
+                    continue;
+                }
+            }
+            described.push(format!(
+                "{} ({} at {})",
+                dir.display(),
+                source.url,
+                source.rev
+            ));
+        }
+        Ok(described)
+    }
+
+    fn review(&self, job: &Job, version: &Version) -> Result<job::Review> {
+        let settings = self.settings(job)?;
+        let ask = job.ask(&self.home)?;
+        let dir = self.home.job(&job.id).join("review");
+        let step = job.turn.to_string();
+        let branch = format!("small/{}", job.id);
+        let base = [(self.origin(), version.base.as_str())];
+        let begun = |role| {
+            Ok::<_, anyhow::Error>(agent::last_for(&self.home, &job.id, role, &step)?.is_some())
+        };
+
+        if !begun(Role::Intent)? {
+            self.git
+                .clone_for_agent(&dir, &branch, &version.base, &base)?;
+        }
+        let call = |role, prompt, resume, schema| Call {
+            job: &job.id,
+            role,
+            step: step.clone(),
+            dir: &dir,
+            prompt,
+            resume,
+            schema,
+            readable: vec![self.home.sources()],
+        };
+        let prompt = prompts::intent(&ask, job);
+        let intent = call(Role::Intent, prompt.clone(), None, prompts::intent_reply());
+        let (meant, session): (Value, String) = self.ask_agent(&settings, intent, &mut || ())?;
+
+        if !begun(Role::Reviewer)? {
+            self.git
+                .clone_for_agent(&dir, &branch, &version.commit, &base)?;
+        }
+        let change = prompts::review(&ask, job, version, &self.sources(job, &settings)?);
+        let whole =
+            format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{change}");
+        let review = call(
+            Role::Reviewer,
+            whole,
+            Some((session, change)),
+            prompts::review_reply(),
+        );
+        Ok(self.ask_agent(&settings, review, &mut || ())?.0)
+    }
+}
+
+fn title(reply: &WorkReply) -> String {
+    let line = [&reply.title, &reply.understood]
+        .into_iter()
+        .find_map(|text| text.lines().find(|line| !line.trim().is_empty()));
+    let line = line.unwrap_or("A change by the small core").trim();
+    if line.chars().count() <= 72 {
+        line.to_owned()
+    } else {
+        line.chars().take(71).chain(['…']).collect()
+    }
+}
+
+fn pull_text(reply: &WorkReply) -> String {
+    let part = |title: &str, text: &str| {
+        if text.trim().is_empty() {
+            String::new()
+        } else {
+            format!("**{title}** {text}\n\n")
+        }
+    };
+    [
+        part("Understood as:", &reply.understood),
+        part("How to tell it worked:", &reply.how_to_tell),
+        format!("{}\n\n", reply.summary),
+        part("Not sure about:", &reply.unsure),
+    ]
+    .concat()
+}
