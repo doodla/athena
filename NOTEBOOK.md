@@ -1,7 +1,7 @@
 # Lessons
 
-## Running `small`
-- Do not pipe `small show` into `head`. The closed pipe makes the engine panic with exit code 70, which the launcher treats as a broken engine.
+## Printing command output in the engine
+- Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
 ## Writing files in the worker's sandbox
 - The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Put long scripts in the repository's git-ignored `target/` directory with the Write tool.
