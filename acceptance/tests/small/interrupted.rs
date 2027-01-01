@@ -1,7 +1,7 @@
 //! Killing the run at any moment loses nothing, and the next run finishes. One run at a time.
 
 use acceptance::script::End;
-use acceptance::world::NOTEBOOK;
+use acceptance::world::{NOTEBOOK, wait_for};
 use acceptance::{Turn, World};
 use std::time::Duration;
 
@@ -64,13 +64,30 @@ fn assert_resumed(w: &World, role: &str) {
     );
 }
 
+/// Waits until the agent in `role` is at work and the engine has written its session down. A call that is cut off
+/// before that has no session to go on with, and is rightly started again.
+#[track_caller]
+fn wait_for_session(w: &World, role: &str) {
+    let session = w.wait_for_agent(role).session;
+    wait_for(
+        &format!("the session of the {role} to be written down"),
+        || {
+            let mut calls = w
+                .asks_from("user")
+                .into_iter()
+                .flat_map(|id| w.recorded_calls(&id));
+            calls.any(|(_, call)| call["session"] == session.as_str())
+        },
+    );
+}
+
 /// The power goes while `role` is thinking, after the worker had finished.
 #[track_caller]
 fn survives_while_the_agent_works(cut_off: Turn) {
     let w = World::new();
     let role = cut_off.role.clone();
     w.script([cut_off.end(End::Hang)]);
-    survives(&w, |w| drop(w.wait_for_agent(&role)));
+    survives(&w, |w| wait_for_session(w, &role));
     assert_resumed(&w, &role);
     assert_eq!(
         w.calls("worker").len(),
@@ -99,7 +116,7 @@ fn killed_while_the_worker_works() {
         .commit("early")
         .write("loose.txt", "loose")
         .end(End::Hang)]);
-    survives(&w, |w| drop(w.wait_for_agent("worker")));
+    survives(&w, |w| wait_for_session(w, "worker"));
     assert_resumed(&w, "worker");
     assert_eq!(
         w.file("early.txt").as_deref(),
@@ -123,7 +140,7 @@ fn killed_while_the_worker_works_and_its_session_is_gone() {
             .end(End::Hang),
         Turn::worker().end(End::LostSession),
     ]);
-    survives(&w, |w| drop(w.wait_for_agent("worker")));
+    survives(&w, |w| wait_for_session(w, "worker"));
     let calls = w.calls("worker");
     assert_eq!(calls.len(), 3, "interrupted, refused, and started again");
     assert_eq!(
@@ -191,7 +208,7 @@ fn killed_while_the_investigator_works() {
     ]);
     let id = w.ask("do the work");
     let running = w.start(&["run"]);
-    w.wait_for_agent("investigator");
+    wait_for_session(&w, "investigator");
     w.power_cut();
     running.finish();
     w.run();

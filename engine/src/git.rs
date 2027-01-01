@@ -263,7 +263,8 @@ impl Git {
         }
         let objects = in_clone(clone, ".git/objects")?.context("the clone has no objects")?;
         only_plain_files(&objects)?;
-        if objects.join("info/alternates").exists() {
+        // Claude Code's sandbox leaves this file empty, and then it names no other place.
+        if fs::metadata(objects.join("info/alternates")).is_ok_and(|meta| meta.len() > 0) {
             bail!("the clone takes objects from another repository");
         }
         let known = self.run(&["rev-parse", "--branches"])?;
@@ -445,6 +446,26 @@ mod tests {
         fs::write(clone.join(".vscode/real.json"), "{}").unwrap();
         let commit = git.snapshot(&clone, "x").unwrap();
         assert_eq!(git.changed_paths(&start, &commit).unwrap(), [".vscode/real.json", "new.txt"]);
+    }
+
+    #[test]
+    fn commits_are_taken_over_past_the_empty_files_the_sandbox_leaves_in_git() {
+        let dir = testing::temp("committed");
+        let (git, start) = testing::mirror(&dir);
+        let clone = dir.join("repo");
+        git.clone_for_agent(&clone, "small/x", &start, &[]).unwrap();
+        fs::create_dir_all(clone.join(".git/objects/info/.claude-sandbox-noreplace")).unwrap();
+        for name in ["objects/info/alternates", "config.worktree"] {
+            fs::write(clone.join(".git").join(name), "").unwrap();
+        }
+        fs::write(clone.join("new.txt"), "new").unwrap();
+        for args in [vec!["add", "new.txt"], vec!["commit", "-q", "-m", "Agent's own"]] {
+            assert!(command().arg("-C").arg(&clone).args(args).status().unwrap().success());
+        }
+        let commit = read_head(&clone).unwrap();
+        assert!(git.commit(&commit).is_err(), "only the clone has the commit so far");
+        assert_eq!(git.snapshot(&clone, "x").unwrap(), commit);
+        assert_eq!(git.commit(&commit).unwrap(), commit);
     }
 
     /// Everything that could make git run a program, planted in a clone.
