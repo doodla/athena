@@ -389,7 +389,8 @@ Athena's decision log, not here. Newest last.
 
 - Sri: "Yes, build the small core. You're the engineering manager. Use agents and review the work".
 - The operator designs it, has its own agents build it on a separate branch, has different agents review it, and checks
-  the work before calling it done. Spend on those agents stays under $50. This is a rescue of Athena by decision, so it
+  the work before calling it done. Spend on those agents stays under $50
+  (Sri, later the same night: "Go over 50$ if you need to, keep going"). This is a rescue of Athena by decision, so it
   is logged once with `athena intervene`, not job by job.
 - The existing Athena stays paused (OP-28) and its code and history stay as they are.
 - The design and its pre-mortem: https://claude.ai/artifact/6Ty1zqHhrmQVkrSyFdk4Pk. The test afterwards is the first ten
