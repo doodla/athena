@@ -42,6 +42,39 @@ impl Place<'_> {
             .fetch(self.url, self.target, &format!("refs/heads/{}", self.target))?
             .with_context(|| format!("{} has no branch {}", self.url, self.target))
     }
+
+    /// Pushes the very commit that was tested to the target branch. Without force, so it is refused when the branch
+    /// has moved. `announce` comes just before the push.
+    fn land(&self, version: &Version, announce: impl FnOnce() -> Result<()>) -> Result<Landing> {
+        let landed = || Ok(Landing::Landed(version.commit.clone()));
+        let tip = self.fetch_target()?;
+        if self.git.contains(&tip, &version.commit)? {
+            return landed();
+        }
+        if tip != version.base {
+            return Ok(Landing::Moved);
+        }
+        announce()?;
+        let push = Outgoing::Push {
+            git: self.git,
+            commit: &version.commit,
+            public: Some(&tip),
+            branch: self.target,
+            force: false,
+        };
+        let Err(error) = self.publisher.send(push) else {
+            return landed();
+        };
+        // Somebody else may have pushed in the same moment, just before this push or right on top of it.
+        let now = self.fetch_target()?;
+        if self.git.contains(&now, &version.commit)? {
+            landed()
+        } else if now != tip {
+            Ok(Landing::Moved)
+        } else {
+            Err(error)
+        }
+    }
 }
 
 pub struct Local {
@@ -70,26 +103,7 @@ impl Host for Local {
     }
 
     fn land(&self, place: &Place, version: &Version, _branch: &str) -> Result<Landing> {
-        let tip = place.fetch_target()?;
-        if place.git.contains(&tip, &version.commit)? {
-            return Ok(Landing::Landed(version.commit.clone()));
-        }
-        if tip != version.base {
-            return Ok(Landing::Moved);
-        }
-        let push = Outgoing::Push {
-            git: place.git,
-            commit: &version.commit,
-            public: Some(&tip),
-            branch: place.target,
-            force: false,
-        };
-        match place.publisher.send(push) {
-            Ok(_) => Ok(Landing::Landed(version.commit.clone())),
-            // Somebody else may have pushed in the same moment.
-            Err(_) if place.fetch_target()? != tip => Ok(Landing::Moved),
-            Err(error) => Err(error),
-        }
+        place.land(version, || Ok(()))
     }
 
     fn delete_branch(&self, place: &Place, branch: &str) -> Result<()> {
@@ -127,39 +141,23 @@ impl GitHub {
         format!("{name} ended with {end}. The end of its log:\n{log}\n")
     }
 
-    fn pulls_from(&self, branch: &str) -> Result<Vec<Value>> {
+    fn open_pull_from(&self, branch: &str) -> Result<Option<Value>> {
         let owner = self.name.split('/').next().unwrap_or_default();
-        let path = format!("repos/{}/pulls?state=all&head={owner}:{branch}&per_page=100", self.name);
-        Ok(github_read(&path)?.as_array().cloned().unwrap_or_default())
+        let path = format!("repos/{}/pulls?state=open&head={owner}:{branch}", self.name);
+        Ok(github_read(&path)?.get(0).cloned())
     }
 
-    /// The commit on the target branch, if a pull request with exactly this version was merged.
-    fn merged(&self, version: &Version, branch: &str) -> Result<Option<String>> {
-        let pulls = self.pulls_from(branch)?;
-        let this = |pull: &&Value| pull["head"]["sha"] == version.commit.as_str() && !pull["merged_at"].is_null();
-        let Some(pull) = pulls.iter().find(this) else {
-            return Ok(None);
-        };
-        let commit = pull["merge_commit_sha"].as_str().context("GitHub names no commit for a merged pull request")?;
-        Ok(Some(commit.to_owned()))
-    }
-
-    /// Opens a pull request, or brings the text of an open one up to date. Returns its number.
-    fn open_pull(&self, place: &Place, version: &Version, branch: &str) -> Result<u64> {
+    /// Opens a pull request, or brings the text of an open one up to date.
+    fn open_pull(&self, place: &Place, version: &Version, branch: &str) -> Result<()> {
         let mut body = json!({"title": version.title, "body": version.pull_text, "base": place.target});
-        let open = self.pulls_from(branch)?.into_iter().find(|pull| pull["state"] == "open");
-        let pull = match open {
-            Some(open) => {
-                let path = format!("repos/{}/pulls/{}", self.name, open["number"]);
-                place.publisher.send(Outgoing::GitHub { method: "PATCH", path: &path, body })?
-            }
+        let (method, path) = match self.open_pull_from(branch)? {
+            Some(open) => ("PATCH", format!("repos/{}/pulls/{}", self.name, open["number"])),
             None => {
                 body["head"] = json!(branch);
-                let path = format!("repos/{}/pulls", self.name);
-                place.publisher.send(Outgoing::GitHub { method: "POST", path: &path, body })?
+                ("POST", format!("repos/{}/pulls", self.name))
             }
         };
-        pull["number"].as_u64().context("GitHub gave the pull request no number")
+        place.publisher.send(Outgoing::GitHub { method, path: &path, body }).map(drop)
     }
 }
 
@@ -194,53 +192,26 @@ impl Host for GitHub {
         }
     }
 
+    /// The pull request is for the record. GitHub marks it as merged once its commit is on the target branch.
     fn land(&self, place: &Place, version: &Version, branch: &str) -> Result<Landing> {
-        // Asked first: a merge that the last run did not get to write down has moved the target branch too.
-        let merged = self.merged(version, branch)?;
-        let tip = place.fetch_target()?;
-        if let Some(commit) = merged {
-            return Ok(Landing::Landed(commit));
-        }
-        if tip != version.base {
-            return Ok(Landing::Moved);
-        }
-        // Already there after a test, and then this changes nothing. An undo may come here without one.
-        push(place, version, branch)?;
-        let number = self.open_pull(place, version, branch)?;
-        let path = format!("repos/{}/pulls/{number}/merge", self.name);
-        let (title, message) = (&version.title, &version.message);
-        let order =
-            json!({"merge_method": "squash", "sha": version.commit, "commit_title": title, "commit_message": message});
-        // GitHub needs a moment after a pull request appears before it lets it be merged.
-        for wait in [3, 10, 30, 0] {
-            let error = match place.publisher.send(Outgoing::GitHub { method: "PUT", path: &path, body: order.clone() })
-            {
-                Ok(answer) => {
-                    let commit = answer["sha"].as_str().context("GitHub names no commit for the merge")?;
-                    place.fetch_target()?;
-                    return Ok(Landing::Landed(commit.to_owned()));
-                }
-                Err(error) => error,
-            };
-            if let Some(commit) = self.merged(version, branch)? {
-                place.fetch_target()?;
-                return Ok(Landing::Landed(commit));
-            }
-            if place.fetch_target()? != tip {
-                return Ok(Landing::Moved);
-            }
-            if wait == 0 {
-                return Err(error.context(format!("GitHub would not merge pull request {number}")));
-            }
-            std::thread::sleep(Duration::from_secs(wait));
-        }
-        unreachable!("the last wait is 0")
+        place.land(version, || {
+            // Already there after a test, and then this changes nothing. An undo may come here without one.
+            push(place, version, branch)?;
+            self.open_pull(place, version, branch)
+        })
     }
 
     /// Through the API, because a push that deletes may be refused where the API is not.
     fn delete_branch(&self, place: &Place, branch: &str) -> Result<()> {
         if remote_commit(place.url, branch)?.is_none() {
             return Ok(());
+        }
+        // GitHub needs a few seconds to mark a pull request as merged. Without its branch it would count as closed.
+        for pause in [1, 2, 4, 8, 15] {
+            if self.open_pull_from(branch)?.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(pause));
         }
         let path = format!("repos/{}/git/refs/heads/{branch}", self.name);
         place.publisher.send(Outgoing::GitHub { method: "DELETE", path: &path, body: Value::Null }).map(drop)
