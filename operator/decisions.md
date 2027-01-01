@@ -385,6 +385,8 @@ Athena's decision log, not here. Newest last.
 
 ## OP-29. Build the small core by hand (2027-01-01)
 
+- Where: branch `small-core` (its own fresh history), checked out at /home/user/small; the design is its DESIGN.md.
+
 - Sri: "Yes, build the small core. You're the engineering manager. Use agents and review the work".
 - The operator designs it, has its own agents build it on a separate branch, has different agents review it, and checks
   the work before calling it done. Spend on those agents stays under $50. This is a rescue of Athena by decision, so it
