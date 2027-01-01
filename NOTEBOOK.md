@@ -3,6 +3,9 @@
 ## Running `small`
 - Do not pipe `small show` into `head`. The closed pipe makes the engine panic with exit code 70, which the launcher treats as a broken engine.
 
+## Writing files in the worker's sandbox
+- The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Put long scripts in the repository's git-ignored `target/` directory with the Write tool.
+
 ## Running tests in the worker's sandbox
 Skip the tests listed here as failing or hanging, and leave them to GitHub.
 
