@@ -15,6 +15,7 @@
 
 ## Writing files in the worker's sandbox
 - The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Put long scripts in the repository's git-ignored `target/` directory with the Write tool.
+- `/tmp` is private to each command, so a file left there is gone for the next one.
 
 ## Leftover git lock files
 - An agent in the sandbox cannot see whether other processes still run, so it will not delete a leftover git lock file unless it is told that nothing is running.
@@ -49,5 +50,6 @@
 
 ## Running real Claude Code in the worker's sandbox
 Both ways below cost nothing.
-- **Interactive, with firstmate's hooks:** run it against a local scripted model (see `lab/`). Unix sockets are blocked, so tmux cannot run. Running more than about six scenes at once gives false results on this machine.
+- **Interactive, with firstmate's hooks:** run it against a local scripted model (see `lab/`). tmux works in the sandbox through the lab's wrapper (`lab/src/loopback.rs`). Running more than about six scenes at once gives false results on this machine.
+- **Long lab runs:** first copy `lab` and `libloopback.so` out of `target/debug` (not to `/tmp`), because a rebuild during the run breaks it.
 - **In an outage:** set `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`.
