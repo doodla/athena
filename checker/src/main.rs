@@ -1,0 +1,102 @@
+//! Checks studies by the rules in [`rules`] and writes each study's `validation.json`.
+//!
+//! `checker <source tree> <study> ...`, where the tree is the studied system at the commit that `pin.json` names.
+
+mod rules;
+mod study;
+
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+
+use study::Study;
+
+#[derive(Serialize)]
+struct Validation {
+    schema: &'static str,
+    study_id: String,
+    results: Vec<Outcome>,
+}
+
+#[derive(Serialize)]
+struct Outcome {
+    rule: &'static str,
+    pass: bool,
+    offending: Vec<String>,
+    waived: Vec<String>,
+}
+
+fn main() -> Result<ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [tree, studies @ ..] = args.as_slice() else { bail!("usage: checker <source tree> <study> ...") };
+    if studies.is_empty() || !Path::new(tree).is_dir() {
+        bail!("usage: checker <source tree> <study> ... (the tree must be a directory)");
+    }
+    let mut all_pass = true;
+    for dir in studies {
+        let validation = validate(&Study::load(Path::new(dir), Path::new(tree))?);
+        fs::write(Path::new(dir).join("validation.json"), text(&validation)?)?;
+        let failed: Vec<_> = validation.results.iter().filter(|r| !r.pass).collect();
+        eprintln!("{dir}: {} of {} rules pass", validation.results.len() - failed.len(), validation.results.len());
+        for result in &failed {
+            for offence in &result.offending {
+                eprintln!("  {}: {offence}", result.rule);
+            }
+        }
+        all_pass &= failed.is_empty();
+    }
+    Ok(if all_pass { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn validate(study: &Study) -> Validation {
+    let results = rules::ALL.iter().map(|&(rule, find)| {
+        let (waived, offending): (Vec<_>, Vec<_>) = find(study).into_iter().partition(|(id, _)| study.waives(rule, id));
+        let say = |offences: Vec<(String, String)>| offences.into_iter().map(|(id, why)| format!("{id}: {why}"));
+        Outcome { rule, pass: offending.is_empty(), offending: say(offending).collect(), waived: say(waived).collect() }
+    });
+    Validation { schema: "study.validation/1", study_id: study.id().to_owned(), results: results.collect() }
+}
+
+fn text(validation: &Validation) -> Result<String> {
+    Ok(serde_json::to_string_pretty(validation)? + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// The rules that open the studied source. A machine without it, such as GitHub's, cannot repeat them.
+    const NEED_SOURCE: [&str; 4] = ["bad-citation", "quote-mismatch", "stated-without-source", "unsupported-number"];
+
+    /// Set STUDY_SOURCE to the source tree to repeat every rule.
+    #[test]
+    fn the_committed_validations_are_what_the_checker_writes() {
+        let source = std::env::var("STUDY_SOURCE").ok();
+        let studies = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studies");
+        let mut seen = 0;
+        for entry in fs::read_dir(studies).unwrap() {
+            let dir = entry.unwrap().path();
+            if !dir.is_dir() || dir.file_name().unwrap().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            seen += 1;
+            let study = Study::load(&dir, Path::new(source.as_deref().unwrap_or("/no source here"))).unwrap();
+            let now: Value = serde_json::from_str(&text(&validate(&study)).unwrap()).unwrap();
+            let kept: Value = serde_json::from_slice(&fs::read(dir.join("validation.json")).unwrap()).unwrap();
+            let results = |v: &Value| v["results"].as_array().unwrap().clone();
+            assert_eq!(results(&now).len(), results(&kept).len(), "{}", dir.display());
+            for (now, kept) in results(&now).iter().zip(&results(&kept)) {
+                assert_eq!(now["rule"], kept["rule"], "{}", dir.display());
+                if source.is_some() || !NEED_SOURCE.contains(&now["rule"].as_str().unwrap()) {
+                    assert_eq!(now, kept, "{}", dir.display());
+                }
+                assert_eq!(kept["pass"], true, "{}: {kept}", dir.display());
+            }
+        }
+        assert!(seen > 0);
+    }
+}

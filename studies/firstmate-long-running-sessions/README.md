@@ -35,7 +35,7 @@ On 1 January 2027 firstmate ran in throwaway homes, with real Claude Code sessio
 
 **Six things were not as the source had suggested:**
 
-- **The report does not arrive whole.** Claude Code sent the agent the first 2 KB of about 13 KB, and the name of a file with the rest. Waiting events were in that part and live tasks were not [[c15]](#c15). An instruction tells the agent to read the file ([AGENTS.md:76](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L76-L76)).
+- **The report does not arrive whole.** Claude Code sent the agent the first 2 KB of about 13.5 KB, and the name of a file with the rest. Waiting events were in that part and live tasks were not [[c15]](#c15). An instruction tells the agent to read the file ([AGENTS.md:76](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/AGENTS.md?plain=1#L76-L76)).
 - **A hard kill leaves the watcher running**, with no session to wake. It queues the next event and then ends [[c36]](#c36).
 - **A watcher that cannot start wakes the agent again and again.** The warning that should come after three failures had not come after more than ten [[c39]](#c39).
 - **A changed AGENTS.md does reach a running agent.** Claude Code itself sends the changed lines with the next message [[c79]](#c79).
@@ -50,7 +50,7 @@ Each kind of record has its own directory, and git ignores them all, so an updat
 
 A worker's status file is a list of events and not its current state. A worker that quietly resumes writes nothing, so the last line can be out of date. A separate script works out the real state by fixed rules, without an AI [[c4]](#c4).
 
-One session owns a home at a time. Its process id is written in a lock file [[c6]](#c6). A second session is refused while that process lives, and takes over if it is dead [[c7]](#c7). A refused session still gets the start-up report, and every step that changes something is skipped [[c8]](#c8). From then on only an instruction tells the agent to change nothing [[c9]](#c9). Each secondmate has its own home and its own lock [[c5]](#c5).
+One session owns a home at a time. Its process id is written in a lock file [[c6]](#c6). A second session is refused while that process lives, and takes over if it is dead [[c7]](#c7). The general lock, which the watcher uses, follows the same idea [[c10]](#c10). A refused session still gets the start-up report, and every step that changes something is skipped [[c8]](#c8). From then on only an instruction tells the agent to change nothing [[c9]](#c9). Each secondmate has its own home and its own lock [[c5]](#c5).
 
 ## Starting and resuming
 
@@ -431,7 +431,7 @@ Every claim was read in the source. Where a run also bears on a claim, the entry
 - [bin/fm-session-start.sh:357](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L357-L357) `exit 0`
 - [stuck-watcher-3](runs/2027-01-01.json), 16:19 UTC: With the limit set to one second, the report ended in a banner that named every missing part, and the command still gave 0.
 
-<a id="c15"></a>**c15** (code or document; read, and a run differed). Live tasks are printed before the memory files, because the AI tool cuts an oversized report from the end. The authors record a report of 578 lines that arrived cut at line 435. In the runs, with Claude Code 2.1.358, the cut came much earlier. The agent was sent the first 2 KB of a report of about 13 KB, which ended before the live tasks, and the name of a file with the rest.
+<a id="c15"></a>**c15** (code or document; read, and a run differed). Live tasks are printed before the memory files, because the AI tool cuts an oversized report from the end. The authors record a report of 578 lines that arrived cut at line 435. In the runs, with Claude Code 2.1.358, the cut came much earlier. The agent was sent the first 2 KB of a report of about 13.5 KB, which ended before the live tasks, and the name of a file with the rest.
 
 - [bin/fm-session-start.sh:96-106](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L96-L106) `1-435 of 578, cutting off eight lines before the live-task inventory.`
 - [bin/fm-session-start.sh:96-106](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-session-start.sh?plain=1#L96-L106) `recovery depends on. So fleet state goes first and the memory files absorb the`

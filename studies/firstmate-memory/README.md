@@ -841,7 +841,7 @@ Every claim was read in the source. *Seen* means that a run also showed it. *Par
 
 <a id="c83"></a>**c83** (code or document). On the supervision host, the copy of the dialogue is a file. Only main agents on Claude and Cursor write it, and only a wake while the captain is present carries it. Past 300 entries it is cut to the newest 200, and such a wake carries at most 16,000 characters of it.
 
-- [bin/fm-host-mirror.sh:42](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-host-mirror.sh?plain=1#L42-L42) `mirror caps); when the file exceeds 300 entries it is trimmed to its newest`
+- [bin/fm-host-mirror.sh:42-43](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-host-mirror.sh?plain=1#L42-L43) `mirror caps); when the file exceeds 300 entries it is trimmed to its newest`
 - [bin/fm-host-mirror.sh:14](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-host-mirror.sh?plain=1#L14-L14) `# omp have no writer`
 - [bin/fm-host-mirror.sh:62](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-host-mirror.sh?plain=1#L62-L62) `# 16000 characters, newest kept`
 
