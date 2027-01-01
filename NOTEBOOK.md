@@ -3,6 +3,9 @@
 ## Starting on a leftover request
 - A leftover request can already have been done by the job that wrote it down. Look at the latest commits on `small-core` before starting.
 
+## A second broken engine version soon after the first
+- A job already begun on a broken engine version can still land and install a version with the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and run `git blame` on that line.
+
 ## Printing command output in the engine
 - Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
