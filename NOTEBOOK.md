@@ -6,6 +6,9 @@
 ## A second broken engine version soon after the first
 - A job already begun on a broken engine version can still land and install a version with the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and run `git blame` on that line.
 
+## Checking claims before handing in
+- A quote that matches its cited line does not make the claim true. Readers who opened the code around each quote found missing conditions in about three claims out of ten, so wait for that read before handing in.
+
 ## Printing command output in the engine
 - Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
