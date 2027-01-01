@@ -6,6 +6,10 @@
 ## Writing files in the worker's sandbox
 - The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Put long scripts in the repository's git-ignored `target/` directory with the Write tool.
 
+## Checks on files in `.git`
+- When Claude Code's sandbox starts, it puts empty files inside a clone's `.git` (seen with 2.1.358: `objects/info/alternates` and `config.worktree`). A command in the sandbox cannot remove `objects/info/alternates`.
+- The scripted agents in the tests do not create these files, so a check on files in `.git` needs a test that has them, empty.
+
 ## Running tests in the worker's sandbox
 Skip the tests listed here as failing or hanging, and leave them to GitHub.
 
