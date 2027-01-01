@@ -208,6 +208,7 @@ pub struct Version {
     pub base: String,
     /// The commit that lands: its first line, and the rest.
     pub title: String,
+    /// Read only by earlier versions of the engine, which may have to take over and cannot read a job without it.
     pub message: String,
     pub pull_text: String,
     /// False when the result is exactly what is on the target branch already.
