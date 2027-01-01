@@ -10,6 +10,9 @@
 - When Claude Code's sandbox starts, it puts empty files inside a clone's `.git` (seen with 2.1.358: `objects/info/alternates` and `config.worktree`). A command in the sandbox cannot remove `objects/info/alternates`.
 - The scripted agents in the tests do not create these files, so a check on files in `.git` needs a test that has them, empty.
 
+## Tests that kill a run
+- The scripted agent's own record (`wait_for_agent`) can appear before the engine has written the session to `calls/NN-<role>.json`. A test that kills the run and expects the session to be resumed must wait for the engine's record.
+
 ## Running tests in the worker's sandbox
 Skip the tests listed here as failing or hanging, and leave them to GitHub.
 
