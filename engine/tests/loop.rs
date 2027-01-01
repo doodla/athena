@@ -567,8 +567,9 @@ fn an_undo_that_does_not_fit_any_more_goes_to_the_worker() {
     assert_eq!(world.state(&id), "undone");
 }
 
-/// Stands in for `gh` and GitHub: checks fail while `bad.txt` is in the commit. A pull request is a file named after its
-/// branch, and counts as merged from the second look after its commit has arrived on the target branch.
+/// Stands in for `gh` and GitHub: the first look at a commit finds no check yet, and checks fail while `bad.txt` is in the
+/// commit. A pull request is a file named after its branch, and counts as merged from the second look after its commit has
+/// arrived on the target branch.
 const GH: &str = r#"#!/bin/sh
 cd "$(dirname "$0")"; g="git --git-dir=../remote.git"; method=$3; path=$4
 [ "$5" = --input ] && cat > body
@@ -576,6 +577,7 @@ echo "$method $path" >> log
 case "$method $path" in
 "GET "*check-runs*)
   sha=${path#*commits/}; sha=${sha%%/*}; end=success
+  [ -e "looked-$sha" ] || { touch "looked-$sha"; echo '{"total_count":0,"check_runs":[]}'; exit; }
   $g cat-file -e "$sha:bad.txt" 2>/dev/null && end=failure
   $g cat-file -e "$sha:untested.txt" 2>/dev/null && end=skipped
   echo "{\"check_runs\":[{\"id\":5,\"name\":\"check\",\"status\":\"completed\",\"conclusion\":\"$end\"}]}" ;;
