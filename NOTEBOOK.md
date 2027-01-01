@@ -1,0 +1,38 @@
+# Lessons
+
+## Starting on a leftover request
+- A leftover request can already have been done by the job that wrote it down. Look at the latest commits on `small-core` before starting.
+
+## A second broken engine version soon after the first
+- A job already begun on a broken engine version can still land and install a version with the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and run `git blame` on that line.
+
+## Printing command output in the engine
+- Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
+
+## Writing files in the worker's sandbox
+- The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Put long scripts in the repository's git-ignored `target/` directory with the Write tool.
+
+## Checks on files in `.git`
+- When Claude Code's sandbox starts, it puts empty files inside a clone's `.git` (seen with 2.1.358: `objects/info/alternates` and `config.worktree`). A command in the sandbox cannot remove `objects/info/alternates`.
+- The scripted agents in the tests do not create these files, so a check on files in `.git` needs a test that has them, empty.
+
+## GitHub check runs
+- GitHub lists no check runs for the first seconds after a push, so an empty list is the normal first answer.
+- The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit and a completed one after that. It never shows a queued or running check, so passing `on_github_*` tests say nothing about those.
+
+## Tests of the engine's own version
+- The engine knows its version only from the directory it was started from. To test how it treats its own version, copy the built `small-engine` into `versions/<name>/` in the test's home.
+
+## Tests that kill a run
+- The scripted agent's own record (`wait_for_agent`) can appear before the engine has written the session to `calls/NN-<role>.json`. A test that kills the run and expects the session to be resumed must wait for the engine's record.
+
+## File locks in unit tests
+- A lock can stay held for a moment after it is dropped: a process another test is starting holds copies of all open files until it runs its program. A test that expects a lock to be free must retry for a while.
+
+## Running tests in the worker's sandbox
+- No test needs to be skipped. `cargo test --workspace --locked` takes about a minute and a half once built.
+- `/proc` shows process numbers of an outer namespace, so tests must not pass numbers from `/proc` or `ps` to `kill`. Use `World::processes`, or the engine's id in the `lock` file.
+- Tests that need gitleaks skip themselves in the sandbox and are really run only on GitHub.
+
+## Observing real Claude Code in an outage
+- Run it with `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`. This works in the worker's sandbox and costs nothing.
