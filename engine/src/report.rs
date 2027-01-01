@@ -164,7 +164,7 @@ pub fn report(home: &Home, first: Option<usize>, as_json: bool) -> Result<()> {
             "cost_usd": cost(home, &job.id)?, "minutes": job.minutes(), "rounds": job.round, "attempts": job.attempt}));
     }
     let mut repairs = Vec::new();
-    for (ask, job) in jobs.iter().filter(|(ask, job)| ask.from == From::Repair && job.broken_version.is_none()) {
+    for (ask, job) in jobs.iter().filter(|(ask, _)| ask.from == From::Repair) {
         // It held if it is still in, and what it was made for has not failed since.
         let origin = jobs.iter().find(|(_, other)| ask.origin.as_ref() == Some(&other.id)).map(|(_, other)| other);
         let failed_since = origin

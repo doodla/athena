@@ -65,11 +65,11 @@ impl Engine {
             // Finishing off what has already landed does not count as working on a job.
             let counts = !job.state.is_over();
             self.advance(&mut job)?;
-            if self.new_engine.load(Ordering::Relaxed) {
-                return Ok(Ran::NewEngine);
-            }
             if once && counts {
                 return Ok(Ran::OneJob);
+            }
+            if self.new_engine.load(Ordering::Relaxed) {
+                return Ok(Ran::NewEngine);
             }
         }
         Ok(Ran::QueueEmpty)
@@ -578,7 +578,7 @@ impl Engine {
         if !begun(Role::Reviewer)? {
             self.git.clone_for_agent(&dir, "change", &change, &other)?;
         }
-        let task = prompts::review(&ask, job, version.changes_something, &self.sources(job, &settings)?);
+        let task = prompts::review(&ask, job, version, &self.sources(job, &settings)?);
         let whole = format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{task}");
         let review = call(Role::Reviewer, whole, Some((session, task)), prompts::review_reply());
         Ok(self.ask_agent(&settings, review, &mut || ())?.0)

@@ -67,12 +67,10 @@ fn with_nothing_to_go_back_to_it_says_so() {
 }
 
 #[test]
-fn a_new_engine_takes_over_a_run_but_not_a_command_that_is_done() {
+fn a_new_engine_takes_over_with_the_same_arguments() {
     // The old version installs the new one and says so.
     let install = "ln -sfn new \"$SMALL_HOME/versions/current\"; exit 75";
-    for (args, printed) in [(&["run"][..], "new\n"), (&["run", "--once"], ""), (&["undo", "x"], "")] {
-        let home = home("takes-over", &[("old", install), ("new", "echo new")], "old", None);
-        let output = small(&home, args);
-        assert_eq!((output.status.code(), String::from_utf8(output.stdout).unwrap().as_str()), (Some(0), printed));
-    }
+    let home = home("takes-over", &[("old", install), ("new", "echo new $1")], "old", None);
+    let output = small(&home, &["run"]);
+    assert_eq!((output.status.code(), output.stdout.as_slice()), (Some(0), &b"new run\n"[..]));
 }

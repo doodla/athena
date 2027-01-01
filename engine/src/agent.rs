@@ -239,12 +239,7 @@ fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call, tick: &mut 
         command.args(["--resume", session]);
     }
     only_harmless_environment(&mut command);
-    command.env("SMALL_ROLE", call.role.name()).env("CARGO_HOME", cargo_home(call.dir));
-    // All three: without `CLAUDE_TMPDIR` the sandbox lets commands read and write /tmp/claude-<user>, where every
-    // other session of Claude Code on this machine keeps its files.
-    for name in ["CLAUDE_TMPDIR", "CLAUDE_CODE_TMPDIR", "TMPDIR"] {
-        command.env(name, temporary(call.dir));
-    }
+    command.env("SMALL_ROLE", call.role.name());
     command.current_dir(call.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // In a group of its own, so that it can be stopped with everything it started.
     command.process_group(0);
@@ -470,6 +465,9 @@ fn sandbox(home: &Home, settings: &Settings, call: &Call) -> Result<Value> {
             },
         },
         "permissions": {"allow": allow_tools},
+        // Without `CLAUDE_TMPDIR` the sandbox lets commands read and write /tmp/claude-<user>, where every other
+        // session of Claude Code on this machine keeps its files.
+        "env": {"CLAUDE_TMPDIR": temporary, "CLAUDE_CODE_TMPDIR": temporary, "TMPDIR": temporary, "CARGO_HOME": cargo},
         // The engine writes the commits that are published.
         "attribution": {"commit": "", "pr": ""},
     }))

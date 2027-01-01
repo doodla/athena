@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 const FINE: u8 = 0;
 const NEW_ENGINE: u8 = 75;
@@ -178,5 +177,5 @@ fn undo(home: Home, id: &str) -> Result<u8> {
         "{id} is undone{}",
         job.undo_commit.as_ref().map_or(String::new(), |commit| format!(" by commit {commit}"))
     );
-    Ok(if engine.new_engine.load(Ordering::Relaxed) { NEW_ENGINE } else { FINE })
+    Ok(FINE)
 }

@@ -116,7 +116,7 @@ impl Engine {
             match finding.answer {
                 Answer::Wait | Answer::Retry => (),
                 // A repair of a repair of a repair would never end, so a repair takes this as advice for itself.
-                Answer::Remove | Answer::Fix if is_repair && job.broken_version.is_none() => {
+                Answer::Remove | Answer::Fix if is_repair => {
                     job.guidance += &format!("\n\n{}", finding.request);
                 }
                 Answer::Remove | Answer::Fix => {
@@ -209,7 +209,7 @@ impl Engine {
             return Ok(());
         }
         let words = format!("Version {version} of the engine does not work. Find out why.");
-        let mut ask = Ask::new(&words, From::Repair, "");
+        let mut ask = Ask::new(&words, From::Engine, "");
         ask.repairs = Some(name.to_owned());
         let failure = job::Failure { stage: "engine".into(), what: what.to_owned(), at: ask.at };
         let start = self.git.commit(version).ok();

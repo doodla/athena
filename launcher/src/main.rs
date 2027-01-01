@@ -47,11 +47,8 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         let end = start(&current, args);
         let Some(why) = broken(&end) else {
             let end = end?;
-            // The command itself is done. Only a run that had more to do goes on, with the new engine.
-            let goes_on = args.first().is_some_and(|arg| arg == "run") && !args.iter().any(|arg| arg == "--once");
             match end.code {
-                Some(NEW_ENGINE) if goes_on => continue,
-                Some(NEW_ENGINE) => return Ok(0),
+                Some(NEW_ENGINE) => continue,
                 Some(code) => return Ok(code as u8),
                 None => return Ok(128 + end.signal as u8),
             }

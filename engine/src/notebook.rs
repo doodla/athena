@@ -4,7 +4,7 @@
 use crate::agent::{self, Call, Role};
 use crate::engine::Engine;
 use crate::git::{Git, command, remote_commit};
-use crate::home::{append_line, read_lines};
+use crate::home::{append_line, read_lines, remove_dir};
 use crate::job::{self, Ask, Job, Stage};
 use crate::publish::Outgoing;
 use crate::{Bug, Stop, prompts};
@@ -100,6 +100,7 @@ impl Engine {
             };
             let (reply, _): (Value, String) = self.ask_agent(&settings, call, &mut || ())?;
             let text = reply["notebook"].as_str().context("the reply holds no notebook")?.trim().to_owned();
+            let text = self.publisher.withhold(&text)?;
             let count = text.split_whitespace().count();
             if count == 0 {
                 bail!("the new notebook would be empty");
@@ -121,6 +122,10 @@ impl Engine {
         let notebook = Git { dir: dir.join(".git") };
         let remote = format!("refs/remotes/origin/{branch}");
         for _ in 0..3 {
+            if remote_commit(url, branch)?.is_none() {
+                // What lies there is a first try that was not pushed.
+                remove_dir(&dir)?;
+            }
             if !notebook.dir.join("HEAD").exists() {
                 let output = command().args(["init", "-q", "-b", branch]).arg(&dir).output()?;
                 anyhow::ensure!(output.status.success(), "cannot make {}", dir.display());
@@ -134,10 +139,8 @@ impl Engine {
             let tip = notebook.fetch(url, branch, &remote)?;
             if let Some(tip) = &tip {
                 run(&["reset", "-q", "--hard", tip])?;
-            } else if notebook.commit("HEAD").is_ok() {
-                // A first commit that never reached the remote; make it again.
-                run(&["update-ref", "-d", "HEAD"])?;
             }
+            run(&["clean", "-q", "-d", "-x", "--force"])?;
             change(&dir)?;
             run(&["add", "--all"])?;
             if run(&["status", "--porcelain"])?.is_empty() {

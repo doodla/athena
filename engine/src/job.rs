@@ -14,6 +14,9 @@ pub enum From {
     User,
     Repair,
     FollowUp,
+    /// A version of the engine broke. Nobody asked for anything; the job is there to be looked into.
+    #[value(skip)]
+    Engine,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

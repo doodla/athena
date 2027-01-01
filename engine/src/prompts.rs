@@ -1,7 +1,7 @@
 //! What each agent is told, as facts about the job at hand, and the form of its reply. How to behave is in `prompts/`.
 
 use crate::agent::object;
-use crate::job::{Ask, Job, Review, Tests};
+use crate::job::{Ask, Job, Review, Tests, Version};
 use serde_json::{Value, json};
 
 fn section(title: &str, text: &str) -> String {
@@ -17,6 +17,7 @@ fn request(ask: &Ask, job: &Job) -> String {
     let who = match ask.from {
         crate::job::From::User => "The request, in the user's words",
         crate::job::From::Repair => "The request, from the system's own investigator",
+        crate::job::From::Engine => "The failure, as the system saw it",
         crate::job::From::FollowUp => "The request, left over from an earlier job",
     };
     let asked: String = job
@@ -122,14 +123,17 @@ pub fn intent_reply() -> Value {
     }))
 }
 
-pub fn review(ask: &Ask, job: &Job, changes_something: bool, sources: &[String]) -> String {
-    let change = if changes_something {
-        "Your working directory now has the change applied, on branch change. Compare it with branch base."
+pub fn review(ask: &Ask, job: &Job, version: &Version, sources: &[String]) -> String {
+    let base = &version.base;
+    let change = if version.changes_something {
+        format!(
+            "Your working directory now has the change applied, on branch change. Compare it with branch base, which is the target branch at commit {base}, without its history."
+        )
     } else {
-        "The worker changed nothing and says the work is done. Pass this only if nothing needed to change."
+        "The worker changed nothing and says the work is done. Pass this only if nothing needed to change.".into()
     };
     [
-        section("The change", change),
+        section("The change", &change),
         section("The case that failed, which this should repair", ask.failing_case.as_deref().unwrap_or_default()),
         section("What earlier reviews of this job found", &job.earlier_findings.join("\n\n")),
         section("Sources you may read", &list(sources)),
