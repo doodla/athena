@@ -382,3 +382,14 @@ Athena's decision log, not here. Newest last.
 - Sri, 2026-12-25 about 1:30am Pacific: "Pause Athena." The queue was asked to stop after its current job
   (`athena drain-stop`). Do not start or restart the queue, and start no job by hand, until Sri says to resume.
   A container restart does not lift this. Lease renewals and status updates go on.
+
+## OP-29. Build the small core by hand (2027-01-01)
+
+- Sri: "Yes, build the small core. You're the engineering manager. Use agents and review the work".
+- The operator designs it, has its own agents build it on a separate branch, has different agents review it, and checks
+  the work before calling it done. Spend on those agents stays under $50. This is a rescue of Athena by decision, so it
+  is logged once with `athena intervene`, not job by job.
+- The existing Athena stays paused (OP-28) and its code and history stay as they are.
+- The design and its pre-mortem: https://claude.ai/artifact/6Ty1zqHhrmQVkrSyFdk4Pk. The test afterwards is the first ten
+  real requests: at least six finish without the operator, each finished one costs about $6 or less, and at least one
+  failure is repaired and stays fixed.
