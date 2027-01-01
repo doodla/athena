@@ -18,8 +18,6 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const SILENCE: Duration = Duration::from_secs(60 * 60);
-/// How often the caller of a long call gets to do something, such as saving the work so far.
-const TICK: Duration = Duration::from_secs(5 * 60);
 const INTERRUPTED: &str = "You were interrupted. Carry on.";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -164,7 +162,7 @@ pub fn spent_today(home: &Home, owner: &Owner) -> Result<(f64, usize)> {
 
 /// Gets the agent's reply for one step of a job. A reply that was already given is not asked for again, and a call
 /// that was cut off is taken up where it stopped.
-pub fn call(home: &Home, owner: &Owner, settings: &Settings, mut call: Call, tick: &mut dyn FnMut()) -> Result<Reply> {
+pub fn call(home: &Home, owner: &Owner, settings: &Settings, mut call: Call) -> Result<Reply> {
     if let Some(record) = last_for(home, call.job, call.role, &call.step)? {
         match (record.result, record.error, record.session) {
             (Some(value), _, Some(session)) => return Ok(Reply { value, session }),
@@ -175,7 +173,7 @@ pub fn call(home: &Home, owner: &Owner, settings: &Settings, mut call: Call, tic
     }
     let mut silences = 0;
     loop {
-        match run(home, owner, settings, &call, tick)? {
+        match run(home, owner, settings, &call)? {
             End::Replied(reply) => return Ok(reply),
             End::NoSuchSession => call.resume = None,
             End::Silent(Some(session)) if silences == 0 => {
@@ -201,7 +199,7 @@ fn nothing_left(owner: &Owner) -> anyhow::Error {
     .into()
 }
 
-fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call, tick: &mut dyn FnMut()) -> Result<End> {
+fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call) -> Result<End> {
     let left = owner.daily_usd - spent_today(home, owner)?.0;
     if left < 0.01 {
         return Err(nothing_left(owner));
@@ -254,7 +252,7 @@ fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call, tick: &mut 
 
     let prompt = call.resume.as_ref().map_or(&call.prompt, |(_, prompt)| prompt);
     let transcript = calls.join(format!("{name}.jsonl"));
-    let heard = listen(&mut child, prompt, &transcript, SILENCE, tick, |session| {
+    let heard = listen(&mut child, prompt, &transcript, SILENCE, |session| {
         record.session = Some(session.to_owned());
         write_json(&path, &record)
     })?;
@@ -328,7 +326,6 @@ fn listen(
     prompt: &str,
     transcript: &Path,
     silence: Duration,
-    tick: &mut dyn FnMut(),
     mut session_known: impl FnMut(&str) -> Result<()>,
 ) -> Result<Heard> {
     let mut stdin = child.stdin.take().expect("piped");
@@ -353,7 +350,7 @@ fn listen(
 
     let mut file = fs::File::create(transcript).with_context(|| format!("cannot write {}", transcript.display()))?;
     let (mut result, mut session, mut agent_spoke, mut silent) = (None, None, false, false);
-    let (mut last_line, mut last_tick) = (Instant::now(), Instant::now());
+    let mut last_line = Instant::now();
     loop {
         match receiver.recv_timeout(silence.min(Duration::from_secs(5))) {
             Ok(line) => {
@@ -384,10 +381,6 @@ fn listen(
             Err(RecvTimeoutError::Timeout) if child.try_wait()?.is_some() => break,
             Err(RecvTimeoutError::Timeout) => (),
             Err(RecvTimeoutError::Disconnected) => break,
-        }
-        if last_tick.elapsed() > TICK {
-            tick();
-            last_tick = Instant::now();
         }
     }
     let status = child.wait()?;
@@ -500,7 +493,7 @@ mod tests {
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("sh runs");
         let begun = Instant::now();
         let silence = Duration::from_millis(300);
-        let heard = listen(&mut child, "prompt", &dir.join("x.jsonl"), silence, &mut || (), |_| Ok(())).unwrap();
+        let heard = listen(&mut child, "prompt", &dir.join("x.jsonl"), silence, |_| Ok(())).unwrap();
         assert!(heard.silent && heard.result.is_none() && heard.session.as_deref() == Some("abc"));
         assert!(begun.elapsed() < Duration::from_secs(60));
         assert_eq!(fs::read_to_string(dir.join("x.jsonl")).unwrap(), "{\"session_id\": \"abc\"}\n");

@@ -91,7 +91,7 @@ impl Engine {
             schema: prompts::notebook_reply(),
             readable: Vec::new(),
         };
-        let (reply, _): (Value, String) = self.ask_agent(&settings, call, &mut || ())?;
+        let (reply, _): (Value, String) = self.ask_agent(&settings, call)?;
         let text = reply["notebook"].as_str().context("the reply holds no notebook")?.trim();
         let text = self.publisher.withhold(text)?;
         if text.is_empty() {

@@ -202,13 +202,10 @@ fn only_the_branches_the_design_names_are_ever_pushed() {
         let known = [
             "refs/heads/small-core".into(),
             format!("refs/heads/{NOTEBOOK}"),
-        ];
-        let working = [
             format!("refs/heads/small/{id}"),
-            format!("refs/heads/wip/{id}"),
         ];
         assert!(
-            known.iter().chain(&working).any(|k| k == name),
+            known.iter().any(|k| k == name),
             "an unexpected branch was pushed: {name}"
         );
     }

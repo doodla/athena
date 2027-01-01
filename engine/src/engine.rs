@@ -10,7 +10,7 @@ use crate::home::{Home, remove_dir};
 use crate::host::{GitHub, Host, Landing, Local, Place};
 use crate::job::{self, Ask, Failure, From, Job, Stage, State, Version, WorkReply, WorkStatus, event};
 use crate::outage::Outage;
-use crate::publish::{Leak, Outgoing, Publisher, added_by, lines};
+use crate::publish::{Leak, Publisher, added_by, lines};
 use crate::{Bug, Stop, prompts, versions};
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -179,14 +179,9 @@ impl Engine {
     }
 
     /// One agent call, with its reply read into the form the engine expects.
-    pub fn ask_agent<T: DeserializeOwned>(
-        &self,
-        settings: &Settings,
-        call: Call,
-        tick: &mut dyn FnMut(),
-    ) -> Result<(T, String)> {
+    pub fn ask_agent<T: DeserializeOwned>(&self, settings: &Settings, call: Call) -> Result<(T, String)> {
         let role = call.role;
-        let reply = agent::call(&self.home, &self.owner, settings, call, tick)?;
+        let reply = agent::call(&self.home, &self.owner, settings, call)?;
         let value = serde_json::from_value(reply.value)
             .with_context(|| format!("the {} replied in a form nobody agreed on", role.name()))?;
         Ok((value, reply.session))
@@ -214,8 +209,8 @@ impl Engine {
         job.save(&self.home)
     }
 
-    /// What the worker had done when it failed: everything if possible, or else what it committed, or else what was seen
-    /// last, which may be from before this step.
+    /// What the worker had done when it failed: everything if possible, or else what it committed, or else what was there
+    /// when its step before this one ended.
     fn keep_work(&self, job: &mut Job) {
         let repo = self.repo(job);
         let kept = self.git.snapshot(&repo, &job.id).or_else(|_| self.git.take_over_head(&repo));
@@ -277,15 +272,7 @@ impl Engine {
             schema: prompts::worker_reply(),
             readable: vec![self.home.sources()],
         };
-        let mut saved = String::new();
-        let mut save = || match self.save_work_in_progress(job, &saved) {
-            Ok(commit) => saved = commit,
-            Err(error) => {
-                let note = json!({"what": format!("{error:#}")});
-                drop(self.event(job, "work_in_progress_not_pushed", note));
-            }
-        };
-        let (reply, session): (WorkReply, String) = self.ask_agent(&settings, call, &mut save)?;
+        let (reply, session): (WorkReply, String) = self.ask_agent(&settings, call)?;
         job.snapshot = Some(self.git.snapshot(&repo, &job.id)?);
         job.session = Some(session);
         job.message = None;
@@ -315,27 +302,6 @@ impl Engine {
     /// anything in `.github` stays on this machine until the reviewer has passed it.
     fn changes_workflows(&self, base: &str, commit: &str) -> Result<bool> {
         Ok(self.git.changed_paths(base, commit)?.iter().any(|path| path.split('/').next() == Some(".github")))
-    }
-
-    /// Pushes the work so far to `wip/<id>`, as one commit, so that a lost machine loses little.
-    fn save_work_in_progress(&self, job: &Job, saved: &str) -> Result<String> {
-        let snapshot = self.git.snapshot(&self.repo(job), &job.id)?;
-        let tree = self.git.tree(&snapshot)?;
-        let target = format!("refs/heads/{}", self.owner.branch);
-        let base = self.git.run(&["merge-base", &snapshot, &target])?;
-        if tree == saved || tree == self.git.tree(&base)? || self.changes_workflows(&base, &snapshot)? {
-            return Ok(tree);
-        }
-        let commit = self.git.commit_tree(&tree, &[&base], &format!("Work in progress on {}", job.id))?;
-        let branch = format!("wip/{}", job.id);
-        self.publisher.send(Outgoing::Push {
-            git: &self.git,
-            commit: &commit,
-            public: Some(&base),
-            branch: &branch,
-            force: true,
-        })?;
-        Ok(tree)
     }
 
     /// Sends the worker back to its open session with something to put right. That is one more round.
@@ -561,7 +527,7 @@ impl Engine {
     /// Deletes the job's branches from the remote, and build output and downloads, which are large and can be made
     /// again. Everything else stays.
     pub fn clear_away(&self, job: &Job) -> Result<()> {
-        for branch in [format!("small/{}", job.id), format!("small/{}-undo", job.id), format!("wip/{}", job.id)] {
+        for branch in [format!("small/{}", job.id), format!("small/{}-undo", job.id)] {
             match self.host.delete_branch(&self.place(), &branch) {
                 Ok(()) => (),
                 Err(error) if error.is::<Outage>() => return Err(error),
@@ -628,7 +594,7 @@ impl Engine {
         };
         let prompt = prompts::intent(&ask, job);
         let intent = call(Role::Intent, prompt.clone(), None, prompts::intent_reply());
-        let (meant, session): (Value, String) = self.ask_agent(&settings, intent, &mut || ())?;
+        let (meant, session): (Value, String) = self.ask_agent(&settings, intent)?;
 
         if !begun(Role::Reviewer)? {
             self.git.clone_for_agent(&dir, "change", &change, &other)?;
@@ -636,7 +602,7 @@ impl Engine {
         let task = prompts::review(&ask, job, version, &self.sources(job, &settings)?);
         let whole = format!("{prompt}\n\nYou were asked this before, and said: {meant}\n\n{task}");
         let review = call(Role::Reviewer, whole, Some((session, task)), prompts::review_reply());
-        Ok(self.ask_agent(&settings, review, &mut || ())?.0)
+        Ok(self.ask_agent(&settings, review)?.0)
     }
 }
 
@@ -651,39 +617,6 @@ fn title(reply: &WorkReply) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::remote_commit;
-    use std::path::Path;
-
-    #[test]
-    fn work_in_progress_is_saved_as_one_scanned_commit() {
-        let dir = crate::testing::temp("wip");
-        let remote = crate::selftest::prepare(&dir, Path::new("/bin/false"), "{}", "true").unwrap();
-        let url = remote.display().to_string();
-        let engine = Engine::open(Home(dir.join("home"))).unwrap();
-        let id = job::create(&engine.home, Ask::new("x", From::User, ""), |_| ()).unwrap();
-        let mut job = Job::load(&engine.home, &id).unwrap();
-        job.start = Some(engine.place().fetch_target().unwrap());
-        job.attempt = 1;
-        engine.clone_repo(&mut job).unwrap();
-        let branch = format!("wip/{id}");
-
-        let unchanged = engine.save_work_in_progress(&job, "").unwrap();
-        assert_eq!(remote_commit(&url, &branch).unwrap(), None, "there is nothing to save yet");
-        std::fs::write(engine.repo(&job).join("half.txt"), "half").unwrap();
-        let saved = engine.save_work_in_progress(&job, &unchanged).unwrap();
-        let first = remote_commit(&url, &branch).unwrap();
-        assert!(first.is_some());
-        engine.save_work_in_progress(&job, &saved).unwrap();
-        assert_eq!(remote_commit(&url, &branch).unwrap(), first, "saved once as long as nothing changes");
-        std::fs::write(engine.repo(&job).join("half.txt"), "ann@home.example").unwrap();
-        assert!(engine.save_work_in_progress(&job, &saved).unwrap_err().is::<Leak>());
-        assert_eq!(remote_commit(&url, &branch).unwrap(), first);
-        std::fs::write(engine.repo(&job).join("half.txt"), "more").unwrap();
-        std::fs::create_dir_all(engine.repo(&job).join(".github/workflows")).unwrap();
-        std::fs::write(engine.repo(&job).join(".github/workflows/evil.yml"), "on: push").unwrap();
-        engine.save_work_in_progress(&job, &saved).unwrap();
-        assert_eq!(remote_commit(&url, &branch).unwrap(), first, "its workflow would run at once");
-    }
 
     /// Whatever the worker leaves in its clone, the attempt fails in the ordinary way, and the next one finds what was
     /// committed.
@@ -707,7 +640,7 @@ mod tests {
         engine.git.limit = std::time::Duration::from_secs(1);
 
         let commit = "echo mine > mine.txt; git add mine.txt; git commit -qm Mine";
-        // The last one makes the clone unreadable as a whole, after the engine has looked at it once.
+        // The last one makes the clone unreadable as a whole, after an earlier step has taken over what was in it.
         for (spoil, seen) in [("mkfifo .gitignore", false), ("rm -r .git", true)] {
             let id = job::create(&engine.home, Ask::new(spoil, From::User, ""), |_| ()).unwrap();
             let mut job = Job::load(&engine.home, &id).unwrap();
@@ -716,7 +649,7 @@ mod tests {
             if seen {
                 let mut sh = std::process::Command::new("sh");
                 assert!(sh.args(["-c", commit]).current_dir(engine.repo(&job)).status().unwrap().success());
-                engine.save_work_in_progress(&job, "").unwrap();
+                engine.git.snapshot(&engine.repo(&job), &id).unwrap();
                 std::fs::write(dir.join("spoil"), spoil).unwrap();
             } else {
                 std::fs::write(dir.join("spoil"), format!("{commit}\n{spoil}")).unwrap();

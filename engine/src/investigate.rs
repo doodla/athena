@@ -43,7 +43,7 @@ impl Engine {
             schema: prompts::investigator_reply(),
             readable: vec![self.home.sources(), job_dir.clone()],
         };
-        let (finding, _): (Finding, String) = self.ask_agent(&settings, call, &mut || ())?;
+        let (finding, _): (Finding, String) = self.ask_agent(&settings, call)?;
         self.event(
             job,
             "investigated",

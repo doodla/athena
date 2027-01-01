@@ -133,8 +133,8 @@ the notebook text, the list of sources, and for a repair the failing case. The w
 ```
 
 The engine takes over what was committed and what was not, except for untracked directories that are git repositories of their own. `question` → `needs_you`. `stuck` → a failure. `done` with no change at all
-ends as `dropped` if the reviewer agrees that nothing needed to change, and goes back like any failed review if not. While the worker runs, its commits are pushed every few minutes to
-`wip/<id>` (after the scan), so a lost machine loses little. Work that changes anything in `.github/` is not.
+ends as `dropped` if the reviewer agrees that nothing needed to change, and goes back like any failed review if not. While the worker runs, its work
+is only in the job's own folder.
 
 In every prompt, what somebody wrote (the request, the context, a lesson, the output of a test) has `> ` before each line, so that only the
 system's own headings look like headings. They say who wrote the request: only words the user typed are called the user's.
@@ -219,7 +219,7 @@ They judge nothing about wording, and no agent can reach them.
    The engine never runs git in a clone an agent has touched, because hooks, filters and settings planted there would run outside
    the sandbox. It reads the clone's commits as plain objects and its files through an index of `mirror.git`, and refuses a
    clone whose references or objects lead out of it.
-2. **Scan** for secrets and private strings before anything is pushed: changes, branch names, pull request text, notebook, wip.
+2. **Scan** for secrets and private strings before anything is pushed: changes, branch names, pull request text, notebook.
    gitleaks runs with its own rules only: no file or comment in a change can switch it off, and file names and binary files are read too.
    It guards against accidents: text that was encoded on purpose gets through.
 3. **Daily limit.** Before each call the engine adds up today's recorded cost; the call gets at most what is left. With nothing left the run stops, and says so.
