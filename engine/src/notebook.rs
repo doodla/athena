@@ -34,10 +34,9 @@ impl Engine {
             let known = read_lines(&path)?;
             // All that are missing, so that a line that could not be pushed once is made up for later.
             for (ask, job) in job::all(&self.home)?.iter().filter(|(_, job)| job.state.is_over()) {
-                let line = self.public_line(ask, job)?;
-                let same = |known: &Value| known["id"] == line["id"] && known["outcome"] == line["outcome"];
+                let same = |line: &Value| line["id"] == job.id.as_str() && line["outcome"] == json!(job.state);
                 if job.broken_version.is_none() && !known.iter().any(same) {
-                    append_line(&path, &line)?;
+                    append_line(&path, &self.public_line(ask, job)?)?;
                 }
             }
             Ok(())
