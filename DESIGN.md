@@ -82,7 +82,7 @@ host = "github"                                  # "github": tests run on GitHub
 local_check = ["cargo test --locked"]            # only for host = "local"; run one by one in the clone with sh -c
 daily_usd = 100.0
 day_starts_in = "America/Los_Angeles"
-never_publish = ["someone@example.com"]          # exact strings that must never leave this machine
+never_publish = ["someone@example.com"]          # strings that must never leave this machine, in upper or lower case
 agent_program = "claude"                         # replaced by a scripted program in tests
 gitleaks = "gitleaks"                            # path to the secret scanner; required when host = "github"
 footer = ""                                      # appended to pull request text
@@ -91,6 +91,7 @@ commit_trailers = []                             # appended to every commit the 
 
 `small.toml` in the repository (read at the commit the job starts on) holds models, effort, `rounds`, sandbox domains and sources.
 The engine refuses to run if the worker's and the reviewer's model are the same.
+A source is fetched outside the sandbox. So git reaches every remote only by file, http(s) or ssh, and takes no address or revision for an option.
 
 ## Job states
 
@@ -127,10 +128,15 @@ the notebook text, the list of sources, and for a repair the failing case. The w
 
 The engine takes over what was committed and what was not. `question` → `needs_you`. `stuck` → a failure. `done` with no change at all
 ends as `dropped` if the reviewer agrees that nothing needed to change, and goes back like any failed review if not. While the worker runs, its commits are pushed every few minutes to
-`wip/<id>` (after the scan), so a lost machine loses little.
+`wip/<id>` (after the scan), so a lost machine loses little. Work that changes anything in `.github/` is not.
 
-**Check.** Two things run at the same time and both must pass.
-- *Tests*, once per version of the change, on GitHub: push `small/<id>`, wait for the commit's check runs. With `host = "local"`: `local_check`.
+In every prompt, what somebody wrote (the request, the context, a lesson, the output of a test) has `> ` before each line, so that only the
+system's own headings look like headings. They say who wrote the request: only words the user typed are called the user's.
+
+**Check.** Two things run at the same time and both must pass. When the change touches `.github/`, the review comes first and the tests only
+after it has passed, because GitHub runs a pushed workflow at once, with the rights it asks for.
+- *Tests*, once per version of the change, on GitHub: push `small/<id>`, wait for the commit's check runs. At least one must succeed and none
+  may fail; skipped and neutral ones count as neither. With `host = "local"`: `local_check`.
 - *Review*, in a clone the worker never touched. First call: the request and context only, no change applied, reply
   `{"meant": "...", "expects": ["what the user would expect to see"]}`. Second call, same session, with the change now applied:
   its clone holds two commits without history, `base` and `change`, so that no word of the worker's is in it. For a repair it
@@ -161,8 +167,8 @@ If the target branch moved and the change no longer applies cleanly, the engine 
 to bring the change up to date. That is a round, and it is checked again.
 If it applies cleanly but the branch moved, the tests run again on the combined result. When the job is over its branches are deleted, if the host lets us.
 
-**Undo.** The change is taken out of the target branch as it is now, and lands in the same way, without a review. The tests run unless
-the result is exactly what was there before the change.
+**Undo.** The change is taken out of the target branch as it is now, and lands in the same way, without a review, also in
+`.github/`: it brings back only what had landed before. The tests run unless the result is exactly what was there before the change.
 
 **Notebook.** Its own branch, so it never touches the code. `NOTEBOOK.md` holds lessons: when a job offers a lesson, one cheap call gets the
 current notebook and the lesson and returns the whole new notebook, `{"notebook": "..."}`, merging or replacing. The call is asked for under 1,200 words,
@@ -205,9 +211,11 @@ They judge nothing about wording, and no agent can reach them.
    from an empty environment plus `HOME`, `PATH`, proxy and certificate variables. No tokens. Each clone has its own places for
    temporary files and downloaded crates, so that agents leave nothing for each other.
    The engine never runs git in a clone an agent has touched, because hooks, filters and settings planted there would run outside
-   the sandbox. It reads the clone's commits as plain objects and its files through an index of `mirror.git`.
+   the sandbox. It reads the clone's commits as plain objects and its files through an index of `mirror.git`, and refuses a
+   clone whose references or objects lead out of it.
 2. **Scan** for secrets and private strings before anything is pushed: changes, branch names, pull request text, notebook, wip.
    gitleaks runs with its own rules only: no file or comment in a change can switch it off, and file names and binary files are read too.
+   It guards against accidents: text that was encoded on purpose gets through.
 3. **Daily limit.** Before each call the engine adds up today's recorded cost; the call gets at most what is left. With nothing left the run stops, and says so.
    A call that was killed never says what it cost; `small status` counts such calls.
 4. **Different eyes.** The reviewer is a different model and never sees the worker's reasoning or its reply.
