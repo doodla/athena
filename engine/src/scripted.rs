@@ -1,9 +1,10 @@
 //! A stand-in for Claude Code that plays a script: for the selftest, and for this crate's tests. It is this same
 //! program, started through a link named `scripted-agent`. Next to the link lies `script.json`:
 //!
-//! `{"<role>": [{"write": {"path": "text"}, "sh": "command", "reply": {...}, "cost": 0.01}, ...]}`
+//! `{"<role>": [{"write": {"path": "text"}, "sh": "command", "reply": {...}, "cost": 0.01, "result": {...}}, ...]}`
 //!
-//! The first call of a role gets its first entry, and so on; the last entry is used for all later calls.
+//! The first call of a role gets its first entry, and so on; the last entry is used for all later calls. `result` replaces
+//! fields of the last line of the stream.
 
 use serde_json::{Value, json};
 use std::io::Read;
@@ -52,10 +53,11 @@ fn play(dir: &Path) -> anyhow::Result<()> {
     if let Some(command) = entry["sh"].as_str() {
         anyhow::ensure!(Command::new("sh").args(["-c", command]).status()?.success(), "{command} failed");
     }
-    println!(
-        "{}",
-        json!({"type": "result", "subtype": "success", "session_id": session, "structured_output": entry["reply"],
-            "total_cost_usd": entry["cost"].as_f64().unwrap_or(0.01)})
-    );
+    let mut result = json!({"type": "result", "subtype": "success", "session_id": session,
+        "structured_output": entry["reply"], "total_cost_usd": entry["cost"].as_f64().unwrap_or(0.01)});
+    for (field, value) in entry["result"].as_object().into_iter().flatten() {
+        result[field] = value.clone();
+    }
+    println!("{result}");
     Ok(())
 }

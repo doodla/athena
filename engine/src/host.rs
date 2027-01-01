@@ -4,6 +4,7 @@ use crate::agent::{dies_with_the_engine, only_harmless_environment};
 use crate::git::{Git, remote_commit};
 use crate::home::tail;
 use crate::job::{Tests, Version};
+use crate::outage::Outage;
 use crate::publish::{Outgoing, Publisher, github_read};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -130,15 +131,16 @@ impl GitHub {
         Ok(answer["check_runs"].as_array().cloned().unwrap_or_default())
     }
 
-    fn log_of(&self, check: &Value) -> String {
+    fn log_of(&self, check: &Value) -> Result<String> {
         let name = check["name"].as_str().unwrap_or("a check");
         let end = check["conclusion"].as_str().unwrap_or("unknown");
         let log = match github_read(&format!("repos/{}/actions/jobs/{}/logs", self.name, check["id"])) {
             Ok(Value::String(log)) => tail(&log, OUTPUT).to_owned(),
             Ok(other) => other.to_string(),
+            Err(error) if error.is::<Outage>() => return Err(error),
             Err(error) => format!("(its log could not be read: {error:#})"),
         };
-        format!("{name} ended with {end}. The end of its log:\n{log}\n")
+        Ok(format!("{name} ended with {end}. The end of its log:\n{log}\n"))
     }
 
     fn open_pull_from(&self, branch: &str) -> Result<Option<Value>> {
@@ -187,7 +189,8 @@ impl Host for GitHub {
                 continue;
             }
             let good = |check: &&Value| matches!(check["conclusion"].as_str(), Some("success" | "neutral" | "skipped"));
-            let output: String = checks.iter().filter(|check| !good(check)).map(|check| self.log_of(check)).collect();
+            let failed = checks.iter().filter(|check| !good(check));
+            let output = failed.map(|check| self.log_of(check)).collect::<Result<String>>()?;
             return Ok(Tests { passed: output.is_empty(), output });
         }
     }

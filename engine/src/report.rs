@@ -4,7 +4,7 @@
 use crate::agent::{records, spent_today};
 use crate::config::Owner;
 use crate::home::{Home, read_lines};
-use crate::job::{self, Ask, From, Job, State};
+use crate::job::{self, Ask, From, Job, State, Waiting};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,6 +16,15 @@ fn cost(home: &Home, id: &str) -> Result<f64> {
 fn short(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
     if line.chars().count() <= 80 { line.into() } else { line.chars().take(79).chain(['…']).collect() }
+}
+
+fn explain(waiting: &Waiting) -> String {
+    format!(
+        "Waiting since {:.0}; the same step is tried again at {:.0}, and nothing counts as failed: {}",
+        waiting.since,
+        waiting.again,
+        waiting.what.lines().next().unwrap_or_default()
+    )
 }
 
 pub fn status(home: &Home, as_json: bool) -> Result<()> {
@@ -30,13 +39,18 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
     let landed: Vec<Value> = landed.into_iter().take(10).map(line).collect();
     let dropped = jobs.iter().rev().filter(|(_, job)| job.state == State::Dropped && job.broken_version.is_none());
     let dropped: Vec<Value> = dropped.take(5).map(line).collect();
+    // Also a job that has landed, and only has to tell the notebook.
+    let waiting: Vec<(&String, &Waiting)> =
+        jobs.iter().filter_map(|(_, job)| Some((&job.id, job.waiting.as_ref()?))).collect();
     // Asking works before owner.toml is written, and so does looking.
     let owner = Owner::load(home);
     let (spent, unknown) = owner.as_ref().map_or(Ok((0.0, 0)), |owner| spent_today(home, owner))?;
     let limit = owner.as_ref().ok().map(|owner| owner.daily_usd);
     if as_json {
         let facts = json!({"open": open, "landed": landed, "dropped": dropped, "spent_today_usd": spent, "daily_usd": limit,
-            "calls_of_unknown_cost": unknown});
+            "calls_of_unknown_cost": unknown,
+            "waiting": waiting.iter().map(|(id, waiting)| json!({"id": id, "since": waiting.since, "again": waiting.again,
+                "what": waiting.what})).collect::<Vec<_>>()});
         println!("{facts:#}");
         return Ok(());
     }
@@ -53,6 +67,9 @@ pub fn status(home: &Home, as_json: bool) -> Result<()> {
         if job["state"] == "needs_you" {
             println!("      {}", short(&text(&job["note"])));
         }
+    }
+    for (id, waiting) in waiting {
+        println!("{id} could not reach a service. {}", explain(waiting));
     }
     println!("Newest landed: {}", if landed.is_empty() { "none" } else { "" });
     for job in &landed {
@@ -119,6 +136,7 @@ pub fn show(home: &Home, id: &str, as_json: bool) -> Result<()> {
     if let Some(finding) = &job.finding {
         println!("Investigated: {} Answer: {:?}", finding.cause, finding.answer);
     }
+    part("Service", &job.waiting.as_ref().map_or(String::new(), explain));
     part("Waits for", job.waits_for.as_deref().unwrap_or_default());
     part("Commit", job.commit.as_deref().unwrap_or_default());
     part("Undone by", job.undo_commit.as_deref().unwrap_or_default());

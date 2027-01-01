@@ -103,6 +103,11 @@ Every step is written to disk before it starts, so a run that dies continues fro
 call is resumed by its session id with "You were interrupted. Carry on."; if that session cannot be resumed it is started again.
 Work already committed is never thrown away: the next attempt finds it on a branch of its clone. What the engine starts dies with it.
 
+**Outages.** When GitHub or the model service cannot be reached, the job stays at its step, nothing counts as failed, and the same step is
+tried again after 5 seconds, then after twice as long each time, up to half an hour, for as long as it takes. Each wait is an event
+(`waiting_for_service`), and `small status` shows it. An outage is: no answer, or an HTTP status 401, 429 or 5xx, or GitHub's 403 for its rate limit.
+Any other answer, such as 404 for a model that does not exist, is a failure. `outage.rs` alone decides that and waits.
+
 ## The steps
 
 **Worker.** A fresh clone of the target branch on branch `small/<id>`. The prompt holds the user's exact words, the context,

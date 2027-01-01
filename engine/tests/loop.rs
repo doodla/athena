@@ -502,6 +502,44 @@ case "$method $path" in
 esac
 "#;
 
+/// Lets a program fail as often as the file `<name>-down` beside it says, with what it says when GitHub is down.
+fn sometimes_down(name: &str, says: &str, only_for: &str, script: &str) -> String {
+    let down = format!(
+        "#!/bin/sh\ndown=\"$(dirname \"$0\")/{name}-down\"\n\
+         case \"$*\" in {only_for}) n=$(cat \"$down\" 2>/dev/null || echo 0)\n\
+         if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > \"$down\"; echo \"{says}\" >&2; exit 1; fi ;; esac\n"
+    );
+    script.replacen("#!/bin/sh\n", &down, 1)
+}
+
+/// Makes the world's repository one on GitHub, as far as the engine can tell. Returns how to start the engine there,
+/// and where `gh` and `git` lie.
+fn on_github(world: &World) -> (PathBuf, impl Fn(&[&str]) -> Output) {
+    let bin = world.dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let scanner = "#!/bin/sh\ncat > /dev/null; echo '[]'\n".to_owned();
+    let gh = sometimes_down("gh", "gh: HTTP 502", "*", GH);
+    let unreachable = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com";
+    let git = sometimes_down("git", unreachable, "*https://github.com*", DEADLY_GIT);
+    for (name, script) in [("gh", gh), ("git", git), ("gitleaks", scanner)] {
+        fs::write(bin.join(name), script).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let owner = world.dir.join("home/owner.toml");
+    let text = fs::read_to_string(&owner).unwrap().replace("'local'", "'github'") + "footer = 'The footer'\n";
+    let here = format!("{}/remote.git", world.dir.display());
+    fs::write(&owner, text.replace(&here, "https://github.com/o/r.git")).unwrap();
+    let (home, programs) = (world.dir.join("home"), bin.clone());
+    let engine = move |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
+        command.args(args).env("SMALL_HOME", &home);
+        command.env("PATH", format!("{}:{}", programs.display(), std::env::var("PATH").unwrap()));
+        command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", format!("url.{here}.insteadOf"));
+        command.env("GIT_CONFIG_VALUE_0", "https://github.com/o/r.git").output().unwrap()
+    };
+    (bin, engine)
+}
+
 /// A git that lets a push to the target branch through, and then kills the engine before it hears of it.
 const DEADLY_GIT: &str = r#"#!/bin/sh
 here=$(dirname "$0")
@@ -514,27 +552,10 @@ exit $code
 fn on_github_the_tested_commit_itself_lands_and_its_pull_request_counts_as_merged() {
     let fixed = json!({"sh": "rm bad.txt; echo g > good.txt", "reply": done("Good")});
     let world = World::new("github", json!({"worker": [worker("bad.txt", "b"), fixed]}));
-    let bin = world.dir.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let scanner = "#!/bin/sh\ncat > /dev/null; echo '[]'\n";
-    for (name, script) in [("gh", GH), ("git", DEADLY_GIT), ("gitleaks", scanner)] {
-        fs::write(bin.join(name), script).unwrap();
-        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let (bin, engine) = on_github(&world);
     for event in ["other", "die"] {
         fs::write(bin.join(event), "").unwrap();
     }
-    let owner = world.dir.join("home/owner.toml");
-    let text = fs::read_to_string(&owner).unwrap().replace("'local'", "'github'") + "footer = 'The footer'\n";
-    let here = format!("{}/remote.git", world.dir.display());
-    fs::write(&owner, text.replace(&here, "https://github.com/o/r.git")).unwrap();
-    let engine = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
-        command.args(args).env("SMALL_HOME", world.dir.join("home"));
-        command.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
-        command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", format!("url.{here}.insteadOf"));
-        command.env("GIT_CONFIG_VALUE_0", "https://github.com/o/r.git").output().unwrap()
-    };
     let fine = |args: &[&str]| {
         let output = engine(args);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
@@ -578,6 +599,79 @@ fn on_github_the_tested_commit_itself_lands_and_its_pull_request_counts_as_merge
     assert_eq!(target("--format=%s"), "Undo: Good\nGood\nOther\nStart");
     assert_eq!(opened(&undo)["title"], "Undo: Good");
     before(&format!("merged small/{undo}"), &format!("DELETE repos/o/r/git/refs/heads/small/{undo}"));
+}
+
+/// The steps at which a job waited for a service, and for how many seconds each time.
+fn waits(job: &Value) -> Vec<(String, i64)> {
+    let events = job["events"].as_array().unwrap().iter().filter(|event| event["event"] == "waiting_for_service");
+    events.map(|event| (event["step"].as_str().unwrap().to_owned(), event["pause_s"].as_i64().unwrap())).collect()
+}
+
+#[test]
+fn a_job_waits_until_github_is_back() {
+    let world = World::new("github-down", json!({"worker": [worker("good.txt", "g")]}));
+    let (bin, engine) = on_github(&world);
+    // Enough for the short retries to run out: git before the job can start, gh while it waits for the tests.
+    fs::write(bin.join("git-down"), "3").unwrap();
+    fs::write(bin.join("gh-down"), "3").unwrap();
+    let id = world.ok(&["ask", "be good"]);
+    let output = engine(&["run"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let job = world.show(&id);
+    assert_eq!((&job["state"], &job["attempt"], &job["failures"]), (&json!("landed"), &json!(1), &json!(0)), "{job:#}");
+    assert_eq!(waits(&job), [("clone".to_owned(), 5), ("check".to_owned(), 5)]);
+    let roles: Vec<String> = world.calls().into_iter().map(|(role, _)| role).collect();
+    assert_eq!(roles, ["worker", "intent", "reviewer"], "nothing was done twice");
+}
+
+fn api_error(status: Value) -> Value {
+    json!({"reply": null, "cost": 0.0, "result": {"is_error": true, "terminal_reason": "api_error",
+        "api_error_status": status, "result": "API Error"}})
+}
+
+#[test]
+fn a_job_waits_until_the_model_service_is_back() {
+    let mut work = worker("new.txt", "new\n");
+    work["reply"]["lesson"] = json!("a lesson");
+    let script = json!({
+        "worker": [api_error(json!(null)), api_error(json!(529)), work],
+        "reviewer": [api_error(json!(401)), pass()],
+        "notebook": [api_error(json!(503)), {"reply": {"notebook": "- a lesson"}}],
+    });
+    let world = World::new("model-down", script);
+    let id = world.ok(&["ask", "write"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_small-engine"));
+    let mut run = command.arg("run").env("SMALL_HOME", world.dir.join("home")).spawn().unwrap();
+    let (mut working, mut landed) = (false, false);
+    while run.try_wait().unwrap().is_none() {
+        let status = world.ok(&["status"]);
+        if status.contains(&format!("{id} could not reach a service. Waiting since ")) {
+            *(if status.contains("Open jobs: none") { &mut landed } else { &mut working }) = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    assert!(working && landed, "status says so at every step");
+    assert!(run.wait().unwrap().success());
+    assert!(!world.ok(&["status"]).contains("could not reach"), "and no longer once it is over");
+
+    let job = world.show(&id);
+    assert_eq!((&job["state"], &job["attempt"], &job["failures"]), (&json!("landed"), &json!(1), &json!(0)), "{job:#}");
+    let expected = [("work", 5), ("work", 10), ("check", 5), ("notebook", 5)].map(|(step, s)| (step.to_owned(), s));
+    assert_eq!(waits(&job), expected);
+    assert!(world.calls_of("worker")[2].contains("--resume session-1"), "the session goes on");
+    assert_eq!(world.calls_of("intent").len(), 1, "what was answered is not asked again");
+    assert_eq!(world.file("notebook", "NOTEBOOK.md").as_deref(), Some("- a lesson\n"));
+}
+
+#[test]
+fn a_model_that_does_not_exist_is_a_failure_and_not_an_outage() {
+    let script = json!({"worker": [api_error(json!(404)), worker("a.txt", "a")], "investigator": [finding("retry")]});
+    let world = World::new("no-model", script);
+    let id = world.ok(&["ask", "a"]);
+    world.ok(&["run"]);
+    let job = world.show(&id);
+    assert_eq!((&job["state"], &job["attempt"], &job["failures"]), (&json!("landed"), &json!(2), &json!(1)));
+    assert!(waits(&job).is_empty());
 }
 
 /// Kills the run at the moments when the engine runs git, and lets the next run go on.

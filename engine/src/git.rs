@@ -4,6 +4,7 @@
 //! unless it talks to a remote. An agent's commits are taken over as plain objects, whose names are worked out again,
 //! and its other files through an index of the mirror. What is scanned, tested and published is made in the mirror.
 
+use crate::outage;
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::Write;
@@ -96,6 +97,12 @@ fn finish(what: &str, output: Output) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
 }
 
+/// For git that talked to a remote: an outage there is told from other failures.
+fn finish_remote(what: &str, output: Output) -> Result<String> {
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    finish(what, output).map_err(|error| outage::remote_error(&errors, error.to_string()))
+}
+
 impl Git {
     /// The engine's own mirror, made on first use.
     pub fn mirror(dir: PathBuf) -> Result<Git> {
@@ -128,7 +135,7 @@ impl Git {
     /// Runs git with the user's settings, to fetch from a remote or push to it.
     pub fn run_remote(&self, args: &[&str]) -> Result<String> {
         let output = command_with_user_settings().arg("--git-dir").arg(&self.dir).args(args).output();
-        finish(args[0], output.context("cannot run git")?)
+        finish_remote(args[0], output.context("cannot run git")?)
     }
 
     /// Copies a remote branch to `to`. Returns its commit, or nothing when the remote has no such branch.
@@ -342,7 +349,7 @@ pub fn remote_commit(url: &str, branch: &str) -> Result<Option<String>> {
     let name = format!("refs/heads/{branch}");
     let list = patiently(url, || {
         let output = command_with_user_settings().args(["ls-remote", url, &name]).output().context("cannot run git")?;
-        finish("ls-remote", output)
+        finish_remote("ls-remote", output)
     })?;
     let found = list.lines().filter_map(|line| line.split_once('\t')).find(|(_, found)| *found == name);
     Ok(found.map(|(commit, _)| commit.to_owned()))
@@ -363,7 +370,7 @@ pub fn fetch_files(url: &str, commit: &str, dir: &Path) -> Result<()> {
     Ok(fs::rename(&fresh, dir)?)
 }
 
-/// Networks fail for a moment and come back; a local path does not.
+/// Networks fail for a moment and come back; a local path does not. What lasts longer is for `Engine::wait_out`.
 pub fn patiently<T>(url: &str, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     for seconds in [2, 10] {
         match attempt() {

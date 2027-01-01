@@ -3,6 +3,7 @@
 use crate::config::Owner;
 use crate::git::{self, Git, remote_commit};
 use crate::home::{Home, write_atomic};
+use crate::outage;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -289,7 +290,8 @@ fn github(args: &[&str], input: &str) -> Result<Value> {
     let text = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let errors = String::from_utf8_lossy(&output.stderr);
-        bail!("gh api {} failed: {} {}", args.join(" "), errors.trim(), text.trim());
+        let message = format!("gh api {} failed: {} {}", args.join(" "), errors.trim(), text.trim());
+        return Err(outage::remote_error(&errors, message));
     }
     Ok(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.into_owned())))
 }

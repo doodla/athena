@@ -107,10 +107,6 @@ fn succeed(command: &mut Command, what: &str) -> Result<()> {
 /// The launcher writes down each version it had to replace. Each such line becomes a failure to investigate.
 pub fn report_broken(engine: &Engine) -> Result<()> {
     let lines = read_lines(&engine.home.versions().join("broken.jsonl"))?;
-    if !lines.is_empty() {
-        // The source of a version may have landed after the mirror was last brought up to date.
-        engine.place().fetch_target()?;
-    }
     for (number, line) in lines.iter().enumerate() {
         let version = line["version"].as_str().unwrap_or("unknown");
         let what = format!("The launcher replaced version {version} with the last good one. What it saw: {line}");

@@ -2,6 +2,7 @@
 
 use crate::config::{Owner, RoleSettings, Settings};
 use crate::home::{Home, read_json, tail, write_atomic, write_json};
+use crate::outage::{self, Outage};
 use crate::{Stop, job};
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -117,6 +118,7 @@ enum End {
     NoSuchSession,
     Silent(Option<String>),
     OutOfBudget,
+    Outage(String),
     Failed(String),
 }
 
@@ -182,6 +184,9 @@ pub fn call(home: &Home, owner: &Owner, settings: &Settings, mut call: Call, tic
             }
             End::Silent(_) => bail!("the {} gave no sign of life for 60 minutes and was stopped", call.role.name()),
             End::OutOfBudget => return Err(nothing_left(owner)),
+            End::Outage(error) => {
+                return Err(Outage(format!("the {} call was cut off: {error}", call.role.name())).into());
+            }
             End::Failed(error) => bail!("the {} call failed: {error}", call.role.name()),
         }
     }
@@ -270,6 +275,8 @@ fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call, tick: &mut 
         (Some(value), Some(session)) if result["is_error"] != json!(true) => {
             End::Replied(Reply { value: value.clone(), session })
         }
+        // Before the missing session: in an outage the agent may not get to speak.
+        _ if outage::ended_call(&result) => End::Outage(result["result"].as_str().unwrap_or("no answer").to_owned()),
         (_, session) if heard.silent => End::Silent(session),
         _ if subtype == "error_max_budget_usd" => End::OutOfBudget,
         _ if call.resume.is_some() && !heard.agent_spoke => End::NoSuchSession,
@@ -283,6 +290,7 @@ fn run(home: &Home, owner: &Owner, settings: &Settings, call: &Call, tick: &mut 
         }
         End::Silent(_) => record.error = Some("stopped after 60 minutes without a sign of life".into()),
         End::OutOfBudget => record.error = Some("stopped at the daily limit".into()),
+        End::Outage(error) => record.error = Some(format!("cut off: {error}")),
         End::Failed(error) => record.error = Some(format!("the {} call failed: {error}", call.role.name())),
     }
     record.unfinished = !matches!(end, End::Replied(_) | End::Failed(_));
