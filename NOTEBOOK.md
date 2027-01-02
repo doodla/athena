@@ -15,6 +15,7 @@
   - Paths: streamed or not, background helper or not, other provider.
   - Firstmate: other AI tools (not only Claude Code), Pi, the captain-away case, single-forge limits.
   - Hermes, whose defaults differ by place: classic terminal, full-screen terminal, desktop app, chat with or without buttons, `-q`, `-z`, scheduled jobs.
+- To list what a system sends to a model, search for every caller of its model functions at the start, before writing claims. Runs can miss senders that are not running in the lab: a gateway's request, sent after nearly every answer, went unnoticed until the third round of readers.
 - Run the check in the foreground. Ending a turn with background readers forces the hand-in before they report.
 - Have someone independent reread corrected claims, and ask one reader which important facts are missing.
 - Stand-ins can change what a run shows:
