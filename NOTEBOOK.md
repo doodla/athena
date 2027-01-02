@@ -10,15 +10,15 @@
 - A job already begun on a broken version can still land and install the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
 
 ## Checking claims before handing in
-- A quote matching its cited line does not make the claim true. About a third of first-draft claims held only under a condition they left out. Have independent readers open the code around each quote.
-- Run that independent source check in the foreground and wait for it. Ending a turn with background readers forces the hand-in before they report.
-- Have corrected claims read again by someone independent. One second reading still found 15 false or incomplete claims or sentences, and later readings have found false ones mostly in new wording.
-- Also ask one reader which important facts are missing, not only which are wrong. That is how the board, the voice and outgoing mail were found.
+- A quote matching its cited line does not make the claim true. About a third of first-draft claims held only under an unstated condition. Have independent readers open the code around each quote.
+- Run that check in the foreground and wait. Ending a turn with background readers forces the hand-in before they report.
+- Have corrected claims read again by someone independent, especially new wording.
+- Also ask one reader which important facts are missing.
 - Firstmate claims often depend on the tool or setting. Check other AI tools (not only Claude Code), Pi, the captain-away case, and whether it holds for only one forge.
-- A stand-in for an agent can hide what the real tool's hooks do. Check hook-dependent claims with real Claude Code and a scripted model (about a minute, see below); doing so overturned a main finding.
+- A stand-in agent can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (see below).
 - Have the reader check the run script too. Some tests passed for a reason other than stated; for example, an empty commit counts as already landed.
-- Before stating that a source "does not define" something, search all of it, including script header comments. Five such statements made from cited lines alone were all wrong.
-- Check a run against the study's model and summaries too. One observation fitted claim c16 yet showed step t7 of the model was wrong.
+- Before stating that a source "does not define" something, search all of it, including script header comments.
+- Check a run against the study's model and summaries too. One observation fitted a claim yet showed a model step was wrong.
 - Before handing in a study, run `cargo run -p checker -- <source> studies/*/`. It also rewrites `validation.json`.
 
 ## Planted-fault tests
@@ -41,6 +41,10 @@
   - Firstmate's tests may fail to load their helper library, and some still exit successfully. A success exit alone proves nothing.
 - A test script that fails here for an unrelated reason may stop before the check you care about. Run that case by itself.
 
+## Looking at pages in the worker's sandbox
+- Use the headless shell (`find /opt/pw-browsers -name "*headless*shell*"`) with Playwright from `/opt/node22`. Full Chrome fails because it needs a Unix socket.
+- Unfold every `<details>` first. Measure overflow against the intended width, not `innerWidth`, which grows with the page on a phone.
+
 ## Leftover git lock files
 - A sandboxed agent cannot see other processes, so it will not delete a leftover git lock unless told nothing is running.
 
@@ -48,7 +52,7 @@
 - Start them with `run_in_background: false`. Bash cannot see their output files, so do not poll them.
 - A token total appears only in a background run's notice, so measuring needs one. It is the size of the last request, not a sum.
 - To test prompt wording, give subagents old and new wording in identical scratch repositories (one or two minutes).
-- A subagent (Agent tool, model `sonnet`) can play firstmate's main agent without network or sign-in. Three runs plus the waiting turn used about $0.46. It is a stand-in, so it does not settle what real hooks do.
+- A subagent (Agent tool, model `sonnet`) can play firstmate's main agent without network or sign-in. Three runs plus the waiting turn used about $0.46. As a stand-in, it does not settle what real hooks do.
 
 ## Checks on files in `.git`
 - Claude Code's sandbox puts empty files in a clone's `.git` (seen with 2.1.358: `objects/info/alternates`, `config.worktree`). A sandboxed command cannot remove `objects/info/alternates`.
@@ -78,6 +82,6 @@
 
 ## Running real Claude Code in the worker's sandbox
 Both ways cost nothing.
-- **Interactive, with firstmate's hooks:** run against a local scripted model (see `lab/`); a run takes about a minute. tmux works through the lab's wrapper (`lab/src/loopback.rs`). More than about six scenes at once gives false results here.
+- **Interactive, with firstmate's hooks:** run against a local scripted model (see `lab/`); a run takes about a minute. tmux works through the lab's wrapper (`lab/src/loopback.rs`). More than about six scenes at once gives false results.
 - **In an outage:** set `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`.
 - For long lab runs, first copy `lab` and `libloopback.so` out of `target/debug` (not to `/tmp`), because a rebuild breaks the run.
