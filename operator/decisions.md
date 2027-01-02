@@ -436,3 +436,5 @@ Athena's decision log, not here. Newest last.
   The operator did not fix it and did not file it. It will fail for one of the core's own jobs sooner or later, and what the
   core then does is what the test of the first ten is meant to show.
 - The engine does not look at the tests that run on the branch after a landing, so it has not seen this failure.
+- Later the same evening Sri allowed reading Hermes Agent's public repository. The operator added it to `small.toml` on
+  `small-core` (f6ea4f39c), pinned at release v1.1.3 (2973acab), and queued its first study (M1) as the eleventh request.
