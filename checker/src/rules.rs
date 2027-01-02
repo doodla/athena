@@ -54,10 +54,10 @@ fn uncited_claim(study: &Study) -> Offences {
 
 /// Every citation of the source names the commit in `pin.json`, and so does each run record that names one.
 fn wrong_sha(study: &Study) -> Offences {
-    let pinned = &study.pin["sha"];
+    let (pinned, system) = (&study.pin["sha"], str(&study.pin["system"]));
     let cited = file_sources(study).filter(|(_, s)| &s["sha"] != pinned).map(|(c, s)| offence(c, s["sha"].to_string()));
-    let ran = study.runs.iter().filter(|(_, r)| r.get("firstmate").is_some_and(|sha| sha != pinned));
-    cited.chain(ran.map(|(path, r)| (path.clone(), r["firstmate"].to_string()))).collect()
+    let ran = study.runs.iter().filter(|(_, r)| r.get(system).is_some_and(|sha| sha != pinned));
+    cited.chain(ran.map(|(path, r)| (path.clone(), r[system].to_string()))).collect()
 }
 
 /// A cited file has the cited lines. A cited observation exists, with the cited time and result. In the study's own
@@ -498,7 +498,7 @@ fn words(value: &Value) -> String {
     }
 }
 
-/// The numbers in a text, without the commas between thousands: 7, 13.7, 16000, 2.1.358. Digits inside a word, as in
+/// The numbers in a text, without the commas between thousands: 7, 13.7, 16000, 2.1.358. 7.0 is 7. Digits inside a word, as in
 /// `t12`, are part of a name.
 fn numbers(text: &str) -> BTreeSet<String> {
     let bytes = text.as_bytes();
@@ -525,7 +525,8 @@ fn numbers(text: &str) -> BTreeSet<String> {
             at += 1 + more;
         }
         if !in_word {
-            found.insert(number);
+            let whole = number.strip_suffix(".0").filter(|n| !n.contains('.')).map(str::to_owned);
+            found.insert(whole.unwrap_or(number));
         }
     }
     found
@@ -569,9 +570,9 @@ mod tests {
     fn sound() -> Study {
         static WRITE: std::sync::Once = std::sync::Once::new();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/checker-tests");
-        let (dir, tree) = (root.join("study"), root.join("tree"));
-        WRITE.call_once(|| write(&dir, &tree));
-        Study::load(&dir, &tree).unwrap()
+        let (dir, sources) = (root.join("study"), root.join("sources"));
+        WRITE.call_once(|| write(&dir, &sources.join("waiter")));
+        Study::load(&dir, &sources).unwrap()
     }
 
     fn write(dir: &Path, tree: &Path) {
@@ -582,7 +583,7 @@ mod tests {
             "quote": "16000 ms, because more is rude."});
         let run = json!({"kind": "run", "path": "runs/one.json", "observation": "wait-1", "at": "noon", "fits": true});
         let files = json!({
-            "pin.json": {"study_id": "waiting", "repository_url": "https://example.org/wait.git", "sha": "abc"},
+            "pin.json": {"study_id": "waiting", "system": "waiter", "repository_url": "https://example.org/wait.git", "sha": "abc"},
             "claims.json": [
                 {"id": "c1", "mark": "both", "observed": "part", "contradicts": [], "text": "[mechanism] It waits 16,000 ms.",
                     "sources": [file, run]},
@@ -608,7 +609,7 @@ mod tests {
                 "concurrency": {"shared_resources": ["the clock"], "serialized_by": [], "limit": null, "claims": ["c1"]},
             },
             "intro.json": {"limits": ["Little was run."], "glossary": [{"term": "wait", "definition": "Do nothing.", "claims": ["c1"]}]},
-            "runs/one.json": {"firstmate": "abc", "observations": [{"id": "wait-1", "at": "noon", "fits": true, "claims": ["c1"],
+            "runs/one.json": {"waiter": "abc", "observations": [{"id": "wait-1", "at": "noon", "fits": true, "claims": ["c1"],
                 "what": "It waited.", "evidence": []}]},
         });
         for (name, content) in files.as_object().unwrap() {
@@ -645,7 +646,7 @@ mod tests {
         let faults: [(&str, Fault); 31] = [
             ("uncited-claim", |s| s.claims[1]["mark"] = json!("guessed")),
             ("wrong-sha", |s| s.rationales[0]["sources"][0]["sha"] = json!("abd")),
-            ("wrong-sha", |s| s.runs.get_mut("runs/one.json").unwrap()["firstmate"] = json!("abd")),
+            ("wrong-sha", |s| s.runs.get_mut("runs/one.json").unwrap()["waiter"] = json!("abd")),
             ("bad-citation", |s| s.claims[0]["sources"][1]["at"] = json!("midnight")),
             ("bad-citation", |s| {
                 s.runs.get_mut("runs/one.json").unwrap()["observations"][0]["claims"] = json!(["c1", "c2"]);
@@ -701,7 +702,7 @@ mod tests {
 
     #[test]
     fn a_number_is_read_whole() {
-        let found = numbers("t12 waits 16,000 ms, then 1,12p; 2.1.358, 13.7KB, lines 4-7.");
-        assert_eq!(found, ["1", "12", "13.7", "16000", "2.1.358", "4", "7"].map(String::from).into());
+        let found = numbers("t12 waits 16,000 ms, then 1,12p; 2.1.358, 13.7KB, lines 4-7, 2.0, 7.05.");
+        assert_eq!(found, ["1", "12", "13.7", "16000", "2.1.358", "4", "7", "2", "7.05"].map(String::from).into());
     }
 }

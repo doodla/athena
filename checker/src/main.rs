@@ -1,7 +1,8 @@
 //! Checks studies by the rules in [`rules`] and writes each study's `validation.json`. Beside it goes `lines.json`, the
 //! source lines that the study cites, so that they can be shown where the source is not at hand.
 //!
-//! `checker <source tree> <study> ...`, where the tree is the studied system at the commit that `pin.json` names.
+//! `checker <sources> <study> ...`, where the directory `sources` holds each studied system under its name, at the commit
+//! that `pin.json` names.
 
 mod lines;
 mod rules;
@@ -33,13 +34,13 @@ struct Outcome {
 
 fn main() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [tree, studies @ ..] = args.as_slice() else { bail!("usage: checker <source tree> <study> ...") };
-    if studies.is_empty() || !Path::new(tree).is_dir() {
-        bail!("usage: checker <source tree> <study> ... (the tree must be a directory)");
+    let [sources, studies @ ..] = args.as_slice() else { bail!("usage: checker <sources> <study> ...") };
+    if studies.is_empty() || !Path::new(sources).is_dir() {
+        bail!("usage: checker <sources> <study> ... (the sources must be a directory)");
     }
     let mut all_pass = true;
     for dir in studies {
-        let study = Study::load(Path::new(dir), Path::new(tree))?;
+        let study = Study::load(Path::new(dir), Path::new(sources))?;
         let validation = validate(&study);
         fs::write(Path::new(dir).join("lines.json"), text(&lines::cited(&study)?)?)?;
         fs::write(Path::new(dir).join("validation.json"), text(&validation)?)?;
@@ -76,10 +77,10 @@ mod tests {
     /// The rules that open the studied source. A machine without it, such as GitHub's, cannot repeat them.
     const NEED_SOURCE: [&str; 4] = ["bad-citation", "quote-mismatch", "stated-without-source", "unsupported-number"];
 
-    /// Set STUDY_SOURCE to the source tree to repeat every rule.
+    /// Set STUDY_SOURCES to the directory of sources to repeat every rule.
     #[test]
     fn the_committed_validations_are_what_the_checker_writes() {
-        let source = std::env::var("STUDY_SOURCE").ok();
+        let sources = std::env::var("STUDY_SOURCES").ok();
         let studies = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studies");
         let mut seen = 0;
         for entry in fs::read_dir(studies).unwrap() {
@@ -88,14 +89,14 @@ mod tests {
                 continue;
             }
             seen += 1;
-            let study = Study::load(&dir, Path::new(source.as_deref().unwrap_or("/no source here"))).unwrap();
+            let study = Study::load(&dir, Path::new(sources.as_deref().unwrap_or("/no sources here"))).unwrap();
             let now: Value = serde_json::from_str(&text(&validate(&study)).unwrap()).unwrap();
             let kept: Value = serde_json::from_slice(&fs::read(dir.join("validation.json")).unwrap()).unwrap();
             let results = |v: &Value| v["results"].as_array().unwrap().clone();
             assert_eq!(results(&now).len(), results(&kept).len(), "{}", dir.display());
             for (now, kept) in results(&now).iter().zip(&results(&kept)) {
                 assert_eq!(now["rule"], kept["rule"], "{}", dir.display());
-                if source.is_some() || !NEED_SOURCE.contains(&now["rule"].as_str().unwrap()) {
+                if sources.is_some() || !NEED_SOURCE.contains(&now["rule"].as_str().unwrap()) {
                     assert_eq!(now, kept, "{}", dir.display());
                 }
                 assert_eq!(kept["pass"], true, "{}: {kept}", dir.display());
@@ -107,16 +108,16 @@ mod tests {
     /// Without the source this still shows that the kept lines hold every quote.
     #[test]
     fn the_committed_lines_are_the_cited_ones() {
-        let source = std::env::var("STUDY_SOURCE").ok();
+        let sources = std::env::var("STUDY_SOURCES").ok();
         let studies = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studies");
         for entry in fs::read_dir(studies).unwrap() {
             let dir = entry.unwrap().path();
             if !dir.join("claims.json").is_file() {
                 continue;
             }
-            let study = Study::load(&dir, Path::new(source.as_deref().unwrap_or("/no source here"))).unwrap();
+            let study = Study::load(&dir, Path::new(sources.as_deref().unwrap_or("/no sources here"))).unwrap();
             let kept = fs::read_to_string(dir.join("lines.json")).unwrap();
-            if source.is_some() {
+            if sources.is_some() {
                 assert!(kept == text(&lines::cited(&study).unwrap()).unwrap(), "{}: run the checker", dir.display());
             }
             let kept: Value = serde_json::from_str(&kept).unwrap();

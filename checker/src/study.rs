@@ -23,7 +23,8 @@ pub struct Study {
 }
 
 impl Study {
-    pub fn load(dir: &Path, tree: &Path) -> Result<Study> {
+    /// The source is the directory in `sources` with the name of the studied system.
+    pub fn load(dir: &Path, sources: &Path) -> Result<Study> {
         let read = |name: &str| -> Result<Value> {
             let path = dir.join(name);
             let bytes = fs::read(&path).with_context(|| path.display().to_string())?;
@@ -40,8 +41,8 @@ impl Study {
         let cited = list(&claims).iter().flat_map(|c| list(&c["sources"])).filter(|s| s["kind"] == "run");
         paths.extend(cited.map(|s| str(&s["path"]).to_owned()).filter(|p| dir.join(p).is_file()));
         let page = dir.join("README.md");
+        let pin = read("pin.json")?;
         Ok(Study {
-            pin: read("pin.json")?,
             rationales: read("rationales.json")?,
             findings: read("findings.json")?,
             model: read("model.json")?,
@@ -50,7 +51,8 @@ impl Study {
             page: page.exists().then(|| fs::read_to_string(page)).transpose()?,
             claims,
             dir: dir.to_owned(),
-            tree: tree.to_owned(),
+            tree: sources.join(str(&pin["system"])),
+            pin,
         })
     }
 
