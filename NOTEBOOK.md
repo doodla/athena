@@ -10,11 +10,11 @@
 - A job already begun on a broken version can still land and install the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
 
 ## Checking claims before handing in
-- A quote matching its cited line does not make the claim true. Readers who opened the surrounding code found missing conditions in about three claims in ten.
+- A quote matching its cited line does not make the claim true. About a third of first-draft claims held only under a condition they left out. Have independent readers open the code around each quote.
 - Run that independent source check in the foreground and wait for it. Ending a turn with background readers forces the hand-in before they report.
-- Have corrected claims read again by someone independent. Later readings still found false sentences, mostly in new wording.
+- Have corrected claims read again by someone independent. One second reading still found 15 false or incomplete claims or sentences, and later readings have found false ones mostly in new wording.
 - Also ask one reader which important facts are missing, not only which are wrong. That is how the board, the voice and outgoing mail were found.
-- Firstmate claims are often true only for Claude Code, or only while the captain is present. Check other tools and the away case.
+- Firstmate claims often depend on the tool or setting. Check other AI tools (not only Claude Code), Pi, the captain-away case, and whether it holds for only one forge.
 - A stand-in for an agent can hide what the real tool's hooks do. Check hook-dependent claims with real Claude Code and a scripted model (about a minute, see below); doing so overturned a main finding.
 - Have the reader check the run script too. Some tests passed for a reason other than stated; for example, an empty commit counts as already landed.
 - Before stating that a source "does not define" something, search all of it, including script header comments. Five such statements made from cited lines alone were all wrong.
