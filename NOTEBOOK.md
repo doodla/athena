@@ -10,11 +10,13 @@
 - A job already begun on a broken version can still land the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
 
 ## Checking claims and runs before handing in
-- A quote matching its cited line does not make the claim true; many hold only under an unstated condition. Have independent readers open the code around each quote.
-- Run that check in the foreground. Ending a turn with background readers forces the hand-in before they report.
+- A quote matching its cited line does not make the claim true; many hold only under an unstated condition. Have independent readers open the code around each quote and follow the callers, not only the quoted comment.
+- Check each claim in every tool, setting and place it covers:
+  - Firstmate: other AI tools (not only Claude Code), Pi, the captain-away case, single-forge limits.
+  - Hermes, whose defaults differ by place (most false claims read one and wrote it for all): classic terminal, full-screen terminal, desktop app, chat with or without buttons, `-q`, `-z`, scheduled jobs.
+- Run the check in the foreground. Ending a turn with background readers forces the hand-in before they report.
 - Have corrected claims, especially new wording, reread by someone independent.
 - Ask one reader which important facts are missing.
-- Firstmate claims often depend on tool or setting. Check other AI tools (not only Claude Code), Pi, the captain-away case, and single-forge limits.
 - A stand-in agent can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (below).
 - Have a reader check run scripts as hard as claims. Seen so far:
   - a moved clock changed a headline number;
@@ -38,20 +40,19 @@
 - Use `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
 ## Worker's sandbox: files, network, tools
-- The Write tool cannot write to `$TMPDIR`, and a roughly 30 KB Bash command with many quotes is refused as too long. Write long scripts with Write into the repository's git-ignored `target/`.
+- The Write tool cannot write to `$TMPDIR`, and a roughly 30 KB Bash command with many quotes is refused. Write long scripts with Write into the repository's git-ignored `target/`.
 - `/tmp` is private to each command.
 - The npm registry, github.com, api.github.com, kunchenguid.github.io and proxy.golang.org are refused, so tasks-axi and treehouse cannot be installed.
 - Firstmate's scripts and tests need the lab's `ps` stand-in on PATH. Without it, the M3 study's `runs/scripts.sh` gives empty pull-request results and `return-2` fails.
 - Firstmate's tests may fail to load their helper library yet still exit successfully, so a success exit proves nothing.
 - A test script failing for an unrelated reason may stop before your check. Run that case by itself.
-- To view pages, use the headless shell (`find /opt/pw-browsers -name "*headless*shell*"`) with Playwright from `/opt/node22`; full Chrome needs a Unix socket and fails. Unfold every `<details>` first, and measure overflow against the intended width, not `innerWidth`, which grows with the page on a phone.
+- To view pages, use the headless shell (`find /opt/pw-browsers -name "*headless*shell*"`) with Playwright from `/opt/node22`; full Chrome fails. Unfold every `<details>` first, and measure overflow against the intended width, not `innerWidth`, which grows with the page on a phone.
 
 ## Leftover git lock files
 - A sandboxed agent cannot see other processes, so it will not delete a leftover lock unless told nothing is running.
 
 ## Subagents in the worker's sandbox
 - Start them with `run_in_background: false`. Bash cannot see their output files, so do not poll.
-- A token total appears only in a background run's notice; it is the last request's size, not a sum.
 - To test prompt wording, give subagents old and new wording in identical scratch repositories (one or two minutes).
 - A `sonnet` subagent can play firstmate's main agent without network or sign-in (three runs plus the waiting turn: about $0.46). It does not settle what real hooks do.
 
@@ -66,7 +67,7 @@
 - A dropped file lock can stay held briefly, because a process another test is starting holds copies of open files. Retry when expecting it free.
 
 ## Before handing in a Rust change
-- Passing tests alone are not enough. After any change to Rust code, run what CI runs, in this order:
+- After any change to Rust code, passing tests are not enough. Run what CI runs, in order:
   1. `cargo fmt --all --check`
   2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
   3. `cargo test --workspace --locked`
