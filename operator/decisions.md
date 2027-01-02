@@ -452,3 +452,16 @@ Athena's decision log, not here. Newest last.
   the core was asked to add that to its own engine (twelfth request); and prompts cost far more to study than the rest
   ($76 against $9 to $31).
 - The site is shown to Sri as a private artifact made from the site's own output. It is not on GitHub Pages.
+
+## OP-34. Which Athena is the third system, and in what order (2027-01-02, early morning Pacific)
+
+- The third system of the study is the small core on `small-core`. It is what Athena is now, and comparing a paused system
+  with two living ones would teach less. The old Athena on `main` is not left out: its own records (jobs, interventions,
+  restarts) are the evidence for how Athena grew and why it was replaced, and get one study of their own.
+- Order: first the core reads both finished studies and decides what to take and what to leave (queued as the 22nd request,
+  `20270102-115033-rihj`, behind the last five Hermes parts). Then the operator tags it and adds the tag, the old Athena and
+  the job record as sources. Then Athena is studied. Then the comparison, the critique ledger, the site and the final report.
+- The core is small (about 5,800 lines, 70 of them instructions to agents), so several mechanisms go into one request. Each
+  still gets its own study directory, so that the three systems can be compared mechanism by mechanism.
+- Alternative left: studying the old Athena in full depth, ten parts. It would cost about as much as Hermes and describe
+  something that no longer runs.
