@@ -413,3 +413,15 @@ Athena's decision log, not here. Newest last.
   trial's lessons), $100 a day. Nothing counts as help except `small helped <id> "<why>"`, which the operator logs each time
   they step in. `small report --first 10` is the score. First request: 20270101-143431-wqw6, firstmate, M2.
 - Spend: $40.56 in the trial, about $35 on the agents that built and attacked it.
+
+## OP-31. No cost limits for now (2027-01-01, evening Pacific)
+
+- Asked whether a study part may cost up to $25 (the first three cost $21.21, $15.67 and $15.09 against the $6 mark), Sri
+  answered: "No cost limits for now. Go work".
+- So the $6 mark no longer counts in the test of the first ten, and the $100 a day no longer applies. Until Sri sets a
+  limit again, `daily_usd` in `~/.local/state/small/owner.toml` is 1000000: the setting stays, and it stops nothing.
+  Spend is still recorded and reported in every status update. The other two parts of the test stand: six of ten without
+  help, and one repair that holds.
+- The same evening firstmate M5 to M9 were queued, which makes eight of the ten.
+- The operator helped once so far, on a follow-up and not on one of the ten: tasks-axi 0.2.6 from npm was put in
+  `sources/tools`, which agents can read. Their network list is unchanged.
