@@ -19,6 +19,9 @@
 - Check a run against the study's model and summaries too, not only its claims. One observation fitted claim c16 yet showed that step t7 of the model was wrong.
 - Before handing in a study, run `cargo run -p checker -- <source> studies/*/`. It also rewrites `validation.json`.
 
+## Planted-fault tests
+- A planted-fault test counts only if its unchanged twin passes. In one case the twin failed for a missing program (tasks-axi), so the first "the test caught it" result meant nothing.
+
 ## Printing command output in the engine
 - Print with `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
@@ -28,7 +31,9 @@
 
 ## Tools and scripts in the worker's sandbox
 - The sandbox refuses the npm registry, github.com, api.github.com, kunchenguid.github.io and proxy.golang.org, so neither tasks-axi nor treehouse can be fetched or installed there.
-- Firstmate's scripts need the lab's `ps` stand-in on PATH. Without it, the pull-request cases in the M3 study's `runs/scripts.sh` give empty results and `return-2` fails.
+- Firstmate's scripts and tests need the lab's `ps` stand-in on PATH.
+  - Without it, the pull-request cases in the M3 study's `runs/scripts.sh` give empty results and `return-2` fails.
+  - Firstmate's tests sometimes fail to load their helper library without it, and some of them still end with success. A success exit alone does not show they ran properly.
 
 ## Leftover git lock files
 - An agent in the sandbox cannot see whether other processes still run, so it will not delete a leftover git lock file unless it is told that nothing is running.
@@ -57,7 +62,7 @@
 - A lock can stay held for a moment after it is dropped: a process another test is starting holds copies of all open files until it runs its program. A test that expects a lock to be free must retry for a while.
 
 ## Running tests in the worker's sandbox
-- No test needs to be skipped. `cargo test --workspace --locked` takes about a minute and a half once built.
+- No test in `cargo test --workspace --locked` needs to be skipped. It takes about a minute and a half once built.
 - In a fresh `target`, run `cargo build -p lab` first. `cargo test` does not build `libloopback.so`, so the lab's tmux test fails with "no libloopback.so".
 - `/proc` shows process numbers of an outer namespace, so tests must not pass numbers from `/proc` or `ps` to `kill`. Use `World::processes`, or the engine's id in the `lock` file.
 - Tests that need gitleaks skip themselves in the sandbox and are really run only on GitHub.
