@@ -10,33 +10,31 @@
 - A job begun on a broken version can still land the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
 
 ## Checking claims and runs before handing in
-- A quote matching its cited line does not make the claim true; many hold only under an unstated condition. Have independent readers open the code around each quote and follow the callers.
-- Check each claim in every tool, setting and place it covers:
+- A matching quote does not make a claim true. Have independent readers open the code around each quote and follow the callers.
+- Before writing a claim, check it on every path, tool, setting and place it covers. False clauses have survived three rounds of readers this way.
+  - Paths: streamed or not, background helper or not, other provider.
   - Firstmate: other AI tools (not only Claude Code), Pi, the captain-away case, single-forge limits.
-  - Hermes, whose defaults differ by place (most false claims read one and wrote it for all): classic terminal, full-screen terminal, desktop app, chat with or without buttons, `-q`, `-z`, scheduled jobs.
+  - Hermes, whose defaults differ by place: classic terminal, full-screen terminal, desktop app, chat with or without buttons, `-q`, `-z`, scheduled jobs.
 - Run the check in the foreground. Ending a turn with background readers forces the hand-in before they report.
-- Have someone independent reread corrected claims, especially new wording.
-- Ask one reader which important facts are missing.
+- Have someone independent reread corrected claims, and ask one reader which important facts are missing.
 - Stand-ins can change what a run shows:
-  - A stand-in agent can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (below).
-  - When running Hermes with stand-ins, give `snowballstemmer` a working stub. Without one Hermes silently hides no tools, so the tool list and instructions differ from a default user's.
-- Have a reader check run scripts as hard as claims. Seen so far:
-  - a moved clock changed a headline number;
-  - a stand-in's token count hid the default path;
-  - checks could not fail, or passed for the wrong reason (an empty commit counts as already landed).
+  - They can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (below).
+  - With Hermes, give `snowballstemmer` a working stub, or it silently hides no tools and the tool list and instructions differ from a default user's.
+  - Keep scripted Hermes scenes under 10 tool calls per process. Beyond that, its hidden review takes a scripted reply.
+- Have a reader check run scripts as hard as claims. Seen: a moved clock changed a headline number; a stand-in's token count hid the default path; checks could not fail or passed for the wrong reason (an empty commit counts as already landed).
 - Before saying a source "does not define" something, search all of it, including script header comments.
-- Check a run against the study's model and summaries too. One observation fitted a claim yet showed a model step was wrong.
+- Check a run against the study's model and summaries too. An observation can fit a claim yet show a model step is wrong.
 - Before handing in a study, run `cargo run -p checker -- <source> studies/*/`. It also rewrites `validation.json`.
 
 ## Source histories and partial clones
 - In a git copy fetched with `--filter=blob:limit`, `git log --follow`, `--stat` and `-S` die at the first missing file, even for an unrelated path.
-- So source histories (`sources/<name>.git`) hold a one-line note in place of each file of 2 MB or more. The note is not the file's content.
+- So source histories (`sources/<name>.git`) hold a one-line note, not the content, for each file of 2 MB or more.
 
 ## Planted-fault tests
-- One counts only if its unchanged twin passes. A twin once failed for a missing program (tasks-axi), so "the test caught it" meant nothing.
+- One counts only if its unchanged twin passes. A twin once failed for a missing program, so "the test caught it" meant nothing.
 
 ## Lab scripts
-- `cd` to the throwaway directory first, and check a looked-up path is not empty before `git -C "$path"`. An empty path makes git act on the current directory; this once made stray branches in the clone.
+- `cd` to the throwaway directory first, and check a looked-up path is not empty before `git -C "$path"`. An empty path acts on the current directory and once made stray branches in the clone.
 
 ## Printing command output in the engine
 - Use `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
@@ -63,9 +61,9 @@
 - Scripted test agents do not create them, so a check on `.git` files needs a test that has them, empty.
 
 ## Engine tests
-- An empty GitHub check list is normal just after a push. The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit and a completed one after, so passing `on_github_*` tests say nothing about queued or running checks.
+- The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit (normal just after a push) and a completed one after. Passing `on_github_*` tests say nothing about queued or running checks.
 - The engine knows its version only from its start directory. Copy the built `small-engine` into `versions/<name>/` in the test's home.
-- In tests that kill a run, `wait_for_agent` can return before the engine has written the session to `calls/NN-<role>.json`. To expect a resume, wait for the engine's record.
+- In tests that kill a run, `wait_for_agent` can return before the engine writes the session to `calls/NN-<role>.json`. To expect a resume, wait for that record.
 - A dropped file lock can stay held briefly, because a process another test is starting holds copies of open files. Retry when expecting it free.
 
 ## Before handing in a Rust change
@@ -79,7 +77,7 @@
 - In a fresh `target`, run `cargo build -p lab` first: `cargo test` does not build `libloopback.so`, which the lab's tmux test needs.
 - `/proc` shows outer-namespace process numbers, so never pass numbers from `/proc` or `ps` to `kill`. Use `World::processes`, or the engine's id in the `lock` file.
 - Tests needing gitleaks skip themselves in the sandbox and really run only on GitHub.
-- If an `interrupted::` test fails on a change that cannot affect it, run just that test in 6 to 8 parallel loops for about a minute. This reproduced a failure three full runs missed, and the job's story showed the cause.
+- If an `interrupted::` test fails on a change that cannot affect it, run just that test in 6 to 8 parallel loops for about a minute. This has reproduced a failure three full runs missed.
 
 ## Running real Claude Code in the worker's sandbox
 Both ways cost nothing.
