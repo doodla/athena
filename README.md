@@ -6,7 +6,8 @@ live. When something fails, an investigator opens the real evidence and decides 
 [`DESIGN.md`](DESIGN.md) says how it works and why it is this small. [`BRIEF.md`](BRIEF.md) holds the owner's requirements in their own words.
 [`studies/`](studies/) is the work it exists to do. [`lab/`](lab/) runs firstmate in a throwaway place, so that a study can say what was seen and not only what was read.
 [`promptmap/`](promptmap/) measures the prompts for [one of the studies](studies/firstmate-prompts/#how-to-repeat-it).
-[`checker/`](checker/) checks every study against the source it cites and writes its `validation.json`. What each rule asks is said in
+[`site/`](site/) turns the studies into pages for somebody who has never heard of firstmate: `cargo run -p site` makes them and opens them in a browser.
+[`checker/`](checker/) checks every study against the source it cites and writes its `validation.json`, and `lines.json` with the source lines it cites. What each rule asks is said in
 [`checker/src/rules.rs`](checker/src/rules.rs). To repeat it, fetch the source at the commit that the studies' `pin.json` names, and run the checker on it:
 
 ```

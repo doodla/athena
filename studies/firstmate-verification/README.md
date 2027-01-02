@@ -2,7 +2,7 @@
 
 [firstmate](https://github.com/kunchenguid/firstmate) is a tool in which one AI agent directs several others that write code. The person it works for is the *captain*. The *first mate* is the agent that talks to the captain, and each *worker* is an agent that does one task. Agents make mistakes and report them as done. This study asks whether firstmate checks what its agents did, who or what does the checking, what gets past it, and what it costs.
 
-It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source. 28 of its 65 claims were also, or only, seen by [running firstmate's checks](#what-was-tried) or [watching a model](#what-a-real-model-did), a few of them in a companion study. Most statements link to a numbered claim at the end, with the exact lines or the run behind it. A claim marked *instruction* is a rule or a statement in words, and the study found no code that enforces it. Terms are explained under [Words used here](#words-used-here). The companion studies follow [a single task](../firstmate-work-handling/), [the long-running session](../firstmate-long-running-sessions/), [the captain's side](../firstmate-working-with-its-human/), [what firstmate remembers](../firstmate-memory/), [the agreements between agents and tools](../firstmate-protocols/), [the use of models](../firstmate-model-use/), [trust and security](../firstmate-trust-and-security/), [what a person can see of it, and how its prompts are tested](../firstmate-observability-and-testing/) and [its prompts](../firstmate-prompts/).
+It describes one version of firstmate, commit [`6407052`](https://github.com/kunchenguid/firstmate/tree/6407052f4c521e39401ce2305dfa45d201249827). It comes from reading the source. 28 of its 67 claims were also, or only, seen by [running firstmate's checks](#what-was-tried) or [watching a model](#what-a-real-model-did), a few of them in a companion study. Most statements link to a numbered claim at the end, with the exact lines or the run behind it. A claim marked *instruction* is a rule or a statement in words, and the study found no code that enforces it. Terms are explained under [Words used here](#words-used-here). The companion studies follow [a single task](../firstmate-work-handling/), [the long-running session](../firstmate-long-running-sessions/), [the captain's side](../firstmate-working-with-its-human/), [what firstmate remembers](../firstmate-memory/), [the agreements between agents and tools](../firstmate-protocols/), [the use of models](../firstmate-model-use/), [trust and security](../firstmate-trust-and-security/), [what a person can see of it, and how its prompts are tested](../firstmate-observability-and-testing/) and [its prompts](../firstmate-prompts/).
 
 ## The short answer
 
@@ -22,7 +22,7 @@ It describes one version of firstmate, commit [`6407052`](https://github.com/kun
 | Is this the commit that was checked? | The merge script and the forge [[c27]](#c27) | At the merge | Code |
 | May it land? | The captain, or the first mate if the captain allowed it [[c38]](#c38) | At the merge | Words. Code stops a pull request with a red check, and what the captain holds [[c26]](#c26) [[c37]](#c37) [[c39]](#c39) |
 | Did the merge really happen? | The merge script, which asks the forge again [[c28]](#c28) | After the merge | Code |
-| Is anything lost at the cleanup? | A script [[c40]](#c40) | At the end of a task | Code, unless the cleanup is forced |
+| Is anything lost at the cleanup? | A script [[c40]](#c40) | At the end of a task | Code, unless the cleanup is forced. That it waits for the merge, and not only for a push, is words [[c67]](#c67) |
 | Is an investigation sound? | The first mate [[c44]](#c44) | Before acting on the report | Words. Code asks only for the file [[c41]](#c41) |
 | Was any news missed? | A script, and then the first mate or its helper [[c45]](#c45) | At intervals | Code for the search, words for the review |
 
@@ -41,7 +41,7 @@ A project that nobody registered gets the first way [[c5]](#c5). A newly added o
 
 ## Inside the strict way
 
-The first mate tells the worker to start the pipeline. The worker answers it, and the pipeline makes all repairs [[c14]](#c14). Three rules keep the review independent of the one who wrote the change:
+The worker's first done only hands the change over. The first mate then tells the worker to start the pipeline [[c66]](#c66). The worker answers it, and the pipeline makes all repairs [[c14]](#c14). Three rules keep the review independent of the one who wrote the change:
 
 - **Its measure is the captain's words.** The worker passes on what the captain asked for, and not its own decisions or the first mate's plan [[c15]](#c15).
 - **The worker does not judge objections to its own work.** Those that the pipeline wants a person to decide go to the first mate. The switch that would answer them all is forbidden. These are words, and the study found no code that stops a worker [[c16]](#c16).
@@ -661,3 +661,15 @@ Each claim with the lines behind it, and the runs in which it was seen. *Partly 
 <a id="c65"></a>**c65** (instruction). What went wrong in use is to become a test.
 
 - [VISION.md:75](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/VISION.md?plain=1#L75-L75) `and field incidents become regression coverage`
+
+<a id="c66"></a>**c66** (instruction). On the no-mistakes way a worker's first done only hands the change over. The worker stops there, and the first mate tells that same worker to start the pipeline. When the pipeline says that the checks are green, the worker reports done a second time.
+
+- [bin/fm-dod-lib.sh:507](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-dod-lib.sh?plain=1#L507-L507) `Firstmate will then instruct you to run /no-mistakes to validate and ship a PR.`
+- [bin/fm-dod-lib.sh:516](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-dod-lib.sh?plain=1#L516-L516) `` Then append \`done [at=<epoch>]: PR {url} checks green\` and stop. You are finished. ``
+- [.agents/skills/validation-supervision/SKILL.md:11](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/validation-supervision/SKILL.md?plain=1#L11-L11) `trigger validation on the same worker after its implementation commit`
+- [bin/fm-dod-lib.sh:506](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-dod-lib.sh?plain=1#L506-L506) `to the status file and stop.`
+- [bin/fm-dod-lib.sh:508](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/bin/fm-dod-lib.sh?plain=1#L508-L508) `is the handoff that starts the pipeline`
+
+<a id="c67"></a>**c67** (instruction). The first mate is told to clean up after a change only once its landing is confirmed.
+
+- [.agents/skills/ship-landing/SKILL.md:23](https://github.com/kunchenguid/firstmate/blob/6407052f4c521e39401ce2305dfa45d201249827/.agents/skills/ship-landing/SKILL.md?plain=1#L23-L23) `Tear down a ship task only after landing is confirmed.`

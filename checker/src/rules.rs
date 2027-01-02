@@ -433,7 +433,7 @@ fn offence(of: &Value, why: impl Into<String>) -> (String, String) {
 }
 
 /// The citations of the source, each with the claim or the design choice that makes it.
-fn file_sources(study: &Study) -> impl Iterator<Item = (&Value, &Value)> {
+pub fn file_sources(study: &Study) -> impl Iterator<Item = (&Value, &Value)> {
     let citing = list(&study.claims).iter().chain(list(&study.rationales));
     citing.flat_map(|c| list(&c["sources"]).iter().map(move |s| (c, s))).filter(|(_, s)| s["kind"] == "file")
 }

@@ -1,7 +1,9 @@
-//! Checks studies by the rules in [`rules`] and writes each study's `validation.json`.
+//! Checks studies by the rules in [`rules`] and writes each study's `validation.json`. Beside it goes `lines.json`, the
+//! source lines that the study cites, so that they can be shown where the source is not at hand.
 //!
 //! `checker <source tree> <study> ...`, where the tree is the studied system at the commit that `pin.json` names.
 
+mod lines;
 mod rules;
 mod study;
 
@@ -37,7 +39,9 @@ fn main() -> Result<ExitCode> {
     }
     let mut all_pass = true;
     for dir in studies {
-        let validation = validate(&Study::load(Path::new(dir), Path::new(tree))?);
+        let study = Study::load(Path::new(dir), Path::new(tree))?;
+        let validation = validate(&study);
+        fs::write(Path::new(dir).join("lines.json"), text(&lines::cited(&study)?)?)?;
         fs::write(Path::new(dir).join("validation.json"), text(&validation)?)?;
         let failed: Vec<_> = validation.results.iter().filter(|r| !r.pass).collect();
         eprintln!("{dir}: {} of {} rules pass", validation.results.len() - failed.len(), validation.results.len());
@@ -60,8 +64,8 @@ fn validate(study: &Study) -> Validation {
     Validation { schema: "study.validation/1", study_id: study.id().to_owned(), results: results.collect() }
 }
 
-fn text(validation: &Validation) -> Result<String> {
-    Ok(serde_json::to_string_pretty(validation)? + "\n")
+fn text(file: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string_pretty(file)? + "\n")
 }
 
 #[cfg(test)]
@@ -98,5 +102,31 @@ mod tests {
             }
         }
         assert!(seen > 0);
+    }
+
+    /// Without the source this still shows that the kept lines hold every quote.
+    #[test]
+    fn the_committed_lines_are_the_cited_ones() {
+        let source = std::env::var("STUDY_SOURCE").ok();
+        let studies = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studies");
+        for entry in fs::read_dir(studies).unwrap() {
+            let dir = entry.unwrap().path();
+            if !dir.join("claims.json").is_file() {
+                continue;
+            }
+            let study = Study::load(&dir, Path::new(source.as_deref().unwrap_or("/no source here"))).unwrap();
+            let kept = fs::read_to_string(dir.join("lines.json")).unwrap();
+            if source.is_some() {
+                assert!(kept == text(&lines::cited(&study).unwrap()).unwrap(), "{}: run the checker", dir.display());
+            }
+            let kept: Value = serde_json::from_str(&kept).unwrap();
+            for (of, cited) in rules::file_sources(&study) {
+                let line = |n: u64| kept["files"][study::str(&cited["path"])][n.to_string()].as_str();
+                let (start, end) = (cited["start_line"].as_u64().unwrap(), cited["end_line"].as_u64().unwrap());
+                let text: Option<Vec<&str>> = (start..=end).map(line).collect();
+                let held = text.is_some_and(|t| t.join("\n").contains(study::str(&cited["quote"])));
+                assert!(held, "{} {}: {cited}", dir.display(), of["id"]);
+            }
+        }
     }
 }
