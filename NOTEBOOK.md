@@ -65,6 +65,12 @@
 - In tests that kill a run, `wait_for_agent` can return before the engine has written the session to `calls/NN-<role>.json`. To expect a resume, wait for the engine's record.
 - A dropped file lock can stay held briefly, because a process another test is starting holds copies of open files. Retry when expecting it free.
 
+## Before handing in a Rust change
+- Passing tests alone are not enough. After any change to Rust code, run what CI runs, in this order:
+  1. `cargo fmt --all --check`
+  2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  3. `cargo test --workspace --locked`
+
 ## Running tests in the worker's sandbox
 - No test in `cargo test --workspace --locked` needs skipping. It takes about 1.5 minutes once built.
 - In a fresh `target`, run `cargo build -p lab` first: `cargo test` does not build `libloopback.so`, which the lab's tmux test needs.
