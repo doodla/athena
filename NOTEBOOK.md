@@ -1,28 +1,32 @@
 # Lessons
 
 ## Leftover requests
-- The job that wrote one down may already have done it. Check the latest commits on `small-core` first.
+- The job that wrote one down may have done it already. Check the latest commits on `small-core` first.
 
 ## Needing something only the owner can give
-- If a job cannot go on without it (network access, a program that cannot be downloaded), reply `question` and name the choices. `stuck` counts as a failure and is retried.
+- If a job cannot go on without it (network access, an undownloadable program), reply `question` and name the choices. `stuck` counts as a failure and is retried.
 
 ## A second broken engine version soon after the first
 - A job already begun on a broken version can still land the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
 
 ## Checking claims and runs before handing in
 - A quote matching its cited line does not make the claim true; many hold only under an unstated condition. Have independent readers open the code around each quote.
-- Run that check in the foreground and wait. Ending a turn with background readers forces the hand-in before they report.
-- Have corrected claims, especially new wording, read again by someone independent.
+- Run that check in the foreground. Ending a turn with background readers forces the hand-in before they report.
+- Have corrected claims, especially new wording, reread by someone independent.
 - Ask one reader which important facts are missing.
-- Firstmate claims often depend on the tool or setting. Check other AI tools (not only Claude Code), Pi, the captain-away case, and whether it holds for only one forge.
+- Firstmate claims often depend on tool or setting. Check other AI tools (not only Claude Code), Pi, the captain-away case, and single-forge limits.
 - A stand-in agent can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (below).
-- Have a reader check the run scripts as hard as the claims. Seen so far:
+- Have a reader check run scripts as hard as claims. Seen so far:
   - a moved clock changed a headline number;
   - a stand-in's token count hid the default path;
-  - checks could not fail, or passed for a reason other than stated (an empty commit counts as already landed).
+  - checks could not fail, or passed for the wrong reason (an empty commit counts as already landed).
 - Before saying a source "does not define" something, search all of it, including script header comments.
 - Check a run against the study's model and summaries too. One observation fitted a claim yet showed a model step was wrong.
 - Before handing in a study, run `cargo run -p checker -- <source> studies/*/`. It also rewrites `validation.json`.
+
+## Source histories and partial clones
+- In a git copy fetched with `--filter=blob:limit`, `git log --follow`, `--stat` and `-S` die at the first missing file, even for an unrelated path.
+- So source histories (`sources/<name>.git`) hold a one-line note in place of each file of 2 MB or more. The note is not the file's real content.
 
 ## Planted-fault tests
 - One counts only if its unchanged twin passes. A twin once failed for a missing program (tasks-axi), so "the test caught it" meant nothing.
@@ -34,12 +38,12 @@
 - Use `say!(...)?`, not `println!`. A panic while printing counts as a broken engine.
 
 ## Worker's sandbox: files, network, tools
-- The Write tool cannot write to `$TMPDIR`, and a Bash command of about 30 KB with many quotes is refused as too long. Write long scripts with the Write tool into the repository's git-ignored `target/`.
+- The Write tool cannot write to `$TMPDIR`, and a roughly 30 KB Bash command with many quotes is refused as too long. Write long scripts with Write into the repository's git-ignored `target/`.
 - `/tmp` is private to each command.
 - The npm registry, github.com, api.github.com, kunchenguid.github.io and proxy.golang.org are refused, so tasks-axi and treehouse cannot be installed.
 - Firstmate's scripts and tests need the lab's `ps` stand-in on PATH. Without it, the M3 study's `runs/scripts.sh` gives empty pull-request results and `return-2` fails.
-- Firstmate's tests may fail to load their helper library, and some still exit successfully, so a success exit proves nothing.
-- A test script failing for an unrelated reason may stop before the check you care about. Run that case by itself.
+- Firstmate's tests may fail to load their helper library yet still exit successfully, so a success exit proves nothing.
+- A test script failing for an unrelated reason may stop before your check. Run that case by itself.
 - To view pages, use the headless shell (`find /opt/pw-browsers -name "*headless*shell*"`) with Playwright from `/opt/node22`; full Chrome needs a Unix socket and fails. Unfold every `<details>` first, and measure overflow against the intended width, not `innerWidth`, which grows with the page on a phone.
 
 ## Leftover git lock files
@@ -47,7 +51,7 @@
 
 ## Subagents in the worker's sandbox
 - Start them with `run_in_background: false`. Bash cannot see their output files, so do not poll.
-- A token total appears only in a background run's notice; it is the size of the last request, not a sum.
+- A token total appears only in a background run's notice; it is the last request's size, not a sum.
 - To test prompt wording, give subagents old and new wording in identical scratch repositories (one or two minutes).
 - A `sonnet` subagent can play firstmate's main agent without network or sign-in (three runs plus the waiting turn: about $0.46). It does not settle what real hooks do.
 
@@ -59,7 +63,7 @@
 - An empty GitHub check list is normal for the first seconds after a push. The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit and a completed one after, so passing `on_github_*` tests say nothing about queued or running checks.
 - The engine knows its version only from its start directory. Copy the built `small-engine` into `versions/<name>/` in the test's home.
 - In tests that kill a run, `wait_for_agent` can return before the engine has written the session to `calls/NN-<role>.json`. To expect a resume, wait for the engine's record.
-- A dropped file lock can stay held briefly, because a process another test is starting holds copies of open files. Retry for a while when expecting it free.
+- A dropped file lock can stay held briefly, because a process another test is starting holds copies of open files. Retry when expecting it free.
 
 ## Running tests in the worker's sandbox
 - No test in `cargo test --workspace --locked` needs skipping. It takes about 1.5 minutes once built.
@@ -70,6 +74,6 @@
 
 ## Running real Claude Code in the worker's sandbox
 Both ways cost nothing.
-- **Interactive, with firstmate's hooks:** run against a local scripted model (see `lab/`); about a minute per run. tmux works through the lab's wrapper (`lab/src/loopback.rs`). More than about six scenes at once gives false results.
+- **Interactive, with firstmate's hooks:** run against a local scripted model (see `lab/`), about a minute per run. tmux works through the lab's wrapper (`lab/src/loopback.rs`). More than about six scenes at once gives false results.
 - **In an outage:** set `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, a fake `ANTHROPIC_API_KEY`, `CLAUDE_CODE_MAX_RETRIES=1` and its own `CLAUDE_CONFIG_DIR`.
 - For long lab runs, first copy `lab` and `libloopback.so` out of `target/debug` (not to `/tmp`), because a rebuild breaks the run.
