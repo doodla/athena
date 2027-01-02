@@ -12,7 +12,8 @@
 ## Checking claims before handing in
 - A quote that matches its cited line does not make the claim true. Readers who opened the code around each quote found missing conditions in about three claims out of ten, so wait for that read before handing in.
 - Run that independent source check in the foreground. Ending a turn while background readers run forces the hand-in before they report.
-- Check the corrections too: in one study they brought new errors.
+- Have corrected claims read again by someone independent. Second and third readings still found false sentences, mostly in the new wording.
+- Ask the reader to check the run script too. Some tests passed for a reason other than the one their sentence gave; for example, an empty commit counts as already landed.
 - Before stating that a source "does not define" something, search the whole source, including script header comments. One study made such statements after reading only the cited lines, and all five were wrong.
 - Check a run against the study's model and summaries too, not only its claims. One observation fitted claim c16 yet showed that step t7 of the model was wrong.
 - Before handing in a study, run `cargo run -p checker -- <source> studies/*/`. It also rewrites `validation.json`.
