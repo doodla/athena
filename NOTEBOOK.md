@@ -11,6 +11,7 @@
 
 ## Checking claims before handing in
 - A quote that matches its cited line does not make the claim true. Readers who opened the code around each quote found missing conditions in about three claims out of ten, so wait for that read before handing in.
+- Claims about firstmate are often true only for Claude Code, or only while the captain is present. Check each one for the other tools and for the away case.
 - Run that independent source check in the foreground. Ending a turn while background readers run forces the hand-in before they report.
 - Have corrected claims read again by someone independent. Second and third readings still found false sentences, mostly in the new wording.
 - Ask the reader to check the run script too. Some tests passed for a reason other than the one their sentence gave; for example, an empty commit counts as already landed.
@@ -34,6 +35,7 @@
 
 ## Subagents in the worker's sandbox
 - Start them with `run_in_background: false`. Do not wait for them by polling their output files from Bash, which cannot see those files.
+- A subagent's token total appears only in the notice of a background run, so measuring it needs one. The figure is the size of its last request, not a sum.
 - To test the wording of a prompt, give subagents the old and the new wording in identical scratch repositories. This takes one or two minutes.
 - A subagent (Agent tool, model `sonnet`) can play firstmate's main agent without network or sign-in. Three such runs plus the waiting turn used about $0.46.
 
