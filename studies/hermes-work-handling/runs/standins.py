@@ -111,7 +111,8 @@ class _Completions:
         ]
         finish = reply.get("finish") or ("tool_calls" if calls else "stop")
         written = reply.get("tokens", 10)
-        usage = None if written is None else Loose(prompt_tokens=100, completion_tokens=written, total_tokens=100 + written)
+        read = reply.get("prompt_tokens", 100)
+        usage = None if written is None else Loose(prompt_tokens=read, completion_tokens=written, total_tokens=read + written)
         text = reply.get("text")
         if not request.get("stream"):
             message = Loose(role="assistant", content=text, tool_calls=calls or None, refusal=None)

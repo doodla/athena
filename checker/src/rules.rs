@@ -498,8 +498,8 @@ fn words(value: &Value) -> String {
     }
 }
 
-/// The numbers in a text, without the commas between thousands: 7, 13.7, 16000, 2.1.358. 7.0 is 7. Digits inside a word, as in
-/// `t12`, are part of a name.
+/// The numbers in a text, without what stands between thousands, a comma or, in code, `_`: 7, 13.7, 16000, 2.1.358.
+/// 7.0 is 7. Digits inside a word, as in `t12`, are part of a name.
 fn numbers(text: &str) -> BTreeSet<String> {
     let bytes = text.as_bytes();
     let digits = |from: usize| bytes[from.min(bytes.len())..].iter().take_while(|b| b.is_ascii_digit()).count();
@@ -517,7 +517,7 @@ fn numbers(text: &str) -> BTreeSet<String> {
         while at < bytes.len() {
             let more = digits(at + 1);
             match bytes[at] {
-                b',' if more == 3 => {}
+                b',' | b'_' if more == 3 => {}
                 b'.' if more > 0 => number.push('.'),
                 _ => break,
             }
@@ -702,7 +702,10 @@ mod tests {
 
     #[test]
     fn a_number_is_read_whole() {
-        let found = numbers("t12 waits 16,000 ms, then 1,12p; 2.1.358, 13.7KB, lines 4-7, 2.0, 7.05.");
-        assert_eq!(found, ["1", "12", "13.7", "16000", "2.1.358", "4", "7", "2", "7.05"].map(String::from).into());
+        let found = numbers("t12 waits 16,000 ms, 64_000 ms, then 1,12p; 2.1.358, 13.7KB, lines 4-7, 2.0, 7.05.");
+        assert_eq!(
+            found,
+            ["1", "12", "13.7", "16000", "64000", "2.1.358", "4", "7", "2", "7.05"].map(String::from).into()
+        );
     }
 }
