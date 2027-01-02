@@ -1,23 +1,25 @@
 # Lessons
 
 ## Leftover requests
-- The job that wrote one down may have done it already. Check the latest commits on `small-core` first.
+- The job that wrote one down may have done it. Check the latest commits on `small-core` first.
 
 ## Needing something only the owner can give
 - If a job cannot go on without it (network access, an undownloadable program), reply `question` and name the choices. `stuck` counts as a failure and is retried.
 
 ## A second broken engine version soon after the first
-- A job already begun on a broken version can still land the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
+- A job begun on a broken version can still land the same fault. Before suspecting the newer commit, compare the panic's place with the earlier failure and `git blame` that line.
 
 ## Checking claims and runs before handing in
-- A quote matching its cited line does not make the claim true; many hold only under an unstated condition. Have independent readers open the code around each quote and follow the callers, not only the quoted comment.
+- A quote matching its cited line does not make the claim true; many hold only under an unstated condition. Have independent readers open the code around each quote and follow the callers.
 - Check each claim in every tool, setting and place it covers:
   - Firstmate: other AI tools (not only Claude Code), Pi, the captain-away case, single-forge limits.
   - Hermes, whose defaults differ by place (most false claims read one and wrote it for all): classic terminal, full-screen terminal, desktop app, chat with or without buttons, `-q`, `-z`, scheduled jobs.
 - Run the check in the foreground. Ending a turn with background readers forces the hand-in before they report.
-- Have corrected claims, especially new wording, reread by someone independent.
+- Have someone independent reread corrected claims, especially new wording.
 - Ask one reader which important facts are missing.
-- A stand-in agent can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (below).
+- Stand-ins can change what a run shows:
+  - A stand-in agent can hide what real hooks do. Check hook-dependent claims with real Claude Code and a scripted model (below).
+  - When running Hermes with stand-ins, give `snowballstemmer` a working stub. Without one Hermes silently hides no tools, so the tool list and instructions differ from a default user's.
 - Have a reader check run scripts as hard as claims. Seen so far:
   - a moved clock changed a headline number;
   - a stand-in's token count hid the default path;
@@ -28,7 +30,7 @@
 
 ## Source histories and partial clones
 - In a git copy fetched with `--filter=blob:limit`, `git log --follow`, `--stat` and `-S` die at the first missing file, even for an unrelated path.
-- So source histories (`sources/<name>.git`) hold a one-line note in place of each file of 2 MB or more. The note is not the file's real content.
+- So source histories (`sources/<name>.git`) hold a one-line note in place of each file of 2 MB or more. The note is not the file's content.
 
 ## Planted-fault tests
 - One counts only if its unchanged twin passes. A twin once failed for a missing program (tasks-axi), so "the test caught it" meant nothing.
@@ -44,7 +46,7 @@
 - `/tmp` is private to each command.
 - The npm registry, github.com, api.github.com, kunchenguid.github.io and proxy.golang.org are refused, so tasks-axi and treehouse cannot be installed.
 - Firstmate's scripts and tests need the lab's `ps` stand-in on PATH. Without it, the M3 study's `runs/scripts.sh` gives empty pull-request results and `return-2` fails.
-- Firstmate's tests may fail to load their helper library yet still exit successfully, so a success exit proves nothing.
+- Firstmate's tests may fail to load their helper library yet exit successfully, so a success exit proves nothing.
 - A test script failing for an unrelated reason may stop before your check. Run that case by itself.
 - To view pages, use the headless shell (`find /opt/pw-browsers -name "*headless*shell*"`) with Playwright from `/opt/node22`; full Chrome fails. Unfold every `<details>` first, and measure overflow against the intended width, not `innerWidth`, which grows with the page on a phone.
 
@@ -61,13 +63,13 @@
 - Scripted test agents do not create them, so a check on `.git` files needs a test that has them, empty.
 
 ## Engine tests
-- An empty GitHub check list is normal for the first seconds after a push. The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit and a completed one after, so passing `on_github_*` tests say nothing about queued or running checks.
+- An empty GitHub check list is normal just after a push. The scripted `gh` in `engine/tests/loop.rs` lists no check on the first look at each commit and a completed one after, so passing `on_github_*` tests say nothing about queued or running checks.
 - The engine knows its version only from its start directory. Copy the built `small-engine` into `versions/<name>/` in the test's home.
 - In tests that kill a run, `wait_for_agent` can return before the engine has written the session to `calls/NN-<role>.json`. To expect a resume, wait for the engine's record.
 - A dropped file lock can stay held briefly, because a process another test is starting holds copies of open files. Retry when expecting it free.
 
 ## Before handing in a Rust change
-- After any change to Rust code, passing tests are not enough. Run what CI runs, in order:
+- Passing tests are not enough. Run what CI runs, in order:
   1. `cargo fmt --all --check`
   2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
   3. `cargo test --workspace --locked`
