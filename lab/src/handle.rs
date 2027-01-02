@@ -5,13 +5,14 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
-pub fn wake() -> Result<()> {
+/// `verdict` is what the helper says of each task: `routine`, or `captain` for news that the first mate must hear.
+pub fn wake(verdict: &str) -> Result<()> {
     let out = Command::new("bin/fm-wake-drain.sh").output()?;
     let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     println!("{text}");
     if std::env::var("FM_SUPERVISION_ACTOR").is_ok_and(|a| a == "branch") {
         for task in tasks()? {
-            bash(&format!("bin/fm-branch-report.sh --task {task} --verdict routine --summary 'the lab saw {task}'"))?;
+            bash(&format!("bin/fm-branch-report.sh --task {task} --verdict {verdict} --summary 'the lab saw {task}'"))?;
         }
     }
     let acknowledge =

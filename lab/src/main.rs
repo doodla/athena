@@ -13,6 +13,7 @@ mod proc;
 mod record;
 mod scenes;
 mod tools;
+mod windows;
 mod work;
 mod workers;
 
@@ -37,7 +38,8 @@ fn main() -> Result<()> {
         ("tasks-axi", words) => backlog::run(words),
         ("lsof", words) => proc::lsof(words),
         (_, ["model", dir]) => model::serve(Path::new(dir)),
-        (_, ["handle"]) => handle::wake(),
+        (_, ["handle"]) => handle::wake("routine"),
+        (_, ["handle", verdict]) => handle::wake(verdict),
         (_, ["run", tree, out, only @ ..]) => run(Path::new(tree), Path::new(out), only),
         _ => bail!("usage: lab run <firstmate tree> <record file> [<scene> ...]"),
     }
@@ -47,6 +49,7 @@ fn main() -> Result<()> {
 fn settings(played: impl Fn(&str) -> bool) -> Vec<&'static str> {
     let any = |scenes: &[(&str, scenes::Scene)]| scenes.iter().any(|(name, _)| played(name));
     let (without, workers, work) = (any(&scenes::ALL), any(&workers::ALL), any(&work::ALL));
+    let windows = any(&windows::ALL);
     let mut all = vec![
         "The model is a program that answers by fixed rules. No request left the machine and nothing was spent.",
         "`ps` was replaced by a stand-in that translates process numbers, which a nested sandbox needs.",
@@ -68,10 +71,14 @@ fn settings(played: impl Fn(&str) -> bool) -> Vec<&'static str> {
         all.push("GitHub was a stand-in. In `capacity`, `kept-places` and `pull-request` it was a bare repository and two small programs in place of gh and gh-axi; in `merge-gates` it came from firstmate's own merge tests.");
         all.push("The commits, branches and reports of the workers were made by the lab.");
     }
-    if workers || work {
+    if windows {
+        all.push("In the scenes from `first-requests` to `events-without-helper` the lab opened the first mate with `--model sonnet`. Firstmate's own script started the workers and the secondmate. In the two scenes with events one task record was written by hand, and FM_POLL was 3 and FM_SIGNAL_GRACE was 2.");
+        all.push("Sizes are bytes of the requests that Claude Code sent, without its small requests that only name a session. Where requests are compared, marks for the cache and a line for the bill are left out. The scripted model makes one call to a tool for each event; a real one makes more.");
+    }
+    if workers || work || windows {
         all.push("treehouse, which gives a worker its copy of the project, was replaced by a stand-in that only hands out, empties and takes back git worktrees.");
     }
-    if (workers || work) && tools::needs_loopback() {
+    if (workers || work || windows) && tools::needs_loopback() {
         all.push("The sandbox refuses Unix sockets, so tmux's client and server spoke through a local network port, by a small library loaded into tmux.");
     }
     all.push("Status lines that a worker would write were written by the lab.");
@@ -86,7 +93,7 @@ fn run(tree: &Path, out: &Path, only: &[&str]) -> Result<()> {
     let start = Instant::now();
     let root = PathBuf::from(format!("/tmp/firstmate-lab-{}", std::process::id()));
     let without = scenes::ALL.into_iter().map(|(name, scene)| (name, scene, false));
-    let with = workers::ALL.into_iter().chain(work::ALL).map(|(name, scene)| (name, scene, true));
+    let with = workers::ALL.into_iter().chain(work::ALL).chain(windows::ALL).map(|(name, scene)| (name, scene, true));
     let wanted: Vec<_> = without.chain(with).filter(|(name, ..)| only.is_empty() || only.contains(name)).collect();
     let (next, played) = (AtomicUsize::new(0), Mutex::new(vec![]));
     thread::scope(|scope| {

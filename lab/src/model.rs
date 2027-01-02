@@ -5,12 +5,14 @@
 //!
 //! A message that says `RUN: <command>` makes it call the Bash tool with that command. Otherwise the first rule in
 //! `rules.json` whose `when` is in the message decides.
-//! `requests.jsonl` with the text the model was sent, which is the evidence of what reached the agent.
+//! `requests.jsonl` with the text the model was sent, which is the evidence of what reached the agent. Where a scene
+//! makes the directory `bodies`, each request is also kept whole, under the number of its line.
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 pub const BROKEN: &str = "the lab refuses this request";
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+static LOG: Mutex<()> = Mutex::new(());
 
 /// Listens on a free port, writes the address to `<dir>/address`, and serves until it is killed.
 pub fn serve(dir: &Path) -> Result<()> {
@@ -144,7 +147,13 @@ fn log(request: &Value, said: &str, text: &str, run: Option<&str>, dir: &Path) -
         "tools": request["tools"].as_array().into_iter().flatten().map(|t| &t["name"]).collect::<Vec<_>>(),
         "said": said, "reply": text, "run": run, "marks": marks(&request.to_string()),
     });
+    let _one_at_a_time = LOG.lock().unwrap();
     let path: PathBuf = dir.join("requests.jsonl");
+    let number = fs::read_to_string(&path).map_or(0, |all| all.lines().count());
+    let bodies = dir.join("bodies");
+    if bodies.is_dir() {
+        fs::write(bodies.join(format!("{number}.json")), request.to_string())?;
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(format!("{line}\n").as_bytes())?;
     Ok(())

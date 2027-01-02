@@ -57,7 +57,7 @@ pub fn ready(home: &Home, window: &str) -> Result<()> {
 }
 
 /// The rule by which an agent reads the message a doorbell names, and with it `also`.
-fn reads(home: &Home, also: &str) -> Value {
+pub fn reads(home: &Home, also: &str) -> Value {
     let inbox = home.dir.join("state/operational-inbox");
     json!({"when": DOORBELL, "run": format!("cat \"$(ls -t {}/*.msg | head -n 1)\" {also}", inbox.display())})
 }
@@ -73,7 +73,7 @@ fn conversation(home: &Home, since: usize, text: &str) -> Option<String> {
 }
 
 /// Without the supervision host, every wake goes to the main conversation.
-fn without_host(home: &Home) -> Result<()> {
+pub fn without_host(home: &Home) -> Result<()> {
     Ok(fs::write(home.dir.join("config/supervision-host-off"), "")?)
 }
 
@@ -89,7 +89,7 @@ fn gaps(moments: &[i64]) -> Vec<i64> {
 }
 
 /// Has firstmate's own script start a worker on a small project.
-fn start_worker(home: &Home, id: &str) -> Result<()> {
+pub fn start_worker(home: &Home, id: &str) -> Result<()> {
     home.sh("git init -q -b main projects/shed && cd projects/shed && echo shed > README.md && git add . && git commit -q -m start")?;
     fs::write(home.dir.join("data/projects.md"), "- shed [local-only] - the lab's project (added 2027-01-01)\n")?;
     let (code, text) = home.sh(&format!(
@@ -206,7 +206,7 @@ fn worker(home: &mut Home, record: &Record) -> Result<()> {
 const MATE: &str = "firstmate:fm-tidy";
 
 /// Makes a secondmate's home and has firstmate's own script start its agent.
-fn start_mate(home: &Home) -> Result<i64> {
+pub fn start_mate(home: &Home) -> Result<i64> {
     let mate = home.root.join("mate").display().to_string();
     fs::write(home.dir.join("config/secondmate-harness"), "claude\n")?;
     let (code, text) = home.sh(&format!(
