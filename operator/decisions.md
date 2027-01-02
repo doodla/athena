@@ -438,3 +438,17 @@ Athena's decision log, not here. Newest last.
 - The engine does not look at the tests that run on the branch after a landing, so it has not seen this failure.
 - Later the same evening Sri allowed reading Hermes Agent's public repository. The operator added it to `small.toml` on
   `small-core` (f6ea4f39c), pinned at release v1.1.3 (2973acab), and queued its first study (M1) as the eleventh request.
+
+## OP-33. The first ten: ten of ten landed, and no repair to judge (2027-01-01, night Pacific)
+
+- All ten requests finished without help: nine studies of firstmate and the first version of the explainer site. $261.14,
+  423 minutes of work. Quotes were checked against firstmate's source by the operator for every study.
+- The first half of the test (six of ten without help) is met. The second half (one failure repaired alone, and it holds)
+  is not met and not failed: no request failed, so the investigator was never woken. The operator does not count this as a
+  pass of the whole test. Work goes on, and the first real failure decides it. Nothing is planted to force one.
+- The flaky `lab/tests/tmux.rs` failed a second time on `small-core`, for 023282698, after that commit had passed before
+  landing. It is still left for the core to meet.
+- Two things came out of the studies for the next requests: agents get no git history of the sources, which S2 needs, so
+  the core was asked to add that to its own engine (twelfth request); and prompts cost far more to study than the rest
+  ($76 against $9 to $31).
+- The site is shown to Sri as a private artifact made from the site's own output. It is not on GitHub Pages.
