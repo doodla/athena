@@ -257,4 +257,22 @@ fn sources_are_fetched_once_and_offered_to_the_worker() {
         source.join("library.txt").exists(),
         "the source is there, at its pinned commit"
     );
+    let history = w.home("sources/elsewhere.git");
+    assert!(
+        prompt.contains(&format!("git -C {} log", history.display())),
+        "the worker is told how to read the history: {prompt}"
+    );
+    assert!(!source.join(".git").exists(), "the files are only files");
+
+    // As an engine left it that fetched no history.
+    w.sh("cd home/sources && rm -rf elsewhere.git .elsewhere.git && touch elsewhere/same");
+    let id = w.ask("read it again");
+    w.run();
+    assert_eq!(w.state(&id), "landed", "{}", w.story(&id));
+    // The next job brings the history.
+    w.sh("test \"$(git -C home/sources/elsewhere.git log --format=%s -- library.txt)\" = x");
+    assert!(
+        source.join("same").exists(),
+        "and leaves the files as they are"
+    );
 }

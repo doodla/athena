@@ -62,7 +62,7 @@ jobs/<id>/calls/NN-<role>.jsonl   the full transcript of one agent call, exactly
 jobs/<id>/calls/NN-<role>.json    {"role","model","effort","session","started","ended","cost_usd","result"|"error"}
 jobs/<id>/repo/            the worker's clone           jobs/<id>/review/  the reviewer's clone
 failures.jsonl             one line per failure ("job" is null for a broken engine): {"id","job","at","stage","what","cause","answer","expect","case","repair_job"?}
-sources/<name>/            read-only source trees
+sources/<name>/            read-only source trees    sources/<name>.git/  their history, a bare repository    sources/.<either>  the commit it was fetched for
 versions/<sha>/small-engine    versions/<sha>/failed.jsonl (attempts that failed before it was good)    versions/current, versions/good (symlinks)    versions/broken.jsonl
 notebook/                  clone of the notebook branch
 instructions/, gitleaks.toml   what the engine hands to the agent program and to the scanner; written anew each time
@@ -92,6 +92,10 @@ commit_trailers = []                             # appended to every commit the 
 `small.toml` in the repository (read at the commit the job starts on) holds models, effort, `rounds`, sandbox domains and sources.
 The engine refuses to run if the worker's and the reviewer's model are the same.
 A source is fetched outside the sandbox. So git reaches every remote only by file, http(s) or ssh, and takes no address or revision for an option.
+Its history is a second download, into a bare repository beside the files. So a source that was fetched before there was history gets it at the next
+job, its files stay as they are, and a search through them never meets a git directory. To keep it small it has no other branches or tags, and not the content of
+files of 2 MB or more; a one-line note stands in for each of those, because `git log --follow` and others stop at a file that is missing. A remote that cannot leave files out sends all.
+If the history cannot be fetched, the agent is told so and has the files; the next call tries again.
 
 ## Job states
 

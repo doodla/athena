@@ -29,6 +29,10 @@ const LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a git command that was told to stop gets to remove its lock files.
 const LAST_WORDS: Duration = Duration::from_secs(10);
 
+/// A file of this many bytes is left out of the history of a source. Pictures and recordings get that large and hardly
+/// compress; source code rarely does.
+pub const LARGE: u64 = 2 << 20;
+
 /// Claude Code's sandbox puts empty placeholders with these names in the working directory while a command runs,
 /// and leaves them behind when it is killed.
 const PLACEHOLDERS: [&str; 16] = [
@@ -489,6 +493,32 @@ pub fn fetch_files(url: &str, commit: &str, dir: &Path) -> Result<()> {
     Ok(fs::rename(&fresh, dir)?)
 }
 
+/// One commit and everything before it, as a bare repository whose HEAD is that commit. Other branches and tags stay
+/// away, and so does the content of large files, if the remote can leave it out.
+pub fn fetch_history(url: &str, commit: &str, dir: &Path) -> Result<()> {
+    let fresh = dir.with_extension("new");
+    crate::home::remove_dir(&fresh)?;
+    finish("init", local(command().args(["init", "-q", "--bare"]).arg(&fresh))?)?;
+    let git = Git::at(fresh.clone());
+    let config = fresh.join("config");
+    let plain = fs::read(&config)?;
+    let filter = format!("--filter=blob:limit={LARGE}");
+    patiently(url, || remote(Some(&git.dir), "fetch", &["-q", "--no-tags", &filter], url, &[commit]))?;
+    // Git noted there that it can fetch what is missing when it needs it. An agent's git could not.
+    fs::write(&config, plain)?;
+    git.run(&["update-ref", "--no-deref", "HEAD", &git.commit("FETCH_HEAD")?])?;
+    // Git gives up on a missing file, even when `log --follow` only compares it with another. So a note stands in for it.
+    let objects = git.run(&["rev-list", "--objects", "--no-object-names", "--missing=print", "HEAD"])?;
+    let note = format!("This file has {LARGE} bytes or more and was left out of this copy of the history.\n");
+    let note = feed(git.here().args(["hash-object", "-w", "--stdin"]), note.as_bytes(), git.limit)?;
+    let note = finish("hash-object", note)?;
+    let missing = objects.lines().filter_map(|line| line.strip_prefix('?'));
+    let replace: String = missing.map(|object| format!("create refs/replace/{object} {note}\n")).collect();
+    finish("update-ref", feed(git.here().args(["update-ref", "--stdin"]), replace.as_bytes(), git.limit)?)?;
+    crate::home::remove_dir(dir)?;
+    Ok(fs::rename(&fresh, dir)?)
+}
+
 /// Networks fail for a moment and come back; a local path does not. What lasts longer is for `Engine::wait_out`.
 pub fn patiently<T>(url: &str, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     for seconds in [2, 10] {
@@ -692,6 +722,7 @@ mod tests {
             (format!("ext::sh -c {}", program.replace(' ', "% ")), format!("--upload-pack={program}"));
         for (url, rev) in [(&transport, &start), (&option, &good), (&good, &option)] {
             assert!(fetch_files(url, rev, &files).is_err(), "{url} {rev}");
+            assert!(fetch_history(url, rev, &files).is_err(), "{url} {rev}");
             assert!(!marker.exists(), "a command ran for {url} {rev}");
         }
         for url in [&transport, &option] {
@@ -707,6 +738,41 @@ mod tests {
             drop(Command::new("git").args(&args).output().unwrap());
             assert!(marker.exists(), "{args:?}");
             fs::remove_file(&marker).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_history_of_a_source_can_be_read_without_its_large_files() {
+        let dir = testing::temp("history");
+        let (git, start) = testing::mirror(&dir);
+        let remote = Git::at(dir.join("remote.git"));
+        let prompt: String = (0..50).map(|n| format!("rule {n}\n")).collect();
+        let large = "x".repeat(LARGE as usize);
+        let first = commit_file(&git, &start, "old.md", &prompt);
+        let second = commit_file(&git, &first, "film", &large);
+        let third = commit_file(&git, &second, "new.md", &(prompt + "one more\n"));
+        // The same without `old.md`, so that the file was renamed.
+        let tree = git.run(&["ls-tree", &third]).unwrap();
+        let kept: String = tree.lines().filter(|line| !line.ends_with("old.md")).map(|l| format!("{l}\n")).collect();
+        let tree = feed(git.here().arg("mktree"), kept.as_bytes(), LIMIT).unwrap();
+        let pinned = git.commit_tree(&finish("mktree", tree).unwrap(), &[&second], "Rename").unwrap();
+        let later = commit_file(&git, &pinned, "later.md", "l");
+        let url = format!("file://{}", remote.dir.display());
+        git.push(&url, &format!("{later}:refs/heads/target")).unwrap();
+
+        let copy = Git::at(dir.join("copy.git"));
+        for (filters, film) in [("true", "was left out"), ("false", &*large)] {
+            remote.run(&["config", "uploadpack.allowFilter", filters]).unwrap();
+            fetch_history(&url, &pinned, &copy.dir).unwrap();
+            // Nothing more can be fetched, as in an agent's sandbox.
+            fs::rename(&remote.dir, dir.join("away")).unwrap();
+            assert_eq!(copy.commit("HEAD").unwrap(), pinned);
+            assert!(copy.commit(&later).is_err(), "only what led to the pinned commit is there");
+            assert!(copy.file("HEAD", "film").unwrap().unwrap().contains(film));
+            let followed = copy.run(&["log", "--format=%H", "--follow", "HEAD", "--", "new.md"]).unwrap();
+            assert_eq!(followed.lines().collect::<Vec<_>>(), [&pinned, &first]);
+            assert_eq!(copy.run(&["log", "--all", "--format=%H", "-p"]).unwrap().matches("\ndiff --git").count(), 3);
+            fs::rename(dir.join("away"), &remote.dir).unwrap();
         }
     }
 

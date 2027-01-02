@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// So many failed attempts at one ask, and a person is asked.
@@ -545,25 +545,38 @@ impl Engine {
         Ok(())
     }
 
-    /// Fetches each source once at its pinned commit, and describes them for the agent.
+    /// Fetches the files of each source once at its pinned commit, and its history up to there, and describes them for
+    /// the agent. The history lies beside the files, so that whoever searches those finds only them.
     pub fn sources(&self, job: &Job, settings: &Settings) -> Result<Vec<String>> {
         let mut described = Vec::new();
         std::fs::create_dir_all(self.home.sources())?;
         for source in &settings.sources {
-            let dir = self.home.sources().join(&source.name);
-            let mark = self.home.sources().join(format!(".{}", source.name));
-            if std::fs::read_to_string(&mark).ok().as_ref() != Some(&source.rev) {
-                let copy = || -> Result<()> {
-                    crate::git::fetch_files(&source.url, &source.rev, &dir)?;
-                    crate::home::write_atomic(&mark, source.rev.as_bytes())
-                };
-                if let Err(error) = copy() {
-                    self.event(job, "source_missing", json!({"source": source.name, "what": format!("{error:#}")}))?;
-                    described.push(format!("{} could not be fetched and is not there", source.name));
-                    continue;
+            let fetched = |name: &str, fetch: fn(&str, &str, &Path) -> Result<()>| -> Result<Option<PathBuf>> {
+                let (dir, mark) = (self.home.sources().join(name), self.home.sources().join(format!(".{name}")));
+                if std::fs::read_to_string(&mark).ok().as_ref() == Some(&source.rev) {
+                    return Ok(Some(dir));
                 }
-            }
-            described.push(format!("{} ({} at {})", dir.display(), source.url, source.rev));
+                let copied = fetch(&source.url, &source.rev, &dir)
+                    .and_then(|()| crate::home::write_atomic(&mark, source.rev.as_bytes()));
+                if let Err(error) = copied {
+                    self.event(job, "source_missing", json!({"source": name, "what": format!("{error:#}")}))?;
+                    return Ok(None);
+                }
+                Ok(Some(dir))
+            };
+            let Some(files) = fetched(&source.name, crate::git::fetch_files)? else {
+                described.push(format!("{} could not be fetched and is not there", source.name));
+                continue;
+            };
+            let history = match fetched(&format!("{}.git", source.name), crate::git::fetch_history)? {
+                Some(dir) => format!(
+                    "its history up to that commit, without the content of files of {} MB or more: git -C {} log",
+                    crate::git::LARGE >> 20,
+                    dir.display()
+                ),
+                None => "its history could not be fetched and is not there".into(),
+            };
+            described.push(format!("{} ({} at {}); {history}", files.display(), source.url, source.rev));
         }
         Ok(described)
     }
