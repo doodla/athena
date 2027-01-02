@@ -31,8 +31,10 @@
 ## Leftover git lock files
 - An agent in the sandbox cannot see whether other processes still run, so it will not delete a leftover git lock file unless it is told that nothing is running.
 
-## Testing the wording of a prompt
-- Give subagents the old and the new wording in identical scratch repositories. This takes one or two minutes.
+## Subagents in the worker's sandbox
+- Start them with `run_in_background: false`. Do not wait for them by polling their output files from Bash, which cannot see those files.
+- To test the wording of a prompt, give subagents the old and the new wording in identical scratch repositories. This takes one or two minutes.
+- A subagent (Agent tool, model `sonnet`) can play firstmate's main agent without network or sign-in. Three such runs plus the waiting turn used about $0.46.
 
 ## Checks on files in `.git`
 - When Claude Code's sandbox starts, it puts empty files inside a clone's `.git` (seen with 2.1.358: `objects/info/alternates` and `config.worktree`). A command in the sandbox cannot remove `objects/info/alternates`.
