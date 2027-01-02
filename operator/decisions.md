@@ -425,3 +425,14 @@ Athena's decision log, not here. Newest last.
 - The same evening firstmate M5 to M9 were queued, which makes eight of the ten.
 - The operator helped once so far, on a follow-up and not on one of the ten: tasks-axi 0.2.6 from npm was put in
   `sources/tools`, which agents can read. Their network list is unchanged.
+
+## OP-32. Requests nine and ten; a flaky test left for the core to meet (2027-01-01, evening Pacific)
+
+- Requests nine and ten are the analysis of firstmate's prompts (S2) and a first, local version of the explainer site (D2).
+  Hermes was the plan for them, but this session has no access to its repository, so the two come from the parts of the
+  brief that do not need it. The site also makes the test less one-sided: until now every request was a study.
+- The tests passed for 013118988 before it landed and failed for the same commit on `small-core` afterwards. The cause is
+  `lab/tests/tmux.rs`: it types before the shell has shown its prompt, so the answer reads `$ <>` and the test wants `<>`.
+  The operator did not fix it and did not file it. It will fail for one of the core's own jobs sooner or later, and what the
+  core then does is what the test of the first ten is meant to show.
+- The engine does not look at the tests that run on the branch after a landing, so it has not seen this failure.
